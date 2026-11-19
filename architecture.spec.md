@@ -1,6 +1,6 @@
 # Architecture Specification
 
-- **Status**: `Draft`
+- **Status**: `Approved`
 - **Tier**: `Architecture`
 - **ID Prefix**: `ARCH`
 

@@ -1,6 +1,6 @@
 # Daemon Frontend Extension Specification (`rcode-frontend-daemon`)
 
-- **Status**: `Draft`
+- **Status**: `Approved`
 - **Tier**: `Component`
 - **ID Prefix**: `DMN`
 

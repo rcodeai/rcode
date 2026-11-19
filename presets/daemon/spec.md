@@ -1,6 +1,6 @@
 # Daemon Preset Specification (`rcode-daemon`)
 
-- **Status**: `Draft`
+- **Status**: `Approved`
 - **Tier**: `Component`
 - **ID Prefix**: `PDMN`
 

@@ -1,6 +1,6 @@
 # Session Store Extension Specification (`rcode-session-store`)
 
-- **Status**: `Draft`
+- **Status**: `Approved`
 - **Tier**: `Component`
 - **ID Prefix**: `STR`
 

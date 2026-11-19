@@ -1,6 +1,6 @@
 # Minimal Preset Specification (`rcode-minimal`)
 
-- **Status**: `Draft`
+- **Status**: `Approved`
 - **Tier**: `Component`
 - **ID Prefix**: `PMIN`
 

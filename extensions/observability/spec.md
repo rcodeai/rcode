@@ -1,6 +1,6 @@
 # Observability Extension Specification (`rcode-observability`)
 
-- **Status**: `Draft`
+- **Status**: `Approved`
 - **Tier**: `Component`
 - **ID Prefix**: `OBS`
 

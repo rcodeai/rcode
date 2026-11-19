@@ -1,6 +1,6 @@
 # Build-Time Static Discovery Specification (`rcode-build`)
 
-- **Status**: `Draft`
+- **Status**: `Approved`
 - **Tier**: `Component`
 - **ID Prefix**: `BLD`
 

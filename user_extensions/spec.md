@@ -1,6 +1,6 @@
 # User Extensions Directory Specification
 
-- **Status**: `Draft`
+- **Status**: `Approved`
 - **Tier**: `Container`
 - **ID Prefix**: `UEXT`
 

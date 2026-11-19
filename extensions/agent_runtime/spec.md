@@ -1,6 +1,6 @@
 # Agent Runtime Extension Specification (`rcode-agent-runtime`)
 
-- **Status**: `Draft`
+- **Status**: `Approved`
 - **Tier**: `Component`
 - **ID Prefix**: `AGT`
 

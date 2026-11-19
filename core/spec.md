@@ -1,6 +1,6 @@
 # Core Microkernel Specification (`rcode-core`)
 
-- **Status**: `Draft`
+- **Status**: `Approved`
 - **Tier**: `Component`
 - **ID Prefix**: `CORE`
 
@@ -347,7 +347,7 @@ Preset entrypoints trigger `HOOK_SIGNAL_INTERRUPT` on `root_scope` upon `SIGINT`
 
 - **Crate Dependencies**:
   - `tokio` (minimal features: `rt`, `sync`, `time`, `macros`)
-  - `tokio-util` (`sync` feature only, for hierarchical `CancellationToken`)
+  - `tokio-util` (for hierarchical `CancellationToken`; no additional feature required)
   - `thiserror` (`CTR-ERR-01`)
   - `async-trait` (`CORE-API-01`)
   - `serde`, `serde_json` (`ScopeId` serialization and schema-agnostic `ConfigDocument`)

@@ -1,6 +1,6 @@
 # Chatbot Preset Specification (`rcode-chatbot`)
 
-- **Status**: `Draft`
+- **Status**: `Approved`
 - **Tier**: `Component`
 - **ID Prefix**: `PBOT`
 

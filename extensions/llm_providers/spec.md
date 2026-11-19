@@ -1,6 +1,6 @@
 # LLM Providers Extension Specification (`rcode-llm-providers`)
 
-- **Status**: `Draft`
+- **Status**: `Approved`
 - **Tier**: `Component`
 - **ID Prefix**: `LLM`
 

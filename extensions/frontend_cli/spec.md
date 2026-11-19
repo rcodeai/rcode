@@ -1,6 +1,6 @@
 # CLI / TUI Frontend Extension Specification (`rcode-frontend-cli`)
 
-- **Status**: `Draft`
+- **Status**: `Approved`
 - **Tier**: `Component`
 - **ID Prefix**: `CLI`
 

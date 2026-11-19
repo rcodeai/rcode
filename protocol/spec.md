@@ -1,6 +1,6 @@
 # Shared Domain Protocol Specification (`rcode-protocol`)
 
-- **Status**: `Draft`
+- **Status**: `Approved`
 - **Tier**: `Component`
 - **ID Prefix**: `PROTO`
 

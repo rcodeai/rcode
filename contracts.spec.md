@@ -1,6 +1,6 @@
 # Cross-Cutting Contracts Specification
 
-- **Status**: `Draft`
+- **Status**: `Approved`
 - **Tier**: `Contracts`
 - **ID Prefix**: `CTR`
 

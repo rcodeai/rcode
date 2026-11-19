@@ -1,6 +1,6 @@
 # Tool Runtime Extension Specification (`rcode-tool-runtime`)
 
-- **Status**: `Draft`
+- **Status**: `Approved`
 - **Tier**: `Component`
 - **ID Prefix**: `TOOL`
 

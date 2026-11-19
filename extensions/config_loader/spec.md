@@ -1,6 +1,6 @@
 # Config Loader Extension Specification (`rcode-config-loader`)
 
-- **Status**: `Draft`
+- **Status**: `Approved`
 - **Tier**: `Component`
 - **ID Prefix**: `CFG`
 
