@@ -89,7 +89,7 @@ Implements `rcode_core::ConfigReloader` (`CORE-API-07`) and registers `Arc<dyn C
 
 ## Acceptance / Verification
 
-- **`CFG-ACC-01`**: Startup merges TOML file + `RCODE__<SECTION>__<KEY>` env overrides into `ConfigStore` so arbitrary user extension namespaces are readable via `scope.config().section(...)`.
+- **`CFG-ACC-01`**: Startup merges TOML file + Preset Initial `ConfigDocument` + `RCODE__<SECTION>__<KEY>` env overrides (tested via an injectable env map per `CTR-INV-07`, with zero process-global `std::env::set_var`) into `ConfigStore` via `replace_initial` so arbitrary user extension namespaces are readable via `scope.config().section(...)`.
 - **`CFG-ACC-02`**: Editing (or atomically replacing via rename) the watched TOML file with valid changes triggers debounced `propose_reload`, increments `ConfigSnapshot::version`, and emits `config.reloaded`.
 - **`CFG-ACC-03`**: Writing invalid TOML syntax or a value rejected by another extension's `HOOK_CONFIG_VALIDATE` emits `config.reload.failed`, preserves the previous `ConfigSnapshot`, and keeps the watcher alive for subsequent valid edits.
 - **`CFG-ACC-04`**: Calling `ConfigReloader::reload_now()` via root `Services` reloads immediately and returns the new version or structured `CoreError::ConfigReloadRejected`.

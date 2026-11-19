@@ -302,6 +302,16 @@ pub struct HookKey<P: Send + 'static> {
   - Structured logging across the workspace uses the `tracing` facade; only `rcode-observability` or preset entrypoints install a global `tracing` subscriber.
   - API keys and credentials MUST use `secrecy::SecretString` or environment-variable references and MUST NEVER appear in `Debug`, `Display`, serialized config snapshots, event payloads, or logs.
 
+## Testing & Isolation Policy
+
+- **`CTR-INV-07` (Deterministic, Isolated Unit Testing)**:
+  - **Zero-Coupling Component Tests**: Every crate MUST be unit-testable in isolation without booting sibling extensions (`ARCH-INV-02`). Tests inject mock `LlmProvider`, `ToolExecutor`, `SessionStore`, `SubagentSpawner`, `MetricsReader`, or `ConfigReloader` implementations into `Scope` via `Scope::new_root(...)` (`CORE-API-03`) or `EngineBuilder::new().register(...)`.
+  - **No Global Process State Mutation**: Tests MUST NOT mutate process-wide environment variables (`std::env::set_var`/`remove_var`, which is `unsafe` in modern Rust and races under parallel `cargo test`), current working directory, or global stdin/stdout. Crates reading env vars or terminal streams MUST keep an injectable internal source (`env` lookup closure/map, `AsyncBufRead`/`AsyncWrite`) for deterministic tests.
+  - **No Hardcoded Ports or Shared Temp Paths**: Network listener tests (daemon transports, mock HTTP/SSE servers) MUST bind ephemeral loopback ports (`127.0.0.1:0`) and read back the bound `SocketAddr`; filesystem tests MUST use unique per-test temporary directories (e.g., `tempfile::TempDir`).
+  - **Pure-Logic + Thin Integration Split**: Heavy external/toolchain interactions (e.g., `cargo metadata` in `rcode-build`, filesystem watchers in `config_loader`, HTTP/SSE adapters in `llm_providers`) MUST separate pure transformation/parsing logic for fast deterministic unit tests from a minimal set of offline loopback/temp-dir integration tests (`*ACC-*`).
+  - **No-Sleep Async Synchronization**: Async tests MUST synchronize on `EventBus` envelopes, channels, `Notify`, or `CancellationToken` rather than arbitrary `tokio::time::sleep` delays (except explicit timeout/debounce tests with tight bounded durations).
+  - **Global Tracing Safety**: Any code installing a global `tracing` subscriber MUST use `try_init()` so parallel unit tests never panic on duplicate subscriber initialization.
+
 ## Decisions
 
 | ID | Choice | Rejected Alternatives | Rationale |
@@ -315,3 +325,4 @@ pub struct HookKey<P: Send + 'static> {
 | `CTR-DEC-07` | Execute tool batches directly via `dyn ToolExecutor` service under caller's `&Scope` while keeping `tool.batch.*` as observational `Broadcast` events | Route tool execution asynchronously through `EventBus` without `Scope` handles | Preserves exact caller `Turn Scope` / `AgentContext Scope` (narrowed `WorkspacePolicy`, `allowed_tools`, turn `CancellationToken`, subagent parent ancestry) with zero `batch_id` race or scope-retention leaks. |
 | `CTR-DEC-08` | Decentralize new feature-domain hooks/topics/state keys/services into thin `*-contract` crates (`CTR-API-04`) and add `extra` extension maps on core DTOs | Centralize every future feature's keys inside `contracts.spec.md` and `rcode-protocol` | Eliminates the need to edit `protocol/` or `contracts.spec.md` when introducing new features or hooks targeting them (`DIR-INV-04`). |
 | `CTR-DEC-09` | Provide `HOOK_SIGNAL_INTERRUPT` in `rcode-core` for cooperative `SIGINT` handling and `EventBus::subscribe_observer` for non-blocking observation | Let `main.rs` and `frontend_cli` race on `SIGINT`; let observers backpressure `Reliable` channels | Eliminates process-wide `Ctrl+C` races while keeping `rcode-core` domain-free, and guarantees read-only observers can never stall producers (`DIR-INV-02`). |
+| `CTR-DEC-10` | Codify workspace-wide unit test isolation rules (`CTR-INV-07`), standalone `Scope::new_root`, and ephemeral `port: 0` daemon binding | Rely on ad-hoc test helpers, global env mutation, or fixed test ports | Prevents parallel `cargo test` flakes, eliminates `unsafe std::env::set_var` races, and lets every extension verify its `ACC` criteria offline and deterministically. |

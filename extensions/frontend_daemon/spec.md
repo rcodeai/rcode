@@ -29,8 +29,8 @@ pub fn create_extension() -> rcode_core::CoreResult<std::sync::Arc<dyn rcode_cor
 - `name() -> "frontend_daemon"`
 - `depends_on() -> &[]`
 - `after() -> &["config_loader", "agent_runtime"]`
-- `init(&self, scope: &Scope)`: Loads `DaemonConfig` from `"frontend_daemon"`, registers `HOOK_CONFIG_VALIDATE`, validates transport bindings (defaulting to `DaemonTransport::TcpLoopback { port: 7878 }` so hybrid presets combining `frontend_cli` + `frontend_daemon` never fight over `stdin`/`stdout`).
-- `run(&self, scope: Scope)`: Starts configured transport listener(s) and schedule loop concurrently under `scope.cancellation()`; keeps the engine alive in headless `daemon` presets until root cancellation (`SIGTERM` / shutdown request).
+- `init(&self, scope: &Scope)`: Loads `DaemonConfig` from `"frontend_daemon"`, registers `HOOK_CONFIG_VALIDATE`, validates and pre-binds configured network/socket listener(s) (defaulting to `DaemonTransport::TcpLoopback { port: 7878 }`, supporting `port: 0` ephemeral OS-assigned port binding for parallel tests and recording the resolved `SocketAddr` via `DMN-API-02` / internal getter so clients can connect immediately after `init` without polling or port collisions).
+- `run(&self, scope: Scope)`: Runs accept loop on the bound listener(s) and schedule loop concurrently under `scope.cancellation()`; keeps the engine alive in headless `daemon` presets until root cancellation (`SIGTERM` / shutdown request).
 - `shutdown(&self, scope: &Scope)`: Stops accepting new connections, drains active client responses up to timeout, and cleans up Unix socket files if created.
 
 ### `DMN-API-02`: Hot-Reloadable Configuration (`"frontend_daemon"`)
@@ -46,6 +46,7 @@ pub enum DaemonTransport {
     #[cfg(unix)]
     UnixSocket { path: std::path::PathBuf },
     /// Loopback TCP socket (cross-platform; default transport: `127.0.0.1:7878`).
+    /// `port: 0` requests an OS-assigned ephemeral loopback port (resolved during `init` for collision-free testing, `CTR-INV-07`).
     TcpLoopback { port: u16 },
 }
 
@@ -53,6 +54,20 @@ impl Default for DaemonTransport {
     fn default() -> Self {
         Self::TcpLoopback { port: 7878 }
     }
+}
+
+/// Resolved runtime transport endpoint recorded by `FrontendDaemonExtension::init` and exposed via `bound_endpoint()`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BoundEndpoint {
+    Stdio,
+    Tcp(std::net::SocketAddr),
+    #[cfg(unix)]
+    Unix(std::path::PathBuf),
+}
+
+impl FrontendDaemonExtension {
+    /// Returns the actual bound endpoint once `init` succeeds (e.g., the resolved ephemeral port when configured with `port: 0`).
+    pub fn bound_endpoint(&self) -> Option<BoundEndpoint>;
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -106,7 +121,7 @@ Supported JSON-RPC / NDJSON methods:
 
 ## Acceptance / Verification
 
-- **`DMN-ACC-01`**: Two concurrent RPC clients submit turns to distinct `SessionId`s over `TcpLoopback` (and `StdioNdjson` in unit tests) and receive strictly isolated streaming deltas and final `TurnCompletedEvent`s.
+- **`DMN-ACC-01`**: Two concurrent RPC clients submit turns to distinct `SessionId`s over `TcpLoopback { port: 0 }` (reading `bound_endpoint()` after `init`, `CTR-INV-07`) and `StdioNdjson` (via injectable in-memory duplex streams in unit tests) and receive strictly isolated streaming deltas and final `TurnCompletedEvent`s.
 - **`DMN-ACC-02`**: Oversized JSON frames exceeding `max_frame_bytes` are rejected cleanly without crashing the daemon or affecting other connected clients.
 - **`DMN-ACC-03`**: Scheduled triggers fire at `interval_secs`, emit `session.turn.submitted`, and update dynamically when `"frontend_daemon"` config hot-reloads.
 - **`DMN-ACC-04`**: Root cancellation (`shutdown`) cleanly closes listeners, drains active clients, and unlinks any created Unix socket file.

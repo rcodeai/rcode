@@ -90,7 +90,7 @@ pub struct TuiKeybindings {
 
 ## Acceptance / Verification
 
-- **`CLI-ACC-01`**: Interactive loop handles `/help`, `/config`, `/new`, `/sessions`, `/switch`, `/close`, `/reload`, and `/exit` cleanly without panicking; `HOOK_SIGNAL_INTERRUPT` cancels only the active turn (`ShortCircuit`) when busy and yields (`Continue`) when idle; exits gracefully on `/exit`, EOF, or root cancellation.
+- **`CLI-ACC-01`**: Interactive loop (tested deterministically over injectable in-memory `AsyncBufRead` / `AsyncWrite` streams per `CTR-INV-07`) handles `/help`, `/config`, `/new`, `/sessions`, `/switch`, `/close`, `/reload`, and `/exit` cleanly without panicking; `HOOK_SIGNAL_INTERRUPT` cancels only the active turn (`ShortCircuit`) when busy and yields (`Continue`) when idle; exits gracefully on `/exit`, EOF, or root cancellation.
 - **`CLI-ACC-02`**: Normal input publishes `topics::SESSION_TURN_SUBMITTED` for `focused_session_id` and waits for matching `topics::SESSION_TURN_COMPLETED` before displaying the next prompt, rendering only focused-session streaming/tool/subagent events without cross-session interleaving.
 - **`CLI-ACC-03`**: Hot-reloading `"frontend_cli"` updates `prompt`, `enable_syntax_highlighting`, and `show_subagent_tree` live without restarting the session; history persists to `history_file` on shutdown.
 - **`CLI-ACC-04`**: Compiling `rcode-frontend-cli` with default features pulls zero TUI crate dependencies; `--features tui` compiles with TUI rendering and keybindings cleanly.

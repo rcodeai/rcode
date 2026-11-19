@@ -19,6 +19,7 @@
 - [ ] Root `Cargo.toml` (`[workspace]` members: `core`, `build_support`, `protocol`, `extensions/*`, `user_extensions/*`; `exclude = ["presets/*"]`; shared `[workspace.dependencies]`, `resolver = "2"`)
 - [ ] `rust-toolchain.toml` (pinned Rust toolchain, edition 2021)
 - [ ] Workspace dependency audit (`cargo tree` confirms pure-Rust `rustls` TLS and zero `openssl-sys` / `native-tls`)
+- [ ] Workspace test hygiene verified against `CTR-INV-07` (`cargo test --workspace` passes in parallel offline with zero `std::env::set_var` races, zero hardcoded test ports, and isolated temp dirs)
 
 ## Presets (`presets/spec.md`)
 

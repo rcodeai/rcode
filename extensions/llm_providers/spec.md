@@ -102,7 +102,7 @@ pub struct LlmProvidersConfig {
 ## Acceptance / Verification
 
 - **`LLM-ACC-01`**: `Debug` formatting of `ApiKeySource` and provider structs strictly redacts secret material and never leaks plaintext keys.
-- **`LLM-ACC-02`**: Mock HTTP/SSE server tests verify OpenAI and Anthropic adapters serialize `system_prompt` and structured JSON `ToolDefinition`s, stream ordered `LlmStreamEvent::TextDelta` frames, and assemble final `LlmResponse` with `tool_calls` and `TokenUsage`.
+- **`LLM-ACC-02`**: Local ephemeral `127.0.0.1:0` mock HTTP/SSE server tests (zero external network access, injectable env lookup per `CTR-INV-07`) verify OpenAI and Anthropic adapters serialize `system_prompt` and structured JSON `ToolDefinition`s, stream ordered `LlmStreamEvent::TextDelta` frames, and assemble final `LlmResponse` with `tool_calls` and `TokenUsage`.
 - **`LLM-ACC-03`**: Cancelling `scope.cancellation()` mid-stream aborts the HTTP stream promptly with `CoreError::Cancelled`; transient `503`/`429` responses retry up to `max_retries` while `401` fails immediately.
 - **`LLM-ACC-04`**: Hot-reloading `"llm_providers"` dynamically adds, updates (`upsert`), and removes (`remove`) configured providers in `ProviderRegistry` without disturbing third-party providers registered by other extensions, and rejects malformed URLs in `HOOK_CONFIG_VALIDATE`.
 - **`LLM-ACC-05`**: `cargo tree -p rcode-llm-providers` contains zero `openssl-sys` or `native-tls` crates, and `--no-default-features --features openai` compiles cleanly without Anthropic code.

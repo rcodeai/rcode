@@ -93,6 +93,11 @@ impl ScopeId {
 pub struct Scope { /* Arc-backed internal node */ }
 
 impl Scope {
+    /// Creates a standalone root `Scope` backed by fresh `EventBus`, `HookRegistry`,
+    /// `ConfigStore`, `Services`, and root `CancellationToken` (useful for unit tests
+    /// and isolated component execution without constructing an `Engine`).
+    pub fn new_root(initial_config: ConfigDocument) -> Scope;
+
     pub fn id(&self) -> ScopeId;
     pub fn parent_id(&self) -> Option<ScopeId>;
     pub fn lineage(&self) -> std::sync::Arc<[ScopeId]>;
@@ -352,7 +357,7 @@ Preset entrypoints trigger `HOOK_SIGNAL_INTERRUPT` on `root_scope` upon `SIGINT`
 
 ## Acceptance / Verification
 
-- **`CORE-ACC-01`**: Unit tests verify `Scope` `fork()` / `fork_pinned()`, local vs. inherited state lookup, atomic `update_local` concurrency without lost updates, `CoreError::StateTypeMismatch` on colliding key types, `Services` inheritance/shadowing for both concrete types and `dyn Trait` objects (`T: ?Sized`), and hierarchical `CancellationToken` isolation (child cancel does not cancel parent/sibling; parent cancel cancels all descendants).
+- **`CORE-ACC-01`**: Unit tests verify `Scope::new_root`, `fork()` / `fork_pinned()`, local vs. inherited state lookup, atomic `update_local` concurrency without lost updates, `CoreError::StateTypeMismatch` on colliding key types, `Services` inheritance/shadowing for both concrete types and `dyn Trait` objects (`T: ?Sized`), and hierarchical `CancellationToken` isolation (child cancel does not cancel parent/sibling; parent cancel cancels all descendants).
 - **`CORE-ACC-02`**: Unit tests verify `HookRegistry` ascending `priority` + registration tie-breaking, payload mutation across chained hooks, `HookOutcome::ShortCircuit` halting, `FailFast` error propagation (`CoreError::HookExecutionFailed`), and `IsolateAndLog` error AND panic resilience.
 - **`CORE-ACC-03`**: Unit tests verify `ExtensionRegistry` duplicate-name rejection and `replace`, `EngineBuilder` `with_registry`/`register`/`replace`, DAG topological ordering with both `depends_on()` and optional `after()`, missing hard dependency rejection, cycle detection, startup `HOOK_CONFIG_VALIDATE` pass, `init`/validation failure reverse-rollback, concurrent `run` supervision, and guaranteed reverse-order `shutdown`.
 - **`CORE-ACC-04`**: Unit tests verify `EventBus` `Reliable` non-dropping backpressure, `Broadcast` `Arc<T>` sharing and lag counting, `subscribe_observer` non-blocking delivery on `Reliable` topics, closed-receiver pruning without memory leaks, zero-subscriber `Ok(())` publish, `ScopeFilter::All`/`Exact`/`Subtree` routing, and `EventTypeMismatch` rejection.

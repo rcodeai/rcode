@@ -91,9 +91,9 @@ pub fn build_generated_registry() -> rcode_core::CoreResult<rcode_core::Extensio
 
 ## Acceptance / Verification
 
-- **`BLD-ACC-01`**: Unit tests verify code generation for 0 extensions (`minimal`), multiple official + user extensions, Cargo-renamed dependencies, and optional feature-gated extensions (disabled vs. enabled) produce valid, deterministically sorted Rust code.
+- **`BLD-ACC-01`**: Fast pure-function unit tests (against JSON metadata fixtures and synthetic `CARGO_FEATURE_*` maps, `CTR-INV-07`) verify code generation for 0 extensions (`minimal`), multiple official + user extensions, Cargo-renamed dependencies, and optional feature-gated extensions (disabled vs. enabled) produce valid, deterministically sorted Rust code.
 - **`BLD-ACC-02`**: Unit tests verify invalid `entry` paths in `[package.metadata.rcode]` return a clear error naming the package, and that `cargo:rerun-if-changed` includes each direct dependency's `manifest_path`.
-- **`BLD-ACC-03`**: Integration test builds a fixture binary crate offline depending on local path, renamed, and optional feature-gated mock extension crates (testing both default features and `--features`) and verifies `build_generated_registry()` registers exactly the active set without modifying any other crate.
+- **`BLD-ACC-03`**: Thin offline temp-dir integration test builds a fixture binary crate depending on local path, renamed, and optional feature-gated mock extension crates (testing both default features and `--features`) and verifies `build_generated_registry()` registers exactly the active set without modifying any other crate.
 
 ## Decisions
 

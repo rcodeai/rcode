@@ -56,6 +56,7 @@ Running `cargo build --release` triggers `rcode-build` to discover `[package.met
 - **`UEXT-INV-03` (Zero-Interference Interaction & Feature Contracts)**: User extensions MAY depend on `rcode-core`, `rcode-protocol`, and any thin zero-I/O `*-contract` crate (`CTR-API-04`) — enabling both integration with official extension points (`ToolRegistry`, `ProviderRegistry`, `SessionStore`, core hooks/events) AND collaboration between multiple user extensions (e.g., User Feature A publishing `my_feat-contract` and User Hook B hooking into it) with zero modifications to `core/`, `protocol/`, `contracts.spec.md`, or official `extensions/*` (`DIR-INV-04`).
 - **`UEXT-INV-04` (Scoped & Hot-Reload Safe)**: User extensions participating in configuration read their own config namespace from `Scope::config()` and register a `config.validate` hook; user hooks MUST respect `HookOutcome` (`Continue` vs. `ShortCircuit`) and MUST NOT corrupt sibling state (`DIR-INV-02`). Read-only observer extensions MUST use `EventBus::subscribe_observer` when watching `Reliable` topics.
 - **`UEXT-INV-05` (Component Spec)**: The crate-root `spec.md` MUST follow the `AGENTS.md` Component template and document purpose, hooks/events/services used (or exported via a `*-contract` crate), config namespace, and acceptance criteria.
+- **`UEXT-INV-06` (Isolated Unit Testing)**: User extensions MUST follow `CTR-INV-07` when verifying their `ACC` criteria (using `Scope::new_root` or `EngineBuilder` with mock services, avoiding global env/port/cwd mutation).
 
 ## Exclusions (`MUST NOT`)
 
