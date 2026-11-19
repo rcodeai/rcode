@@ -1,0 +1,11 @@
+# Core Microkernel Tasks (`rcode-core`)
+
+- [ ] Crate scaffolding at `core/Cargo.toml` and `core/src/lib.rs` with minimal approved dependencies (`CORE-INV-01`, `CORE-EXC-01..06`)
+- [ ] `CoreError` & `CoreResult` error model (`CTR-ERR-01`)
+- [ ] Typed key primitives: `StateKey<T>`, `HookKey<P>` (`HookOutcome`, `HookErrorPolicy`), `EventTopic<T>` (`DeliveryMode`), `EventEnvelope<T>` (`CTR-API-01`, `CTR-EVT-01`, `CTR-HOOK-01`)
+- [ ] Hierarchical `Scope` (`ScopeId`, `fork`, `fork_pinned`, `?Sized` `Services` keyed by `TypeId::of::<Arc<T>>()`, local/inherited state, atomic `update_local`, child `CancellationToken`) (`CORE-API-03`, `CORE-INV-03`, `CORE-INV-04`)
+- [ ] `HookRegistry` with priority + tie-breaking, payload mutation, `ShortCircuit`, `FailFast`/`IsolateAndLog` policies, zero-dep future panic catching, and `HOOK_SIGNAL_INTERRUPT` (`CORE-API-05`, `CORE-API-08`, `CORE-ACC-02`)
+- [ ] Dual-semantic `EventBus` (`Reliable` + `Broadcast` + non-blocking `subscribe_observer`, dead-receiver pruning, `ScopeFilter::All`/`Exact`/`Subtree`, zero-subscriber safety, `EventTypeMismatch`) (`CORE-API-06`, `CORE-ACC-04`)
+- [ ] Atomic `ConfigStore` & `ConfigSnapshot` (`document()`, `replace_initial()`, `HOOK_CONFIG_VALIDATE`, `TOPIC_CONFIG_RELOADED`, `TOPIC_CONFIG_RELOAD_FAILED`, two-phase reload) (`CORE-API-07`, `CORE-INV-05`, `CORE-ACC-05`)
+- [ ] `Extension` trait, `ExtensionRegistry`, and two-phase `Engine`/`EngineBuilder` (`with_registry`/`register`/`replace`, `depends_on` + `after` DAG, startup `HOOK_CONFIG_VALIDATE` pass, init rollback, concurrent `JoinSet` run, reverse shutdown) (`CORE-API-01`, `CORE-API-02`, `CORE-API-04`, `CORE-INV-02`, `CORE-ACC-03`)
+- [ ] Unit tests covering `CORE-ACC-01..05` and LOC audit (`< 1,500` non-test LOC, `CORE-ACC-06`)

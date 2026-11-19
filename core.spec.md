@@ -1,0 +1,34 @@
+# Project Core Direction Specification
+
+- **Status**: `Approved`
+- **Tier**: `Core Direction`
+- **ID Prefix**: `DIR`
+
+## Purpose
+
+Define the immutable core direction (North Star) for this project:
+
+> Build an **extensible agent** where adding features or hooks causes **zero mutual interference**, that compiles into **cross-platform static binaries**, and that allows **users to add custom code hooks and extensions without modifying any existing project source code**.
+
+All lower-tier specifications (`architecture.spec.md`, `contracts.spec.md`, container specs, and component specs), task checklists, and implementations MUST align with this document and MUST NEVER violate any invariant or exclusion defined here.
+
+## Core Direction Invariants
+
+- **`DIR-INV-01` (Extensible Agent Architecture)**: The agent's capabilities (conversation flow, LLM providers, tool execution, user interfaces, automation, and future domains) MUST be structured as composable extensions around a minimal, domain-free runtime core rather than hardcoded into a monolithic binary.
+- **`DIR-INV-02` (Zero Mutual Interference for Features & Hooks)**: Adding, removing, or modifying a feature, extension, or hook MUST NOT require editing, break, or interfere with unrelated features or hooks. Cross-feature interaction MUST occur exclusively through explicit, typed, isolated contracts with deterministic ordering and clear failure boundaries.
+- **`DIR-INV-03` (Cross-Platform Static Compilation)**: The system MUST compile into a self-contained static native binary across Linux, macOS, and Windows with no external runtime interpreters and no system-linked native shared-library dependencies (such as system OpenSSL).
+- **`DIR-INV-04` (Zero-Modification User Extensibility)**: Users MUST be able to author and integrate custom code — both hooks and full extensions — without modifying any existing project source code (including `core/`, `protocol/`, official `extensions/`, or upstream core files). Integration MUST be achievable solely by adding user crates/modules and declaring composition dependencies or configuration.
+- **`DIR-INV-05` (Governance Precedence)**: `core.spec.md` is the highest-authority project direction document. Every architectural choice, contract, extension design, and implementation MUST be validated against `DIR-INV-01..04`. Any conflict between a lower-tier spec or code change and `core.spec.md` MUST trigger the STOP Protocol in `AGENTS.md` and MUST NOT compromise this direction.
+
+## Non-Negotiable Exclusions (`MUST NOT`)
+
+- **`DIR-EXC-01`**: MUST NOT require users to fork, patch, or edit existing core or official extension source files in order to register custom hooks, tools, providers, or extensions.
+- **`DIR-EXC-02`**: MUST NOT allow a newly added feature or hook to silently mutate, depend on, or break the internal implementation details of unrelated features.
+- **`DIR-EXC-03`**: MUST NOT rely on dynamic library loading (`dlopen` / `.so` / `.dylib` / `.dll`), external scripting runtimes, or native C TLS dependencies that compromise cross-platform static single-binary compilation.
+- **`DIR-EXC-04`**: MUST NOT duplicate concrete crate APIs, dependency lists, or internal mechanics in `core.spec.md`; concrete architecture and contracts belong strictly in `architecture.spec.md`, `contracts.spec.md`, and component specs (SSOT).
+
+## Relationship to Lower-Tier Specifications
+
+- `core.spec.md` (Tier 0 — Core Direction) governs **what must always remain true** about the project's identity and extensibility model.
+- `architecture.spec.md` and `contracts.spec.md` (Tier 1) translate this direction into concrete layers, execution models, and cross-cutting protocols.
+- `core/spec.md` (Tier 3) specifies the `rcode-core` engine crate; it is distinct from this root `core.spec.md` direction contract.
