@@ -1213,6 +1213,7 @@ async fn hot_reload_updates_config_live_and_persists_history_on_shutdown() {
     initial.prompt = "boot> ".to_string();
     initial.show_tool_output = false;
     initial.show_subagent_tree = false;
+    assert!(!initial.enable_mouse_scroll);
 
     let scope = scope_with(&initial);
     install_controller(&scope);
@@ -1272,6 +1273,7 @@ async fn hot_reload_updates_config_live_and_persists_history_on_shutdown() {
         prompt: "live> ".to_string(),
         history_file: Some(history_path.clone()),
         enable_syntax_highlighting: true,
+        enable_mouse_scroll: true,
         show_subagent_tree: true,
         show_tool_output: true,
         ..CliConfig::default()
@@ -1338,6 +1340,7 @@ async fn hot_reload_updates_config_live_and_persists_history_on_shutdown() {
 
     terminal.send_line("/config").await;
     terminal.wait_for("\"enable_syntax_highlighting\": true").await;
+    terminal.wait_for("\"enable_mouse_scroll\": true").await;
     terminal.wait_for("\"prompt\": \"live> \"").await;
     terminal.send_line("/help").await;
     terminal.wait_for("commands:").await;
@@ -1734,7 +1737,7 @@ async fn tui_keybindings_are_validated_at_startup_and_reload() {
 
     let mut valid = config.clone();
     valid.keybindings.submit = "ctrl+s".to_string();
-    valid.keybindings.scroll_down = "page-down".to_string();
+    valid.keybindings.scroll_down = "alt+down".to_string();
     let outcome = scope
         .config_store()
         .propose_reload(&scope, config_document(&valid))

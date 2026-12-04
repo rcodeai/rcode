@@ -14,6 +14,7 @@ Use `[frontend_cli]` to adjust the interactive chatbot prompt, local history, an
 | `enable_syntax_highlighting` | Boolean; `false` | Enables syntax highlighting in the transcript. It is relevant to builds compiled with `--features tui`; it has no visible effect in the plain line-oriented CLI. |
 | `show_subagent_tree` | Boolean; `true` | Shows subagent spawn and completion notices for the focused session. |
 | `show_tool_output` | Boolean; `true` | Shows tool start/completion notices and raw tool output chunks. Set it to `false` to reduce terminal noise. |
+| `enable_mouse_scroll` | Boolean; `false` | Enables mouse-wheel transcript scrolling in the TUI when true. Hot-reloadable. |
 
 ## TUI keybindings
 
@@ -24,8 +25,8 @@ Use `[frontend_cli]` to adjust the interactive chatbot prompt, local history, an
 | `submit` | `"enter"` | Submit the current input. |
 | `cancel_turn` | `"ctrl+c"` | Cancel the focused session's active turn. |
 | `next_session` | `"ctrl+n"` | Focus the next session. |
-| `scroll_up` | `"up"` | Scroll the transcript up. |
-| `scroll_down` | `"down"` | Scroll the transcript down. |
+| `scroll_up` | `"pageup"` | Scroll the transcript up. |
+| `scroll_down` | `"pagedown"` | Scroll the transcript down. |
 | `quit` | `"ctrl+q"` | Request a graceful exit. |
 
 Write each binding as optional modifiers followed by one key name, separated by `+` (for example, `ctrl+shift+x` or `alt+left`). Modifier names are case-insensitive:
@@ -45,12 +46,21 @@ history_file = "./.rcode-history"
 enable_syntax_highlighting = true
 show_subagent_tree = true
 show_tool_output = true
+enable_mouse_scroll = false
 
 [frontend_cli.keybindings]
 submit = "enter"
 cancel_turn = "ctrl+c"
 next_session = "ctrl+n"
-scroll_up = "up"
-scroll_down = "down"
+scroll_up = "pageup"
+scroll_down = "pagedown"
 quit = "ctrl+q"
 ```
+
+## TUI prompt completion and history
+
+Typing `/` opens floating command completions and usage hints above the prompt; a prefix such as `/switch ` shows matching completions. Press `Tab` to insert a completion into the input, including known session IDs for `/switch` and `/close`. While the popup is open, `Up` and `Down` select candidates; `Esc` dismisses it. With the popup closed, `Up` and `Down` navigate input history, and moving past the newest entry restores the unsent draft.
+
+Transcript scrolling uses `PageUp` and `PageDown` by default. To scroll with the mouse wheel, set `enable_mouse_scroll = true` under `[frontend_cli]`; it is disabled by default and hot-reloadable.
+
+

@@ -7,3 +7,5 @@
 - [x] Cooperative two-tier `Ctrl+C` via `rcode_core::HOOK_SIGNAL_INTERRUPT` (`ShortCircuit` cancels active turn vs. `Continue` falls through to preset shutdown) and history persistence on shutdown (`CLI-API-01`, `CLI-EXC-04`, `CORE-API-08`)
 - [x] Optional `tui` feature implementation (`CLI-ACC-04`)
 - [x] Unit tests over injectable in-memory `AsyncBufRead`/`AsyncWrite` streams covering `CLI-ACC-01..04` (`CTR-INV-07`)
+- [x] TUI prompt completions and floating command hints (`/` commands, `/switch` and `/close` session IDs), `Tab` completion, popup candidate navigation and dismissal, and input-history navigation with draft restoration (`CLI-API-06`)
+- [x] TUI transcript-scroll defaults (`scroll_up = "pageup"`, `scroll_down = "pagedown"`) and optional hot-reloadable mouse-wheel scrolling (`enable_mouse_scroll = false` by default), with interaction coverage (`CLI-ACC-13`)

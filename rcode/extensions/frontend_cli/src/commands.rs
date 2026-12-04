@@ -16,17 +16,43 @@ pub(crate) enum Command {
     Unknown(String),
 }
 
-pub(crate) const HELP_TEXT: &str = "\
-commands:
-  /help              show this help
-  /config            show the active frontend_cli configuration
-  /new [title]       create and focus a new session
-  /sessions          list known sessions
-  /switch <id>       focus another session
-  /close [id]        close the focused or given session
-  /reload            reload configuration from disk/environment
-  /exit              exit the CLI
-other input is submitted to the focused session";
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CommandSpec {
+    pub name: &'static str,
+    pub usage: &'static str,
+    pub summary: &'static str,
+    pub takes_argument: bool,
+}
+
+macro_rules! define_command_specs {
+    ($(($name:literal, $usage:literal, $summary:literal, $padding:literal, $takes_argument:literal)),+ $(,)?) => {
+        pub(crate) const COMMAND_SPECS: &[CommandSpec] = &[
+            $(CommandSpec {
+                name: $name,
+                usage: $usage,
+                summary: $summary,
+                takes_argument: $takes_argument,
+            },)+
+        ];
+
+        pub(crate) const HELP_TEXT: &str = concat!(
+            "commands:\n",
+            $("  ", $usage, $padding, $summary, "\n",)+
+            "other input is submitted to the focused session"
+        );
+    };
+}
+
+define_command_specs! {
+    ("/help", "/help", "show this help", "              ", false),
+    ("/config", "/config", "show the active frontend_cli configuration", "            ", false),
+    ("/new", "/new [title]", "create and focus a new session", "       ", true),
+    ("/sessions", "/sessions", "list known sessions", "          ", false),
+    ("/switch", "/switch <id>", "focus another session", "       ", true),
+    ("/close", "/close [id]", "close the focused or given session", "        ", true),
+    ("/reload", "/reload", "reload configuration from disk/environment", "            ", false),
+    ("/exit", "/exit", "exit the CLI", "              ", false),
+}
 
 /// Parses one input line without performing any I/O.
 pub(crate) fn parse(input: &str) -> Command {

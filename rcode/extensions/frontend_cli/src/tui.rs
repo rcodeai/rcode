@@ -4,23 +4,28 @@
 //! (`CLI-EXC-03`). Terminal restoration is RAII-guarded so raw mode is never left active
 //! (`CLI-EXC-04`).
 
+use crate::commands::COMMAND_SPECS;
 use crate::config::{CliConfig, TuiKeybindings};
 use crate::keys::{KeyAction, ParsedKeybindings};
 use crate::surface::{InputEvent, OutputKind, Surface, UiView};
 use async_trait::async_trait;
-use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
+    MouseEvent, MouseEventKind,
+};
 use crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen};
 use crossterm::{cursor::Hide, execute};
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Layout};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::Paragraph;
+use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use ratatui::{Frame, Terminal};
 use rcode_core::{CoreError, CoreResult};
 use std::io::IsTerminal;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::path::PathBuf;
 use std::time::Duration;
 use tokio::sync::mpsc;
 
@@ -63,6 +68,44 @@ struct SessionTab {
     focused: bool,
     busy: bool,
 }
+#[derive(Debug, Clone)]
+struct CompletionCandidate {
+    insert_text: String,
+    label: String,
+    description: String,
+    trailing_space: bool,
+}
+
+struct CompletionPopup {
+    candidates: Vec<CompletionCandidate>,
+    hint: String,
+    replace_range: Option<(usize, usize)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ModelKeyOutcome {
+    Consumed,
+    Input(InputEvent),
+    Ignored,
+}
+
+enum TerminalInput {
+    Key(KeyEvent),
+    MouseScroll(bool),
+}
+
+fn command_hint(usage: &str, summary: &str) -> String {
+    format!("{usage} — {summary}")
+}
+
+fn starts_with_case_insensitive(value: &str, prefix: &str) -> bool {
+    let mut value = value.chars().flat_map(char::to_lowercase);
+    prefix
+        .chars()
+        .flat_map(char::to_lowercase)
+        .all(|character| value.next() == Some(character))
+}
+
 
 struct TuiModel {
     lines: Vec<TuiLine>,
@@ -77,10 +120,17 @@ struct TuiModel {
     bindings: ParsedKeybindings,
     bindings_source: Option<TuiKeybindings>,
     sessions: Vec<SessionTab>,
+    history: Vec<String>,
+    history_index: Option<usize>,
+    history_draft: Option<String>,
+    history_file: Option<PathBuf>,
     active_session: Option<String>,
     background_busy: usize,
     input_blocked: bool,
+    mouse_scroll_enabled: bool,
     config_version: u64,
+    selected_index: usize,
+    popup_dismissed: bool,
 }
 
 impl TuiModel {
@@ -98,10 +148,17 @@ impl TuiModel {
             bindings: ParsedKeybindings::default(),
             bindings_source: None,
             sessions: Vec::new(),
+            history: Vec::new(),
+            history_index: None,
+            history_draft: None,
+            history_file: config.history_file.clone(),
             active_session: None,
             background_busy: 0,
             input_blocked: false,
+            mouse_scroll_enabled: config.enable_mouse_scroll,
             config_version: 0,
+            selected_index: 0,
+            popup_dismissed: false,
         };
         model.set_config(config);
         model
@@ -110,6 +167,7 @@ impl TuiModel {
     fn set_config(&mut self, config: &CliConfig) {
         self.prompt = config.prompt.clone();
         self.highlight = config.enable_syntax_highlighting;
+        self.mouse_scroll_enabled = config.enable_mouse_scroll;
         if self.bindings_source.as_ref() != Some(&config.keybindings) {
             self.bindings_source = Some(config.keybindings.clone());
             self.bindings =
@@ -118,6 +176,23 @@ impl TuiModel {
     }
 
     fn apply_view(&mut self, view: &UiView<'_>) {
+        let history_file_changed = self.history_file != view.config.history_file;
+        let history_replaced = self.history.as_slice() != view.history
+            && !view.history.starts_with(self.history.as_slice());
+        if self.history.as_slice() != view.history {
+            self.history.clear();
+            self.history.extend(view.history.iter().cloned());
+        }
+        self.history_file.clone_from(&view.config.history_file);
+        if history_file_changed
+            || history_replaced
+            || self.history.is_empty()
+            || self
+                .history_index
+                .is_some_and(|index| index >= self.history.len())
+        {
+            self.reset_history_navigation();
+        }
         self.sessions.clear();
         for meta in view.sessions {
             let focused = view.focused == Some(&meta.session_id);
@@ -220,6 +295,426 @@ impl TuiModel {
         self.bindings.action(key)
     }
 
+    fn completion_navigation_hint(&self) -> String {
+        let mut hints = Vec::with_capacity(3);
+        if self
+            .action(&KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE))
+            .is_none()
+        {
+            hints.push("Tab complete");
+        }
+        let up_available = self
+            .action(&KeyEvent::new(KeyCode::Up, KeyModifiers::NONE))
+            .is_none();
+        let down_available = self
+            .action(&KeyEvent::new(KeyCode::Down, KeyModifiers::NONE))
+            .is_none();
+        match (up_available, down_available) {
+            (true, true) => hints.push("Up/Down select"),
+            (true, false) => hints.push("Up select"),
+            (false, true) => hints.push("Down select"),
+            (false, false) => {}
+        }
+        if self
+            .action(&KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+            .is_none()
+        {
+            hints.push("Esc dismiss");
+        }
+        if hints.is_empty() {
+            "Command completion".to_string()
+        } else {
+            hints.join(" · ")
+        }
+    }
+
+    fn history_hint(&self, index: usize) -> String {
+        let mut hint = format!(
+            "history {}/{}",
+            index.saturating_add(1),
+            self.history.len()
+        );
+        let up_available = self
+            .action(&KeyEvent::new(KeyCode::Up, KeyModifiers::NONE))
+            .is_none();
+        let down_available = self
+            .action(&KeyEvent::new(KeyCode::Down, KeyModifiers::NONE))
+            .is_none();
+        match (up_available, down_available) {
+            (true, true) => hint.push_str(" · Up/Down navigate"),
+            (true, false) => hint.push_str(" · Up navigate"),
+            (false, true) => hint.push_str(" · Down navigate"),
+            (false, false) => {}
+        }
+        if self
+            .action(&KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+            .is_none()
+        {
+            hint.push_str(" · Esc restore draft");
+        }
+        hint
+    }
+    fn history_up(&mut self) -> bool {
+        let mut changed = self.popup_dismissed || self.selected_index != 0;
+        self.popup_dismissed = false;
+        self.selected_index = 0;
+        if self.history.is_empty() {
+            if self.history_index.is_some() {
+                self.reset_history_navigation();
+                changed = true;
+            }
+            return changed;
+        }
+        match self.history_index {
+            None => {
+                self.history_draft = Some(self.input.clone());
+                let index = self.history.len() - 1;
+                self.history_index = Some(index);
+                self.input.clone_from(&self.history[index]);
+                self.cursor = self.input.chars().count();
+                true
+            }
+            Some(index) if index >= self.history.len() => {
+                self.reset_history_navigation();
+                true
+            }
+            Some(index) if index > 0 => {
+                let index = index - 1;
+                self.history_index = Some(index);
+                self.input.clone_from(&self.history[index]);
+                self.cursor = self.input.chars().count();
+                true
+            }
+            Some(_) => changed,
+        }
+    }
+
+    fn history_down(&mut self) -> bool {
+        let mut changed = self.popup_dismissed || self.selected_index != 0;
+        self.popup_dismissed = false;
+        self.selected_index = 0;
+        let Some(index) = self.history_index else {
+            return changed;
+        };
+        if index >= self.history.len() {
+            self.reset_history_navigation();
+            return true;
+        }
+        if index + 1 < self.history.len() {
+            let index = index + 1;
+            self.history_index = Some(index);
+            self.input.clone_from(&self.history[index]);
+            self.cursor = self.input.chars().count();
+            true
+        } else {
+            self.history_index = None;
+            self.input = self.history_draft.take().unwrap_or_default();
+            self.cursor = self.input.chars().count();
+            changed = true;
+            changed
+        }
+    }
+
+    fn clear_history_navigation(&mut self) {
+        self.history_index = None;
+        self.history_draft = None;
+    }
+
+    fn reset_history_navigation(&mut self) {
+        if self.history_index.is_some() {
+            self.input = self.history_draft.take().unwrap_or_default();
+            self.cursor = self.input.chars().count();
+        } else {
+            self.history_draft = None;
+        }
+        self.history_index = None;
+    }
+
+    fn input_edited(&mut self) {
+        self.clear_history_navigation();
+        self.popup_dismissed = false;
+        self.selected_index = 0;
+    }
+
+    fn handle_mouse_scroll(&mut self, scroll_up: bool) -> bool {
+        if !self.mouse_scroll_enabled {
+            return false;
+        }
+        if scroll_up {
+            self.scroll_up();
+        } else {
+            self.scroll_down();
+        }
+        true
+    }
+
+    fn completion_popup(&self) -> Option<CompletionPopup> {
+        if let Some(index) = self.history_index {
+            return Some(CompletionPopup {
+                candidates: Vec::new(),
+                hint: self.history_hint(index),
+                replace_range: None,
+            });
+        }
+
+        let input = self.input.as_str();
+        let cursor_byte = self.byte_index(self.cursor);
+        let input_prefix = &input[..cursor_byte];
+        let trimmed = input_prefix.trim_start();
+        let full_trimmed = input.trim_start();
+        if !trimmed.starts_with('/') {
+            return None;
+        }
+        let full_leading_bytes = input.len() - full_trimmed.len();
+        let command_end = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
+        let command = &trimmed[..command_end];
+        let command_spec = COMMAND_SPECS.iter().find(|spec| spec.name == command);
+        let full_command_end = full_trimmed
+            .find(char::is_whitespace)
+            .unwrap_or(full_trimmed.len());
+
+        if command_end == trimmed.len() {
+            if let Some(spec) = command_spec {
+                if !spec.takes_argument {
+                    return Some(CompletionPopup {
+                        candidates: Vec::new(),
+                        hint: command_hint(spec.usage, spec.summary),
+                        replace_range: None,
+                    });
+                }
+            }
+            let candidates = COMMAND_SPECS
+                .iter()
+                .filter(|spec| spec.name.starts_with(command))
+                .map(|spec| CompletionCandidate {
+                    insert_text: spec.name.to_string(),
+                    label: spec.usage.to_string(),
+                    description: spec.summary.to_string(),
+                    trailing_space: spec.takes_argument,
+                })
+                .collect();
+            return Some(CompletionPopup {
+                candidates,
+                hint: self.completion_navigation_hint(),
+                replace_range: Some((full_leading_bytes, full_leading_bytes + full_command_end)),
+            });
+        }
+
+        if command == "/switch" || command == "/close" {
+            let prefix_separator_bytes = trimmed[command_end..]
+                .chars()
+                .take_while(|character| character.is_whitespace())
+                .map(char::len_utf8)
+                .sum::<usize>();
+            let prefix_argument_start = command_end + prefix_separator_bytes;
+            let prefix_arguments = &trimmed[prefix_argument_start..];
+            let prefix_argument_end = prefix_arguments
+                .find(char::is_whitespace)
+                .unwrap_or(prefix_arguments.len());
+            let prefix = &prefix_arguments[..prefix_argument_end];
+
+            let full_separator_bytes = full_trimmed[full_command_end..]
+                .chars()
+                .take_while(|character| character.is_whitespace())
+                .map(char::len_utf8)
+                .sum::<usize>();
+            let full_argument_start = full_command_end + full_separator_bytes;
+            let full_arguments = &full_trimmed[full_argument_start..];
+            let full_argument_end = full_arguments
+                .find(char::is_whitespace)
+                .unwrap_or(full_arguments.len());
+            let has_second_argument = full_arguments[full_argument_end..]
+                .chars()
+                .any(|character| !character.is_whitespace());
+            let spec = command_spec.expect("switch and close have command descriptors");
+            if !has_second_argument {
+                let candidates = self
+                    .sessions
+                    .iter()
+                    .filter(|session| {
+                        starts_with_case_insensitive(&session.id, prefix)
+                            || session.title.as_deref().is_some_and(|title| {
+                                starts_with_case_insensitive(title, prefix)
+                            })
+                    })
+                    .map(|session| {
+                        let mut label = session.id.clone();
+                        if let Some(title) = &session.title {
+                            label.push_str(" (");
+                            label.push_str(title);
+                            label.push(')');
+                        }
+                        if session.focused {
+                            label.push_str(" [*]");
+                        }
+                        if session.busy {
+                            label.push_str(" [~]");
+                        }
+                        CompletionCandidate {
+                            insert_text: session.id.clone(),
+                            label,
+                            description: session
+                                .title
+                                .clone()
+                                .unwrap_or_else(|| "session".to_string()),
+                            trailing_space: false,
+                        }
+                    })
+                    .collect();
+                let hint = if self.sessions.is_empty() {
+                    "no active sessions".to_string()
+                } else {
+                    command_hint(spec.usage, spec.summary)
+                };
+                let start = full_leading_bytes + full_argument_start;
+                return Some(CompletionPopup {
+                    candidates,
+                    hint,
+                    replace_range: Some((start, start + full_argument_end)),
+                });
+            }
+            return Some(CompletionPopup {
+                candidates: Vec::new(),
+                hint: command_hint(spec.usage, spec.summary),
+                replace_range: None,
+            });
+        }
+
+        command_spec.map(|spec| CompletionPopup {
+            candidates: Vec::new(),
+            hint: command_hint(spec.usage, spec.summary),
+            replace_range: None,
+        })
+    }
+
+    fn popup_is_open(&self) -> bool {
+        !self.popup_dismissed && self.completion_popup().is_some()
+    }
+
+    fn complete_selected(&mut self) -> bool {
+        if self.popup_dismissed {
+            return false;
+        }
+        let Some(popup) = self.completion_popup() else {
+            return false;
+        };
+        let Some((start, end)) = popup.replace_range else {
+            return false;
+        };
+        if popup.candidates.is_empty() {
+            return false;
+        }
+        let index = self.selected_index.min(popup.candidates.len() - 1);
+        let candidate = &popup.candidates[index];
+        let insert_text = candidate.insert_text.as_str();
+        let trailing_space = candidate.trailing_space;
+        self.input.replace_range(start..end, insert_text);
+        let insert_end = start + insert_text.len();
+        let followed_by_whitespace = self
+            .input
+            .get(insert_end..)
+            .and_then(|suffix| suffix.chars().next())
+            .is_some_and(char::is_whitespace);
+        if trailing_space && !followed_by_whitespace {
+            self.input.insert_str(insert_end, " ");
+        }
+        self.cursor = self.input.chars().count();
+        self.clear_history_navigation();
+        self.popup_dismissed = false;
+        self.selected_index = 0;
+        true
+    }
+
+    fn handle_key(&mut self, key: &KeyEvent) -> ModelKeyOutcome {
+        if let Some(action) = self.action(key) {
+            return match action {
+                KeyAction::CancelTurn => ModelKeyOutcome::Input(InputEvent::Interrupt),
+                KeyAction::Quit => ModelKeyOutcome::Input(InputEvent::Quit),
+                KeyAction::NextSession => ModelKeyOutcome::Input(InputEvent::NextSession),
+                KeyAction::ScrollUp => {
+                    self.scroll_up();
+                    ModelKeyOutcome::Consumed
+                }
+                KeyAction::ScrollDown => {
+                    self.scroll_down();
+                    ModelKeyOutcome::Consumed
+                }
+                KeyAction::Submit => {
+                    if self.input_blocked && !self.input.trim_start().starts_with('/') {
+                        ModelKeyOutcome::Consumed
+                    } else {
+                        let line = self.take_input();
+                        self.echo_submitted(&line);
+                        ModelKeyOutcome::Input(InputEvent::Line(line))
+                    }
+                }
+            };
+        }
+
+        if key.modifiers == KeyModifiers::NONE {
+            match key.code {
+                KeyCode::Esc => {
+                    if self.history_index.is_some() {
+                        self.reset_history_navigation();
+                        self.popup_dismissed = true;
+                        self.selected_index = 0;
+                        return ModelKeyOutcome::Consumed;
+                    }
+                    if self.popup_is_open() {
+                        self.popup_dismissed = true;
+                        self.selected_index = 0;
+                        return ModelKeyOutcome::Consumed;
+                    }
+                }
+                KeyCode::Tab => {
+                    return if self.complete_selected() {
+                        ModelKeyOutcome::Consumed
+                    } else {
+                        ModelKeyOutcome::Ignored
+                    };
+                }
+                KeyCode::Up | KeyCode::Down => {
+                    let candidates = if !self.popup_dismissed && self.history_index.is_none() {
+                        self.completion_popup()
+                            .map_or(0, |popup| popup.candidates.len())
+                    } else {
+                        0
+                    };
+                    if candidates > 0 {
+                        self.selected_index %= candidates;
+                        if key.code == KeyCode::Up {
+                            self.selected_index = if self.selected_index == 0 {
+                                candidates - 1
+                            } else {
+                                self.selected_index - 1
+                            };
+                        } else {
+                            self.selected_index = (self.selected_index + 1) % candidates;
+                        }
+                        return ModelKeyOutcome::Consumed;
+                    }
+                    let changed = if key.code == KeyCode::Up {
+                        self.history_up()
+                    } else {
+                        self.history_down()
+                    };
+                    return if changed {
+                        ModelKeyOutcome::Consumed
+                    } else {
+                        ModelKeyOutcome::Ignored
+                    };
+                }
+                _ => {}
+            }
+        }
+
+        if self.edit(key) {
+            ModelKeyOutcome::Consumed
+        } else {
+            ModelKeyOutcome::Ignored
+        }
+    }
+
     fn scroll_up(&mut self) {
         let max = self
             .lines
@@ -235,6 +730,9 @@ impl TuiModel {
 
     fn take_input(&mut self) -> String {
         self.cursor = 0;
+        self.clear_history_navigation();
+        self.popup_dismissed = false;
+        self.selected_index = 0;
         std::mem::take(&mut self.input)
     }
 
@@ -256,17 +754,20 @@ impl TuiModel {
                 let byte = self.byte_index(self.cursor);
                 self.input.insert(byte, character);
                 self.cursor += 1;
+                self.input_edited();
                 true
             }
             KeyCode::Backspace if self.cursor > 0 => {
                 let byte = self.byte_index(self.cursor - 1);
                 self.input.remove(byte);
                 self.cursor -= 1;
+                self.input_edited();
                 true
             }
             KeyCode::Delete if self.cursor < self.input.chars().count() => {
                 let byte = self.byte_index(self.cursor);
                 self.input.remove(byte);
+                self.input_edited();
                 true
             }
             KeyCode::Left if self.cursor > 0 => {
@@ -317,6 +818,7 @@ impl TuiModel {
         self.render_transcript(frame, body_area);
         self.render_status(frame, status_area);
         self.render_input(frame, input_area);
+        self.render_popup(frame, area, input_area);
     }
 
     fn render_header(&self, frame: &mut Frame, area: ratatui::layout::Rect) {
@@ -405,6 +907,117 @@ impl TuiModel {
         spans.push(Span::raw(after));
         frame.render_widget(Paragraph::new(Line::from(spans)), area);
     }
+    fn render_popup(
+        &self,
+        frame: &mut Frame,
+        area: ratatui::layout::Rect,
+        input_area: ratatui::layout::Rect,
+    ) {
+        if self.popup_dismissed {
+            return;
+        }
+        let Some(popup) = self.completion_popup() else {
+            return;
+        };
+        let max_height = area.height.saturating_sub(2);
+        let available = input_area
+            .y
+            .saturating_sub(area.y)
+            .min(max_height);
+        if available == 0 || area.width == 0 {
+            return;
+        }
+
+        let bordered = available >= 3;
+        let desired_content = if popup.candidates.is_empty() {
+            1
+        } else {
+            popup.candidates.len().min(4) + 1
+        };
+        let desired_height = if bordered {
+            desired_content + 2
+        } else {
+            usize::from(available)
+        };
+        let height = (desired_height.min(usize::from(available)) as u16).max(1);
+        let popup_area = ratatui::layout::Rect::new(
+            area.x,
+            input_area.y.saturating_sub(height),
+            area.width,
+            height,
+        );
+        frame.render_widget(Clear, popup_area);
+
+        let inner_height = if bordered {
+            usize::from(height.saturating_sub(2))
+        } else {
+            usize::from(height)
+        };
+        let mut lines = Vec::with_capacity(inner_height);
+        if popup.candidates.is_empty() {
+            lines.push(Line::styled(
+                popup.hint.as_str(),
+                Style::default().fg(Color::White),
+            ));
+        } else {
+            let selected = self.selected_index.min(popup.candidates.len() - 1);
+            let candidate_capacity = if inner_height > 1 {
+                inner_height - 1
+            } else {
+                inner_height
+            }
+            .min(4)
+            .max(1);
+            let visible_count = popup.candidates.len().min(candidate_capacity);
+            let first = selected
+                .saturating_add(1)
+                .saturating_sub(visible_count)
+                .min(popup.candidates.len() - visible_count);
+            for (offset, candidate) in popup
+                .candidates
+                .iter()
+                .enumerate()
+                .skip(first)
+                .take(visible_count)
+            {
+                let selected_style = if offset == selected {
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD | Modifier::REVERSED)
+                } else {
+                    Style::default().fg(Color::White)
+                };
+                let mut spans = vec![Span::styled(
+                    if offset == selected { "> " } else { "  " },
+                    selected_style,
+                )];
+                spans.push(Span::styled(candidate.label.as_str(), selected_style));
+                if !candidate.description.is_empty() {
+                    spans.push(Span::styled(" — ", selected_style));
+                    spans.push(Span::styled(candidate.description.as_str(), selected_style));
+                }
+                lines.push(Line::from(spans));
+            }
+            if lines.len() < inner_height {
+                lines.push(Line::styled(
+                    popup.hint.as_str(),
+                    Style::default().fg(Color::DarkGray),
+                ));
+            }
+        }
+
+        let paragraph = Paragraph::new(lines).style(Style::default().bg(Color::Black));
+        if bordered {
+            let block = Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::DarkGray))
+                .style(Style::default().bg(Color::Black));
+            frame.render_widget(paragraph.block(block), popup_area);
+        } else {
+            frame.render_widget(paragraph, popup_area);
+        }
+    }
+
 
     fn input_parts(&self) -> (String, String, String) {
         let mut before = String::new();
@@ -426,12 +1039,12 @@ impl TuiModel {
     }
 }
 
-/// Full-screen terminal surface owning raw mode, the alternate screen, and key input.
 pub(crate) struct TuiSurface {
     terminal: Terminal<CrosstermBackend<std::io::Stdout>>,
     model: TuiModel,
-    keys: mpsc::UnboundedReceiver<KeyEvent>,
+    keys: mpsc::UnboundedReceiver<TerminalInput>,
     stop: Arc<AtomicBool>,
+    mouse_capture_enabled: bool,
     _guard: TerminalGuard,
 }
 
@@ -444,6 +1057,9 @@ impl TuiSurface {
             });
         }
         let guard = TerminalGuard::enter()?;
+        if config.enable_mouse_scroll {
+            execute!(std::io::stdout(), EnableMouseCapture)?;
+        }
         let terminal = Terminal::new(CrosstermBackend::new(std::io::stdout()))?;
         let (sender, keys) = mpsc::unbounded_channel();
         let stop = Arc::new(AtomicBool::new(false));
@@ -453,6 +1069,7 @@ impl TuiSurface {
             model: TuiModel::new(config),
             keys,
             stop,
+            mouse_capture_enabled: config.enable_mouse_scroll,
             _guard: guard,
         };
         surface.draw()?;
@@ -503,38 +1120,26 @@ impl Surface for TuiSurface {
 
     async fn next_input(&mut self) -> CoreResult<Option<InputEvent>> {
         loop {
-            let Some(key) = self.keys.recv().await else {
+            let Some(input) = self.keys.recv().await else {
                 return Ok(None);
             };
-            if key.kind != KeyEventKind::Press {
-                continue;
-            }
-            match self.model.action(&key) {
-                Some(KeyAction::CancelTurn) => return Ok(Some(InputEvent::Interrupt)),
-                Some(KeyAction::Quit) => return Ok(Some(InputEvent::Quit)),
-                Some(KeyAction::NextSession) => return Ok(Some(InputEvent::NextSession)),
-                Some(KeyAction::ScrollUp) => {
-                    self.model.scroll_up();
-                    self.draw()?;
+            match input {
+                TerminalInput::MouseScroll(scroll_up) => {
+                    if self.mouse_capture_enabled && self.model.handle_mouse_scroll(scroll_up) {
+                        self.draw()?;
+                    }
                 }
-                Some(KeyAction::ScrollDown) => {
-                    self.model.scroll_down();
-                    self.draw()?;
-                }
-                Some(KeyAction::Submit) => {
-                    if self.model.input_blocked
-                        && !self.model.input.trim_start().starts_with('/')
-                    {
+                TerminalInput::Key(key) => {
+                    if key.kind != KeyEventKind::Press {
                         continue;
                     }
-                    let line = self.model.take_input();
-                    self.model.echo_submitted(&line);
-                    self.draw()?;
-                    return Ok(Some(InputEvent::Line(line)));
-                }
-                None => {
-                    if self.model.edit(&key) {
-                        self.draw()?;
+                    match self.model.handle_key(&key) {
+                        ModelKeyOutcome::Consumed => self.draw()?,
+                        ModelKeyOutcome::Input(event) => {
+                            self.draw()?;
+                            return Ok(Some(event));
+                        }
+                        ModelKeyOutcome::Ignored => {}
                     }
                 }
             }
@@ -542,17 +1147,26 @@ impl Surface for TuiSurface {
     }
 
     fn sync(&mut self, view: &UiView<'_>) -> CoreResult<()> {
+        let mouse_capture_enabled = view.config.enable_mouse_scroll;
+        if mouse_capture_enabled != self.mouse_capture_enabled {
+            if mouse_capture_enabled {
+                execute!(std::io::stdout(), EnableMouseCapture)?;
+            } else {
+                execute!(std::io::stdout(), DisableMouseCapture)?;
+            }
+            self.mouse_capture_enabled = mouse_capture_enabled;
+        }
         self.model.apply_view(view);
         self.draw()
     }
 }
 
 fn spawn_key_reader(
-    sender: mpsc::UnboundedSender<KeyEvent>,
+    sender: mpsc::UnboundedSender<TerminalInput>,
     stop: Arc<AtomicBool>,
 ) -> CoreResult<()> {
     // The handle is intentionally detached; the thread exits on the stop flag or a closed
-    // key channel, and `TuiSurface::drop` flips the stop flag before restoring the terminal.
+    // input channel, and `TuiSurface::drop` flips the stop flag before restoring the terminal.
     let _handle = std::thread::Builder::new()
         .name("rcode-frontend-cli-tui-input".to_string())
         .spawn(move || {
@@ -560,8 +1174,15 @@ fn spawn_key_reader(
                 match crossterm::event::poll(Duration::from_millis(50)) {
                     Ok(true) => match crossterm::event::read() {
                         Ok(Event::Key(key)) => {
-                            if sender.send(key).is_err() {
+                            if sender.send(TerminalInput::Key(key)).is_err() {
                                 break;
+                            }
+                        }
+                        Ok(Event::Mouse(mouse)) => {
+                            if let Some(input) = mouse_scroll_input(mouse) {
+                                if sender.send(input).is_err() {
+                                    break;
+                                }
                             }
                         }
                         Ok(_) => {}
@@ -573,6 +1194,14 @@ fn spawn_key_reader(
             }
         })?;
     Ok(())
+}
+
+fn mouse_scroll_input(mouse: MouseEvent) -> Option<TerminalInput> {
+    match mouse.kind {
+        MouseEventKind::ScrollUp => Some(TerminalInput::MouseScroll(true)),
+        MouseEventKind::ScrollDown => Some(TerminalInput::MouseScroll(false)),
+        _ => None,
+    }
 }
 
 /// RAII terminal state guard; restores raw mode and the alternate screen on every exit path
@@ -599,7 +1228,12 @@ impl TerminalGuard {
         }
         self.active = false;
         let mut stdout = std::io::stdout();
-        let _ = execute!(stdout, crossterm::cursor::Show, LeaveAlternateScreen);
+        let _ = execute!(
+            stdout,
+            DisableMouseCapture,
+            crossterm::cursor::Show,
+            LeaveAlternateScreen
+        );
         let _ = crossterm::terminal::disable_raw_mode();
     }
 }
@@ -634,9 +1268,45 @@ mod tests {
             extra: serde_json::Map::new(),
         }
     }
+    fn apply_test_view(
+        model: &mut TuiModel,
+        config: &CliConfig,
+        sessions: &[SessionMeta],
+        history: &[String],
+    ) {
+        let active_turns = HashMap::new();
+        let busy = HashSet::new();
+        let view = UiView {
+            config,
+            config_version: 0,
+            sessions,
+            focused: None,
+            history,
+            active_turns: &active_turns,
+            busy: &busy,
+        };
+        model.apply_view(&view);
+    }
+
+    fn type_input(model: &mut TuiModel, input: &str) {
+        for character in input.chars() {
+            assert_eq!(
+                model.handle_key(&KeyEvent::new(
+                    KeyCode::Char(character),
+                    KeyModifiers::NONE
+                )),
+                ModelKeyOutcome::Consumed
+            );
+        }
+    }
+
 
     fn render_buffer(model: &mut TuiModel) -> Buffer {
-        let backend = TestBackend::new(80, 16);
+        render_buffer_at(model, 80, 16)
+    }
+
+    fn render_buffer_at(model: &mut TuiModel, width: u16, height: u16) -> Buffer {
+        let backend = TestBackend::new(width, height);
         let mut terminal = Terminal::new(backend).expect("test terminal");
         terminal
             .draw(|frame| model.render(frame))
@@ -676,6 +1346,7 @@ mod tests {
             config_version: 4,
             sessions: &sessions,
             focused,
+            history: &[],
             active_turns: &active_turns,
             busy: &busy,
         };
@@ -729,6 +1400,7 @@ mod tests {
             config_version: 7,
             sessions: &sessions,
             focused: None,
+            history: &[],
             active_turns: &active_turns,
             busy: &busy,
         };
@@ -786,6 +1458,7 @@ mod tests {
             config: &config,
             config_version: 1,
             sessions: &sessions,
+            history: &[],
             focused,
             active_turns: &active_turns,
             busy: &busy,
@@ -799,6 +1472,295 @@ mod tests {
         );
         let rendered = render_text(&mut model);
         assert!(rendered.contains("turn running"), "busy hint is visible");
+    }
+
+    #[test]
+    fn slash_prefix_renders_floating_completion_and_hint() {
+        let config = CliConfig::default();
+        let mut model = TuiModel::new(&config);
+        model.push(OutputKind::Content, "hello world", false);
+        type_input(&mut model, "/");
+
+        let rendered = render_text(&mut model);
+        assert!(rendered.contains("/help"), "matching command is visible");
+        assert!(rendered.contains("Tab complete"), "completion hint is visible");
+        assert!(rendered.contains("hello world"), "transcript remains visible");
+        assert!(rendered.contains("rcode> "), "prompt remains below the popup");
+    }
+
+    #[test]
+    fn complete_commands_show_syntax_and_empty_sessions_show_a_hint() {
+        let config = CliConfig::default();
+        let mut help_model = TuiModel::new(&config);
+        type_input(&mut help_model, "/help");
+        let help_popup = help_model.completion_popup().expect("command hint popup");
+        assert!(help_popup.candidates.is_empty());
+        assert!(help_popup.hint.contains("/help"));
+        assert!(help_popup.hint.contains("show this help"));
+
+        let mut switch_model = TuiModel::new(&config);
+        type_input(&mut switch_model, "/switch ");
+        let switch_popup = switch_model
+            .completion_popup()
+            .expect("session hint popup");
+        assert!(switch_popup.candidates.is_empty());
+        assert_eq!(switch_popup.hint, "no active sessions");
+    }
+
+    #[test]
+    fn session_completion_filters_ids_and_titles_case_insensitively() {
+        let config = CliConfig::default();
+        let mut model = TuiModel::new(&config);
+        let sessions = vec![
+            session("session-1", Some("alpha")),
+            session("session-2", Some("Beta")),
+        ];
+        apply_test_view(&mut model, &config, &sessions, &[]);
+
+        type_input(&mut model, "/switch AL");
+        let popup = model.completion_popup().expect("filtered session popup");
+        assert_eq!(popup.candidates.len(), 1);
+        assert_eq!(popup.candidates[0].insert_text, "session-1");
+        assert!(popup.candidates[0].label.contains("alpha"));
+        assert_eq!(popup.candidates[0].description, "alpha");
+
+        model.take_input();
+        type_input(&mut model, "/close bet");
+        let popup = model.completion_popup().expect("title-matched popup");
+        assert_eq!(popup.candidates.len(), 1);
+        assert_eq!(popup.candidates[0].insert_text, "session-2");
+    }
+
+    #[test]
+    fn completion_uses_cursor_and_replaces_the_full_token() {
+        let config = CliConfig::default();
+        let mut command_model = TuiModel::new(&config);
+        command_model.input = "/switch".to_string();
+        command_model.cursor = 3;
+        assert_eq!(
+            command_model
+                .completion_popup()
+                .expect("command completion popup")
+                .candidates[0]
+                .insert_text,
+            "/switch"
+        );
+        assert_eq!(
+            command_model.handle_key(&KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)),
+            ModelKeyOutcome::Consumed
+        );
+        assert_eq!(command_model.input, "/switch ");
+
+        let mut session_model = TuiModel::new(&config);
+        let sessions = vec![session("session-1", None), session("session-2", None)];
+        apply_test_view(&mut session_model, &config, &sessions, &[]);
+        session_model.input = "/switch session-1".to_string();
+        session_model.cursor = "/switch se".chars().count();
+        assert_eq!(
+            session_model.handle_key(&KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)),
+            ModelKeyOutcome::Consumed
+        );
+        assert_eq!(
+            session_model.handle_key(&KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)),
+            ModelKeyOutcome::Consumed
+        );
+        assert_eq!(session_model.input, "/switch session-2");
+    }
+
+    #[test]
+    fn tab_completes_selected_command_then_session() {
+        let config = CliConfig::default();
+        let mut model = TuiModel::new(&config);
+        let sessions = vec![
+            session("session-1", Some("alpha")),
+            session("session-2", Some("beta")),
+        ];
+        apply_test_view(&mut model, &config, &sessions, &[]);
+        type_input(&mut model, "/sw");
+
+        assert_eq!(
+            model.handle_key(&KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)),
+            ModelKeyOutcome::Consumed
+        );
+        assert_eq!(model.input, "/switch ");
+        let popup = model.completion_popup().expect("session completion popup");
+        assert_eq!(popup.candidates.len(), 2);
+        assert_eq!(popup.candidates[0].insert_text, "session-1");
+        assert_eq!(popup.candidates[1].insert_text, "session-2");
+
+        assert_eq!(
+            model.handle_key(&KeyEvent::new(KeyCode::Up, KeyModifiers::NONE)),
+            ModelKeyOutcome::Consumed
+        );
+        assert_eq!(model.selected_index, 1);
+        assert_eq!(
+            model.handle_key(&KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)),
+            ModelKeyOutcome::Consumed
+        );
+        assert_eq!(model.selected_index, 0);
+        assert_eq!(
+            model.handle_key(&KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)),
+            ModelKeyOutcome::Consumed
+        );
+        assert_eq!(model.selected_index, 1);
+        assert_eq!(
+            model.handle_key(&KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)),
+            ModelKeyOutcome::Consumed
+        );
+        assert_eq!(model.input, "/switch session-2");
+        assert_eq!(model.cursor, model.input.chars().count());
+    }
+
+    #[test]
+    fn escape_dismisses_completion_and_history_restores_the_draft() {
+        let config = CliConfig::default();
+        let mut model = TuiModel::new(&config);
+        let history = vec!["oldest".to_string(), "newest".to_string()];
+        apply_test_view(&mut model, &config, &[], &history);
+        model.input = "/he".to_string();
+        model.cursor = model.input.chars().count();
+
+        assert_eq!(
+            model.handle_key(&KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+            ModelKeyOutcome::Consumed
+        );
+        assert!(model.popup_dismissed);
+        assert!(!render_text(&mut model).contains("/help"));
+
+        assert_eq!(
+            model.handle_key(&KeyEvent::new(KeyCode::Up, KeyModifiers::NONE)),
+            ModelKeyOutcome::Consumed
+        );
+        assert_eq!(model.input, "newest");
+        assert_eq!(model.history_index, Some(1));
+        assert_eq!(
+            model.handle_key(&KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+            ModelKeyOutcome::Consumed
+        );
+        assert_eq!(model.input, "/he", "Esc restores the unsent draft");
+        assert_eq!(model.history_index, None);
+
+        model.handle_key(&KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        assert_eq!(model.input, "newest");
+        model.handle_key(&KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        assert_eq!(model.input, "oldest");
+        model.handle_key(&KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(model.input, "newest");
+        model.handle_key(&KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(model.input, "/he", "Down past newest restores the draft");
+        assert_eq!(model.history_index, None);
+        assert_eq!(model.cursor, model.input.chars().count());
+    }
+
+    #[test]
+    fn configured_up_down_and_tab_bindings_precede_navigation_and_completion() {
+        let mut config = CliConfig::default();
+        config.keybindings.scroll_up = "up".to_string();
+        config.keybindings.scroll_down = "down".to_string();
+        config.keybindings.submit = "tab".to_string();
+        let mut model = TuiModel::new(&config);
+        let history = vec!["previous".to_string()];
+        apply_test_view(&mut model, &config, &[], &history);
+        let transcript = (0..40)
+            .map(|index| format!("line-{index}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        model.push(OutputKind::Content, &transcript, false);
+        render_buffer(&mut model);
+        model.input = "/s".to_string();
+        model.cursor = model.input.chars().count();
+        let popup = model.completion_popup().expect("custom-binding popup");
+        assert!(!popup.hint.contains("Tab complete"));
+        assert!(!popup.hint.contains("Up/Down select"));
+
+        assert_eq!(
+            model.handle_key(&KeyEvent::new(KeyCode::Up, KeyModifiers::NONE)),
+            ModelKeyOutcome::Consumed
+        );
+        assert_eq!(model.scroll, SCROLL_STEP);
+        assert_eq!(model.history_index, None);
+        assert_eq!(model.selected_index, 0);
+        assert_eq!(
+            model.handle_key(&KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)),
+            ModelKeyOutcome::Consumed
+        );
+        assert_eq!(model.scroll, 0);
+        assert_eq!(model.history_index, None);
+        assert_eq!(
+            model.handle_key(&KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)),
+            ModelKeyOutcome::Input(InputEvent::Line("/s".to_string()))
+        );
+        assert_eq!(model.input, "");
+    }
+
+    #[test]
+    fn popup_renders_on_narrow_and_short_terminals() {
+        for (width, height) in [(20, 4), (80, 5)] {
+            let config = CliConfig::default();
+            let mut model = TuiModel::new(&config);
+            type_input(&mut model, "/s");
+            let buffer = render_buffer_at(&mut model, width, height);
+            assert_eq!(buffer.area.width, width);
+            assert_eq!(buffer.area.height, height);
+        }
+    }
+
+    #[test]
+    fn mouse_scroll_obeys_default_and_hot_reloaded_config() {
+        let config = CliConfig::default();
+        assert!(!config.enable_mouse_scroll);
+        let mut model = TuiModel::new(&config);
+        let sessions = Vec::new();
+        let history = Vec::new();
+        apply_test_view(&mut model, &config, &sessions, &history);
+        let transcript = (0..40)
+            .map(|index| format!("line-{index}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        model.push(OutputKind::Content, &transcript, false);
+        render_buffer(&mut model);
+        assert!(!model.handle_mouse_scroll(true));
+        assert_eq!(model.scroll, 0);
+
+        let mut enabled = CliConfig::default();
+        enabled.enable_mouse_scroll = true;
+        apply_test_view(&mut model, &enabled, &sessions, &history);
+        render_buffer(&mut model);
+        assert!(model.mouse_scroll_enabled);
+        assert!(model.handle_mouse_scroll(true));
+        assert_eq!(model.scroll, SCROLL_STEP);
+
+        apply_test_view(&mut model, &config, &sessions, &history);
+        assert!(!model.mouse_scroll_enabled);
+        assert!(!model.handle_mouse_scroll(true));
+        assert_eq!(model.scroll, SCROLL_STEP);
+    }
+
+    #[test]
+    fn replacing_or_clearing_synced_history_restores_the_draft() {
+        let config = CliConfig::default();
+        let mut model = TuiModel::new(&config);
+        let original = vec!["oldest".to_string(), "newest".to_string()];
+        apply_test_view(&mut model, &config, &[], &original);
+        model.input = "draft".to_string();
+        model.cursor = model.input.chars().count();
+        model.history_up();
+
+        let mut switched_config = CliConfig::default();
+        switched_config.history_file = Some(std::path::PathBuf::from("alternate-history"));
+        let replacement = vec!["fresh".to_string()];
+        apply_test_view(&mut model, &switched_config, &[], &replacement);
+        assert_eq!(model.history, replacement);
+        assert_eq!(model.history_index, None);
+        assert_eq!(model.input, "draft");
+
+        model.input = "second draft".to_string();
+        model.cursor = model.input.chars().count();
+        model.history_up();
+        apply_test_view(&mut model, &switched_config, &[], &[]);
+        assert!(model.history.is_empty());
+        assert_eq!(model.history_index, None);
+        assert_eq!(model.input, "second draft");
     }
 
     // --- CLI-EXC-04: isolated real-PTY regression ---
@@ -924,6 +1886,8 @@ mod tests {
         const LEAVE: &str = "\x1b[?1049l";
         const HIDE: &str = "\x1b[?25l";
         const SHOW: &str = "\x1b[?25h";
+        const MOUSE_CAPTURE_ON: &str = "\x1b[?1000h";
+        const MOUSE_CAPTURE_OFF: &str = "\x1b[?1000l";
 
         let enters = transcript
             .match_indices(ENTER)
@@ -978,6 +1942,23 @@ mod tests {
                 "case {} cursor restoration must follow the hide\n{transcript}",
                 case + 1
             );
+            let mouse_on = segment.find(MOUSE_CAPTURE_ON).unwrap_or_else(|| {
+                panic!(
+                    "case {} must enable mouse capture after entering\n{transcript}",
+                    case + 1
+                )
+            });
+            let mouse_off = segment.find(MOUSE_CAPTURE_OFF).unwrap_or_else(|| {
+                panic!(
+                    "case {} must restore mouse capture before leaving\n{transcript}",
+                    case + 1
+                )
+            });
+            assert!(
+                mouse_on < mouse_off,
+                "case {} mouse capture must be disabled after being enabled\n{transcript}",
+                case + 1
+            );
         }
 
         let sentinel = transcript
@@ -999,7 +1980,8 @@ mod tests {
             "1",
             "PTY helper must be spawned by its parent test"
         );
-        let config = CliConfig::default();
+        let mut config = CliConfig::default();
+        config.enable_mouse_scroll = true;
 
         pty_normal_drop(&config);
         println!("RCODE_PTY_CASE:normal_drop");

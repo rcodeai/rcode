@@ -32,6 +32,7 @@ pub(crate) struct UiView<'a> {
     pub(crate) config: &'a CliConfig,
     pub(crate) config_version: u64,
     pub(crate) sessions: &'a [SessionMeta],
+    pub(crate) history: &'a [String],
     pub(crate) focused: Option<&'a SessionId>,
     pub(crate) active_turns: &'a HashMap<SessionId, TurnId>,
     pub(crate) busy: &'a HashSet<SessionId>,

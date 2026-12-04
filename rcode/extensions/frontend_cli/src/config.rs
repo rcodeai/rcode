@@ -22,6 +22,8 @@ pub struct CliConfig {
     pub history_file: Option<PathBuf>,
     /// Enables transcript syntax highlighting in TUI mode (`CLI-API-02`).
     pub enable_syntax_highlighting: bool,
+    /// Enables mouse-wheel scrolling in TUI mode (`CLI-API-06`).
+    pub enable_mouse_scroll: bool,
     /// Renders subagent spawn/completion notices for the focused session.
     pub show_subagent_tree: bool,
     /// Renders tool start/completion notices and raw tool output chunks.
@@ -37,6 +39,7 @@ impl Default for CliConfig {
             prompt: "rcode> ".to_string(),
             history_file: None,
             enable_syntax_highlighting: false,
+            enable_mouse_scroll: false,
             show_subagent_tree: true,
             show_tool_output: true,
             #[cfg(feature = "tui")]
@@ -81,8 +84,8 @@ impl Default for TuiKeybindings {
             submit: "enter".to_string(),
             cancel_turn: "ctrl+c".to_string(),
             next_session: "ctrl+n".to_string(),
-            scroll_up: "up".to_string(),
-            scroll_down: "down".to_string(),
+            scroll_up: "pageup".to_string(),
+            scroll_down: "pagedown".to_string(),
             quit: "ctrl+q".to_string(),
         }
     }

@@ -207,8 +207,8 @@ mod tests {
         assert_eq!(defaults.submit, "enter");
         assert_eq!(defaults.cancel_turn, "ctrl+c");
         assert_eq!(defaults.next_session, "ctrl+n");
-        assert_eq!(defaults.scroll_up, "up");
-        assert_eq!(defaults.scroll_down, "down");
+        assert_eq!(defaults.scroll_up, "pageup");
+        assert_eq!(defaults.scroll_down, "pagedown");
         assert_eq!(defaults.quit, "ctrl+q");
     }
 
@@ -232,11 +232,11 @@ mod tests {
             Some(KeyAction::Quit)
         );
         assert_eq!(
-            bindings.action(&KeyEvent::new(KeyCode::Up, KeyModifiers::NONE)),
+            bindings.action(&KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE)),
             Some(KeyAction::ScrollUp)
         );
         assert_eq!(
-            bindings.action(&KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)),
+            bindings.action(&KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE)),
             Some(KeyAction::ScrollDown)
         );
         assert_eq!(

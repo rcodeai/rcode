@@ -76,21 +76,30 @@ The default bindings are:
 | `Enter` | Submit the current input. |
 | `Ctrl+C` | Interrupt the focused session's active turn; when idle, use the graceful interrupt path. |
 | `Ctrl+N` | Focus the next known session. |
-| `Up` / `Down` | Scroll the transcript up or down. |
-| `Ctrl+Q` | Request a graceful exit. |
+| `Up` / `Down` | Navigate input history; while the completion popup is open, move through candidates. |
+| `PageUp` / `PageDown` | Scroll the transcript up or down. |
 
 For a TUI-enabled build, customize these bindings in `~/.rcode/config.toml` (or the explicitly selected file) under `[frontend_cli.keybindings]`:
 
 ```toml
+[frontend_cli]
+enable_mouse_scroll = true
+
 [frontend_cli.keybindings]
 submit = "enter"
 cancel_turn = "ctrl+c"
 next_session = "ctrl+n"
-scroll_up = "up"
-scroll_down = "down"
+scroll_up = "pageup"
+scroll_down = "pagedown"
 quit = "ctrl+q"
 ```
 
 Key chords support single characters, `f1` through `f12`, arrow keys (`up`, `down`, `left`, `right`), and named keys such as `enter`, `esc`, `tab`, `backspace`, `delete`, `insert`, `home`, `end`, `pageup`, `pagedown`, and `space`. Add `ctrl`, `alt`, or `shift` modifiers with `+`, for example `ctrl+s` or `alt+left`. The aliases `control`, `option`, and `opt` are also accepted for modifiers. Every action must use a different key chord; duplicate bindings are rejected.
 
 The TUI keybindings are available only when the binary is built with `--features tui`. See the [presets overview](/presets/) and [lifecycle guide](/guide/lifecycle) for shared preset behavior.
+
+### Prompt completion and history
+
+The TUI provides floating slash-command completions and usage hints above the prompt. Type `/` to browse commands, then press `Tab` to complete the selected candidate; after `/switch ` or `/close `, `Tab` can complete a known session ID. While the popup is open, `Up` / `Down` selects candidates and `Esc` dismisses it. With the popup closed, `Up` / `Down` navigates input history and restores an unsent draft when moving past the newest entry.
+
+Mouse-wheel transcript scrolling is optional and disabled by default. Set `enable_mouse_scroll = true` in `[frontend_cli]` to enable it; the setting hot-reloads.

@@ -355,6 +355,7 @@ impl Ui {
             config: &state.config,
             config_version: self.config_version,
             sessions: &state.sessions,
+            history: state.history.entries(),
             focused: state.focused.as_ref(),
             active_turns: &state.active_turns,
             busy: &state.busy,
