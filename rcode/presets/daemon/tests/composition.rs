@@ -410,18 +410,39 @@ mod unix {
         for directory in [&home, &tmpdir, &other_home, &other_tmpdir] {
             std::fs::create_dir_all(directory).expect("create isolated child directory");
         }
-        assert!(!tmpdir.join("rcode.toml").exists());
+        let default_config = home.join(".rcode").join("config.toml");
+        assert!(
+            !default_config.exists(),
+            "default config should be missing before daemon startup"
+        );
 
         let mut first = StdioDaemon::spawn(&home, &tmpdir, None, &[]).await;
         let health = first
             .request(br#"{"jsonrpc":"2.0","id":1,"method":"health","params":{}}"#, 1)
             .await;
         assert_eq!(health["result"]["status"].as_str(), Some("ok"));
+        let starter = std::fs::read_to_string(&default_config).expect("read default config starter");
+        assert!(
+            !starter.trim().is_empty()
+                && starter.lines().all(|line| {
+                    let line = line.trim();
+                    line.is_empty() || line.starts_with('#')
+                }),
+            "default config starter must be comment-only: {starter}"
+        );
         let session_id = create_session(&mut first, 2, "default store").await;
         let meta_path = home.join(".rcode").join("sessions").join(&session_id).join("data").join("meta.json");
         let meta: Value = serde_json::from_slice(&std::fs::read(&meta_path).expect("read JSONL session metadata"))
             .expect("parse JSONL session metadata");
         assert_eq!(meta["session_id"].as_str(), Some(session_id.as_str()));
+        append_config(
+            &default_config,
+            "\n[session_store]\nfsync_on_append = true\n",
+        );
+        let reload = first
+            .request(br#"{"jsonrpc":"2.0","id":3,"method":"config.reload","params":{}}"#, 3)
+            .await;
+        assert_eq!(reload["result"]["status"].as_str(), Some("Unchanged"), "{reload}");
 
         let contender = daemon_command(&home, &tmpdir, None, &[])
             .spawn()
@@ -448,11 +469,11 @@ mod unix {
         assert!(generation_path(&other_home, "00000000000000000001").is_dir());
 
         let health = first
-            .request(br#"{"jsonrpc":"2.0","id":3,"method":"health","params":{}}"#, 3)
+            .request(br#"{"jsonrpc":"2.0","id":4,"method":"health","params":{}}"#, 4)
             .await;
         assert_eq!(health["result"]["status"].as_str(), Some("ok"));
         let first_stdout = first.terminate("-TERM").await;
-        assert_response_ids(&first_stdout, &[1, 2, 3]);
+        assert_response_ids(&first_stdout, &[1, 2, 3, 4]);
         assert!(generation_path(&home, "00000000000000000001").is_dir());
     }
 

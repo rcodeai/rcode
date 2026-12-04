@@ -3880,8 +3880,8 @@ async fn dmn_acc_12_real_composition_drain_window_helper() {
         "the controlled child must not inherit RCODE__ environment overrides"
     );
     assert!(
-        !std::path::Path::new("rcode.toml").exists(),
-        "the child cwd must be a private directory without a default config file"
+        std::env::var_os("HOME").is_none() && std::env::var_os("USERPROFILE").is_none(),
+        "the controlled child must not inherit the tester's home directory"
     );
 
     let provider = Arc::new(MockTextProvider::default());

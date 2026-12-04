@@ -9,6 +9,8 @@ An LLM provider is the connector that sends a model request to an API. Each conf
 
 Having `OPENAI_API_KEY` in the process environment does **not** automatically register an OpenAI provider. Add an entry under `llm_providers.providers`, then set `agent_runtime.default_provider` to that entry's ID. See [Agent runtime](/configuration/agent-runtime) for the full-table rule and provider selection.
 
+For `rcode-chatbot` and `rcode-daemon`, add provider entries to the default `~/.rcode/config.toml` (`$HOME/.rcode/config.toml` on Unix; `%USERPROFILE%\.rcode\config.toml` on Windows). If this file is missing and no higher-priority selector is set, startup creates parent directories and a comment-only starter. If home lookup or creation fails, startup warns and continues without a config file using preset/built-in defaults. `RCODE_CONFIG` is the highest-priority selector and overrides the default; an explicitly selected missing file fails startup rather than being created. See the [configuration overview](/configuration/) for the complete path-selector order.
+
 ## Provider fields
 
 `[llm_providers]` is a partial table. If `providers` is omitted or empty, this extension registers no providers; it does not create an implicit OpenAI or Anthropic entry.
@@ -29,7 +31,7 @@ A provider entry with `kind = "openai_compat"` must specify its own `base_url`; 
 
 The runtime looks up `agent_runtime.default_provider` as a provider **ID** in the registered provider set. The `kind` value chooses how that entry speaks to the service; it does not set the runtime's provider ID. If you name an entry `local-ollama`, set `default_provider = "local-ollama"` in the complete `[agent_runtime]` table.
 
-`api_key_env` is a reference to an environment-variable name, not a place to paste a key. The environment variable must be available to the rcode process. Keep key values in the environment or a secret manager, not in `rcode.toml`.
+`api_key_env` is a reference to an environment-variable name, not a place to paste a key. The environment variable must be available to the rcode process. Keep key values in the environment or a secret manager, not in `~/.rcode/config.toml` or another committed configuration file.
 
 The provider timeout and retry fields are fallbacks. During normal agent turns, `agent_runtime` sends `request_timeout_ms` and `max_retries` as explicit per-request values, so those settings normally take precedence over `default_timeout_ms` and `default_max_retries`. Provider defaults remain useful to other callers that leave the corresponding request field unset. See [Agent runtime](/configuration/agent-runtime) for the turn-level settings.
 

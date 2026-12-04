@@ -14,7 +14,7 @@
         <div class="rcode-preset-meta">
           <span class="rcode-preset-chip">CLI / --features tui</span>
           <span class="rcode-preset-chip">JSONL</span>
-          <span class="rcode-preset-chip">rcode.toml</span>
+          <span class="rcode-preset-chip">~/.rcode/config.toml</span>
         </div>
         <div class="rcode-preset-link" style="margin-top: 12px;">Read Chatbot guide →</div>
       </div>
@@ -34,7 +34,7 @@
         <div class="rcode-preset-meta">
           <span class="rcode-preset-chip">JSON-RPC 2.0</span>
           <span class="rcode-preset-chip">Schedules</span>
-          <span class="rcode-preset-chip">rcode.toml</span>
+          <span class="rcode-preset-chip">~/.rcode/config.toml</span>
         </div>
         <div class="rcode-preset-link" style="margin-top: 12px;">Read Daemon guide →</div>
       </div>

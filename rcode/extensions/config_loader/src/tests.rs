@@ -252,6 +252,11 @@ fn path_string(path: &Path) -> String {
     path.to_str().expect("UTF-8 temporary path").to_string()
 }
 
+fn default_config_path(home: &Path) -> PathBuf {
+    home.join(super::DEFAULT_CONFIG_DIR)
+        .join(super::DEFAULT_CONFIG_FILE)
+}
+
 fn test_extension(
     environment: MapEnvironment,
     signals: Option<mpsc::UnboundedReceiver<()>>,
@@ -1128,13 +1133,9 @@ async fn preset_defaults_layer_and_selected_path_are_applied() {
 
 #[tokio::test]
 async fn no_selected_file_omits_the_path_value() {
-    let directory = TempDir::new().expect("unique temporary directory");
-    let nonexistent = directory.path().join("missing.toml");
-    let harness = init_harness_full(
+    let harness = init_harness(
         MapEnvironment::new(),
         json!({ "config_loader": { "watch_enabled": false, "debounce_ms": 20 } }),
-        None,
-        Some(nonexistent),
         false,
     )
     .await;
@@ -1154,6 +1155,179 @@ async fn no_selected_file_omits_the_path_value() {
             .raw_section("config_loader")
             .and_then(Value::as_object)
             .is_some_and(|section| !section.contains_key("path"))
+    );
+}
+
+#[tokio::test]
+async fn missing_default_is_created_with_comments_and_watched() {
+    let directory = TempDir::new().expect("unique temporary directory");
+    let home = directory.path().join("home");
+    let config_path = default_config_path(&home);
+    let defaults = json!({
+        "demo": { "value": "from-defaults", "retained": true },
+        "config_loader": { "watch_enabled": true, "debounce_ms": 20 }
+    });
+    let harness = init_harness_with_defaults(
+        MapEnvironment::new().with(super::HOME_ENV, path_string(&home)),
+        json!({}),
+        defaults,
+        false,
+    )
+    .await;
+
+    let contents = std::fs::read_to_string(&config_path).expect("default config is created");
+    assert_eq!(contents, super::DEFAULT_CONFIG_TEMPLATE);
+    assert!(contents
+        .lines()
+        .all(|line| line.trim().is_empty() || line.trim_start().starts_with('#')));
+    assert!(
+        merge::parse_toml_document(&contents)
+            .expect("comment-only default template parses as TOML")
+            .is_empty()
+    );
+    let loader: ConfigLoaderConfig = harness
+        .scope
+        .config()
+        .section("config_loader")
+        .expect("deserialize loader settings")
+        .expect("loader settings present");
+    assert_eq!(loader.path.as_deref(), Some(config_path.as_path()));
+    assert!(loader.watch_enabled);
+    assert_eq!(active_path(&harness).as_deref(), Some(config_path.as_path()));
+    assert_eq!(demo_value(&harness).as_deref(), Some("from-defaults"));
+
+    let mut reloaded = harness
+        .scope
+        .event_bus()
+        .subscribe_observer(&TOPIC_CONFIG_RELOADED, ScopeFilter::All)
+        .expect("subscribe config.reloaded");
+    let task = start_run(&harness).await;
+    assert!(has_watcher(&harness), "the generated default file is watched");
+    write_file(&config_path, "[demo]\nvalue = \"from-file\"\n");
+    let (watched_version, _) = wait_for_demo_value(&harness, &mut reloaded, "from-file").await;
+    assert!(watched_version > 1);
+    let snapshot = harness.scope.config();
+    let demo = snapshot
+        .document()
+        .get("demo")
+        .and_then(Value::as_object)
+        .expect("merged demo section");
+    assert_eq!(demo.get("retained"), Some(&json!(true)));
+    stop_run(&harness, task).await;
+}
+
+#[tokio::test]
+async fn existing_default_file_is_not_overwritten() {
+    let directory = TempDir::new().expect("unique temporary directory");
+    let home = directory.path().join("home");
+    let config_path = default_config_path(&home);
+    std::fs::create_dir_all(config_path.parent().expect("default config parent"))
+        .expect("create default config parent");
+    let original = "# existing user configuration\n[demo]\nfile_only = true\n";
+    write_file(&config_path, original);
+    let defaults = json!({
+        "demo": { "value": "from-defaults", "retained": true },
+        "config_loader": { "watch_enabled": false, "debounce_ms": 20 }
+    });
+
+    let harness = init_harness_with_defaults(
+        MapEnvironment::new().with(super::HOME_ENV, path_string(&home)),
+        json!({}),
+        defaults,
+        false,
+    )
+    .await;
+
+    assert_eq!(
+        std::fs::read_to_string(&config_path).expect("read existing file"),
+        original
+    );
+    assert_eq!(active_path(&harness).as_deref(), Some(config_path.as_path()));
+    assert_eq!(demo_value(&harness).as_deref(), Some("from-defaults"));
+    let snapshot = harness.scope.config();
+    let demo = snapshot
+        .document()
+        .get("demo")
+        .and_then(Value::as_object)
+        .expect("merged demo section");
+    assert_eq!(demo.get("retained"), Some(&json!(true)));
+    assert_eq!(demo.get("file_only"), Some(&json!(true)));
+}
+
+#[tokio::test]
+async fn default_creation_failure_leaves_path_unselected() {
+    let directory = TempDir::new().expect("unique temporary directory");
+    let home = directory.path().join("home-file");
+    write_file(&home, "not a directory");
+    let config_path = default_config_path(&home);
+    let harness = init_harness(
+        MapEnvironment::new().with(super::HOME_ENV, path_string(&home)),
+        json!({ "config_loader": { "watch_enabled": false, "debounce_ms": 20 } }),
+        false,
+    )
+    .await;
+
+    let loader: ConfigLoaderConfig = harness
+        .scope
+        .config()
+        .section("config_loader")
+        .expect("deserialize loader settings")
+        .expect("loader settings present");
+    assert!(loader.path.is_none());
+    assert!(active_path(&harness).is_none());
+    assert!(!config_path.exists());
+    assert!(harness
+        .scope
+        .config()
+        .raw_section("config_loader")
+        .and_then(Value::as_object)
+        .is_some_and(|section| !section.contains_key("path")));
+}
+
+#[tokio::test]
+async fn missing_explicit_selector_fails_without_creating_files() {
+    let directory = TempDir::new().expect("unique temporary directory");
+    let home = directory.path().join("home");
+    let default_path = default_config_path(&home);
+    let explicit_path = directory.path().join("selected.toml");
+    let error = try_init(
+        MapEnvironment::new()
+            .with(super::HOME_ENV, path_string(&home))
+            .with("RCODE_CONFIG", path_string(&explicit_path)),
+        json!({ "config_loader": { "watch_enabled": false, "debounce_ms": 20 } }),
+    )
+    .await
+    .expect_err("a missing explicit configuration file fails startup");
+
+    assert!(matches!(error, CoreError::Config(_)));
+    assert!(!explicit_path.exists());
+    assert!(!default_path.exists());
+}
+
+#[tokio::test]
+async fn reload_does_not_create_a_missing_default_file() {
+    let directory = TempDir::new().expect("unique temporary directory");
+    let home = directory.path().join("home");
+    let config_path = default_config_path(&home);
+    let harness = init_harness(
+        MapEnvironment::new().with(super::HOME_ENV, path_string(&home)),
+        json!({ "config_loader": { "watch_enabled": false, "debounce_ms": 20 } }),
+        false,
+    )
+    .await;
+    assert!(config_path.exists(), "startup creates the default file");
+    tokio::fs::remove_file(&config_path)
+        .await
+        .expect("remove default file before reload");
+
+    let reloader = harness
+        .scope
+        .require_service::<dyn ConfigReloader>()
+        .expect("ConfigReloader service registered");
+    assert!(reloader.reload_now().await.is_err());
+    assert!(
+        !config_path.exists(),
+        "reload never recreates the missing default"
     );
 }
 
@@ -1893,14 +2067,11 @@ async fn selector_change_with_hot_debounce_edit_reads_active_file() {
 #[tokio::test]
 async fn raw_path_representation_changes_apply_without_pending() {
     let directory = TempDir::new().expect("unique temporary directory");
-    let nonexistent = directory.path().join("missing.toml");
     let environment = MapEnvironment::new();
     let environment_handle = environment.clone();
-    let harness = init_harness_full(
+    let harness = init_harness(
         environment,
         json!({ "config_loader": { "watch_enabled": false, "debounce_ms": 20 } }),
-        None,
-        Some(nonexistent),
         false,
     )
     .await;

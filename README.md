@@ -23,7 +23,11 @@ Read the [rcode documentation site](https://rcodeai.github.io/rcode/) for config
 
 ## Quick Start
 
-Create `rcode.toml` in `rcode/`:
+Configure the default file at `~/.rcode/config.toml` (`$HOME/.rcode/config.toml` on Unix, `%USERPROFILE%\.rcode\config.toml` on Windows).
+
+When `rcode-chatbot` or `rcode-daemon` starts without a higher-priority path selector, it creates the parent directories and a comment-only starter file if this default file is missing. Add the provider below to the file; the generated template contains no active settings. If home lookup or file creation fails, startup logs a warning and continues without a config file using preset/built-in defaults.
+
+`RCODE_CONFIG=/path/to/custom-config.toml` overrides the default and has the highest selector precedence. Other explicit selectors include `RCODE__CONFIG_LOADER__PATH` and preset-supplied `config_loader.path`; a missing explicitly selected file fails startup rather than being auto-created.
 
 ```toml
 [llm_providers.providers.openai]

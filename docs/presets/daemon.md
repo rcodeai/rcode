@@ -5,7 +5,7 @@ description: Configure and call the rcode-daemon JSON-RPC service.
 
 # `rcode-daemon`
 
-`rcode-daemon` is a headless, multi-session service. Clients send JSON-RPC 2.0 messages over newline-delimited JSON (NDJSON), using loopback TCP by default or another supported transport. The daemon binary has no command-line flags or subcommands; configure it through `rcode.toml` and environment variables. When turns use an LLM, declare a provider in `[llm_providers]`; setting an API key alone does not register one (see [LLM provider configuration](/configuration/llm-providers)).
+`rcode-daemon` is a headless, multi-session service. Clients send JSON-RPC 2.0 messages over newline-delimited JSON (NDJSON), using loopback TCP by default or another supported transport. The daemon binary has no command-line flags or subcommands; it reads the selected TOML file and environment variables. When turns use an LLM, declare a provider in `[llm_providers]`; setting an API key alone does not register one (see [LLM provider configuration](/configuration/llm-providers)).
 
 ## Build and run
 
@@ -16,7 +16,7 @@ cd rcode
 cargo run --release --manifest-path presets/daemon/Cargo.toml
 ```
 
-The default transport listens on `127.0.0.1:7878`. The configuration file is discovered from the current working directory by default; set `RCODE_CONFIG` to select another file.
+The default configuration file is `~/.rcode/config.toml` (`$HOME/.rcode/config.toml` on Unix; `%USERPROFILE%\.rcode\config.toml` on Windows). If it is missing and no explicit path selector is set, startup creates the parent directories and a comment-only starter without overwriting an existing file. If home lookup or creation fails, startup logs a warning and continues without a config file using preset/built-in defaults. `RCODE_CONFIG` is the highest-priority selector and overrides the default; a missing file selected explicitly (including via `RCODE__CONFIG_LOADER__PATH` or preset-supplied `config_loader.path`) fails startup rather than being created. See the [configuration overview](/configuration/) for the complete selector order.
 
 ## Transports
 

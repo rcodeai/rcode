@@ -25,6 +25,7 @@ use rcode_core::{
     HookOutcome, QuiescePhase, Scope, HOOK_CONFIG_VALIDATE, TOPIC_CONFIG_RELOAD_FAILED,
 };
 use serde::{Deserialize, Serialize};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -39,8 +40,24 @@ const NAMESPACE: &str = "config_loader";
 const CONFIG_PATH_ENV: &str = "RCODE_CONFIG";
 /// Fixed bootstrap configuration-file selector (`CFG-API-02`).
 const BOOTSTRAP_PATH_ENV: &str = "RCODE__CONFIG_LOADER__PATH";
-/// Default configuration file, used only when it already exists (`CFG-API-02`).
-const DEFAULT_CONFIG_FILE: &str = "rcode.toml";
+/// Default configuration directory and file (`CFG-API-02`, `CFG-ACC-10`).
+const DEFAULT_CONFIG_DIR: &str = ".rcode";
+const DEFAULT_CONFIG_FILE: &str = "config.toml";
+#[cfg(windows)]
+const HOME_ENV: &str = "USERPROFILE";
+#[cfg(not(windows))]
+const HOME_ENV: &str = "HOME";
+/// Schema-agnostic TOML template; comments leave preset defaults untouched (`CFG-EXC-01`).
+const DEFAULT_CONFIG_TEMPLATE: &str = r#"# rcode configuration
+#
+# Environment overrides use RCODE__<SECTION>__<KEY> (for example RCODE__OBSERVABILITY__LOG_FILTER=debug).
+# Hot-reloadable edits saved to this file are applied automatically while rcode is running.
+#
+# Example provider setup:
+# [llm_providers.providers.openai]
+# kind = "openai"
+# api_key_env = "OPENAI_API_KEY"
+"#;
 /// Default structured environment-override prefix (`CFG-API-02`).
 const DEFAULT_ENV_PREFIX: &str = "RCODE__";
 /// Default filesystem-event debounce (`CFG-API-04`).
@@ -328,7 +345,7 @@ impl LoaderCore {
             .map(|service| service.document().clone())
             .unwrap_or_default();
         let selected_path = self
-            .resolve_path_selectors(&preset_overrides, &preset_defaults)
+            .resolve_path_selectors(&preset_overrides, &preset_defaults, true)
             .await?;
 
         {
@@ -368,12 +385,14 @@ impl LoaderCore {
         &self,
         preset_overrides: &ConfigDocument,
         preset_defaults: &ConfigDocument,
+        create_default_if_missing: bool,
     ) -> CoreResult<Option<PathBuf>> {
         resolve_path_selectors(
             self.environment.as_ref(),
             preset_overrides,
             preset_defaults,
             self.default_file(),
+            create_default_if_missing,
         )
         .await
     }
@@ -464,6 +483,7 @@ impl LoaderCore {
             &preset_overrides,
             &preset_defaults,
             self.default_file(),
+            false,
         )
         .await
         {
@@ -508,12 +528,12 @@ impl LoaderCore {
         }
     }
 
-    fn default_file(&self) -> &Path {
+    fn default_file(&self) -> Option<&Path> {
         #[cfg(test)]
         if let Some(path) = self.default_config_file.as_deref() {
-            return path;
+            return Some(path);
         }
-        Path::new(DEFAULT_CONFIG_FILE)
+        None
     }
 
     async fn publish_failure(&self, scope: &Scope, reason: &str) {
@@ -808,12 +828,14 @@ pub fn create_extension() -> CoreResult<Arc<dyn Extension>> {
     }))
 }
 
-/// Selects the active configuration file from external selectors only (`CFG-API-02`).
+/// Selects the active configuration file from fixed external selectors, then resolves the
+/// startup or reload default (`CFG-API-02`).
 async fn resolve_path_selectors(
     environment: &dyn Environment,
     preset_overrides: &ConfigDocument,
     preset_defaults: &ConfigDocument,
-    default_file: &Path,
+    default_file: Option<&Path>,
+    create_default_if_missing: bool,
 ) -> CoreResult<Option<PathBuf>> {
     if let Some(path) = non_empty_environment_path(environment, CONFIG_PATH_ENV) {
         return Ok(Some(path));
@@ -828,16 +850,110 @@ async fn resolve_path_selectors(
         return Ok(Some(path));
     }
 
-    match tokio::fs::try_exists(default_file).await {
-        Ok(exists) if exists => Ok(Some(default_file.to_path_buf())),
-        Ok(_) => Ok(None),
+    let default_path = default_file.map(Path::to_path_buf).or_else(|| {
+        environment
+            .get(HOME_ENV)
+            .filter(|home| !home.is_empty())
+            .map(|home| {
+                PathBuf::from(home)
+                    .join(DEFAULT_CONFIG_DIR)
+                    .join(DEFAULT_CONFIG_FILE)
+            })
+    });
+    let Some(default_path) = default_path else {
+        if create_default_if_missing {
+            tracing::warn!("default configuration file unavailable: HOME (Unix) or USERPROFILE (Windows) is not set; continuing without a configuration file");
+        }
+        return Ok(None);
+    };
+
+    if create_default_if_missing {
+        Ok(ensure_default_config_file(&default_path).await)
+    } else {
+        match tokio::fs::try_exists(&default_path).await {
+            Ok(true) => Ok(Some(default_path)),
+            Ok(false) => Ok(None),
+            Err(error) => {
+                tracing::debug!(
+                    %error,
+                    path = %default_path.display(),
+                    "unable to probe the default configuration path"
+                );
+                Ok(None)
+            }
+        }
+    }
+}
+
+/// Creates a missing startup default without racing or overwriting another process (`CFG-ACC-10`).
+async fn ensure_default_config_file(path: &Path) -> Option<PathBuf> {
+    match tokio::fs::try_exists(path).await {
+        Ok(true) => return Some(path.to_path_buf()),
+        Ok(false) => {}
         Err(error) => {
-            tracing::debug!(
+            tracing::warn!(
                 %error,
-                path = %default_file.display(),
-                "unable to probe the default configuration path"
+                path = %path.display(),
+                "unable to probe default configuration path; continuing without a configuration file"
             );
-            Ok(None)
+            return None;
+        }
+    }
+
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        if let Err(error) = tokio::fs::create_dir_all(parent).await {
+            tracing::warn!(
+                %error,
+                path = %path.display(),
+                "failed to auto-create default configuration file; continuing without a configuration file"
+            );
+            return None;
+        }
+    }
+
+    match tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .await
+    {
+        Ok(file) => {
+            let mut file = file.into_std().await;
+            let write_result = match file.write_all(DEFAULT_CONFIG_TEMPLATE.as_bytes()) {
+                Ok(()) => file.flush(),
+                Err(error) => Err(error),
+            };
+            if let Err(error) = write_result {
+                tracing::warn!(
+                    %error,
+                    path = %path.display(),
+                    "failed to auto-create default configuration file; continuing without a configuration file"
+                );
+                drop(file);
+                if let Err(cleanup_error) = tokio::fs::remove_file(path).await {
+                    tracing::warn!(
+                        %cleanup_error,
+                        path = %path.display(),
+                        "failed to remove incomplete default configuration file"
+                    );
+                }
+                return None;
+            }
+            Some(path.to_path_buf())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            Some(path.to_path_buf())
+        }
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                path = %path.display(),
+                "failed to auto-create default configuration file; continuing without a configuration file"
+            );
+            None
         }
     }
 }

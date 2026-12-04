@@ -17,7 +17,7 @@ The session-data root can be changed with `session_store.data_dir`; the checkpoi
 
 ## Startup and restore
 
-The chatbot and daemon presets load the configuration selected for the current launch, including the selected TOML file (such as `rcode.toml`, when present) and current environment overrides. Checkpoints restore runtime state, not a saved configuration, so restoring one never replaces current settings. The built-in minimal preset has no configuration loader and does not read TOML or configuration environment overrides by default.
+The chatbot and daemon presets load the selected TOML file and current environment overrides. When no explicit selector is set, the default file is `~/.rcode/config.toml` (`$HOME/.rcode/config.toml` on Unix; `%USERPROFILE%\.rcode\config.toml` on Windows). If it is missing, startup creates its parent directories and writes a comment-only starter without overwriting an existing file. If home lookup or creation fails, they log a warning and continue without a configuration file, using preset/built-in defaults. Selector precedence is `RCODE_CONFIG` (highest), `RCODE__CONFIG_LOADER__PATH`, then preset-supplied `config_loader.path`; missing files selected explicitly fail startup rather than being created. The built-in minimal preset has no configuration loader and does not read TOML or configuration environment overrides by default.
 
 Before normal work begins, rcode opens the preset's checkpoint storage and restores the latest complete checkpoint. If there is no checkpoint yet, the preset starts without restored state. Startup fails closed in these cases:
 

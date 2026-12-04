@@ -2,7 +2,7 @@
 
 `rcode-daemon` is a standalone, headless multi-session agent service. Its build script auto-discovers the configured extensions: `agent_runtime`, `session_store`, `llm_providers`, `tool_runtime`, `config_loader`, `frontend_daemon`, and `observability`. It has no CLI or TUI dependency.
 
-The daemon frontend defaults to `TcpLoopback { port: 7878 }`. Select another transport in `rcode.toml` when needed:
+The daemon frontend defaults to `TcpLoopback { port: 7878 }`. Configure another transport in `~/.rcode/config.toml` (or select a file explicitly with `RCODE_CONFIG`) when needed:
 
 ```toml
 frontend_daemon.transport = { type = "stdio_ndjson" }

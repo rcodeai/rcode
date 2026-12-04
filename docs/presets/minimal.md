@@ -7,7 +7,7 @@ description: Use rcode-minimal as a clean starting point for a custom binary.
 
 `rcode-minimal` is a bare starting point for composing a custom `rcode` binary. Its application composition is limited to `rcode-core` and the shared `rcode-checkpoint-support` backend, registered with the `minimal` checkpoint namespace. It includes no configuration loader, TOML or environment configuration layer, built-in CLI, daemon, or agent runtime.
 
-Because there is no configuration loader, this preset does not read `rcode.toml` or configuration environment variables. Checkpoint settings use the built-in defaults below; they cannot be overridden through a TOML file or environment configuration layer in the unmodified preset.
+Because there is no configuration loader, this preset does not read the default `~/.rcode/config.toml`, any other TOML file, or rcode configuration environment variables. Checkpoint settings use the built-in defaults below; they cannot be overridden through a TOML file or environment configuration layer in the unmodified preset.
 
 ## Checkpoint defaults
 

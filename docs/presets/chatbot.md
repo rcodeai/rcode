@@ -22,7 +22,7 @@ To compile with the optional TUI support:
 cargo run --release --manifest-path presets/chatbot/Cargo.toml --features tui
 ```
 
-The binary does not accept runtime flags or subcommands. It reads configuration from `rcode.toml` and environment variables; by default, the configuration file is discovered in the current working directory. Set `RCODE_CONFIG` to select another file. See [LLM provider settings](/configuration/llm-providers) and [CLI frontend settings](/configuration/frontend-cli) for the settings used by this preset.
+The binary does not accept runtime flags or subcommands. It reads the selected TOML file and structured environment variables; by default, the file is `~/.rcode/config.toml` (`$HOME/.rcode/config.toml` on Unix; `%USERPROFILE%\.rcode\config.toml` on Windows). If this default is missing and no higher-priority selector is set, startup creates its parent directories and a comment-only starter. If home lookup or creation fails, startup logs a warning and continues without a config file using preset/built-in defaults. `RCODE_CONFIG` has highest selector priority, followed by `RCODE__CONFIG_LOADER__PATH` and preset-supplied `config_loader.path`; explicit selections do not auto-create missing files and fail startup if absent. See [LLM provider settings](/configuration/llm-providers) and [CLI frontend settings](/configuration/frontend-cli) for the settings used by this preset.
 
 ### Plain CLI and TUI selection
 
@@ -30,9 +30,9 @@ Without the `tui` Cargo feature, input is read one line at a time in the plain C
 
 A normal non-empty line is sent as a prompt to the focused session. The recognized slash commands listed below are handled locally instead; an unknown slash command is reported as such rather than sent as a prompt.
 
-## Minimal `rcode.toml`
+## Minimal provider configuration
 
-Declare an LLM provider in the configuration file. Setting an API key alone does not register a provider:
+Add an LLM provider to the default file `~/.rcode/config.toml` or to the file selected by an explicit path selector. Setting an API key alone does not register a provider:
 
 ```toml
 [llm_providers.providers.openai]
@@ -79,7 +79,7 @@ The default bindings are:
 | `Up` / `Down` | Scroll the transcript up or down. |
 | `Ctrl+Q` | Request a graceful exit. |
 
-For a TUI-enabled build, customize these bindings in `rcode.toml` under `[frontend_cli.keybindings]`:
+For a TUI-enabled build, customize these bindings in `~/.rcode/config.toml` (or the explicitly selected file) under `[frontend_cli.keybindings]`:
 
 ```toml
 [frontend_cli.keybindings]
