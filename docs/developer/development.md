@@ -25,8 +25,14 @@ cargo test --manifest-path presets/chatbot/Cargo.toml --features tui
 
 ## Build release binaries
 
+`rcode-build` executes `cargo metadata --offline --locked` inside `build.rs`, which requires all lockfile entries (including `[dev-dependencies]`) to exist in Cargo's cache. On a fresh environment, fetch each preset's locked dependencies before building:
+
 ```sh
 cd rcode
+
+cargo fetch --locked --manifest-path presets/minimal/Cargo.toml
+cargo fetch --locked --manifest-path presets/daemon/Cargo.toml
+cargo fetch --locked --manifest-path presets/chatbot/Cargo.toml
 
 cargo build --release --manifest-path presets/minimal/Cargo.toml
 cargo build --release --manifest-path presets/daemon/Cargo.toml

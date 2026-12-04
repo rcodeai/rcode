@@ -48,6 +48,12 @@ jobs:
             rcode/presets/daemon -> target
             rcode/presets/minimal -> target
 
+      - name: Fetch preset dependencies
+        run: |
+          cargo fetch --manifest-path rcode/presets/minimal/Cargo.toml --locked
+          cargo fetch --manifest-path rcode/presets/daemon/Cargo.toml --locked
+          cargo fetch --manifest-path rcode/presets/chatbot/Cargo.toml --locked
+
       - name: Build minimal preset
         run: cargo build --manifest-path rcode/presets/minimal/Cargo.toml --locked ${{ matrix.profile == 'release' && '--release' || '' }}
 
@@ -56,7 +62,6 @@ jobs:
 
       - name: Build chatbot preset (default)
         run: cargo build --manifest-path rcode/presets/chatbot/Cargo.toml --locked ${{ matrix.profile == 'release' && '--release' || '' }}
-
       - name: Stage default preset binaries
         shell: bash
         run: |

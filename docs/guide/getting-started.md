@@ -10,7 +10,7 @@ description: Install the toolchain, configure an LLM provider, choose a frontend
 - **Rust toolchain:** use the `stable` channel, Rust **1.99+**, and edition `2021`, as configured in [`rcode/rust-toolchain.toml`](https://github.com/rcodeai/rcode/blob/main/rcode/rust-toolchain.toml) and [`rcode/Cargo.toml`](https://github.com/rcodeai/rcode/blob/main/rcode/Cargo.toml). Run Cargo and rustup commands from `rcode/` so rustup discovers its `rust-toolchain.toml`. For a standalone preset, pass `--manifest-path` relative to `rcode/`.
 - **LLM credentials:** when `rcode-chatbot` or `rcode-daemon` invokes an LLM, provide an API key environment variable such as `OPENAI_API_KEY` or `ANTHROPIC_API_KEY`, or configure an `openai_compat` endpoint such as a local server.
 
-> **Offline build note:** `rcode-build` runs `cargo metadata --offline --locked` during preset builds. Keep each preset's `Cargo.lock` under `rcode/presets/` up to date, and make sure dependencies are available in Cargo's cache when building completely offline.
+> **Offline build note:** `rcode-build` runs `cargo metadata --offline --locked` during preset builds, which inspects `[dev-dependencies]` as well as runtime dependencies. On a fresh Cargo cache, run `cargo fetch --locked --manifest-path <preset>/Cargo.toml` once before `cargo build` or `cargo run` so `Cargo.lock` dependencies (including dev-dependencies) are cached locally before `build.rs` runs. Keep each preset's `Cargo.lock` under `rcode/presets/` up to date when modifying dependencies.
 
 ## Configure `~/.rcode/config.toml`
 
@@ -56,6 +56,9 @@ From the repository root, run the preset commands from `rcode/`:
 
 ```sh
 cd rcode
+
+# Populate Cargo's local cache (including dev-dependencies read by rcode-build) on a fresh environment
+cargo fetch --locked --manifest-path presets/chatbot/Cargo.toml
 
 export OPENAI_API_KEY="sk-..."
 
