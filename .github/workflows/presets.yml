@@ -1,0 +1,89 @@
+name: Build Presets
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'rcode/**'
+      - '.github/workflows/presets.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'rcode/**'
+      - '.github/workflows/presets.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: presets-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    name: ${{ matrix.os }} (${{ matrix.profile }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        profile: [debug, release]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master (2026-11-15)
+        with:
+          toolchain: stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.profile }}
+          workspaces: |
+            rcode/presets/chatbot -> target
+            rcode/presets/daemon -> target
+            rcode/presets/minimal -> target
+
+      - name: Build minimal preset
+        run: cargo build --manifest-path rcode/presets/minimal/Cargo.toml --locked ${{ matrix.profile == 'release' && '--release' || '' }}
+
+      - name: Build daemon preset
+        run: cargo build --manifest-path rcode/presets/daemon/Cargo.toml --locked ${{ matrix.profile == 'release' && '--release' || '' }}
+
+      - name: Build chatbot preset (default)
+        run: cargo build --manifest-path rcode/presets/chatbot/Cargo.toml --locked ${{ matrix.profile == 'release' && '--release' || '' }}
+
+      - name: Stage default preset binaries
+        shell: bash
+        run: |
+          mkdir -p artifacts
+          ext=""
+          if [[ "${{ runner.os }}" == "Windows" ]]; then
+            ext=".exe"
+          fi
+          cp "rcode/presets/minimal/target/${{ matrix.profile }}/rcode-minimal${ext}" "artifacts/rcode-minimal${ext}"
+          cp "rcode/presets/daemon/target/${{ matrix.profile }}/rcode-daemon${ext}" "artifacts/rcode-daemon${ext}"
+          cp "rcode/presets/chatbot/target/${{ matrix.profile }}/rcode-chatbot${ext}" "artifacts/rcode-chatbot${ext}"
+
+      - name: Build chatbot preset (tui)
+        run: cargo build --manifest-path rcode/presets/chatbot/Cargo.toml --locked --features tui ${{ matrix.profile == 'release' && '--release' || '' }}
+
+      - name: Stage chatbot tui binary
+        shell: bash
+        run: |
+          ext=""
+          if [[ "${{ runner.os }}" == "Windows" ]]; then
+            ext=".exe"
+          fi
+          cp "rcode/presets/chatbot/target/${{ matrix.profile }}/rcode-chatbot${ext}" "artifacts/rcode-chatbot-tui${ext}"
+
+      - name: Upload preset artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rcode-presets-${{ matrix.os }}-${{ matrix.profile }}
+          path: artifacts/*
+          if-no-files-found: error
