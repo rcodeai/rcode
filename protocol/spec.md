@@ -13,9 +13,9 @@
 - **Domain Identifiers & Extensible DTOs (`PROTO-API-01`)**: Strongly typed IDs (`SessionId`, `AgentId`, `TurnId`), conversation messages (`Role`, `DialogMessage`, `TokenUsage`, `FinishReason`), structured JSON tool calls (`ToolCallRequest`, `ToolCallResult`), session metadata, subagent descriptors, and workspace policies — with `extra: serde_json::Map<String, Value>` extension slots on core extensible DTOs so new features persist and pass custom metadata without modifying `rcode-protocol`.
 - **Typed `StateKey<T>` Constants, `ArtifactStore`, & `AgentMailbox` (`PROTO-API-02`)**: Canonical domain state keys matching `CTR-API-03`, thread-safe `ArtifactStore` for `ContextMode::SharedWorkspace` subagents, and bounded per-agent `AgentMailbox`.
 - **Typed `EventTopic<T>`, `HookKey<P>`, & Canonical Payloads (`PROTO-API-03`)**: Canonical compile-time typed topic/hook constants and payload structs matching `CTR-EVT-02` and `CTR-HOOK-02`.
-- **Tool Contract, Registry, & `ToolExecutor` (`PROTO-API-04`)**: Structured JSON `ParameterSchema`, `ToolDefinition`, async `Tool` trait, thread-safe `ToolRegistry` (supporting narrowed view filtering for subagents), and `ToolExecutor` service trait executing tool batches directly under the caller's `&Scope`.
+- **Tool Contract, Registry, & `ToolExecutor` (`PROTO-API-04`)**: Structured JSON `ParameterSchema`, `ToolDefinition`, async `Tool` trait taking the caller-captured `&WorkspacePolicy`, thread-safe `ToolRegistry` with generic registry-lifetime name reservations and per-registration visibility (supporting narrowed view filtering for subagents and ownership-safe dynamic enable/disable), and `ToolExecutor` service trait executing tool batches directly under the caller's `&Scope`.
 - **LLM Provider Contract & Registry (`PROTO-API-05`)**: `LlmRequest`, `LlmStreamEvent`, `LlmResponse`, async `LlmProvider` trait, and thread-safe `ProviderRegistry` (supporting registration, hot upsert, and removal).
-- **Session Store, Session Controller, & Subagent Spawner Traits (`PROTO-API-06`)**: Async `SessionStore`, `SessionController`, and `SubagentSpawner` traits so storage backends, frontends, and tools/user extensions never couple to `rcode-agent-runtime` or `rcode-session-store`.
+- **Session Store, Session Lease, Session Controller, & Subagent Spawner Traits (`PROTO-API-06`)**: Async `SessionStore`, `SessionLease`, `SessionController`, and `SubagentSpawner` traits so storage backends, frontends, and tools/user extensions never couple to `rcode-agent-runtime` or `rcode-session-store`. A shared multiwriter backend exposes per-session exclusive leases through a session-bound `SessionLease` handle, distinguishes passive stored-session listings from process-local active listings, admits already-stored sessions through explicit attach, and lets spawn methods accept an optional caller-captured `WorkspacePolicy` snapshot that only ever narrows children.
 - **Read-Only Metrics Contract (`PROTO-API-07`)**: `AgentMetrics` DTO and read-only `MetricsReader` service trait so frontends and user extensions can query live observability metrics without depending on `rcode-observability`.
 
 ## Public Contract
@@ -151,6 +151,10 @@ pub struct TurnState {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspacePolicy {
+    /// Strict ancestor roots, root-first (outermost first); empty for the root policy. Shared and
+    /// immutable (`Arc<[PathBuf]>`) so inherited lookups clone cheaply. Serialized as a JSON array
+    /// and required on deserialization (no serde default).
+    pub ancestor_roots: std::sync::Arc<[std::path::PathBuf]>,
     pub workspace_root: std::path::PathBuf,
     pub default_timeout_ms: u64,
     pub max_output_bytes: usize,
@@ -159,11 +163,14 @@ pub struct WorkspacePolicy {
 }
 
 impl WorkspacePolicy {
-    /// Returns a strictly narrower policy for child scopes (caps timeout/output, intersects allowed_commands,
-    /// and rejects workspace_root escapes outside `self.workspace_root`).
+    /// Returns a strictly narrower policy for child scopes (derives the child `ancestor_roots` chain as
+    /// this policy's chain followed by this policy's own root, caps timeout/output, intersects
+    /// allowed_commands, and rejects workspace_root escapes outside `self.workspace_root`).
     pub fn narrow(&self, requested: &WorkspacePolicy) -> rcode_core::CoreResult<WorkspacePolicy>;
 }
 ```
+
+Identifier preservation and generation (`PROTO-API-01`): `SessionId`, `AgentId`, and `TurnId` are opaque string newtypes; their constructors accept any string and validate no format. Explicit identifiers supplied by a caller, event payload, or persisted metadata — including auto-create `SessionId`s and externally stored session IDs — MUST be preserved verbatim and never rewritten. Identifier minting is owned by the component that generates it: the authorized official generators (`rcode-agent-runtime`, `rcode-frontend-cli`, `rcode-frontend-daemon`) mint a random UUIDv4 with a type prefix (`session-<uuid>`, `agent-<uuid>`, or `turn-<uuid>`, in lowercase hyphenated form) instead of a process-global counter, so cooperating processes sharing one session namespace cannot collide; user extensions keep their own generated-ID policy. A session's root agent identity remains deterministic: `<session_id>.agent-0`, derived from the session ID and never independently generated; child agent and subagent turn IDs are minted as `agent-<uuid>` and `turn-<uuid>`. `rcode-protocol` neither generates identifiers nor depends on `uuid` (`PROTO-EXC-04`).
 
 - **`PROTO-API-02` (Typed `StateKey<T>` Constants, `ArtifactStore`, & `AgentMailbox`)**: Matches `CTR-API-03`.
 ```rust
@@ -199,6 +206,8 @@ pub struct AgentMailbox { /* Mutex<VecDeque<AgentMailboxMessage>> + max_capacity
 impl AgentMailbox {
     pub fn new(max_capacity: usize) -> Self;
     /// Appends a message; if full, drops the oldest unread message and returns `true` to signal overflow.
+    /// A zero-capacity inbox (`AgentMailbox::new(0)`) remains bounded and stores nothing: every incoming
+    /// message is dropped and `push` returns `true` for overflow.
     pub fn push(&self, msg: AgentMailboxMessage) -> bool;
     /// Drains all currently queued messages in FIFO order.
     pub fn drain_all(&self) -> Vec<AgentMailboxMessage>;
@@ -540,24 +549,93 @@ pub struct ToolDefinition {
 #[async_trait::async_trait]
 pub trait Tool: Send + Sync {
     fn definition(&self) -> ToolDefinition;
-    async fn execute(&self, scope: &Scope, args: serde_json::Map<String, Value>) -> CoreResult<String>;
+    /// Executes the tool. `workspace_policy` is the caller-captured effective policy snapshot for
+    /// this call, supplied explicitly by the executor; the `Scope` remains the source from which
+    /// that live policy was captured and the source for cancellation, agent context, turn state,
+    /// and services, but the snapshot itself is passed separately rather than read again here.
+    async fn execute(
+        &self,
+        scope: &Scope,
+        workspace_policy: &WorkspacePolicy,
+        args: serde_json::Map<String, Value>,
+    ) -> CoreResult<String>;
 }
 
+/// Visibility of a callable tool registration for future registry lookups.
+///
+/// Spec: PROTO-API-04, PROTO-INV-03
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolVisibility {
+    /// Returned by `get`/`list`/`definitions` and callable by future tool calls.
+    Visible,
+    /// Registered but omitted from every lookup; calls that already resolved the tool continue.
+    Hidden,
+}
+
+/// Opaque, registry-lifetime ownership handle returned by `ToolRegistry::reserve`.
+///
+/// Spec: PROTO-API-04, PROTO-INV-03
+#[derive(Debug, Clone)]
+pub struct ToolReservation { /* opaque reserved name + registry ownership token */ }
+
 #[derive(Default)]
-pub struct ToolRegistry { /* RwLock<HashMap<String, Arc<dyn Tool>>> */ }
+pub struct ToolRegistry { /* reservations + callable registrations with visibility */ }
 impl ToolRegistry {
     pub fn new() -> Self;
-    /// Rejects duplicate names with `CoreError::DuplicateService` / `CoreError::External` rather than overwriting.
+    /// Reserves `name` for exclusive lifetime ownership by the returned handle. A reservation
+    /// claims the name even when it has no callable tool. Fails (without overwriting) if `name`
+    /// is already reserved or registered.
+    pub fn reserve(&self, name: &str) -> CoreResult<ToolReservation>;
+    /// Registers an unreserved tool as visible. Fails (without overwriting) if the definition
+    /// name is already registered or reserved.
     pub fn register(&self, tool: std::sync::Arc<dyn Tool>) -> CoreResult<()>;
+    /// Registers the sole callable tool for a name reserved through `reservation`; the
+    /// definition name MUST match the reserved name. Fails for a foreign/mismatched reservation,
+    /// a name that already has a callable registration, or a definition-name mismatch.
+    pub fn register_reserved(
+        &self,
+        reservation: &ToolReservation,
+        tool: std::sync::Arc<dyn Tool>,
+        visibility: ToolVisibility,
+    ) -> CoreResult<()>;
+    /// Changes visibility for future lookups of the callable tool bound through `reservation`.
+    /// Fails for a foreign reservation or a reservation-only name (no callable registration).
+    /// Handles already returned by `get` and calls already executing are unaffected.
+    pub fn set_visibility(
+        &self,
+        reservation: &ToolReservation,
+        visibility: ToolVisibility,
+    ) -> CoreResult<()>;
+    /// Atomically applies visibility updates for multiple reserved callable registrations.
+    /// Under one registry write lock, validates every entry (registry ownership, existing
+    /// callable registration, unique names) before committing any update; if any entry is
+    /// invalid, no visibility changes are applied. A successful call is one atomic visibility
+    /// transition: concurrent `get`/`list`/`definitions` observe either the complete previous
+    /// group state or the complete new group state, never a partially applied batch.
+    /// Already-returned `Arc<dyn Tool>` handles and calls already executing are unaffected.
+    /// Duplicate names within `updates` are rejected; an empty slice is a no-op.
+    pub fn set_visibility_batch(
+        &self,
+        updates: &[(&ToolReservation, ToolVisibility)],
+    ) -> CoreResult<()>;
+    /// Whether `name` has a callable registration, regardless of visibility.
+    pub fn is_registered(&self, name: &str) -> bool;
+    /// Whether `name` is reserved, regardless of whether it has a callable registration.
+    pub fn is_reserved(&self, name: &str) -> bool;
+    /// Looks up a visible callable tool by name; hidden and reservation-only names yield `None`.
     pub fn get(&self, name: &str) -> Option<std::sync::Arc<dyn Tool>>;
+    /// Lists visible callable registration names in deterministic ascending order.
     pub fn list(&self) -> Vec<String>;
-    /// Returns tool definitions filtered by an optional allowlist (used for narrowed subagent scopes).
+    /// Returns visible tool definitions filtered by an optional allowlist (used for narrowed subagent scopes).
     pub fn definitions(&self, allowlist: Option<&[String]>) -> Vec<ToolDefinition>;
 }
 
 /// Service trait implemented by `rcode-tool-runtime` so callers execute tool batches directly
-/// under their own `&Scope` (preserving narrowed `WorkspacePolicy`, `AgentContextState`,
-/// turn `CancellationToken`, and subagent ancestry) while `tool.batch.*` remain observational events.
+/// under their own `&Scope`, which is the source of the live effective `WorkspacePolicy` capture
+/// as well as `AgentContextState`, the turn `CancellationToken`, and subagent ancestry. The
+/// executor captures the narrowed policy from that scope and passes it explicitly to
+/// `Tool::execute` as a per-call snapshot; the `Scope` does not carry that snapshot across the
+/// call boundary. `tool.batch.*` remain observational events.
 #[async_trait::async_trait]
 pub trait ToolExecutor: Send + Sync {
     async fn execute_batch(
@@ -568,6 +646,8 @@ pub trait ToolExecutor: Send + Sync {
     ) -> CoreResult<Vec<ToolCallResult>>;
 }
 ```
+
+Reservation/visibility error and ownership semantics (`PROTO-API-04`, `PROTO-INV-03`): duplicate name/reservation failures (including duplicate names within one batch) use the existing `CoreError::DuplicateService` / `CoreError::External` contract; foreign-reservation, definition-name-mismatch, and reservation-only `set_visibility`/`set_visibility_batch` failures use `CoreError::External`. No new `CoreError` variant is introduced, and failures MUST NOT overwrite, alias, or evict an existing reservation/registration. A `ToolReservation` is meaningful only to the registry that created it; dropping or cloning the handle never releases the reservation, which lives for the registry's lifetime. A reservation-only name is not a registration (`is_registered` is `false`, and `get`/`list`/`definitions` ignore it). A hidden callable registration is a registration (`is_registered` is `true`) but is invisible to `get`/`list`/`definitions` until set to `ToolVisibility::Visible`. `set_visibility` is the one-entry case of `set_visibility_batch` and follows the same validate-all-before-commit and atomicity contract. `list` and `definitions` MUST each derive their result from one registry read snapshot rather than multiple lock acquisitions, so a concurrent batch commit cannot make a single result mix pre-batch and post-batch visibility; an empty batch is a no-op.
 
 - **`PROTO-API-05` (`LlmProvider` Trait & `ProviderRegistry`)**: Allows official and user-authored LLM providers to register without coupling to `rcode-agent-runtime`.
 
@@ -582,8 +662,8 @@ pub struct LlmRequest {
     pub tools: Vec<ToolDefinition>,
     pub temperature: Option<f32>,
     pub max_tokens: Option<u32>,
-    pub timeout_ms: u64,
-    pub max_retries: u32,
+    pub timeout_ms: Option<u64>,
+    pub max_retries: Option<u32>,
     #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
     pub extra: serde_json::Map<String, Value>,
 }
@@ -630,44 +710,111 @@ impl ProviderRegistry {
 }
 ```
 
-- **`PROTO-API-06` (`SessionStore`, `SessionController`, & `SubagentSpawner` Service Traits)**:
+- **`PROTO-API-06` (`SessionStore`, `SessionLease`, `SessionController`, & `SubagentSpawner` Service Traits)**:
 
 ```rust
 // Spec: PROTO-API-06
+use std::sync::Arc;
+
 #[async_trait::async_trait]
 pub trait SessionStore: Send + Sync {
+    /// Creates a session. The implementation takes the per-session lease internally, waiting
+    /// cancellation-safely; a duplicate `SessionId` MUST fail without overwriting existing
+    /// metadata or history.
     async fn create_session(&self, meta: SessionMeta) -> rcode_core::CoreResult<()>;
+    /// Passive list of committed session metadata in the backend's namespace, sorted ascending by
+    /// `SessionId`. It reflects storage, not liveness, acquires no session lease, and for a shared
+    /// backend includes sessions created by any cooperating process. It is a non-atomic snapshot:
+    /// an entry that vanishes because another cooperating process deletes that session before its
+    /// session directory or metadata is read MUST be skipped, while any other failure — including
+    /// a non-`NotFound` one — MUST be returned as the listing error instead of being swallowed. A
+    /// backend namespace root that does not exist yet remains an empty namespace: that case still
+    /// returns `Ok` with an empty list instead of an error or a vanished entry.
     async fn list_sessions(&self) -> rcode_core::CoreResult<Vec<SessionMeta>>;
+    /// Standalone read of one session's committed metadata: acquires that session's lease
+    /// internally, waiting cancellation-safely like any other acquirer, and releases it before
+    /// returning. Callers that already hold the session's `SessionLease` MUST use lease-bound
+    /// operations instead; this method never re-enters an existing lease. A missing session
+    /// returns the store's `CoreError::External` identity error.
+    async fn load_session(&self, session_id: &SessionId) -> rcode_core::CoreResult<SessionMeta>;
+    /// Deletes a stored session and its history. The implementation takes the per-session lease
+    /// internally, waiting cancellation-safely; a nonexistent session succeeds as a no-op.
     async fn delete_session(&self, session_id: &SessionId) -> rcode_core::CoreResult<()>;
-    async fn append_message(
-        &self,
-        session_id: &SessionId,
-        agent_id: &AgentId,
-        message: DialogMessage,
-    ) -> rcode_core::CoreResult<()>;
-    async fn load_messages(
-        &self,
-        session_id: &SessionId,
-        agent_id: &AgentId,
-    ) -> rcode_core::CoreResult<Vec<DialogMessage>>;
-    /// Copies a point-in-time message snapshot from `source_agent` to `target_agent` (`ContextMode::ForkedSnapshot`).
-    async fn fork_messages(
-        &self,
-        session_id: &SessionId,
-        source_agent: &AgentId,
-        target_agent: &AgentId,
-    ) -> rcode_core::CoreResult<()>;
+    /// Acquires the exclusive per-session lease over the backend's namespace and returns a handle
+    /// bound to it. For a shared backend this waits while another holder (including another
+    /// process) owns the lease; dropping the acquisition future is cancellation-safe, and dropping
+    /// the last handle releases the lease without awaiting I/O (residual writer state is discarded,
+    /// never flushed in `Drop`).
+    async fn lease_session(&self, session_id: &SessionId) -> rcode_core::CoreResult<Arc<dyn SessionLease>>;
+}
+
+/// Exclusive, session-scoped lease over the backend's namespace (shared across cooperating
+/// processes for a shared backend). All message access for the session happens through this
+/// handle; the lease is held for exactly one turn (or one standalone operation) and never across
+/// an idle gap.
+#[async_trait::async_trait]
+pub trait SessionLease: Send + Sync {
+    /// The single session bound to this lease.
+    fn session_id(&self) -> &SessionId;
+    async fn append_message(&self, agent_id: &AgentId, message: DialogMessage) -> rcode_core::CoreResult<()>;
+    /// A missing agent within the leased session yields an empty history.
+    async fn load_messages(&self, agent_id: &AgentId) -> rcode_core::CoreResult<Vec<DialogMessage>>;
+    /// Copies a point-in-time message snapshot from `source_agent` to `target_agent`
+    /// (`ContextMode::ForkedSnapshot`); a missing `source_agent` yields an empty target snapshot.
+    async fn fork_messages(&self, source_agent: &AgentId, target_agent: &AgentId) -> rcode_core::CoreResult<()>;
+    /// Explicitly ends the lease: flushes and releases the exclusive lease, discards any cached
+    /// writer state for the session, and returns cleanup errors. Idempotent; a second call returns
+    /// `Ok(())`. Dropping the last handle releases the lease synchronously without an asynchronous
+    /// flush and cannot surface errors; it discards residual writer state, so `Drop` MUST NOT be
+    /// used as a durability or error-reporting substitute for `release`.
+    async fn release(&self) -> rcode_core::CoreResult<()>;
 }
 
 #[async_trait::async_trait]
 pub trait SessionController: Send + Sync {
+    /// Creates a new live session. When the implementation mints the `SessionId`, it uses the
+    /// UUIDv4 `session-<uuid>` form (`PROTO-API-01`).
     async fn create_session(
         &self,
         title: Option<String>,
         tags: Vec<String>,
         metadata: std::collections::BTreeMap<String, String>,
     ) -> rcode_core::CoreResult<SessionMeta>;
+    /// Companion to `create_session`: creates the same live session with identical parameters and
+    /// semantics, and returns the ID of the `session.created` publication that this call performed
+    /// for the returned session, when the implementation can attest it. `Some(id)` MUST be exactly
+    /// the `Ok` value returned by the `EventBus::publish` invocation that published that event on
+    /// the controller's `EventBus`; it MUST NOT be a predicted, derived, reordered, or fabricated
+    /// value, and this method publishes at most one `session.created` for the new session. An
+    /// `Err` result carries no receipt: a failed create or failed publication is reported as the
+    /// error `create_session` would report, never as `Ok` with a guessed or partial value. `None`
+    /// means no attested publication ID: the default implementation delegates to
+    /// `create_session` and always returns `None`, and `None` does not assert that no event was
+    /// published. A caller MUST NOT substitute an observed envelope ID, a counter guess, or any
+    /// other value for `None`, and MUST attribute the creator event by this receipt rather than by
+    /// matching `SessionId` alone. Event IDs are bus-local, so a receipt is comparable only with
+    /// `EventEnvelope::id` values observed from the same `EventBus` instance and MUST NOT be
+    /// compared across distinct buses, processes, or restarts.
+    async fn create_session_with_receipt(
+        &self,
+        title: Option<String>,
+        tags: Vec<String>,
+        metadata: std::collections::BTreeMap<String, String>,
+    ) -> rcode_core::CoreResult<(SessionMeta, Option<u64>)> {
+        let meta = self.create_session(title, tags, metadata).await?;
+        Ok((meta, None))
+    }
+    /// Sessions live in this process only, sorted ascending by `SessionId`; sessions visible only
+    /// through a shared `SessionStore` are absent until `attach_session`.
     async fn list_active_sessions(&self) -> rcode_core::CoreResult<Vec<SessionMeta>>;
+    /// Admits an already-stored session into this process's live set. Its committed-metadata read
+    /// is the lease-bound standalone `SessionStore::load_session` (waiting cancellation-safely like
+    /// any other acquirer); registration is atomic so concurrent attaches still yield one handle.
+    /// It does not call `create_session`, overwrite stored metadata/history, or publish
+    /// `session.created`, and it does not hold a session lease across handle construction.
+    /// Idempotent for an already-live session; a missing stored session propagates the store's
+    /// identity error.
+    async fn attach_session(&self, session_id: &SessionId) -> rcode_core::CoreResult<SessionMeta>;
     async fn close_session(&self, session_id: &SessionId, reason: String) -> rcode_core::CoreResult<()>;
     /// Cancels only the active turn (or specific `turn_id`) within `session_id`, leaving the session alive.
     async fn cancel_turn(
@@ -704,16 +851,47 @@ pub struct SubagentResult {
 #[async_trait::async_trait]
 pub trait SubagentSpawner: Send + Sync {
     /// Forks and runs a single subagent under `parent_scope`, awaiting its result.
-    async fn run_subagent(&self, parent_scope: &Scope, spec: SubagentSpec) -> rcode_core::CoreResult<SubagentResult>;
+    ///
+    /// `captured_policy` is the caller's captured parent `WorkspacePolicy` snapshot, when one was
+    /// supplied. `Some` is the input to the normal monotonic child narrowing
+    /// (`WorkspacePolicy::narrow`, `PROTO-INV-02`), which can only narrow. `None` means no explicit
+    /// snapshot was supplied; it preserves the existing fallback: when `parent_scope` carries an
+    /// inherited `keys::WORKSPACE_POLICY`, the child policy is derived from that inherited value by
+    /// the same monotonic narrowing, and when `parent_scope` carries none, the child simply has no
+    /// workspace policy. `None` never causes a policy to be invented, and it never widens.
+    /// `parent_scope` remains the source for cancellation, agent context, turn state, services, the
+    /// session lease, and the live effective policy used by the fallback.
+    async fn run_subagent(
+        &self,
+        parent_scope: &Scope,
+        captured_policy: Option<&WorkspacePolicy>,
+        spec: SubagentSpec,
+    ) -> rcode_core::CoreResult<SubagentResult>;
     /// Forks and runs multiple subagents concurrently under `parent_scope` (subject to concurrency quotas),
-    /// returning results in input order.
+    /// returning results in input order. `captured_policy` carries the same `Some`/`None` semantics
+    /// as `run_subagent`: `Some` feeds monotonic child narrowing for every spawned child, while
+    /// `None` keeps the existing `parent_scope` inheritance fallback (derive from the inherited
+    /// policy when present, no child policy when absent) without inventing a policy.
     async fn run_subagents_parallel(
         &self,
         parent_scope: &Scope,
+        captured_policy: Option<&WorkspacePolicy>,
         specs: Vec<SubagentSpec>,
     ) -> rcode_core::CoreResult<Vec<SubagentResult>>;
 }
 ```
+
+Session-store error semantics (`PROTO-API-06`): a duplicate `create_session` MUST fail without overwriting existing metadata or history; `delete_session` for a nonexistent session MUST return `Ok(())`; any other operation addressing a missing session — including `load_session` and `lease_session` — MUST return the existing `CoreError::External` variant populated with the store implementation's extension identity (for `rcode-session-store`, `extension: "session_store"`) — no new `CoreError` variant is introduced (`CTR-ERR-01`). A missing agent is not a session error: `SessionLease::load_messages` returns an empty history, and `SessionLease::fork_messages` from a missing source agent creates an empty target snapshot. An operation attempted through an already-released lease MUST fail with the same identity-populated `CoreError::External` and MUST NOT write, reuse a cached writer, or resurrect the lease; `SessionLease::release` itself is the exception and remains idempotently successful.
+
+Create receipts (`PROTO-API-06`): `SessionController::create_session_with_receipt` is additive — `create_session` stays callable with unchanged semantics. The receipt is the exact `EventBus::publish` ID for the single `session.created` event published by that create call for the returned session on the controller's bus, or `None` when the implementation cannot attest it (the default trait method delegates and returns `None`). Implementations and callers MUST NOT fabricate, predict, or reconstruct a receipt from envelope order, `SessionId` equality, or an event counter; a caller that receives `None` MUST fall back to unattributed behavior rather than claim an observed event. Because `EventBus` event IDs are bus-local monotonic values, a receipt is meaningful only against the same `EventBus` instance and MUST NOT cross a process boundary or a restart. A receipt attests publication only; it does not guarantee that any particular observer received the event, since observer lag and bounded loss still apply (`CTR-EVT-01`). A controller that publishes `session.created` SHOULD override the companion method and return `Some(actual_id)`.
+
+Listings and standalone reads (`PROTO-API-06`): `SessionStore::list_sessions` is the passive metadata read: it acquires no session lease and may observe storage concurrently with in-flight creates/deletes; it is sorted ascending by `SessionId` and, for a shared backend, shows sessions created by every cooperating process regardless of local liveness. The listing is deliberately non-atomic: it acquires no lease and holds no global lock, so an entry enumerated and then deleted by another cooperating process before its session directory or metadata is read MUST be treated as vanished and skipped — that vanished entry's `NotFound` MUST NOT fail the listing, and the remaining valid entries MUST still be returned in the required sort order. Only that pre-read disappearance is skippable: every other failure while listing — a permission error, malformed metadata, corruption, any other I/O error, or a `NotFound` that does not belong to the vanished entry itself — MUST propagate as the `list_sessions` error and MUST NOT be silently discarded as if the entry had been deleted. An absent backend namespace root is the initial empty namespace, not a vanished entry: the listing MUST succeed with an empty list and MUST NOT turn a missing root into an error. `SessionStore::load_session` is a standalone same-session read: it acquires that session's lease internally (waiting cancellation-safely like any other acquirer), reads the committed metadata under the lease, and releases the lease before returning. `SessionController::list_active_sessions` is process-local: it returns only sessions with a live handle and worker in this runtime (sorted ascending), excludes stored-only sessions, and is never a cluster-wide view. `attach_session` is the only transition from passive to active; it is idempotent and MUST NOT manufacture a `session.created` event or call `create_session`. `EventBus` notifications do not cross process boundaries: another process observes shared sessions through `SessionStore::list_sessions`/`load_session`, never by receiving this process's `session.*` events. The lease is a cooperative exclusion mechanism among trusted local processes, not a security sandbox; a process-local backend MAY satisfy `lease_session` with a process-local exclusive handle that never blocks on other processes.
+
+Shared-session lease propagation (`PROTO-API-06`, `PROTO-INV-04`): turn execution acquires exactly one `SessionLease` for its session before any store access and passes that same handle explicitly to every nested agent/subagent operation; nested work MUST NOT call `lease_session` again for the same session and MUST NOT release the turn's handle, which the turn releases on every exit path, including cancellation and failure. A second acquisition — from the same process or another — waits for the current holder; no process-global registry, thread-local flag, or implicit reentry may exempt an operation from the lease. Nested work receives the actual handle explicitly (typed turn/session scope state is acceptable carriage), never a boolean "already leased" marker. Acquisition waits, including those inside `create_session`/`delete_session`/`load_session`, are cancellation-safe: they do not block the async executor, no detached blocking waiter may remain after the future is dropped, and a dropped acquisition never releases a lease it does not own. Cached writers are lease-scoped: no writer state may survive a lease gap or be reused after release, and a later acquisition MUST discard rather than reuse a writer left from an earlier lease. `SessionLease::release` explicitly flushes and discards cached writers, releases the exclusive lease, surfaces cleanup errors, and is idempotent. Dropping the last handle MUST release the underlying lease synchronously without performing an asynchronous flush and without error reporting; it discards residual writer state rather than flushing it, and MUST NOT be treated as a durability or error-reporting path. Message reads and writes for a session happen only through its lease handle; `create_session`, `delete_session`, and `load_session` acquire the lease internally, while `list_sessions` is the only passive lease-free store read.
+
+Checkpoint fail-closed (`PROTO-API-06`): for a shared backend, checkpoint verification of a session MUST run under that session's lease and MUST fail closed when stored state changed after the checkpoint was taken; it MUST NOT overwrite newer shared state. That verification is point-in-time while the lease is held: the lease is released before the remaining restore preparation and apply, so subsequent shared-writer drift is expressly accepted and is neither revalidated nor overwritten by restore. The checkpoint participant contract itself is owned by `rcode-session-store` and the checkpoint subsystem, not by `rcode-protocol`.
+
+Attach (`PROTO-API-06`): `SessionController::attach_session` is a standalone operation whose committed-metadata read is `SessionStore::load_session` — the lease-bound standalone read that waits cancellation-safely like any other acquirer — so attach never performs a passive metadata read and never re-enters the lease. For a session not already live in this process it reads the committed metadata via `load_session`, builds the live handle without calling `create_session`, and registers it atomically; it does not hold or acquire a `SessionLease` across handle construction, leaves stored metadata and history untouched, and emits no `session.created`. An already-live session is a no-op returning its metadata without calling the store. Two simultaneous attach calls for one ID MUST yield one live handle and both return the stored metadata; a missing stored session surfaces the store's identity error. Attach is explicit: submitting a turn for a stored-but-unattached session keeps the existing unknown-session/auto-create behavior, and this contract prescribes no frontend command.
 
 - **`PROTO-API-07` (`AgentMetrics` & Read-Only `MetricsReader` Service Trait)**: Enables frontends and user extensions to read live observability snapshots via root `Services` without depending on `rcode-observability` (`CTR-API-02`, `ARCH-INV-02`).
 
@@ -740,7 +918,9 @@ pub trait MetricsReader: Send + Sync {
 ### Invariants
 
 - **`PROTO-INV-01` (Pure Contract Layer)**: `rcode-protocol` contains only DTOs, typed key/topic/hook constants, pure validation/narrowing helpers (`WorkspacePolicy::narrow`), and thin thread-safe registries/traits with zero I/O or async runtime spawning.
-- **`PROTO-INV-02` (Monotonic Permission Narrowing)**: `WorkspacePolicy::narrow` MUST reject any child `workspace_root` outside parent `workspace_root`, take `min()` of `default_timeout_ms` and `max_output_bytes`, and compute the intersection of `allowed_commands`.
+- **`PROTO-INV-02` (Monotonic Permission Narrowing)**: `WorkspacePolicy::narrow` MUST stay purely lexical with zero filesystem I/O, reject any child `workspace_root` outside parent `workspace_root`, take `min()` of `default_timeout_ms` and `max_output_bytes`, and compute the intersection of `allowed_commands`. The returned `ancestor_roots` MUST be derived solely from the parent as the parent's existing chain followed by the parent's own root (lexically normalized; an empty or `.` root is appended as explicit `.`, never dropped), yielding a root-first chain containing every strict ancestor. `requested.ancestor_roots` MUST be ignored and never trusted: ancestry is seeded only on the root policy or derived through `narrow` by the sanctioned writers of `CTR-API-03` (`rcode-tool-runtime` seeds the root policy, `rcode-agent-runtime` derives nested policies), and no caller may inject, shorten, or widen a chain. `WorkspacePolicy` serializes `ancestor_roots` as a required JSON array; no serde default or other empty-substitution may silently erase missing ancestry.
+- **`PROTO-INV-03` (Tool Name Reservation & Visibility)**: A `ToolRegistry` name is either unreserved or owned by exactly one registry-lifetime `ToolReservation`; at most one callable `Tool` may be registered per name. A reservation is not a registration: reservation-only names are absent from `get`, `list`, and `definitions`. Only visible callable registrations are resolvable/listed. A single-name visibility change is atomic for that name; `set_visibility_batch` validates every entry (registry ownership, existing callable registration, unique names) before committing any update, and a successful batch is one atomic visibility transition, so concurrent `get`/`list`/`definitions` never observe a partially applied group. `list` and `definitions` each derive their result from one registry read snapshot, preventing a single result from mixing pre-batch and post-batch visibility. Visibility changes affect only future lookups, never `Arc<dyn Tool>` handles already returned or tool executions already in flight. Duplicate reservations/registrations/names, foreign or mismatched reservations, and reservation-only visibility changes are rejected instead of overwriting. Reservations and visibility stay fully generic: no official tool name, built-in enable flag, or extension-specific policy may be encoded in `rcode-protocol` (`PROTO-EXC-05`).
+- **`PROTO-INV-04` (Session Lease Scope, Propagation, & Writer Hygiene)**: A `SessionStore` backend that is shared by more than one process (for example the shared JSONL namespace) implements `lease_session` as a per-`SessionId` exclusive lease with these properties: (a) at most one lease per session is held across all cooperating processes, and distinct session IDs never block each other; (b) a turn acquires exactly one lease before its first store access and propagates that same handle explicitly to every nested agent/subagent operation, including forks (typed scope state may carry the handle, but never a boolean "already leased" marker); it never re-acquires, never retains a lease while idle, and never relies on a process-global or thread-local reentry bypass; (c) a second acquisition for a held session — same process or another — waits cancellation-safely without blocking the async executor, and dropping the acquisition future leaves no detached blocking waiter and releases nothing it does not own; (d) cached writers are lease-scoped: no writer state outlives a lease or is reused after a lease gap, `release` flushes and discards cached writer state and surfaces cleanup errors, while dropping the last handle releases the underlying lease without an asynchronous flush or error reporting, and any later acquisition MUST discard rather than reuse a writer left from a previous lease; (e) `create_session`, `delete_session`, and `load_session` serialize with turns on the same session through the same lease; (f) `list_sessions` is the only passive lease-free metadata read, while `load_session` is a standalone leased read that waits; the passive listing is non-atomic, so an entry deleted by another cooperating process before its metadata is read is skipped rather than failing the listing, while any non-`NotFound` failure (permission, malformed metadata, corruption, or any other I/O error) is propagated as the listing error and never swallowed, and an absent backend namespace root still yields an empty successful listing rather than an error; (g) checkpoint verification of shared session state happens under the same lease at restore preflight and fails closed when the state observed there changed after the checkpoint; the lease is held only for that preflight and released before the remaining restore preparation and apply, so later shared-writer drift is accepted and is never overwritten by restore. `SessionLease` is an opaque declaration: no file handle, OS-lock type, filesystem path, or blocking-wait primitive crosses `rcode-protocol` (`PROTO-INV-01`, `PROTO-EXC-01`).
 
 ## What It MUST NOT Do
 
@@ -748,23 +928,29 @@ pub trait MetricsReader: Send + Sync {
 - **`PROTO-EXC-02`**: MUST NOT spawn async tasks or contain agent loop / orchestration business logic.
 - **`PROTO-EXC-03`**: MUST NOT implement `rcode_core::Extension` (`CORE-API-01`).
 - **`PROTO-EXC-04`**: MUST NOT depend directly on `tokio`, HTTP, TLS, UI, or any crate under `extensions/`, `user_extensions/`, `presets/`, or `build_support/`.
+- **`PROTO-EXC-05`**: MUST NOT encode official extension identities, built-in tool names, built-in enable flags, or `rcode-tool-runtime` configuration semantics in `ToolRegistry` or any `PROTO-API-04` type.
 
 ## Dependencies & Configuration
 
 - **Crate Dependencies**:
   - `rcode-core` (for `CoreError`, `CoreResult`, `Scope`, `ScopeId`, `StateKey`, `HookKey`, `EventTopic`)
-  - `serde` (with `derive`), `serde_json`
+  - `serde` (with `derive`, `rc`), `serde_json`
   - `async-trait`
   - `futures-core` (zero-runtime `Stream` trait for `LlmEventStream`)
+- **Lease and ID generation boundary**: `SessionLease` is an opaque declaration only; implementations own the OS file-lock, async backoff, and writer-cache mechanics. `rcode-protocol` gains no filesystem-locking or `uuid` dependency, and generated-ID conventions (`PROTO-API-01`) bind only the component that mints an identifier.
 - **Forbidden Direct Dependencies**: Zero direct dependency on `tokio`, `reqwest`, `rustls`, filesystem crates, UI crates, or any extension/preset crate. (Note: `rcode-core` transitively brings `tokio`, which is permitted by `ARCH-INV-02`.)
 - **Configuration**: Zero runtime configuration.
 
 ## Acceptance / Verification
 
-- **`PROTO-ACC-01`**: Unit tests verify `Serialize`/`Deserialize` round-trips for all `PROTO-API-01` DTOs and all `PROTO-API-03` serializable event payloads.
+- **`PROTO-ACC-01`**: Unit tests verify `Serialize`/`Deserialize` round-trips for all `PROTO-API-01` DTOs and all `PROTO-API-03` serializable event payloads, including a required root-first JSON-array round-trip of `WorkspacePolicy::ancestor_roots` and a deserialization failure when that field is absent (no silent empty default).
 - **`PROTO-ACC-02`**: `cargo check -p rcode-protocol` succeeds with zero direct dependencies on `tokio`, HTTP/TLS, I/O, or extension crates.
 - **`PROTO-ACC-03`**: Unit tests verify all `keys::*`, `topics::*`, and `hooks::*` constant names, delivery modes, and error policies match `contracts.spec.md` (`CTR-API-03`, `CTR-EVT-02`, `CTR-HOOK-02`).
-- **`PROTO-ACC-04`**: Unit tests verify `ToolRegistry` (including duplicate rejection and allowlist filtering), `ProviderRegistry` (including duplicate rejection, `upsert`, and `remove`), `ArtifactStore`, `AgentMailbox` bounded FIFO overflow/drain, and `WorkspacePolicy::narrow` monotonic narrowing guarantees.
+- **`PROTO-ACC-04`**: Unit tests verify `ToolRegistry` (including duplicate rejection and allowlist filtering), `ProviderRegistry` (including duplicate rejection, `upsert`, and `remove`), `ArtifactStore`, `AgentMailbox` bounded FIFO overflow/drain (including the `AgentMailbox::new(0)` edge: zero capacity stays bounded, drops every incoming message, and `push` returns `true` for overflow), and `WorkspacePolicy::narrow` monotonic narrowing guarantees, including ordered multi-level ancestor-chain derivation (parent chain followed by the parent's root), isolation from `requested.ancestor_roots`, and explicit `.` preservation when the parent root is empty or `.`.
+- **`PROTO-ACC-05`**: Deterministic unit tests verify `ToolRegistry` reservation/visibility semantics: `reserve` claims a name without a callable tool and rejects a name already reserved or registered; a plain `register` rejects reserved and already-registered names; `register_reserved` requires the matching registry/name, permits at most one callable registration, and supports hidden or visible initial state; hidden registrations are absent from `get`/`list`/`definitions` while `is_registered` stays `true`; reservation-only names report `is_reserved == true`/`is_registered == false`; `set_visibility` requires the owning reservation and an existing callable registration; and an `Arc<dyn Tool>` returned before hiding remains usable while future `get` calls return `None`. `list`/`definitions` order stays deterministic (ascending tool name).
+- **`PROTO-ACC-06`**: Deterministic batch-visibility tests verify `set_visibility_batch` validate-all-before-commit: a batch containing one foreign/reservation-only reservation or a duplicate name is rejected and leaves every name's visibility unchanged; a valid multi-name batch switching a set of reserved tools from one visibility map to another applies as one atomic transition. Concurrent reader threads started behind a `std::sync::Barrier` repeatedly call `list`/`definitions`/`get` while the batch commits; every observed `list`/`definitions` result restricted to the batch names is exactly the old visibility map or exactly the new one (never mixed), each single-name `get` observes old or new, and an `Arc<dyn Tool>` obtained before the commit remains usable. Synchronization uses only barriers/oneshot-style gates, with no sleeps.
+- **`PROTO-ACC-07`**: Deterministic mock-based tests verify the session lease surface: `dyn SessionStore` and `dyn SessionLease` are object-safe and usable behind `Arc`; `lease_session` returns a handle whose `session_id` equals the acquired ID; `append_message`/`load_messages`/`fork_messages` take no session ID and operate only on that bound session; an explicit `release` is idempotent, and operations after release return the identity-populated `CoreError::External` without writing; cloning the `Arc` does not acquire a second lease; and `cargo check -p rcode-protocol` still shows no direct `tokio`, filesystem, or `uuid` dependency (`PROTO-ACC-02`).
+- **`PROTO-ACC-08`**: Deterministic mock-based tests verify passive-listing semantics under concurrent deletion (`PROTO-API-06`, `PROTO-INV-04`): `list_sessions` acquires no lease, so a call completes while another caller holds a session lease, and the listing is non-atomic by contract. When the store reports `NotFound` for an entry enumerated before its metadata is read (simulating another cooperating process deleting that session mid-listing), the listing skips that entry and returns the remaining metadata in ascending `SessionId` order; when the store reports any non-`NotFound` failure for an entry — permission, malformed metadata, corruption, or another I/O error — the `list_sessions` call fails with that propagated error instead of silently dropping the entry; and a store whose namespace root is absent (enumeration reports `NotFound` for the root itself) still returns `Ok` with an empty list, preserving the initial empty-root semantics rather than treating the root as a vanished entry.
 
 ## Decisions
 
@@ -772,6 +958,9 @@ pub trait MetricsReader: Send + Sync {
 | :--- | :--- | :--- | :--- |
 | `PROTO-DEC-01` | Structured JSON `serde_json::Map<String, Value>` for `ToolCallRequest::arguments` + `ParamType` / optional `raw_json_schema` | Flat `HashMap<String, String>` arguments | Supports real-world LLM tool schemas (arrays, integers, booleans, nested objects, safe `execute_command` argv arrays) without lossy string coercion. |
 | `PROTO-DEC-02` | `LlmProvider::stream` returns `LlmEventStream` (`futures_core::Stream`) instead of a sync `FnMut(String)` callback | Sync `FnMut` closure | Eliminates the async-inside-sync impedance mismatch when publishing streaming `llm.response.chunk` events on `EventBus`. |
-| `PROTO-DEC-03` | Place `SessionStore`, `ProviderRegistry`, `ToolRegistry`, and `SubagentSpawner` traits in `rcode-protocol` | Put traits in concrete extensions (`agent_runtime`, `tool_runtime`) | Allows zero-coupling swapping of storage backends, LLM providers, custom tools, and subagent callers (`DIR-INV-02`, `DIR-INV-04`). |
+| `PROTO-DEC-03` | Place `SessionStore`/`SessionLease`, `SessionController`, `ProviderRegistry`, `ToolRegistry`, and `SubagentSpawner` traits in `rcode-protocol` | Put traits in concrete extensions (`agent_runtime`, `tool_runtime`) | Allows zero-coupling swapping of storage backends, LLM providers, custom tools, and subagent callers (`DIR-INV-02`, `DIR-INV-04`). |
 | `PROTO-DEC-04` | Enforce "zero direct `tokio` dependency" rather than "zero transitive `tokio`" | Split `rcode-core` into an extra `rcode-types` crate | Resolves the transitive contradiction cleanly while keeping workspace crate count lean. |
 | `PROTO-DEC-05` | Expose `ToolExecutor` and `MetricsReader` traits in `rcode-protocol` and add `extra` JSON maps to core extensible DTOs | Route tool execution without caller `Scope`; expose concrete `ObservabilityMetrics` from `rcode-observability`; keep DTOs strictly closed | Preserves exact caller scope propagation, enforces `ARCH-INV-02` zero sibling coupling for metrics queries, and lets new features persist/pass custom fields without editing `rcode-protocol` (`DIR-INV-04`). |
+| `PROTO-DEC-06` | Registry-lifetime name reservations plus per-registration `ToolVisibility` gated by an opaque `ToolReservation` handle, with hidden registrations still counted as callable registrations | Unregister/re-register built-ins on every toggle; name-only hiding without ownership; separate wrapper registries per built-in | Keeps ownership and duplicate handling centralized and generic, lets disabled tools retain their name claim without becoming callable, and makes toggles atomic for future lookups without invalidating in-flight handles (`PROTO-INV-03`). |
+| `PROTO-DEC-07` | Ownership-checked batch visibility transaction (`set_visibility_batch`) with validate-all-before-commit and one atomic registry transition, plus single-read-snapshot `list`/`definitions` | Sequential per-tool `set_visibility` calls; optimistic apply-then-rollback | Guarantees concurrent readers never observe a partially switched built-in group while keeping already-resolved handles stable (`PROTO-INV-03`, `PROTO-ACC-06`). |
+| `PROTO-DEC-08` | Lease-bound session handle (`SessionStore::lease_session` returning an opaque `SessionLease`) explicitly propagated through one turn and all of its nested subagents, with passive lease-free listings, leased standalone metadata reads, and explicit `attach_session` | A separate optional lease service discovered from `Scope`; a process-global/thread-local "lease held" flag with implicit store reentry; retaining writers or leases across idle gaps | Makes the single cross-process exclusion point explicit in the type system, lets each turn share one handle without global reentry, and prevents writes outside a lease or reuse of writers after a lease gap (`PROTO-INV-04`). |

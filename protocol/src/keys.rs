@@ -1,0 +1,27 @@
+//! Canonical typed scoped-state keys (`CTR-API-03`).
+//!
+//! Spec: PROTO-API-02
+
+use crate::{
+    AgentContextState, AgentMailbox, ArtifactStore, SessionMeta, TurnState, WorkspacePolicy,
+};
+use rcode_core::StateKey;
+use std::sync::Arc;
+
+/// Session identity, title, creation time, tags, and metadata (session scope).
+pub const SESSION_META: StateKey<SessionMeta> = StateKey::new("session.meta");
+
+/// Agent identity, ancestry, depth, context mode, and narrowed tool allowlist (agent-context scope).
+pub const AGENT_CONTEXT: StateKey<AgentContextState> = StateKey::new("agent.context");
+
+/// Turn identity, iteration counter, active provider/model, and start timestamp (turn scope).
+pub const TURN_STATE: StateKey<TurnState> = StateKey::new("turn.state");
+
+/// Effective workspace sandbox policy inherited by child scopes, which may only narrow it.
+pub const WORKSPACE_POLICY: StateKey<WorkspacePolicy> = StateKey::new("workspace.policy");
+
+/// Explicit collaborative artifact store for `ContextMode::SharedWorkspace` subagents.
+pub const SHARED_ARTIFACTS: StateKey<Arc<ArtifactStore>> = StateKey::new("shared.artifacts");
+
+/// Bounded per-agent inbox fed by `agent.mailbox.message` events.
+pub const AGENT_MAILBOX: StateKey<Arc<AgentMailbox>> = StateKey::new("agent.mailbox");

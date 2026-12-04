@@ -1,0 +1,428 @@
+//! Canonical event/hook payloads and typed `EventTopic<T>` / `HookKey<P>` constants.
+//!
+//! Spec: PROTO-API-03, CTR-EVT-02, CTR-HOOK-02
+
+use crate::{AgentId, DialogMessage, LlmRequest, LlmResponse};
+use crate::{FinishReason, SessionId, SessionMeta, SubagentResult, SubagentSpec, TokenUsage};
+use crate::{ContextMode, ToolCallRequest, ToolCallResult, TurnId};
+use rcode_core::{DeliveryMode, EventTopic, HookErrorPolicy, HookKey, ScopeId};
+use serde::{Deserialize, Serialize};
+
+// --- Event Payloads ---
+
+/// Published when a new concurrent session and its scope tree are created.
+///
+/// Spec: PROTO-API-03
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionCreatedEvent {
+    pub meta: SessionMeta,
+    pub scope_id: ScopeId,
+}
+
+/// Published when a session is closed and its scope tree cancelled/drained.
+///
+/// Spec: PROTO-API-03
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionClosedEvent {
+    pub session_id: SessionId,
+    pub reason: String,
+}
+
+/// Published when any frontend submits user input to a session.
+///
+/// Spec: PROTO-API-03
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnSubmittedEvent {
+    pub session_id: SessionId,
+    pub turn_id: TurnId,
+    pub input: String,
+    pub source_frontend: String,
+}
+
+/// Published when turn execution begins under a pinned configuration snapshot.
+///
+/// Spec: PROTO-API-03
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnStartedEvent {
+    pub session_id: SessionId,
+    pub agent_id: AgentId,
+    pub turn_id: TurnId,
+    pub config_version: u64,
+}
+
+/// Terminal outcome of one turn or subagent run.
+///
+/// Spec: PROTO-API-03
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnCompletionStatus {
+    Completed,
+    ShortCircuited,
+    Cancelled,
+    MaxIterationsReached,
+    Failed,
+}
+
+/// Published when a turn finishes, regardless of outcome.
+///
+/// Spec: PROTO-API-03
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnCompletedEvent {
+    pub session_id: SessionId,
+    pub agent_id: AgentId,
+    pub turn_id: TurnId,
+    pub status: TurnCompletionStatus,
+    pub final_content: Option<String>,
+    pub error: Option<String>,
+    pub total_usage: TokenUsage,
+}
+
+/// Published when a child subagent scope is forked under its parent.
+///
+/// Spec: PROTO-API-03
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubagentSpawnedEvent {
+    pub session_id: SessionId,
+    pub parent_agent_id: AgentId,
+    pub child_agent_id: AgentId,
+    pub depth: u32,
+    pub context_mode: ContextMode,
+    pub task_summary: String,
+}
+
+/// Published when a subagent finishes with its final output and token summary.
+///
+/// Spec: PROTO-API-03
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubagentCompletedEvent {
+    pub session_id: SessionId,
+    pub parent_agent_id: AgentId,
+    pub child_agent_id: AgentId,
+    pub status: TurnCompletionStatus,
+    pub output: String,
+    pub total_usage: TokenUsage,
+}
+
+/// Scoped asynchronous coordination message between agents.
+///
+/// Spec: PROTO-API-03
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentMailboxMessage {
+    pub session_id: SessionId,
+    pub from: AgentId,
+    pub to: AgentId,
+    pub kind: String,
+    pub body: String,
+}
+
+/// Published when a request is dispatched to a resolved `LlmProvider`.
+///
+/// Spec: PROTO-API-03
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LlmRequestSentEvent {
+    pub session_id: SessionId,
+    pub agent_id: AgentId,
+    pub turn_id: TurnId,
+    pub provider: String,
+    pub model: String,
+    pub message_count: usize,
+    pub tool_count: usize,
+}
+
+/// Published for each incremental streamed text delta from a provider.
+///
+/// Spec: PROTO-API-03
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LlmResponseChunkEvent {
+    pub session_id: SessionId,
+    pub agent_id: AgentId,
+    pub turn_id: TurnId,
+    pub delta: String,
+}
+
+/// Published when a single LLM call is assembled.
+///
+/// Spec: PROTO-API-03
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LlmResponseCompletedEvent {
+    pub session_id: SessionId,
+    pub agent_id: AgentId,
+    pub turn_id: TurnId,
+    pub message: DialogMessage,
+    pub finish_reason: FinishReason,
+    pub usage: TokenUsage,
+}
+
+/// Published when an LLM request or stream fails or is cancelled.
+///
+/// Spec: PROTO-API-03
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LlmErrorEvent {
+    pub session_id: SessionId,
+    pub agent_id: AgentId,
+    pub turn_id: TurnId,
+    pub provider: String,
+    pub message: String,
+    pub retryable: bool,
+}
+
+/// Observational notice that a batch of tool calls began executing.
+///
+/// Spec: PROTO-API-03
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolBatchRequestedEvent {
+    pub session_id: SessionId,
+    pub agent_id: AgentId,
+    pub turn_id: TurnId,
+    pub batch_id: String,
+    pub calls: Vec<ToolCallRequest>,
+}
+
+/// Observational notice that one tool invocation started.
+///
+/// Spec: PROTO-API-03
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolCallStartedEvent {
+    pub session_id: SessionId,
+    pub agent_id: AgentId,
+    pub turn_id: TurnId,
+    pub call: ToolCallRequest,
+}
+
+/// Optional incremental stdout/stderr chunk from a running tool.
+///
+/// Spec: PROTO-API-03
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolOutputChunkEvent {
+    pub session_id: SessionId,
+    pub agent_id: AgentId,
+    pub turn_id: TurnId,
+    pub call_id: String,
+    /// `"stdout"` or `"stderr"`.
+    pub stream: String,
+    pub chunk: String,
+}
+
+/// Observational notice that one tool invocation completed.
+///
+/// Spec: PROTO-API-03
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolCallCompletedEvent {
+    pub session_id: SessionId,
+    pub agent_id: AgentId,
+    pub turn_id: TurnId,
+    pub result: ToolCallResult,
+    pub duration_ms: u64,
+}
+
+/// Observational notice carrying ordered results after a batch finishes.
+///
+/// Spec: PROTO-API-03
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolBatchCompletedEvent {
+    pub session_id: SessionId,
+    pub agent_id: AgentId,
+    pub turn_id: TurnId,
+    pub batch_id: String,
+    /// Ordered 1:1 with the original `ToolBatchRequestedEvent::calls`.
+    pub results: Vec<ToolCallResult>,
+}
+
+/// Arbitrary user-visible notice or formatted output targeting a session.
+///
+/// Spec: PROTO-API-03
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FrontendOutputDisplayEvent {
+    pub session_id: Option<SessionId>,
+    pub content: String,
+    pub is_stream_chunk: bool,
+}
+
+// --- Hook Payloads ---
+
+/// `session.before_turn` payload; may normalize, enrich, or short-circuit the input.
+///
+/// Spec: PROTO-API-03
+#[derive(Debug, Clone)]
+pub struct TurnInputHookPayload {
+    pub session_id: SessionId,
+    pub turn_id: TurnId,
+    pub input: String,
+    pub short_circuit_reply: Option<String>,
+}
+
+/// `session.after_turn` payload.
+///
+/// Spec: PROTO-API-03
+#[derive(Debug, Clone)]
+pub struct TurnCompleteHookPayload {
+    pub event: TurnCompletedEvent,
+}
+
+/// `agent.before_subagent_spawn` payload; hooks may set `deny_reason` to reject the spawn.
+///
+/// Spec: PROTO-API-03
+#[derive(Debug, Clone)]
+pub struct SubagentSpawnHookPayload {
+    pub request: SubagentSpec,
+    pub deny_reason: Option<String>,
+}
+
+/// `agent.after_subagent_complete` payload.
+///
+/// Spec: PROTO-API-03
+#[derive(Debug, Clone)]
+pub struct SubagentResultHookPayload {
+    pub result: SubagentResult,
+}
+
+/// `llm.before_request` payload; hooks may replace the request or short-circuit the call.
+///
+/// Spec: PROTO-API-03
+#[derive(Debug, Clone)]
+pub struct LlmRequestHookPayload {
+    pub session_id: SessionId,
+    pub agent_id: AgentId,
+    pub turn_id: TurnId,
+    pub request: LlmRequest,
+    pub short_circuit_response: Option<LlmResponse>,
+}
+
+/// `llm.after_response` payload.
+///
+/// Spec: PROTO-API-03
+#[derive(Debug, Clone)]
+pub struct LlmResponseHookPayload {
+    pub session_id: SessionId,
+    pub agent_id: AgentId,
+    pub turn_id: TurnId,
+    pub response: LlmResponse,
+}
+
+/// `llm.on_error` payload.
+///
+/// Spec: PROTO-API-03
+#[derive(Debug, Clone)]
+pub struct LlmErrorHookPayload {
+    pub event: LlmErrorEvent,
+}
+
+/// `tool.before_execute` payload; hooks may deny execution by short-circuiting with a result.
+///
+/// Spec: PROTO-API-03
+#[derive(Debug, Clone)]
+pub struct ToolExecuteHookPayload {
+    pub session_id: SessionId,
+    pub agent_id: AgentId,
+    pub turn_id: TurnId,
+    pub call: ToolCallRequest,
+    pub short_circuit_result: Option<ToolCallResult>,
+}
+
+/// `tool.after_execute` payload; hooks may redact or post-process the result.
+///
+/// Spec: PROTO-API-03
+#[derive(Debug, Clone)]
+pub struct ToolResultHookPayload {
+    pub session_id: SessionId,
+    pub agent_id: AgentId,
+    pub turn_id: TurnId,
+    pub result: ToolCallResult,
+}
+
+/// `tool.on_error` payload.
+///
+/// Spec: PROTO-API-03
+#[derive(Debug, Clone)]
+pub struct ToolErrorHookPayload {
+    pub session_id: SessionId,
+    pub agent_id: AgentId,
+    pub turn_id: TurnId,
+    pub call_id: String,
+    pub tool_name: String,
+    pub error: String,
+}
+
+/// `frontend.on_output_display` payload.
+///
+/// Spec: PROTO-API-03
+#[derive(Debug, Clone)]
+pub struct FrontendOutputHookPayload {
+    pub session_id: Option<SessionId>,
+    pub content: String,
+    pub is_stream_chunk: bool,
+}
+
+/// Canonical typed event topics (`CTR-EVT-02`).
+///
+/// Spec: PROTO-API-03
+pub mod topics {
+    use super::*;
+
+    pub const SESSION_CREATED: EventTopic<SessionCreatedEvent> =
+        EventTopic::new("session.created", DeliveryMode::Reliable);
+    pub const SESSION_CLOSED: EventTopic<SessionClosedEvent> =
+        EventTopic::new("session.closed", DeliveryMode::Reliable);
+    pub const SESSION_TURN_SUBMITTED: EventTopic<TurnSubmittedEvent> =
+        EventTopic::new("session.turn.submitted", DeliveryMode::Reliable);
+    pub const SESSION_TURN_STARTED: EventTopic<TurnStartedEvent> =
+        EventTopic::new("session.turn.started", DeliveryMode::Broadcast);
+    pub const SESSION_TURN_COMPLETED: EventTopic<TurnCompletedEvent> =
+        EventTopic::new("session.turn.completed", DeliveryMode::Reliable);
+    pub const AGENT_SUBAGENT_SPAWNED: EventTopic<SubagentSpawnedEvent> =
+        EventTopic::new("agent.subagent.spawned", DeliveryMode::Reliable);
+    pub const AGENT_SUBAGENT_COMPLETED: EventTopic<SubagentCompletedEvent> =
+        EventTopic::new("agent.subagent.completed", DeliveryMode::Reliable);
+    pub const AGENT_MAILBOX_MESSAGE: EventTopic<AgentMailboxMessage> =
+        EventTopic::new("agent.mailbox.message", DeliveryMode::Reliable);
+    pub const LLM_REQUEST_SENT: EventTopic<LlmRequestSentEvent> =
+        EventTopic::new("llm.request.sent", DeliveryMode::Broadcast);
+    pub const LLM_RESPONSE_CHUNK: EventTopic<LlmResponseChunkEvent> =
+        EventTopic::new("llm.response.chunk", DeliveryMode::Broadcast);
+    pub const LLM_RESPONSE_COMPLETED: EventTopic<LlmResponseCompletedEvent> =
+        EventTopic::new("llm.response.completed", DeliveryMode::Broadcast);
+    pub const LLM_ERROR: EventTopic<LlmErrorEvent> =
+        EventTopic::new("llm.error", DeliveryMode::Broadcast);
+    pub const TOOL_BATCH_REQUESTED: EventTopic<ToolBatchRequestedEvent> =
+        EventTopic::new("tool.batch.requested", DeliveryMode::Broadcast);
+    pub const TOOL_CALL_STARTED: EventTopic<ToolCallStartedEvent> =
+        EventTopic::new("tool.call.started", DeliveryMode::Broadcast);
+    pub const TOOL_CALL_OUTPUT_CHUNK: EventTopic<ToolOutputChunkEvent> =
+        EventTopic::new("tool.call.output_chunk", DeliveryMode::Broadcast);
+    pub const TOOL_CALL_COMPLETED: EventTopic<ToolCallCompletedEvent> =
+        EventTopic::new("tool.call.completed", DeliveryMode::Broadcast);
+    pub const TOOL_BATCH_COMPLETED: EventTopic<ToolBatchCompletedEvent> =
+        EventTopic::new("tool.batch.completed", DeliveryMode::Broadcast);
+    pub const FRONTEND_OUTPUT_DISPLAY: EventTopic<FrontendOutputDisplayEvent> =
+        EventTopic::new("frontend.output.display", DeliveryMode::Broadcast);
+}
+
+/// Canonical typed hooks (`CTR-HOOK-02`).
+///
+/// Spec: PROTO-API-03
+pub mod hooks {
+    use super::*;
+
+    pub const SESSION_BEFORE_TURN: HookKey<TurnInputHookPayload> =
+        HookKey::new("session.before_turn", HookErrorPolicy::FailFast);
+    pub const SESSION_AFTER_TURN: HookKey<TurnCompleteHookPayload> =
+        HookKey::new("session.after_turn", HookErrorPolicy::IsolateAndLog);
+    pub const AGENT_BEFORE_SUBAGENT_SPAWN: HookKey<SubagentSpawnHookPayload> =
+        HookKey::new("agent.before_subagent_spawn", HookErrorPolicy::FailFast);
+    pub const AGENT_AFTER_SUBAGENT_COMPLETE: HookKey<SubagentResultHookPayload> =
+        HookKey::new("agent.after_subagent_complete", HookErrorPolicy::IsolateAndLog);
+    pub const LLM_BEFORE_REQUEST: HookKey<LlmRequestHookPayload> =
+        HookKey::new("llm.before_request", HookErrorPolicy::FailFast);
+    pub const LLM_AFTER_RESPONSE: HookKey<LlmResponseHookPayload> =
+        HookKey::new("llm.after_response", HookErrorPolicy::FailFast);
+    pub const LLM_ON_ERROR: HookKey<LlmErrorHookPayload> =
+        HookKey::new("llm.on_error", HookErrorPolicy::IsolateAndLog);
+    pub const TOOL_BEFORE_EXECUTE: HookKey<ToolExecuteHookPayload> =
+        HookKey::new("tool.before_execute", HookErrorPolicy::FailFast);
+    pub const TOOL_AFTER_EXECUTE: HookKey<ToolResultHookPayload> =
+        HookKey::new("tool.after_execute", HookErrorPolicy::FailFast);
+    pub const TOOL_ON_ERROR: HookKey<ToolErrorHookPayload> =
+        HookKey::new("tool.on_error", HookErrorPolicy::IsolateAndLog);
+    pub const FRONTEND_ON_OUTPUT_DISPLAY: HookKey<FrontendOutputHookPayload> =
+        HookKey::new("frontend.on_output_display", HookErrorPolicy::IsolateAndLog);
+}

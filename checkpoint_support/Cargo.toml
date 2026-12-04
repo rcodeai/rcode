@@ -1,0 +1,27 @@
+[package]
+name = "rcode-checkpoint-support"
+version = "0.1.0"
+edition = "2021"
+rust-version.workspace = true
+description = "Durable graceful-checkpoint storage with an explicitly registered lifecycle; no extension discovery metadata"
+
+# Deliberately no package discovery metadata: this shared component is never
+# auto-discovered, and compositions register exactly one `CheckpointSupport` explicitly
+# (CSP-API-01).
+
+[dependencies]
+rcode-core = { path = "../core" }
+async-trait = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+# Runtime feature set approved by CSP "Dependencies & Configuration" (fs/sync/time/rt/macros).
+tokio = { workspace = true, features = ["fs", "sync", "time", "rt", "macros"] }
+tracing = { workspace = true }
+# Payload integrity digests only; never a hand-written SHA-256 (CSP-API-05).
+sha2 = { workspace = true }
+
+[dev-dependencies]
+# Test-only runtime/macros for `#[tokio::test]` and spawned shutdown requests (CSP-ACC-10).
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread"] }
+# Unique per-test temporary directories; no fixed paths or shared user directories.
+tempfile = { workspace = true }

@@ -1,0 +1,13 @@
+[package]
+name = "rcode-protocol"
+version = "0.1.0"
+edition = "2021"
+rust-version.workspace = true
+description = "Zero-I/O shared domain protocol contracts for rcode agents"
+
+[dependencies]
+rcode-core = { path = "../core" }
+serde = { workspace = true, features = ["derive", "rc"] }
+serde_json = { workspace = true }
+async-trait = { workspace = true }
+futures-core = { workspace = true }

@@ -1,0 +1,590 @@
+//! `PROTO-ACC-01`: serialization round-trips for every `PROTO-API-01` DTO and every serializable
+//! `PROTO-API-03` event payload.
+//!
+//! CTR-INV-07: each test only builds local in-memory values and shares no global state.
+
+use rcode_core::ScopeId;
+use rcode_protocol::*;
+use serde::de::DeserializeOwned;
+use serde::Serialize;
+use serde_json::{json, Map, Value};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+/// Serializes then deserializes a DTO, asserting the value survives unchanged.
+fn assert_roundtrip<T>(value: T)
+where
+    T: Serialize + DeserializeOwned + PartialEq + std::fmt::Debug,
+{
+    let encoded = serde_json::to_string(&value).expect("DTO must serialize");
+    let decoded: T = serde_json::from_str(&encoded).expect("DTO must deserialize");
+    assert_eq!(decoded, value, "DTO changed across a JSON round-trip");
+}
+
+fn args(entries: &[(&str, Value)]) -> Map<String, Value> {
+    entries
+        .iter()
+        .map(|(key, value)| ((*key).to_string(), value.clone()))
+        .collect()
+}
+
+fn scope_id(raw: u64) -> ScopeId {
+    serde_json::from_value(json!(raw)).expect("ScopeId deserializes from its raw value")
+}
+
+fn sample_meta() -> SessionMeta {
+    let mut metadata = BTreeMap::new();
+    metadata.insert("origin".to_string(), "unit-test".to_string());
+
+    let mut extra = Map::new();
+    extra.insert("retention_days".to_string(), json!(30));
+
+    SessionMeta {
+        session_id: SessionId::new("session-1"),
+        title: Some("Protocol tests".to_string()),
+        created_at_ms: 1_700_000_000_000,
+        tags: vec!["test".to_string(), "protocol".to_string()],
+        metadata,
+        extra,
+    }
+}
+
+fn sample_call() -> ToolCallRequest {
+    ToolCallRequest {
+        id: "call-1".to_string(),
+        name: "read_file".to_string(),
+        arguments: args(&[("path", json!("/workspace/notes.md")), ("limit", json!(10))]),
+    }
+}
+
+fn sample_result() -> ToolCallResult {
+    ToolCallResult {
+        call_id: "call-1".to_string(),
+        name: "read_file".to_string(),
+        output: "file contents".to_string(),
+        is_error: false,
+        truncated: true,
+    }
+}
+
+#[test]
+fn identifiers_roundtrip() {
+    let session = SessionId::new("session-1");
+    assert_roundtrip(session.clone());
+    assert_eq!(session, SessionId("session-1".to_string()));
+    assert_roundtrip(AgentId::new("agent-1"));
+    assert_roundtrip(TurnId::new("turn-1"));
+}
+
+#[test]
+fn scalar_enums_use_the_contract_wire_names() {
+    for (role, wire) in [
+        (Role::System, "system"),
+        (Role::User, "user"),
+        (Role::Assistant, "assistant"),
+        (Role::Tool, "tool"),
+    ] {
+        assert_eq!(serde_json::to_value(role).expect("serialize"), json!(wire));
+        assert_roundtrip(role);
+    }
+
+    for (mode, wire) in [
+        (ContextMode::Isolated, "isolated"),
+        (ContextMode::ForkedSnapshot, "forked_snapshot"),
+        (ContextMode::SharedWorkspace, "shared_workspace"),
+    ] {
+        assert_eq!(serde_json::to_value(mode).expect("serialize"), json!(wire));
+        assert_roundtrip(mode);
+    }
+
+    for (reason, wire) in [
+        (FinishReason::Stop, "stop"),
+        (FinishReason::ToolCalls, "tool_calls"),
+        (FinishReason::MaxTokens, "max_tokens"),
+        (FinishReason::Cancelled, "cancelled"),
+        (FinishReason::Error, "error"),
+    ] {
+        assert_eq!(serde_json::to_value(reason).expect("serialize"), json!(wire));
+        assert_roundtrip(reason);
+    }
+
+    for (status, wire) in [
+        (TurnCompletionStatus::Completed, "completed"),
+        (TurnCompletionStatus::ShortCircuited, "short_circuited"),
+        (TurnCompletionStatus::Cancelled, "cancelled"),
+        (
+            TurnCompletionStatus::MaxIterationsReached,
+            "max_iterations_reached",
+        ),
+        (TurnCompletionStatus::Failed, "failed"),
+    ] {
+        assert_eq!(serde_json::to_value(status).expect("serialize"), json!(wire));
+        assert_roundtrip(status);
+    }
+}
+
+#[test]
+fn conversation_dtos_roundtrip() {
+    assert_roundtrip(TokenUsage {
+        input_tokens: 128,
+        output_tokens: 59,
+    });
+    assert_roundtrip(TokenUsage::default());
+    assert_roundtrip(sample_call());
+    assert_roundtrip(sample_result());
+
+    let result = sample_result();
+    let messages = [
+        DialogMessage::system("be concise", 1),
+        DialogMessage::user("read the notes", 2),
+        DialogMessage::assistant("reading", vec![sample_call()], 3),
+        DialogMessage::tool_result(&result, 4),
+    ];
+
+    assert_eq!(messages[0].role, Role::System);
+    assert_eq!(messages[1].role, Role::User);
+    assert_eq!(messages[2].role, Role::Assistant);
+    assert_eq!(messages[2].tool_calls, vec![sample_call()]);
+    assert_eq!(messages[3].role, Role::Tool);
+    assert_eq!(messages[3].content, "file contents");
+    assert_eq!(messages[3].tool_call_id.as_deref(), Some("call-1"));
+
+    for message in messages {
+        assert_roundtrip(message);
+    }
+}
+
+#[test]
+fn session_agent_and_turn_state_roundtrip() {
+    assert_roundtrip(sample_meta());
+
+    assert_roundtrip(AgentContextState {
+        session_id: SessionId::new("session-1"),
+        agent_id: AgentId::new("agent-child"),
+        parent_agent_id: Some(AgentId::new("agent-root")),
+        depth: 2,
+        context_mode: ContextMode::ForkedSnapshot,
+        allowed_tools: Some(vec!["read_file".to_string(), "write_file".to_string()]),
+    });
+
+    assert_roundtrip(AgentContextState {
+        session_id: SessionId::new("session-1"),
+        agent_id: AgentId::new("agent-root"),
+        parent_agent_id: None,
+        depth: 0,
+        context_mode: ContextMode::Isolated,
+        allowed_tools: None,
+    });
+
+    assert_roundtrip(TurnState {
+        session_id: SessionId::new("session-1"),
+        agent_id: AgentId::new("agent-root"),
+        turn_id: TurnId::new("turn-1"),
+        iteration: 3,
+        provider: "openai".to_string(),
+        model: "gpt-4.1".to_string(),
+        started_at_ms: 1_700_000_000_123,
+    });
+
+    assert_roundtrip(WorkspacePolicy {
+        ancestor_roots: Arc::from(vec![PathBuf::from("/"), PathBuf::from("/workspace")]),
+        workspace_root: PathBuf::from("/workspace/project"),
+        default_timeout_ms: 30_000,
+        max_output_bytes: 65_536,
+        allowed_commands: vec!["git".to_string(), "cargo".to_string()],
+    });
+}
+
+#[test]
+fn workspace_policy_ancestor_roots_are_a_required_root_first_json_array() {
+    let policy = WorkspacePolicy {
+        ancestor_roots: Arc::from(vec![PathBuf::from("/"), PathBuf::from("/workspace")]),
+        workspace_root: PathBuf::from("/workspace/project"),
+        default_timeout_ms: 1_000,
+        max_output_bytes: 4_096,
+        allowed_commands: vec!["ls".to_string()],
+    };
+
+    let encoded = serde_json::to_value(&policy).expect("WorkspacePolicy must serialize");
+    assert_eq!(encoded["ancestor_roots"], json!(["/", "/workspace"]));
+
+    let decoded: WorkspacePolicy =
+        serde_json::from_value(encoded).expect("WorkspacePolicy must deserialize");
+    assert_eq!(decoded, policy);
+
+    let root_policy = WorkspacePolicy {
+        ancestor_roots: Arc::from(Vec::new()),
+        workspace_root: PathBuf::from("."),
+        default_timeout_ms: 1_000,
+        max_output_bytes: 4_096,
+        allowed_commands: Vec::new(),
+    };
+    let root_json = serde_json::to_value(&root_policy).expect("root policy serializes");
+    assert_eq!(root_json["ancestor_roots"], json!([]));
+    assert_eq!(
+        serde_json::from_value::<WorkspacePolicy>(root_json).expect("root policy deserializes"),
+        root_policy
+    );
+
+    let dot_policy = WorkspacePolicy {
+        ancestor_roots: Arc::from(vec![PathBuf::from(".")]),
+        workspace_root: PathBuf::from("nested/work"),
+        default_timeout_ms: 1_000,
+        max_output_bytes: 4_096,
+        allowed_commands: Vec::new(),
+    };
+    let dot_json = serde_json::to_value(&dot_policy).expect("dot-root policy serializes");
+    assert_eq!(
+        dot_json["ancestor_roots"],
+        json!(["."]),
+        "an explicit `.` boundary must survive serialization"
+    );
+    assert_eq!(
+        serde_json::from_value::<WorkspacePolicy>(dot_json).expect("dot-root policy deserializes"),
+        dot_policy
+    );
+
+    let mut missing = serde_json::to_value(&policy).expect("WorkspacePolicy serializes");
+    missing
+        .as_object_mut()
+        .expect("WorkspacePolicy is a JSON object")
+        .remove("ancestor_roots");
+    assert!(
+        serde_json::from_value::<WorkspacePolicy>(missing).is_err(),
+        "ancestor_roots is required; missing ancestry must not silently default"
+    );
+}
+
+#[test]
+fn all_event_payloads_roundtrip() {
+    let session_id = SessionId::new("session-1");
+    let agent_id = AgentId::new("agent-root");
+    let turn_id = TurnId::new("turn-1");
+    let usage = TokenUsage {
+        input_tokens: 100,
+        output_tokens: 25,
+    };
+
+    assert_roundtrip(SessionCreatedEvent {
+        meta: sample_meta(),
+        scope_id: scope_id(42),
+    });
+    assert_roundtrip(SessionClosedEvent {
+        session_id: session_id.clone(),
+        reason: "user requested shutdown".to_string(),
+    });
+    assert_roundtrip(TurnSubmittedEvent {
+        session_id: session_id.clone(),
+        turn_id: turn_id.clone(),
+        input: "summarize the repository".to_string(),
+        source_frontend: "frontend_cli".to_string(),
+    });
+    assert_roundtrip(TurnStartedEvent {
+        session_id: session_id.clone(),
+        agent_id: agent_id.clone(),
+        turn_id: turn_id.clone(),
+        config_version: 7,
+    });
+    assert_roundtrip(TurnCompletedEvent {
+        session_id: session_id.clone(),
+        agent_id: agent_id.clone(),
+        turn_id: turn_id.clone(),
+        status: TurnCompletionStatus::Completed,
+        final_content: Some("done".to_string()),
+        error: None,
+        total_usage: usage,
+    });
+    assert_roundtrip(SubagentSpawnedEvent {
+        session_id: session_id.clone(),
+        parent_agent_id: agent_id.clone(),
+        child_agent_id: AgentId::new("agent-child"),
+        depth: 1,
+        context_mode: ContextMode::SharedWorkspace,
+        task_summary: "write the changelog".to_string(),
+    });
+    assert_roundtrip(SubagentCompletedEvent {
+        session_id: session_id.clone(),
+        parent_agent_id: agent_id.clone(),
+        child_agent_id: AgentId::new("agent-child"),
+        status: TurnCompletionStatus::Failed,
+        output: "tool budget exhausted".to_string(),
+        total_usage: usage,
+    });
+    assert_roundtrip(AgentMailboxMessage {
+        session_id: session_id.clone(),
+        from: agent_id.clone(),
+        to: AgentId::new("agent-child"),
+        kind: "note".to_string(),
+        body: "use the narrow policy".to_string(),
+    });
+    assert_roundtrip(LlmRequestSentEvent {
+        session_id: session_id.clone(),
+        agent_id: agent_id.clone(),
+        turn_id: turn_id.clone(),
+        provider: "anthropic".to_string(),
+        model: "claude-sonnet-4".to_string(),
+        message_count: 12,
+        tool_count: 3,
+    });
+    assert_roundtrip(LlmResponseChunkEvent {
+        session_id: session_id.clone(),
+        agent_id: agent_id.clone(),
+        turn_id: turn_id.clone(),
+        delta: "partial output".to_string(),
+    });
+    assert_roundtrip(LlmResponseCompletedEvent {
+        session_id: session_id.clone(),
+        agent_id: agent_id.clone(),
+        turn_id: turn_id.clone(),
+        message: DialogMessage::assistant("final", Vec::new(), 99),
+        finish_reason: FinishReason::Stop,
+        usage,
+    });
+    assert_roundtrip(LlmErrorEvent {
+        session_id: session_id.clone(),
+        agent_id: agent_id.clone(),
+        turn_id: turn_id.clone(),
+        provider: "openai".to_string(),
+        message: "rate limited".to_string(),
+        retryable: true,
+    });
+    assert_roundtrip(ToolBatchRequestedEvent {
+        session_id: session_id.clone(),
+        agent_id: agent_id.clone(),
+        turn_id: turn_id.clone(),
+        batch_id: "batch-1".to_string(),
+        calls: vec![sample_call()],
+    });
+    assert_roundtrip(ToolCallStartedEvent {
+        session_id: session_id.clone(),
+        agent_id: agent_id.clone(),
+        turn_id: turn_id.clone(),
+        call: sample_call(),
+    });
+    assert_roundtrip(ToolOutputChunkEvent {
+        session_id: session_id.clone(),
+        agent_id: agent_id.clone(),
+        turn_id: turn_id.clone(),
+        call_id: "call-1".to_string(),
+        stream: "stdout".to_string(),
+        chunk: "line 1\n".to_string(),
+    });
+    assert_roundtrip(ToolCallCompletedEvent {
+        session_id: session_id.clone(),
+        agent_id: agent_id.clone(),
+        turn_id: turn_id.clone(),
+        result: sample_result(),
+        duration_ms: 12,
+    });
+    assert_roundtrip(ToolBatchCompletedEvent {
+        session_id: session_id.clone(),
+        agent_id: agent_id.clone(),
+        turn_id: turn_id.clone(),
+        batch_id: "batch-1".to_string(),
+        results: vec![sample_result()],
+    });
+    assert_roundtrip(FrontendOutputDisplayEvent {
+        session_id: Some(session_id),
+        content: "hello".to_string(),
+        is_stream_chunk: false,
+    });
+    assert_roundtrip(FrontendOutputDisplayEvent {
+        session_id: None,
+        content: "startup notice".to_string(),
+        is_stream_chunk: true,
+    });
+}
+
+#[test]
+fn empty_extension_slots_are_omitted_and_present_slots_roundtrip() {
+    let plain = DialogMessage::user("hello", 1);
+    let plain_json = serde_json::to_value(&plain).expect("serialize");
+    assert!(plain_json.get("tool_calls").is_none());
+    assert!(plain_json.get("tool_call_id").is_none());
+    assert!(plain_json.get("extra").is_none());
+
+    let mut extra = Map::new();
+    extra.insert("reasoning".to_string(), json!({"trace": [1, 2, 3]}));
+    let enriched = DialogMessage {
+        extra,
+        ..DialogMessage::user("hello", 1)
+    };
+    let enriched_json = serde_json::to_value(&enriched).expect("serialize");
+    assert_eq!(enriched_json["extra"]["reasoning"]["trace"], json!([1, 2, 3]));
+    assert_roundtrip(enriched);
+
+    let bare_meta = SessionMeta {
+        session_id: SessionId::new("session-2"),
+        title: None,
+        created_at_ms: 5,
+        tags: Vec::new(),
+        metadata: BTreeMap::new(),
+        extra: Map::new(),
+    };
+    let bare_json = serde_json::to_value(&bare_meta).expect("serialize");
+    assert!(bare_json.get("tags").is_none());
+    assert!(bare_json.get("metadata").is_none());
+    assert!(bare_json.get("extra").is_none());
+    assert_roundtrip(bare_meta);
+}
+
+#[test]
+fn tool_llm_subagent_and_metrics_dtos_roundtrip() {
+    let definition = ToolDefinition {
+        name: "execute_command".to_string(),
+        description: "Runs one allowlisted command".to_string(),
+        parameters: vec![
+            ParameterSpec {
+                name: "argv".to_string(),
+                description: "Command and arguments".to_string(),
+                param_type: ParamType::Array,
+                required: true,
+                default: None,
+            },
+            ParameterSpec {
+                name: "cwd".to_string(),
+                description: "Working directory".to_string(),
+                param_type: ParamType::String,
+                required: false,
+                default: Some(json!("/workspace")),
+            },
+        ],
+        raw_json_schema: Some(json!({"type": "object", "additionalProperties": false})),
+    };
+    assert_roundtrip(definition.clone());
+
+    let definition_json = serde_json::to_value(&definition).expect("serialize");
+    assert_eq!(definition_json["parameters"][0]["param_type"], json!("array"));
+    assert!(definition_json.get("raw_json_schema").is_some());
+
+    let request = LlmRequest {
+        provider: "openai".to_string(),
+        model: "gpt-4.1".to_string(),
+        system_prompt: Some("be precise".to_string()),
+        messages: vec![DialogMessage::user("hi", 1)],
+        tools: vec![definition],
+        temperature: Some(0.5),
+        max_tokens: Some(4096),
+        timeout_ms: Some(60_000),
+        max_retries: Some(3),
+        extra: args(&[("reasoning_effort", json!("medium"))]),
+    };
+    let encoded = serde_json::to_string(&request).expect("serialize");
+    let decoded: LlmRequest = serde_json::from_str(&encoded).expect("deserialize");
+    assert_eq!(decoded.provider, request.provider);
+    assert_eq!(decoded.model, request.model);
+    assert_eq!(decoded.system_prompt, request.system_prompt);
+    assert_eq!(decoded.messages, request.messages);
+    assert_eq!(decoded.tools, request.tools);
+    assert_eq!(
+        decoded.temperature.map(f32::to_bits),
+        request.temperature.map(f32::to_bits)
+    );
+    assert_eq!(decoded.max_tokens, request.max_tokens);
+    assert_eq!(decoded.timeout_ms, request.timeout_ms);
+    assert_eq!(decoded.max_retries, request.max_retries);
+    assert_eq!(decoded.extra, request.extra);
+
+    assert_roundtrip(LlmResponse {
+        message: DialogMessage::assistant("answer", Vec::new(), 2),
+        finish_reason: FinishReason::Stop,
+        usage: TokenUsage {
+            input_tokens: 10,
+            output_tokens: 4,
+        },
+        extra: args(&[("provider_request_id", json!("req-7"))]),
+    });
+
+    assert_roundtrip(SubagentSpec {
+        name: Some("writer".to_string()),
+        task: "document the protocol crate".to_string(),
+        context_mode: ContextMode::SharedWorkspace,
+        system_prompt_override: None,
+        provider_override: Some("anthropic".to_string()),
+        model_override: None,
+        allowed_tools: Some(vec!["read_file".to_string()]),
+        max_iterations: Some(12),
+        timeout_ms: Some(90_000),
+        extra: args(&[("quota_class", json!("background"))]),
+    });
+
+    assert_roundtrip(SubagentResult {
+        child_agent_id: AgentId::new("agent-child"),
+        status: TurnCompletionStatus::ShortCircuited,
+        output: "handled by hook".to_string(),
+        total_usage: TokenUsage::default(),
+    });
+
+    assert_roundtrip(AgentMetrics {
+        total_turns: 4,
+        total_input_tokens: 1_000,
+        total_output_tokens: 250,
+        total_tool_calls: 9,
+        failed_tool_calls: 1,
+        total_subagents_spawned: 2,
+        config_reloads_succeeded: 3,
+        config_reloads_failed: 1,
+    });
+}
+
+#[test]
+fn llm_request_timeout_and_retry_overrides_roundtrip_as_options() {
+    let base = LlmRequest {
+        provider: "stub".to_string(),
+        model: "stub-1".to_string(),
+        system_prompt: None,
+        messages: Vec::new(),
+        tools: Vec::new(),
+        temperature: None,
+        max_tokens: None,
+        timeout_ms: None,
+        max_retries: None,
+        extra: Map::new(),
+    };
+
+    let encoded = serde_json::to_value(&base).expect("LlmRequest must serialize");
+    assert!(encoded["timeout_ms"].is_null());
+    assert!(encoded["max_retries"].is_null());
+    let decoded: LlmRequest = serde_json::from_value(encoded).expect("LlmRequest must deserialize");
+    assert_eq!(
+        decoded.timeout_ms, None,
+        "None must represent the provider default"
+    );
+    assert_eq!(
+        decoded.max_retries, None,
+        "None must represent the provider default"
+    );
+
+    let disabled = LlmRequest {
+        timeout_ms: Some(0),
+        max_retries: Some(0),
+        ..base.clone()
+    };
+    let encoded = serde_json::to_value(&disabled).expect("LlmRequest must serialize");
+    assert_eq!(encoded["timeout_ms"].as_u64(), Some(0));
+    assert_eq!(encoded["max_retries"].as_u64(), Some(0));
+    let decoded: LlmRequest = serde_json::from_value(encoded).expect("LlmRequest must deserialize");
+    assert_eq!(
+        decoded.timeout_ms,
+        Some(0),
+        "Some(0) must survive as an explicit disable"
+    );
+    assert_eq!(
+        decoded.max_retries,
+        Some(0),
+        "Some(0) must survive as an explicit disable"
+    );
+
+    let explicit = LlmRequest {
+        timeout_ms: Some(30_000),
+        max_retries: Some(5),
+        ..base
+    };
+    let encoded = serde_json::to_value(&explicit).expect("LlmRequest must serialize");
+    assert_eq!(encoded["timeout_ms"].as_u64(), Some(30_000));
+    assert_eq!(encoded["max_retries"].as_u64(), Some(5));
+    let decoded: LlmRequest = serde_json::from_value(encoded).expect("LlmRequest must deserialize");
+    assert_eq!(decoded.timeout_ms, Some(30_000));
+    assert_eq!(decoded.max_retries, Some(5));
+}

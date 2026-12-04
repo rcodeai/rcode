@@ -1,0 +1,348 @@
+//! Domain identifiers, conversation DTOs, session/agent/turn state, and workspace policy.
+//!
+//! Spec: PROTO-API-01, PROTO-INV-02
+
+use rcode_core::{CoreError, CoreResult};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+
+/// Strongly typed session identifier (`CTR-API-03` key `session.meta`).
+///
+/// Spec: PROTO-API-01
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SessionId(pub String);
+
+impl SessionId {
+    /// Wraps any string-like value as a session identifier.
+    pub fn new(id: impl Into<String>) -> Self {
+        Self(id.into())
+    }
+}
+
+/// Strongly typed agent-context identifier.
+///
+/// Spec: PROTO-API-01
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct AgentId(pub String);
+
+impl AgentId {
+    /// Wraps any string-like value as an agent identifier.
+    pub fn new(id: impl Into<String>) -> Self {
+        Self(id.into())
+    }
+}
+
+/// Strongly typed turn identifier.
+///
+/// Spec: PROTO-API-01
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct TurnId(pub String);
+
+impl TurnId {
+    /// Wraps any string-like value as a turn identifier.
+    pub fn new(id: impl Into<String>) -> Self {
+        Self(id.into())
+    }
+}
+
+/// Author role of a single conversation message.
+///
+/// Spec: PROTO-API-01
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Role {
+    System,
+    User,
+    Assistant,
+    Tool,
+}
+
+/// Structured JSON tool invocation requested by an LLM.
+///
+/// Spec: PROTO-API-01, PROTO-DEC-01
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolCallRequest {
+    pub id: String,
+    pub name: String,
+    /// Structured JSON object arguments validated against `ToolDefinition::parameters`.
+    pub arguments: serde_json::Map<String, Value>,
+}
+
+/// Outcome of a single executed tool invocation.
+///
+/// Spec: PROTO-API-01
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolCallResult {
+    pub call_id: String,
+    pub name: String,
+    pub output: String,
+    pub is_error: bool,
+    pub truncated: bool,
+}
+
+/// A single conversation message exchanged between the agent loop, providers, and storage.
+///
+/// `extra` is an open extension slot (reasoning traces, attachments, custom tags, ...) so new
+/// features persist and pass domain-specific metadata without editing `rcode-protocol`.
+///
+/// Spec: PROTO-API-01
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DialogMessage {
+    pub role: Role,
+    pub content: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_calls: Vec<ToolCallRequest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+    pub timestamp_ms: u64,
+    /// Open extension slot for future features without editing `rcode-protocol`.
+    #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
+    pub extra: serde_json::Map<String, Value>,
+}
+
+impl DialogMessage {
+    /// Builds a system message.
+    pub fn system(content: impl Into<String>, timestamp_ms: u64) -> Self {
+        Self {
+            role: Role::System,
+            content: content.into(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            timestamp_ms,
+            extra: serde_json::Map::new(),
+        }
+    }
+
+    /// Builds a user message.
+    pub fn user(content: impl Into<String>, timestamp_ms: u64) -> Self {
+        Self {
+            role: Role::User,
+            content: content.into(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            timestamp_ms,
+            extra: serde_json::Map::new(),
+        }
+    }
+
+    /// Builds an assistant message, optionally carrying requested tool calls.
+    pub fn assistant(
+        content: impl Into<String>,
+        tool_calls: Vec<ToolCallRequest>,
+        timestamp_ms: u64,
+    ) -> Self {
+        Self {
+            role: Role::Assistant,
+            content: content.into(),
+            tool_calls,
+            tool_call_id: None,
+            timestamp_ms,
+            extra: serde_json::Map::new(),
+        }
+    }
+
+    /// Builds a tool-result message correlated with `result.call_id`.
+    pub fn tool_result(result: &ToolCallResult, timestamp_ms: u64) -> Self {
+        Self {
+            role: Role::Tool,
+            content: result.output.clone(),
+            tool_calls: Vec::new(),
+            tool_call_id: Some(result.call_id.clone()),
+            timestamp_ms,
+            extra: serde_json::Map::new(),
+        }
+    }
+}
+
+/// Token accounting for a single LLM call or an aggregated turn.
+///
+/// Spec: PROTO-API-01
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenUsage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+}
+
+/// Why an LLM call stopped producing output.
+///
+/// Spec: PROTO-API-01
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FinishReason {
+    Stop,
+    ToolCalls,
+    MaxTokens,
+    Cancelled,
+    Error,
+}
+
+/// How a subagent's message history relates to its parent's history.
+///
+/// Spec: PROTO-API-01
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextMode {
+    /// Clean empty history seeded only with the subagent's task prompt.
+    Isolated,
+    /// Point-in-time snapshot clone of the parent agent's message history; subsequent writes diverge.
+    ForkedSnapshot,
+    /// Isolated history plus read/append access to the ancestor Session's shared `ArtifactStore`.
+    SharedWorkspace,
+}
+
+/// Persisted metadata describing one session.
+///
+/// Spec: PROTO-API-01
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionMeta {
+    pub session_id: SessionId,
+    pub title: Option<String>,
+    pub created_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub metadata: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
+    pub extra: serde_json::Map<String, Value>,
+}
+
+/// Identity and permission context of one agent scope (`CTR-API-03` key `agent.context`).
+///
+/// Spec: PROTO-API-01
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentContextState {
+    pub session_id: SessionId,
+    pub agent_id: AgentId,
+    pub parent_agent_id: Option<AgentId>,
+    pub depth: u32,
+    pub context_mode: ContextMode,
+    /// Optional narrowed allowlist of tool names; `None` inherits parent's effective allowlist.
+    pub allowed_tools: Option<Vec<String>>,
+}
+
+/// Live state of one in-flight turn (`CTR-API-03` key `turn.state`).
+///
+/// Spec: PROTO-API-01
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnState {
+    pub session_id: SessionId,
+    pub agent_id: AgentId,
+    pub turn_id: TurnId,
+    pub iteration: u32,
+    pub provider: String,
+    pub model: String,
+    pub started_at_ms: u64,
+}
+
+/// Effective workspace sandbox policy inherited by every child scope.
+///
+/// Spec: PROTO-API-01, PROTO-INV-02
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspacePolicy {
+    /// Strict ancestor roots, root-first (outermost first); empty for the root policy. Shared and
+    /// immutable (`Arc<[PathBuf]>`) so inherited lookups clone cheaply. Serialized as a JSON array
+    /// and required on deserialization (no serde default).
+    pub ancestor_roots: Arc<[PathBuf]>,
+    pub workspace_root: PathBuf,
+    pub default_timeout_ms: u64,
+    pub max_output_bytes: usize,
+    /// Empty vector means deny-by-default (no shell commands allowed).
+    pub allowed_commands: Vec<String>,
+}
+
+impl WorkspacePolicy {
+    /// Returns a strictly narrower policy for child scopes.
+    ///
+    /// The requested root must stay inside this policy's root (checked lexically, since this crate
+    /// performs no filesystem access), timeout and output caps are capped with `min()`, and the
+    /// effective command allowlist becomes the intersection of both allowlists. A root that
+    /// normalizes to the current directory (`.`, `./`, or an empty path) accepts only relative
+    /// children that do not climb out with `..`.
+    ///
+    /// The returned policy's `ancestor_roots` is this policy's chain followed by this policy's own
+    /// normalized root, so it is root-first and records every strict ancestor. The requested
+    /// policy's ancestry is ignored and never trusted.
+    ///
+    /// Spec: PROTO-INV-02, PROTO-API-01
+    pub fn narrow(&self, requested: &WorkspacePolicy) -> CoreResult<WorkspacePolicy> {
+        let parent_root = normalize_root(&self.workspace_root);
+        let child_root = normalize_root(&requested.workspace_root);
+
+        if parent_root.as_os_str().is_empty() {
+            // A root that normalizes to the current directory (`.`, `./`, or an empty path) can
+            // only be narrowed by relative roots that do not climb out with `..`.
+            let escapes = child_root.as_os_str().is_empty()
+                || child_root.is_absolute()
+                || matches!(child_root.components().next(), Some(Component::ParentDir));
+            if escapes {
+                return Err(CoreError::Config(format!(
+                    "workspace policy narrowing rejected: requested root '{}' escapes the relative parent root '{}'",
+                    requested.workspace_root.display(),
+                    self.workspace_root.display()
+                )));
+            }
+        }
+
+        if !parent_root.as_os_str().is_empty() && !child_root.starts_with(&parent_root) {
+            return Err(CoreError::Config(format!(
+                "workspace policy narrowing rejected: requested root '{}' escapes parent root '{}'",
+                requested.workspace_root.display(),
+                self.workspace_root.display()
+            )));
+        }
+
+        let mut allowed_commands = Vec::with_capacity(requested.allowed_commands.len());
+        for command in &requested.allowed_commands {
+            if self.allowed_commands.contains(command) && !allowed_commands.contains(command) {
+                allowed_commands.push(command.clone());
+            }
+        }
+
+        let mut ancestor_roots = Vec::with_capacity(self.ancestor_roots.len() + 1);
+        ancestor_roots.extend(self.ancestor_roots.iter().cloned());
+        ancestor_roots.push(ancestor_boundary(parent_root));
+
+        Ok(WorkspacePolicy {
+            ancestor_roots: ancestor_roots.into(),
+            workspace_root: child_root,
+            default_timeout_ms: self.default_timeout_ms.min(requested.default_timeout_ms),
+            max_output_bytes: self.max_output_bytes.min(requested.max_output_bytes),
+            allowed_commands,
+        })
+    }
+}
+
+/// Projects an already-normalized trusted root onto an ancestry-chain boundary, keeping explicit
+/// `.` for a root that resolves to the current directory instead of dropping the boundary.
+fn ancestor_boundary(normalized: PathBuf) -> PathBuf {
+    if normalized.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        normalized
+    }
+}
+
+/// Lexically normalizes a path (`.` removal and `..` folding) without touching the filesystem.
+///
+/// `..` components saturate at a path root; for relative paths that begin with `..` the leading
+/// parents are preserved, so a normalized relative path can never gain ancestor traversal weight.
+fn normalize_root(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => match normalized.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    normalized.pop();
+                }
+                Some(Component::RootDir) | Some(Component::Prefix(_)) => {}
+                _ => normalized.push(Component::ParentDir.as_os_str()),
+            },
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
+}

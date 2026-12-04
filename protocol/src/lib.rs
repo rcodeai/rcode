@@ -1,0 +1,31 @@
+//! Shared, zero-I/O domain protocol for rcode agents (`rcode-protocol`).
+//!
+//! This crate owns the frozen core domain identifiers, extensible conversation/tool/LLM/session/
+//! subagent DTOs, the service/registry contracts consumed by official and user extensions, and the
+//! compile-time typed `StateKey<T>` / `EventTopic<T>` / `HookKey<P>` constants that keep every
+//! component interoperating without sibling coupling.
+//!
+//! It deliberately contains no I/O, no runtime, and no orchestration logic (`PROTO-INV-01`,
+//! `PROTO-EXC-01..04`): only plain data, pure narrowing helpers, and thin thread-safe registries.
+//!
+//! Spec: PROTO-API-01..07
+
+mod artifact;
+mod domain;
+mod events;
+mod llm;
+mod mailbox;
+mod metrics;
+mod session;
+mod tools;
+
+pub mod keys;
+
+pub use artifact::*;
+pub use domain::*;
+pub use events::*;
+pub use llm::*;
+pub use mailbox::*;
+pub use metrics::*;
+pub use session::*;
+pub use tools::*;
