@@ -4,8 +4,10 @@ export default defineConfig({
   title: 'rcode',
   description: 'Extensible, spec-driven AI coding agent in Rust',
   base: '/rcode/',
+  head: [['link', { rel: 'icon', type: 'image/svg+xml', href: '/rcode/logo.svg' }]],
   lastUpdated: true,
   themeConfig: {
+    logo: '/logo.svg',
     nav: [
       { text: 'Guide', link: '/guide/getting-started', activeMatch: '/guide/' },
       { text: 'Presets', link: '/presets/', activeMatch: '/presets/' },

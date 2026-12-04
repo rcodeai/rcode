@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
+  <defs>
+    <linearGradient id="rcodeBg" x1="16" y1="12" x2="112" y2="116" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#271810"/>
+      <stop offset="100%" stop-color="#140c08"/>
+    </linearGradient>
+    <linearGradient id="rcodeAccent" x1="28" y1="24" x2="104" y2="104" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#fb923c"/>
+      <stop offset="55%" stop-color="#ea580c"/>
+      <stop offset="100%" stop-color="#c2410c"/>
+    </linearGradient>
+    <linearGradient id="rcodeRim" x1="12" y1="12" x2="116" y2="116" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#fdba74" stop-opacity="0.75"/>
+      <stop offset="100%" stop-color="#ea580c" stop-opacity="0.25"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="112" height="112" rx="28" fill="url(#rcodeBg)" stroke="url(#rcodeRim)" stroke-width="3"/>
+  <!-- Outer hexagonal microkernel ring -->
+  <path d="M64 24L98 44V84L64 104L30 84V44L64 24Z" stroke="url(#rcodeAccent)" stroke-width="4.5" stroke-linejoin="round" opacity="0.32"/>
+  <!-- Terminal prompt chevron '>' -->
+  <path d="M40 48L58 64L40 80" stroke="url(#rcodeAccent)" stroke-width="9" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Blinking cursor / kernel core bar '_' -->
+  <path d="M66 80H88" stroke="#fed7aa" stroke-width="9" stroke-linecap="round"/>
+  <!-- Extension node dots -->
+  <circle cx="64" cy="24" r="4.5" fill="#fb923c"/>
+  <circle cx="98" cy="44" r="4.5" fill="#fb923c"/>
+  <circle cx="30" cy="84" r="4.5" fill="#ea580c"/>
+</svg>

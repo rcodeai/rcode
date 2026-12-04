@@ -3,30 +3,93 @@ layout: home
 
 hero:
   name: rcode
-  text: Extensible, spec-driven AI coding agent
-  tagline: A Rust microkernel with compile-time extension discovery and standalone presets.
+  text: Spec-driven AI coding agent in Rust
+  tagline: A domain-free async microkernel with compile-time extension discovery, crash-safe JSONL sessions, and standalone presets.
+  image:
+    src: /hero-diagram.svg
+    alt: rcode microkernel and extension topology
   actions:
     - theme: brand
       text: Get Started
       link: /guide/getting-started
     - theme: alt
-      text: Architecture
-      link: /developer/architecture
+      text: Explore Presets
+      link: /presets/
     - theme: alt
-      text: GitHub
-      link: https://github.com/rcodeai/rcode
+      text: Configuration
+      link: /configuration/
 
 features:
-  - title: Domain-free async microkernel
-    details: Hierarchical Scope cancellation, typed services, ordered hooks, reliable and broadcast event buses, versioned config snapshots with atomic hot reload, and cooperative checkpoint/restore orchestration.
-  - title: Compile-time static discovery
-    details: rcode-build generates deterministic registration code from active direct Cargo dependencies declaring package metadata—without dlopen or a scripting runtime.
-  - title: Pure-Rust networking and TLS
-    details: HTTP and TLS use reqwest with rustls, ring, and bundled WebPKI roots, avoiding openssl-sys and native-tls.
-  - title: Crash-safe persistence and checkpoints
-    details: Append-only JSONL session storage with fsync_on_append enabled by default in presets and cross-process leases, paired with generational file-backed graceful checkpoints.
-  - title: Standalone presets
-    details: Choose rcode-chatbot for an interactive CLI or opt-in TUI, rcode-daemon for headless JSON-RPC 2.0, or rcode-minimal as a custom-composition starter.
-  - title: Zero-modification extensibility
-    details: Add custom tools, hooks, providers, or hot-reloadable configuration namespaces through user extensions without modifying core, protocol, or official extension code.
+  - icon: '<svg xmlns="http://www.w3.org/2000/svg" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M4.93 4.93l2.12 2.12M16.95 16.95l2.12 2.12M2 12h3M19 12h3M4.93 19.07l2.12-2.12M16.95 7.05l2.12-2.12"/></svg>'
+    title: Domain-free async microkernel
+    details: Hierarchical Scope cancellation, typed services, ordered hooks, reliable and broadcast event buses, atomic hot reload, and cooperative checkpoint orchestration.
+  - icon: '<svg xmlns="http://www.w3.org/2000/svg" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><path d="M14 17.5h7M17.5 14v7"/></svg>'
+    title: Compile-time static discovery
+    details: rcode-build generates deterministic registration code from direct Cargo dependencies declaring package metadata—zero dlopen or scripting runtime overhead.
+  - icon: '<svg xmlns="http://www.w3.org/2000/svg" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg>'
+    title: Pure-Rust networking and TLS
+    details: HTTP and TLS run on reqwest with rustls, ring, and bundled WebPKI roots, keeping builds free of openssl-sys and native-tls.
+  - icon: '<svg xmlns="http://www.w3.org/2000/svg" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v6c0 1.66 3.58 3 8 3s8-1.34 8-3V5"/><path d="M4 11v6c0 1.66 3.58 3 8 3s8-1.34 8-3v-6"/></svg>'
+    title: Crash-safe persistence and checkpoints
+    details: Append-only JSONL session storage with fsync_on_append enabled in presets and cross-process leases, paired with generational file-backed checkpoints.
+  - icon: '<svg xmlns="http://www.w3.org/2000/svg" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>'
+    title: Standalone runnable presets
+    details: Pick rcode-chatbot for interactive CLI or opt-in TUI, rcode-daemon for headless JSON-RPC 2.0, or rcode-minimal as a clean composition starter.
+  - icon: '<svg xmlns="http://www.w3.org/2000/svg" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2v4M12 18v4M4.93 4.93l2.83 2.83M16.24 16.24l2.83 2.83M2 12h4M18 12h4"/><circle cx="12" cy="12" r="4"/></svg>'
+    title: Zero-modification extensibility
+    details: Register custom tools, hooks, LLM providers, or hot-reloadable config namespaces via user extensions without patching core or official crates.
 ---
+
+<div class="rcode-home-section">
+  <div class="rcode-section-header">
+    <span class="rcode-section-kicker">Quick Start</span>
+    <h2 class="rcode-section-title">From zero to your first session in two steps</h2>
+    <p class="rcode-section-desc">Declare a provider in <code>rcode.toml</code>, export your API key, and launch from <code>rcode/</code>.</p>
+  </div>
+
+  <div class="rcode-quickstart-grid">
+    <div class="rcode-panel">
+      <div class="rcode-panel-title">
+        <span>1. Configure provider</span>
+        <span class="rcode-panel-badge">rcode/rcode.toml</span>
+      </div>
+
+```toml
+[llm_providers.providers.openai]
+kind = "openai"
+# api_key_env defaults to "OPENAI_API_KEY"
+# base_url defaults to "https://api.openai.com/v1"
+```
+
+  </div>
+
+  <div class="rcode-panel">
+      <div class="rcode-panel-title">
+        <span>2. Run interactive assistant</span>
+        <span class="rcode-panel-badge">CLI / TUI</span>
+      </div>
+
+```sh
+cd rcode
+export OPENAI_API_KEY="sk-..."
+
+# Line-oriented CLI (default)
+cargo run --release --manifest-path presets/chatbot/Cargo.toml
+
+# Full-screen TUI (activates automatically on a TTY)
+cargo run --release --manifest-path presets/chatbot/Cargo.toml --features tui
+```
+
+  </div>
+  </div>
+</div>
+
+<div class="rcode-home-section">
+  <div class="rcode-section-header">
+    <span class="rcode-section-kicker">Presets</span>
+    <h2 class="rcode-section-title">Choose the binary shape that fits your workflow</h2>
+    <p class="rcode-section-desc">Each preset ships with an isolated <code>Cargo.lock</code> and restores its latest checkpoint generation on startup.</p>
+  </div>
+
+  <PresetCards />
+</div>
