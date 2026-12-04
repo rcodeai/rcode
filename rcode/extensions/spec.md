@@ -8,7 +8,7 @@
 
 Defines the container rules for official first-party extensions under `extensions/`. Official extensions are decomposed into 8 orthogonal crates implementing all domain, storage, provider, tooling, configuration, frontend, and observability capabilities outside `rcode-core` (`DIR-INV-01`, `DIR-INV-02`, `ARCH-INV-01`).
 
-Checkpoint participation is part of the mandatory `rcode_core::Extension` contract for every child extension (`EXT-INV-07`, `CORE-API-09`): each one explicitly declares `Stateless` or supplies its `CheckpointParticipant`, contributes `quiesce` fences for every ingress, producer, internal-admission, or observer role it owns, and joins its own producer/publication futures before its `DrainProducers` returns. Root-level shared components such as `checkpoint_support/` are not members of this container: compositions register them explicitly (`CTR-INV-05`), and this container's participation rules do not apply to them.
+Checkpoint participation is part of the mandatory `rcode_core::Extension` contract for every child extension (`EXT-INV-07`, `CORE-API-09`): each one explicitly declares `Stateless` or supplies its `CheckpointParticipant`, contributes `quiesce` fences for every ingress, producer, internal-admission, or observer role it owns, and joins its own producer/publication futures before its `DrainProducers` returns. Workspace-level shared components such as `rcode/checkpoint_support/` are not members of this container: compositions register them explicitly (`CTR-INV-05`), and this container's participation rules do not apply to them.
 
 ## Structure & Naming Conventions
 

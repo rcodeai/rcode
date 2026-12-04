@@ -326,10 +326,10 @@ impl<P: Send + 'static> HookKey<P> {
 ## Workspace & Dependency Policy
 
 - **`CTR-INV-05` (Workspace Layout & Toolchain)**:
-  - Root `Cargo.toml` `[workspace]` manages `core`, `build_support`, `protocol`, `checkpoint_support`, `extensions/*`, and `user_extensions/*`.
-  - Each `presets/<name>/` is a standalone Cargo project outside the root `[workspace]` with its own `Cargo.toml` and `build.rs` invoking `rcode-build`.
-  - Common third-party crate versions are centralized in root `[workspace.dependencies]`.
-  - All crates target Rust edition `2021`. `rust-toolchain.toml` selects the `stable` channel (`channel = "stable"`) instead of pinning one exact toolchain, and the minimum supported Rust version `1.99` is declared once via Cargo `rust-version` in root `[workspace.package]`; workspace members inherit that workspace minimum, while standalone `presets/<name>/` projects declare their own `rust-version`. `rust-version` is a minimum compiler requirement, not a major-version upper bound, so any newer stable toolchain remains valid.
+  - The workspace-root `rcode/Cargo.toml` `[workspace]` manages `core`, `build_support`, `protocol`, `checkpoint_support`, `extensions/*`, and `user_extensions/*`.
+  - Each `presets/<name>/` is a standalone Cargo project outside the `rcode/Cargo.toml` `[workspace]` with its own `Cargo.toml` and `build.rs` invoking `rcode-build`.
+  - Common third-party crate versions are centralized in `rcode/Cargo.toml` `[workspace.dependencies]`.
+  - All crates target Rust edition `2021`. `rcode/rust-toolchain.toml` selects the `stable` channel (`channel = "stable"`) instead of pinning one exact toolchain, and the minimum supported Rust version `1.99` is declared once via Cargo `rust-version` in `rcode/Cargo.toml` `[workspace.package]`; workspace members inherit that workspace minimum, while standalone `presets/<name>/` projects declare their own `rust-version`. `rust-version` is a minimum compiler requirement, not a major-version upper bound, so any newer stable toolchain remains valid.
 - **`CTR-INV-06` (Crate Naming, Static TLS, Logging, & Secret Redaction)**:
   - Official package mapping:
     - `core/` → `rcode-core`

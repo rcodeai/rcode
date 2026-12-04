@@ -16,7 +16,7 @@ Before lifecycle initialization, the preset registers `PresetDefaults` with only
 
 Checkpoint preparation has a 30,000 ms deadline, separate from the 5,000 ms ordinary run-task shutdown timeout. A missing checkpoint backend fails startup with `CoreError::ServiceMissing`; initialization restores the newest complete generation before the daemon admits requests.
 
-Build the standalone binary with:
+From the repository root, run the standalone binary build in `rcode/presets/daemon/`:
 
 ```sh
 cargo build --release

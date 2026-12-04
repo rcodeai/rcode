@@ -17,10 +17,10 @@
 
 ## Workspace & Architecture
 
-- [x] Root `Cargo.toml` (`[workspace]` members: `core`, `checkpoint_support`, `build_support`, `protocol`, `extensions/*`, `user_extensions/*`; `exclude = ["presets/*"]`; shared `[workspace.dependencies]`, `resolver = "2"`)
-- [x] `rust-toolchain.toml` (`stable` channel) and workspace minimum `rust-version = "1.99"` (edition 2021; standalone presets declare their own `rust-version`)
-- [x] Workspace dependency audit (`cargo tree` confirms pure-Rust `rustls` TLS and zero `openssl-sys` / `native-tls`)
-- [x] Workspace test hygiene verified against `CTR-INV-07` (`cargo test --workspace` passes in parallel offline with zero `std::env::set_var` races, zero hardcoded test ports, and isolated temp dirs)
+- [x] Workspace manifest `rcode/Cargo.toml` (workspace root; `[workspace]` members: `core`, `checkpoint_support`, `build_support`, `protocol`, `extensions/*`, `user_extensions/*`; `exclude = ["presets/*"]`; shared `[workspace.dependencies]`, `resolver = "2"`)
+- [x] `rcode/rust-toolchain.toml` (`stable` channel) and workspace minimum `rust-version = "1.99"` (edition 2021; standalone presets declare their own `rust-version`)
+- [x] Workspace dependency audit (`cargo tree`, run from `rcode/`, confirms pure-Rust `rustls` TLS and zero `openssl-sys` / `native-tls`)
+- [x] Workspace test hygiene verified against `CTR-INV-07` (`cargo test --workspace`, run from `rcode/`, passes in parallel offline with zero `std::env::set_var` races, zero hardcoded test ports, and isolated temp dirs)
 - [x] Shared checkpoint component (`checkpoint_support/` → `rcode-checkpoint-support` workspace member; file-backed `CheckpointBackend` explicitly registered by each composition, never `[package.metadata.rcode]`-discovered, and only the `presets/*` → `checkpoint_support/` → `core/` dependency edge) (`ARCH-INV-02`, `CSP-API-01`)
 
 ## Presets (`presets/spec.md`)

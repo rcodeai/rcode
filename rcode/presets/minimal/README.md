@@ -21,7 +21,7 @@ Add an auto-discoverable extension crate under `[dependencies]` in `Cargo.toml`.
 
 ## Build
 
-From `presets/minimal/`, build the standalone release binary with:
+From the repository root, run the standalone release build in `rcode/presets/minimal/`:
 
 ```sh
 cargo build --release

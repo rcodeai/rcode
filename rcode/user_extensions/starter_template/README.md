@@ -4,7 +4,7 @@ This crate is a copy-ready example of a statically discovered `rcode_core::Exten
 
 ## Copy and Rename
 
-Copy the directory into a new extension crate:
+From the workspace root (`rcode/`), copy the directory into a new extension crate:
 
 ```sh
 cp -R user_extensions/starter_template user_extensions/my_guard
@@ -23,7 +23,7 @@ The in-repository manifest inherits the workspace Rust version and dependency ve
 
 ## Add It to a Preset
 
-To include the original template without editing upstream preset files, copy `presets/minimal/` or `presets/chatbot/` to your own standalone preset (for example, `presets/my_preset/`) as described in [User Presets](../../presets/spec.md#user-presets), or use your own custom composition (`DIR-INV-04`). Add a path dependency under `[dependencies]` in the copied preset's or custom composition's `Cargo.toml`. The examples below assume a preset at `presets/my_preset/`; adjust relative paths for other locations, including the preset's existing dependencies if needed:
+From the workspace root (`rcode/`), include the original template without editing upstream preset files by copying `presets/minimal/` or `presets/chatbot/` to your own standalone preset (for example, `presets/my_preset/`) as described in [User Presets](../../presets/spec.md#user-presets), or use your own custom composition (`DIR-INV-04`). Add a path dependency under `[dependencies]` in the copied preset's or custom composition's `Cargo.toml`. The examples below assume a preset at `presets/my_preset/`; adjust relative paths for other locations, including the preset's existing dependencies if needed:
 
 ```toml
 rcode-user-starter-template = { path = "../../user_extensions/starter_template" }

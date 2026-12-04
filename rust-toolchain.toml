@@ -1,5 +1,0 @@
-# Workspace toolchain selection (CTR-INV-05): use the stable channel instead of
-# pinning an exact release. The workspace MSRV is declared in root Cargo.toml
-# under `[workspace.package] rust-version`.
-[toolchain]
-channel = "stable"

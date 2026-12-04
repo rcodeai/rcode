@@ -91,8 +91,8 @@
       requirements and the explicit test-only in-memory backend.
 - [ ] `architecture.spec.md`: verify the shared-component layer
       `presets → checkpoint_support → core`; extensions and user extensions cannot depend
-      on it; it cannot depend on protocol/extensions/presets/build support; a root-level
-      shared component may implement `Extension` without `extensions/*`
+      on it; it cannot depend on protocol/extensions/presets/build support; a workspace-level
+      shared component (`rcode/checkpoint_support/`) may implement `Extension` without `extensions/*`
       metadata/discovery rules (`ARCH-INV-02`, `ARCH-INV-04`).
 
 ## Landed Sibling Contracts (Verify No Drift)

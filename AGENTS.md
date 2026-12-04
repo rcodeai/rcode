@@ -4,7 +4,7 @@
 
 This project follows **spec-driven development**:
 
-- **`core.spec.md` is the binding project core direction (North Star)**: All lower-tier specs, architectural decisions, contracts, and implementations MUST align with root `core.spec.md` and MUST NEVER violate its invariants (`DIR-INV-*`) or exclusions (`DIR-EXC-*`).
+- **Workspace-root `rcode/core.spec.md` is the binding project core direction (North Star)**: All lower-tier specs, architectural decisions, contracts, and implementations MUST align with `rcode/core.spec.md` and MUST NEVER violate its invariants (`DIR-INV-*`) or exclusions (`DIR-EXC-*`).
 - **`*.spec.md` / `spec.md` are strictly read-only design contracts** owned by the user. Agents MUST NEVER auto-modify, create, or delete any spec file without explicit user instruction.
 - **`tasks.md` tracks living execution progress** (`- [ ]` / `- [x]`), completely separated from spec files. Agents MAY update checkboxes in `tasks.md` after completing and verifying the corresponding work.
 - **Project-agnostic governance**: `AGENTS.md` defines only the specification governance rules. Project-specific architecture, components, domain rules, and contracts live solely in the project's spec files.
@@ -19,38 +19,45 @@ Specs exist across four authority levels (Tier 0–Tier 3) and three directory t
 
 ```text
 <repo-root>/
-├── core.spec.md                  # Tier 0: Project core direction (immutable North Star)
-├── architecture.spec.md          # Tier 1: Global architecture
-├── contracts.spec.md             # Tier 1: Cross-cutting contracts
-├── tasks.md                      # Root implementation checklist (optional)
-├── <container>/
-│   ├── spec.md                   # Tier 2: Container rules
-│   └── <component>/
-│       ├── spec.md               # Tier 3: Component contract
-│       ├── tasks.md              # Component implementation checklist
-│       └── src/                  # No spec.md inside internal dirs
-└── <standalone-component>/
-    ├── spec.md                   # Tier 3: Component contract
-    ├── tasks.md
-    └── src/
+├── AGENTS.md                    # Repository-level specification governance
+├── README.md
+├── .gitignore
+└── rcode/                        # Rust workspace & specification root
+    ├── Cargo.toml                # Rust workspace manifest
+    ├── rust-toolchain.toml
+    ├── core.spec.md              # Tier 0: Project core direction (immutable North Star)
+    ├── architecture.spec.md     # Tier 1: Global architecture
+    ├── contracts.spec.md        # Tier 1: Cross-cutting contracts
+    ├── tasks.md                 # Workspace-root implementation checklist (optional)
+    ├── <container>/
+    │   ├── spec.md              # Tier 2: Container rules
+    │   └── <component>/
+    │       ├── spec.md          # Tier 3: Component contract
+    │       ├── tasks.md         # Component implementation checklist
+    │       └── src/             # No spec.md inside internal dirs
+    └── <standalone-component>/
+        ├── spec.md              # Tier 3: Component contract
+        ├── tasks.md
+        └── src/
 ```
+All Rust code, Cargo manifests, task checklists, and `*.spec.md` files live under `rcode/`; `AGENTS.md`, `README.md`, and `.gitignore` remain at the repository root.
 
-1. **Root `core.spec.md` (Tier 0)** — Project core direction (North Star): immutable goals, invariants (`DIR-INV-*`), and non-negotiable exclusions (`DIR-EXC-*`) that no lower-tier spec or implementation may violate.
-2. **Root `architecture.spec.md` (Tier 1)** — Global architecture: layers, boundaries, dependency direction, and composition/extension model.
-3. **Root `contracts.spec.md` (Tier 1)** — Cross-cutting contracts shared across components: error model, shared state/context keys, event & hook naming/payload conventions, execution model (sync/async, lifecycle, ordering), and workspace dependency/versioning policy.
-4. **Container `<container>/spec.md` (Tier 2)** — Grouping directory rules: directory/naming conventions, entry requirements for child components, and container-level exclusions.
-5. **Component `<component>/spec.md` (Tier 3)** — Component-level contract at the crate/module/package root (e.g., `<container>/<component>/spec.md` or `<component>/spec.md`).
-Companion **`tasks.md`** files (at repo root and/or component root) hold implementation checklists.
+1. **Workspace-root `rcode/core.spec.md` (Tier 0)** — Project core direction (North Star): immutable goals, invariants (`DIR-INV-*`), and non-negotiable exclusions (`DIR-EXC-*`) that no lower-tier spec or implementation may violate.
+2. **Workspace-root `rcode/architecture.spec.md` (Tier 1)** — Global architecture: layers, boundaries, dependency direction, and composition/extension model.
+3. **Workspace-root `rcode/contracts.spec.md` (Tier 1)** — Cross-cutting contracts shared across components: error model, shared state/context keys, event & hook naming/payload conventions, execution model (sync/async, lifecycle, ordering), and workspace dependency/versioning policy.
+4. **Container `rcode/<container>/spec.md` (Tier 2)** — Grouping directory rules: directory/naming conventions, entry requirements for child components, and container-level exclusions.
+5. **Component `rcode/<component>/spec.md` (Tier 3)** — Component-level contract at the crate/module/package root (e.g., `rcode/<container>/<component>/spec.md` or `rcode/<component>/spec.md`).
+Companion `tasks.md` files (at the workspace root (`rcode/`) and/or component root) hold implementation checklists.
 
 ### Single Source of Truth (SSOT) Rules
 
 - Every contract has **exactly one owner** (architecture vs. cross-cutting contracts vs. owning component).
 - Higher-level specs MUST NOT duplicate concrete API signatures or dependency lists owned by lower-level specs; reference them by file path and Stable ID instead.
-- Component specs MUST NOT invent unregistered shared keys, events, hook conventions, or error models; cross-cutting additions MUST land in `contracts.spec.md` first.
+- Component specs MUST NOT invent unregistered shared keys, events, hook conventions, or error models; cross-cutting additions MUST land in `rcode/contracts.spec.md` first.
 
 ### Conflict Resolution
 
-- **Any Spec / Proposal vs. `core.spec.md` conflict** → `core.spec.md` takes absolute precedence; STOP immediately, report the conflicting file, Stable IDs, and `DIR-*` rule, and NEVER propose or implement changes that violate `core.spec.md`.
+- **Any Spec / Proposal vs. `rcode/core.spec.md` conflict** → `rcode/core.spec.md` takes absolute precedence; STOP immediately, report the conflicting file, Stable IDs, and `DIR-*` rule, and NEVER propose or implement changes that violate `rcode/core.spec.md`.
 - **Spec vs. Spec conflict** → STOP immediately, report both files and exact Stable IDs/sections, propose options, and wait for user decision. Never silently choose a winner.
 - **Spec vs. Code conflict** → Follow the Change Classification & STOP Protocol (Section 7).
 
@@ -78,9 +85,9 @@ Every spec MUST begin with a concise metadata block:
 Before a spec transitions from `Draft` to `Approved`, all of the following MUST hold:
 
 - [ ] Clear single purpose and explicit `MUST NOT` exclusions.
-- [ ] Every referenced type, error, shared key, event, or hook is defined in this spec or in `contracts.spec.md`.
+- [ ] Every referenced type, error, shared key, event, or hook is defined in this spec or in `rcode/contracts.spec.md`.
 - [ ] Every claimed mechanism (discovery, registration, build integration, runtime bridge, etc.) has a technically feasible implementation path compatible with the target language and toolchain.
-- [ ] Cross-checked against `core.spec.md`, `architecture.spec.md`, `contracts.spec.md`, and sibling specs with zero contradictions or violations of core direction.
+- [ ] Cross-checked against `rcode/core.spec.md`, `rcode/architecture.spec.md`, `rcode/contracts.spec.md`, and sibling specs with zero contradictions or violations of core direction.
 - [ ] Dependencies, configuration sources, and ownership are explicit.
 - [ ] Concrete, verifiable `Acceptance / Verification` criteria exist (required for Component specs).
 
@@ -180,9 +187,9 @@ Before a spec transitions from `Draft` to `Approved`, all of the following MUST 
 - **L1 — Autonomous Implementation** *(no stop, no spec change)*:
   Private modules, internal helpers/data structures, internal refactors, and tests that preserve all Public Contracts, invariants, `MUST NOT` boundaries, dependencies, and shared contracts.
 - **L2 — Contract Change** *(STOP & ask before editing spec or code)*:
-  Changing or adding public API signatures or observable semantics, adding/changing external dependencies or configuration schemas, adding/changing shared contracts (`contracts.spec.md`), or amending `MUST NOT` rules.
+  Changing or adding public API signatures or observable semantics, adding/changing external dependencies or configuration schemas, adding/changing shared contracts (`rcode/contracts.spec.md`), or amending `MUST NOT` rules.
 - **L3 — Architectural Change** *(STOP & require explicit architectural approval)*:
-  Changing the execution model (e.g., sync ↔ async), discovery/composition mechanism, workspace topology, or cross-layer dependency direction. Any change that conflicts with `core.spec.md` is strictly prohibited unless the user explicitly amends `core.spec.md`.
+  Changing the execution model (e.g., sync ↔ async), discovery/composition mechanism, workspace topology, or cross-layer dependency direction. Any change that conflicts with `rcode/core.spec.md` is strictly prohibited unless the user explicitly amends `rcode/core.spec.md`.
 
 ### STOP Protocol
 
@@ -200,7 +207,7 @@ When encountering an L2/L3 requirement, a Spec vs. Spec conflict, or a Spec vs. 
 
 ### Starting a Task
 
-1. Locate the relevant specs: `core.spec.md`, `architecture.spec.md`, `contracts.spec.md`, applicable `<container>/spec.md`, and target `<component>/spec.md`.
+1. Locate the relevant specs: `rcode/core.spec.md`, `rcode/architecture.spec.md`, `rcode/contracts.spec.md`, applicable `rcode/<container>/spec.md`, and target `rcode/<component>/spec.md`.
 2. Verify the target spec's `Status` is `Approved` (or `Implemented` for maintenance). If `Draft` or `Deprecated`, stop and ask.
 3. Read the companion `tasks.md` to identify pending items (`- [ ]`) and confirm scope falls within L1.
 
@@ -218,7 +225,7 @@ When encountering an L2/L3 requirement, a Spec vs. Spec conflict, or a Spec vs. 
 
 ### Adding a New Component
 
-1. Confirm target `<container>/spec.md` entry requirements and `architecture.spec.md` placement rules.
+1. Confirm target `rcode/<container>/spec.md` entry requirements and `rcode/architecture.spec.md` placement rules.
 2. Draft `<component>/spec.md` (with `Status: Draft`) and companion `tasks.md` **only when instructed by the user**.
 3. Verify the draft against the Definition of Ready checklist (Section 3) and obtain explicit user approval (`Draft` → `Approved`) before writing implementation code.
 
@@ -226,7 +233,7 @@ When encountering an L2/L3 requirement, a Spec vs. Spec conflict, or a Spec vs. 
 
 When delegating work to subagents:
 
-1. **Provide spec context**: Pass relevant spec files (`core.spec.md`, `architecture.spec.md`, `contracts.spec.md`, target `spec.md`) and `tasks.md` context.
+1. **Provide spec context**: Pass relevant spec files (`rcode/core.spec.md`, `rcode/architecture.spec.md`, `rcode/contracts.spec.md`, target `rcode/<component>/spec.md`) and `rcode/tasks.md` context.
 2. **Declare change tier**: Explicitly state the allowed change tier (default: **L1 only**).
 3. **Enforce governance rules**: Instruct subagents to cite Stable IDs, stop and report on any L2/L3 need or spec conflict, and **NEVER modify any `*.spec.md` / `spec.md` file**.
 4. **Verify**: Confirm subagent changes respect spec boundaries and that no spec files were altered.

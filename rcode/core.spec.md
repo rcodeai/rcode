@@ -18,7 +18,7 @@ All lower-tier specifications (`architecture.spec.md`, `contracts.spec.md`, cont
 - **`DIR-INV-02` (Zero Mutual Interference for Features & Hooks)**: Adding, removing, or modifying a feature, extension, or hook MUST NOT require editing, break, or interfere with unrelated features or hooks. Cross-feature interaction MUST occur exclusively through explicit, typed, isolated contracts with deterministic ordering and clear failure boundaries.
 - **`DIR-INV-03` (Cross-Platform Static Compilation)**: The system MUST compile into a self-contained static native binary across Linux, macOS, and Windows with no external runtime interpreters and no system-linked native shared-library dependencies (such as system OpenSSL).
 - **`DIR-INV-04` (Zero-Modification User Extensibility)**: Users MUST be able to author and integrate custom code — both hooks and full extensions — without modifying any existing project source code (including `core/`, `protocol/`, official `extensions/`, or upstream core files). Integration MUST be achievable solely by adding user crates/modules and declaring composition dependencies or configuration.
-- **`DIR-INV-05` (Governance Precedence)**: `core.spec.md` is the highest-authority project direction document. Every architectural choice, contract, extension design, and implementation MUST be validated against `DIR-INV-01..04`. Any conflict between a lower-tier spec or code change and `core.spec.md` MUST trigger the STOP Protocol in `AGENTS.md` and MUST NOT compromise this direction.
+- **`DIR-INV-05` (Governance Precedence)**: `rcode/core.spec.md` is the highest-authority project direction document. Every architectural choice, contract, extension design, and implementation MUST be validated against `DIR-INV-01..04`. Any conflict between a lower-tier spec or code change and `rcode/core.spec.md` MUST trigger the STOP Protocol in repository-root `AGENTS.md` and MUST NOT compromise this direction.
 
 ## Non-Negotiable Exclusions (`MUST NOT`)
 
@@ -29,6 +29,6 @@ All lower-tier specifications (`architecture.spec.md`, `contracts.spec.md`, cont
 
 ## Relationship to Lower-Tier Specifications
 
-- `core.spec.md` (Tier 0 — Core Direction) governs **what must always remain true** about the project's identity and extensibility model.
+- The workspace-root `rcode/core.spec.md` (Tier 0 — Core Direction) governs **what must always remain true** about the project's identity and extensibility model.
 - `architecture.spec.md` and `contracts.spec.md` (Tier 1) translate this direction into concrete layers, execution models, and cross-cutting protocols.
-- `core/spec.md` (Tier 3) specifies the `rcode-core` engine crate; it is distinct from this root `core.spec.md` direction contract.
+- `core/spec.md` (Tier 3) specifies the `rcode-core` engine crate; it is distinct from the workspace-root `rcode/core.spec.md` direction contract. Specification governance rules are in repository-root `AGENTS.md`.

@@ -145,8 +145,8 @@ backend never silently disables restore.
     unlock, timeout, or untracked cleanup. A release failure is returned after the wait;
     no new core or protocol API is introduced.
 - The crate MUST NOT declare `[package.metadata.rcode]` and MUST NOT be auto-discovered by
-  `rcode-build`. It is a root-level shared component: compositions register exactly one
-  `CheckpointSupport` explicitly so the namespace cannot be omitted. The root
+  `rcode-build`. It is a workspace-level shared component (`rcode/checkpoint_support/`):
+  compositions register exactly one `CheckpointSupport` explicitly so the namespace cannot be omitted. The root
   `dyn CheckpointBackend` service is singular: a composition has one checkpoint namespace,
   and a second registered backend is a composition error. Direct `FileCheckpointBackend`
   instances may be constructed in tests for lock/namespace isolation, but they MUST NOT
@@ -807,7 +807,7 @@ impl rcode_core::CheckpointBackend for FileCheckpointBackend {
   `retention` (hot, next commit). The namespace path segment is a constructor argument, not
   configuration.
 - **Cargo Metadata**: none; explicit composition registration only.
-- **Workspace**: root-level shared component, outside preset and `extensions/*`
+- **Workspace**: workspace-level shared component at `rcode/checkpoint_support/`, outside preset and
   discovery (`CTR-INV-05`/`CTR-INV-06`).
 
 ## Preset and Custom-Program Integration
