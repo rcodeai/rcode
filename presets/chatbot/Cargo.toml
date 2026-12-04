@@ -1,0 +1,32 @@
+[package]
+name = "rcode-chatbot"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.99"
+
+[features]
+default = []
+tui = ["rcode-frontend-cli/tui"]
+
+[build-dependencies]
+rcode-build = { path = "../../build_support" }
+
+[dependencies]
+rcode-core = { path = "../../core" }
+rcode-checkpoint-support = { path = "../../checkpoint_support" }
+rcode-agent-runtime = { path = "../../extensions/agent_runtime" }
+rcode-session-store = { path = "../../extensions/session_store" }
+rcode-llm-providers = { path = "../../extensions/llm_providers" }
+rcode-tool-runtime = { path = "../../extensions/tool_runtime" }
+rcode-config-loader = { path = "../../extensions/config_loader" }
+rcode-frontend-cli = { path = "../../extensions/frontend_cli" }
+rcode-observability = { path = "../../extensions/observability" }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal"] }
+
+[dev-dependencies]
+futures-core = "0.3"
+rcode-protocol = { path = "../../protocol" }
+tempfile = "3"
+
+[workspace]

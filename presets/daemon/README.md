@@ -1,0 +1,23 @@
+# rcode-daemon
+
+`rcode-daemon` is a standalone, headless multi-session agent service. Its build script auto-discovers the configured extensions: `agent_runtime`, `session_store`, `llm_providers`, `tool_runtime`, `config_loader`, `frontend_daemon`, and `observability`. It has no CLI or TUI dependency.
+
+The daemon frontend defaults to `TcpLoopback { port: 7878 }`. Select another transport in `rcode.toml` when needed:
+
+```toml
+frontend_daemon.transport = { type = "stdio_ndjson" }
+# Or: frontend_daemon.transport = { type = "unix_socket", path = "/tmp/rcode-daemon.sock" }
+# Or: frontend_daemon.transport = { type = "tcp_loopback", port = 7878 }
+```
+
+With `StdioNdjson`, stdout is reserved exclusively for newline-delimited JSON-RPC frames. Keep application and tracing logs on stderr (the default) or configure `observability.log_file`; never write logs to stdout.
+
+Before lifecycle initialization, the preset registers `PresetDefaults` with only `session_store.backend = "jsonl"` and `session_store.fsync_on_append = true`. It leaves `data_dir` unset, so TOML and environment overrides remain authoritative. `CheckpointSupport` is explicitly registered with the `daemon` namespace. Its default checkpoint root is `~/.rcode/checkpoints/daemon`.
+
+Checkpoint preparation has a 30,000 ms deadline, separate from the 5,000 ms ordinary run-task shutdown timeout. A missing checkpoint backend fails startup with `CoreError::ServiceMissing`; initialization restores the newest complete generation before the daemon admits requests.
+
+Build the standalone binary with:
+
+```sh
+cargo build --release
+```

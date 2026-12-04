@@ -1,0 +1,21 @@
+[package]
+name = "rcode-minimal"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.99"
+
+[features]
+default = []
+
+[dependencies]
+rcode-core = { path = "../../core" }
+rcode-checkpoint-support = { path = "../../checkpoint_support" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal"] }
+
+[build-dependencies]
+rcode-build = { path = "../../build_support" }
+
+[dev-dependencies]
+tempfile = "3"
+
+[workspace]

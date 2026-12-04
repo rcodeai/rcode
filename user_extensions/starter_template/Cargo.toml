@@ -1,0 +1,22 @@
+[package]
+name = "rcode-user-starter-template"
+version = "0.1.0"
+edition = "2021"
+rust-version.workspace = true
+description = "Compile-time user extension starter template for rcode: hook, tool, and hot-reloadable config"
+
+# Spec: BLD-API-01, UEXT-INV-01, UEXT-INV-02, USTR-API-01
+[package.metadata.rcode]
+entry = "create_extension"
+
+[dependencies]
+rcode-core = { path = "../../core" }
+rcode-protocol = { path = "../../protocol" }
+async-trait = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+
+# CTR-INV-07, UEXT-INV-06: test-only runtime support; no global env/cwd/port mutation.
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt"] }
