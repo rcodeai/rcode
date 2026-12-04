@@ -27,10 +27,12 @@ use rcode_core::{
 use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 #[cfg(test)]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
+use tokio::process::Command;
 use tokio::sync::{mpsc, watch as ingress_watch, Notify};
 use tokio::time::Instant;
 
@@ -141,6 +143,57 @@ impl Environment for ProcessEnvironment {
     }
 }
 
+/// Injectable shell execution seam for `!command` configuration values (`CFG-API-02`).
+#[async_trait]
+trait CommandRunner: Send + Sync {
+    async fn run(&self, command: &str) -> CoreResult<String>;
+}
+
+struct ShellCommandRunner;
+
+#[async_trait]
+impl CommandRunner for ShellCommandRunner {
+    async fn run(&self, command: &str) -> CoreResult<String> {
+        if command.trim().is_empty() {
+            return Err(CoreError::Config(
+                "shell command must not be empty".to_string(),
+            ));
+        }
+
+        #[cfg(windows)]
+        let mut process = Command::new("cmd");
+        #[cfg(not(windows))]
+        let mut process = Command::new("sh");
+
+        #[cfg(windows)]
+        process.arg("/C").arg(command);
+        #[cfg(not(windows))]
+        process.arg("-c").arg(command);
+
+        let child = process
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|_| CoreError::Config("failed to start shell command".to_string()))?;
+        let output = tokio::time::timeout(Duration::from_secs(10), child.wait_with_output())
+            .await
+            .map_err(|_| CoreError::Config("shell command timed out".to_string()))?
+            .map_err(|_| CoreError::Config("failed to collect shell command output".to_string()))?;
+
+        if !output.status.success() {
+            return Err(CoreError::Config("shell command failed".to_string()));
+        }
+
+        let mut output = String::from_utf8(output.stdout)
+            .map_err(|_| CoreError::Config("shell command output is not valid UTF-8".to_string()))?;
+        let output_length = output.trim_end_matches(&['\r', '\n'][..]).len();
+        output.truncate(output_length);
+        Ok(output)
+    }
+}
+
 struct LoaderState {
     /// Root scope captured during `init` so the registered `ConfigReloader` service can
     /// run the same two-phase transaction as watcher/SIGHUP reloads (`CFG-API-03`).
@@ -195,6 +248,7 @@ impl Drop for ReloadPermit<'_> {
 /// `Arc<dyn ConfigReloader>` for frontends and user extensions (`CFG-API-03`, `CTR-API-02`).
 struct LoaderCore {
     environment: Arc<dyn Environment>,
+    command_runner: Arc<dyn CommandRunner>,
     state: Mutex<LoaderState>,
     /// Wakes `DrainObservers` when the last admitted reload transaction finishes (`CFG-API-07`).
     reload_idle: Notify,
@@ -216,6 +270,7 @@ impl LoaderCore {
         let (ingress, _receiver) = ingress_watch::channel(false);
         Self {
             environment: Arc::new(ProcessEnvironment),
+            command_runner: Arc::new(ShellCommandRunner),
             state: Mutex::new(LoaderState {
                 scope: None,
                 path: None,
@@ -246,8 +301,18 @@ impl LoaderCore {
         environment: Arc<dyn Environment>,
         signals: Option<mpsc::UnboundedReceiver<()>>,
     ) -> Self {
+        Self::for_test_with_runner(environment, signals, Arc::new(ShellCommandRunner))
+    }
+
+    #[cfg(test)]
+    fn for_test_with_runner(
+        environment: Arc<dyn Environment>,
+        signals: Option<mpsc::UnboundedReceiver<()>>,
+        command_runner: Arc<dyn CommandRunner>,
+    ) -> Self {
         let mut core = Self::new();
         core.environment = environment;
+        core.command_runner = command_runner;
         core.test_signals = Mutex::new(signals);
         core
     }
@@ -461,6 +526,7 @@ impl LoaderCore {
             }
             merge::apply_env_overrides(&mut document, &normal, &env_prefix);
         }
+        resolve_command_values(&mut document, self.command_runner.as_ref()).await?;
 
         write_selected_path(&mut document, desired_path);
         Ok(document)
@@ -967,6 +1033,75 @@ fn non_empty_environment_path(environment: &dyn Environment, key: &str) -> Optio
 
 fn non_empty_path(path: Option<PathBuf>) -> Option<PathBuf> {
     path.filter(|path| !path.as_os_str().is_empty())
+}
+
+async fn resolve_command_values(
+    document: &mut ConfigDocument,
+    runner: &dyn CommandRunner,
+) -> CoreResult<()> {
+    let mut commands = Vec::new();
+    let mut path = String::new();
+    for (key, value) in document.iter_mut() {
+        path.clear();
+        path.push_str(key);
+        collect_command_values(value, &mut path, &mut commands);
+    }
+
+    for (value, path) in commands {
+        if let Some(command) = value.strip_prefix('!') {
+            if command.trim().is_empty() {
+                return Err(CoreError::Config(format!(
+                    "empty shell command at configuration path '{path}'"
+                )));
+            }
+            *value = runner.run(command).await.map_err(|_| {
+                CoreError::Config(format!(
+                    "shell command failed at configuration path '{path}'"
+                ))
+            })?;
+        }
+    }
+
+    Ok(())
+}
+
+fn collect_command_values<'a>(
+    value: &'a mut serde_json::Value,
+    path: &mut String,
+    commands: &mut Vec<(&'a mut String, String)>,
+) {
+    if matches!(path.as_str(), "config_loader.path" | "config_loader.env_prefix") {
+        return;
+    }
+
+    match value {
+        serde_json::Value::Object(object) => {
+            for (key, value) in object {
+                let path_length = path.len();
+                path.push('.');
+                path.push_str(key);
+                collect_command_values(value, path, commands);
+                path.truncate(path_length);
+            }
+        }
+        serde_json::Value::Array(array) => {
+            for (index, value) in array.iter_mut().enumerate() {
+                let path_length = path.len();
+                std::fmt::Write::write_fmt(path, format_args!("[{index}]"))
+                    .expect("writing an array index to a string cannot fail");
+                collect_command_values(value, path, commands);
+                path.truncate(path_length);
+            }
+        }
+        serde_json::Value::String(value) => {
+            if value.starts_with("\\!") {
+                value.remove(0);
+            } else if value.starts_with('!') {
+                commands.push((value, path.clone()));
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Writes the selected desired path into the document; lower layers never win (`CFG-API-02`).

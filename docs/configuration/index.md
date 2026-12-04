@@ -55,6 +55,14 @@ export RCODE__SESSION_STORE__MAX_MESSAGES_PER_CONTEXT=200
 
 The first variable targets `llm_providers.providers.openai.kind`; `openai` is not JSON, so it falls back to a string. `0` becomes an integer, `false` a boolean, and the quoted allowlist a string array. Structured rcode overrides are read only by presets that include `rcode-config-loader`.
 
+## Command-based string values
+
+In `config.toml` and structured `RCODE__*` overrides, any string field whose value starts with `!` is resolved by running the text after `!` through the platform shell (`sh -c` on Unix, `cmd /C` on Windows). The command runs once while the startup configuration is loaded and again for each reload, not on each use of the value. The loader trims trailing `\r` and `\n` characters from the output and keeps the result in the active snapshot until the next reload.
+
+Commands have a 10-second timeout. An empty command, spawn failure, non-zero exit status, or timeout rejects startup or the reload candidate; a failed reload leaves the active configuration unchanged. To use a literal leading `!` without running a command, prefix it with `\!`: write `"\\!..."` in a TOML basic string or `'\!...'` in a TOML literal string. The same `\!` escape works for string values supplied through `RCODE__*` overrides.
+
+`config_loader.path` and `config_loader.env_prefix` are resolved before normal configuration merging and do not run `!command`. See the [config loader page](/configuration/config-loader) for details.
+
 ## TOML section rules
 
 These sections support partial TOML tables: include only the values you want to change.

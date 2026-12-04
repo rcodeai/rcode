@@ -41,6 +41,21 @@ export RCODE__CONFIG_LOADER__PATH="/path/to/custom-config.toml"
 
 The selected TOML file must not contain a `config_loader.path` value. Attempts to set `config_loader.env_prefix` through a normal structured environment override (for example `RCODE__CONFIG_LOADER__ENV_PREFIX`) are rejected; set the prefix in TOML or through preset configuration instead.
 
+## Resolving string values with commands
+
+Any string field in the selected TOML file or a structured `RCODE__*` override that starts with `!` runs the text after `!` as a command through the platform shell: `sh -c` on Unix or `cmd /C` on Windows. This applies to string values after environment override parsing; other value types are not commands. The command runs once while configuration is loaded at startup and again for each reload candidate, not every time the setting is used. The loader trims trailing `\r`/`\n` characters from command output and stores the result in the active configuration snapshot until the next reload.
+
+Commands have a 10-second timeout. `!` with no command, a spawn failure, a non-zero exit status, or a timeout rejects startup or the reload candidate. A rejected reload leaves the active configuration unchanged.
+
+To use a literal string beginning with `!`, prefix it with `\!`. TOML basic strings need an escaped backslash, while TOML literal strings preserve it:
+
+```toml
+some_string = "\\!literal"
+another_string = '\!literal'
+```
+
+Both values resolve to `!literal` without executing a command. The same `\!` escape applies to string values from structured `RCODE__*` overrides. `config_loader.path` and `config_loader.env_prefix` are resolved before normal configuration merging, so they do not run `!command`.
+
 ## Reloading safely
 
 A reload can be triggered by a watched file change when `watch_enabled = true`, `SIGHUP` on supported Unix systems, the chatbot's `/reload` command, or the daemon's `config.reload` JSON-RPC method. Disabling the watcher does not disable these explicit triggers. See the [chatbot commands](/presets/chatbot) and [daemon JSON-RPC reference](/presets/daemon) for their reload interfaces.

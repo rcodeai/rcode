@@ -50,19 +50,27 @@ pub enum ApiKeySource {
     Env(String),
     /// Redacted in-memory secret wrapper (`secrecy::SecretString`).
     Secret(secrecy::SecretString),
+    /// Checks the named environment variable first at request time, falling back to the
+    /// redacted in-memory secret when the environment variable is unset or empty.
+    EnvThenSecret {
+        env: String,
+        secret: secrecy::SecretString,
+    },
 }
-// Manual Debug implementation MUST redact `Secret` variants as `"[REDACTED]"`.
+// Manual Debug implementation MUST redact `Secret` and `EnvThenSecret.secret` as `"[REDACTED]"`.
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct ProviderEntryConfig {
     pub kind: String, // "openai" | "anthropic" | "openai_compat"
     pub base_url: Option<String>,
+    pub api_key: Option<String>,
     pub api_key_env: Option<String>,
     pub default_timeout_ms: Option<u64>,
     pub default_max_retries: Option<u32>,
     #[serde(default)]
     pub extra_headers: std::collections::HashMap<String, String>,
 }
+// Manual Debug implementation MUST redact `api_key` as `Some("[REDACTED]")` (never plaintext).
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct LlmProvidersConfig {
@@ -73,12 +81,13 @@ pub struct LlmProvidersConfig {
 
 - Single canonical URL field (`base_url`) per provider entry (no duplicate `endpoint_override`).
 - Default environment variable fallbacks when `api_key_env` is omitted: `OPENAI_API_KEY` for `"openai"`, `ANTHROPIC_API_KEY` for `"anthropic"`.
+- Credential resolution precedence (`LLM-API-02`): an explicit or default environment variable (`api_key_env` or the kind's default env var) **always takes precedence** over `api_key` configured in `ProviderEntryConfig` (`EnvThenSecret`); if that environment variable is unset or empty, the configured `api_key` fallback is used. `api_key_env` only names which environment variable to read; it does not disable `api_key`, and when `api_key` is omitted without `api_key_env`, built-in kinds still read their default env var (`OPENAI_API_KEY` / `ANTHROPIC_API_KEY`) while `openai_compat` without either field uses no API key. When `api_key` is supplied, empty/whitespace-only values are rejected by validation (`HOOK_CONFIG_VALIDATE`).
 - Default base URL fallbacks when `base_url` is omitted on a configured entry: `https://api.openai.com/v1` for `"openai"`, `https://api.anthropic.com/v1` for `"anthropic"`.
 - Only entries explicitly present in the `LlmProvidersConfig.providers` map are registered during `init`; an absent or empty `"llm_providers"` section registers no providers (no implicit OpenAI or Anthropic registration).
 - Effective per-request limits (`PROTO-API-05`):
   - `LlmRequest.timeout_ms = None` uses the configured provider entry's `default_timeout_ms`; when that is also `None`, the request has no deadline. `Some(0)` explicitly disables the deadline even when the provider default is nonzero, and `Some(n > 0)` overrides it with `n` milliseconds.
   - `LlmRequest.max_retries = None` uses `default_max_retries`; when that is also `None`, the request performs no retries. `Some(0)` explicitly disables retries even when the provider default is nonzero, and `Some(n > 0)` overrides it with `n` retries after the initial attempt.
-- Serialized config snapshots MUST store `api_key_env` (env var names) and NEVER serialize plaintext secrets.
+- Inline `api_key` values (including `!command`-resolved secrets cached in `ConfigSnapshot`) MUST NEVER be written into `Debug`/`Display` output, logs, events, error messages, or checkpoints (`CTR-INV-06`, `LLM-EXC-03`).
 
 ### `LLM-API-03`: Wire Protocol & Structured Tool-Call Mapping
 
@@ -120,7 +129,7 @@ pub struct LlmProvidersConfig {
 
 ## Acceptance / Verification
 
-- **`LLM-ACC-01`**: `Debug` formatting of `ApiKeySource` and provider structs strictly redacts secret material and never leaks plaintext keys.
+- **`LLM-ACC-01`**: `Debug` formatting of `ApiKeySource`, `ProviderEntryConfig`, and provider structs strictly redacts secret material (`api_key`, `Secret`, `EnvThenSecret`) and never leaks plaintext keys; `EnvThenSecret` resolves the environment variable first (overriding `api_key`) and falls back to `api_key` when the environment variable is unset or empty, while validation rejects empty `api_key` values.
 - **`LLM-ACC-02`**: Local ephemeral `127.0.0.1:0` mock HTTP/SSE server tests (zero external network access, injectable env lookup per `CTR-INV-07`) verify OpenAI and Anthropic adapters serialize `system_prompt` and structured JSON `ToolDefinition`s, stream ordered `LlmStreamEvent::TextDelta` frames, and assemble final `LlmResponse` with `tool_calls` and `TokenUsage`. Deterministic tool-call wire cases also verify:
   - Completed responses whose tool calls have an absent ID, an empty ID, or an ID duplicated across two calls yield `CoreError::External` for both OpenAI and Anthropic, in both `complete` and assembled `stream` modes; streaming fixtures supply the ID only in the opening tool-call fragment or `content_block_start`, with later argument-only fragments still assembling successfully (no per-chunk ID requirement).
   - Missing argument payloads and empty/whitespace-only argument text parse to `{}`; explicit JSON `null`, JSON arrays/strings/numbers/booleans, and malformed JSON each yield `CoreError::External`; streamed argument fragments are concatenated and validated only after the call completes.

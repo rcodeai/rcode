@@ -37,6 +37,7 @@ use rcode_core::{
     HookOutcome, QuiescePhase, Scope, ScopeFilter, HOOK_CONFIG_VALIDATE, TOPIC_CONFIG_RELOADED,
 };
 use rcode_protocol::{LlmProvider, ProviderRegistry};
+use secrecy::SecretString;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -123,9 +124,17 @@ impl LlmProvidersExtension {
                     entry.kind
                 ))
             })?;
-        let api_key = match (&entry.api_key_env, default_api_key_env(&entry.kind)) {
-            (Some(name), _) => Some(ApiKeySource::Env(name.clone())),
-            (None, Some(default_env)) => Some(ApiKeySource::Env(default_env.to_string())),
+        let env_name = entry
+            .api_key_env
+            .clone()
+            .or_else(|| default_api_key_env(&entry.kind).map(str::to_string));
+        let api_key = match (env_name, &entry.api_key) {
+            (Some(env), Some(inline)) => Some(ApiKeySource::EnvThenSecret {
+                env,
+                secret: SecretString::from(inline.clone()),
+            }),
+            (Some(env), None) => Some(ApiKeySource::Env(env)),
+            (None, Some(inline)) => Some(ApiKeySource::Secret(SecretString::from(inline.clone()))),
             (None, None) => None,
         };
         let settings = ProviderSettings {

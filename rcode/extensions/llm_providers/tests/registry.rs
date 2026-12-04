@@ -55,6 +55,7 @@ fn entry(kind: &str, base_url: &str) -> ProviderEntryConfig {
         kind: kind.to_string(),
         base_url: Some(base_url.to_string()),
         api_key_env: Some("MOCK_CONFIG_KEY".to_string()),
+        api_key: None,
         default_timeout_ms: None,
         default_max_retries: None,
         extra_headers: HashMap::new(),
@@ -178,6 +179,7 @@ async fn init_preserves_third_party_providers_and_reload_upserts_and_removes() {
             kind: "openai".to_string(),
             base_url: Some("not a url".to_string()),
             api_key_env: Some("MOCK_CONFIG_KEY".to_string()),
+            api_key: None,
             default_timeout_ms: None,
             default_max_retries: None,
             extra_headers: HashMap::new(),
@@ -316,6 +318,7 @@ async fn init_rejects_invalid_startup_configuration() {
             kind: "openai".to_string(),
             base_url: Some("not a url".to_string()),
             api_key_env: None,
+            api_key: None,
             default_timeout_ms: None,
             default_max_retries: None,
             extra_headers: HashMap::new(),
@@ -354,6 +357,7 @@ async fn config_validate_rejects_unsupported_kinds_and_bad_timeouts() {
             kind: "mystery".to_string(),
             base_url: Some("http://127.0.0.1:9/v1".to_string()),
             api_key_env: None,
+            api_key: None,
             default_timeout_ms: None,
             default_max_retries: None,
             extra_headers: HashMap::new(),
@@ -376,6 +380,7 @@ async fn config_validate_rejects_unsupported_kinds_and_bad_timeouts() {
         ProviderEntryConfig {
             kind: "openai".to_string(),
             base_url: Some("http://127.0.0.1:9/v1".to_string()),
+            api_key: None,
             api_key_env: None,
             default_timeout_ms: Some(0),
             default_max_retries: None,
@@ -394,6 +399,27 @@ async fn config_validate_rejects_unsupported_kinds_and_bad_timeouts() {
         other => panic!("expected ConfigReloadRejected, got {other:?}"),
     }
 
+    for api_key in ["", " \t\n"] {
+        let bad_api_key = config(&[(
+            "openai",
+            ProviderEntryConfig {
+                api_key: Some(api_key.to_string()),
+                ..entry("openai", "http://127.0.0.1:9/v1")
+            },
+        )]);
+        let error = scope
+            .config_store()
+            .propose_reload(&scope, bad_api_key)
+            .await
+            .expect_err("empty API keys are rejected");
+        match error {
+            CoreError::ConfigReloadRejected { reason } => {
+                assert!(reason.contains("provider 'openai': api_key must not be empty"));
+            }
+            other => panic!("expected ConfigReloadRejected, got {other:?}"),
+        }
+    }
+
     #[cfg(feature = "openai-compat")]
     {
         let missing_base_url = config(&[(
@@ -402,6 +428,7 @@ async fn config_validate_rejects_unsupported_kinds_and_bad_timeouts() {
                 kind: "openai_compat".to_string(),
                 base_url: None,
                 api_key_env: None,
+                api_key: None,
                 default_timeout_ms: None,
                 default_max_retries: None,
                 extra_headers: HashMap::new(),

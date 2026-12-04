@@ -20,7 +20,8 @@ For `rcode-chatbot` and `rcode-daemon`, add provider entries to the default `~/.
 | `providers` | Map of provider ID to entry; defaults to `{}`. | Each key is the ID used by `agent_runtime.default_provider`. IDs must not be blank. Only entries in this map are registered by this extension. |
 | `kind` | Required string in each entry; no default. | Selects the adapter: `"openai"`, `"anthropic"`, or `"openai_compat"`. The kind must be enabled in the build. |
 | `base_url` | Optional string. | Defaults to `https://api.openai.com/v1` for `openai` and `https://api.anthropic.com/v1` for `anthropic`. `openai_compat` has no built-in URL, so it must be set explicitly. The URL must be absolute, use `http` or `https`, and include a host. The adapter appends its API endpoint to this base URL. |
-| `api_key_env` | Optional string. | Names the environment variable containing the API key; the key itself stays outside TOML. When omitted, `openai` reads `OPENAI_API_KEY`, `anthropic` reads `ANTHROPIC_API_KEY`, and `openai_compat` has no default key variable. A custom name must not be blank. |
+| `api_key` | Optional string. | Literal API key or command-backed value; used as a fallback when no applicable environment variable supplies a non-empty key. A leading `!` follows the [string command rules](/configuration/). |
+| `api_key_env` | Optional string. | Names the environment variable containing the API key. A non-empty value in that variable always overrides `api_key`. When omitted, `openai` reads `OPENAI_API_KEY`, `anthropic` reads `ANTHROPIC_API_KEY`, and `openai_compat` has no default key variable. A custom name must not be blank. |
 | `default_timeout_ms` | Optional positive integer in milliseconds; no provider-level deadline if omitted. | Fallback deadline only when a request does not provide its own timeout. `0` is invalid here. |
 | `default_max_retries` | Optional unsigned integer; no retries if omitted. | Fallback retry count only when a request does not provide its own count. The value counts retries after the first attempt; `0` disables retries. The adapter retries eligible transient failures, not every API error. |
 | `extra_headers` | Map of header names to string values; defaults to `{}`. | Adds static HTTP request headers for this provider. Header names and values must be valid HTTP headers. Values are literal configuration text, so do not put secrets in a committed TOML file. |
@@ -31,7 +32,9 @@ A provider entry with `kind = "openai_compat"` must specify its own `base_url`; 
 
 The runtime looks up `agent_runtime.default_provider` as a provider **ID** in the registered provider set. The `kind` value chooses how that entry speaks to the service; it does not set the runtime's provider ID. If you name an entry `local-ollama`, set `default_provider = "local-ollama"` in the complete `[agent_runtime]` table.
 
-`api_key_env` is a reference to an environment-variable name, not a place to paste a key. The environment variable must be available to the rcode process. Keep key values in the environment or a secret manager, not in `~/.rcode/config.toml` or another committed configuration file.
+`api_key_env` names an environment variable; it is not the key itself. You can also set `api_key` to a literal key such as `"sk-..."` or a command such as `"!op read ..."` or `"!pass show ..."`. The environment variable named by `api_key_env` always takes precedence when it is set and non-empty. If `api_key_env` is omitted, `openai` uses `OPENAI_API_KEY` and `anthropic` uses `ANTHROPIC_API_KEY`; a non-empty value in either built-in variable has the same precedence. If the selected environment variable is unset or empty, or if no environment variable is configured, rcode uses `api_key` as the fallback. `openai_compat` has no built-in environment variable, so set `api_key_env` to use an environment-supplied key.
+
+For security, prefer `api_key_env` or a command that retrieves a key from a secret manager over hardcoding a raw key in `config.toml`, especially in a committed file. `!command` values are resolved during configuration loading; see the [configuration overview](/configuration/) for details.
 
 The provider timeout and retry fields are fallbacks. During normal agent turns, `agent_runtime` sends `request_timeout_ms` and `max_retries` as explicit per-request values, so those settings normally take precedence over `default_timeout_ms` and `default_max_retries`. Provider defaults remain useful to other callers that leave the corresponding request field unset. See [Agent runtime](/configuration/agent-runtime) for the turn-level settings.
 
@@ -45,6 +48,8 @@ The built-in URL and `OPENAI_API_KEY` name are used when omitted:
 [llm_providers.providers.openai]
 kind = "openai"
 ```
+
+You can also set `api_key` in the provider entry, either to a literal key or a command. For example, `api_key = "!op read op://Personal/OpenAI/api-key"`; a `pass` command can be written as `api_key = "!pass show openai/api-key"`. If you use a literal key instead, such as `api_key = "sk-..."`, prefer not to commit it.
 
 Provide the key through the process environment:
 

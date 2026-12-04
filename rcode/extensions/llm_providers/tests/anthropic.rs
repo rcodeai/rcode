@@ -8,11 +8,14 @@ mod common;
 
 use common::{MapEnv, MockServer, Reply};
 use futures_util::StreamExt;
-use rcode_core::{ConfigDocument, CoreError, Scope};
-use rcode_llm_providers::{AnthropicProvider, ApiKeySource, ProviderSettings};
+use rcode_core::{ConfigDocument, CoreError, Extension, Scope};
+use rcode_llm_providers::{
+    AnthropicProvider, ApiKeySource, EnvSource, LlmProvidersExtension, ProviderSettings,
+};
 use rcode_protocol::{
     DialogMessage, FinishReason, LlmProvider, LlmRequest, LlmStreamEvent, ParamType, ParameterSpec,
     Role, ToolCallRequest, ToolCallResult, ToolDefinition,
+    ProviderRegistry,
 };
 use secrecy::SecretString;
 use serde_json::{json, Map, Value};
@@ -44,6 +47,99 @@ fn provider(server: &MockServer, env: &Arc<MapEnv>) -> AnthropicProvider {
         env.clone(),
     )
     .expect("build Anthropic provider")
+}
+
+async fn configured_api_key(
+    api_key: &str,
+    api_key_env: Option<&str>,
+    env: Arc<dyn EnvSource>,
+) -> String {
+    let server = MockServer::start(vec![Reply::json(json!({
+        "id": "msg-configured",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude-test",
+        "content": [{"type": "text", "text": "configured"}],
+        "stop_reason": "end_turn",
+        "stop_sequence": null,
+        "usage": {"input_tokens": 1, "output_tokens": 1},
+    }))])
+    .await;
+    let extension = LlmProvidersExtension::with_env(env).expect("build extension");
+    let mut document = ConfigDocument::new();
+    document.insert(
+        rcode_llm_providers::CONFIG_NAMESPACE.to_string(),
+        json!({
+            "providers": {
+                "configured": {
+                    "kind": "anthropic",
+                    "base_url": format!("{}/v1", server.base_url()),
+                    "api_key": api_key,
+                    "api_key_env": api_key_env,
+                }
+            }
+        }),
+    );
+    let scope = Scope::new_root(document);
+    extension.init(&scope).await.expect("initialize extension");
+    let registry = scope
+        .service::<ProviderRegistry>()
+        .expect("provider registry service");
+    let provider = registry.get("configured").expect("configured provider");
+    let mut request = request(0);
+    request.provider = "configured".to_string();
+    provider
+        .complete(&scope, &request)
+        .await
+        .expect("complete configured request");
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1);
+    let api_key = requests[0]
+        .header("x-api-key")
+        .expect("x-api-key header")
+        .to_string();
+    extension.shutdown(&scope).await.expect("shutdown extension");
+    api_key
+}
+
+#[tokio::test]
+async fn configured_anthropic_key_prefers_environment_and_falls_back_to_inline() {
+    let inline = "inline-anthropic-key";
+    assert_eq!(
+        configured_api_key(inline, None, Arc::new(MapEnv::default())).await,
+        inline
+    );
+    assert_eq!(
+        configured_api_key(
+            inline,
+            None,
+            Arc::new(MapEnv::new(&[("ANTHROPIC_API_KEY", "environment-anthropic-key")])),
+        )
+        .await,
+        "environment-anthropic-key"
+    );
+    assert_eq!(
+        configured_api_key(
+            inline,
+            Some("CUSTOM_ANTHROPIC_KEY"),
+            Arc::new(MapEnv::new(&[
+                ("ANTHROPIC_API_KEY", "default-anthropic-key"),
+                ("CUSTOM_ANTHROPIC_KEY", "custom-anthropic-key"),
+            ])),
+        )
+        .await,
+        "custom-anthropic-key"
+    );
+    assert_eq!(
+        configured_api_key(
+            inline,
+            Some("CUSTOM_ANTHROPIC_KEY"),
+            Arc::new(MapEnv::new(&[("ANTHROPIC_API_KEY", "default-anthropic-key")])),
+        )
+        .await,
+        inline
+    );
 }
 
 fn tools() -> Vec<ToolDefinition> {

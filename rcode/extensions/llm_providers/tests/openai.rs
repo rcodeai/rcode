@@ -8,13 +8,14 @@ mod common;
 
 use common::{MapEnv, MockServer, Reply};
 use futures_util::StreamExt;
-use rcode_core::{ConfigDocument, CoreError, Scope};
+use rcode_core::{ConfigDocument, CoreError, Extension, Scope};
 use rcode_llm_providers::{
-    ApiKeySource, OpenAiProvider, ProviderSettings,
+    ApiKeySource, EnvSource, LlmProvidersExtension, OpenAiProvider, ProviderSettings,
 };
 use rcode_protocol::{
     DialogMessage, FinishReason, LlmProvider, LlmRequest, LlmStreamEvent, ParamType, ParameterSpec,
     Role, ToolCallRequest, ToolCallResult, ToolDefinition,
+    ProviderRegistry,
 };
 use secrecy::SecretString;
 use serde_json::{json, Map, Value};
@@ -42,6 +43,152 @@ fn provider(server: &MockServer, env: &Arc<MapEnv>) -> OpenAiProvider {
         env.clone(),
     )
     .expect("build OpenAI provider")
+}
+
+async fn configured_authorization(
+    kind: &str,
+    api_key: &str,
+    api_key_env: Option<&str>,
+    env: Arc<dyn EnvSource>,
+) -> String {
+    let server = MockServer::start(vec![Reply::json(json!({
+        "id": "chatcmpl-configured",
+        "model": "gpt-test",
+        "choices": [{
+            "message": {
+                "role": "assistant",
+                "content": "configured",
+                "tool_calls": [],
+            },
+            "finish_reason": "stop",
+        }],
+        "usage": {"prompt_tokens": 1, "completion_tokens": 1},
+    }))])
+    .await;
+    let extension = LlmProvidersExtension::with_env(env).expect("build extension");
+    let mut document = ConfigDocument::new();
+    document.insert(
+        rcode_llm_providers::CONFIG_NAMESPACE.to_string(),
+        json!({
+            "providers": {
+                "configured": {
+                    "kind": kind,
+                    "base_url": format!("{}/v1", server.base_url()),
+                    "api_key": api_key,
+                    "api_key_env": api_key_env,
+                }
+            }
+        }),
+    );
+    let scope = Scope::new_root(document);
+    extension.init(&scope).await.expect("initialize extension");
+    let registry = scope
+        .service::<ProviderRegistry>()
+        .expect("provider registry service");
+    let provider = registry.get("configured").expect("configured provider");
+    let mut request = request(0);
+    request.provider = "configured".to_string();
+    provider
+        .complete(&scope, &request)
+        .await
+        .expect("complete configured request");
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1);
+    let authorization = requests[0]
+        .header("authorization")
+        .expect("authorization header")
+        .to_string();
+    extension.shutdown(&scope).await.expect("shutdown extension");
+    authorization
+}
+
+#[cfg(feature = "openai")]
+#[tokio::test]
+async fn configured_openai_key_prefers_environment_and_falls_back_to_inline() {
+    let inline = "inline-openai-key";
+    assert_eq!(
+        configured_authorization(
+            "openai",
+            inline,
+            None,
+            Arc::new(MapEnv::default()),
+        )
+        .await,
+        format!("Bearer {inline}")
+    );
+    assert_eq!(
+        configured_authorization(
+            "openai",
+            inline,
+            None,
+            Arc::new(MapEnv::new(&[("OPENAI_API_KEY", "environment-openai-key")])),
+        )
+        .await,
+        "Bearer environment-openai-key"
+    );
+    assert_eq!(
+        configured_authorization(
+            "openai",
+            inline,
+            Some("CUSTOM_OPENAI_KEY"),
+            Arc::new(MapEnv::new(&[
+                ("OPENAI_API_KEY", "default-openai-key"),
+                ("CUSTOM_OPENAI_KEY", "custom-openai-key"),
+            ])),
+        )
+        .await,
+        "Bearer custom-openai-key"
+    );
+    assert_eq!(
+        configured_authorization(
+            "openai",
+            inline,
+            Some("CUSTOM_OPENAI_KEY"),
+            Arc::new(MapEnv::new(&[("OPENAI_API_KEY", "default-openai-key")])),
+        )
+        .await,
+        format!("Bearer {inline}")
+    );
+}
+
+#[cfg(feature = "openai-compat")]
+#[tokio::test]
+async fn configured_openai_compat_key_uses_inline_without_default_and_prefers_custom_env() {
+    let inline = "inline-compat-key";
+    assert_eq!(
+        configured_authorization(
+            "openai_compat",
+            inline,
+            None,
+            Arc::new(MapEnv::new(&[("OPENAI_API_KEY", "default-openai-key")])),
+        )
+        .await,
+        format!("Bearer {inline}")
+    );
+    assert_eq!(
+        configured_authorization(
+            "openai_compat",
+            inline,
+            Some("CUSTOM_COMPAT_KEY"),
+            Arc::new(MapEnv::new(&[
+                ("OPENAI_API_KEY", "default-openai-key"),
+                ("CUSTOM_COMPAT_KEY", "custom-compat-key"),
+            ])),
+        )
+        .await,
+        "Bearer custom-compat-key"
+    );
+    assert_eq!(
+        configured_authorization(
+            "openai_compat",
+            inline,
+            Some("CUSTOM_COMPAT_KEY"),
+            Arc::new(MapEnv::new(&[("OPENAI_API_KEY", "default-openai-key")])),
+        )
+        .await,
+        format!("Bearer {inline}")
+    );
 }
 
 fn tools() -> Vec<ToolDefinition> {

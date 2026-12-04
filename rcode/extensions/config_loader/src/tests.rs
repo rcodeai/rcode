@@ -1,12 +1,15 @@
-//! Focused acceptance tests for `CFG-ACC-01..15` and the watcher/signal/secrecy contracts.
+//! Focused acceptance tests for `CFG-ACC-01..16` and the watcher/signal/secrecy contracts.
 //!
 //! CTR-INV-07: every test injects its environment map, uses a unique `tempfile::TempDir`,
 //! never mutates process environment/CWD, and synchronizes on `EventBus` envelopes,
 //! notification state, or cancellation rather than arbitrary sleeps. The bounded timeouts
 //! below are explicit debounce/negative assertions and watcher liveness guards.
 
+use async_trait::async_trait;
+
 use super::{
-    merge, ConfigLoaderConfig, ConfigLoaderExtension, Environment, LoaderCore, PresetDefaults,
+    merge, CommandRunner, ConfigLoaderConfig, ConfigLoaderExtension, Environment, LoaderCore,
+    PresetDefaults, ShellCommandRunner,
 };
 use rcode_core::{
     BoxFuture, CheckpointBackend, CheckpointParticipation, ConfigDocument, ConfigPath,
@@ -19,7 +22,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tempfile::TempDir;
@@ -3385,4 +3388,393 @@ fn environment_overrides_are_schema_agnostic_and_secret_safe() {
     let mut untouched = ConfigDocument::new();
     merge::apply_env_overrides(&mut untouched, &variables, "");
     assert!(untouched.is_empty());
+}
+
+// ---------------------------------------------------------------------------------------
+// CFG-ACC-16: universal command value resolution
+// ---------------------------------------------------------------------------------------
+
+const TEST_RUNNER_SECRET_OUTPUT: &str = "runner-private-output";
+
+#[derive(Default)]
+struct TestCommandRunner {
+    calls: AtomicUsize,
+}
+
+impl TestCommandRunner {
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl CommandRunner for TestCommandRunner {
+    async fn run(&self, command: &str) -> CoreResult<String> {
+        let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+        if command == "failing-secret-command" {
+            return Err(CoreError::Config(format!(
+                "{TEST_RUNNER_SECRET_OUTPUT} from command '{command}'"
+            )));
+        }
+        Ok(format!("{command}-output-{call}"))
+    }
+}
+
+async fn init_harness_with_command_runner(
+    environment: MapEnvironment,
+    preset: Value,
+    defaults: Option<Value>,
+    command_runner: Arc<dyn CommandRunner>,
+) -> Harness {
+    let core = LoaderCore::for_test_with_runner(Arc::new(environment), None, command_runner);
+    let extension = Arc::new(ConfigLoaderExtension {
+        core: Arc::new(core),
+    });
+    let scope = Scope::new_root(document(preset));
+    if let Some(defaults) = defaults {
+        scope
+            .register_service::<PresetDefaults>(Arc::new(PresetDefaults::new(document(defaults))))
+            .expect("register PresetDefaults");
+    }
+    extension.init(&scope).await.expect("config loader init");
+    scope
+        .config_store()
+        .freeze_startup()
+        .expect("freeze startup after init");
+    Harness {
+        extension,
+        scope,
+        signal: None,
+    }
+}
+
+async fn try_init_with_command_runner(
+    environment: MapEnvironment,
+    preset: Value,
+    command_runner: Arc<dyn CommandRunner>,
+) -> CoreResult<()> {
+    let extension = Arc::new(ConfigLoaderExtension {
+        core: Arc::new(LoaderCore::for_test_with_runner(
+            Arc::new(environment),
+            None,
+            command_runner,
+        )),
+    });
+    let scope = Scope::new_root(document(preset));
+    extension.init(&scope).await
+}
+
+fn command_snapshot_string(scope: &Scope, path: &[&str]) -> Option<String> {
+    let config = scope.config();
+    let mut value = config.document().get(*path.first()?)?;
+    for segment in path.iter().skip(1) {
+        value = value.get(*segment)?;
+    }
+    value.as_str().map(str::to_owned)
+}
+
+fn command_snapshot_array_string(scope: &Scope, path: &[&str], index: usize) -> Option<String> {
+    let config = scope.config();
+    let mut value = config.document().get(*path.first()?)?;
+    for segment in path.iter().skip(1) {
+        value = value.get(*segment)?;
+    }
+    value.as_array()?.get(index)?.as_str().map(str::to_owned)
+}
+
+#[tokio::test]
+async fn command_values_resolve_across_layers_cache_and_reload() {
+    let directory = TempDir::new().expect("unique temporary directory");
+    let config_path = directory.path().join("rcode.toml");
+    write_file(
+        &config_path,
+        r#"[demo]
+toml_value = '!toml-command'
+env_value = '!file-env-command'
+nested = { value = '!nested-command' }
+items = ['!array-command', '\!literal', '\\!stays']
+"#,
+    );
+    let environment = MapEnvironment::new()
+        .with("RCODE_CONFIG", path_string(&config_path))
+        .with("RCODE__DEMO__ENV_VALUE", "!environment-command");
+    let preset = json!({
+        "config_loader": { "watch_enabled": false, "debounce_ms": 20 },
+        "demo": { "preset_value": "!preset-command" }
+    });
+    let defaults = json!({ "demo": { "default_value": "!default-command" } });
+    let runner = Arc::new(TestCommandRunner::default());
+    let harness = init_harness_with_command_runner(
+        environment,
+        preset,
+        Some(defaults),
+        runner.clone(),
+    )
+    .await;
+
+    let before = [
+        command_snapshot_string(&harness.scope, &["demo", "default_value"])
+            .expect("preset default command result"),
+        command_snapshot_string(&harness.scope, &["demo", "toml_value"])
+            .expect("TOML command result"),
+        command_snapshot_string(&harness.scope, &["demo", "nested", "value"])
+            .expect("nested command result"),
+        command_snapshot_array_string(&harness.scope, &["demo", "items"], 0)
+            .expect("array command result"),
+        command_snapshot_string(&harness.scope, &["demo", "preset_value"])
+            .expect("preset override command result"),
+        command_snapshot_string(&harness.scope, &["demo", "env_value"])
+            .expect("environment command result"),
+    ];
+    assert!(before[0].starts_with("default-command-output-"));
+    assert!(before[1].starts_with("toml-command-output-"));
+    assert!(before[2].starts_with("nested-command-output-"));
+    assert!(before[3].starts_with("array-command-output-"));
+    assert!(before[4].starts_with("preset-command-output-"));
+    assert!(before[5].starts_with("environment-command-output-"));
+    assert_eq!(runner.calls(), 6);
+    assert_eq!(
+        command_snapshot_array_string(&harness.scope, &["demo", "items"], 1).as_deref(),
+        Some("!literal")
+    );
+    assert_eq!(
+        command_snapshot_array_string(&harness.scope, &["demo", "items"], 2).as_deref(),
+        Some("\\\\!stays")
+    );
+
+    for _ in 0..3 {
+        assert_eq!(
+            command_snapshot_string(&harness.scope, &["demo", "toml_value"]).as_deref(),
+            Some(before[1].as_str())
+        );
+    }
+    assert_eq!(runner.calls(), 6, "snapshot reads must not rerun commands");
+
+    let reloader = harness
+        .scope
+        .require_service::<dyn ConfigReloader>()
+        .expect("ConfigReloader service registered");
+    let outcome = reloader.reload_now().await.expect("reload command values");
+    assert_eq!(outcome.version, 2);
+    assert_eq!(runner.calls(), 12);
+    let after = [
+        command_snapshot_string(&harness.scope, &["demo", "default_value"])
+            .expect("reloaded preset default command result"),
+        command_snapshot_string(&harness.scope, &["demo", "toml_value"])
+            .expect("reloaded TOML command result"),
+        command_snapshot_string(&harness.scope, &["demo", "nested", "value"])
+            .expect("reloaded nested command result"),
+        command_snapshot_array_string(&harness.scope, &["demo", "items"], 0)
+            .expect("reloaded array command result"),
+        command_snapshot_string(&harness.scope, &["demo", "preset_value"])
+            .expect("reloaded preset override command result"),
+        command_snapshot_string(&harness.scope, &["demo", "env_value"])
+            .expect("reloaded environment command result"),
+    ];
+    for (old, new) in before.iter().zip(after.iter()) {
+        assert_ne!(old, new, "reload must execute each command again");
+    }
+}
+
+#[tokio::test]
+async fn shell_command_runner_uses_shell_and_strips_only_line_endings() {
+    let runner = ShellCommandRunner;
+    #[cfg(windows)]
+    let output = runner
+        .run("echo quoted value")
+        .await
+        .expect("cmd shell command succeeds");
+    #[cfg(not(windows))]
+    let output = runner
+        .run("printf '%s\\n' 'quoted value  ' | tr '[:lower:]' '[:upper:]'")
+        .await
+        .expect("sh pipeline succeeds");
+
+    #[cfg(windows)]
+    assert_eq!(output, "quoted value");
+    #[cfg(not(windows))]
+    assert_eq!(output, "QUOTED VALUE  ");
+
+    #[cfg(not(windows))]
+    assert_eq!(
+        runner
+            .run("printf 'val\\r\\n'")
+            .await
+            .expect("CRLF output succeeds"),
+        "val"
+    );
+
+    #[cfg(not(windows))]
+    {
+        let invalid_utf8_command = "printf '\\377'";
+        let error = runner
+            .run(invalid_utf8_command)
+            .await
+            .expect_err("invalid UTF-8 stdout is rejected");
+        assert!(matches!(&error, CoreError::Config(_)));
+        assert!(!error.to_string().contains(invalid_utf8_command));
+    }
+
+    #[cfg(windows)]
+    let failing_command = "echo private-output 1>&2 & echo private-error 1>&2 & exit /b 7";
+    #[cfg(not(windows))]
+    let failing_command = "printf private-output; printf private-error >&2; exit 7";
+    let error = runner
+        .run(failing_command)
+        .await
+        .expect_err("non-zero exit status is rejected");
+    assert!(matches!(&error, CoreError::Config(_)));
+    let diagnostic = error.to_string();
+    assert!(!diagnostic.contains(failing_command));
+    assert!(!diagnostic.contains("private-output"));
+    assert!(!diagnostic.contains("private-error"));
+}
+
+#[tokio::test]
+async fn command_resolution_rejects_empty_and_failed_commands_at_startup() {
+    for (value, forbidden) in [
+        ("!", "!"),
+        ("!failing-secret-command", "failing-secret-command"),
+    ] {
+        let directory = TempDir::new().expect("unique temporary directory");
+        let config_path = directory.path().join("rcode.toml");
+        write_file(&config_path, &format!("[demo]\nvalue = '{value}'\n"));
+        let environment = MapEnvironment::new().with("RCODE_CONFIG", path_string(&config_path));
+        let runner = Arc::new(TestCommandRunner::default());
+        let error = try_init_with_command_runner(
+            environment,
+            json!({ "config_loader": { "watch_enabled": false } }),
+            runner.clone(),
+        )
+        .await
+        .expect_err("invalid command value must reject startup");
+
+        assert!(matches!(&error, CoreError::Config(_)));
+        let diagnostic = error.to_string();
+        assert!(diagnostic.contains("demo.value"));
+        assert!(!diagnostic.contains(TEST_RUNNER_SECRET_OUTPUT));
+        assert!(!diagnostic.contains(forbidden));
+        assert_eq!(runner.calls(), if value == "!" { 0 } else { 1 });
+    }
+}
+
+#[tokio::test]
+async fn command_resolution_rejects_empty_and_failed_commands_on_reload() {
+    for (value, forbidden) in [
+        ("!", "!"),
+        ("!failing-secret-command", "failing-secret-command"),
+    ] {
+        let directory = TempDir::new().expect("unique temporary directory");
+        let config_path = directory.path().join("rcode.toml");
+        write_file(&config_path, "[demo]\nvalue = 'active'\n");
+        let environment = MapEnvironment::new().with("RCODE_CONFIG", path_string(&config_path));
+        let runner = Arc::new(TestCommandRunner::default());
+        let harness = init_harness_with_command_runner(
+            environment,
+            json!({ "config_loader": { "watch_enabled": false, "debounce_ms": 20 } }),
+            None,
+            runner.clone(),
+        )
+        .await;
+        let mut failed = harness
+            .scope
+            .event_bus()
+            .subscribe_observer(&TOPIC_CONFIG_RELOAD_FAILED, ScopeFilter::All)
+            .expect("subscribe config.reload.failed");
+        let reloader = harness
+            .scope
+            .require_service::<dyn ConfigReloader>()
+            .expect("ConfigReloader service registered");
+
+        write_file(&config_path, &format!("[demo]\nvalue = '{value}'\n"));
+        let error = reloader
+            .reload_now()
+            .await
+            .err()
+            .expect("invalid command value must reject reload");
+        let CoreError::ConfigReloadRejected { reason } = &error else {
+            panic!("expected CoreError::ConfigReloadRejected");
+        };
+        let diagnostic = error.to_string();
+        assert!(diagnostic.contains("demo.value"));
+        assert!(!diagnostic.contains(TEST_RUNNER_SECRET_OUTPUT));
+        assert!(!diagnostic.contains(forbidden));
+
+        let event = recv_event(&mut failed).await;
+        assert_eq!(event.payload.active_version, 1);
+        assert!(event.payload.reason.contains("demo.value"));
+        assert!(!event.payload.reason.contains(TEST_RUNNER_SECRET_OUTPUT));
+        assert!(!event.payload.reason.contains(forbidden));
+        assert_eq!(&event.payload.reason, reason);
+        assert_eq!(harness.scope.config().version(), 1);
+        assert_eq!(demo_value(&harness).as_deref(), Some("active"));
+        assert_eq!(runner.calls(), if value == "!" { 0 } else { 1 });
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn command_timeout_rejects_startup_and_reload_without_disclosure() {
+    let command = "printf private-command-output; exec sleep 30";
+
+    let startup_directory = TempDir::new().expect("unique startup directory");
+    let startup_path = startup_directory.path().join("rcode.toml");
+    write_file(&startup_path, &format!("[demo]\nvalue = '!{command}'\n"));
+    let startup_environment =
+        MapEnvironment::new().with("RCODE_CONFIG", path_string(&startup_path));
+    let startup = try_init_with_command_runner(
+        startup_environment,
+        json!({ "config_loader": { "watch_enabled": false } }),
+        Arc::new(ShellCommandRunner),
+    );
+
+    let reload_directory = TempDir::new().expect("unique reload directory");
+    let reload_path = reload_directory.path().join("rcode.toml");
+    write_file(&reload_path, "[demo]\nvalue = 'active'\n");
+    let reload_environment = MapEnvironment::new().with("RCODE_CONFIG", path_string(&reload_path));
+    let harness = init_harness_with_command_runner(
+        reload_environment,
+        json!({ "config_loader": { "watch_enabled": false, "debounce_ms": 20 } }),
+        None,
+        Arc::new(ShellCommandRunner),
+    )
+    .await;
+    let mut failed = harness
+        .scope
+        .event_bus()
+        .subscribe_observer(&TOPIC_CONFIG_RELOAD_FAILED, ScopeFilter::All)
+        .expect("subscribe config.reload.failed");
+    let reloader = harness
+        .scope
+        .require_service::<dyn ConfigReloader>()
+        .expect("ConfigReloader service registered");
+    write_file(&reload_path, &format!("[demo]\nvalue = '!{command}'\n"));
+
+    let (startup_result, reload_result) = tokio::join!(startup, reloader.reload_now());
+    let startup_error = startup_result.expect_err("timed-out startup command is rejected");
+    assert!(matches!(&startup_error, CoreError::Config(_)));
+    let startup_diagnostic = startup_error.to_string();
+    assert!(startup_diagnostic.contains("demo.value"));
+    assert!(!startup_diagnostic.contains(command));
+    assert!(!startup_diagnostic.contains("private-command-output"));
+
+    let reload_error = reload_result
+        .err()
+        .expect("timed-out reload command is rejected");
+    let CoreError::ConfigReloadRejected { reason } = &reload_error else {
+        panic!("expected CoreError::ConfigReloadRejected");
+    };
+    let reload_diagnostic = reload_error.to_string();
+    assert!(reload_diagnostic.contains("demo.value"));
+    assert!(!reload_diagnostic.contains(command));
+    assert!(!reload_diagnostic.contains("private-command-output"));
+
+    let event = recv_event(&mut failed).await;
+    assert_eq!(event.payload.active_version, 1);
+    assert!(event.payload.reason.contains("demo.value"));
+    assert!(!event.payload.reason.contains(command));
+    assert!(!event.payload.reason.contains("private-command-output"));
+    assert_eq!(&event.payload.reason, reason);
+    assert_eq!(harness.scope.config().version(), 1);
+    assert_eq!(demo_value(&harness).as_deref(), Some("active"));
 }

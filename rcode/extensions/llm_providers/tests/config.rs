@@ -17,6 +17,16 @@ fn api_key_source_debug_redacts_secret_material() {
     let rendered = format!("{env:?}");
     assert!(rendered.contains("OPENAI_API_KEY"));
     assert!(rendered.contains("Env"));
+
+    let env_then_secret = ApiKeySource::EnvThenSecret {
+        env: "CUSTOM_API_KEY".to_string(),
+        secret: SecretString::from("inline-fallback-secret".to_string()),
+    };
+    let rendered = format!("{env_then_secret:?}");
+    assert!(rendered.contains("EnvThenSecret"));
+    assert!(rendered.contains("CUSTOM_API_KEY"));
+    assert!(rendered.contains("[REDACTED]"));
+    assert!(!rendered.contains("inline-fallback-secret"));
 }
 
 #[test]
@@ -43,6 +53,23 @@ fn provider_settings_debug_redacts_keys_and_header_values() {
 }
 
 #[test]
+fn provider_entry_debug_redacts_inline_api_key() {
+    let api_key = "inline-provider-secret";
+    let entry = ProviderEntryConfig {
+        kind: "openai".to_string(),
+        base_url: None,
+        api_key_env: None,
+        api_key: Some(api_key.to_string()),
+        default_timeout_ms: None,
+        default_max_retries: None,
+        extra_headers: HashMap::new(),
+    };
+    let rendered = format!("{entry:?}");
+    assert!(rendered.contains("[REDACTED]"));
+    assert!(!rendered.contains(api_key));
+}
+
+#[test]
 fn configuration_snapshots_store_env_names_not_plaintext_secrets() {
     let config = LlmProvidersConfig {
         providers: HashMap::from([
@@ -52,6 +79,7 @@ fn configuration_snapshots_store_env_names_not_plaintext_secrets() {
                     kind: "openai".to_string(),
                     base_url: None,
                     api_key_env: Some("OPENAI_API_KEY".to_string()),
+                    api_key: None,
                     default_timeout_ms: Some(30_000),
                     default_max_retries: Some(2),
                     extra_headers: HashMap::from([(
@@ -66,6 +94,7 @@ fn configuration_snapshots_store_env_names_not_plaintext_secrets() {
                     kind: "openai_compat".to_string(),
                     base_url: Some("http://127.0.0.1:11434/v1".to_string()),
                     api_key_env: None,
+                    api_key: None,
                     default_timeout_ms: None,
                     default_max_retries: None,
                     extra_headers: HashMap::new(),
@@ -99,4 +128,11 @@ fn configuration_snapshots_store_env_names_not_plaintext_secrets() {
         roundtrip.providers["local"].base_url.as_deref(),
         Some("http://127.0.0.1:11434/v1")
     );
+}
+
+#[test]
+fn provider_entry_defaults_missing_inline_api_key() {
+    let entry: ProviderEntryConfig =
+        serde_json::from_value(json!({"kind": "openai"})).expect("deserialize old config");
+    assert!(entry.api_key.is_none());
 }

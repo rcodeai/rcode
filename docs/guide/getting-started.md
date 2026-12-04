@@ -23,7 +23,12 @@ By default, `rcode-chatbot` and `rcode-daemon` read `~/.rcode/config.toml` (`$HO
 ```toml
 [llm_providers.providers.openai]
 kind = "openai"
-# api_key_env defaults to "OPENAI_API_KEY" for kind = "openai"
+# api_key_env defaults to "OPENAI_API_KEY" for kind = "openai".
+# A non-empty environment value overrides api_key; if unset or empty, api_key is used.
+# Optional fallback from a secret manager:
+# api_key = "!op read op://Personal/OpenAI/api-key"
+# A literal key also works, but avoid committing raw secrets:
+# api_key = "sk-..."
 # base_url defaults to "https://api.openai.com/v1"
 
 # Optional Anthropic example:
@@ -36,6 +41,8 @@ kind = "openai"
 # kind = "openai_compat"
 # base_url = "http://127.0.0.1:11434/v1"
 ```
+
+`api_key` is an optional fallback. The environment variable named by `api_key_env`—or `OPENAI_API_KEY` for `openai` and `ANTHROPIC_API_KEY` for `anthropic` when that field is omitted—always overrides `api_key` when set and non-empty. If that variable is unset or empty, rcode uses `api_key`. You can set it to a literal such as `"sk-..."` or a secret-manager command such as `"!op read ..."` or `"!pass show ..."`. For security, prefer `api_key_env` or a secret-manager command over hardcoding raw keys in `config.toml`.
 
 For file discovery and precedence, see the [configuration overview](/configuration/). Provider and model settings are in [LLM providers](/configuration/llm-providers); agent model selection and behavior are covered in [agent runtime](/configuration/agent-runtime).
 

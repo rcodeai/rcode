@@ -17,7 +17,7 @@ serde_json = { workspace = true }
 toml = { workspace = true }
 notify = { workspace = true }
 # Runtime feature set approved by CFG-API-01/04 (macros/rt used by select/spawn).
-tokio = { workspace = true, features = ["fs", "sync", "time", "signal", "macros", "rt"] }
+tokio = { workspace = true, features = ["fs", "process", "sync", "time", "signal", "macros", "rt"] }
 tracing = { workspace = true }
 
 [dev-dependencies]

@@ -35,6 +35,8 @@ pub enum ApiKeySource {
     Env(String),
     /// In-memory secret never persisted or serialized (`secrecy::SecretString`).
     Secret(SecretString),
+    /// Prefers the named environment variable, falling back to the in-memory secret.
+    EnvThenSecret { env: String, secret: SecretString },
 }
 
 impl fmt::Debug for ApiKeySource {
@@ -42,6 +44,11 @@ impl fmt::Debug for ApiKeySource {
         match self {
             Self::Env(name) => f.debug_tuple("Env").field(name).finish(),
             Self::Secret(_) => f.write_str("Secret([REDACTED])"),
+            Self::EnvThenSecret { env, .. } => f
+                .debug_struct("EnvThenSecret")
+                .field("env", env)
+                .field("secret", &"[REDACTED]")
+                .finish(),
         }
     }
 }
@@ -51,6 +58,7 @@ impl ApiKeySource {
     pub(crate) fn env_name(&self) -> Option<&str> {
         match self {
             Self::Env(name) => Some(name),
+            Self::EnvThenSecret { env, .. } => Some(env),
             Self::Secret(_) => None,
         }
     }
@@ -62,6 +70,9 @@ impl ApiKeySource {
         match self {
             Self::Env(name) => env.get(name),
             Self::Secret(secret) => Some(secret.expose_secret().to_owned()),
+            Self::EnvThenSecret { env: name, secret } => env
+                .get(name)
+                .or_else(|| Some(secret.expose_secret().to_owned())),
         }
     }
 }
@@ -80,6 +91,9 @@ pub struct ProviderEntryConfig {
     /// Environment variable holding the API key.
     #[serde(default)]
     pub api_key_env: Option<String>,
+    /// Inline API key used only when the selected environment variable is unset or empty.
+    #[serde(default)]
+    pub api_key: Option<String>,
     /// Provider-level timeout fallback used when a request leaves `timeout_ms` as `None`.
     /// A positive request value overrides it; `Some(0)` disables any deadline.
     #[serde(default)]
@@ -100,6 +114,7 @@ impl fmt::Debug for ProviderEntryConfig {
             .field("kind", &self.kind)
             .field("base_url", &self.base_url.as_deref().map(redacted_url))
             .field("api_key_env", &self.api_key_env)
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
             .field("default_timeout_ms", &self.default_timeout_ms)
             .field("default_max_retries", &self.default_max_retries)
             .field("extra_header_names", &header_names)
@@ -124,8 +139,8 @@ fn redacted_url(base_url: &str) -> String {
 
 /// Root `"llm_providers"` configuration section (`LLM-API-02`).
 ///
-/// Only environment-variable names and non-secret settings are persisted; plaintext secrets
-/// never appear in serialized snapshots (`CTR-INV-06`).
+/// Provider configuration, including inline credentials, is retained in snapshots; inline
+/// credentials are redacted from `Debug` output and diagnostics (`CTR-INV-06`).
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct LlmProvidersConfig {
     #[serde(default)]
@@ -233,6 +248,11 @@ pub(crate) fn validate_config(config: &LlmProvidersConfig) -> Result<(), String>
                 return Err(format!("provider '{provider_id}': api_key_env must not be empty"));
             }
         }
+        if let Some(api_key) = &entry.api_key {
+            if api_key.trim().is_empty() {
+                return Err(format!("provider '{provider_id}': api_key must not be empty"));
+            }
+        }
         for (name, value) in &entry.extra_headers {
             reqwest::header::HeaderName::from_bytes(name.as_bytes()).map_err(|_| {
                 format!("provider '{provider_id}': invalid extra header name '{name}'")
@@ -272,4 +292,46 @@ pub(crate) fn load_config(
     let config = snapshot.section_or_default::<LlmProvidersConfig>(CONFIG_NAMESPACE)?;
     validate_config(&config).map_err(CoreError::Config)?;
     Ok(config)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ApiKeySource, EnvSource};
+    use secrecy::SecretString;
+    use std::collections::HashMap;
+
+    struct TestEnv(HashMap<String, String>);
+
+    impl EnvSource for TestEnv {
+        fn get(&self, name: &str) -> Option<String> {
+            self.0
+                .get(name)
+                .cloned()
+                .filter(|value| !value.is_empty())
+        }
+    }
+
+    #[test]
+    fn env_then_secret_prefers_nonempty_env_and_falls_back_when_unset_or_empty() {
+        let source = ApiKeySource::EnvThenSecret {
+            env: "CUSTOM_API_KEY".to_string(),
+            secret: SecretString::from("inline-secret".to_string()),
+        };
+        assert_eq!(source.env_name(), Some("CUSTOM_API_KEY"));
+
+        let env = TestEnv(HashMap::from([(
+            "CUSTOM_API_KEY".to_string(),
+            "environment-secret".to_string(),
+        )]));
+        assert_eq!(source.resolve(&env), Some("environment-secret".to_string()));
+
+        let unset = TestEnv(HashMap::new());
+        assert_eq!(source.resolve(&unset), Some("inline-secret".to_string()));
+
+        let empty = TestEnv(HashMap::from([(
+            "CUSTOM_API_KEY".to_string(),
+            String::new(),
+        )]));
+        assert_eq!(source.resolve(&empty), Some("inline-secret".to_string()));
+    }
 }
