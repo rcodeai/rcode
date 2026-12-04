@@ -237,3 +237,10 @@ When delegating work to subagents:
 2. **Declare change tier**: Explicitly state the allowed change tier (default: **L1 only**).
 3. **Enforce governance rules**: Instruct subagents to cite Stable IDs, stop and report on any L2/L3 need or spec conflict, and **NEVER modify any `*.spec.md` / `spec.md` file**.
 4. **Verify**: Confirm subagent changes respect spec boundaries and that no spec files were altered.
+
+---
+
+## 9. CI/CD Workflows
+
+- Every external GitHub Action or tool referenced through a `uses:` entry in `.github/workflows/*.yml` MUST be pinned to a full 40-character commit SHA in the form `owner/repo@<40-character-SHA>`; NEVER use a mutable branch or a major/semver tag alone.
+- Every pin MUST include a trailing comment with the exact resolved version (for example, `# vX.Y.Z`), and pinned versions MUST be kept as up-to-date as practical.

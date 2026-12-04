@@ -1,0 +1,50 @@
+---
+title: Lifecycle & Signals
+description: How rcode restores state, reloads configuration, and shuts down safely.
+---
+
+# Lifecycle & Signals
+
+`rcode` keeps session data and checkpoints in separate locations. On startup, a preset restores its latest complete checkpoint before it accepts CLI input or daemon requests. A graceful exit can save a new checkpoint before the process stops.
+
+## Default storage locations
+
+- **Session data:** `rcode-chatbot` and `rcode-daemon` use JSONL session storage by default, under `~/.rcode/sessions/<session_id>/data/`. The `rcode-minimal` preset does not include a session store by default.
+- **Checkpoints:** the default directory is `~/.rcode/checkpoints/<namespace>/`. The namespace is `chatbot`, `daemon`, or `minimal`, according to the preset.
+- **Home directory:** rcode resolves `~` from `HOME` on Unix and `USERPROFILE` on Windows.
+
+The session-data root can be changed with `session_store.data_dir`; the checkpoint root can be changed with `checkpoint.directory`. Both settings require a restart. See [session store configuration](/configuration/session-store) and [checkpoint configuration](/configuration/checkpoint) for details.
+
+## Startup and restore
+
+The chatbot and daemon presets load the configuration selected for the current launch, including the selected TOML file (such as `rcode.toml`, when present) and current environment overrides. Checkpoints restore runtime state, not a saved configuration, so restoring one never replaces current settings. The built-in minimal preset has no configuration loader and does not read TOML or configuration environment overrides by default.
+
+Before normal work begins, rcode opens the preset's checkpoint storage and restores the latest complete checkpoint. If there is no checkpoint yet, the preset starts without restored state. Startup fails closed in these cases:
+
+- A custom composition has no checkpoint backend registered. rcode does not silently skip restore.
+- Another process holds the lock for the same checkpoint directory and preset namespace. The new process fails to start rather than using the same checkpoint store concurrently.
+- The latest checkpoint is corrupt or incompatible with the running preset. Startup fails instead of silently starting with empty state or falling back to an older checkpoint.
+
+## Signals and configuration reloads
+
+The standard presets handle signals as follows:
+
+| Signal | `rcode-chatbot` | `rcode-daemon` | `rcode-minimal` |
+| :--- | :--- | :--- | :--- |
+| `SIGINT` / `Ctrl+C` | Cancels an active turn; at an idle prompt, starts graceful shutdown. | An unhandled interrupt starts graceful shutdown. | An unhandled interrupt starts graceful shutdown. |
+| `SIGTERM` (Unix) | Starts graceful shutdown. | Starts graceful shutdown. | Starts graceful shutdown. |
+| `SIGHUP` (Unix) | Requests a configuration reload. | Requests a configuration reload. | No built-in configuration-reload handler. |
+
+For chatbot and daemon, `SIGHUP` is a reload request, not the normal shutdown signal. A reload with invalid TOML or invalid settings is rejected, leaving the active configuration in place. Some settings are restart-required and do not take effect until the next start; see the [configuration overview](/configuration/).
+
+The minimal preset does not include the configuration loader, so `SIGHUP` does not reload its configuration. See the [minimal template guide](/presets/minimal) for what the preset includes and how to compose additional functionality.
+
+## Graceful shutdown
+
+A graceful shutdown stops new external work and prepares a checkpoint before cancelling remaining work. The three standard presets allow up to **30,000 ms** for checkpoint preparation. If preparation succeeds, rcode starts one atomic checkpoint commit; that commit is awaited to its actual result and is not cancelled once it begins. Only after the commit returns does rcode cancel remaining work and allow up to a separate **5,000 ms** for background tasks to drain. Remaining tasks are aborted if they do not drain within that window.
+
+If checkpoint preparation fails or its deadline expires before the atomic commit begins, no new checkpoint is committed and the previous complete checkpoint remains authoritative. The failure is reported rather than replaced with a successful-looking exit.
+
+A forced shutdown is non-graceful and skips checkpoint preparation; a fatal runtime error or panic before the atomic commit begins also aborts preparation without committing a checkpoint. If a forced shutdown, fatal error, or panic is observed after the atomic commit has begun, that commit is allowed to finish because an in-progress atomic publication is not rolled back.
+
+For the first-run setup and preset commands, see [Getting Started](/guide/getting-started) and the [presets overview](/presets/).

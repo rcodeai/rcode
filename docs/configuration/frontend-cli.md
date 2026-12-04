@@ -1,0 +1,56 @@
+---
+title: CLI Frontend Configuration
+description: Configure the interactive CLI, its history, terminal output, and TUI keybindings.
+---
+
+# CLI frontend configuration
+
+Use `[frontend_cli]` to adjust the interactive chatbot prompt, local history, and terminal output. The table supports partial TOML overrides, and **all settings in this section hot-reload**. Omitted values keep their defaults.
+
+| Setting | Type and default | Behavior |
+| --- | --- | --- |
+| `prompt` | String; `"rcode> "` | Text displayed at the input prompt. |
+| `history_file` | Optional path; unset | File used to persist CLI input history. If set, it must be non-empty. Changing the path keeps histories separate: rcode uses the newly selected file rather than merging it with the previous file. |
+| `enable_syntax_highlighting` | Boolean; `false` | Enables syntax highlighting in the transcript. It is relevant to builds compiled with `--features tui`; it has no visible effect in the plain line-oriented CLI. |
+| `show_subagent_tree` | Boolean; `true` | Shows subagent spawn and completion notices for the focused session. |
+| `show_tool_output` | Boolean; `true` | Shows tool start/completion notices and raw tool output chunks. Set it to `false` to reduce terminal noise. |
+
+## TUI keybindings
+
+`[frontend_cli.keybindings]` is available only in builds compiled with `--features tui`. The table supports partial overrides; omitted actions retain these defaults:
+
+| Setting | Default | Action |
+| --- | --- | --- |
+| `submit` | `"enter"` | Submit the current input. |
+| `cancel_turn` | `"ctrl+c"` | Cancel the focused session's active turn. |
+| `next_session` | `"ctrl+n"` | Focus the next session. |
+| `scroll_up` | `"up"` | Scroll the transcript up. |
+| `scroll_down` | `"down"` | Scroll the transcript down. |
+| `quit` | `"ctrl+q"` | Request a graceful exit. |
+
+Write each binding as optional modifiers followed by one key name, separated by `+` (for example, `ctrl+shift+x` or `alt+left`). Modifier names are case-insensitive:
+
+- Control: `ctrl` or `control`
+- Alt: `alt`, `option`, or `opt`
+- Shift: `shift`
+
+Supported key names are any single-character key; `space`; `enter` or `return`; `esc` or `escape`; `tab`; `backspace`; `delete` or `del`; `insert` or `ins`; `up`, `down`, `left`, or `right`; `home`; `end`; `pageup` or `page-up`; `pagedown` or `page-down`; and `f1` through `f12`.
+
+All six actions must use distinct key chords. Empty, unsupported, or duplicate bindings make a configuration candidate invalid; on reload, rcode keeps the active bindings. For build instructions and the plain CLI/TUI distinction, see the [chatbot preset guide](/presets/chatbot).
+
+```toml
+[frontend_cli]
+prompt = "rcode> "
+history_file = "./.rcode-history"
+enable_syntax_highlighting = true
+show_subagent_tree = true
+show_tool_output = true
+
+[frontend_cli.keybindings]
+submit = "enter"
+cancel_turn = "ctrl+c"
+next_session = "ctrl+n"
+scroll_up = "up"
+scroll_down = "down"
+quit = "ctrl+q"
+```

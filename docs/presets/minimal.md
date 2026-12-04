@@ -1,0 +1,29 @@
+---
+title: Minimal Preset
+description: Use rcode-minimal as a clean starting point for a custom binary.
+---
+
+# `rcode-minimal`
+
+`rcode-minimal` is a bare starting point for composing a custom `rcode` binary. Its application composition is limited to `rcode-core` and the shared `rcode-checkpoint-support` backend, registered with the `minimal` checkpoint namespace. It includes no configuration loader, TOML or environment configuration layer, built-in CLI, daemon, or agent runtime.
+
+Because there is no configuration loader, this preset does not read `rcode.toml` or configuration environment variables. Checkpoint settings use the built-in defaults below; they cannot be overridden through a TOML file or environment configuration layer in the unmodified preset.
+
+## Checkpoint defaults
+
+| Setting | Default |
+| --- | --- |
+| Checkpoint directory | `~/.rcode/checkpoints/minimal` |
+| Retained complete generations | `3` |
+| Checkpoint preparation deadline | `30` seconds |
+| Ordinary shutdown task-drain deadline | `5` seconds |
+
+On startup, the preset restores the latest complete checkpoint generation before its normal lifecycle begins. A graceful shutdown commits a new generation. If the checkpoint backend is missing or the newest generation is corrupt or incompatible, startup fails instead of silently continuing with empty state.
+
+## Use it as a custom binary template
+
+Copy [`rcode/presets/minimal/`](https://github.com/rcodeai/rcode/tree/main/rcode/presets/minimal/) into your project, then add the extension crates you want under `[dependencies]` in the copied `Cargo.toml`. The template's build script discovers compatible extension dependencies at build time, so adding one does not require editing `src/main.rs` just to register it.
+
+Choose only the extensions your binary needs. For example, adding an agent runtime or CLI changes the capabilities you compose; the unmodified `rcode-minimal` itself still has no built-in agent, terminal interface, daemon, or TOML/environment configuration loading.
+
+See the [presets overview](/presets/) for the other starting points and the [lifecycle guide](/guide/lifecycle) for checkpoint startup and shutdown behavior.

@@ -1,0 +1,90 @@
+---
+title: Daemon Frontend Configuration
+description: Configure daemon transports, request limits, and scheduled prompts.
+---
+
+# Daemon frontend configuration
+
+`[frontend_daemon]` controls the daemon's JSON-RPC transport, connection and request limits, and optional scheduled prompts. If the section is absent, the daemon uses its built-in defaults. **If you include `[frontend_daemon]`, you must provide `transport` and all four limit fields below; only `schedules` is optional.** This is a whole-section rule, not a partial-table override.
+
+| Setting | Type and default | Behavior and constraints | Reload |
+| --- | --- | --- | --- |
+| `transport` | Transport value; TCP loopback at `127.0.0.1:7878` | Choose `tcp_loopback`, `stdio_ndjson`, or `unix_socket` as shown below. `tcp_loopback` binds only to `127.0.0.1`; `port = 0` asks the OS for an ephemeral port. `stdio_ndjson` reads and writes newline-delimited JSON-RPC frames, and stdout is reserved exclusively for those frames. `unix_socket` is available on Unix systems. | **Restart required.** |
+| `max_connections` | Integer; `64` | Maximum number of simultaneous client connections. Must be at least `1`. | Hot reload. |
+| `max_frame_bytes` | Integer; `1048576` (1 MiB) | Maximum size of one incoming JSON-RPC frame. Must be at least `1024` bytes. | Hot reload. |
+| `max_requests_per_second` | Integer; `20` | Per-connection request-rate limit, in requests per second. Must be at least `1`. Updated for existing connections without disconnecting them. | Hot reload. |
+| `max_request_burst` | Integer; `40` | Per-connection burst capacity. Must be at least `1`. Updated for existing connections without disconnecting them. | Hot reload. |
+| `schedules` | Array of tables; empty by default | Optional repeated `[[frontend_daemon.schedules]]` entries for periodic prompts. All schedule fields are required; `interval_secs` must be at least `1`. | Hot reload; changed schedules recreate their timers. |
+
+## Transport examples
+
+Each example is a complete `[frontend_daemon]` section, including all required limits.
+
+### Loopback TCP (default)
+
+```toml
+[frontend_daemon]
+transport = { type = "tcp_loopback", port = 7878 }
+max_connections = 64
+max_frame_bytes = 1048576
+max_requests_per_second = 20
+max_request_burst = 40
+```
+
+Use `port = 0` when the operating system should select an ephemeral loopback port:
+
+```toml
+transport = { type = "tcp_loopback", port = 0 }
+```
+
+Replace the `transport` line in the complete section above with this value; keep the four limit fields.
+
+### Standard input/output (NDJSON)
+
+```toml
+[frontend_daemon]
+transport = { type = "stdio_ndjson" }
+max_connections = 64
+max_frame_bytes = 1048576
+max_requests_per_second = 20
+max_request_burst = 40
+```
+
+When using `stdio_ndjson`, do not write diagnostic text to stdout: the client expects one JSON-RPC frame per line there. Logs use stderr by default; see [observability configuration](/configuration/observability) to send them to a file.
+
+### Unix domain socket
+
+```toml
+[frontend_daemon]
+transport = { type = "unix_socket", path = "/tmp/rcode-daemon.sock" }
+max_connections = 64
+max_frame_bytes = 1048576
+max_requests_per_second = 20
+max_request_burst = 40
+```
+
+This transport is supported on Unix systems only.
+
+## Scheduled prompts
+
+Add one `[[frontend_daemon.schedules]]` table per periodic prompt, after the complete `[frontend_daemon]` section. The first prompt is submitted after one full interval; it does not run immediately at startup. Reloading a changed schedule list stops the old timers and creates timers for the new list.
+
+```toml
+[frontend_daemon]
+transport = { type = "tcp_loopback", port = 7878 }
+max_connections = 64
+max_frame_bytes = 1048576
+max_requests_per_second = 20
+max_request_burst = 40
+
+[[frontend_daemon.schedules]]
+id = "hourly-check-in"
+session_id = "replace-with-an-existing-session-id"
+interval_secs = 3600
+prompt = "Review the latest activity and summarize anything that needs attention."
+enabled = true
+```
+
+Each schedule requires `id` (string), `session_id` (string), `interval_secs` (integer of at least `1`), `prompt` (string), and `enabled` (boolean). A scheduled prompt normally targets an existing session. If its `session_id` does not exist, behavior follows `agent_runtime.auto_create_session`, which defaults to `false`; create the session first or enable automatic session creation in the agent runtime configuration.
+
+For daemon startup instructions, JSON-RPC methods, and client examples, see the [daemon preset guide](/presets/daemon). The [configuration overview](/configuration/) explains environment overrides and reload behavior.

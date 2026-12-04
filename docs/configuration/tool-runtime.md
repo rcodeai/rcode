@@ -1,0 +1,82 @@
+---
+title: Tool Runtime
+description: Configure workspace access, built-in tools, command allowlists, and execution limits.
+---
+
+# Tool runtime
+
+`tool_runtime` controls the built-in tools available to the agent, the filesystem workspace they can use, and the resource limits applied to calls. Omit `[tool_runtime]` entirely to use built-in defaults. If you write the table, include **all 8 fields**; a partial table is not filled in from the defaults.
+
+## Configuration fields
+
+| Field | Default | Behavior and constraints |
+| --- | --- | --- |
+| `workspace_root` | `"."` | Filesystem boundary for file tools and the allowed working-directory boundary for commands. The default is the process working directory. Paths outside the root, including paths reached through symlinks, are rejected by the built-in file tools. It must be a non-empty path without an interior NUL byte. |
+| `default_timeout_ms` | `30000` | Maximum duration for a tool call, in milliseconds. Must be at least `50`. A call already in progress keeps its captured timeout after a reload. |
+| `max_output_bytes` | `65536` | Maximum returned output for a tool call; excess output is truncated. For `execute_command`, stdout and stderr share the bounded capture. Must be at least `256`. |
+| `allowed_commands` | `[]` | Exact executable strings permitted for `execute_command`. An empty list denies every external command. Matching is verbatim against the tool's `program` argument; no wildcard, prefix, or basename matching is applied. |
+| `max_parallel_calls` | `4` | Maximum number of tool calls executed concurrently in a batch. Must be at least `1`. A batch already running retains the limit it captured. |
+| `enable_builtin_fs` | `true` | Makes the `read_file` and `write_file` tools visible. Set false to disable both for future calls. |
+| `enable_builtin_command` | `true` | Makes `execute_command` visible. This does not add any executable to the allowlist; with `allowed_commands = []`, all command requests are still denied. |
+| `enable_builtin_subagent_tool` | `true` | Makes `spawn_subagent` visible. Subagent depth and per-session concurrency are configured separately in [Agent runtime](/configuration/agent-runtime). |
+
+The runtime rejects values below the numeric minimums above. Workspace policy and built-in visibility are hot-reloaded together for future calls. A call that has already resolved its tool and captured its policy keeps the original settings; turning a built-in off or removing a command from the allowlist does not cancel work already in progress.
+
+## Built-in tools and their parameters
+
+| Tool | Required parameters | Optional parameters | What it does |
+| --- | --- | --- | --- |
+| `read_file` | `path: string` | — | Reads a UTF-8 text file. `path` can be relative to `workspace_root` or absolute inside it. A path or symlink that escapes the workspace is rejected. |
+| `write_file` | `path: string`, `content: string` | `create_parents: boolean` (default `true`) | Writes the complete UTF-8 content atomically to a file inside the workspace. Missing parent directories are created by default; set `create_parents = false` to require them to exist. |
+| `execute_command` | `program: string` | `args: array of strings` (default `[]`), `cwd: string` (defaults to the workspace root) | Runs one allowlisted executable with arguments passed directly as an argv array. `cwd` must resolve to a directory inside the workspace. It does not run a shell or interpret shell syntax. Output is bounded and a non-zero exit is reported as a tool error. |
+| `spawn_subagent` | `task: string` | `context_mode: string` (default `"isolated"`), `allowed_tools: array of strings`, `name: string` | Starts a child agent to work on the task and returns its result. `allowed_tools`, when supplied, only narrows the parent's effective tool allowlist; it cannot grant the child extra tools. |
+
+`spawn_subagent.context_mode` accepts exactly:
+
+- `"isolated"`: start with an empty history seeded by the task.
+- `"forked_snapshot"`: copy the parent's current conversation history into a separate child history.
+- `"shared_workspace"`: start with fresh history while inheriting shared artifact access from ancestor agents.
+
+The optional `allowed_tools` value is a list of tool names such as `["read_file", "execute_command"]`. If omitted, the child follows the effective permissions it inherits from the parent. The child's final set can only be the intersection of its parent's effective tools and the requested list.
+
+## Command allowlist safety
+
+`allowed_commands` matches the `program` value exactly. For example, allowing `"git"` permits `program = "git"`, but does not permit `program = "/usr/bin/git"`; add the exact string you intend to allow. The same applies to `rg` and any other executable. An empty array is deny-by-default.
+
+The allowlist controls which executable can be launched, not every effect of that executable. Arguments are passed directly without shell expansion, and `cwd` is kept inside the workspace, but an allowed program still runs with the operating system permissions of the rcode process. Only allow executables and arguments you trust. Allowing `"sh"` or another shell also lets the model ask that shell to interpret its own arguments, so do not add a shell unless that is intentional.
+
+## TOML examples
+
+A safe deny-by-default command setup uses the built-in defaults. File tools and subagents remain enabled, but no external command is allowed until the allowlist is changed:
+
+```toml
+[tool_runtime]
+workspace_root = "."
+default_timeout_ms = 30000
+max_output_bytes = 65536
+allowed_commands = []
+max_parallel_calls = 4
+enable_builtin_fs = true
+enable_builtin_command = true
+enable_builtin_subagent_tool = true
+```
+
+To permit `git` and `rg`, keep the complete table and change only the allowlist:
+
+```toml
+[tool_runtime]
+workspace_root = "."
+default_timeout_ms = 30000
+max_output_bytes = 65536
+allowed_commands = ["git", "rg"]
+max_parallel_calls = 4
+enable_builtin_fs = true
+enable_builtin_command = true
+enable_builtin_subagent_tool = true
+```
+
+In the second example the `program` arguments must be exactly `"git"` or `"rg"`; it does not implicitly allow `"/usr/bin/git"`, `"grep"`, or a shell command.
+
+## Reload behavior
+
+Every `tool_runtime` field is hot-reloadable; no process restart is required. Changes affect calls and batches that capture policy after the reload commits. A call already running keeps its original workspace boundary, allowlist, timeout, and output limit. Hiding a built-in prevents future calls from resolving it but does not kill an already-started command or subagent.

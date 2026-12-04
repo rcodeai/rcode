@@ -1,0 +1,106 @@
+---
+title: Configuration Overview
+description: How rcode finds, merges, and reloads configuration.
+---
+
+# Configuration overview
+
+`rcode-chatbot` and `rcode-daemon` load `rcode.toml` and structured `RCODE__*` environment overrides through `rcode-config-loader`. `rcode-minimal` does not include the config loader, so it does not read a TOML file or these rcode configuration overrides.
+
+This page explains where configuration comes from and how changes take effect. Each configuration section has its own page in the [section directory](#configuration-sections).
+
+## Config file discovery
+
+At startup, rcode selects a single TOML path using these sources in priority order:
+
+1. `RCODE_CONFIG`, when set to a non-empty path.
+2. `RCODE__CONFIG_LOADER__PATH`, when set to a non-empty path.
+3. The preset's explicit `config_loader.path` override.
+4. The preset's default `config_loader.path`.
+5. `./rcode.toml`, if it exists in the current working directory and no higher-priority path was selected.
+6. No TOML file.
+
+The chosen path is fixed for the lifetime of the process. A reload rereads that same file; it does not search for a different one. The selected TOML file cannot set its own `config_loader.path`: rcode has to know which file to open before it can read TOML. Choose the path with one of the earlier sources instead. Not finding a TOML file does not disable preset defaults or environment overrides.
+
+## How configuration layers combine
+
+From lowest to highest priority, the layers are:
+
+**Built-in defaults < `PresetDefaults` < TOML file < preset overrides < `RCODE__*` environment variables < per-session runtime overrides.**
+
+For the same setting, a higher-priority layer wins. Nested tables merge by key, so overriding one nested value does not discard its sibling values. Arrays and scalar values are replaced as a whole. A per-session runtime override applies only to that session and only to settings that support it.
+
+The `rcode-chatbot` and `rcode-daemon` presets seed these values through `PresetDefaults`:
+
+| Setting | Preset value |
+| --- | --- |
+| `session_store.backend` | `"jsonl"` |
+| `session_store.fsync_on_append` | `true` |
+
+The TOML file or environment can replace these values. Other settings use built-in defaults unless another layer sets them.
+
+## Structured environment overrides
+
+The structured form is `RCODE__<SECTION>__<KEY>`. Use a double underscore (`__`) between each level of a nested setting. Names are matched case-insensitively and normalized to lowercase, including provider IDs written in the variable name.
+
+Each value is parsed as JSON first. If it is not valid JSON, it is used as a plain string. This lets you express booleans, numbers, arrays, and strings without treating everything as text:
+
+```sh
+export RCODE__LLM_PROVIDERS__PROVIDERS__OPENAI__KIND=openai
+export RCODE__AGENT_RUNTIME__MAX_RETRIES=0
+export RCODE__FRONTEND_CLI__SHOW_TOOL_OUTPUT=false
+export RCODE__TOOL_RUNTIME__ALLOWED_COMMANDS='["git","rg"]'
+export RCODE__SESSION_STORE__MAX_MESSAGES_PER_CONTEXT=200
+```
+
+The first variable targets `llm_providers.providers.openai.kind`; `openai` is not JSON, so it falls back to a string. `0` becomes an integer, `false` a boolean, and the quoted allowlist a string array. Structured rcode overrides are read only by presets that include `rcode-config-loader`.
+
+## TOML section rules
+
+These sections support partial TOML tables: include only the values you want to change.
+
+- `[llm_providers]`
+- `[checkpoint]`
+- `[config_loader]`
+- `[frontend_cli]`
+- `[observability]`
+
+By contrast, omitting `[agent_runtime]` or `[tool_runtime]` uses the section's built-in defaults; if you write either table, supply every non-optional field. `[agent_runtime]` has 12 required fields; only `system_prompt`, `temperature`, and `max_tokens` are optional. `[tool_runtime]` requires all 8 fields. `[frontend_daemon]` also requires a complete table when present. See the individual pages for copyable complete examples.
+
+`[session_store]` has a different rule: the effective configuration must contain both `backend` and `fsync_on_append`. The chatbot and daemon `PresetDefaults` provide `backend = "jsonl"` and `fsync_on_append = true`, so a table in either preset can change only optional settings. A custom preset without those preset values must provide both fields itself; this section does not have a whole-section built-in default.
+
+## Reloading and restart requirements
+
+When file watching is enabled, changes to the selected TOML file can reload automatically. You can also request a reload with `SIGHUP` on supported Unix systems, `/reload` in the chatbot CLI, or the daemon's `config.reload` request. Disabling file watching does not remove these manual reload options.
+
+A reload candidate that fails to parse or validate is rejected, leaving the last valid configuration active. Reloadable settings generally affect new work; an in-progress turn or operation may finish with the settings it already captured.
+
+These settings require a process restart to take effect:
+
+| Setting | Why a restart is needed |
+| --- | --- |
+| `config_loader.path` | The process already selected which file to load and watch. |
+| `checkpoint.directory` | The checkpoint storage location is fixed for the running process. |
+| `session_store.backend` | Changing the persistence implementation cannot replace the active store safely. |
+| `session_store.data_dir` | Existing sessions and the active store keep using the current storage location. |
+| `frontend_daemon.transport` | The daemon's listening or input/output transport is already configured. |
+| `observability.format` | The logging output format is initialized for the process. |
+| `observability.log_file` | The active log destination is already open/configured. |
+
+Other settings documented on the configuration pages are hot-reloadable. Some have creation-time or in-flight semantics: for example, an active agent turn keeps its existing settings, `mailbox_capacity` applies to newly created agent contexts, and daemon rate-limit changes also update existing connections.
+
+## Configuration sections
+
+Each page documents one section, including its defaults, constraints, examples, and reload behavior.
+
+| Section | Page | What it controls |
+| --- | --- | --- |
+| `llm_providers` | [LLM providers](/configuration/llm-providers) | Provider IDs, API endpoints, credentials, and provider-level request fallbacks. |
+| `agent_runtime` | [Agent runtime](/configuration/agent-runtime) | Default model behavior, turn/tool-loop limits, sessions, and subagents. |
+| `session_store` | [Session store](/configuration/session-store) | In-memory or JSONL conversation persistence and retention. |
+| `tool_runtime` | [Tool runtime](/configuration/tool-runtime) | Workspace boundaries, built-in tools, and executable allowlists. |
+| `checkpoint` | [Checkpoint](/configuration/checkpoint) | Graceful checkpoint storage and restore behavior. |
+| `config_loader` | [Config loader](/configuration/config-loader) | Config file watching, reload timing, and environment prefix. |
+| `frontend_cli` | [CLI frontend](/configuration/frontend-cli) | Interactive terminal behavior. |
+| `frontend_daemon` | [Daemon frontend](/configuration/frontend-daemon) | Daemon transport, request limits, and server behavior. |
+| `observability` | [Observability](/configuration/observability) | Log verbosity, output format, and log destination. |

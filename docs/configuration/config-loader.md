@@ -1,0 +1,48 @@
+---
+title: Configuration Loader
+description: Choose the TOML file and control automatic and manual configuration reloads.
+---
+
+# Configuration loader
+
+The loader selects the TOML file at startup, merges it with preset and environment settings, and can reload the selected file while rcode is running. The chatbot and daemon presets include the loader; the minimal preset does not read TOML or rcode configuration environment overrides by default.
+
+The `[config_loader]` table supports partial TOML overrides. Omitted values keep their defaults.
+
+| Setting | Type and default | Behavior and constraints | Reload |
+| --- | --- | --- | --- |
+| `path` | Optional path; unset by default | Selects the TOML file before the loader reads it. Set it with `RCODE_CONFIG` or `RCODE__CONFIG_LOADER__PATH`; **do not put `path` in the selected TOML file**, because the loader must know the file location before reading that file. | **Restart required.** The selected path and watcher target are fixed for the process lifetime. |
+| `watch_enabled` | Boolean; `true` | Watches the selected file for changes and reloads it automatically. Set to `false` to disable automatic watching; manual reload triggers remain available. | Hot reload. |
+| `debounce_ms` | Integer; `200` | Coalesces bursts of file-system change events. Must be at least `20` milliseconds. | Hot reload. |
+| `env_prefix` | String; `"RCODE__"` | Prefix for ordinary structured environment overrides such as `RCODE__FRONTEND_CLI__SHOW_TOOL_OUTPUT`. An empty string disables those overrides. The fixed path selectors `RCODE_CONFIG` and `RCODE__CONFIG_LOADER__PATH` remain available. | Hot reload. It cannot itself be changed with a structured environment override. |
+
+For example, configure watching and debounce behavior in TOML, and choose the file separately in the shell:
+
+```toml
+[config_loader]
+watch_enabled = true
+debounce_ms = 200
+env_prefix = "RCODE__"
+```
+
+```sh
+export RCODE_CONFIG="$HOME/.config/rcode/rcode.toml"
+# Ordinary structured environment overrides use the configured prefix.
+export RCODE__FRONTEND_CLI__SHOW_TOOL_OUTPUT=false
+```
+
+`RCODE__CONFIG_LOADER__PATH` is an alternative file selector if you do not set `RCODE_CONFIG`:
+
+```sh
+export RCODE__CONFIG_LOADER__PATH="$HOME/.config/rcode/rcode.toml"
+```
+
+The selected TOML file must not contain a `config_loader.path` value. Attempts to set `config_loader.env_prefix` through a normal structured environment override (for example `RCODE__CONFIG_LOADER__ENV_PREFIX`) are rejected; set the prefix in TOML or through preset configuration instead.
+
+## Reloading safely
+
+A reload can be triggered by a watched file change when `watch_enabled = true`, `SIGHUP` on supported Unix systems, the chatbot's `/reload` command, or the daemon's `config.reload` JSON-RPC method. Disabling the watcher does not disable these explicit triggers. See the [chatbot commands](/presets/chatbot) and [daemon JSON-RPC reference](/presets/daemon) for their reload interfaces.
+
+Each reload reads the selected file and current environment overrides again. If the TOML cannot be read or parsed, or a candidate fails configuration validation, rcode rejects that candidate and keeps the last valid active configuration. The watcher continues running. A valid change to `path` is restart-pending: it does not switch the file being read or watched until the process restarts.
+
+For the complete file discovery order, environment override syntax, and configuration-layer precedence, see the [configuration overview](/configuration/).

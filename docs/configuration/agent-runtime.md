@@ -1,0 +1,61 @@
+---
+title: Agent Runtime
+description: Configure model requests, tool loops, sessions, and subagents.
+---
+
+# Agent runtime
+
+`agent_runtime` controls how each conversation turn is routed and how the agent works with tools, sessions, and child agents. If the section is absent, rcode uses the built-in defaults below. If you write `[agent_runtime]`, supply all **12 non-optional fields**; only `system_prompt`, `temperature`, and `max_tokens` may be omitted. A partial table is not filled in field by field from these defaults, so it fails configuration validation.
+
+The default provider is an ID, not a protocol kind. It must match a configured provider such as `[llm_providers.providers.openai]`; see [LLM providers](/configuration/llm-providers).
+
+## Fields and defaults
+
+| Field | Default | What it changes and constraints |
+| --- | --- | --- |
+| `default_provider` | `"openai"` | Provider **ID** used for turns unless a session/runtime override chooses another one. Configure that ID in the provider registry; the name of the provider `kind` is not a substitute for the ID. |
+| `default_model` | `"gpt-4o-mini"` | Model name sent to the selected provider. Use a model name supported by that provider. |
+| `system_prompt` | `None` | Optional system instruction sent with model requests. Omit it to add no agent-level system prompt. |
+| `temperature` | `None` | Optional sampling temperature sent to the provider. Omit it to leave the parameter unset and let provider behavior apply; accepted numeric range is provider-specific. |
+| `max_tokens` | `None` | Optional output-token limit sent to the provider. Omit it to leave the parameter unset; any provider-specific fallback or maximum still applies. |
+| `request_timeout_ms` | `120000` | Timeout for each model request, in milliseconds. Must be at least `100`. This value is sent as an explicit per-request timeout, so it normally supersedes an LLM provider's `default_timeout_ms`. |
+| `max_retries` | `2` | Retry budget for a model request, counting retries after the initial attempt. `0` disables retries. The provider adapter retries only eligible transient failures; this explicit value normally supersedes `default_max_retries` on the provider entry. |
+| `stream_responses` | `true` | When true, response text can be delivered as it is generated; when false, the runtime waits for the completed response. |
+| `max_tool_iterations` | `8` | Maximum model/tool-loop iterations in one turn. Must be at least `1`. If the final allowed iteration still requests tools, the turn stops with status `max_iterations_reached` instead of running indefinitely. |
+| `max_concurrent_sessions` | `8` | Maximum number of live sessions admitted by this runtime at once. Must be at least `1`. Changing the limit does not close sessions that are already live; the current limit governs later session creation. |
+| `max_subagent_depth` | `3` | Maximum number of child-agent levels below the session's root agent. A child increases depth by one; `0` therefore prevents subagent creation. This is an unsigned integer and has no separate nonzero minimum. |
+| `max_concurrent_subagents` | `4` | Maximum number of simultaneously running subagents per session. Must be at least `1`. A root-agent spawn waits for capacity; a nested spawn fails promptly when the per-session quota is full. |
+| `tool_batch_timeout_ms` | `120000` | Maximum time for one batch of tool calls to finish, in milliseconds. Must be at least `100`. Each tool call can also have the separate `tool_runtime.default_timeout_ms` limit. |
+| `auto_create_session` | `false` | When true, a submitted turn for an unknown session ID creates that session automatically instead of failing. This can help daemon or scheduled producers that submit work under a new ID; leave false when callers should explicitly create sessions first. |
+| `mailbox_capacity` | `32` | Maximum unread messages buffered for each agent before the oldest unread messages are dropped. Must be at least `1`. A reload changes the capacity only for agent contexts created afterward; existing mailboxes keep the capacity they were created with. |
+
+Only `max_tool_iterations`, `max_concurrent_sessions`, `max_concurrent_subagents`, `request_timeout_ms`, `tool_batch_timeout_ms`, and `mailbox_capacity` have additional numeric validation bounds listed above. `temperature` and `max_tokens` are optional; provider APIs may impose their own limits.
+
+## Complete TOML example
+
+This example supplies every required field and shows all three optional fields as well. Replace `default_provider` and `default_model` with values supported by your configured provider when needed.
+
+```toml
+[agent_runtime]
+default_provider = "openai"
+default_model = "gpt-4o-mini"
+system_prompt = "You are a helpful assistant. Ask for clarification when a request is ambiguous."
+temperature = 0.2
+max_tokens = 2048
+request_timeout_ms = 120000
+max_retries = 2
+stream_responses = true
+max_tool_iterations = 8
+max_concurrent_sessions = 8
+max_subagent_depth = 3
+max_concurrent_subagents = 4
+tool_batch_timeout_ms = 120000
+auto_create_session = false
+mailbox_capacity = 32
+```
+
+## Reload behavior
+
+All `agent_runtime` fields are hot-reloadable; none require a process restart. A turn uses one pinned configuration snapshot, so a reload affects subsequent turns rather than changing a request or tool loop already in progress. New session creation and subagent work use the newly effective limits. Existing live sessions are not terminated just because a limit is lowered.
+
+`mailbox_capacity` is also hot-reloadable, but it is a creation-time setting: active agents' mailboxes are not resized. New main-agent contexts and subagents created after the reload use the new capacity; a subagent spawned by an already-running turn uses that turn's pinned value.

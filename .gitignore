@@ -21,6 +21,8 @@ node_modules/
 .yarn/cache/
 .yarn/install-state.gz
 *.tsbuildinfo
+docs/.vitepress/dist/
+docs/.vitepress/cache/
 
 # Python
 __pycache__/

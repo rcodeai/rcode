@@ -1,0 +1,96 @@
+---
+title: Chatbot Preset
+description: Build and use rcode-chatbot in line-oriented CLI or full-screen TUI mode.
+---
+
+# `rcode-chatbot`
+
+`rcode-chatbot` is the interactive preset for working with multiple sessions from a terminal. It starts in a plain, line-oriented CLI by default. The full-screen terminal UI (TUI) is opt-in at build time.
+
+## Build and run
+
+Run Cargo from `rcode/`. The default command builds and starts the line-oriented CLI:
+
+```sh
+cd rcode
+cargo run --release --manifest-path presets/chatbot/Cargo.toml
+```
+
+To compile with the optional TUI support:
+
+```sh
+cargo run --release --manifest-path presets/chatbot/Cargo.toml --features tui
+```
+
+The binary does not accept runtime flags or subcommands. It reads configuration from `rcode.toml` and environment variables; by default, the configuration file is discovered in the current working directory. Set `RCODE_CONFIG` to select another file. See [LLM provider settings](/configuration/llm-providers) and [CLI frontend settings](/configuration/frontend-cli) for the settings used by this preset.
+
+### Plain CLI and TUI selection
+
+Without the `tui` Cargo feature, input is read one line at a time in the plain CLI. With `--features tui`, the full-screen TUI starts automatically only when **both** stdin and stdout are connected to interactive terminals (TTYs). If either stream is redirected or piped, the same build falls back to the plain line-oriented CLI.
+
+A normal non-empty line is sent as a prompt to the focused session. The recognized slash commands listed below are handled locally instead; an unknown slash command is reported as such rather than sent as a prompt.
+
+## Minimal `rcode.toml`
+
+Declare an LLM provider in the configuration file. Setting an API key alone does not register a provider:
+
+```toml
+[llm_providers.providers.openai]
+kind = "openai"
+# api_key_env defaults to "OPENAI_API_KEY" for kind = "openai".
+```
+
+Set the key in the environment before starting the preset:
+
+```sh
+export OPENAI_API_KEY="your-api-key"
+```
+
+The chatbot preset already supplies the JSONL session-store defaults (`backend = "jsonl"` and `fsync_on_append = true`), so they do not need to be repeated in this minimal example.
+
+## Slash commands
+
+| Command | Action |
+| --- | --- |
+| `/help` | Show the command list. |
+| `/config` | Show the active `[frontend_cli]` configuration. |
+| `/new [title]` | Create a session with an optional title and focus it. |
+| `/sessions` | List known sessions and show which one is focused. |
+| `/switch <id>` | Focus a known session by its ID. |
+| `/close [id]` | Close the focused session, or the session with the given ID. |
+| `/reload` | Reload configuration from disk and environment variables. |
+| `/exit` | Request a graceful exit. |
+
+## Interrupts and shutdown
+
+`Ctrl+C` sends `SIGINT`. If a turn is running in the focused session, the CLI cancels that turn and stays open. If the CLI is idle, the interrupt requests a graceful shutdown instead. The preset completes checkpoint preparation and commits the checkpoint before exiting.
+
+`/exit`, end-of-file (EOF) on stdin, and `SIGTERM` also request graceful shutdown and checkpointing. In TUI mode, the default `Ctrl+Q` binding requests the same graceful exit.
+
+## TUI keybindings
+
+The default bindings are:
+
+| Key | Action |
+| --- | --- |
+| `Enter` | Submit the current input. |
+| `Ctrl+C` | Interrupt the focused session's active turn; when idle, use the graceful interrupt path. |
+| `Ctrl+N` | Focus the next known session. |
+| `Up` / `Down` | Scroll the transcript up or down. |
+| `Ctrl+Q` | Request a graceful exit. |
+
+For a TUI-enabled build, customize these bindings in `rcode.toml` under `[frontend_cli.keybindings]`:
+
+```toml
+[frontend_cli.keybindings]
+submit = "enter"
+cancel_turn = "ctrl+c"
+next_session = "ctrl+n"
+scroll_up = "up"
+scroll_down = "down"
+quit = "ctrl+q"
+```
+
+Key chords support single characters, `f1` through `f12`, arrow keys (`up`, `down`, `left`, `right`), and named keys such as `enter`, `esc`, `tab`, `backspace`, `delete`, `insert`, `home`, `end`, `pageup`, `pagedown`, and `space`. Add `ctrl`, `alt`, or `shift` modifiers with `+`, for example `ctrl+s` or `alt+left`. The aliases `control`, `option`, and `opt` are also accepted for modifiers. Every action must use a different key chord; duplicate bindings are rejected.
+
+The TUI keybindings are available only when the binary is built with `--features tui`. See the [presets overview](/presets/) and [lifecycle guide](/guide/lifecycle) for shared preset behavior.

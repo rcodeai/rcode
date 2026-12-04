@@ -1,0 +1,62 @@
+---
+title: Session Store
+description: Choose in-memory or JSONL session persistence and tune history retention.
+---
+
+# Session store
+
+The `session_store` section chooses whether conversation history lives only in memory or is persisted as JSON Lines (JSONL), where files contain one JSON record per line.
+
+The effective configuration must contain `backend` and `fsync_on_append`. The shipped `rcode-chatbot` and `rcode-daemon` presets seed `session_store.backend = "jsonl"` and `session_store.fsync_on_append = true` through `PresetDefaults`. In those presets, a partial `[session_store]` table can override only optional fields. A custom preset without those seeded values must provide both required fields; there is no whole-section built-in default.
+
+## Fields
+
+| Field | Type and default | Behavior and reload |
+| --- | --- | --- |
+| `backend` | Required: `"memory"` or `"jsonl"`; chatbot/daemon preset value is `"jsonl"`. | `memory` keeps session metadata and history in process memory and does not persist them across a process restart. `jsonl` stores them in per-session files. Changing the backend requires a process restart. |
+| `data_dir` | Optional path; omitted by default. | Used only by `jsonl`. With no explicit base directory, each session uses `~/.rcode/sessions/<id>/data/`. With an explicit `data_dir`, each session uses `<data_dir>/sessions/<id>/`. Ignored by `memory`. Changing it requires a process restart. |
+| `max_messages_per_context` | Optional non-negative integer; omitted (`None`) means unlimited. | Maximum retained messages for each agent's history. When trimming is needed, the oldest non-system messages are removed first; system messages are never pruned and can make the history exceed the limit. Hot-reloadable. |
+| `fsync_on_append` | Required boolean; chatbot/daemon preset value is `true`. | For JSONL, `true` asks the store to sync appended data to the filesystem on every append, favoring durability over write speed. `false` avoids that sync for faster writes with weaker protection against a sudden system failure. Hot-reloadable for later appends. It has no disk-sync effect with `memory`. |
+
+For JSONL, the default session directory contains `meta.json` and an `agents/` directory with one history file per agent. With an explicit `data_dir`, those files are directly under `<data_dir>/sessions/<id>/`; the default home layout includes the extra `data/` directory shown above.
+
+`max_messages_per_context` is per agent, not a single cap shared across all agents in a session. Pruning happens as messages are appended, not immediately just because the configured limit changed. Lowering the limit therefore does not rewrite every stored history at reload time; a later append applies the new limit to that agent's history. System messages are retained even if they alone exceed the limit.
+
+## TOML examples
+
+### Override retention in the chatbot or daemon preset
+
+The preset already supplies the required backend and fsync values, so this partial table is enough in `rcode-chatbot` and `rcode-daemon`:
+
+```toml
+[session_store]
+max_messages_per_context = 500
+```
+
+### Explicit JSONL configuration
+
+Use this complete form when configuring a custom preset or when you want the required values visible in the file. Omitting `data_dir` selects the default home-directory layout.
+
+```toml
+[session_store]
+backend = "jsonl"
+fsync_on_append = true
+max_messages_per_context = 500
+```
+
+### In-memory storage
+
+This selects process-local storage, so session history does not survive restarting rcode. `fsync_on_append` is still a required field even though memory storage has no files to sync.
+
+```toml
+[session_store]
+backend = "memory"
+fsync_on_append = false
+max_messages_per_context = 200
+```
+
+## Reload behavior
+
+`backend` and `data_dir` are restart-required. A valid change can be accepted as pending, but the running process continues using its active store and active paths until restarted; a reload does not move existing sessions or switch storage implementations.
+
+`max_messages_per_context` and `fsync_on_append` are hot-reloadable. Their new values govern subsequent appends and pruning after the reload commits. Changing either one does not by itself rewrite existing JSONL history.
