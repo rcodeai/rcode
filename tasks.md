@@ -5,6 +5,7 @@
 - [Core Engine (`rcode-core`)](core/tasks.md)
 - [Build-Time Codegen (`rcode-build`)](build_support/tasks.md)
 - [Shared Protocol (`rcode-protocol`)](protocol/tasks.md)
+- [Checkpoint Support (`rcode-checkpoint-support`)](checkpoint_support/tasks.md)
 - [Agent Runtime (`rcode-agent-runtime`)](extensions/agent_runtime/tasks.md)
 - [Session Store (`rcode-session-store`)](extensions/session_store/tasks.md)
 - [LLM Providers (`rcode-llm-providers`)](extensions/llm_providers/tasks.md)
@@ -16,20 +17,21 @@
 
 ## Workspace & Architecture
 
-- [ ] Root `Cargo.toml` (`[workspace]` members: `core`, `build_support`, `protocol`, `extensions/*`, `user_extensions/*`; `exclude = ["presets/*"]`; shared `[workspace.dependencies]`, `resolver = "2"`)
-- [ ] `rust-toolchain.toml` (pinned Rust toolchain, edition 2021)
-- [ ] Workspace dependency audit (`cargo tree` confirms pure-Rust `rustls` TLS and zero `openssl-sys` / `native-tls`)
-- [ ] Workspace test hygiene verified against `CTR-INV-07` (`cargo test --workspace` passes in parallel offline with zero `std::env::set_var` races, zero hardcoded test ports, and isolated temp dirs)
+- [x] Root `Cargo.toml` (`[workspace]` members: `core`, `checkpoint_support`, `build_support`, `protocol`, `extensions/*`, `user_extensions/*`; `exclude = ["presets/*"]`; shared `[workspace.dependencies]`, `resolver = "2"`)
+- [x] `rust-toolchain.toml` (`stable` channel) and workspace minimum `rust-version = "1.99"` (edition 2021; standalone presets declare their own `rust-version`)
+- [x] Workspace dependency audit (`cargo tree` confirms pure-Rust `rustls` TLS and zero `openssl-sys` / `native-tls`)
+- [x] Workspace test hygiene verified against `CTR-INV-07` (`cargo test --workspace` passes in parallel offline with zero `std::env::set_var` races, zero hardcoded test ports, and isolated temp dirs)
+- [x] Shared checkpoint component (`checkpoint_support/` → `rcode-checkpoint-support` workspace member; file-backed `CheckpointBackend` explicitly registered by each composition, never `[package.metadata.rcode]`-discovered, and only the `presets/*` → `checkpoint_support/` → `core/` dependency edge) (`ARCH-INV-02`, `CSP-API-01`)
 
 ## Presets (`presets/spec.md`)
 
-- [ ] Chatbot preset scaffolding (`presets/chatbot/`, `presets/chatbot/spec.md`, `build.rs` calling `rcode_build::generate_registry()`, cooperative `SIGINT`/`SIGTERM` wiring)
-- [ ] Daemon preset scaffolding (`presets/daemon/`, `presets/daemon/spec.md`, `build.rs` calling `rcode_build::generate_registry()`, cooperative `SIGINT`/`SIGTERM` wiring)
-- [ ] Minimal template scaffolding (`presets/minimal/`, `presets/minimal/spec.md`, `build.rs` calling `rcode_build::generate_registry()`)
-- [ ] Single-binary static release verification (`cargo build --release` per preset, zero OpenSSL/native-tls)
+- [x] Chatbot preset scaffolding (`presets/chatbot/`, `presets/chatbot/spec.md`, `build.rs` calling `rcode_build::generate_registry()`, cooperative `SIGINT`/`SIGTERM` wiring)
+- [x] Daemon preset scaffolding (`presets/daemon/`, `presets/daemon/spec.md`, `build.rs` calling `rcode_build::generate_registry()`, cooperative `SIGINT`/`SIGTERM` wiring)
+- [x] Minimal template scaffolding (`presets/minimal/`, `presets/minimal/spec.md`, `build.rs` calling `rcode_build::generate_registry()`)
+- [x] Single-binary static release verification (`cargo build --release` per preset, zero OpenSSL/native-tls)
 
 ## User Extensions (`user_extensions/spec.md`)
 
-- [ ] `user_extensions/` directory structure & zero-modification onboarding verified
-- [ ] Reference starter template for a custom user extension (with `[package.metadata.rcode]`, custom tool/hook, optional `*-contract` crate example, and hot-reloadable config namespace)
-- [ ] User authoring guide referencing `core.spec.md` (`DIR-INV-04`), `contracts.spec.md` (`CTR-API-04`), and `user_extensions/spec.md`
+- [x] `user_extensions/` directory structure & zero-modification onboarding verified
+- [x] Reference starter template for a custom user extension (with `[package.metadata.rcode]`, custom tool/hook, optional `*-contract` crate example, and hot-reloadable config namespace)
+- [x] User authoring guide referencing `core.spec.md` (`DIR-INV-04`), `contracts.spec.md` (`CTR-API-04`), and `user_extensions/spec.md`

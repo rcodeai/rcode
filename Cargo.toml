@@ -1,0 +1,59 @@
+# Root workspace topology (CTR-INV-05) and shared dependency versions.
+# Presets are standalone Cargo projects outside this workspace (CTR-INV-05, PRE-EXC-01).
+[workspace]
+resolver = "2"
+members = [
+    "core",
+    "checkpoint_support",
+    "build_support",
+    "protocol",
+    "extensions/*",
+    "user_extensions/*",
+]
+exclude = ["presets/*"]
+
+[workspace.package]
+edition = "2021"
+rust-version = "1.99"
+
+[workspace.dependencies]
+# Foundation async, error, serialization, and logging crates (version-only entries;
+# member crates enable only the feature sets approved by their own specs).
+tokio = "1"
+tokio-util = "0.7"
+thiserror = "2"
+async-trait = "0.1"
+serde = "1"
+serde_json = "1"
+tracing = "0.1"
+futures-core = "0.3"
+futures-util = "0.3"
+
+# Identifier generation for runtime/CLI/daemon minted IDs; `v4` is the only approved feature.
+uuid = { version = "1", features = ["v4"] }
+
+# Approved SHA-256 payload/fingerprint integrity (CSP-API-05, CLI-API-05); owning member
+# crates inherit this entry and enable only their spec-approved use.
+sha2 = "0.10"
+
+# Build-time extension discovery; build-dependency only, never a runtime dependency.
+cargo_metadata = "0.19"
+
+# LLM providers: pure-Rust rustls with the ring crypto provider and bundled WebPKI
+# roots. Native OpenSSL / native-tls are prohibited (CTR-INV-06, DIR-EXC-03, LLM-EXC-04).
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "json", "stream"] }
+secrecy = "0.10"
+
+# Configuration loading and native filesystem watching.
+toml = "0.8"
+notify = "7"
+
+# Observability; only rcode-observability installs a global subscriber (CTR-INV-06).
+tracing-subscriber = "0.3"
+
+# Opt-in TUI crates, gated behind rcode-frontend-cli's `tui` feature (CLI-EXC-03).
+ratatui = "0.29"
+crossterm = "0.28"
+
+# Test-only utility for unique per-test temporary directories (CTR-INV-07).
+tempfile = "3"
