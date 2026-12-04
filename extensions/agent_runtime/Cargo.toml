@@ -1,0 +1,21 @@
+[package]
+name = "rcode-agent-runtime"
+version = "0.1.0"
+edition = "2021"
+rust-version.workspace = true
+description = "Multi-session, multi-iteration agent loop and hierarchical subagent orchestration"
+
+[package.metadata.rcode]
+entry = "create_extension"
+
+[dependencies]
+rcode-core = { path = "../../core" }
+rcode-protocol = { path = "../../protocol" }
+async-trait = { workspace = true }
+futures-util = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+# `macros` is required for `tokio::select!` (cancellation-aware racing) and `#[tokio::test]`.
+tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
+tracing = { workspace = true }
+uuid = { workspace = true }

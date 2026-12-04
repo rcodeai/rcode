@@ -1,0 +1,1034 @@
+//! Headless, multi-session programmatic frontend for `rcode`.
+//!
+//! The daemon exposes a framed JSON-RPC 2.0 / NDJSON transport over stdio, a Unix domain
+//! socket, or a loopback TCP socket and bridges every request exclusively through the typed
+//! `Services`, `EventBus`, and `ConfigStore` contracts owned by `rcode-core` and
+//! `rcode-protocol`. It never depends on a sibling frontend, orchestrator, provider, or tool
+//! implementation crate (`DMN-EXC-02`, `ARCH-INV-02`).
+//!
+//! Spec: `DMN-API-01..05`, `DMN-ACC-01..11`, `DMN-EXC-01..04`, `CTR-INV-07`
+
+#![forbid(unsafe_code)]
+
+mod codec;
+mod rpc;
+mod schedule;
+mod transport;
+#[cfg(test)]
+mod tests;
+
+use rcode_core::{
+    BoxFuture, CheckpointParticipation, ConfigDocument, ConfigPath, ConfigReloadedEvent,
+    ConfigSnapshot, ConfigValidationPayload, CoreError, CoreResult, EventReceiver, Extension,
+    HookOutcome, QuiescePhase, Scope, ScopeFilter, HOOK_CONFIG_VALIDATE, TOPIC_CONFIG_RELOADED,
+};
+use rcode_protocol::TurnId;
+use serde::{Deserialize, Serialize};
+#[cfg(unix)]
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
+use std::time::Duration as StdDuration;
+
+/// Configuration namespace owned by this extension (`DMN-API-02`).
+pub(crate) const CONFIG_NAMESPACE: &str = "frontend_daemon";
+/// Canonical extension identity (`DMN-API-01`).
+pub(crate) const EXTENSION_NAME: &str = "frontend_daemon";
+/// `source_frontend` recorded on every submitted turn (`DMN-API-03`).
+pub(crate) const SOURCE_FRONTEND: &str = "frontend_daemon";
+
+/// Default cap on simultaneously accepted client connections.
+const DEFAULT_MAX_CONNECTIONS: usize = 64;
+/// Default maximum accepted NDJSON frame size (1 MiB), always checked before deserialization
+/// (`DMN-EXC-03`).
+const DEFAULT_MAX_FRAME_BYTES: usize = 1024 * 1024;
+/// Default per-connection request refill rate (`DMN-API-02`, `DMN-API-03`).
+const DEFAULT_MAX_REQUESTS_PER_SECOND: u32 = 20;
+/// Default per-connection request burst capacity (`DMN-API-02`, `DMN-API-03`).
+const DEFAULT_MAX_REQUEST_BURST: u32 = 40;
+/// Stable comparator ID for the restart-required daemon transport (`DMN-API-04`, `CORE-API-07`).
+const TRANSPORT_COMPARATOR_ID: &str = "frontend_daemon.transport";
+/// Stable synchronous commit-observer ID for daemon derived state (`DMN-API-04`, `CORE-INV-08`).
+const CONFIG_OBSERVER_ID: &str = "frontend_daemon.config";
+
+/// Monotonic time source for per-connection token buckets (`DMN-API-03`, `CTR-INV-07`).
+///
+/// Production connections use [`SystemClock`]; unit tests inject a manually advanced clock so
+/// refill behavior is deterministic without sleeping.
+pub(crate) trait MonotonicClock: Send + Sync {
+    /// Returns a monotonically nondecreasing timestamp.
+    fn now(&self) -> std::time::Duration;
+}
+
+/// Monotonic process-local clock backed by [`std::time::Instant`].
+pub(crate) struct SystemClock {
+    start: std::time::Instant,
+}
+
+impl SystemClock {
+    fn new() -> Self {
+        Self {
+            start: std::time::Instant::now(),
+        }
+    }
+}
+
+impl MonotonicClock for SystemClock {
+    fn now(&self) -> std::time::Duration {
+        self.start.elapsed()
+    }
+}
+
+/// One connection's token-bucket state (`DMN-API-03`, `DMN-API-04`).
+///
+/// Only the accumulated tokens and the last refill instant persist across reloads; the active
+/// rate and burst always come from the commit-linearized effective snapshot passed to
+/// `ConfigStore::admit`. A commit boundary accrues at the previous rate, capped by the previous
+/// burst, and then clamps to the effective burst (`DMN-ACC-08`).
+pub(crate) struct TokenBucket {
+    tokens: f64,
+    last_refill: StdDuration,
+}
+
+impl TokenBucket {
+    pub(crate) fn new(now: StdDuration, burst: u32) -> Self {
+        Self {
+            tokens: f64::from(burst),
+            last_refill: now,
+        }
+    }
+
+    /// Accrues toward `burst` at `requests_per_second` and charges one token.
+    pub(crate) fn debit(
+        &mut self,
+        now: StdDuration,
+        requests_per_second: u32,
+        burst: u32,
+    ) -> bool {
+        self.accrue(now, requests_per_second, burst);
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Applies one commit boundary: previous-rate accrual capped by the previous burst, then
+    /// clamped to the effective burst without ever replenishing or resetting tokens
+    /// (`DMN-API-04`).
+    pub(crate) fn apply_boundary(
+        &mut self,
+        boundary: StdDuration,
+        previous_requests_per_second: u32,
+        previous_burst: u32,
+        effective_burst: u32,
+    ) {
+        self.accrue(boundary, previous_requests_per_second, previous_burst);
+        self.tokens = self.tokens.min(f64::from(effective_burst));
+    }
+
+    fn accrue(&mut self, now: StdDuration, requests_per_second: u32, burst: u32) {
+        let elapsed = now.saturating_sub(self.last_refill).as_secs_f64();
+        self.tokens =
+            (self.tokens + elapsed * f64::from(requests_per_second)).min(f64::from(burst));
+        self.last_refill = now;
+    }
+}
+
+/// Resolves the configured transport of the daemon (`DMN-API-02`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum DaemonTransport {
+    /// Newline-delimited JSON-RPC over stdin/stdout (for IDE/supervisor integration).
+    StdioNdjson,
+    /// Unix domain socket (Unix targets).
+    #[cfg(unix)]
+    UnixSocket { path: PathBuf },
+    /// Loopback TCP socket (cross-platform; default transport: `127.0.0.1:7878`).
+    ///
+    /// `port: 0` requests an OS-assigned ephemeral loopback port resolved during `init`
+    /// (`CTR-INV-07`); the actual address is exposed through
+    /// [`FrontendDaemonExtension::bound_endpoint`].
+    TcpLoopback { port: u16 },
+}
+
+impl Default for DaemonTransport {
+    fn default() -> Self {
+        Self::TcpLoopback { port: 7878 }
+    }
+}
+
+/// Actual endpoint bound by [`FrontendDaemonExtension::init`], exposed through
+/// [`FrontendDaemonExtension::bound_endpoint`] (`DMN-API-02`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BoundEndpoint {
+    Stdio,
+    Tcp(std::net::SocketAddr),
+    #[cfg(unix)]
+    Unix(PathBuf),
+}
+
+/// One declarative periodic trigger owned by the daemon (`DMN-API-02`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduledTrigger {
+    pub id: String,
+    pub session_id: String,
+    pub interval_secs: u64,
+    pub prompt: String,
+    pub enabled: bool,
+}
+
+/// Hot-reloadable `"frontend_daemon"` configuration (`DMN-API-02`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonConfig {
+    pub transport: DaemonTransport,
+    /// Connection limit. Default `64`.
+    pub max_connections: usize,
+    /// Maximum accepted frame size in bytes, enforced before deserialization (`DMN-EXC-03`).
+    /// Default `1_048_576` (1 MiB).
+    pub max_frame_bytes: usize,
+    /// Per-connection token-bucket refill rate in requests per second (`DMN-API-03`).
+    /// Must be `>= 1`. Default `20`; hot-reloadable for existing connections.
+    pub max_requests_per_second: u32,
+    /// Maximum burst size of the per-connection token bucket (`DMN-API-03`).
+    /// Must be `>= 1`. Default `40`; hot-reloadable for existing connections.
+    pub max_request_burst: u32,
+    /// Periodic triggers. Default empty.
+    #[serde(default)]
+    pub schedules: Vec<ScheduledTrigger>,
+}
+
+impl Default for DaemonConfig {
+    fn default() -> Self {
+        Self {
+            transport: DaemonTransport::default(),
+            max_connections: DEFAULT_MAX_CONNECTIONS,
+            max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
+            max_requests_per_second: DEFAULT_MAX_REQUESTS_PER_SECOND,
+            max_request_burst: DEFAULT_MAX_REQUEST_BURST,
+            schedules: Vec::new(),
+        }
+    }
+}
+
+impl DaemonConfig {
+    /// Validates the daemon's own configuration contract (`DMN-API-01`, `DMN-API-02`).
+    ///
+    /// A schema-valid transport change is accepted; restart-required equivalence and pending
+    /// reporting belong to the registered `"frontend_daemon.transport"` comparator
+    /// (`DMN-API-04`, `CORE-API-07`).
+    fn validate(&self) -> Result<(), String> {
+        if self.max_connections < 1 {
+            return Err(format!(
+                "{CONFIG_NAMESPACE}.max_connections must be >= 1 (got {})",
+                self.max_connections
+            ));
+        }
+        if self.max_frame_bytes < 1024 {
+            return Err(format!(
+                "{CONFIG_NAMESPACE}.max_frame_bytes must be >= 1024 (got {})",
+                self.max_frame_bytes
+            ));
+        }
+        if self.max_requests_per_second < 1 {
+            return Err(format!(
+                "{CONFIG_NAMESPACE}.max_requests_per_second must be >= 1 (got {})",
+                self.max_requests_per_second
+            ));
+        }
+        if self.max_request_burst < 1 {
+            return Err(format!(
+                "{CONFIG_NAMESPACE}.max_request_burst must be >= 1 (got {})",
+                self.max_request_burst
+            ));
+        }
+        for trigger in &self.schedules {
+            if trigger.interval_secs < 1 {
+                return Err(format!(
+                    "{CONFIG_NAMESPACE}.schedules '{}' interval_secs must be >= 1 (got {})",
+                    trigger.id, trigger.interval_secs
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Restart equivalence for `["frontend_daemon", "transport"]` (`DMN-API-04`, `DMN-DEC-06`).
+///
+/// An absent `"frontend_daemon"` section normalizes to `DaemonConfig::default()`, while a
+/// present section must deserialize as a complete `DaemonConfig` (only `schedules` has a serde
+/// default, so `transport` is required). The typed `DaemonTransport` is then compared: serde
+/// ignores unknown fields and tag/field order, and Unix socket paths compare lexically through
+/// `Path` equality without canonicalization or any filesystem/socket I/O (`CORE-API-07`).
+fn transport_comparator(
+    active: &ConfigDocument,
+    desired: &ConfigDocument,
+    path: &ConfigPath,
+) -> CoreResult<bool> {
+    Ok(normalized_transport(active, path)? == normalized_transport(desired, path)?)
+}
+
+/// Normalizes one document's `"frontend_daemon".transport` under the declared serde schema.
+fn normalized_transport(
+    document: &ConfigDocument,
+    path: &ConfigPath,
+) -> CoreResult<DaemonTransport> {
+    let segments = path.segments();
+    if segments.len() != 2
+        || segments[0] != CONFIG_NAMESPACE
+        || segments[1] != "transport"
+    {
+        return Err(CoreError::Config(
+            "frontend_daemon transport comparator received an unexpected path".to_string(),
+        ));
+    }
+    let namespace = &segments[0];
+    match document.get(namespace) {
+        None => Ok(DaemonConfig::default().transport),
+        Some(section) => serde_json::from_value::<DaemonConfig>(section.clone())
+            .map(|config| config.transport)
+            .map_err(|_| {
+                CoreError::Config(format!(
+                    "configuration section '{namespace}' is not a valid daemon configuration"
+                ))
+            }),
+    }
+}
+
+/// Parses the daemon's configuration from one commit-linearized snapshot (`DMN-API-04`).
+///
+/// An absent `"frontend_daemon"` section normalizes to [`DaemonConfig::default`]; a present
+/// malformed section is an error. Admission and the commit observer use this over the effective
+/// snapshot, never over the raw desired or pending values (`CORE-API-07`).
+pub(crate) fn config_from_snapshot(snapshot: &ConfigSnapshot) -> CoreResult<Arc<DaemonConfig>> {
+    Ok(Arc::new(snapshot.section_or_default(CONFIG_NAMESPACE)?))
+}
+
+/// Durable graceful-ingress latch and admitted-work accounting for checkpoint preparation
+/// (`DMN-API-05`, `CORE-API-09`).
+///
+/// `quiesce(StopIngress)` closes the latch once and it never reopens, so a later hot reload of
+/// `schedules` or any other daemon-owned field cannot restart admission. Every externally
+/// admitted unit of work (connection route setup, one frame reservation that is completed by
+/// its token-bucket debit plus handler enqueue, one scheduled trigger publication) holds an
+/// [`AdmittedWork`] permit; `DrainProducers` waits for the count to reach zero, which proves no
+/// daemon task can mutate producer-visible state after the drain returns.
+#[derive(Clone)]
+pub(crate) struct IngressGate {
+    inner: Arc<IngressGateInner>,
+}
+
+struct IngressGateInner {
+    state: Mutex<IngressState>,
+    closed: tokio::sync::Notify,
+    drained: tokio::sync::Notify,
+}
+
+struct IngressState {
+    closed: bool,
+    admitted: usize,
+}
+
+impl IngressGate {
+    fn new() -> Self {
+        Self {
+            inner: Arc::new(IngressGateInner {
+                state: Mutex::new(IngressState {
+                    closed: false,
+                    admitted: 0,
+                }),
+                closed: tokio::sync::Notify::new(),
+                drained: tokio::sync::Notify::new(),
+            }),
+        }
+    }
+
+    /// Installs the durable latch exactly once (`DMN-API-05`).
+    pub(crate) fn close(&self) {
+        let was_closed = {
+            let mut state = lock_or_recover(&self.inner.state);
+            let was_closed = state.closed;
+            state.closed = true;
+            was_closed
+        };
+        if !was_closed {
+            // Wake every accept loop, connection reader, and scheduler waiting on the latch.
+            self.inner.closed.notify_waiters();
+        }
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        lock_or_recover(&self.inner.state).closed
+    }
+
+    /// Reserves one unit of external work, or reports that ingress is already sealed
+    /// (`DMN-API-05`). The check and the count increment are linearized with [`Self::close`],
+    /// so `DrainProducers` can never observe zero while a frame is between the reader and its
+    /// token-bucket debit plus handler enqueue. A reservation that never reaches a dispatch
+    /// (parse error, rate limit, or closed connection) releases it like any other permit.
+    pub(crate) fn try_admit(&self) -> Option<AdmittedWork> {
+        let mut state = lock_or_recover(&self.inner.state);
+        if state.closed {
+            return None;
+        }
+        state.admitted += 1;
+        Some(AdmittedWork {
+            gate: Arc::clone(&self.inner),
+        })
+    }
+
+    /// Clears the latch for a fresh daemon lifetime (`DMN-API-01`).
+    ///
+    /// `init` is the single point where admission may become available again; a hot reload
+    /// never calls this, so the sealed state installed by `StopIngress` is durable within one
+    /// engine lifetime (`DMN-API-05`).
+    pub(crate) fn reopen(&self) {
+        let mut state = lock_or_recover(&self.inner.state);
+        state.closed = false;
+        state.admitted = 0;
+    }
+
+    /// Resolves once the latch is installed, without spinning; safe when already closed.
+    pub(crate) async fn wait_closed(&self) {
+        loop {
+            let notified = self.inner.closed.notified();
+            tokio::pin!(notified);
+            let _ = notified.as_mut().enable();
+            if self.is_closed() {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    /// Resolves once every admitted unit of work has completed (`DMN-API-05`).
+    pub(crate) async fn wait_drained(&self) {
+        loop {
+            let notified = self.inner.drained.notified();
+            tokio::pin!(notified);
+            let _ = notified.as_mut().enable();
+            if lock_or_recover(&self.inner.state).admitted == 0 {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+/// One admitted unit of external daemon work (`DMN-API-05`).
+///
+/// Dropping the permit (including through task cancellation/abort during teardown) releases the
+/// producer-drain slot, so a natural `run` exit or a forced cancellation can never leave the
+/// drain barrier waiting on a task that no longer exists.
+pub(crate) struct AdmittedWork {
+    gate: Arc<IngressGateInner>,
+}
+
+impl AdmittedWork {
+    /// Splits one admitted frame into a second permit for a deferred `turn.submit` response.
+    ///
+    /// The response is produced by the connection forwarder after the handler returned, so it
+    /// must keep a producer slot until the completion response is enqueued. Splitting (rather
+    /// than re-admitting) is legal after the latch because the work was already admitted.
+    pub(crate) fn split(&self) -> Self {
+        lock_or_recover(&self.gate.state).admitted += 1;
+        Self {
+            gate: Arc::clone(&self.gate),
+        }
+    }
+}
+
+impl Drop for AdmittedWork {
+    fn drop(&mut self) {
+        let drained = {
+            let mut state = lock_or_recover(&self.gate.state);
+            state.admitted -= 1;
+            state.admitted == 0
+        };
+        if drained {
+            self.gate.drained.notify_waiters();
+        }
+    }
+}
+
+/// Test-only gate that holds one admitted unit of work before its dispatch
+/// (`DMN-API-05`, `DMN-ACC-11`).
+///
+/// The daemon's drain-window tests install one gate per daemon instance after their setup
+/// requests completed. Every subsequently admitted request handler or scheduled publication
+/// parks as its first action, holding its [`AdmittedWork`] permit, so tests can prove
+/// `StopIngress` returns before admitted work starts and `DrainProducers` joins it. Each parked
+/// unit announces itself through `entered` and consumes one independent `proceed` permit, so
+/// multiple units can be held and released separately. The type is compiled only for tests.
+#[cfg(test)]
+pub(crate) struct TestDispatchGate {
+    pub(crate) entered: tokio::sync::Semaphore,
+    pub(crate) proceed: tokio::sync::Semaphore,
+}
+
+#[cfg(test)]
+impl TestDispatchGate {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            entered: tokio::sync::Semaphore::new(0),
+            proceed: tokio::sync::Semaphore::new(0),
+        })
+    }
+
+    /// Announces that one admitted unit is parked, then consumes one release permit.
+    async fn park(&self) {
+        self.entered.add_permits(1);
+        let permit = self
+            .proceed
+            .acquire()
+            .await
+            .expect("test handler dispatch gate proceed semaphore closed");
+        // Consume the permit instead of returning it to the semaphore; every released gate
+        // admits exactly one parked handler.
+        permit.forget();
+    }
+}
+
+/// Headless multi-session JSON-RPC/NDJSON daemon frontend (`DMN-API-01`).
+pub struct FrontendDaemonExtension {
+    inner: Arc<DaemonInner>,
+}
+
+impl FrontendDaemonExtension {
+    pub fn new() -> Self {
+        Self { inner: Arc::new(DaemonInner::new()) }
+    }
+
+    /// Returns the actual bound endpoint once `init` succeeds, e.g. the resolved ephemeral port
+    /// when configured with `TcpLoopback { port: 0 }` (`DMN-API-02`, `CTR-INV-07`).
+    pub fn bound_endpoint(&self) -> Option<BoundEndpoint> {
+        self.inner.bound_endpoint()
+    }
+
+    /// Replaces the monotonic clock before clients connect; test-only deterministic time source.
+    #[cfg(test)]
+    pub(crate) fn set_clock_for_test(&self, clock: Arc<dyn MonotonicClock>) {
+        self.inner.set_clock_for_test(clock);
+    }
+
+    /// Snapshot of the config currently used for admission/accept decisions.
+    #[cfg(test)]
+    pub(crate) fn active_config_for_test(&self) -> Arc<DaemonConfig> {
+        self.inner.config()
+    }
+
+    /// Installs the per-instance pre-handler dispatch gate used by drain-window tests
+    /// (`DMN-API-05`, `DMN-ACC-11`). Requests admitted after installation park before their
+    /// handler starts.
+    #[cfg(test)]
+    pub(crate) fn set_handler_dispatch_gate_for_test(&self, gate: Arc<TestDispatchGate>) {
+        self.inner.set_handler_dispatch_gate(gate);
+    }
+
+    /// Installs the per-instance gate parked after scheduled-trigger admission and before the
+    /// publication dispatch (`DMN-ACC-11`).
+    #[cfg(test)]
+    pub(crate) fn set_schedule_dispatch_gate_for_test(&self, gate: Arc<TestDispatchGate>) {
+        self.inner.set_schedule_dispatch_gate(gate);
+    }
+
+    /// Arms a one-shot signal fired at the start of the next `DrainProducers` callback
+    /// (`DMN-ACC-11`); tests poll the drain future once after this barrier to prove pending.
+    #[cfg(test)]
+    pub(crate) fn set_drain_entered_for_test(&self, signal: Arc<tokio::sync::Semaphore>) {
+        self.inner.set_drain_entered(signal);
+    }
+
+    /// Serves one injectable in-memory stdio connection; used by unit tests so the stdio
+    /// transport can be verified without touching process-wide stdin/stdout (`CTR-INV-07`).
+    #[cfg(test)]
+    pub(crate) async fn serve_stdio_for_test<R, W>(
+        &self,
+        scope: Scope,
+        reader: R,
+        writer: W,
+    ) -> CoreResult<()>
+    where
+        R: tokio::io::AsyncRead + Unpin + Send + 'static,
+        W: tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        let Some(setup_work) = self.inner.ingress().try_admit() else {
+            scope.cancellation().cancelled().await;
+            return Ok(());
+        };
+        rpc::serve_connection(Arc::clone(&self.inner), scope, reader, writer, setup_work).await
+    }
+}
+
+impl Default for FrontendDaemonExtension {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[async_trait::async_trait]
+impl Extension for FrontendDaemonExtension {
+    // Spec: DMN-API-01
+    fn name(&self) -> &str {
+        EXTENSION_NAME
+    }
+
+    fn depends_on(&self) -> &[&str] {
+        &[]
+    }
+
+    fn after(&self) -> &[&str] {
+        &["config_loader", "agent_runtime"]
+    }
+
+    // Spec: DMN-API-05, CORE-API-09, EXT-INV-07. Every daemon-owned resource is live OS/RPC
+    // state or configuration-derived wiring: accepted stream handles, connection permits and
+    // counts, partial frames, request handlers and response writers, token buckets and session
+    // subscriptions, lifecycle notification buffers, scheduler generations/timers, the bound
+    // listener, `bound_endpoint()`, and the observer-refreshed config cache. A committed
+    // generation therefore carries no `frontend_daemon` payload.
+    fn checkpoint_participation(&self) -> CheckpointParticipation {
+        CheckpointParticipation::Stateless
+    }
+
+    async fn init(&self, scope: &Scope) -> CoreResult<()> {
+        if lock_or_recover(&self.inner.prepared).is_some() {
+            return Err(CoreError::External {
+                extension: EXTENSION_NAME.to_string(),
+                message: "frontend_daemon is already initialized".to_string(),
+            });
+        }
+        // Spec: DMN-API-05. `init` starts a new daemon lifetime; a latch sealed by a previous
+        // lifetime's quiescence must not leak into this one. Hot reloads never reopen it.
+        self.inner.ingress().reopen();
+        let config: DaemonConfig = scope.config().section_or_default(CONFIG_NAMESPACE)?;
+        config.validate().map_err(CoreError::Config)?;
+        let reload_rx = scope.event_bus().subscribe(&TOPIC_CONFIG_RELOADED, ScopeFilter::All)?;
+        scope
+            .hooks()
+            .register(&HOOK_CONFIG_VALIDATE, 0, validate_daemon_reload)?;
+        scope.config_store().declare_restart_required_with_comparator(
+            ConfigPath::new([CONFIG_NAMESPACE, "transport"])?,
+            TRANSPORT_COMPARATOR_ID,
+            transport_comparator,
+        )?;
+        // Spec: DMN-API-04, CORE-INV-08. The observer is short, synchronous, panic-free, and
+        // never re-enters the store; it only refreshes daemon-owned derived state.
+        let observer_inner = Arc::downgrade(&self.inner);
+        scope
+            .config_store()
+            .register_observer(CONFIG_OBSERVER_ID, move |previous, effective| {
+                if let Some(inner) = observer_inner.upgrade() {
+                    inner.apply_commit(previous, effective);
+                }
+            })?;
+        let (prepared, endpoint) = transport::PreparedListener::bind(&config.transport)?;
+        self.inner.set_config(Arc::new(config));
+        *lock_or_recover(&self.inner.bound) = Some(endpoint);
+        *lock_or_recover(&self.inner.prepared) = Some(prepared);
+        *lock_or_recover(&self.inner.reload_rx) = Some(reload_rx);
+        Ok(())
+    }
+
+    async fn run(&self, scope: Scope) -> CoreResult<()> {
+        let prepared = self.inner.take_prepared().ok_or_else(|| CoreError::External {
+            extension: EXTENSION_NAME.to_string(),
+            message: "run called before init completed".to_string(),
+        })?;
+        // Spec: DMN-API-05. Application-level admission begins only here, after core restore.
+        // Publish the scheduler-stop acknowledgement slot before sampling the latch, so a
+        // concurrent `DrainProducers` either observes a scheduler that may still spawn and
+        // waits for its stop, or observes a sealed latch and no scheduler at all.
+        let stop_tx = self.inner.install_scheduler_stop();
+        let scheduler = if self.inner.ingress().is_closed() {
+            // No scheduler may start; the dropped sender completes `wait_scheduler_stopped`.
+            drop(stop_tx);
+            None
+        } else {
+            let scheduler_inner = Arc::clone(&self.inner);
+            let scheduler_scope = scope.fork();
+            Some((
+                scheduler_scope.clone(),
+                tokio::spawn(async move {
+                    schedule::run_scheduler(scheduler_inner, scheduler_scope).await;
+                    // Ack only after every trigger timer stopped; `DrainProducers` awaits this.
+                    let _ = stop_tx.send(());
+                }),
+            ))
+        };
+        let result = transport::serve_transport(Arc::clone(&self.inner), prepared, scope).await;
+        // The transport loop ends on root cancellation (or stdio EOF); stop the scheduler and
+        // wait for its trigger tasks so no submission escapes after `run` returns.
+        if let Some((scheduler_scope, scheduler)) = scheduler {
+            scheduler_scope.cancel();
+            if let Err(error) = scheduler.await {
+                tracing::warn!(%error, "frontend_daemon scheduler task failed");
+            }
+        }
+        result
+    }
+
+    // Spec: DMN-API-05, CORE-API-09. The daemon owns external ingress (accepts, frame reads,
+    // schedule triggers) and admitted request producers, so every phase is explicit and none
+    // serializes state. A fatal/forced cancellation never reaches this hook, so no capture,
+    // admission, or drain is attempted on that path.
+    async fn quiesce(&self, _scope: &Scope, phase: QuiescePhase) -> CoreResult<()> {
+        let ingress = self.inner.ingress();
+        match phase {
+            QuiescePhase::StopIngress => {
+                // Spec: DMN-API-05. Durably seal application-level accepts, frame admission,
+                // and scheduled-trigger admission by closing the latch and waking every waiter
+                // (accept loops, connection readers, scheduler). This phase never waits for
+                // admitted work and has no private timeout: an already-admitted handler or
+                // schedule publication keeps running until `DrainProducers` joins it. The
+                // listener, bound endpoint, and established connections remain untouched until
+                // teardown.
+                ingress.close();
+            }
+            QuiescePhase::DrainProducers => {
+                // Test-only positive barrier: fired before the first await so a test can
+                // deterministically observe that this callback started, then poll its join
+                // future once to prove the task remains pending on the admitted work.
+                #[cfg(test)]
+                self.inner.signal_drain_entered();
+                // Spec: DMN-API-05. Join the `run`-spawned schedule producer and every
+                // already-admitted handler/publication/turn completion before flushing the
+                // existing per-connection forwarders. No scope is cancelled, no turn is failed,
+                // no admitted `config.reload` is converted into a shutdown error, and the phase
+                // is bounded only by the core preparation deadline.
+                self.inner.wait_scheduler_stopped().await;
+                ingress.wait_drained().await;
+                rpc::flush_connections(self.inner.connections()).await;
+            }
+            QuiescePhase::DrainObservers => {
+                // Drain already-queued `session.created`/`session.closed` notifications through
+                // the existing bounded forwarders under the slow-client loss rule. Nothing is
+                // fabricated or replayed, no write barrier is awaited, and no connection is
+                // closed here.
+                rpc::drain_observers(self.inner.connections()).await;
+            }
+        }
+        Ok(())
+    }
+
+    async fn shutdown(&self, _scope: &Scope) -> CoreResult<()> {
+        // Spec: DMN-API-05. Seal the durable latch so a late accept or frame read cannot
+        // restart work, then stop accepting by dropping any listener that was never handed to
+        // `run` and unlink a created Unix socket file (`DMN-API-01`, `DMN-ACC-04`).
+        self.inner.ingress().close();
+        drop(lock_or_recover(&self.inner.prepared).take());
+        #[cfg(unix)]
+        {
+            if let Some(BoundEndpoint::Unix(path)) = self.inner.bound_endpoint() {
+                remove_unix_socket(&path);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Static factory discovered through `[package.metadata.rcode]` (`DMN-API-01`, `BLD-API-01`).
+pub fn create_extension() -> CoreResult<Arc<dyn Extension>> {
+    Ok(Arc::new(FrontendDaemonExtension::new()))
+}
+
+/// `config.validate` gatekeeper for the `"frontend_daemon"` namespace (`DMN-API-02`).
+fn validate_daemon_reload<'a>(
+    _scope: &'a Scope,
+    payload: &'a mut ConfigValidationPayload,
+) -> BoxFuture<'a, CoreResult<HookOutcome>> {
+    Box::pin(async move {
+        let candidate: DaemonConfig = payload.candidate.section_or_default(CONFIG_NAMESPACE)?;
+        match candidate.validate() {
+            Ok(()) => Ok(HookOutcome::Continue),
+            Err(reason) => {
+                payload.rejection_reason = Some(reason);
+                Ok(HookOutcome::ShortCircuit)
+            }
+        }
+    })
+}
+
+/// Shared daemon state. One `Arc` is held by the extension and every serve/schedule task.
+pub(crate) struct DaemonInner {
+    config: RwLock<Arc<DaemonConfig>>,
+    clock: RwLock<Arc<dyn MonotonicClock>>,
+    prepared: Mutex<Option<transport::PreparedListener>>,
+    bound: Mutex<Option<BoundEndpoint>>,
+    reload_rx: Mutex<Option<EventReceiver<ConfigReloadedEvent>>>,
+    active_connections: AtomicUsize,
+    /// Live per-connection token buckets; dead entries are pruned at each commit boundary
+    /// (`DMN-API-04`).
+    buckets: Mutex<Vec<Weak<Mutex<TokenBucket>>>>,
+    /// Durable graceful-ingress latch and admitted-work counter (`DMN-API-05`).
+    ingress: IngressGate,
+    /// Live connection routing states, used only by graceful quiescence
+    /// (`DrainProducers`/`DrainObservers`); dead entries are pruned on access.
+    connections: Mutex<Vec<Weak<rpc::ConnectionState>>>,
+    /// Resolves when the `run`-spawned scheduler has stopped all trigger timers.
+    scheduler_stopped: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+    /// Test-only pre-handler dispatch gate (`DMN-API-05`, `DMN-ACC-11`).
+    #[cfg(test)]
+    handler_dispatch_gate: Mutex<Option<Arc<TestDispatchGate>>>,
+    /// Test-only gate at the admitted scheduled-publication boundary (`DMN-ACC-11`).
+    #[cfg(test)]
+    schedule_dispatch_gate: Mutex<Option<Arc<TestDispatchGate>>>,
+    /// Test-only one-shot signal fired at `DrainProducers` entry (`DMN-ACC-11`).
+    #[cfg(test)]
+    drain_entered: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
+}
+
+impl DaemonInner {
+    fn new() -> Self {
+        Self {
+            config: RwLock::new(Arc::new(DaemonConfig::default())),
+            clock: RwLock::new(Arc::new(SystemClock::new())),
+            prepared: Mutex::new(None),
+            bound: Mutex::new(None),
+            reload_rx: Mutex::new(None),
+            active_connections: AtomicUsize::new(0),
+            buckets: Mutex::new(Vec::new()),
+            ingress: IngressGate::new(),
+            connections: Mutex::new(Vec::new()),
+            scheduler_stopped: Mutex::new(None),
+            #[cfg(test)]
+            handler_dispatch_gate: Mutex::new(None),
+            #[cfg(test)]
+            schedule_dispatch_gate: Mutex::new(None),
+            #[cfg(test)]
+            drain_entered: Mutex::new(None),
+        }
+    }
+
+    pub(crate) fn config(&self) -> Arc<DaemonConfig> {
+        let config = read_lock_or_recover(&self.config);
+        Arc::clone(&config)
+    }
+
+    pub(crate) fn clock(&self) -> Arc<dyn MonotonicClock> {
+        let clock = read_lock_or_recover(&self.clock);
+        Arc::clone(&clock)
+    }
+
+    pub(crate) fn ingress(&self) -> IngressGate {
+        self.ingress.clone()
+    }
+
+    /// Installs the test-only pre-handler dispatch gate for this daemon instance.
+    #[cfg(test)]
+    fn set_handler_dispatch_gate(&self, gate: Arc<TestDispatchGate>) {
+        *lock_or_recover(&self.handler_dispatch_gate) = Some(gate);
+    }
+
+    /// Clones the installed pre-handler dispatch gate without holding the lock across an
+    /// await; each admitted request handler captures it at admission and parks with it before
+    /// dispatching.
+    #[cfg(test)]
+    pub(crate) fn handler_dispatch_gate(&self) -> Option<Arc<TestDispatchGate>> {
+        lock_or_recover(&self.handler_dispatch_gate).clone()
+    }
+
+    /// Installs the test-only admitted scheduled-publication gate for this daemon instance.
+    #[cfg(test)]
+    fn set_schedule_dispatch_gate(&self, gate: Arc<TestDispatchGate>) {
+        *lock_or_recover(&self.schedule_dispatch_gate) = Some(gate);
+    }
+
+    /// Clones the installed scheduled-publication gate without holding the lock across an
+    /// await; the scheduler parks with it after admission and before publishing.
+    #[cfg(test)]
+    pub(crate) fn schedule_dispatch_gate(&self) -> Option<Arc<TestDispatchGate>> {
+        lock_or_recover(&self.schedule_dispatch_gate).clone()
+    }
+
+    /// Arms the test-only one-shot `DrainProducers` entry signal for this daemon instance.
+    #[cfg(test)]
+    fn set_drain_entered(&self, signal: Arc<tokio::sync::Semaphore>) {
+        *lock_or_recover(&self.drain_entered) = Some(signal);
+    }
+
+    /// Fires the armed `DrainProducers` entry signal without holding the lock across an await.
+    #[cfg(test)]
+    fn signal_drain_entered(&self) {
+        let signal = {
+            let mut armed = lock_or_recover(&self.drain_entered);
+            armed.take()
+        };
+        if let Some(signal) = signal {
+            signal.add_permits(1);
+        }
+    }
+
+    /// Publishes the scheduler's stop acknowledgement slot before the scheduler task is
+    /// spawned; `DrainProducers` consumes it to join trigger-timer teardown (`DMN-API-05`).
+    pub(crate) fn install_scheduler_stop(&self) -> tokio::sync::oneshot::Sender<()> {
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+        *lock_or_recover(&self.scheduler_stopped) = Some(stop_rx);
+        stop_tx
+    }
+
+    /// Waits for the scheduler task to finish stopping every trigger timer. Returns promptly
+    /// when no scheduler was ever started or it already exited (`DMN-API-05`).
+    pub(crate) async fn wait_scheduler_stopped(&self) {
+        let stopped = lock_or_recover(&self.scheduler_stopped).take();
+        if let Some(stopped) = stopped {
+            let _ = stopped.await;
+        }
+    }
+
+    /// Registers one connection's routing state for the graceful drain phases
+    /// (`DMN-API-05`). Registration happens before the first frame is read.
+    pub(crate) fn register_connection(&self, state: &Arc<rpc::ConnectionState>) {
+        let mut connections = lock_or_recover(&self.connections);
+        connections.retain(|registered| registered.strong_count() > 0);
+        connections.push(Arc::downgrade(state));
+    }
+
+    /// Snapshots every live connection routing state; exited connections are skipped.
+    pub(crate) fn connections(&self) -> Vec<Arc<rpc::ConnectionState>> {
+        let mut connections = lock_or_recover(&self.connections);
+        connections.retain(|registered| registered.strong_count() > 0);
+        connections
+            .iter()
+            .filter_map(|registered| registered.upgrade())
+            .collect()
+    }
+
+    /// Installs the startup or observer-derived effective configuration cache.
+    ///
+    /// This is written only during startup initialization and by the synchronous commit
+    /// observer; watch/`config.reloaded` consumers never write it (`DMN-API-04`).
+    pub(crate) fn set_config(&self, config: Arc<DaemonConfig>) {
+        *write_lock_or_recover(&self.config) = config;
+    }
+
+    /// Replaces the monotonic clock before clients connect (test-only).
+    #[cfg(test)]
+    fn set_clock_for_test(&self, clock: Arc<dyn MonotonicClock>) {
+        *write_lock_or_recover(&self.clock) = clock;
+    }
+
+    /// Registers one connection's bucket; the caller runs inside `ConfigStore::admit` so the
+    /// initial full bucket is linearized against commits (`DMN-API-04`).
+    pub(crate) fn register_bucket(&self, bucket: &Arc<Mutex<TokenBucket>>) {
+        let mut buckets = lock_or_recover(&self.buckets);
+        buckets.retain(|registered| registered.strong_count() > 0);
+        buckets.push(Arc::downgrade(bucket));
+    }
+
+    /// Applies one effective commit to daemon-owned derived state (`DMN-API-04`, `CORE-INV-08`).
+    ///
+    /// Runs synchronously under the store commit write gate: no admission can observe a torn
+    /// pair, and the boundary is sampled once from the injected clock. Parse failures are
+    /// impossible for validated commits and merely leave the previous derived state intact.
+    fn apply_commit(&self, previous: &ConfigSnapshot, effective: &ConfigSnapshot) {
+        // Validated commits always parse; an unexpected failure leaves derived state untouched
+        // rather than panicking or logging I/O from inside the commit gate.
+        let (Ok(previous_config), Ok(effective_config)) =
+            (config_from_snapshot(previous), config_from_snapshot(effective))
+        else {
+            return;
+        };
+        let boundary = self.clock().now();
+        self.set_config(Arc::clone(&effective_config));
+        self.apply_rate_boundary(&previous_config, &effective_config, boundary);
+    }
+
+    /// Applies the reload boundary to every live connection bucket, idle ones included.
+    fn apply_rate_boundary(
+        &self,
+        previous: &DaemonConfig,
+        effective: &DaemonConfig,
+        boundary: StdDuration,
+    ) {
+        let mut buckets = lock_or_recover(&self.buckets);
+        buckets.retain(|registered| {
+            let Some(bucket) = registered.upgrade() else {
+                return false;
+            };
+            lock_or_recover(&bucket).apply_boundary(
+                boundary,
+                previous.max_requests_per_second,
+                previous.max_request_burst,
+                effective.max_request_burst,
+            );
+            true
+        });
+    }
+
+    pub(crate) fn bound_endpoint(&self) -> Option<BoundEndpoint> {
+        let bound = lock_or_recover(&self.bound);
+        bound.clone()
+    }
+
+    pub(crate) fn take_prepared(&self) -> Option<transport::PreparedListener> {
+        lock_or_recover(&self.prepared).take()
+    }
+
+    pub(crate) fn take_reload_receiver(&self) -> Option<EventReceiver<ConfigReloadedEvent>> {
+        lock_or_recover(&self.reload_rx).take()
+    }
+}
+
+/// Reserves one connection slot against the live `max_connections` limit.
+pub(crate) fn try_acquire_connection(inner: &Arc<DaemonInner>) -> Option<ConnectionPermit> {
+    let max = inner.config().max_connections.max(1);
+    let mut observed = inner.active_connections.load(Ordering::Acquire);
+    loop {
+        if observed >= max {
+            return None;
+        }
+        match inner.active_connections.compare_exchange_weak(
+            observed,
+            observed + 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return Some(ConnectionPermit { inner: Arc::clone(inner) }),
+            Err(actual) => observed = actual,
+        }
+    }
+}
+
+/// Decrements the live connection count on every teardown path.
+pub(crate) struct ConnectionPermit {
+    inner: Arc<DaemonInner>,
+}
+
+impl Drop for ConnectionPermit {
+    fn drop(&mut self) {
+        self.inner
+            .active_connections
+            .fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Mints a fresh UUIDv4-backed `turn-<uuid>` identifier (`DMN-API-02`, `DMN-API-03`).
+pub(crate) fn next_turn_id() -> TurnId {
+    TurnId::new(format!("turn-{}", uuid::Uuid::new_v4()))
+}
+
+#[cfg(unix)]
+pub(crate) fn remove_unix_socket(path: &std::path::Path) {
+    match std::fs::remove_file(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            tracing::warn!(path = %path.display(), %error, "failed to remove daemon unix socket");
+        }
+    }
+}
+
+pub(crate) fn lock_or_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn read_lock_or_recover<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+    lock.read().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn write_lock_or_recover<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+    lock.write().unwrap_or_else(|poisoned| poisoned.into_inner())
+}

@@ -1,0 +1,25 @@
+[package]
+name = "rcode-observability"
+version = "0.1.0"
+edition = "2021"
+rust-version.workspace = true
+description = "Read-only tracing, execution-tree metrics, and hot-reloadable log filtering for rcode agents"
+
+[package.metadata.rcode]
+entry = "create_extension"
+
+[dependencies]
+rcode-core = { path = "../../core" }
+rcode-protocol = { path = "../../protocol" }
+async-trait = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["sync", "fs"] }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true, features = ["env-filter", "fmt", "json"] }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+# Test-only runtime for deterministic async tests (CTR-INV-07); production code uses only
+# the approved `sync`/`fs` tokio features above. `serde_json` is already a runtime dependency.
+tokio = { workspace = true, features = ["macros", "rt", "time"] }

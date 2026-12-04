@@ -1,0 +1,37 @@
+[package]
+name = "rcode-llm-providers"
+version = "0.1.0"
+edition = "2021"
+rust-version.workspace = true
+description = "Pure-Rust rustls LLM provider adapters (OpenAI, Anthropic, OpenAI-compatible) for rcode agents"
+
+[features]
+default = ["openai", "anthropic", "openai-compat"]
+# OpenAI Chat Completions adapter (`LLM-API-01`).
+openai = []
+# Anthropic Messages API adapter (`LLM-API-01`).
+anthropic = []
+# Generic OpenAI-compatible custom endpoints (Ollama, vLLM, corporate gateways).
+openai-compat = []
+
+[dependencies]
+rcode-core = { path = "../../core" }
+rcode-protocol = { path = "../../protocol" }
+tokio = { workspace = true, features = ["time", "sync"] }
+# Pure-Rust TLS only: workspace entry pins `default-features = false` with
+# `rustls-tls-webpki-roots`, `json`, and `stream` (`LLM-EXC-04`, `CTR-INV-06`).
+reqwest = { workspace = true }
+futures-core = { workspace = true }
+futures-util = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+secrecy = { workspace = true }
+async-trait = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+# `test-util` is dev-only for paused/advanced Tokio time in deterministic timeout tests.
+tokio = { workspace = true, features = ["rt", "macros", "time", "sync", "net", "io-util", "test-util"] }
+
+[package.metadata.rcode]
+entry = "create_extension"

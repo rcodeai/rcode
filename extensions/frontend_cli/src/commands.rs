@@ -1,0 +1,75 @@
+//! Local slash-command parsing (`CLI-ACC-01`).
+
+/// Built-in frontend command or a normal prompt destined for the focused session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Command {
+    Help,
+    Config,
+    Reload,
+    New(Option<String>),
+    Sessions,
+    Switch(Option<String>),
+    Close(Option<String>),
+    Exit,
+    Prompt(String),
+    Empty,
+    Unknown(String),
+}
+
+pub(crate) const HELP_TEXT: &str = "\
+commands:
+  /help              show this help
+  /config            show the active frontend_cli configuration
+  /new [title]       create and focus a new session
+  /sessions          list known sessions
+  /switch <id>       focus another session
+  /close [id]        close the focused or given session
+  /reload            reload configuration from disk/environment
+  /exit              exit the CLI
+other input is submitted to the focused session";
+
+/// Parses one input line without performing any I/O.
+pub(crate) fn parse(input: &str) -> Command {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Command::Empty;
+    }
+    if !trimmed.starts_with('/') {
+        return Command::Prompt(trimmed.to_string());
+    }
+    let mut parts = trimmed.splitn(2, char::is_whitespace);
+    let name = parts.next().unwrap_or_default();
+    let argument = parts
+        .next()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    match name {
+        "/help" => Command::Help,
+        "/config" => Command::Config,
+        "/reload" => Command::Reload,
+        "/new" => Command::New(argument),
+        "/sessions" => Command::Sessions,
+        "/switch" => Command::Switch(argument),
+        "/close" => Command::Close(argument),
+        "/exit" => Command::Exit,
+        other => Command::Unknown(other.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_builtins_arguments_and_prompts() {
+        assert_eq!(parse("  /help extra "), Command::Help);
+        assert_eq!(parse("/new my chat"), Command::New(Some("my chat".to_string())));
+        assert_eq!(parse("/switch"), Command::Switch(None));
+        assert_eq!(parse("/switch session-2"), Command::Switch(Some("session-2".to_string())));
+        assert_eq!(parse("/close"), Command::Close(None));
+        assert_eq!(parse("  hello world  "), Command::Prompt("hello world".to_string()));
+        assert_eq!(parse(""), Command::Empty);
+        assert_eq!(parse("/nope"), Command::Unknown("/nope".to_string()));
+    }
+}

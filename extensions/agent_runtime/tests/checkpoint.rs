@@ -1,0 +1,2304 @@
+//! `AGT-API-08`, `AGT-INV-01`, `AGT-ACC-10..12`: graceful checkpoint participation, quiescence,
+//! live-state capture/restore, and forced-shutdown behavior.
+//!
+//! Every test builds its own `Scope`/`Engine` and uses only the core in-memory checkpoint backend
+//! (`CTR-INV-07`, `CORE-API-10`); no environment, CWD, port, or sleep-based coordination is used.
+
+mod common;
+
+use common::{
+    as_executor, as_provider, as_store, config_document, ok_results, subagent_spec, text_response,
+    tool_call, tool_response, within, FakeExecutor, FakeProvider, Gate, MemoryStore, Respond,
+};
+use rcode_agent_runtime::{create_extension, AgentRuntimeConfig};
+use rcode_core::{
+    CheckpointBackend, CheckpointData, CheckpointParticipant, CheckpointParticipation,
+    ConfigDocument, CoreError, Engine, EngineBuilder, EventReceiver, Extension,
+    InMemoryCheckpointBackend, QuiescePhase, Scope, ScopeFilter,
+};
+use rcode_protocol::{
+    hooks, keys, topics, AgentContextState, AgentId, AgentMailboxMessage, ArtifactEntry,
+    ArtifactStore, ContextMode, ProviderRegistry, Role, SessionController, SessionId, SessionMeta,
+    SessionLease, SessionStore, SubagentSpawner, ToolRegistry, TurnCompletionStatus, TurnId,
+    TurnSubmittedEvent,
+};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+fn echo_responder() -> Respond {
+    Arc::new(|_scope, request, _index| {
+        let input = request
+            .messages
+            .iter()
+            .rev()
+            .find(|message| message.role == Role::User)
+            .map(|message| message.content.clone())
+            .unwrap_or_default();
+        Box::pin(async move { Ok(text_response(&format!("echo:{input}"))) })
+    })
+}
+
+fn build_engine(
+    config: &AgentRuntimeConfig,
+    backend: &Arc<InMemoryCheckpointBackend>,
+    store: Option<&Arc<MemoryStore>>,
+    provider: Option<Arc<FakeProvider>>,
+) -> (Engine, Scope, Arc<dyn Extension>) {
+    let extension = create_extension().expect("agent runtime factory");
+    let engine = EngineBuilder::new()
+        .register_arc(Arc::clone(&extension))
+        .expect("register extension")
+        .with_initial_config(config_document(config))
+        .with_root_checkpoint_participation(CheckpointParticipation::Stateless)
+        .build()
+        .expect("build engine");
+    let root = engine.root_scope();
+    let backend_concrete = Arc::clone(backend);
+    let backend_service: Arc<dyn CheckpointBackend> = backend_concrete;
+    root.register_service::<dyn CheckpointBackend>(backend_service)
+        .expect("in-memory checkpoint backend");
+    if let Some(store) = store {
+        root.register_service::<dyn SessionStore>(as_store(Arc::clone(store)))
+            .expect("session store service");
+    }
+    let providers = Arc::new(ProviderRegistry::new());
+    if let Some(provider) = provider {
+        providers
+            .register(as_provider(provider))
+            .expect("provider registration");
+    }
+    root.register_service::<ProviderRegistry>(providers)
+        .expect("provider registry service");
+    root.register_service::<ToolRegistry>(Arc::new(ToolRegistry::new()))
+        .expect("tool registry service");
+    (engine, root, extension)
+}
+
+fn participant_of(extension: &Arc<dyn Extension>) -> Arc<dyn CheckpointParticipant> {
+    match extension.checkpoint_participation() {
+        CheckpointParticipation::Participant(participant) => participant,
+        CheckpointParticipation::Stateless => {
+            panic!("agent_runtime must declare a checkpoint participant")
+        }
+    }
+}
+
+fn payload_of(data: &CheckpointData, id: &str) -> Vec<u8> {
+    data.participants
+        .iter()
+        .find(|participant| participant.participant_id == id)
+        .expect("agent_runtime participant snapshot")
+        .payload
+        .clone()
+}
+
+async fn assert_no_event<T: Send + Sync + 'static>(receiver: &mut EventReceiver<T>) {
+    tokio::select! {
+        biased;
+        _ = receiver.recv() => panic!(
+            "unexpected checkpoint-restore event on {}",
+            std::any::type_name::<T>()
+        ),
+        _ = tokio::task::yield_now() => {}
+    }
+}
+
+/// Collects turn completions until every expected turn was seen, without discarding events that
+/// arrive out of order (concurrent sessions complete independently).
+async fn collect_completions(
+    receiver: &mut EventReceiver<rcode_protocol::TurnCompletedEvent>,
+    expected: &[TurnId],
+) -> Vec<rcode_protocol::TurnCompletedEvent> {
+    let mut events: Vec<rcode_protocol::TurnCompletedEvent> = Vec::new();
+    while !expected
+        .iter()
+        .all(|want| events.iter().any(|event| &event.turn_id == want))
+    {
+        let envelope = receiver.recv().await.expect("turn completed channel closed");
+        events.push((*envelope.payload).clone());
+    }
+    events
+}
+
+fn completion(
+    events: &[rcode_protocol::TurnCompletedEvent],
+    turn: &str,
+) -> rcode_protocol::TurnCompletedEvent {
+    events
+        .iter()
+        .find(|event| event.turn_id == TurnId::new(turn))
+        .cloned()
+        .expect("turn completed")
+}
+
+async fn submit(root: &Scope, session_id: &SessionId, turn: &str, input: &str) {
+    root.event_bus()
+        .publish(
+            &topics::SESSION_TURN_SUBMITTED,
+            root,
+            "test",
+            None,
+            TurnSubmittedEvent {
+                session_id: session_id.clone(),
+                turn_id: TurnId::new(turn),
+                input: input.to_string(),
+                source_frontend: "test".to_string(),
+            },
+        )
+        .await
+        .expect("submit turn");
+}
+
+async fn wait_for_idle_leases(store: &Arc<MemoryStore>) {
+    common::wait_until(|| store.active_lease_count() == 0).await;
+}
+
+#[tokio::test]
+async fn participation_is_structural_and_capture_requires_completed_quiescence() {
+    within(async {
+        let extension = create_extension().expect("factory");
+        let participant = participant_of(&extension);
+        assert_eq!(participant.schema_version(), 1);
+
+        let root = Scope::new_root(ConfigDocument::new());
+        let error = participant
+            .capture(&root)
+            .await
+            .expect_err("capture before init must fail");
+        assert!(matches!(error, CoreError::Checkpoint(_)), "{error:?}");
+
+        extension.init(&root).await.expect("init");
+        root.config_store()
+            .freeze_startup()
+            .expect("freeze startup configuration");
+        let error = participant
+            .capture(&root)
+            .await
+            .expect_err("capture before quiescence must fail");
+        assert!(matches!(error, CoreError::Checkpoint(_)), "{error:?}");
+
+        let controller = root
+            .require_service::<dyn SessionController>()
+            .expect("controller service");
+
+        // `StopIngress` only records preparation: internal admission stays open.
+        extension
+            .quiesce(&root, QuiescePhase::StopIngress)
+            .await
+            .expect("stop ingress");
+        let admitted = controller
+            .create_session(Some("admitted".to_string()), Vec::new(), BTreeMap::new())
+            .await
+            .expect("create after StopIngress must remain admitted");
+        assert!(
+            matches!(
+                controller
+                    .attach_session(&SessionId::new("missing"))
+                    .await
+                    .expect_err("missing session attach"),
+                CoreError::External { .. }
+            ),
+            "attach after StopIngress must reach the store, not the seal"
+        );
+        assert!(matches!(
+            controller
+                .close_session(&SessionId::new("missing"), "missing".to_string())
+                .await
+                .expect_err("missing session close"),
+            CoreError::Config(_)
+        ));
+        assert!(matches!(
+            controller
+                .cancel_turn(&SessionId::new("missing"), None)
+                .await
+                .expect_err("missing session cancel"),
+            CoreError::Config(_)
+        ));
+
+        // `DrainProducers` does not seal admission either.
+        extension
+            .quiesce(&root, QuiescePhase::DrainProducers)
+            .await
+            .expect("drain producers");
+        let second = controller
+            .create_session(Some("admitted-during-drain".to_string()), Vec::new(), BTreeMap::new())
+            .await
+            .expect("create during DrainProducers must remain admitted");
+
+        // `DrainObservers` installs the durable seal first; later controller calls are cancelled.
+        extension
+            .quiesce(&root, QuiescePhase::DrainObservers)
+            .await
+            .expect("drain observers");
+        for error in [
+            controller
+                .create_session(None, Vec::new(), BTreeMap::new())
+                .await
+                .expect_err("create after the final seal"),
+            controller
+                .attach_session(&SessionId::new("missing"))
+                .await
+                .expect_err("attach after the final seal"),
+            controller
+                .close_session(&SessionId::new("missing"), "sealed".to_string())
+                .await
+                .expect_err("close after the final seal"),
+            controller
+                .cancel_turn(&SessionId::new("missing"), None)
+                .await
+                .expect_err("cancel after the final seal"),
+        ] {
+            assert!(matches!(error, CoreError::Cancelled), "{error:?}");
+        }
+        assert_eq!(
+            controller
+                .list_active_sessions()
+                .await
+                .expect("passive listing stays allowed")
+                .len(),
+            2
+        );
+
+        let payload = participant.capture(&root).await.expect("capture");
+        let value: serde_json::Value = serde_json::from_slice(&payload).expect("payload json");
+        assert_eq!(value["store_mode"], "fallback");
+        let live = value["sessions"].as_array().expect("live sessions");
+        assert_eq!(live.len(), 2);
+        let live_ids: Vec<&str> = live
+            .iter()
+            .map(|session| session["session_id"].as_str().expect("session id"))
+            .collect();
+        let mut expected_live = vec![
+            admitted.session_id.0.clone(),
+            second.session_id.0.clone(),
+        ];
+        expected_live.sort();
+        assert_eq!(
+            live_ids,
+            expected_live.iter().map(String::as_str).collect::<Vec<_>>()
+        );
+        assert!(live.iter().all(|session| session["meta"].is_null()));
+        let fallback = value["fallback"]["sessions"]
+            .as_array()
+            .expect("fallback sessions");
+        assert_eq!(
+            fallback.len(),
+            2,
+            "fallback state contains both admitted live sessions"
+        );
+
+        // Repeated phases/capture are idempotent and never partial.
+        extension
+            .quiesce(&root, QuiescePhase::DrainProducers)
+            .await
+            .expect("repeated drain producers");
+        extension
+            .quiesce(&root, QuiescePhase::DrainObservers)
+            .await
+            .expect("repeated drain observers");
+        let repeated = participant.capture(&root).await.expect("repeated capture");
+        assert_eq!(payload, repeated);
+
+        let error = participant
+            .prepare_restore(&root, 2, &payload)
+            .await
+            .expect_err("unknown schema version");
+        assert!(matches!(error, CoreError::Checkpoint(_)), "{error:?}");
+
+        extension.shutdown(&root).await.expect("shutdown");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn stop_ingress_keeps_admission_open_and_drain_producers_drains_late_work() {
+    within(async {
+        let entered = Gate::new();
+        let release = Gate::new();
+        let responder: Respond = {
+            let entered = entered.clone();
+            let release = release.clone();
+            Arc::new(move |_scope, request, _index| {
+                let input = request
+                    .messages
+                    .iter()
+                    .rev()
+                    .find(|message| message.role == Role::User)
+                    .map(|message| message.content.clone())
+                    .unwrap_or_default();
+                if input == "blocked" {
+                    let entered = entered.clone();
+                    let release = release.clone();
+                    Box::pin(async move {
+                        entered.open();
+                        release.wait().await;
+                        Ok(text_response("first"))
+                    })
+                } else if input == "queued-input" {
+                    Box::pin(async { Ok(text_response("queued-turn")) })
+                } else {
+                    Box::pin(async { Ok(text_response("late-turn")) })
+                }
+            })
+        };
+        let provider = FakeProvider::new("fake", responder);
+        let store = MemoryStore::new();
+        let config = AgentRuntimeConfig {
+            default_provider: "fake".to_string(),
+            default_model: "m".to_string(),
+            mailbox_capacity: 2,
+            ..AgentRuntimeConfig::default()
+        };
+        let harness = common::Harness::start(&config, |root, providers, _tools| {
+            providers
+                .register(as_provider(Arc::clone(&provider)))
+                .expect("provider registration");
+            root.register_service::<dyn SessionStore>(as_store(Arc::clone(&store)))
+                .expect("session store service");
+        })
+        .await;
+
+        let session = harness.create_session().await;
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        let mut closed = harness.subscribe(&topics::SESSION_CLOSED);
+        submit(&harness.root, &session.session_id, "admitted", "blocked").await;
+        entered.wait().await;
+
+        // Admitted before `StopIngress`; the mailbox is published first so routing order is
+        // deterministic for a turn dispatched in the same window.
+        harness
+            .publish(
+                &topics::AGENT_MAILBOX_MESSAGE,
+                AgentMailboxMessage {
+                    session_id: session.session_id.clone(),
+                    from: AgentId::new("peer"),
+                    to: AgentId::new(format!("{}.agent-0", session.session_id.0)),
+                    kind: "note".to_string(),
+                    body: "queued-mail".to_string(),
+                },
+            )
+            .await;
+        submit(&harness.root, &session.session_id, "queued", "queued-input").await;
+
+        // `StopIngress` returns promptly and seals nothing.
+        harness.quiesce(QuiescePhase::StopIngress).await;
+        let late_session = harness
+            .controller
+            .create_session(Some("late-session".to_string()), Vec::new(), BTreeMap::new())
+            .await
+            .expect("create after StopIngress must remain admitted");
+        assert!(
+            matches!(
+                harness
+                    .controller
+                    .attach_session(&SessionId::new("missing"))
+                    .await
+                    .expect_err("attach after StopIngress"),
+                CoreError::External { .. }
+            ),
+            "attach after StopIngress must reach the store, not the seal"
+        );
+        assert!(matches!(
+            harness
+                .controller
+                .close_session(&SessionId::new("missing"), "missing".to_string())
+                .await
+                .expect_err("close after StopIngress"),
+            CoreError::Config(_)
+        ));
+        assert!(matches!(
+            harness
+                .controller
+                .cancel_turn(&SessionId::new("missing"), None)
+                .await
+                .expect_err("cancel after StopIngress"),
+            CoreError::Config(_)
+        ));
+
+        harness
+            .publish(
+                &topics::AGENT_MAILBOX_MESSAGE,
+                AgentMailboxMessage {
+                    session_id: late_session.session_id.clone(),
+                    from: AgentId::new("peer"),
+                    to: AgentId::new(format!("{}.agent-0", late_session.session_id.0)),
+                    kind: "note".to_string(),
+                    body: "late-mail".to_string(),
+                },
+            )
+            .await;
+        submit(&harness.root, &late_session.session_id, "late", "late-input").await;
+
+        let extension = Arc::clone(&harness.extension);
+        let root = harness.root.clone();
+        let mut drain = tokio::spawn(async move {
+            extension
+                .quiesce(&root, QuiescePhase::DrainProducers)
+                .await
+        });
+        tokio::select! {
+            biased;
+            result = &mut drain => panic!(
+                "DrainProducers completed while an admitted turn was still running: {result:?}"
+            ),
+            _ = tokio::task::yield_now() => {}
+        }
+
+        release.open();
+        let completions = collect_completions(
+            &mut completed,
+            &[TurnId::new("admitted"), TurnId::new("queued"), TurnId::new("late")],
+        )
+        .await;
+        let admitted = completion(&completions, "admitted");
+        assert_eq!(admitted.status, TurnCompletionStatus::Completed);
+        assert_eq!(admitted.final_content.as_deref(), Some("first"));
+        let queued = completion(&completions, "queued");
+        assert_eq!(queued.status, TurnCompletionStatus::Completed);
+        assert_eq!(queued.final_content.as_deref(), Some("queued-turn"));
+        let late = completion(&completions, "late");
+        assert_eq!(late.status, TurnCompletionStatus::Completed);
+        assert_eq!(late.final_content.as_deref(), Some("late-turn"));
+        drain
+            .await
+            .expect("drain task join")
+            .expect("drain producers");
+
+        assert_eq!(
+            provider.call_count(),
+            3,
+            "both admitted window turns run exactly once"
+        );
+        let late_request = provider
+            .requests()
+            .into_iter()
+            .find(|request| {
+                request
+                    .messages
+                    .iter()
+                    .any(|message| message.content == "late-input")
+            })
+            .expect("the late turn ran");
+        assert!(
+            late_request
+                .messages
+                .iter()
+                .any(|message| message.content == "late-mail"),
+            "a late mailbox delivery queued with its turn is routed before that turn's first iteration"
+        );
+        assert_eq!(store.active_lease_count(), 0);
+        assert_eq!(store.lease_session_calls(), store.lease_releases());
+        assert_no_event(&mut closed).await;
+        assert_eq!(
+            harness
+                .controller
+                .list_active_sessions()
+                .await
+                .expect("active sessions")
+                .len(),
+            2,
+            "quiesce must not close a live session"
+        );
+
+        // `DrainObservers` installs the final seal.
+        harness.quiesce(QuiescePhase::DrainObservers).await;
+        for error in [
+            harness
+                .controller
+                .create_session(None, Vec::new(), BTreeMap::new())
+                .await
+                .expect_err("create after the final seal"),
+            harness
+                .controller
+                .attach_session(&SessionId::new("missing"))
+                .await
+                .expect_err("attach after the final seal"),
+            harness
+                .controller
+                .close_session(&SessionId::new("missing"), "sealed".to_string())
+                .await
+                .expect_err("close after the final seal"),
+            harness
+                .controller
+                .cancel_turn(&SessionId::new("missing"), None)
+                .await
+                .expect_err("cancel after the final seal"),
+        ] {
+            assert!(matches!(error, CoreError::Cancelled), "{error:?}");
+        }
+        let calls_before = provider.call_count();
+        submit(&harness.root, &session.session_id, "post-seal", "nope").await;
+        harness
+            .publish(
+                &topics::AGENT_MAILBOX_MESSAGE,
+                AgentMailboxMessage {
+                    session_id: session.session_id.clone(),
+                    from: AgentId::new("peer"),
+                    to: AgentId::new(format!("{}.agent-0", session.session_id.0)),
+                    kind: "note".to_string(),
+                    body: "post-seal-mail".to_string(),
+                },
+            )
+            .await;
+        assert_eq!(
+            provider.call_count(),
+            calls_before,
+            "a post-seal turn submission is not dispatched"
+        );
+        assert_no_event(&mut closed).await;
+
+        let participant = harness.checkpoint_participant();
+        let payload = participant.capture(&harness.root).await.expect("capture");
+        let value: serde_json::Value = serde_json::from_slice(&payload).expect("payload json");
+        assert_eq!(value["store_mode"], "external");
+        let sessions = value["sessions"].as_array().expect("live sessions");
+        assert_eq!(sessions.len(), 2);
+        let captured = sessions
+            .iter()
+            .find(|entry| {
+                entry["session_id"].as_str() == Some(session.session_id.0.as_str())
+            })
+            .expect("captured active session");
+        assert_eq!(
+            captured["meta"]["session_id"].as_str(),
+            Some(session.session_id.0.as_str())
+        );
+        assert_eq!(captured["mailbox"]["capacity"], serde_json::json!(2));
+        let unread: Vec<&str> = captured["mailbox"]["unread"]
+            .as_array()
+            .expect("unread array")
+            .iter()
+            .map(|message| message["body"].as_str().expect("body"))
+            .collect();
+        let queued_consumed = provider.requests().iter().any(|request| {
+            request
+                .messages
+                .iter()
+                .any(|message| message.content == "queued-mail")
+        });
+        assert!(
+            queued_consumed || unread.contains(&"queued-mail"),
+            "an admitted mailbox delivery is never dropped"
+        );
+        assert!(
+            !unread.contains(&"post-seal-mail"),
+            "a post-seal mailbox publication is not routed"
+        );
+        harness.stop().await;
+    })
+    .await;
+}
+
+/// A trusted producer's joined publication can still be queued in a reliable receiver when this
+/// participant's `DrainProducers` starts: the phase fences the receivers before concluding that no
+/// turn is active, dispatches that turn, waits for it, and routes its queued mailbox delivery.
+#[tokio::test]
+async fn drain_producers_fences_a_queued_trusted_publication_before_declaring_quiescence() {
+    within(async {
+        let provider = FakeProvider::new(
+            "fake",
+            Arc::new(|_scope, request, _index| {
+                let input = request
+                    .messages
+                    .iter()
+                    .rev()
+                    .find(|message| message.role == Role::User)
+                    .map(|message| message.content.clone())
+                    .unwrap_or_default();
+                Box::pin(async move { Ok(text_response(&format!("echo:{input}"))) })
+            }),
+        );
+        let store = MemoryStore::new();
+        let config = AgentRuntimeConfig {
+            default_provider: "fake".to_string(),
+            default_model: "m".to_string(),
+            auto_create_session: true,
+            mailbox_capacity: 3,
+            ..AgentRuntimeConfig::default()
+        };
+        let harness = common::Harness::start(&config, |root, providers, _tools| {
+            providers
+                .register(as_provider(Arc::clone(&provider)))
+                .expect("provider registration");
+            root.register_service::<dyn SessionStore>(as_store(Arc::clone(&store)))
+                .expect("session store service");
+        })
+        .await;
+
+        let live = harness.create_session().await;
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        let mut closed = harness.subscribe(&topics::SESSION_CLOSED);
+
+        // Park the ingress consumer inside an auto-create store call so the trusted producer's
+        // publications stay queued in the reliable receivers, exactly as a compliant CLI or
+        // root-owned publisher can leave them when its own `DrainProducers` returns.
+        let hold = Gate::new();
+        store.hold_creates_until(hold.clone());
+        let entered = store.create_entered();
+        submit(
+            &harness.root,
+            &SessionId::new("parked-session"),
+            "parked",
+            "parked-input",
+        )
+        .await;
+        entered.wait().await;
+
+        // Mailbox first, then the turn: a turn dispatched from the same fence always observes an
+        // already-routed delivery on its first iteration.
+        harness
+            .publish(
+                &topics::AGENT_MAILBOX_MESSAGE,
+                AgentMailboxMessage {
+                    session_id: live.session_id.clone(),
+                    from: AgentId::new("peer"),
+                    to: AgentId::new(format!("{}.agent-0", live.session_id.0)),
+                    kind: "note".to_string(),
+                    body: "late-mail".to_string(),
+                },
+            )
+            .await;
+        submit(&harness.root, &live.session_id, "late", "late-input").await;
+        assert_eq!(
+            provider.call_count(),
+            0,
+            "the parked consumer has not dispatched the queued turn yet"
+        );
+
+        harness.quiesce(QuiescePhase::StopIngress).await;
+        let extension = Arc::clone(&harness.extension);
+        let root = harness.root.clone();
+        let mut drain = tokio::spawn(async move {
+            extension
+                .quiesce(&root, QuiescePhase::DrainProducers)
+                .await
+        });
+        assert!(
+            !drain.is_finished(),
+            "DrainProducers cannot finish while its consumer is parked"
+        );
+        tokio::select! {
+            biased;
+            result = &mut drain => panic!(
+                "DrainProducers completed before the parked consumer was released: {result:?}"
+            ),
+            _ = tokio::task::yield_now() => {}
+        }
+        assert_eq!(
+            provider.call_count(),
+            0,
+            "no turn is dispatched while the consumer is parked"
+        );
+
+        hold.open();
+        let completions =
+            collect_completions(&mut completed, &[TurnId::new("parked"), TurnId::new("late")])
+                .await;
+        let parked = completion(&completions, "parked");
+        assert_eq!(parked.status, TurnCompletionStatus::Completed);
+        assert_eq!(parked.final_content.as_deref(), Some("echo:parked-input"));
+        let late = completion(&completions, "late");
+        assert_eq!(late.status, TurnCompletionStatus::Completed);
+        assert_eq!(late.final_content.as_deref(), Some("echo:late-input"));
+        drain
+            .await
+            .expect("drain task join")
+            .expect("drain producers");
+
+        let late_request = provider
+            .requests()
+            .into_iter()
+            .find(|request| {
+                request
+                    .messages
+                    .iter()
+                    .any(|message| message.content == "late-input")
+            })
+            .expect("the queued trusted turn ran");
+        assert!(
+            late_request
+                .messages
+                .iter()
+                .any(|message| message.content == "late-mail"),
+            "the queued mailbox delivery was routed before the turn's first iteration"
+        );
+        assert_eq!(store.active_lease_count(), 0);
+        assert_eq!(
+            store.lease_session_calls(),
+            store.lease_releases(),
+            "each dispatched turn releases its lease exactly once"
+        );
+        assert_no_event(&mut closed).await;
+
+        harness.quiesce(QuiescePhase::DrainObservers).await;
+        for error in [
+            harness
+                .controller
+                .create_session(None, Vec::new(), BTreeMap::new())
+                .await
+                .expect_err("create after the final seal"),
+            harness
+                .controller
+                .attach_session(&SessionId::new("missing"))
+                .await
+                .expect_err("attach after the final seal"),
+            harness
+                .controller
+                .close_session(&SessionId::new("missing"), "sealed".to_string())
+                .await
+                .expect_err("close after the final seal"),
+            harness
+                .controller
+                .cancel_turn(&SessionId::new("missing"), None)
+                .await
+                .expect_err("cancel after the final seal"),
+        ] {
+            assert!(matches!(error, CoreError::Cancelled), "{error:?}");
+        }
+
+        let participant = harness.checkpoint_participant();
+        let payload = participant.capture(&harness.root).await.expect("capture");
+        let value: serde_json::Value = serde_json::from_slice(&payload).expect("payload json");
+        assert_eq!(value["store_mode"], "external");
+        let sessions = value["sessions"].as_array().expect("live sessions");
+        assert_eq!(sessions.len(), 2);
+        let captured = sessions
+            .iter()
+            .find(|entry| entry["session_id"].as_str() == Some(live.session_id.0.as_str()))
+            .expect("captured live session");
+        assert_eq!(captured["mailbox"]["capacity"], serde_json::json!(3));
+        assert_eq!(
+            captured["mailbox"]["unread"],
+            serde_json::json!([]),
+            "the queued late mailbox delivery was consumed by the dispatched turn"
+        );
+        harness.stop().await;
+    })
+    .await;
+}
+
+/// Pre-seal trusted controller calls are admitted and settle before the final seal; post-seal
+/// calls return `CoreError::Cancelled` without mutating live state.
+#[tokio::test]
+async fn pre_seal_controller_calls_settle_and_post_seal_calls_are_cancelled() {
+    within(async {
+        let entered = Gate::new();
+        let responder: Respond = {
+            let entered = entered.clone();
+            Arc::new(move |scope, _request, _index| {
+                let entered = entered.clone();
+                Box::pin(async move {
+                    entered.open();
+                    // The runtime's biased cancellation select may drop this future as soon as
+                    // the turn scope is cancelled; only `entered` is a valid synchronization
+                    // point. The terminal `Cancelled` completion is the settlement proof.
+                    scope.cancellation().cancelled().await;
+                    Err(CoreError::Cancelled)
+                })
+            })
+        };
+        let provider = FakeProvider::new("fake", responder);
+        let store = MemoryStore::new();
+        let config = AgentRuntimeConfig {
+            default_provider: "fake".to_string(),
+            default_model: "m".to_string(),
+            ..AgentRuntimeConfig::default()
+        };
+        let harness = common::Harness::start(&config, |root, providers, _tools| {
+            providers
+                .register(as_provider(Arc::clone(&provider)))
+                .expect("provider registration");
+            root.register_service::<dyn SessionStore>(as_store(Arc::clone(&store)))
+                .expect("session store service");
+        })
+        .await;
+
+        let session = harness.create_session().await;
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        let mut closed = harness.subscribe(&topics::SESSION_CLOSED);
+        submit(&harness.root, &session.session_id, "cancelled-turn", "input").await;
+        entered.wait().await;
+
+        harness.quiesce(QuiescePhase::StopIngress).await;
+        let stored = SessionMeta {
+            session_id: SessionId::new("attached-late"),
+            title: Some("stored title".to_string()),
+            created_at_ms: 7,
+            tags: vec!["stored".to_string()],
+            metadata: BTreeMap::from([("origin".to_string(), "other-process".to_string())]),
+            extra: serde_json::Map::new(),
+        };
+        store
+            .create_session(stored.clone())
+            .await
+            .expect("store an attachable session");
+        let attached = harness
+            .controller
+            .attach_session(&stored.session_id)
+            .await
+            .expect("attach after StopIngress is admitted");
+        assert_eq!(attached, stored);
+        let created = harness
+            .controller
+            .create_session(
+                Some("created-late".to_string()),
+                Vec::new(),
+                BTreeMap::new(),
+            )
+            .await
+            .expect("create after StopIngress is admitted");
+
+        // `cancel_turn` admitted in the window is user intent and settles normally.
+        assert!(harness
+            .controller
+            .cancel_turn(&session.session_id, Some(&TurnId::new("cancelled-turn")))
+            .await
+            .expect("cancel after StopIngress is admitted"));
+        let completion =
+            common::Harness::next_completion(&mut completed, &TurnId::new("cancelled-turn"))
+                .await;
+        assert_eq!(completion.status, TurnCompletionStatus::Cancelled);
+
+        // An admitted `close_session` leaves the session stored-only, not restorable live.
+        harness
+            .controller
+            .close_session(&session.session_id, "user-close".to_string())
+            .await
+            .expect("close after StopIngress is admitted");
+        let closed_event = closed.recv().await.expect("session.closed from the admitted close");
+        assert_eq!(closed_event.payload.session_id, session.session_id);
+        wait_for_idle_leases(&store).await;
+
+        harness.quiesce(QuiescePhase::DrainProducers).await;
+        harness.quiesce(QuiescePhase::DrainObservers).await;
+        for error in [
+            harness
+                .controller
+                .create_session(None, Vec::new(), BTreeMap::new())
+                .await
+                .expect_err("create after the final seal"),
+            harness
+                .controller
+                .attach_session(&stored.session_id)
+                .await
+                .expect_err("attach after the final seal"),
+            harness
+                .controller
+                .close_session(&stored.session_id, "sealed".to_string())
+                .await
+                .expect_err("close after the final seal"),
+            harness
+                .controller
+                .cancel_turn(&stored.session_id, None)
+                .await
+                .expect_err("cancel after the final seal"),
+        ] {
+            assert!(matches!(error, CoreError::Cancelled), "{error:?}");
+        }
+
+        let participant = harness.checkpoint_participant();
+        let payload = participant.capture(&harness.root).await.expect("capture");
+        let value: serde_json::Value = serde_json::from_slice(&payload).expect("payload json");
+        let mut live_ids: Vec<String> = value["sessions"]
+            .as_array()
+            .expect("live sessions")
+            .iter()
+            .map(|entry| entry["session_id"].as_str().expect("session id").to_string())
+            .collect();
+        live_ids.sort();
+        let mut expected = vec![stored.session_id.0.clone(), created.session_id.0.clone()];
+        expected.sort();
+        assert_eq!(live_ids, expected);
+        assert!(
+            store
+                .list_sessions()
+                .await
+                .expect("stored sessions")
+                .iter()
+                .any(|meta| meta.session_id == session.session_id),
+            "a closed session remains stored-only"
+        );
+        assert_eq!(store.active_lease_count(), 0);
+        harness.stop().await;
+    })
+    .await;
+}
+
+/// An already-admitted turn that spawns a nested subagent after `StopIngress` finishes during
+/// `DrainProducers`; the phase waits for the child tree and routes the turn's late mailbox message.
+#[tokio::test]
+async fn drain_producers_waits_for_a_subagent_spawned_after_stop_ingress() {
+    within(async {
+        let tool_entered = Gate::new();
+        let tool_release = Gate::new();
+        let child_entered = Gate::new();
+        let child_release = Gate::new();
+        let parent_turn = TurnId::new("parent-turn");
+        let responder: Respond = {
+            let child_entered = child_entered.clone();
+            let child_release = child_release.clone();
+            Arc::new(move |_scope, _request, index| {
+                if index == 0 {
+                    Box::pin(async {
+                        Ok(tool_response(
+                            "spawning",
+                            vec![tool_call("call-1", "spawn-child", &[])],
+                        ))
+                    })
+                } else if index == 1 {
+                    let child_entered = child_entered.clone();
+                    let child_release = child_release.clone();
+                    Box::pin(async move {
+                        child_entered.open();
+                        child_release.wait().await;
+                        Ok(text_response("child-done"))
+                    })
+                } else {
+                    Box::pin(async { Ok(text_response("parent-done")) })
+                }
+            })
+        };
+        let provider = FakeProvider::new("fake", responder);
+        let setup_provider = Arc::clone(&provider);
+        let executor: common::ExecuteBatch = {
+            let tool_entered = tool_entered.clone();
+            let tool_release = tool_release.clone();
+            Arc::new(move |scope, _batch_id, calls| {
+                let tool_entered = tool_entered.clone();
+                let tool_release = tool_release.clone();
+                Box::pin(async move {
+                    tool_entered.open();
+                    tool_release.wait().await;
+                    let spawner = scope.require_service::<dyn SubagentSpawner>()?;
+                    let result = spawner
+                        .run_subagent(&scope, None, subagent_spec("child task", ContextMode::Isolated))
+                        .await?;
+                    assert_eq!(result.status, TurnCompletionStatus::Completed);
+                    assert_eq!(result.output, "child-done");
+                    Ok(ok_results(&calls))
+                })
+            })
+        };
+        let config = AgentRuntimeConfig {
+            default_provider: "fake".to_string(),
+            default_model: "m".to_string(),
+            mailbox_capacity: 3,
+            ..AgentRuntimeConfig::default()
+        };
+        let harness = common::Harness::start(&config, {
+            let parent_turn = parent_turn.clone();
+            move |root, providers, _tools| {
+                providers
+                    .register(as_provider(Arc::clone(&setup_provider)))
+                    .expect("provider registration");
+                root.hooks()
+                    .register(&hooks::SESSION_AFTER_TURN, 0, move |scope, payload| {
+                        let fire = payload.event.turn_id == parent_turn;
+                        let context = scope.get_inherited(&keys::AGENT_CONTEXT).ok().flatten();
+                        let bus = scope.event_bus();
+                        Box::pin(async move {
+                            if fire {
+                                if let Some(context) = context {
+                                    bus.publish(
+                                        &topics::AGENT_MAILBOX_MESSAGE,
+                                        scope,
+                                        "test",
+                                        None,
+                                        AgentMailboxMessage {
+                                            session_id: context.session_id.clone(),
+                                            from: AgentId::new("peer"),
+                                            to: context.agent_id.clone(),
+                                            kind: "note".to_string(),
+                                            body: "parent-late".to_string(),
+                                        },
+                                    )
+                                    .await
+                                    .expect("publish late mailbox message");
+                                }
+                            }
+                            Ok(rcode_core::HookOutcome::Continue)
+                        })
+                    })
+                    .expect("session.after_turn hook");
+            }
+        })
+        .await;
+        harness.register_executor(as_executor(FakeExecutor::new(executor)));
+
+        let session = harness.create_session().await;
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        let mut closed = harness.subscribe(&topics::SESSION_CLOSED);
+        submit(
+            &harness.root,
+            &session.session_id,
+            parent_turn.0.as_str(),
+            "parent-input",
+        )
+        .await;
+        tool_entered.wait().await;
+
+        harness.quiesce(QuiescePhase::StopIngress).await;
+        tool_release.open();
+        child_entered.wait().await;
+
+        let extension = Arc::clone(&harness.extension);
+        let root = harness.root.clone();
+        let mut drain = tokio::spawn(async move {
+            extension
+                .quiesce(&root, QuiescePhase::DrainProducers)
+                .await
+        });
+        tokio::select! {
+            biased;
+            result = &mut drain => panic!(
+                "DrainProducers completed while the nested subagent was still running: {result:?}"
+            ),
+            _ = tokio::task::yield_now() => {}
+        }
+        assert!(!child_release.is_open(), "the child is still held");
+
+        child_release.open();
+        let completion = common::Harness::next_completion(&mut completed, &parent_turn).await;
+        assert_eq!(completion.status, TurnCompletionStatus::Completed);
+        assert_eq!(completion.final_content.as_deref(), Some("parent-done"));
+        drain
+            .await
+            .expect("drain task join")
+            .expect("drain producers");
+        assert_eq!(provider.call_count(), 3);
+        assert_no_event(&mut closed).await;
+
+        harness.quiesce(QuiescePhase::DrainObservers).await;
+        assert!(matches!(
+            harness
+                .controller
+                .create_session(None, Vec::new(), BTreeMap::new())
+                .await
+                .expect_err("create after the final seal"),
+            CoreError::Cancelled
+        ));
+
+        let participant = harness.checkpoint_participant();
+        let payload = participant.capture(&harness.root).await.expect("capture");
+        let value: serde_json::Value = serde_json::from_slice(&payload).expect("payload json");
+        assert_eq!(value["store_mode"], "fallback");
+        let live = value["sessions"].as_array().expect("live sessions");
+        assert_eq!(live.len(), 1);
+        assert_eq!(
+            live[0]["session_id"].as_str(),
+            Some(session.session_id.0.as_str())
+        );
+        assert_eq!(live[0]["mailbox"]["capacity"], serde_json::json!(3));
+        let unread: Vec<&str> = live[0]["mailbox"]["unread"]
+            .as_array()
+            .expect("unread array")
+            .iter()
+            .map(|message| message["body"].as_str().expect("body"))
+            .collect();
+        assert_eq!(
+            unread,
+            vec!["parent-late"],
+            "the turn's late mailbox message is captured as unread with its creation capacity"
+        );
+        harness.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn external_round_trip_restores_ids_mailboxes_artifacts_and_current_config() {
+    within(async {
+        let backend = Arc::new(InMemoryCheckpointBackend::new());
+        let store = MemoryStore::new();
+        let provider = FakeProvider::new("fake", echo_responder());
+        let config = AgentRuntimeConfig {
+            default_provider: "fake".to_string(),
+            default_model: "m".to_string(),
+            mailbox_capacity: 2,
+            max_concurrent_sessions: 8,
+            ..AgentRuntimeConfig::default()
+        };
+        let (engine, root, _extension) =
+            build_engine(&config, &backend, Some(&store), Some(Arc::clone(&provider)));
+
+        root.hooks()
+            .register(&hooks::SESSION_BEFORE_TURN, 0, |scope, _payload| {
+                let artifacts = scope
+                    .get_inherited(&keys::SHARED_ARTIFACTS)
+                    .expect("artifact lookup")
+                    .expect("session artifact store");
+                artifacts.append(ArtifactEntry {
+                    key: "notes".to_string(),
+                    author: AgentId::new("artifact-author"),
+                    content: "v1".to_string(),
+                    created_at_ms: 11,
+                });
+                artifacts.append(ArtifactEntry {
+                    key: "notes".to_string(),
+                    author: AgentId::new("artifact-author"),
+                    content: "v2".to_string(),
+                    created_at_ms: 12,
+                });
+                artifacts.append(ArtifactEntry {
+                    key: "alpha".to_string(),
+                    author: AgentId::new("artifact-author"),
+                    content: "alpha-v1".to_string(),
+                    created_at_ms: 13,
+                });
+                Box::pin(async { Ok(rcode_core::HookOutcome::Continue) })
+            })
+            .expect("artifact hook");
+        root.hooks()
+            .register(&hooks::SESSION_AFTER_TURN, 0, |scope, _payload| {
+                let mailbox = scope
+                    .get_inherited(&keys::AGENT_MAILBOX)
+                    .expect("mailbox lookup")
+                    .expect("agent mailbox");
+                let context = scope
+                    .get_inherited(&keys::AGENT_CONTEXT)
+                    .expect("agent context lookup")
+                    .expect("agent context");
+                for body in ["m1", "m2", "m3"] {
+                    mailbox.push(AgentMailboxMessage {
+                        session_id: context.session_id.clone(),
+                        from: AgentId::new("peer"),
+                        to: context.agent_id.clone(),
+                        kind: "note".to_string(),
+                        body: body.to_string(),
+                    });
+                }
+                Box::pin(async { Ok(rcode_core::HookOutcome::Continue) })
+            })
+            .expect("mailbox hook");
+
+        engine.init().await.expect("engine init");
+        let controller = root
+            .require_service::<dyn SessionController>()
+            .expect("controller");
+        let mut created = root
+            .event_bus()
+            .subscribe(&topics::SESSION_CREATED, ScopeFilter::All)
+            .expect("created subscription");
+        let mut completed = root
+            .event_bus()
+            .subscribe(&topics::SESSION_TURN_COMPLETED, ScopeFilter::All)
+            .expect("completed subscription");
+        let run = tokio::spawn(async move { engine.run().await });
+
+        let live_a = controller
+            .create_session(Some("alpha".to_string()), vec!["tag".to_string()], BTreeMap::new())
+            .await
+            .expect("live alpha");
+        created.recv().await.expect("alpha created event");
+        let live_b = controller
+            .create_session(Some("beta".to_string()), Vec::new(), BTreeMap::new())
+            .await
+            .expect("live beta");
+        created.recv().await.expect("beta created event");
+        let stored_only = controller
+            .create_session(Some("closed".to_string()), Vec::new(), BTreeMap::new())
+            .await
+            .expect("stored-only candidate");
+        created.recv().await.expect("closed candidate created event");
+
+        submit(&root, &live_a.session_id, "turn-a", "hello-a").await;
+        let completion =
+            common::Harness::next_completion(&mut completed, &TurnId::new("turn-a")).await;
+        assert_eq!(completion.status, TurnCompletionStatus::Completed);
+        assert_eq!(completion.final_content.as_deref(), Some("echo:hello-a"));
+
+        controller
+            .close_session(&stored_only.session_id, "stored-only".to_string())
+            .await
+            .expect("close stored-only session");
+        wait_for_idle_leases(&store).await;
+
+        let creates_before = store.create_session_calls();
+        let loads_before = store.load_session_calls();
+        let leases_before = store.lease_session_calls();
+        root.request_shutdown();
+        run.await.expect("engine run join").expect("graceful engine run");
+
+        assert_eq!(store.create_session_calls(), creates_before);
+        assert_eq!(store.load_session_calls(), loads_before);
+        assert_eq!(store.lease_session_calls(), leases_before);
+        assert_eq!(store.active_lease_count(), 0);
+
+        let first = backend
+            .load_latest()
+            .await
+            .expect("load checkpoint")
+            .expect("committed generation");
+        let payload = payload_of(&first, "agent_runtime");
+        let value: serde_json::Value = serde_json::from_slice(&payload).expect("payload json");
+        assert_eq!(value["store_mode"], "external");
+        assert!(value["fallback"].is_null());
+        let sessions = value["sessions"].as_array().expect("sessions array");
+        assert_eq!(sessions.len(), 2, "closed sessions are not restored live");
+        let mut expected_ids = vec![live_a.session_id.0.clone(), live_b.session_id.0.clone()];
+        expected_ids.sort();
+        let observed_ids: Vec<&str> = sessions
+            .iter()
+            .map(|session| session["session_id"].as_str().expect("session id"))
+            .collect();
+        assert_eq!(
+            observed_ids,
+            expected_ids.iter().map(String::as_str).collect::<Vec<_>>()
+        );
+        let captured_a = sessions
+            .iter()
+            .find(|session| {
+                session["session_id"].as_str() == Some(live_a.session_id.0.as_str())
+            })
+            .expect("captured live alpha");
+        assert_eq!(
+            captured_a["root_agent_id"].as_str(),
+            Some(format!("{}.agent-0", live_a.session_id.0).as_str())
+        );
+        assert_eq!(
+            captured_a["meta"]["session_id"].as_str(),
+            Some(live_a.session_id.0.as_str())
+        );
+        assert_eq!(captured_a["mailbox"]["capacity"], serde_json::json!(2));
+        let unread: Vec<String> = captured_a["mailbox"]["unread"]
+            .as_array()
+            .expect("unread array")
+            .iter()
+            .map(|message| message["body"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(unread, vec!["m2", "m3"]);
+        let artifact_keys: Vec<String> = captured_a["artifacts"]
+            .as_array()
+            .expect("artifact array")
+            .iter()
+            .map(|entry| entry["key"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(artifact_keys, vec!["alpha", "notes", "notes"]);
+        assert!(captured_a["artifacts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|entry| entry["author"].as_str() == Some("artifact-author")));
+        let captured_artifacts = captured_a["artifacts"].clone();
+        let captured_a_meta = captured_a["meta"].clone();
+
+        // Restore into a fresh engine with a different current configuration.
+        let backend_restore = Arc::clone(&backend);
+        let store_restore = Arc::clone(&store);
+        let provider_restore = FakeProvider::new("fake", echo_responder());
+        let current = AgentRuntimeConfig {
+            mailbox_capacity: 5,
+            max_concurrent_sessions: 1,
+            max_concurrent_subagents: 1,
+            ..config.clone()
+        };
+        let (engine2, root2, _extension2) = build_engine(
+            &current,
+            &backend_restore,
+            Some(&store_restore),
+            Some(Arc::clone(&provider_restore)),
+        );
+        let mut created2 = root2
+            .event_bus()
+            .subscribe(&topics::SESSION_CREATED, ScopeFilter::All)
+            .expect("created subscription");
+        let mut closed2 = root2
+            .event_bus()
+            .subscribe(&topics::SESSION_CLOSED, ScopeFilter::All)
+            .expect("closed subscription");
+        let loads_before_restore = store_restore.load_session_calls();
+        let creates_before_restore = store_restore.create_session_calls();
+        engine2.init().await.expect("engine restore init");
+        assert_no_event(&mut created2).await;
+        assert_no_event(&mut closed2).await;
+        assert_eq!(store_restore.load_session_calls(), loads_before_restore);
+        assert_eq!(store_restore.create_session_calls(), creates_before_restore);
+
+        let controller2 = root2
+            .require_service::<dyn SessionController>()
+            .expect("restored controller");
+        let active = controller2.list_active_sessions().await.expect("active sessions");
+        assert_eq!(
+            active.iter().map(|meta| meta.session_id.0.as_str()).collect::<Vec<_>>(),
+            expected_ids.iter().map(String::as_str).collect::<Vec<_>>()
+        );
+        let restored_a = active
+            .iter()
+            .find(|meta| meta.session_id == live_a.session_id)
+            .expect("restored live alpha");
+        assert_eq!(
+            serde_json::to_value(restored_a).expect("meta json"),
+            captured_a_meta
+        );
+        assert_eq!(
+            serde_json::to_value(
+                active
+                    .iter()
+                    .find(|meta| meta.session_id == live_b.session_id)
+                    .expect("restored live beta")
+            )
+            .expect("meta json"),
+            sessions
+                .iter()
+                .find(|session| {
+                    session["session_id"].as_str() == Some(live_b.session_id.0.as_str())
+                })
+                .expect("captured live beta")["meta"]
+                .clone()
+        );
+
+        let attach_loads = store_restore.load_session_calls();
+        let attached = controller2
+            .attach_session(&live_a.session_id)
+            .await
+            .expect("restored handle attach is idempotent");
+        assert_eq!(attached.session_id, live_a.session_id);
+        assert_eq!(
+            store_restore.load_session_calls(),
+            attach_loads,
+            "attach on a restored live session performs no store read"
+        );
+        assert_no_event(&mut created2).await;
+
+        match controller2
+            .create_session(None, Vec::new(), BTreeMap::new())
+            .await
+            .expect_err("current max_concurrent_sessions must govern new creates")
+        {
+            CoreError::LimitExceeded { resource, limit } => {
+                assert_eq!(resource, "concurrent_sessions");
+                assert_eq!(limit, 1);
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+
+        // A stored-only external session stays non-live until the normal leased attach path.
+        let restored_stored_only = controller2
+            .attach_session(&stored_only.session_id)
+            .await
+            .expect("stored-only external session attaches through load_session");
+        assert_eq!(restored_stored_only.session_id, stored_only.session_id);
+        assert_eq!(restored_stored_only.title, stored_only.title);
+        assert_eq!(
+            store_restore.load_session_calls(),
+            attach_loads + 1,
+            "stored-only attach performs exactly one standalone leased read"
+        );
+        assert_no_event(&mut created2).await;
+        controller2
+            .close_session(&stored_only.session_id, "stored-only".to_string())
+            .await
+            .expect("close re-attached stored-only session");
+
+        let mut completed2 = root2
+            .event_bus()
+            .subscribe(&topics::SESSION_TURN_COMPLETED, ScopeFilter::All)
+            .expect("completed subscription");
+        let run2 = tokio::spawn(async move { engine2.run().await });
+        submit(&root2, &live_a.session_id, "restored-turn", "after-restore").await;
+        let completion =
+            common::Harness::next_completion(&mut completed2, &TurnId::new("restored-turn"))
+                .await;
+        assert_eq!(completion.status, TurnCompletionStatus::Completed);
+        assert_eq!(completion.session_id, live_a.session_id);
+        assert_eq!(completion.agent_id, AgentId::new(format!("{}.agent-0", live_a.session_id.0)));
+        assert_eq!(completion.final_content.as_deref(), Some("echo:after-restore"));
+
+        let request = provider_restore.request(0);
+        let contents: Vec<&str> = request
+            .messages
+            .iter()
+            .map(|message| message.content.as_str())
+            .collect();
+        assert!(contents.contains(&"hello-a"));
+        assert!(contents.contains(&"echo:hello-a"));
+        let notice_messages: Vec<_> = request
+            .messages
+            .iter()
+            .filter(|message| message.role == Role::System)
+            .collect();
+        let notices: Vec<&str> = notice_messages
+            .iter()
+            .map(|message| message.content.as_str())
+            .collect();
+        assert_eq!(notices, vec!["m2", "m3"]);
+        assert_eq!(
+            notice_messages[0]
+                .extra
+                .get("mailbox_from")
+                .and_then(serde_json::Value::as_str),
+            Some("peer")
+        );
+        assert_eq!(
+            notice_messages[0]
+                .extra
+                .get("mailbox_to")
+                .and_then(serde_json::Value::as_str),
+            Some(format!("{}.agent-0", live_a.session_id.0).as_str()),
+            "captured mailbox `from`/`to` IDs are restored verbatim"
+        );
+
+        wait_for_idle_leases(&store_restore).await;
+        let creates_before_second = store_restore.create_session_calls();
+        let loads_before_second = store_restore.load_session_calls();
+        let leases_before_second = store_restore.lease_session_calls();
+        root2.request_shutdown();
+        run2.await.expect("engine run join").expect("second graceful run");
+
+        assert_eq!(store_restore.create_session_calls(), creates_before_second);
+        assert_eq!(store_restore.load_session_calls(), loads_before_second);
+        assert_eq!(store_restore.lease_session_calls(), leases_before_second);
+
+        let second = backend_restore
+            .load_latest()
+            .await
+            .expect("load second checkpoint")
+            .expect("second committed generation");
+        let value2: serde_json::Value =
+            serde_json::from_slice(&payload_of(&second, "agent_runtime")).expect("payload json");
+        let sessions2 = value2["sessions"].as_array().expect("sessions array");
+        assert_eq!(sessions2.len(), 2);
+        let recaptured_a = sessions2
+            .iter()
+            .find(|session| {
+                session["session_id"].as_str() == Some(live_a.session_id.0.as_str())
+            })
+            .expect("recaptured live alpha");
+        assert_eq!(
+            recaptured_a["mailbox"]["capacity"],
+            serde_json::json!(2),
+            "restored mailboxes keep their captured creation capacity"
+        );
+        assert_eq!(
+            recaptured_a["artifacts"], captured_artifacts,
+            "restored artifacts are replayed verbatim"
+        );
+        assert_eq!(
+            recaptured_a["root_agent_id"],
+            captured_a["root_agent_id"]
+        );
+        let expected_second_ids: Vec<&str> = expected_ids.iter().map(String::as_str).collect();
+        assert_eq!(
+            sessions2
+                .iter()
+                .map(|session| session["session_id"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            expected_second_ids
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn fallback_round_trip_restores_complete_store_and_stored_only_sessions() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "fake".to_string(),
+            default_model: "m".to_string(),
+            ..AgentRuntimeConfig::default()
+        };
+        let provider = FakeProvider::new("fake", echo_responder());
+        let harness = common::Harness::start(&config, |_root, providers, _tools| {
+            providers
+                .register(as_provider(Arc::clone(&provider)))
+                .expect("provider registration");
+        })
+        .await;
+
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        let live = harness
+            .controller
+            .create_session(Some("live-title".to_string()), vec!["tag".to_string()], BTreeMap::new())
+            .await
+            .expect("live session");
+        let stored_only = harness
+            .controller
+            .create_session(Some("stored-title".to_string()), Vec::new(), BTreeMap::new())
+            .await
+            .expect("stored-only session");
+
+        submit(&harness.root, &live.session_id, "live-turn", "live-question").await;
+        let completion =
+            common::Harness::next_completion(&mut completed, &TurnId::new("live-turn")).await;
+        assert_eq!(completion.status, TurnCompletionStatus::Completed);
+        submit(
+            &harness.root,
+            &stored_only.session_id,
+            "stored-turn",
+            "stored-question",
+        )
+        .await;
+        let completion =
+            common::Harness::next_completion(&mut completed, &TurnId::new("stored-turn")).await;
+        assert_eq!(completion.status, TurnCompletionStatus::Completed);
+        harness
+            .controller
+            .close_session(&stored_only.session_id, "keep-stored".to_string())
+            .await
+            .expect("close stored-only session");
+
+        harness.quiesce(QuiescePhase::StopIngress).await;
+        harness.quiesce(QuiescePhase::DrainProducers).await;
+        harness.quiesce(QuiescePhase::DrainObservers).await;
+        let participant = harness.checkpoint_participant();
+        let payload = participant.capture(&harness.root).await.expect("capture");
+        let value: serde_json::Value = serde_json::from_slice(&payload).expect("payload json");
+        assert_eq!(value["store_mode"], "fallback");
+        let live_sessions = value["sessions"].as_array().expect("live sessions");
+        assert_eq!(live_sessions.len(), 1);
+        assert_eq!(
+            live_sessions[0]["session_id"].as_str(),
+            Some(live.session_id.0.as_str())
+        );
+        assert!(live_sessions[0]["meta"].is_null());
+        assert_eq!(
+            live_sessions[0]["root_agent_id"].as_str(),
+            Some(format!("{}.agent-0", live.session_id.0).as_str())
+        );
+        let fallback_sessions = value["fallback"]["sessions"]
+            .as_array()
+            .expect("fallback sessions");
+        let ids: Vec<&str> = fallback_sessions
+            .iter()
+            .map(|session| session["meta"]["session_id"].as_str().unwrap())
+            .collect();
+        let mut expected_fallback_ids = vec![
+            live.session_id.0.clone(),
+            stored_only.session_id.0.clone(),
+        ];
+        expected_fallback_ids.sort();
+        assert_eq!(
+            ids,
+            expected_fallback_ids.iter().map(String::as_str).collect::<Vec<_>>()
+        );
+        for session in fallback_sessions {
+            let agents = session["agents"].as_array().expect("agent histories");
+            assert_eq!(agents.len(), 1, "one root agent history per session");
+            let expected_agent =
+                format!("{}.agent-0", session["meta"]["session_id"].as_str().unwrap());
+            assert_eq!(agents[0]["agent_id"].as_str(), Some(expected_agent.as_str()));
+            assert!(agents[0]["messages"].as_array().unwrap().len() >= 2);
+        }
+        let captured_live_meta = fallback_sessions
+            .iter()
+            .find(|session| {
+                session["meta"]["session_id"].as_str() == Some(live.session_id.0.as_str())
+            })
+            .expect("live fallback metadata")
+            .get("meta")
+            .expect("meta")
+            .clone();
+        assert_eq!(
+            captured_live_meta["title"].as_str(),
+            Some("live-title"),
+            "the fallback store owns the authoritative SessionMeta copy"
+        );
+        harness.stop().await;
+
+        // Restore into a fresh fallback-only runtime and prove the store is complete.
+        let root = Scope::new_root(config_document(&config));
+        let providers = Arc::new(ProviderRegistry::new());
+        let provider_restore = FakeProvider::new("fake", echo_responder());
+        providers
+            .register(as_provider(Arc::clone(&provider_restore)))
+            .expect("provider registration");
+        root.register_service::<ProviderRegistry>(providers)
+            .expect("provider registry");
+        root.register_service::<ToolRegistry>(Arc::new(ToolRegistry::new()))
+            .expect("tool registry");
+        let mut created = root
+            .event_bus()
+            .subscribe(&topics::SESSION_CREATED, ScopeFilter::All)
+            .expect("created subscription");
+        let extension = create_extension().expect("factory");
+        extension.init(&root).await.expect("restore init");
+        root.config_store()
+            .freeze_startup()
+            .expect("freeze startup configuration");
+        let restored_participant = participant_of(&extension);
+        let prepared = restored_participant
+            .prepare_restore(&root, 1, &payload)
+            .await
+            .expect("prepare restore");
+        restored_participant
+            .apply_restore(&root, prepared)
+            .await
+            .expect("apply restore");
+        assert_no_event(&mut created).await;
+
+        let controller = root
+            .require_service::<dyn SessionController>()
+            .expect("controller");
+        let active = controller.list_active_sessions().await.expect("active sessions");
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].session_id, live.session_id);
+        assert_eq!(active[0].title, live.title);
+
+        let stored_meta = controller
+            .attach_session(&stored_only.session_id)
+            .await
+            .expect("stored-only session remains attachable from the restored fallback store");
+        assert_eq!(stored_meta.session_id, stored_only.session_id);
+        assert_eq!(stored_meta.title, stored_only.title);
+        assert_no_event(&mut created).await;
+        assert_eq!(
+            controller
+                .list_active_sessions()
+                .await
+                .expect("active sessions")
+                .len(),
+            2
+        );
+
+        let mut completed = root
+            .event_bus()
+            .subscribe(&topics::SESSION_TURN_COMPLETED, ScopeFilter::All)
+            .expect("completed subscription");
+        let run_extension = Arc::clone(&extension);
+        let run_scope = root.clone();
+        let run = tokio::spawn(async move { run_extension.run(run_scope).await });
+
+        submit(&root, &live.session_id, "live-after", "live-after-question").await;
+        let completion =
+            common::Harness::next_completion(&mut completed, &TurnId::new("live-after")).await;
+        assert_eq!(completion.status, TurnCompletionStatus::Completed);
+        submit(
+            &root,
+            &stored_only.session_id,
+            "stored-after",
+            "stored-after-question",
+        )
+        .await;
+        let completion =
+            common::Harness::next_completion(&mut completed, &TurnId::new("stored-after")).await;
+        assert_eq!(completion.status, TurnCompletionStatus::Completed);
+
+        let live_request = provider_restore.request(0);
+        let live_contents: Vec<&str> = live_request
+            .messages
+            .iter()
+            .map(|message| message.content.as_str())
+            .collect();
+        assert!(live_contents.contains(&"live-question"));
+        assert!(live_contents.contains(&"echo:live-question"));
+        let stored_request = provider_restore.request(1);
+        let stored_contents: Vec<&str> = stored_request
+            .messages
+            .iter()
+            .map(|message| message.content.as_str())
+            .collect();
+        assert!(stored_contents.contains(&"stored-question"));
+        assert!(stored_contents.contains(&"echo:stored-question"));
+
+        root.cancel();
+        run.await.expect("run join").expect("run result");
+        extension.shutdown(&root).await.expect("shutdown");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn prepare_restore_rejects_incompatible_payloads_without_mutating_state() {
+    within(async {
+        let root = Scope::new_root(ConfigDocument::new());
+        let extension = create_extension().expect("factory");
+        extension.init(&root).await.expect("init");
+        root.config_store()
+            .freeze_startup()
+            .expect("freeze startup configuration");
+        let participant = participant_of(&extension);
+        let controller = root
+            .require_service::<dyn SessionController>()
+            .expect("controller");
+
+        let valid = valid_fallback_payload("s1");
+        let valid_bytes = serde_json::to_vec(&valid).expect("valid payload");
+        participant
+            .prepare_restore(&root, 1, &valid_bytes)
+            .await
+            .expect("valid payload prepares");
+
+        let mut external = valid.clone();
+        external["store_mode"] = serde_json::json!("external");
+        let mut unsorted = valid.clone();
+        unsorted["sessions"] = serde_json::json!([
+            live_session_json("s1"),
+            live_session_json("s0"),
+        ]);
+        unsorted["fallback"]["sessions"] = serde_json::json!([
+            fallback_session_json("s0"),
+            fallback_session_json("s1"),
+        ]);
+        let mut duplicate = valid.clone();
+        duplicate["sessions"] = serde_json::json!([
+            live_session_json("s1"),
+            live_session_json("s1"),
+        ]);
+        let mut wrong_root = valid.clone();
+        wrong_root["sessions"][0]["root_agent_id"] = serde_json::json!("s1.agent-9");
+        let mut zero_capacity = valid.clone();
+        zero_capacity["sessions"][0]["mailbox"]["capacity"] = serde_json::json!(0);
+        let mut overflowing = valid.clone();
+        overflowing["sessions"][0]["mailbox"]["capacity"] = serde_json::json!(1);
+        overflowing["sessions"][0]["mailbox"]["unread"] = serde_json::json!([
+            mailbox_message_json("s1", "s1.agent-0", "one"),
+            mailbox_message_json("s1", "s1.agent-0", "two"),
+        ]);
+        let mut wrong_target = valid.clone();
+        wrong_target["sessions"][0]["mailbox"]["unread"] =
+            serde_json::json!([mailbox_message_json("s1", "s1.agent-9", "one")]);
+        let mut unsorted_artifacts = valid.clone();
+        unsorted_artifacts["sessions"][0]["artifacts"] = serde_json::json!([
+            {"key": "b", "author": "a", "content": "x", "created_at_ms": 1},
+            {"key": "a", "author": "a", "content": "y", "created_at_ms": 2},
+        ]);
+        let mut missing_fallback = valid.clone();
+        missing_fallback["fallback"] = serde_json::Value::Null;
+        let mut missing_live = valid.clone();
+        missing_live["fallback"]["sessions"] = serde_json::json!([]);
+
+        let cases = [
+            ("invalid json", b"{not-json".to_vec(), 1u32),
+            (
+                "schema version",
+                serde_json::to_vec(&valid).expect("valid json"),
+                2u32,
+            ),
+            ("store mode", serde_json::to_vec(&external).unwrap(), 1),
+            ("unsorted sessions", serde_json::to_vec(&unsorted).unwrap(), 1),
+            ("duplicate sessions", serde_json::to_vec(&duplicate).unwrap(), 1),
+            ("wrong root", serde_json::to_vec(&wrong_root).unwrap(), 1),
+            (
+                "zero capacity",
+                serde_json::to_vec(&zero_capacity).unwrap(),
+                1,
+            ),
+            (
+                "capacity overflow",
+                serde_json::to_vec(&overflowing).unwrap(),
+                1,
+            ),
+            (
+                "wrong mailbox target",
+                serde_json::to_vec(&wrong_target).unwrap(),
+                1,
+            ),
+            (
+                "artifact order",
+                serde_json::to_vec(&unsorted_artifacts).unwrap(),
+                1,
+            ),
+            (
+                "missing fallback",
+                serde_json::to_vec(&missing_fallback).unwrap(),
+                1,
+            ),
+            ("missing live session", serde_json::to_vec(&missing_live).unwrap(), 1),
+        ];
+        for (case, payload, version) in cases {
+            let error = participant
+                .prepare_restore(&root, version, &payload)
+                .await
+                .expect_err(case);
+            assert!(matches!(error, CoreError::Checkpoint(_)), "{case}: {error:?}");
+        }
+        assert!(
+            controller
+                .list_active_sessions()
+                .await
+                .expect("active sessions")
+                .is_empty(),
+            "failed prepare must not mutate live state"
+        );
+        extension.shutdown(&root).await.expect("shutdown");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn forced_shutdown_skips_checkpoint_preparation() {
+    within(async {
+        let backend = Arc::new(InMemoryCheckpointBackend::new());
+        let provider = FakeProvider::new(
+            "fake",
+            Arc::new(|_scope, _request, _index| {
+                Box::pin(async { Ok::<_, CoreError>(text_response("unused")) })
+            }),
+        );
+        let config = AgentRuntimeConfig {
+            default_provider: "fake".to_string(),
+            default_model: "m".to_string(),
+            ..AgentRuntimeConfig::default()
+        };
+        let (engine, root, _extension) =
+            build_engine(&config, &backend, None, Some(provider));
+        let mut closed = root
+            .event_bus()
+            .subscribe(&topics::SESSION_CLOSED, ScopeFilter::All)
+            .expect("closed subscription");
+        engine.init().await.expect("engine init");
+        let controller = root
+            .require_service::<dyn SessionController>()
+            .expect("controller");
+        let run = tokio::spawn(async move { engine.run().await });
+        let session = controller
+            .create_session(None, Vec::new(), BTreeMap::new())
+            .await
+            .expect("create session");
+
+        root.request_forced_shutdown();
+        run.await
+            .expect("forced run join")
+            .expect("forced shutdown lifecycle");
+
+        assert_eq!(
+            backend.latest_generation(),
+            None,
+            "forced shutdown must not prepare or commit a checkpoint"
+        );
+        let closed_event = tokio::time::timeout(Duration::from_secs(1), closed.recv())
+            .await
+            .expect("destructive shutdown publishes session.closed")
+            .expect("closed envelope");
+        assert_eq!(closed_event.payload.session_id, session.session_id);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn graceful_shutdown_waits_for_an_active_nested_subagent_before_commit() {
+    within(async {
+        let backend = Arc::new(InMemoryCheckpointBackend::new());
+        let store = MemoryStore::new();
+        let entered = Gate::new();
+        let release = Gate::new();
+        let cancelled = Gate::new();
+        let responder: Respond = Arc::new({
+            let entered = entered.clone();
+            let release = release.clone();
+            let cancelled = cancelled.clone();
+            move |scope, _request, _index| {
+                let entered = entered.clone();
+                let release = release.clone();
+                let cancelled = cancelled.clone();
+                Box::pin(async move {
+                    entered.open();
+                    tokio::select! {
+                        biased;
+                        _ = scope.cancellation().cancelled() => {
+                            cancelled.open();
+                            Err(CoreError::Cancelled)
+                        }
+                        _ = release.wait() => Ok(text_response("child done")),
+                    }
+                })
+            }
+        });
+        let provider = FakeProvider::new("fake", responder);
+        let config = AgentRuntimeConfig {
+            default_provider: "fake".to_string(),
+            default_model: "m".to_string(),
+            max_concurrent_subagents: 1,
+            ..AgentRuntimeConfig::default()
+        };
+        let (engine, root, _extension) =
+            build_engine(&config, &backend, Some(&store), Some(Arc::clone(&provider)));
+        engine.init().await.expect("engine init");
+        let controller = root
+            .require_service::<dyn SessionController>()
+            .expect("controller");
+        let spawner = root
+            .require_service::<dyn SubagentSpawner>()
+            .expect("spawner");
+        let run = tokio::spawn(async move { engine.run().await });
+
+        let session = controller
+            .create_session(
+                Some("nested-drain".to_string()),
+                Vec::new(),
+                BTreeMap::new(),
+            )
+            .await
+            .expect("session");
+        let lease = store
+            .lease_session(&session.session_id)
+            .await
+            .expect("manual parent turn lease");
+
+        // Build a real depth-0 parent turn scope outside the session worker so the child can hold
+        // its quota while the session worker itself remains idle.
+        let parent_scope = root.fork();
+        parent_scope.set_local(&keys::SESSION_META, session.clone());
+        parent_scope.set_local(&keys::SHARED_ARTIFACTS, Arc::new(ArtifactStore::new()));
+        parent_scope.set_local(
+            &keys::AGENT_CONTEXT,
+            AgentContextState {
+                session_id: session.session_id.clone(),
+                agent_id: AgentId::new(format!("{}.agent-0", session.session_id.0)),
+                parent_agent_id: None,
+                depth: 0,
+                context_mode: ContextMode::Isolated,
+                allowed_tools: None,
+            },
+        );
+        let lease_key: rcode_core::StateKey<Arc<dyn SessionLease>> =
+            rcode_core::StateKey::new("agent_runtime.session_lease");
+        parent_scope.set_local(&lease_key, Arc::clone(&lease));
+
+        let child = tokio::spawn(async move {
+            spawner
+                .run_subagent(&parent_scope, None, subagent_spec("child", ContextMode::Isolated))
+                .await
+        });
+        entered.wait().await;
+        assert!(!child.is_finished(), "the child is held inside its turn");
+
+        root.request_shutdown();
+
+        // The internal seal is installed only at the start of `DrainObservers`, after this phase
+        // has waited for every admitted turn and nested tree. While the child still holds its
+        // quota, a controller call is admitted through to the store instead of being rejected.
+        let probe = SessionId::new("shutdown-seal-probe");
+        match controller.attach_session(&probe).await {
+            Err(CoreError::External { .. }) => {}
+            other => panic!(
+                "graceful preparation must keep controller admission open while the child runs: \
+                 {other:?}"
+            ),
+        }
+        assert_eq!(
+            controller
+                .list_active_sessions()
+                .await
+                .expect("passive listing during the drain window")
+                .len(),
+            1
+        );
+
+        for _ in 0..1024 {
+            assert!(
+                !run.is_finished(),
+                "shutdown finished while the active child still held its quota"
+            );
+            assert!(
+                !child.is_finished(),
+                "the child finished before its provider gate was released"
+            );
+            assert!(
+                !cancelled.is_open(),
+                "graceful shutdown cancelled the active child"
+            );
+            assert_eq!(
+                backend.latest_generation(),
+                None,
+                "a checkpoint committed before the active child drained"
+            );
+            tokio::task::yield_now().await;
+        }
+
+        release.open();
+        let result = child.await.expect("child task join").expect("child subagent");
+        assert_eq!(result.status, TurnCompletionStatus::Completed);
+        assert_eq!(result.output, "child done");
+        lease.release().await.expect("release parent lease");
+        wait_for_idle_leases(&store).await;
+
+        run.await
+            .expect("engine run join")
+            .expect("graceful shutdown lifecycle");
+        assert!(!cancelled.is_open(), "the child completed without cancellation");
+        assert_eq!(provider.call_count(), 1);
+        assert!(
+            matches!(
+                controller.attach_session(&probe).await,
+                Err(CoreError::Cancelled)
+            ),
+            "the completed graceful drain leaves the internal seal installed"
+        );
+
+        let committed = backend
+            .load_latest()
+            .await
+            .expect("load checkpoint")
+            .expect("checkpoint commits after the child drains");
+        let payload: serde_json::Value =
+            serde_json::from_slice(&payload_of(&committed, "agent_runtime"))
+                .expect("payload json");
+        assert_eq!(payload["store_mode"], "external");
+        let sessions = payload["sessions"].as_array().expect("sessions");
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(
+            sessions[0]["session_id"].as_str(),
+            Some(session.session_id.0.as_str())
+        );
+    })
+    .await;
+}
+
+fn live_session_json(session_id: &str) -> serde_json::Value {
+    serde_json::json!({
+        "session_id": session_id,
+        "meta": null,
+        "root_agent_id": format!("{session_id}.agent-0"),
+        "mailbox": {"capacity": 1, "unread": []},
+        "artifacts": [],
+    })
+}
+
+fn fallback_session_json(session_id: &str) -> serde_json::Value {
+    serde_json::json!({
+        "meta": {
+            "session_id": session_id,
+            "title": null,
+            "created_at_ms": 1,
+            "tags": [],
+            "metadata": {},
+            "extra": {},
+        },
+        "agents": [],
+    })
+}
+
+fn mailbox_message_json(session_id: &str, to: &str, body: &str) -> serde_json::Value {
+    serde_json::json!({
+        "session_id": session_id,
+        "from": "peer",
+        "to": to,
+        "kind": "note",
+        "body": body,
+    })
+}
+
+fn valid_fallback_payload(session_id: &str) -> serde_json::Value {
+    serde_json::json!({
+        "store_mode": "fallback",
+        "sessions": [live_session_json(session_id)],
+        "fallback": {"sessions": [fallback_session_json(session_id)]},
+    })
+}
+
+/// `AGT-API-08`/`AGT-ACC-10`: a lifecycle call already inside `admit_lifecycle` when
+/// `DrainObservers` installs the durable seal still settles before capture; the phase waits for
+/// it instead of sealing it out or capturing without it.
+#[tokio::test]
+async fn drain_observers_waits_for_an_in_flight_admitted_lifecycle_call() {
+    within(async {
+        let store = MemoryStore::new();
+        let config = AgentRuntimeConfig {
+            default_provider: "fake".to_string(),
+            default_model: "m".to_string(),
+            ..AgentRuntimeConfig::default()
+        };
+        let harness = common::Harness::start(&config, |root, _providers, _tools| {
+            root.register_service::<dyn SessionStore>(as_store(Arc::clone(&store)))
+                .expect("session store service");
+        })
+        .await;
+        let base = harness.create_session().await;
+
+        let hold = Gate::new();
+        store.hold_creates_until(hold.clone());
+        let entered = store.create_entered();
+        let controller = Arc::clone(&harness.controller);
+        let mut create = tokio::spawn(async move {
+            controller
+                .create_session(
+                    Some("in-flight-created".to_string()),
+                    Vec::new(),
+                    BTreeMap::new(),
+                )
+                .await
+        });
+        entered.wait().await;
+
+        let extension = Arc::clone(&harness.extension);
+        let root = harness.root.clone();
+        let mut drain = tokio::spawn(async move {
+            extension
+                .quiesce(&root, QuiescePhase::DrainObservers)
+                .await
+        });
+        assert!(
+            !drain.is_finished(),
+            "DrainObservers completed while an admitted lifecycle call was still in flight"
+        );
+
+        hold.open();
+        let created = create
+            .await
+            .expect("create task join")
+            .expect("in-flight create settles");
+        drain
+            .await
+            .expect("drain task join")
+            .expect("drain observers");
+
+        assert!(matches!(
+            harness
+                .controller
+                .create_session(None, Vec::new(), BTreeMap::new())
+                .await
+                .expect_err("create after the final seal"),
+            CoreError::Cancelled
+        ));
+
+        let participant = harness.checkpoint_participant();
+        let payload = participant.capture(&harness.root).await.expect("capture");
+        let value: serde_json::Value = serde_json::from_slice(&payload).expect("payload json");
+        let mut live_ids: Vec<String> = value["sessions"]
+            .as_array()
+            .expect("live sessions")
+            .iter()
+            .map(|entry| entry["session_id"].as_str().expect("session id").to_string())
+            .collect();
+        live_ids.sort();
+        let mut expected = vec![base.session_id.0.clone(), created.session_id.0.clone()];
+        expected.sort();
+        assert_eq!(
+            live_ids, expected,
+            "the admitted lifecycle call settled before capture"
+        );
+        assert_eq!(store.active_lease_count(), 0);
+        harness.stop().await;
+    })
+    .await;
+}
+
+/// `AGT-API-08`/`AGT-ACC-10`: `DrainProducers` keeps controller admission open; a create call
+/// admitted while the phase is already waiting is included in the settle wait, and its session is
+/// captured by the later `DrainObservers`.
+#[tokio::test]
+async fn drain_producers_waits_for_a_controller_call_admitted_during_the_phase() {
+    within(async {
+        let entered = Gate::new();
+        let release = Gate::new();
+        let responder: Respond = {
+            let entered = entered.clone();
+            let release = release.clone();
+            Arc::new(move |_scope, _request, _index| {
+                let entered = entered.clone();
+                let release = release.clone();
+                Box::pin(async move {
+                    entered.open();
+                    release.wait().await;
+                    Ok(text_response("active-done"))
+                })
+            })
+        };
+        let provider = FakeProvider::new("fake", responder);
+        let store = MemoryStore::new();
+        let config = AgentRuntimeConfig {
+            default_provider: "fake".to_string(),
+            default_model: "m".to_string(),
+            mailbox_capacity: 2,
+            ..AgentRuntimeConfig::default()
+        };
+        let harness = common::Harness::start(&config, |root, providers, _tools| {
+            providers
+                .register(as_provider(Arc::clone(&provider)))
+                .expect("provider registration");
+            root.register_service::<dyn SessionStore>(as_store(Arc::clone(&store)))
+                .expect("session store service");
+        })
+        .await;
+
+        let session = harness.create_session().await;
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        submit(&harness.root, &session.session_id, "active", "active-input").await;
+        entered.wait().await;
+        harness.quiesce(QuiescePhase::StopIngress).await;
+
+        let extension = Arc::clone(&harness.extension);
+        let root = harness.root.clone();
+        let mut drain = tokio::spawn(async move {
+            extension
+                .quiesce(&root, QuiescePhase::DrainProducers)
+                .await
+        });
+        assert!(
+            !drain.is_finished(),
+            "DrainProducers completed while an admitted turn was still running"
+        );
+
+        let hold = Gate::new();
+        store.hold_creates_until(hold.clone());
+        let create_entered = store.create_entered();
+        let controller = Arc::clone(&harness.controller);
+        let mut create = tokio::spawn(async move {
+            controller
+                .create_session(
+                    Some("during-drain".to_string()),
+                    Vec::new(),
+                    BTreeMap::new(),
+                )
+                .await
+        });
+        create_entered.wait().await;
+
+        release.open();
+        let active =
+            common::Harness::next_completion(&mut completed, &TurnId::new("active")).await;
+        assert_eq!(active.status, TurnCompletionStatus::Completed);
+        assert!(
+            !drain.is_finished(),
+            "DrainProducers completed while the admitted controller call was still in flight"
+        );
+
+        hold.open();
+        let created = create
+            .await
+            .expect("create task join")
+            .expect("controller call admitted during DrainProducers settles");
+        drain
+            .await
+            .expect("drain task join")
+            .expect("drain producers");
+        assert_eq!(store.active_lease_count(), 0);
+
+        harness.quiesce(QuiescePhase::DrainObservers).await;
+        for error in [
+            harness
+                .controller
+                .create_session(None, Vec::new(), BTreeMap::new())
+                .await
+                .expect_err("create after the final seal"),
+            harness
+                .controller
+                .attach_session(&SessionId::new("missing"))
+                .await
+                .expect_err("attach after the final seal"),
+            harness
+                .controller
+                .close_session(&SessionId::new("missing"), "sealed".to_string())
+                .await
+                .expect_err("close after the final seal"),
+            harness
+                .controller
+                .cancel_turn(&SessionId::new("missing"), None)
+                .await
+                .expect_err("cancel after the final seal"),
+        ] {
+            assert!(matches!(error, CoreError::Cancelled), "{error:?}");
+        }
+
+        let participant = harness.checkpoint_participant();
+        let payload = participant.capture(&harness.root).await.expect("capture");
+        let value: serde_json::Value = serde_json::from_slice(&payload).expect("payload json");
+        let mut live_ids: Vec<String> = value["sessions"]
+            .as_array()
+            .expect("live sessions")
+            .iter()
+            .map(|entry| entry["session_id"].as_str().expect("session id").to_string())
+            .collect();
+        live_ids.sort();
+        let mut expected = vec![session.session_id.0.clone(), created.session_id.0.clone()];
+        expected.sort();
+        assert_eq!(
+            live_ids, expected,
+            "the controller call admitted during DrainProducers is captured"
+        );
+        harness.stop().await;
+    })
+    .await;
+}

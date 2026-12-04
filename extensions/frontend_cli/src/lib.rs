@@ -1,0 +1,401 @@
+//! `rcode-frontend-cli`: interactive multi-session terminal frontend (`rcode-frontend-cli`).
+//!
+//! Provides the line-oriented CLI by default and an opt-in full-screen TUI behind
+//! `feature = "tui"`. It communicates exclusively through `rcode-core` primitives and
+//! `rcode-protocol` contracts (`CLI-EXC-01`, `CLI-EXC-02`) and never touches LLM providers,
+//! tool execution, or sibling implementation crates.
+//!
+//! Spec: CLI-API-01..05, CLI-ACC-01..12, CLI-EXC-01..05
+
+#![forbid(unsafe_code)]
+
+mod bus;
+mod checkpoint;
+mod commands;
+mod config;
+mod history;
+mod io;
+#[cfg(feature = "tui")]
+mod keys;
+mod plain;
+mod runtime;
+mod state;
+mod surface;
+#[cfg(feature = "tui")]
+mod tui;
+
+pub use config::CliConfig;
+#[cfg(feature = "tui")]
+pub use config::TuiKeybindings;
+pub use io::CliIo;
+
+use crate::bus::EventStreams;
+use crate::checkpoint::{DrainControl, HistoryCheckpointParticipant};
+use crate::config::CONFIG_NAMESPACE;
+use crate::plain::PlainSurface;
+use crate::runtime::Ui;
+use crate::state::{lock, CliState};
+use crate::surface::Surface;
+use async_trait::async_trait;
+use rcode_core::{
+    BoxFuture, CheckpointParticipation, ConfigValidationPayload, CoreError, CoreResult, Extension,
+    HookOutcome, InterruptSignalPayload, QuiescePhase, Scope, StateKey, HOOK_CONFIG_VALIDATE,
+    HOOK_SIGNAL_INTERRUPT,
+};
+use rcode_protocol::SessionController;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+/// Canonical extension name and configuration/document namespace (`CLI-API-01`).
+pub(crate) const EXTENSION_NAME: &str = "frontend_cli";
+/// Event source attributed to frontend submissions.
+pub(crate) const FRONTEND_SOURCE: &str = EXTENSION_NAME;
+
+/// Root-scoped handle used by the signal hook to reach the live focus/turn state.
+///
+/// The key is private to this crate; `StateKey` keeps it type-safe without adding a public
+/// contract (`CTR-API-01`).
+const INTERRUPT_STATE: StateKey<Arc<Mutex<CliState>>> =
+    StateKey::new("frontend_cli.internal.ui_state");
+
+/// Interactive CLI/TUI frontend extension (`CLI-API-01`).
+///
+/// Spec: CLI-API-01
+pub struct FrontendCliExtension {
+    state: Arc<Mutex<CliState>>,
+    participant: Arc<HistoryCheckpointParticipant>,
+    control: Arc<DrainControl>,
+    io: Mutex<Option<CliIo>>,
+    events: Mutex<Option<EventStreams>>,
+    initialized: AtomicBool,
+}
+
+impl FrontendCliExtension {
+    /// Creates an extension that opens process stdin/stdout in `run` (`CLI-API-01`).
+    pub fn new() -> Self {
+        let state = Arc::new(Mutex::new(CliState::default()));
+        let participant = Arc::new(HistoryCheckpointParticipant::new(Arc::clone(&state)));
+        Self {
+            state,
+            participant,
+            control: Arc::new(DrainControl::new()),
+            io: Mutex::new(None),
+            events: Mutex::new(None),
+            initialized: AtomicBool::new(false),
+        }
+    }
+
+    /// Creates an extension over injected terminal streams instead of process stdio.
+    ///
+    /// Production presets use [`create_extension`]; embeddings and tests use this to keep
+    /// isolation (`CLI-ACC-01`, `CTR-INV-07`).
+    pub fn with_io(io: CliIo) -> Self {
+        let extension = Self::new();
+        *lock(&extension.io) = Some(io);
+        extension
+    }
+}
+
+impl Default for FrontendCliExtension {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Static factory consumed by `rcode-build` discovery (`BLD-API-01`, `CLI-API-01`).
+pub fn create_extension() -> CoreResult<Arc<dyn Extension>> {
+    Ok(Arc::new(FrontendCliExtension::new()))
+}
+
+// Spec: CLI-API-01
+#[async_trait]
+impl Extension for FrontendCliExtension {
+    fn name(&self) -> &str {
+        EXTENSION_NAME
+    }
+
+    fn depends_on(&self) -> &[&str] {
+        &[]
+    }
+
+    fn after(&self) -> &[&str] {
+        &["config_loader", "agent_runtime"]
+    }
+
+    // Spec: CLI-API-05, CORE-API-09
+    fn checkpoint_participation(&self) -> CheckpointParticipation {
+        let participant: Arc<dyn rcode_core::CheckpointParticipant> = self.participant.clone();
+        CheckpointParticipation::Participant(participant)
+    }
+
+    // Spec: CLI-API-05
+    async fn quiesce(&self, _scope: &Scope, phase: QuiescePhase) -> CoreResult<()> {
+        match phase {
+            QuiescePhase::StopIngress => self.control.stop_ingress(),
+            QuiescePhase::DrainProducers => self.control.drain_producers().await,
+            QuiescePhase::DrainObservers => self.control.drain_observers(),
+        }
+        Ok(())
+    }
+
+    // Spec: CLI-API-01, CLI-API-02, CORE-API-08
+    async fn init(&self, scope: &Scope) -> CoreResult<()> {
+        if self.initialized.swap(true, Ordering::SeqCst) {
+            return Err(CoreError::External {
+                extension: EXTENSION_NAME.to_string(),
+                message: "frontend_cli extension initialized more than once".to_string(),
+            });
+        }
+
+        let config = load_config(scope)?;
+        lock(&self.state).config = config;
+
+        scope.hooks().register(&HOOK_CONFIG_VALIDATE, 0, validate_config_hook)?;
+        scope.hooks().register(&HOOK_SIGNAL_INTERRUPT, 0, interrupt_hook)?;
+        scope.set_local(&INTERRUPT_STATE, Arc::clone(&self.state));
+        *lock(&self.events) = Some(EventStreams::subscribe(scope)?);
+        Ok(())
+    }
+
+    // Spec: CLI-API-01
+    async fn run(&self, scope: Scope) -> CoreResult<()> {
+        let events = lock(&self.events).take().ok_or_else(|| CoreError::External {
+            extension: EXTENSION_NAME.to_string(),
+            message: "run() called before successful init()".to_string(),
+        })?;
+        let injected = lock(&self.io).take();
+        let selected = plan_surface(injected.is_some(), stdio_terminal_available);
+        let surface: Box<dyn Surface> = match (selected, injected) {
+            // Injected streams are always deterministic plain surfaces; they never probe or
+            // touch process stdin/stdout, including in TUI builds (`CLI-ACC-07`).
+            (_, Some(io)) => Box::new(PlainSurface::new(io.input, io.output)),
+            #[cfg(feature = "tui")]
+            (SurfacePlan::Tui, None) => {
+                let config = lock(&self.state).config.clone();
+                Box::new(tui::TuiSurface::start(&config)?)
+            }
+            _ => Box::new(PlainSurface::from_stdio()?),
+        };
+        Ui::new(
+            scope,
+            Arc::clone(&self.state),
+            Arc::clone(&self.control),
+            surface,
+            events,
+        )
+        .run()
+        .await
+    }
+
+    // Spec: CLI-API-01, CLI-API-04, CLI-ACC-03
+    async fn shutdown(&self, _scope: &Scope) -> CoreResult<()> {
+        // Persistence is disabled when no sink is active, including after a startup or switch
+        // failure. Never consult the configured path here: that would retry implicitly.
+        let state = lock(&self.state);
+        let Some(path) = state.history_path.as_ref() else {
+            return Ok(());
+        };
+        if let Err(error) = state.history.save(path) {
+            tracing::warn!(
+                path = %path.display(),
+                %error,
+                "failed to persist CLI input history"
+            );
+        }
+        Ok(())
+    }
+}
+
+fn load_config(scope: &Scope) -> CoreResult<CliConfig> {
+    let config = scope
+        .config()
+        .section::<CliConfig>(CONFIG_NAMESPACE)
+        .map_err(|_| {
+            CoreError::Config(format!("invalid '{CONFIG_NAMESPACE}' configuration section"))
+        })?
+        .unwrap_or_default();
+    config.validate().map_err(CoreError::Config)?;
+    Ok(config)
+}
+
+/// Surface selected for this run (`CLI-ACC-07`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SurfacePlan {
+    /// Injected `CliIo`; always line-oriented and never a process terminal probe.
+    InjectedPlain,
+    /// Process stdio fallback; no raw mode.
+    PlainStdio,
+    /// Opt-in TUI over real terminal stdio.
+    #[cfg(feature = "tui")]
+    Tui,
+}
+
+/// Chooses a surface without touching process stdio; the probe runs only for non-injected
+/// stdio, so tests can cover terminal/non-terminal cases deterministically (`CLI-ACC-07`,
+/// `CTR-INV-07`).
+fn plan_surface<F>(injected: bool, terminal_available: F) -> SurfacePlan
+where
+    F: FnOnce() -> bool,
+{
+    if injected {
+        SurfacePlan::InjectedPlain
+    } else {
+        plan_stdio_surface(terminal_available)
+    }
+}
+
+#[cfg(feature = "tui")]
+fn plan_stdio_surface<F>(terminal_available: F) -> SurfacePlan
+where
+    F: FnOnce() -> bool,
+{
+    if terminal_available() {
+        SurfacePlan::Tui
+    } else {
+        SurfacePlan::PlainStdio
+    }
+}
+
+#[cfg(not(feature = "tui"))]
+fn plan_stdio_surface<F>(_terminal_available: F) -> SurfacePlan
+where
+    F: FnOnce() -> bool,
+{
+    SurfacePlan::PlainStdio
+}
+
+#[cfg(feature = "tui")]
+fn stdio_terminal_available() -> bool {
+    tui::terminal_available()
+}
+
+#[cfg(not(feature = "tui"))]
+fn stdio_terminal_available() -> bool {
+    false
+}
+
+/// `config.validate` validator for the `"frontend_cli"` namespace (`CLI-API-02`).
+fn validate_config_hook<'a>(
+    _scope: &'a Scope,
+    payload: &'a mut ConfigValidationPayload,
+) -> BoxFuture<'a, CoreResult<HookOutcome>> {
+    Box::pin(async move {
+        match payload.candidate.section::<CliConfig>(CONFIG_NAMESPACE) {
+            Ok(None) => Ok(HookOutcome::Continue),
+            Ok(Some(config)) => match config.validate() {
+                Ok(()) => Ok(HookOutcome::Continue),
+                Err(reason) => {
+                    payload.rejection_reason = Some(reason);
+                    Ok(HookOutcome::ShortCircuit)
+                }
+            },
+            Err(_) => {
+                // Validation reasons flow into config.reload.failed and reload notices;
+                // never echo serde details, which can contain raw configuration values.
+                payload.rejection_reason =
+                    Some(format!("invalid '{CONFIG_NAMESPACE}' configuration section"));
+                Ok(HookOutcome::ShortCircuit)
+            }
+        }
+    })
+}
+
+/// Cooperative two-tier `Ctrl+C` handler (`CORE-API-08`, `CLI-ACC-01`).
+///
+/// Cancels the focused session's in-flight turn (with the exact `TurnId` when this frontend
+/// submitted it, otherwise the session's active turn) and short-circuits root shutdown; at an
+/// idle prompt it yields so the preset's central signal handler shuts the process down
+/// gracefully.
+fn interrupt_hook<'a>(
+    scope: &'a Scope,
+    payload: &'a mut InterruptSignalPayload,
+) -> BoxFuture<'a, CoreResult<HookOutcome>> {
+    Box::pin(async move {
+        let state = match scope.get_inherited(&INTERRUPT_STATE) {
+            Ok(Some(state)) => state,
+            Ok(None) => return Ok(HookOutcome::Continue),
+            Err(error) => {
+                tracing::warn!(%error, "frontend_cli interrupt state unavailable");
+                return Ok(HookOutcome::Continue);
+            }
+        };
+        let active = {
+            let state = lock(&state);
+            match state.focused_turn() {
+                Some((session_id, turn_id)) => {
+                    Some((session_id.clone(), Some(turn_id.clone())))
+                }
+                None => match state.focused.as_ref() {
+                    Some(session_id) if state.busy.contains(session_id) => {
+                        Some((session_id.clone(), None))
+                    }
+                    _ => None,
+                },
+            }
+        };
+        let Some((session_id, turn_id)) = active else {
+            return Ok(HookOutcome::Continue);
+        };
+        let Some(controller) = scope.service::<dyn SessionController>() else {
+            tracing::warn!(
+                session = %session_id.0,
+                "frontend_cli cannot cancel the active turn: SessionController service missing"
+            );
+            return Ok(HookOutcome::Continue);
+        };
+        match controller
+            .cancel_turn(&session_id, turn_id.as_ref())
+            .await
+        {
+            Ok(true) => {
+                payload.handled_by = Some(EXTENSION_NAME.to_string());
+                Ok(HookOutcome::ShortCircuit)
+            }
+            Ok(false) => Ok(HookOutcome::Continue),
+            Err(error) => {
+                tracing::warn!(
+                    session = %session_id.0,
+                    %error,
+                    "frontend_cli failed to cancel the active turn"
+                );
+                Ok(HookOutcome::Continue)
+            }
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn injected_streams_use_plain_without_probing_process_stdio() {
+        assert_eq!(
+            plan_surface(true, || panic!("injected IO must not probe a terminal")),
+            SurfacePlan::InjectedPlain
+        );
+    }
+
+    #[test]
+    fn non_terminal_stdio_uses_the_plain_fallback() {
+        assert_eq!(
+            plan_surface(false, || false),
+            SurfacePlan::PlainStdio
+        );
+    }
+
+    #[cfg(feature = "tui")]
+    #[test]
+    fn terminal_stdio_selects_tui_when_compiled() {
+        assert_eq!(plan_surface(false, || true), SurfacePlan::Tui);
+    }
+
+    #[cfg(not(feature = "tui"))]
+    #[test]
+    fn terminal_stdio_without_the_tui_feature_uses_plain() {
+        assert_eq!(
+            plan_surface(false, || true),
+            SurfacePlan::PlainStdio
+        );
+    }
+}

@@ -1,8 +1,11 @@
 # Session Store Tasks (`rcode-session-store`)
 
-- [ ] Crate scaffolding at `extensions/session_store/Cargo.toml` (with `[package.metadata.rcode]`) and `src/lib.rs` (`STR-API-01`, `STR-EXC-01..04`)
-- [ ] `SessionStoreConfig` and `HOOK_CONFIG_VALIDATE` / `TOPIC_CONFIG_RELOADED` hot-reload handling (`STR-API-02`)
-- [ ] Safe ID path sanitizer (`[A-Za-z0-9._-]`) rejecting traversal (`STR-API-03`, `STR-EXC-03`)
-- [ ] In-memory `SessionStore` backend with per-context isolation and `fork_messages` (`STR-API-01`, `STR-API-03`)
-- [ ] Pure-Rust JSONL `SessionStore` backend with per-`(SessionId, AgentId)` locking, lossless `SessionMeta` (`metadata`/`extra`) and `DialogMessage::extra` round-trip, and flush on shutdown (`STR-API-02`, `STR-API-03`)
-- [ ] Unit and concurrency tests covering `STR-ACC-01..04`
+- [x] Crate scaffolding at `extensions/session_store/Cargo.toml` (with `[package.metadata.rcode]`) and `src/lib.rs` (`STR-API-01`, `STR-EXC-01..04`)
+- [x] `SessionStoreConfig` (required `"session_store"` section with required `backend`/`fsync_on_append` fields, and JSONL `data_dir` default `~/.rcode/sessions/{id}/data/` via an injectable home reader) and `HOOK_CONFIG_VALIDATE` / `TOPIC_CONFIG_RELOADED` hot-reload handling (`STR-API-02`)
+- [x] Safe ID path sanitizer (`[A-Za-z0-9._-]`) rejecting traversal (`STR-API-03`, `STR-EXC-03`)
+- [x] In-memory `SessionStore` backend with per-context isolation, duplicate-create rejection without overwrite, delete-missing no-op, `CoreError::External` for other missing-session operations, empty history/snapshot for missing agents, and `fork_messages` (`STR-API-01`, `STR-API-03`)
+- [x] Pure-Rust JSONL `SessionStore` backend with per-`(SessionId, AgentId)` locking, lossless `SessionMeta` (`metadata`/`extra`) and `DialogMessage::extra` round-trip, append-only message writes with atomic retention compaction, malformed trailing-record errors that leave files intact, and flush on shutdown (`STR-API-02`, `STR-API-03`)
+- [x] Unit and concurrency tests covering `STR-ACC-01..04`, including required-section validation, home-injected JSONL default resolution, missing-session/missing-agent semantics, and corrupt trailing-record preservation
+- [x] `Memory` checkpoint participant with structural participation, complete process-local session/agent/message capture, active-handle `SessionMeta` cross-check, full-state restore without config pruning, and schema/backend/payload validation (`STR-API-06`, `STR-ACC-12`)
+- [x] Store-local JSONL checkpoint participant with controller-only live-set capture, exact `meta.json`/`agents/*.jsonl` byte-length and SHA-256 fingerprints, read-only sorted-lease preflight, ABA/drift fail-closed behavior, and no-overwrite apply with accepted post-preflight drift (`STR-ACC-13`, `STR-ACC-14`, `STR-ACC-15`)
+- [x] Cross-process JSONL checkpoint capture under a selected session leased by a real second process, and real `AgentRuntime` cross-participant composition/chatbot restore ordering (real `AgentRuntime` + JSONL composition & chatbot `FileCheckpointBackend` provenance verified by `presets/chatbot/tests/agent_jsonl_roundtrip.rs` and `cli_provenance.rs`; note cross-process JSONL checkpoint capture remains tested per-component via `session_store` lock tests)

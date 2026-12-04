@@ -1,0 +1,957 @@
+//! Real-protocol OpenAI adapter tests against an ephemeral loopback HTTP/SSE server.
+//!
+//! Spec: LLM-ACC-01, LLM-ACC-02, LLM-ACC-03
+
+#![cfg(any(feature = "openai", feature = "openai-compat"))]
+
+mod common;
+
+use common::{MapEnv, MockServer, Reply};
+use futures_util::StreamExt;
+use rcode_core::{ConfigDocument, CoreError, Scope};
+use rcode_llm_providers::{
+    ApiKeySource, OpenAiProvider, ProviderSettings,
+};
+use rcode_protocol::{
+    DialogMessage, FinishReason, LlmProvider, LlmRequest, LlmStreamEvent, ParamType, ParameterSpec,
+    Role, ToolCallRequest, ToolCallResult, ToolDefinition,
+};
+use secrecy::SecretString;
+use serde_json::{json, Map, Value};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+fn frame(value: Value) -> String {
+    format!("data: {value}\n\n")
+}
+
+fn settings(base_url: &str) -> ProviderSettings {
+    ProviderSettings {
+        base_url: base_url.to_string(),
+        api_key: Some(ApiKeySource::Env("MOCK_OPENAI_KEY".to_string())),
+        default_timeout_ms: None,
+        default_max_retries: None,
+        extra_headers: HashMap::from([("x-test-header".to_string(), "configured".to_string())]),
+    }
+}
+
+fn provider(server: &MockServer, env: &Arc<MapEnv>) -> OpenAiProvider {
+    OpenAiProvider::new(
+        "openai",
+        settings(&format!("{}/v1", server.base_url())),
+        env.clone(),
+    )
+    .expect("build OpenAI provider")
+}
+
+fn tools() -> Vec<ToolDefinition> {
+    vec![
+        ToolDefinition {
+            name: "fs_read".to_string(),
+            description: "Read a file from disk".to_string(),
+            parameters: vec![
+                ParameterSpec {
+                    name: "path".to_string(),
+                    description: "File path".to_string(),
+                    param_type: ParamType::String,
+                    required: true,
+                    default: None,
+                },
+                ParameterSpec {
+                    name: "limit".to_string(),
+                    description: "Maximum lines".to_string(),
+                    param_type: ParamType::Integer,
+                    required: false,
+                    default: Some(json!(10)),
+                },
+            ],
+            raw_json_schema: None,
+        },
+        ToolDefinition {
+            name: "nested_tool".to_string(),
+            description: "Complex nested schema".to_string(),
+            parameters: Vec::new(),
+            raw_json_schema: Some(json!({
+                "type": "object",
+                "properties": {
+                    "nested": {
+                        "type": "object",
+                        "properties": { "x": { "type": "integer" } },
+                    }
+                },
+                "required": ["nested"],
+            })),
+        },
+    ]
+}
+
+fn history() -> Vec<DialogMessage> {
+    vec![
+        DialogMessage::user("read the file", 1),
+        DialogMessage::assistant(
+            "",
+            vec![ToolCallRequest {
+                id: "call_prev".to_string(),
+                name: "fs_read".to_string(),
+                arguments: Map::from_iter([("path".to_string(), json!("prior.txt"))]),
+            }],
+            2,
+        ),
+        DialogMessage::tool_result(
+            &ToolCallResult {
+                call_id: "call_prev".to_string(),
+                name: "fs_read".to_string(),
+                output: "prior contents".to_string(),
+                is_error: false,
+                truncated: false,
+            },
+            3,
+        ),
+    ]
+}
+
+fn request(max_retries: u32) -> LlmRequest {
+    LlmRequest {
+        provider: "openai".to_string(),
+        model: "gpt-test".to_string(),
+        system_prompt: Some("You are rcode.".to_string()),
+        messages: history(),
+        tools: tools(),
+        temperature: Some(0.2),
+        max_tokens: Some(64),
+        timeout_ms: Some(5_000),
+        max_retries: Some(max_retries),
+        extra: Map::new(),
+    }
+}
+
+fn env() -> Arc<MapEnv> {
+    Arc::new(MapEnv::new(&[("MOCK_OPENAI_KEY", "sk-loopback")]))
+}
+
+fn assert_null_arguments_error(error: CoreError) {
+    match error {
+        CoreError::External { message, .. } => {
+            assert!(message.contains("non-object"), "unexpected message: {message}");
+            assert!(message.contains("null"), "unexpected message: {message}");
+        }
+        other => panic!("expected CoreError::External, got {other:?}"),
+    }
+}
+
+fn assert_id_error(error: CoreError) {
+    match error {
+        CoreError::External { message, .. } => {
+            assert!(message.contains("id"), "unexpected message: {message}");
+        }
+        other => panic!("expected CoreError::External, got {other:?}"),
+    }
+}
+
+fn assert_arguments_error(error: CoreError) {
+    match error {
+        CoreError::External { message, .. } => {
+            assert!(
+                message.contains("arguments") || message.contains("non-object"),
+                "unexpected message: {message}"
+            );
+        }
+        other => panic!("expected CoreError::External, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn streams_text_then_completed_with_tool_calls_and_usage() {
+    let first_arguments = "{\"path\":\"".to_string();
+    let second_arguments = "a.txt\"}".to_string();
+    let frames = vec![
+        frame(json!({"choices": [{"index": 0, "delta": {"content": "Hel"}}]})),
+        frame(json!({"choices": [{"index": 0, "delta": {"content": "lo"}}]})),
+        frame(json!({
+            "id": "chatcmpl-1",
+            "model": "gpt-test",
+            "choices": [{
+                "index": 0,
+                "delta": {"tool_calls": [{
+                    "index": 0,
+                    "id": "call_abc",
+                    "function": {"name": "fs_read", "arguments": first_arguments},
+                }]},
+            }],
+        })),
+        frame(json!({
+            "choices": [{
+                "index": 0,
+                "delta": {"tool_calls": [{
+                    "index": 0,
+                    "function": {"arguments": second_arguments},
+                }]},
+                "finish_reason": "tool_calls",
+            }],
+        })),
+        frame(json!({
+            "choices": [],
+            "usage": {"prompt_tokens": 12, "completion_tokens": 7},
+        })),
+        "data: [DONE]\n\n".to_string(),
+    ];
+    let server = MockServer::start(vec![Reply::sse(frames)]).await;
+    let env = env();
+    let provider = provider(&server, &env);
+    let scope = Scope::new_root(ConfigDocument::new());
+
+    let mut stream = provider
+        .stream(&scope, &request(0))
+        .await
+        .expect("start OpenAI stream");
+    let mut events = Vec::new();
+    while let Some(event) = stream.next().await {
+        events.push(event.expect("stream event"));
+    }
+    assert_eq!(events.len(), 3);
+    assert_eq!(events[0], LlmStreamEvent::TextDelta("Hel".to_string()));
+    assert_eq!(events[1], LlmStreamEvent::TextDelta("lo".to_string()));
+    let LlmStreamEvent::Completed(response) = &events[2] else {
+        panic!("expected terminal Completed event, got {:?}", events[2]);
+    };
+    assert_eq!(response.message.role, Role::Assistant);
+    assert_eq!(response.message.content, "Hello");
+    assert_eq!(response.message.tool_calls.len(), 1);
+    let call = &response.message.tool_calls[0];
+    assert_eq!(call.id, "call_abc");
+    assert_eq!(call.name, "fs_read");
+    assert_eq!(call.arguments["path"], json!("a.txt"));
+    assert_eq!(response.finish_reason, FinishReason::ToolCalls);
+    assert_eq!(response.usage.input_tokens, 12);
+    assert_eq!(response.usage.output_tokens, 7);
+    assert_eq!(response.extra["id"], json!("chatcmpl-1"));
+    assert_eq!(response.extra["model"], json!("gpt-test"));
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1);
+    let recorded = &requests[0];
+    assert_eq!(recorded.method, "POST");
+    assert_eq!(recorded.path, "/v1/chat/completions");
+    assert_eq!(recorded.header("authorization"), Some("Bearer sk-loopback"));
+    assert_eq!(recorded.header("x-test-header"), Some("configured"));
+    let body = recorded.json();
+    assert_eq!(body["model"], json!("gpt-test"));
+    assert_eq!(body["stream"], json!(true));
+    assert_eq!(body["stream_options"]["include_usage"], json!(true));
+    assert_eq!(body["messages"][0]["role"], json!("system"));
+    assert_eq!(body["messages"][0]["content"], json!("You are rcode."));
+    assert_eq!(body["messages"][1]["role"], json!("user"));
+    assert_eq!(body["messages"][2]["role"], json!("assistant"));
+    let serialized_arguments = body["messages"][2]["tool_calls"][0]["function"]["arguments"]
+        .as_str()
+        .expect("assistant tool arguments are a JSON-encoded string");
+    assert_eq!(
+        serde_json::from_str::<Value>(serialized_arguments).expect("valid tool arguments JSON"),
+        json!({"path": "prior.txt"})
+    );
+    assert_eq!(body["messages"][3]["role"], json!("tool"));
+    assert_eq!(body["messages"][3]["tool_call_id"], json!("call_prev"));
+
+    let tools = body["tools"].as_array().expect("tools array");
+    assert_eq!(tools.len(), 2);
+    assert_eq!(tools[0]["type"], json!("function"));
+    assert_eq!(tools[0]["function"]["name"], json!("fs_read"));
+    assert_eq!(
+        tools[0]["function"]["parameters"]["properties"]["path"]["type"],
+        json!("string")
+    );
+    assert_eq!(
+        tools[0]["function"]["parameters"]["properties"]["limit"]["default"],
+        json!(10)
+    );
+    assert_eq!(
+        tools[0]["function"]["parameters"]["required"],
+        json!(["path"])
+    );
+    assert_eq!(
+        tools[1]["function"]["parameters"],
+        json!({
+            "type": "object",
+            "properties": {
+                "nested": {
+                    "type": "object",
+                    "properties": { "x": { "type": "integer" } },
+                }
+            },
+            "required": ["nested"],
+        })
+    );
+}
+
+#[tokio::test]
+async fn complete_parses_non_streaming_tool_calls() {
+    let server = MockServer::start(vec![Reply::json(json!({
+        "id": "chatcmpl-2",
+        "model": "gpt-test",
+        "choices": [{
+            "message": {
+                "role": "assistant",
+                "content": "complete answer",
+                "tool_calls": [{
+                    "id": "call_done",
+                    "type": "function",
+                    "function": {
+                        "name": "fs_read",
+                        "arguments": "{\"path\":\"done.txt\"}",
+                    },
+                }],
+            },
+            "finish_reason": "tool_calls",
+        }],
+        "usage": {"prompt_tokens": 5, "completion_tokens": 6},
+    }))])
+    .await;
+    let env = env();
+    let provider = provider(&server, &env);
+    let scope = Scope::new_root(ConfigDocument::new());
+
+    let response = provider
+        .complete(&scope, &request(0))
+        .await
+        .expect("complete OpenAI request");
+    assert_eq!(response.message.content, "complete answer");
+    assert_eq!(response.finish_reason, FinishReason::ToolCalls);
+    assert_eq!(response.message.tool_calls[0].id, "call_done");
+    assert_eq!(
+        response.message.tool_calls[0].arguments["path"],
+        json!("done.txt")
+    );
+    assert_eq!(response.usage.input_tokens, 5);
+    assert_eq!(response.usage.output_tokens, 6);
+
+    let body = server.requests()[0].json();
+    assert_eq!(body["stream"], json!(false));
+    assert!(body.get("stream_options").is_none());
+}
+
+#[tokio::test]
+async fn transient_failures_retry_until_success() {
+    let server = MockServer::start(vec![
+        Reply::status(408),
+        Reply::status(429),
+        Reply::sse(vec![
+            frame(json!({"choices": [{"index": 0, "delta": {"content": "ok"}, "finish_reason": "stop"}]})),
+            "data: [DONE]\n\n".to_string(),
+        ]),
+    ])
+    .await;
+    let env = env();
+    let provider = provider(&server, &env);
+    let scope = Scope::new_root(ConfigDocument::new());
+
+    let mut stream = provider
+        .stream(&scope, &request(2))
+        .await
+        .expect("retrying stream succeeds");
+    let mut text = String::new();
+    while let Some(event) = stream.next().await {
+        match event.expect("stream event") {
+            LlmStreamEvent::TextDelta(delta) => text.push_str(&delta),
+            LlmStreamEvent::Completed(response) => {
+                assert_eq!(response.finish_reason, FinishReason::Stop);
+            }
+        }
+    }
+    assert_eq!(text, "ok");
+    assert_eq!(server.request_count(), 3);
+}
+
+#[tokio::test]
+async fn unauthorized_failure_is_not_retried() {
+    let server = MockServer::start(vec![Reply::status(401)]).await;
+    let env = env();
+    let provider = provider(&server, &env);
+    let scope = Scope::new_root(ConfigDocument::new());
+
+    let error = match provider.stream(&scope, &request(5)).await {
+        Ok(_) => panic!("401 must fail immediately"),
+        Err(error) => error,
+    };
+    match error {
+        CoreError::External { message, .. } => assert!(message.contains("401")),
+        other => panic!("expected CoreError::External, got {other:?}"),
+    }
+    assert_eq!(server.request_count(), 1);
+}
+
+#[tokio::test]
+async fn cancellation_aborts_an_in_flight_stream() {
+    let (gate_tx, gate_rx) = tokio::sync::oneshot::channel();
+    let head = vec![frame(json!({
+        "choices": [{"index": 0, "delta": {"content": "first"}}]
+    }))];
+    let tail = vec![
+        frame(json!({
+            "choices": [{"index": 0, "delta": {"content": "second"}, "finish_reason": "stop"}]
+        })),
+        "data: [DONE]\n\n".to_string(),
+    ];
+    let server = MockServer::start(vec![Reply::sse_gated(head, gate_rx, tail)]).await;
+    let env = env();
+    let provider = provider(&server, &env);
+    let scope = Scope::new_root(ConfigDocument::new());
+
+    let mut stream = provider
+        .stream(&scope, &request(0))
+        .await
+        .expect("start stream");
+    let first = stream.next().await.expect("first event").expect("delta");
+    assert_eq!(first, LlmStreamEvent::TextDelta("first".to_string()));
+    scope.cancel();
+    let cancelled = stream.next().await.expect("cancellation event").unwrap_err();
+    assert!(matches!(cancelled, CoreError::Cancelled));
+    assert!(stream.next().await.is_none());
+    drop(gate_tx);
+}
+
+#[tokio::test]
+async fn non_object_tool_arguments_are_rejected() {
+    let server = MockServer::start(vec![Reply::sse(vec![
+        frame(json!({"choices": [{"index": 0, "delta": {"content": "hi"}}]})),
+        frame(json!({
+            "choices": [{
+                "index": 0,
+                "delta": {"tool_calls": [{
+                    "index": 0,
+                    "id": "call_bad",
+                    "function": {"name": "fs_read", "arguments": "[1,2]"},
+                }]},
+                "finish_reason": "tool_calls",
+            }],
+        })),
+        "data: [DONE]\n\n".to_string(),
+    ])])
+    .await;
+    let env = env();
+    let provider = provider(&server, &env);
+    let scope = Scope::new_root(ConfigDocument::new());
+
+    let mut stream = provider
+        .stream(&scope, &request(0))
+        .await
+        .expect("start stream");
+    assert_eq!(
+        stream.next().await.expect("delta event").expect("delta"),
+        LlmStreamEvent::TextDelta("hi".to_string())
+    );
+    let error = stream
+        .next()
+        .await
+        .expect("error event")
+        .expect_err("non-object arguments must fail");
+    match error {
+        CoreError::External { message, .. } => assert!(message.contains("non-object")),
+        other => panic!("expected CoreError::External, got {other:?}"),
+    }
+    assert!(stream.next().await.is_none());
+}
+
+#[tokio::test]
+async fn complete_rejects_non_object_tool_arguments() {
+    let server = MockServer::start(vec![Reply::json(json!({
+        "choices": [{
+            "message": {
+                "content": "",
+                "tool_calls": [{
+                    "id": "call_bad",
+                    "function": {"name": "fs_read", "arguments": "\"just-a-string\""},
+                }],
+            },
+            "finish_reason": "tool_calls",
+        }],
+    }))])
+    .await;
+    let env = env();
+    let provider = provider(&server, &env);
+    let scope = Scope::new_root(ConfigDocument::new());
+
+    let error = match provider.complete(&scope, &request(0)).await {
+        Ok(_) => panic!("non-object arguments must fail"),
+        Err(error) => error,
+    };
+    match error {
+        CoreError::External { message, .. } => assert!(message.contains("non-object")),
+        other => panic!("expected CoreError::External, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn complete_distinguishes_explicit_null_from_missing_tool_arguments() {
+    let server = MockServer::start(vec![
+        Reply::json(json!({
+            "choices": [{
+                "message": {
+                    "content": "",
+                    "tool_calls": [{
+                        "id": "call_native_null",
+                        "function": {"name": "fs_read", "arguments": null},
+                    }],
+                },
+                "finish_reason": "tool_calls",
+            }],
+        })),
+        Reply::json(json!({
+            "choices": [{
+                "message": {
+                    "content": "",
+                    "tool_calls": [{
+                        "id": "call_text_null",
+                        "function": {"name": "fs_read", "arguments": "null"},
+                    }],
+                },
+                "finish_reason": "tool_calls",
+            }],
+        })),
+        Reply::json(json!({
+            "choices": [{
+                "message": {
+                    "content": "",
+                    "tool_calls": [{
+                        "id": "call_missing",
+                        "function": {"name": "fs_read"},
+                    }],
+                },
+                "finish_reason": "tool_calls",
+            }],
+        })),
+    ])
+    .await;
+    let env = env();
+    let provider = provider(&server, &env);
+    let scope = Scope::new_root(ConfigDocument::new());
+
+    for label in ["native null", "JSON-text null"] {
+        let error = match provider.complete(&scope, &request(0)).await {
+            Ok(_) => panic!("{label} arguments must fail"),
+            Err(error) => error,
+        };
+        assert_null_arguments_error(error);
+    }
+
+    let response = provider
+        .complete(&scope, &request(0))
+        .await
+        .expect("missing arguments remain valid");
+    assert_eq!(response.message.tool_calls.len(), 1);
+    assert_eq!(response.message.tool_calls[0].id, "call_missing");
+    assert!(response.message.tool_calls[0].arguments.is_empty());
+    assert_eq!(server.request_count(), 3);
+}
+
+#[tokio::test]
+async fn stream_distinguishes_explicit_null_from_missing_tool_arguments() {
+    let server = MockServer::start(vec![
+        Reply::sse(vec![
+            frame(json!({
+                "choices": [{"index": 0, "delta": {"tool_calls": [{
+                    "index": 0,
+                    "id": "call_native_null",
+                    "function": {"name": "fs_read", "arguments": null},
+                }]}}]
+            })),
+            "data: [DONE]\n\n".to_string(),
+        ]),
+        Reply::sse(vec![
+            frame(json!({
+                "choices": [{"index": 0, "delta": {"tool_calls": [{
+                    "index": 0,
+                    "id": "call_text_null",
+                    "function": {"name": "fs_read", "arguments": "null"},
+                }]}}]
+            })),
+            "data: [DONE]\n\n".to_string(),
+        ]),
+        Reply::sse(vec![
+            frame(json!({
+                "choices": [{"index": 0, "delta": {"tool_calls": [{
+                    "index": 0,
+                    "id": "call_missing",
+                    "function": {"name": "fs_read"},
+                }]}}]
+            })),
+            "data: [DONE]\n\n".to_string(),
+        ]),
+    ])
+    .await;
+    let env = env();
+    let provider = provider(&server, &env);
+    let scope = Scope::new_root(ConfigDocument::new());
+
+    for label in ["native null", "JSON-text null"] {
+        let mut stream = provider
+            .stream(&scope, &request(0))
+            .await
+            .expect("start stream");
+        let error = match stream.next().await {
+            Some(Err(error)) => error,
+            Some(Ok(event)) => panic!("expected error for {label}, got {event:?}"),
+            None => panic!("stream ended before {label} error"),
+        };
+        assert_null_arguments_error(error);
+        assert!(stream.next().await.is_none());
+    }
+
+    let mut stream = provider
+        .stream(&scope, &request(0))
+        .await
+        .expect("start stream");
+    let response = match stream.next().await.expect("completed event").expect("valid stream") {
+        LlmStreamEvent::Completed(response) => response,
+        other => panic!("expected Completed event, got {other:?}"),
+    };
+    assert_eq!(response.message.tool_calls.len(), 1);
+    assert_eq!(response.message.tool_calls[0].id, "call_missing");
+    assert!(response.message.tool_calls[0].arguments.is_empty());
+    assert!(stream.next().await.is_none());
+    assert_eq!(server.request_count(), 3);
+}
+
+#[tokio::test]
+async fn completed_tool_calls_require_nonempty_unique_ids() {
+    let server = MockServer::start(vec![
+        Reply::json(json!({
+            "choices": [{
+                "message": {
+                    "content": "",
+                    "tool_calls": [{
+                        "function": {"name": "fs_read", "arguments": "{}"},
+                    }],
+                },
+                "finish_reason": "tool_calls",
+            }],
+        })),
+        Reply::json(json!({
+            "choices": [{
+                "message": {
+                    "content": "",
+                    "tool_calls": [{
+                        "id": "",
+                        "function": {"name": "fs_read", "arguments": "{}"},
+                    }],
+                },
+                "finish_reason": "tool_calls",
+            }],
+        })),
+        Reply::json(json!({
+            "choices": [{
+                "message": {
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "call_dup",
+                            "function": {"name": "fs_read", "arguments": "{}"},
+                        },
+                        {
+                            "id": "call_dup",
+                            "function": {"name": "fs_read", "arguments": "{}"},
+                        },
+                    ],
+                },
+                "finish_reason": "tool_calls",
+            }],
+        })),
+        Reply::sse(vec![
+            frame(json!({
+                "choices": [{"index": 0, "delta": {"tool_calls": [{
+                    "index": 0,
+                    "function": {"name": "fs_read", "arguments": "{}"},
+                }]}}]
+            })),
+            "data: [DONE]\n\n".to_string(),
+        ]),
+        Reply::sse(vec![
+            frame(json!({
+                "choices": [{"index": 0, "delta": {"tool_calls": [{
+                    "index": 0,
+                    "id": "",
+                    "function": {"name": "fs_read", "arguments": "{}"},
+                }]}}]
+            })),
+            "data: [DONE]\n\n".to_string(),
+        ]),
+        Reply::sse(vec![
+            frame(json!({
+                "choices": [{"index": 0, "delta": {"tool_calls": [
+                    {
+                        "index": 0,
+                        "id": "call_dup",
+                        "function": {"name": "fs_read", "arguments": "{}"},
+                    },
+                    {
+                        "index": 1,
+                        "id": "call_dup",
+                        "function": {"name": "fs_read", "arguments": "{}"},
+                    },
+                ]}}]
+            })),
+            "data: [DONE]\n\n".to_string(),
+        ]),
+    ])
+    .await;
+    let env = env();
+    let provider = provider(&server, &env);
+    let scope = Scope::new_root(ConfigDocument::new());
+
+    for label in ["missing complete id", "empty complete id", "duplicate complete id"] {
+        let error = match provider.complete(&scope, &request(0)).await {
+            Ok(_) => panic!("{label} must fail"),
+            Err(error) => error,
+        };
+        assert_id_error(error);
+    }
+
+    for label in ["missing stream id", "empty stream id", "duplicate stream id"] {
+        let mut stream = provider
+            .stream(&scope, &request(0))
+            .await
+            .expect("start stream");
+        let error = match stream.next().await {
+            Some(Err(error)) => error,
+            Some(Ok(event)) => panic!("expected {label} error, got {event:?}"),
+            None => panic!("stream ended before {label} error"),
+        };
+        assert_id_error(error);
+        assert!(stream.next().await.is_none());
+    }
+    assert_eq!(server.request_count(), 6);
+}
+
+#[tokio::test]
+async fn empty_whitespace_and_invalid_tool_arguments_are_handled() {
+    let server = MockServer::start(vec![
+        Reply::json(json!({
+            "choices": [{
+                "message": {
+                    "content": "",
+                    "tool_calls": [{
+                        "id": "call_empty",
+                        "function": {"name": "fs_read", "arguments": ""},
+                    }],
+                },
+                "finish_reason": "tool_calls",
+            }],
+        })),
+        Reply::json(json!({
+            "choices": [{
+                "message": {
+                    "content": "",
+                    "tool_calls": [{
+                        "id": "call_whitespace",
+                        "function": {"name": "fs_read", "arguments": " \t\n"},
+                    }],
+                },
+                "finish_reason": "tool_calls",
+            }],
+        })),
+        Reply::json(json!({
+            "choices": [{
+                "message": {
+                    "content": "",
+                    "tool_calls": [{
+                        "id": "call_malformed",
+                        "function": {"name": "fs_read", "arguments": "{\"path\":"},
+                    }],
+                },
+                "finish_reason": "tool_calls",
+            }],
+        })),
+        Reply::json(json!({
+            "choices": [{
+                "message": {
+                    "content": "",
+                    "tool_calls": [{
+                        "id": "call_number",
+                        "function": {"name": "fs_read", "arguments": 42},
+                    }],
+                },
+                "finish_reason": "tool_calls",
+            }],
+        })),
+        Reply::json(json!({
+            "choices": [{
+                "message": {
+                    "content": "",
+                    "tool_calls": [{
+                        "id": "call_boolean",
+                        "function": {"name": "fs_read", "arguments": true},
+                    }],
+                },
+                "finish_reason": "tool_calls",
+            }],
+        })),
+        Reply::sse(vec![
+            frame(json!({
+                "choices": [{"index": 0, "delta": {"tool_calls": [{
+                    "index": 0,
+                    "id": "call_empty_stream",
+                    "function": {"name": "fs_read", "arguments": ""},
+                }]}}]
+            })),
+            "data: [DONE]\n\n".to_string(),
+        ]),
+        Reply::sse(vec![
+            frame(json!({
+                "choices": [{"index": 0, "delta": {"tool_calls": [{
+                    "index": 0,
+                    "id": "call_whitespace_stream",
+                    "function": {"name": "fs_read", "arguments": " \t\n"},
+                }]}}]
+            })),
+            "data: [DONE]\n\n".to_string(),
+        ]),
+        Reply::sse(vec![
+            frame(json!({
+                "choices": [{"index": 0, "delta": {"tool_calls": [{
+                    "index": 0,
+                    "id": "call_malformed_stream",
+                    "function": {"name": "fs_read", "arguments": "{\"path\":"},
+                }]}}]
+            })),
+            "data: [DONE]\n\n".to_string(),
+        ]),
+        Reply::sse(vec![
+            frame(json!({
+                "choices": [{"index": 0, "delta": {"tool_calls": [{
+                    "index": 0,
+                    "id": "call_number_stream",
+                    "function": {"name": "fs_read", "arguments": 42},
+                }]}}]
+            })),
+            "data: [DONE]\n\n".to_string(),
+        ]),
+        Reply::sse(vec![
+            frame(json!({
+                "choices": [{"index": 0, "delta": {"tool_calls": [{
+                    "index": 0,
+                    "id": "call_boolean_stream",
+                    "function": {"name": "fs_read", "arguments": true},
+                }]}}]
+            })),
+            "data: [DONE]\n\n".to_string(),
+        ]),
+    ])
+    .await;
+    let env = env();
+    let provider = provider(&server, &env);
+    let scope = Scope::new_root(ConfigDocument::new());
+
+    for expected_id in ["call_empty", "call_whitespace"] {
+        let response = provider
+            .complete(&scope, &request(0))
+            .await
+            .expect("empty or whitespace complete arguments are valid");
+        assert_eq!(response.message.tool_calls[0].id, expected_id);
+        assert!(response.message.tool_calls[0].arguments.is_empty());
+    }
+
+    for label in ["malformed", "number", "boolean"] {
+        let error = match provider.complete(&scope, &request(0)).await {
+            Ok(_) => panic!("{label} complete arguments must fail"),
+            Err(error) => error,
+        };
+        assert_arguments_error(error);
+    }
+
+    for expected_id in ["call_empty_stream", "call_whitespace_stream"] {
+        let mut stream = provider
+            .stream(&scope, &request(0))
+            .await
+            .expect("start stream");
+        let response = match stream.next().await.expect("completed event").expect("valid stream") {
+            LlmStreamEvent::Completed(response) => response,
+            other => panic!("expected Completed event, got {other:?}"),
+        };
+        assert_eq!(response.message.tool_calls[0].id, expected_id);
+        assert!(response.message.tool_calls[0].arguments.is_empty());
+        assert!(stream.next().await.is_none());
+    }
+
+    for label in ["malformed", "number", "boolean"] {
+        let mut stream = provider
+            .stream(&scope, &request(0))
+            .await
+            .expect("start stream");
+        let error = match stream.next().await {
+            Some(Err(error)) => error,
+            Some(Ok(event)) => panic!("expected {label} stream error, got {event:?}"),
+            None => panic!("stream ended before {label} stream error"),
+        };
+        assert_arguments_error(error);
+        assert!(stream.next().await.is_none());
+    }
+    assert_eq!(server.request_count(), 10);
+}
+
+#[tokio::test]
+async fn secret_credentials_are_sent_but_never_debugged() {
+    let server = MockServer::start(vec![Reply::json(json!({
+        "choices": [{
+            "message": {"content": "secret path", "tool_calls": []},
+            "finish_reason": "stop",
+        }],
+        "usage": {"prompt_tokens": 1, "completion_tokens": 2},
+    }))])
+    .await;
+    let env = Arc::new(MapEnv::default());
+    let provider = OpenAiProvider::new(
+        "openai-secret",
+        ProviderSettings {
+            base_url: format!("{}/v1?token=query-secret", server.base_url()),
+            api_key: Some(ApiKeySource::Secret(SecretString::from(
+                "sk-inline-secret".to_string(),
+            ))),
+            default_timeout_ms: None,
+            default_max_retries: None,
+            extra_headers: HashMap::from([(
+                "x-extra".to_string(),
+                "header-value-secret".to_string(),
+            )]),
+        },
+        env,
+    )
+    .expect("build provider with secret");
+    let debug = format!("{provider:?}");
+    assert!(debug.contains("[REDACTED]"));
+    assert!(!debug.contains("sk-inline-secret"));
+    assert!(!debug.contains("header-value-secret"));
+    assert!(!debug.contains("query-secret"));
+
+    let scope = Scope::new_root(ConfigDocument::new());
+    provider
+        .complete(&scope, &request(0))
+        .await
+        .expect("complete with in-memory secret");
+    let recorded = server.requests();
+    let recorded = &recorded[0];
+    assert_eq!(
+        recorded.header("authorization"),
+        Some("Bearer sk-inline-secret")
+    );
+    assert_eq!(recorded.header("x-extra"), Some("header-value-secret"));
+}
+
+#[tokio::test]
+async fn missing_api_key_environment_variable_fails_without_network_access() {
+    let server = MockServer::start(Vec::new()).await;
+    let env = Arc::new(MapEnv::default());
+    let provider = provider(&server, &env);
+    let scope = Scope::new_root(ConfigDocument::new());
+
+    let error = match provider.complete(&scope, &request(0)).await {
+        Ok(_) => panic!("missing API key must fail"),
+        Err(error) => error,
+    };
+    match error {
+        CoreError::External { message, .. } => {
+            assert!(message.contains("MOCK_OPENAI_KEY"));
+            assert!(message.contains("openai"));
+        }
+        other => panic!("expected CoreError::External, got {other:?}"),
+    }
+    assert_eq!(server.request_count(), 0);
+}

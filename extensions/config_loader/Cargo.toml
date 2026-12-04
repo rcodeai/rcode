@@ -1,0 +1,27 @@
+[package]
+name = "rcode-config-loader"
+version = "0.1.0"
+edition = "2021"
+rust-version.workspace = true
+description = "Layered TOML/environment configuration loading and debounced atomic hot reload for rcode"
+
+# Spec: BLD-API-01, CFG-API-01
+[package.metadata.rcode]
+entry = "create_extension"
+
+[dependencies]
+rcode-core = { path = "../../core" }
+async-trait = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+toml = { workspace = true }
+notify = { workspace = true }
+# Runtime feature set approved by CFG-API-01/04 (macros/rt used by select/spawn).
+tokio = { workspace = true, features = ["fs", "sync", "time", "signal", "macros", "rt"] }
+tracing = { workspace = true }
+
+[dev-dependencies]
+# Test-only runtime/macros/time for `#[tokio::test]`, spawn, and bounded watcher timeouts.
+tokio = { workspace = true, features = ["macros", "rt", "time"] }
+# Isolated unique temporary directories for filesystem watcher tests (`CTR-INV-07`).
+tempfile = { workspace = true }

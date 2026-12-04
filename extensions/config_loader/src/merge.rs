@@ -1,0 +1,263 @@
+//! Pure, schema-agnostic TOML/environment merging (`CFG-DEC-01`).
+//!
+//! This module performs no I/O: the loader reads files and environment values through
+//! injectable seams, then hands the raw data to these deterministic transformations
+//! (`CFG-API-02`, `CFG-EXC-01`, `CTR-INV-07`).
+
+use super::{ConfigLoaderConfig, DEFAULT_ENV_PREFIX, NAMESPACE};
+use rcode_core::{ConfigDocument, CoreError, CoreResult};
+use serde_json::{Map, Value};
+use std::path::PathBuf;
+use toml::Value as TomlValue;
+
+/// Parses a TOML document into the schema-agnostic root configuration map.
+///
+/// Datetimes are represented as their canonical TOML string form because JSON has no
+/// datetime primitive. Non-finite floats are rejected rather than silently corrupted.
+pub(crate) fn parse_toml_document(contents: &str) -> Result<ConfigDocument, String> {
+    let root: TomlValue =
+        toml::from_str(contents).map_err(|error| format!("TOML syntax error: {error}"))?;
+    match toml_to_json(root)? {
+        Value::Object(document) => Ok(document),
+        _ => Err("the TOML root must be a table".to_string()),
+    }
+}
+
+fn toml_to_json(value: TomlValue) -> Result<Value, String> {
+    Ok(match value {
+        TomlValue::String(value) => Value::String(value),
+        TomlValue::Integer(value) => Value::Number(value.into()),
+        TomlValue::Float(value) => {
+            let number = serde_json::Number::from_f64(value).ok_or_else(|| {
+                format!("TOML float value '{value}' cannot be represented as JSON")
+            })?;
+            Value::Number(number)
+        }
+        TomlValue::Boolean(value) => Value::Bool(value),
+        TomlValue::Datetime(value) => Value::String(value.to_string()),
+        TomlValue::Array(values) => Value::Array(
+            values
+                .into_iter()
+                .map(toml_to_json)
+                .collect::<Result<Vec<_>, _>>()?,
+        ),
+        TomlValue::Table(table) => {
+            let mut object = Map::new();
+            for (key, value) in table {
+                object.insert(key, toml_to_json(value)?);
+            }
+            Value::Object(object)
+        }
+    })
+}
+
+/// Deep-merges `overlay` into `target`; later layers win per leaf, objects merge recursively.
+///
+/// Layer precedence is `TOML < Preset Initial < Environment` (`CFG-API-02`, `CTR-INV-04`).
+pub(crate) fn merge_document(target: &mut ConfigDocument, overlay: ConfigDocument) {
+    for (key, value) in overlay {
+        match target.entry(key) {
+            serde_json::map::Entry::Occupied(mut entry) => merge_value(entry.get_mut(), value),
+            serde_json::map::Entry::Vacant(entry) => {
+                entry.insert(value);
+            }
+        }
+    }
+}
+
+fn merge_value(target: &mut Value, overlay: Value) {
+    match (target, overlay) {
+        (Value::Object(target_map), Value::Object(overlay_map)) => {
+            for (key, value) in overlay_map {
+                match target_map.entry(key) {
+                    serde_json::map::Entry::Occupied(mut entry) => {
+                        merge_value(entry.get_mut(), value)
+                    }
+                    serde_json::map::Entry::Vacant(entry) => {
+                        entry.insert(value);
+                    }
+                }
+            }
+        }
+        (target, overlay) => *target = overlay,
+    }
+}
+
+/// Applies `RCODE__<NAMESPACE>__<KEY>...` environment overrides (`CFG-API-02`).
+///
+/// Segments are split on `__`, normalized to lowercase, and inserted as nested objects.
+/// Values are parsed as JSON when possible, otherwise kept as plain strings. Only variables
+/// carrying `prefix` are consumed, so unrelated plaintext secret variables are never copied
+/// into the configuration document (`CFG-EXC-04`, `CTR-INV-06`).
+pub(crate) fn apply_env_overrides(
+    document: &mut ConfigDocument,
+    variables: &[(String, String)],
+    prefix: &str,
+) {
+    // An empty prefix would match the entire process environment and could leak secrets
+    // (`CFG-EXC-04`); callers disable merging in that case, and this guard is defense in depth.
+    if prefix.is_empty() {
+        return;
+    }
+
+    let mut overrides = Vec::new();
+    for (name, raw) in variables {
+        let Some(remainder) = name.strip_prefix(prefix) else {
+            continue;
+        };
+        if remainder.is_empty() {
+            continue;
+        }
+        let segments: Vec<&str> = remainder.split("__").collect();
+        if segments.len() < 2 || segments.iter().any(|segment| segment.is_empty()) {
+            continue;
+        }
+        let path = segments
+            .iter()
+            .map(|segment| segment.to_ascii_lowercase())
+            .collect::<Vec<_>>();
+        overrides.push((path, parse_environment_value(raw)));
+    }
+
+    // Deterministic application order independent of platform environment iteration order.
+    overrides.sort_by(|left, right| left.0.cmp(&right.0));
+    for (path, value) in overrides {
+        insert_nested_map(document, &path, value);
+    }
+}
+
+fn parse_environment_value(raw: &str) -> Value {
+    serde_json::from_str(raw).unwrap_or_else(|_| Value::String(raw.to_string()))
+}
+
+/// True when a structured environment override targets `config_loader.env_prefix`.
+///
+/// The field selects which environment variables are treated as overrides, so allowing an
+/// override to replace it would be self-referential (`CFG-API-02`). Segment validation and
+/// ASCII case normalization mirror [`apply_env_overrides`]; malformed names and an empty
+/// prefix (overrides disabled) are not candidates.
+pub(crate) fn env_attempts_env_prefix_override(
+    variables: &[(String, String)],
+    prefix: &str,
+) -> bool {
+    env_targets_field(variables, prefix, "env_prefix")
+}
+
+/// True when a normal structured environment override targets `config_loader.path`.
+///
+/// The exact fixed bootstrap variable must be excluded by the caller before this check;
+/// every other prefixed spelling that normalizes to the path field is rejected
+/// (`CFG-API-02`, `CFG-API-05`).
+pub(crate) fn env_attempts_path_override(
+    variables: &[(String, String)],
+    prefix: &str,
+) -> bool {
+    env_targets_field(variables, prefix, "path")
+}
+
+fn env_targets_field(
+    variables: &[(String, String)],
+    prefix: &str,
+    field: &str,
+) -> bool {
+    if prefix.is_empty() {
+        return false;
+    }
+    variables.iter().any(|(name, _)| {
+        let Some(remainder) = name.strip_prefix(prefix) else {
+            return false;
+        };
+        if remainder.is_empty() {
+            return false;
+        }
+        let mut segments = remainder.split("__");
+        let Some(section) = segments.next() else {
+            return false;
+        };
+        let Some(key) = segments.next() else {
+            return false;
+        };
+        if section.is_empty() || key.is_empty() || segments.any(|segment| segment.is_empty()) {
+            return false;
+        }
+        section.eq_ignore_ascii_case(NAMESPACE) && key.eq_ignore_ascii_case(field)
+    })
+}
+
+/// True when a parsed TOML document defines the owning namespace's `path` key.
+///
+/// The key is forbidden in the selected TOML regardless of value or whether it equals the
+/// selected path; a non-object section has no path key and is rejected by normal schema
+/// validation instead (`CFG-API-02`, `CFG-API-05`).
+pub(crate) fn toml_defines_path(document: &ConfigDocument) -> bool {
+    document
+        .get(NAMESPACE)
+        .and_then(Value::as_object)
+        .is_some_and(|section| section.contains_key("path"))
+}
+
+fn insert_nested_map(map: &mut Map<String, Value>, path: &[String], value: Value) {
+    let Some((segment, remainder)) = path.split_first() else {
+        return;
+    };
+    if remainder.is_empty() {
+        map.insert(segment.clone(), value);
+        return;
+    }
+    let child = map
+        .entry(segment.clone())
+        .or_insert_with(|| Value::Object(Map::new()));
+    if !child.is_object() {
+        *child = Value::Object(Map::new());
+    }
+    if let Some(child_map) = child.as_object_mut() {
+        insert_nested_map(child_map, remainder, value);
+    }
+}
+
+/// Reads only `path` from the preset layer for startup source resolution (`CFG-API-01`).
+///
+/// Other loader fields are intentionally not deserialized here so environment overrides can
+/// repair them with higher precedence before the final full-section validation. An absent or
+/// non-object section yields no configured path; the explicit `RCODE_CONFIG` and default
+/// probes still apply.
+pub(crate) fn configured_path_from(document: &ConfigDocument) -> CoreResult<Option<PathBuf>> {
+    match document.get(NAMESPACE).and_then(|section| section.get("path")) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(path)) => Ok(Some(PathBuf::from(path))),
+        Some(_) => Err(CoreError::Config(format!(
+            "invalid '{}.path' configuration: expected a string",
+            NAMESPACE
+        ))),
+    }
+}
+
+/// Reads only the structured env prefix from the pre-environment layers.
+///
+/// This deliberately does not fully deserialize `ConfigLoaderConfig`: environment overrides
+/// have the highest precedence and may repair other fields in a lower-precedence section. A
+/// non-object section falls back to the default here and is still rejected by the final
+/// full-section parse when no higher layer replaces it (`CFG-API-02`, `CTR-INV-04`).
+pub(crate) fn env_prefix_from(document: &ConfigDocument) -> CoreResult<String> {
+    match document
+        .get(NAMESPACE)
+        .and_then(|section| section.get("env_prefix"))
+    {
+        None => Ok(DEFAULT_ENV_PREFIX.to_string()),
+        Some(Value::String(prefix)) => Ok(prefix.clone()),
+        Some(_) => Err(CoreError::Config(format!(
+            "invalid '{}.env_prefix' configuration: expected a string",
+            NAMESPACE
+        ))),
+    }
+}
+
+/// Deserializes the owning `"config_loader"` section with crate defaults for absent fields.
+pub(crate) fn loader_config_from(document: &ConfigDocument) -> CoreResult<ConfigLoaderConfig> {
+    match document.get(NAMESPACE) {
+        None => Ok(ConfigLoaderConfig::default()),
+        Some(value) => serde_json::from_value(value.clone()).map_err(|error| {
+            CoreError::Config(format!("invalid '{}' configuration: {error}", NAMESPACE))
+        }),
+    }
+}

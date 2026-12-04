@@ -1,0 +1,400 @@
+//! Shared isolated fixtures for the tool-runtime integration tests.
+//!
+//! CTR-INV-07: every test owns its private `Scope` tree, custom tools, and temporary directories;
+//! no process-global environment, CWD, or port state is touched.
+
+#![allow(dead_code)]
+
+use async_trait::async_trait;
+use futures_util::FutureExt;
+use rcode_core::{
+    BoxFuture, ConfigDocument, ConfigReloadOutcome, ConfigReloadStatus, CoreResult, Extension,
+    Scope, ScopeId,
+};
+use rcode_protocol::{
+    keys, AgentContextState, AgentId, ContextMode, ParamType, ParameterSpec, SessionId,
+    SubagentResult, SubagentSpec, SubagentSpawner, TokenUsage, Tool, ToolCallRequest,
+    ToolCallResult, ToolDefinition, ToolExecutor, ToolRegistry, TurnCompletionStatus, TurnId,
+    TurnState, WorkspacePolicy,
+};
+use serde_json::{json, Map, Value};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+pub fn section(workspace_root: &Path) -> Value {
+    json!({
+        "workspace_root": workspace_root.to_string_lossy().into_owned(),
+        "default_timeout_ms": 5_000,
+        "max_output_bytes": 4_096,
+        "allowed_commands": [],
+        "max_parallel_calls": 2,
+        "enable_builtin_fs": true,
+        "enable_builtin_command": true,
+        "enable_builtin_subagent_tool": true,
+    })
+}
+
+pub fn section_with(workspace_root: &Path, overrides: Value) -> Value {
+    let mut base = section(workspace_root);
+    if let (Some(base), Some(overrides)) = (base.as_object_mut(), overrides.as_object()) {
+        for (key, value) in overrides {
+            base.insert(key.clone(), value.clone());
+        }
+    }
+    base
+}
+
+pub fn config_document(section: Value) -> ConfigDocument {
+    let mut document = ConfigDocument::new();
+    document.insert("tool_runtime".to_string(), section);
+    document
+}
+
+pub fn registry(scope: &Scope) -> Arc<ToolRegistry> {
+    scope.get_or_init_service::<ToolRegistry, _>(|| Arc::new(ToolRegistry::new()))
+}
+
+pub fn register_tool(scope: &Scope, tool: Arc<dyn Tool>) -> CoreResult<()> {
+    registry(scope).register(tool)
+}
+
+pub async fn init(scope: &Scope) -> Arc<dyn Extension> {
+    let extension = rcode_tool_runtime::create_extension().expect("tool runtime factory");
+    extension.init(scope).await.expect("tool runtime init");
+    extension
+}
+
+pub async fn post_init(extension: &Arc<dyn Extension>, scope: &Scope) {
+    extension
+        .post_init(scope)
+        .await
+        .expect("tool runtime post_init");
+}
+
+/// Proposes a reload that must apply with no restart-required paths pending.
+///
+/// Spec: TOOL-API-02, TOOL-ACC-06
+pub async fn reload_applied(scope: &Scope, document: ConfigDocument) -> ConfigReloadOutcome {
+    let outcome = scope
+        .config_store()
+        .propose_reload(scope, document)
+        .await
+        .expect("config reload");
+    assert_eq!(
+        outcome.status,
+        ConfigReloadStatus::Applied,
+        "expected an applied reload, got {:?}",
+        outcome.status
+    );
+    assert!(
+        outcome.pending_paths.is_empty(),
+        "unexpected pending restart paths: {:?}",
+        outcome.pending_paths
+    );
+    outcome
+}
+
+/// A standalone run future kept pinned in the test task.
+///
+/// The first poll installs the live `config.reloaded` subscription and performs startup
+/// reconciliation; later polls deterministically process queued reload events. This avoids
+/// spawned tasks, yield-count guesses, and polling-based quiescence while still exercising the
+/// live subscription path.
+pub struct PinnedRun {
+    root: Scope,
+    task: BoxFuture<'static, CoreResult<()>>,
+}
+
+impl PinnedRun {
+    pub fn start(extension: &Arc<dyn Extension>, root: &Scope) -> Self {
+        let extension = Arc::clone(extension);
+        let scope = root.clone();
+        let mut task: BoxFuture<'static, CoreResult<()>> =
+            Box::pin(async move { extension.run(scope).await });
+        assert!(
+            task.as_mut().now_or_never().is_none(),
+            "extension run must install its subscription and park"
+        );
+        Self { root: root.clone(), task }
+    }
+
+    /// Processes one or more already-published `config.reloaded` events and parks again.
+    pub fn drive(&mut self) {
+        assert!(
+            self.task.as_mut().now_or_never().is_none(),
+            "extension run must apply queued reload events and park"
+        );
+    }
+
+    pub async fn reload(&mut self, document: ConfigDocument) -> ConfigReloadOutcome {
+        let outcome = reload_applied(&self.root, document).await;
+        self.drive();
+        outcome
+    }
+
+    pub async fn propose(&mut self, document: ConfigDocument) -> CoreResult<ConfigReloadOutcome> {
+        let outcome = self
+            .root
+            .config_store()
+            .propose_reload(&self.root, document)
+            .await?;
+        self.drive();
+        Ok(outcome)
+    }
+
+    pub async fn stop(self) {
+        // Standalone tests have no Engine to translate graceful shutdown into work cancellation.
+        self.root.request_forced_shutdown();
+        self.task.await.expect("run result");
+    }
+}
+
+pub async fn initialized(section: Value) -> (Scope, Arc<dyn Extension>) {
+    let root = Scope::new_root(config_document(section));
+    let extension = init(&root).await;
+    post_init(&extension, &root).await;
+    (root, extension)
+}
+
+pub fn caller(root: &Scope) -> Scope {
+    caller_with_allowed(root, None)
+}
+
+pub fn caller_with_allowed(root: &Scope, allowed_tools: Option<Vec<String>>) -> Scope {
+    let caller = root.fork();
+    caller.set_local(
+        &keys::AGENT_CONTEXT,
+        AgentContextState {
+            session_id: SessionId::new("session-1"),
+            agent_id: AgentId::new("agent-1"),
+            parent_agent_id: None,
+            depth: 0,
+            context_mode: ContextMode::Isolated,
+            allowed_tools,
+        },
+    );
+    caller.set_local(
+        &keys::TURN_STATE,
+        TurnState {
+            session_id: SessionId::new("session-1"),
+            agent_id: AgentId::new("agent-1"),
+            turn_id: TurnId::new("turn-1"),
+            iteration: 1,
+            provider: "mock".to_string(),
+            model: "mock".to_string(),
+            started_at_ms: 1,
+        },
+    );
+    caller
+}
+
+pub fn caller_with_policy(root: &Scope, policy: WorkspacePolicy) -> Scope {
+    let caller = caller(root);
+    caller.set_local(&keys::WORKSPACE_POLICY, policy);
+    caller
+}
+
+pub fn policy(
+    ancestor_roots: Vec<PathBuf>,
+    workspace_root: PathBuf,
+    default_timeout_ms: u64,
+    max_output_bytes: usize,
+    allowed_commands: Vec<String>,
+) -> WorkspacePolicy {
+    WorkspacePolicy {
+        ancestor_roots: ancestor_roots.into(),
+        workspace_root,
+        default_timeout_ms,
+        max_output_bytes,
+        allowed_commands,
+    }
+}
+
+pub fn workspace_policy(scope: &Scope) -> WorkspacePolicy {
+    scope
+        .get_inherited(&keys::WORKSPACE_POLICY)
+        .expect("workspace policy state type")
+        .expect("workspace policy initialized")
+}
+
+pub fn call(id: &str, name: &str, arguments: Value) -> ToolCallRequest {
+    ToolCallRequest {
+        id: id.to_string(),
+        name: name.to_string(),
+        arguments: arguments.as_object().cloned().unwrap_or_default(),
+    }
+}
+
+pub async fn execute(scope: &Scope, calls: Vec<ToolCallRequest>) -> Vec<ToolCallResult> {
+    execute_named(scope, "batch-1", calls).await
+}
+
+pub async fn execute_named(
+    scope: &Scope,
+    batch_id: &str,
+    calls: Vec<ToolCallRequest>,
+) -> Vec<ToolCallResult> {
+    let executor = scope
+        .require_service::<dyn ToolExecutor>()
+        .expect("tool executor service");
+    executor
+        .execute_batch(scope, batch_id.to_string(), calls)
+        .await
+        .expect("tool batch result")
+}
+
+/// Tool that echoes its optional `tag` and records execution count.
+pub struct EchoTool {
+    name: &'static str,
+    pub executions: Arc<AtomicUsize>,
+}
+
+impl EchoTool {
+    pub fn new(name: &'static str) -> Self {
+        Self { name, executions: Arc::new(AtomicUsize::new(0)) }
+    }
+}
+
+#[async_trait]
+impl Tool for EchoTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: self.name.to_string(),
+            description: "test echo tool".to_string(),
+            parameters: vec![
+                ParameterSpec {
+                    name: "tag".to_string(),
+                    description: "text to echo".to_string(),
+                    param_type: ParamType::String,
+                    required: false,
+                    default: Some(Value::String("default".to_string())),
+                },
+                ParameterSpec {
+                    name: "blob".to_string(),
+                    description: "optional array payload".to_string(),
+                    param_type: ParamType::Array,
+                    required: false,
+                    default: None,
+                },
+            ],
+            raw_json_schema: None,
+        }
+    }
+
+    async fn execute(
+        &self,
+        _scope: &Scope,
+        _workspace_policy: &WorkspacePolicy,
+        arguments: Map<String, Value>,
+    ) -> CoreResult<String> {
+        self.executions.fetch_add(1, Ordering::SeqCst);
+        let tag = arguments
+            .get("tag")
+            .and_then(Value::as_str)
+            .unwrap_or("missing");
+        Ok(format!("echo:{tag}"))
+    }
+}
+
+/// Tool that repeats a unit string to exercise output caps and UTF-8 boundaries.
+pub struct LongOutputTool;
+
+#[async_trait]
+impl Tool for LongOutputTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "long_output".to_string(),
+            description: "emit a repeated string".to_string(),
+            parameters: vec![
+                ParameterSpec {
+                    name: "unit".to_string(),
+                    description: "repeated unit".to_string(),
+                    param_type: ParamType::String,
+                    required: false,
+                    default: Some(Value::String("x".to_string())),
+                },
+                ParameterSpec {
+                    name: "size".to_string(),
+                    description: "repeat count".to_string(),
+                    param_type: ParamType::Integer,
+                    required: false,
+                    default: Some(Value::from(1_000_i64)),
+                },
+            ],
+            raw_json_schema: None,
+        }
+    }
+
+    async fn execute(
+        &self,
+        _scope: &Scope,
+        _workspace_policy: &WorkspacePolicy,
+        arguments: Map<String, Value>,
+    ) -> CoreResult<String> {
+        let unit = arguments
+            .get("unit")
+            .and_then(Value::as_str)
+            .unwrap_or("x");
+        let size = arguments
+            .get("size")
+            .and_then(Value::as_i64)
+            .and_then(|size| usize::try_from(size).ok())
+            .unwrap_or(0);
+        Ok(unit.repeat(size))
+    }
+}
+
+/// Mock `SubagentSpawner` that records the parent scope, captured policy, and requested spec.
+///
+/// Optional `started`/`release` notifications let concurrency tests hold a spawn call in flight
+/// without polling or sleeping.
+#[derive(Default)]
+pub struct SpawnerMock {
+    pub parent_scope: Mutex<Option<ScopeId>>,
+    pub captured_policy: Mutex<Option<Option<WorkspacePolicy>>>,
+    pub last_spec: Mutex<Option<SubagentSpec>>,
+    pub result: Mutex<Option<SubagentResult>>,
+    pub started: Option<Arc<tokio::sync::Notify>>,
+    pub release: Option<Arc<tokio::sync::Notify>>,
+}
+
+#[async_trait]
+impl SubagentSpawner for SpawnerMock {
+    async fn run_subagent(
+        &self,
+        parent_scope: &Scope,
+        captured_policy: Option<&WorkspacePolicy>,
+        spec: SubagentSpec,
+    ) -> CoreResult<SubagentResult> {
+        *self.parent_scope.lock().unwrap() = Some(parent_scope.id());
+        *self.captured_policy.lock().unwrap() = Some(captured_policy.cloned());
+        *self.last_spec.lock().unwrap() = Some(spec);
+        if let Some(started) = &self.started {
+            started.notify_one();
+        }
+        if let Some(release) = &self.release {
+            release.notified().await;
+        }
+        let preset = self.result.lock().unwrap().clone();
+        Ok(preset.unwrap_or_else(|| SubagentResult {
+            child_agent_id: AgentId::new("child-1"),
+            status: TurnCompletionStatus::Completed,
+            output: "subagent output".to_string(),
+            total_usage: TokenUsage::default(),
+        }))
+    }
+
+    async fn run_subagents_parallel(
+        &self,
+        parent_scope: &Scope,
+        captured_policy: Option<&WorkspacePolicy>,
+        specs: Vec<SubagentSpec>,
+    ) -> CoreResult<Vec<SubagentResult>> {
+        let mut results = Vec::with_capacity(specs.len());
+        for spec in specs {
+            results.push(self.run_subagent(parent_scope, captured_policy, spec).await?);
+        }
+        Ok(results)
+    }
+}

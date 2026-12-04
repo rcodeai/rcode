@@ -1,0 +1,287 @@
+//! `rcode-tool-runtime`: tool registration, structured JSON validation, workspace policy
+//! enforcement, bounded concurrent batch execution, and built-in tools.
+//!
+//! The runtime registers `ToolRegistry` and `dyn ToolExecutor` in root `Services`; callers invoke
+//! `ToolExecutor::execute_batch` directly under their own `&Scope` so narrowed
+//! `WorkspacePolicy`, `AgentContextState`, turn cancellation, and subagent ancestry are honored
+//! (`TOOL-EXC-04`, `CTR-DEC-07`).
+//!
+//! Spec: TOOL-API-01..05
+
+mod config;
+mod events;
+mod executor;
+mod output;
+mod policy;
+mod tools;
+mod validation;
+
+pub use config::ToolRuntimeConfig;
+
+use async_trait::async_trait;
+use futures_util::future::{self, Either};
+use futures_util::pin_mut;
+use rcode_core::{
+    CheckpointParticipation, CoreError, CoreResult, Extension, QuiescePhase, Scope, ScopeFilter,
+    TOPIC_CONFIG_RELOADED,
+};
+use rcode_protocol::{
+    keys, SubagentSpawner, Tool, ToolExecutor, ToolRegistry, ToolReservation, ToolVisibility,
+};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+
+/// Registry-lifetime ownership handles and bindings for the four built-in tool names.
+///
+/// Spec: TOOL-API-01, TOOL-API-04, TOOL-DEC-04
+struct BuiltinBindings {
+    registry: Arc<ToolRegistry>,
+    read_file: ToolReservation,
+    write_file: ToolReservation,
+    execute_command: ToolReservation,
+    spawn_subagent: ToolReservation,
+    /// Set once the `post_init` spawner lookup succeeded and the bridge was registered.
+    spawner_bound: bool,
+}
+
+impl BuiltinBindings {
+    /// Complete desired visibility of every bound built-in, in one batch ready for commit.
+    ///
+    /// `spawn_subagent` participates only when its bridge was actually bound at `post_init`;
+    /// a reservation-only name must never enter a visibility transaction.
+    ///
+    /// Spec: TOOL-API-01, TOOL-ACC-06
+    fn visibility_updates(
+        &self,
+        configuration: &ToolRuntimeConfig,
+    ) -> Vec<(&ToolReservation, ToolVisibility)> {
+        let mut updates = Vec::with_capacity(4);
+        updates.push((&self.read_file, visibility(configuration.enable_builtin_fs)));
+        updates.push((&self.write_file, visibility(configuration.enable_builtin_fs)));
+        updates.push((
+            &self.execute_command,
+            visibility(configuration.enable_builtin_command),
+        ));
+        if self.spawner_bound {
+            updates.push((
+                &self.spawn_subagent,
+                visibility(configuration.enable_builtin_subagent_tool),
+            ));
+        }
+        updates
+    }
+}
+
+fn visibility(enabled: bool) -> ToolVisibility {
+    if enabled { ToolVisibility::Visible } else { ToolVisibility::Hidden }
+}
+
+/// Official tool-runtime extension.
+///
+/// Spec: TOOL-API-01
+pub struct ToolRuntimeExtension {
+    max_parallel_calls: Arc<AtomicUsize>,
+    builtins: Mutex<Option<BuiltinBindings>>,
+}
+
+/// Static factory used by `rcode-build` discovery.
+///
+/// Spec: TOOL-API-01, BLD-API-01
+pub fn create_extension() -> CoreResult<Arc<dyn Extension>> {
+    Ok(Arc::new(ToolRuntimeExtension {
+        max_parallel_calls: Arc::new(AtomicUsize::new(1)),
+        builtins: Mutex::new(None),
+    }))
+}
+
+#[async_trait]
+impl Extension for ToolRuntimeExtension {
+    fn name(&self) -> &str {
+        "tool_runtime"
+    }
+
+    fn depends_on(&self) -> &[&str] {
+        &[]
+    }
+
+    fn after(&self) -> &[&str] {
+        &["config_loader"]
+    }
+
+    /// The trusted root policy, built-in visibility, live limits, retained reservations, and
+    /// registry/executor wiring are all rebuilt from the current configuration and composition
+    /// during startup; no tool state enters a checkpoint generation.
+    ///
+    /// Spec: TOOL-API-05, TOOL-DEC-05, CORE-API-09
+    fn checkpoint_participation(&self) -> CheckpointParticipation {
+        CheckpointParticipation::Stateless
+    }
+
+    /// Owns no external ingress, independent producer loop, or read-only observer.
+    ///
+    /// Every phase returns promptly without touching an in-flight batch/call, an already-spawned
+    /// command process, the root policy, visibility, limits, or the registry; a no-op is the
+    /// complete contract.
+    ///
+    /// Spec: TOOL-API-05, CORE-API-09
+    async fn quiesce(&self, scope: &Scope, phase: QuiescePhase) -> CoreResult<()> {
+        let _ = (scope, phase);
+        Ok(())
+    }
+
+    /// Loads policy, installs the trusted root `workspace.policy` with an empty ancestry chain,
+    /// registers the `config.validate` gate, and publishes the registry/executor services.
+    ///
+    /// Spec: TOOL-API-01, TOOL-API-02, CTR-API-02, CTR-API-03
+    async fn init(&self, scope: &Scope) -> CoreResult<()> {
+        let configuration = config::load(scope)?;
+        configuration.validate().map_err(rcode_core::CoreError::Config)?;
+        scope.set_local(&keys::WORKSPACE_POLICY, configuration.to_policy());
+        self.max_parallel_calls
+            .store(configuration.max_parallel_calls, Ordering::Relaxed);
+
+        config::register_validation(scope)?;
+
+        let registry = scope
+            .get_or_init_service::<ToolRegistry, _>(|| Arc::new(ToolRegistry::new()));
+
+        // Reserve every built-in name unconditionally for the registry lifetime, even when the
+        // tool is disabled or the spawner turns out to be unavailable at `post_init`.
+        let read_file = registry.reserve("read_file")?;
+        let write_file = registry.reserve("write_file")?;
+        let execute_command = registry.reserve(tools::EXECUTE_COMMAND_TOOL_NAME)?;
+        let spawn_subagent = registry.reserve("spawn_subagent")?;
+
+        // Bind the fs/command implementations once; a disabled tool stays callable-registered
+        // but hidden so a later enable only reveals the existing implementation.
+        registry.register_reserved(
+            &read_file,
+            Arc::new(tools::ReadFileTool),
+            visibility(configuration.enable_builtin_fs),
+        )?;
+        registry.register_reserved(
+            &write_file,
+            Arc::new(tools::WriteFileTool),
+            visibility(configuration.enable_builtin_fs),
+        )?;
+        // Keep the exact bound implementation so the executor can distinguish it from a foreign
+        // tool registered under the same reserved name by a shadowed registry service.
+        let execute_command_tool: Arc<dyn Tool> = Arc::new(tools::ExecuteCommandTool);
+        registry.register_reserved(
+            &execute_command,
+            Arc::clone(&execute_command_tool),
+            visibility(configuration.enable_builtin_command),
+        )?;
+
+        *self.builtins.lock().unwrap_or_else(PoisonError::into_inner) = Some(BuiltinBindings {
+            registry: Arc::clone(&registry),
+            read_file,
+            write_file,
+            execute_command,
+            spawn_subagent,
+            spawner_bound: false,
+        });
+
+        let executor: Arc<dyn ToolExecutor> = Arc::new(executor::ToolRuntimeExecutor::new(
+            Arc::clone(&registry),
+            Arc::clone(&execute_command_tool),
+            Arc::clone(&self.max_parallel_calls),
+        ));
+        scope.register_service::<dyn ToolExecutor>(executor)?;
+        Ok(())
+    }
+
+    /// Binds the optional `spawn_subagent` bridge once the spawner service is visible at the
+    /// post-init barrier. A missing spawner leaves the name reservation-only and is not an error.
+    ///
+    /// Spec: TOOL-API-01, TOOL-API-04, TOOL-DEC-03, TOOL-DEC-04
+    async fn post_init(&self, scope: &Scope) -> CoreResult<()> {
+        if scope.service::<dyn SubagentSpawner>().is_none() {
+            return Ok(());
+        }
+        let configuration = config::load(scope)?;
+        if let Err(reason) = configuration.validate() {
+            return Err(CoreError::Config(reason));
+        }
+        let mut guard = self.builtins.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(bindings) = guard.as_mut() else {
+            return Err(CoreError::External {
+                extension: "rcode-tool-runtime".to_string(),
+                message: "post_init ran before the built-in names were reserved".to_string(),
+            });
+        };
+        if bindings.spawner_bound {
+            return Ok(());
+        }
+        bindings.registry.register_reserved(
+            &bindings.spawn_subagent,
+            Arc::new(tools::SpawnSubagentTool),
+            visibility(configuration.enable_builtin_subagent_tool),
+        )?;
+        bindings.spawner_bound = true;
+        Ok(())
+    }
+
+    /// Applies committed `"tool_runtime"` snapshots to the root policy until cancellation,
+    /// always using the root scope as the sanctioned `workspace.policy` writer.
+    ///
+    /// Spec: TOOL-API-01, TOOL-API-02, CTR-INV-04
+    async fn run(&self, scope: Scope) -> CoreResult<()> {
+        let mut reloaded = scope
+            .event_bus()
+            .subscribe(&TOPIC_CONFIG_RELOADED, ScopeFilter::All)?;
+        // Reconcile any reload that committed between `init` and this subscription.
+        self.apply_reload(&scope);
+
+        loop {
+            let cancelled = scope.cancellation().cancelled();
+            pin_mut!(cancelled);
+            let received = reloaded.recv();
+            pin_mut!(received);
+            match future::select(cancelled, received).await {
+                Either::Left(_) => return Ok(()),
+                Either::Right((Some(_), _)) => self.apply_reload(&scope),
+                Either::Right((None, _)) => return Ok(()),
+            }
+        }
+    }
+}
+
+impl ToolRuntimeExtension {
+    fn apply_reload(&self, scope: &Scope) {
+        let configuration = match scope
+            .config()
+            .section::<ToolRuntimeConfig>(config::NAMESPACE)
+        {
+            Ok(Some(configuration)) => configuration,
+            Ok(None) => ToolRuntimeConfig::default(),
+            Err(error) => {
+                tracing::warn!(%error, "ignoring unreadable tool_runtime configuration");
+                return;
+            }
+        };
+        if let Err(reason) = configuration.validate() {
+            tracing::warn!(%reason, "ignoring invalid tool_runtime configuration");
+            return;
+        }
+        // Commit the complete bound visibility group first; a failed transaction (or any
+        // reservation-only entry) leaves both policy and every built-in visibility unchanged.
+        let mut guard = self.builtins.lock().unwrap_or_else(PoisonError::into_inner);
+        {
+            let Some(bindings) = guard.as_mut() else {
+                tracing::warn!("ignoring tool_runtime reload before built-in names were reserved");
+                return;
+            };
+            let updates = bindings.visibility_updates(&configuration);
+            if let Err(error) = bindings.registry.set_visibility_batch(&updates) {
+                tracing::warn!(%error, "failed to commit tool_runtime built-in visibility batch");
+                return;
+            }
+        }
+        drop(guard);
+
+        scope.set_local(&keys::WORKSPACE_POLICY, configuration.to_policy());
+        self.max_parallel_calls
+            .store(configuration.max_parallel_calls, Ordering::Relaxed);
+    }
+}

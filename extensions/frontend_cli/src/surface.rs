@@ -1,0 +1,60 @@
+//! Frontend surface abstraction shared by the plain terminal and optional TUI renderers.
+
+use crate::config::CliConfig;
+use async_trait::async_trait;
+use rcode_core::CoreResult;
+use rcode_protocol::{SessionId, SessionMeta, TurnId};
+use std::collections::{HashMap, HashSet};
+
+/// Visual classification of one output write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OutputKind {
+    Content,
+    Notice,
+    Error,
+}
+
+/// User intent produced by the active surface (`CLI-ACC-01`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum InputEvent {
+    /// A submitted input line; commands start with `/`.
+    Line(String),
+    /// Cooperative `Ctrl+C` equivalent, routed through `HOOK_SIGNAL_INTERRUPT`.
+    Interrupt,
+    /// `/exit` equivalent (TUI quit binding).
+    Quit,
+    /// Cycle focus to the next known session (TUI session-tab shortcut).
+    NextSession,
+}
+
+/// Immutable, lock-guarded view of frontend state for surface synchronization.
+pub(crate) struct UiView<'a> {
+    pub(crate) config: &'a CliConfig,
+    pub(crate) config_version: u64,
+    pub(crate) sessions: &'a [SessionMeta],
+    pub(crate) focused: Option<&'a SessionId>,
+    pub(crate) active_turns: &'a HashMap<SessionId, TurnId>,
+    pub(crate) busy: &'a HashSet<SessionId>,
+}
+
+/// Renders output and produces user input without assuming a real terminal.
+#[async_trait]
+pub(crate) trait Surface: Send {
+    /// Whether key bindings remain live while the focused session is running a turn.
+    fn accepts_input_while_busy(&self) -> bool;
+
+    /// Writes user-visible content; `stream_chunk` content is appended without a newline.
+    async fn write(&mut self, kind: OutputKind, content: &str, stream_chunk: bool) -> CoreResult<()>;
+
+    /// Terminates an open streaming line.
+    async fn finish_stream(&mut self) -> CoreResult<()>;
+
+    /// Displays the interactive prompt so the next input is visibly expected.
+    async fn show_prompt(&mut self, prompt: &str) -> CoreResult<()>;
+
+    /// Awaits the next user intent; `None` means end of input (EOF).
+    async fn next_input(&mut self) -> CoreResult<Option<InputEvent>>;
+
+    /// Synchronizes session tabs, focus, and live configuration (TUI only; plain is a no-op).
+    fn sync(&mut self, view: &UiView<'_>) -> CoreResult<()>;
+}

@@ -1,0 +1,94 @@
+//! Shared caller identity and observational event publication for `tool.call.*` events.
+//!
+//! Spec: TOOL-API-03, TOOL-API-04, TOOL-ACC-04, TOOL-ACC-09, CTR-EVT-01
+
+use rcode_core::{CoreError, CoreResult, Scope};
+use rcode_protocol::{
+    keys, topics, AgentContextState, AgentId, SessionId, ToolOutputChunkEvent, TurnId, TurnState,
+};
+
+pub(crate) const EVENT_SOURCE: &str = "rcode-tool-runtime";
+
+/// Identity keys shared by every `tool.call.*` event of one call.
+#[derive(Debug, Clone)]
+pub(crate) struct Identity {
+    pub(crate) session_id: SessionId,
+    pub(crate) agent_id: AgentId,
+    pub(crate) turn_id: TurnId,
+}
+
+impl Identity {
+    /// Builds the event identity from already-resolved inherited states, preserving IDs verbatim.
+    ///
+    /// Spec: TOOL-API-03, PROTO-API-01
+    pub(crate) fn from_states(agent: &AgentContextState, turn: &TurnState) -> Self {
+        Self {
+            session_id: agent.session_id.clone(),
+            agent_id: agent.agent_id.clone(),
+            turn_id: turn.turn_id.clone(),
+        }
+    }
+
+    /// Resolves both required inherited states; missing either is an error before any event.
+    ///
+    /// Spec: TOOL-API-03, TOOL-ACC-09, PROTO-API-01
+    pub(crate) fn from_scope(scope: &Scope) -> CoreResult<Self> {
+        let agent = require_agent_context(scope)?;
+        let turn = require_turn_state(scope)?;
+        Ok(Self::from_states(&agent, &turn))
+    }
+}
+
+/// Resolves the inherited agent context or reports the missing state key.
+///
+/// The error carries only the state-key name, never caller data.
+///
+/// Spec: TOOL-API-03, TOOL-ACC-09
+pub(crate) fn require_agent_context(scope: &Scope) -> CoreResult<AgentContextState> {
+    scope
+        .get_inherited(&keys::AGENT_CONTEXT)?
+        .ok_or_else(|| CoreError::StateKeyMissing(keys::AGENT_CONTEXT.name().to_string()))
+}
+
+/// Resolves the inherited turn state or reports the missing state key.
+///
+/// The error carries only the state-key name, never caller data.
+///
+/// Spec: TOOL-API-03, TOOL-ACC-09
+pub(crate) fn require_turn_state(scope: &Scope) -> CoreResult<TurnState> {
+    scope
+        .get_inherited(&keys::TURN_STATE)?
+        .ok_or_else(|| CoreError::StateKeyMissing(keys::TURN_STATE.name().to_string()))
+}
+
+/// Publishes one real stdout/stderr chunk; publication is observational and best-effort.
+///
+/// Spec: TOOL-API-04, TOOL-ACC-04, CTR-EVT-01
+pub(crate) async fn publish_output_chunk(
+    scope: &Scope,
+    identity: &Identity,
+    call_id: &str,
+    stream: &'static str,
+    chunk: String,
+) {
+    let event = ToolOutputChunkEvent {
+        session_id: identity.session_id.clone(),
+        agent_id: identity.agent_id.clone(),
+        turn_id: identity.turn_id.clone(),
+        call_id: call_id.to_string(),
+        stream: stream.to_string(),
+        chunk,
+    };
+    if let Err(error) = scope
+        .event_bus()
+        .publish(&topics::TOOL_CALL_OUTPUT_CHUNK, scope, EVENT_SOURCE, None, event)
+        .await
+    {
+        tracing::warn!(
+            call_id,
+            stream,
+            %error,
+            "failed to publish tool output chunk event"
+        );
+    }
+}

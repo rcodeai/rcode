@@ -1,0 +1,28 @@
+[package]
+name = "rcode-session-store"
+version = "0.1.0"
+edition = "2021"
+rust-version.workspace = true
+description = "Multi-session and multi-context conversation persistence: zero-I/O memory and pure-Rust append-only JSONL backends"
+
+[dependencies]
+rcode-core = { path = "../../core" }
+rcode-protocol = { path = "../../protocol" }
+async-trait = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tokio = { workspace = true, features = ["fs", "io-util", "rt", "sync", "time"] }
+tracing = { workspace = true }
+
+# Test-only dependencies approved by STR "Dependencies & Configuration": `tokio`
+# (`macros`, `rt`, `rt-multi-thread`) for `#[tokio::test]` and deterministic multi-threaded
+# concurrency tests, and `tempfile` (3) for unique per-test temporary directories
+# (CTR-INV-07); no sibling extension crates are used.
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread"] }
+tempfile = { workspace = true }
+
+# Spec: BLD-API-01
+[package.metadata.rcode]
+entry = "create_extension"

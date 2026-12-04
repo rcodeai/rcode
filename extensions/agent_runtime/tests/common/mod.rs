@@ -1,0 +1,1013 @@
+//! Shared isolated test doubles and harness for `rcode-agent-runtime` component tests.
+//!
+//! CTR-INV-07: every test builds its own `Scope` tree and injects fake providers/executors/stores.
+//! No environment or CWD mutation, no fixed ports, no arbitrary sleeps.
+
+#![allow(dead_code)]
+
+use async_trait::async_trait;
+use rcode_agent_runtime::{create_extension, AgentRuntimeConfig};
+use rcode_core::{
+    BoxFuture, CheckpointParticipant, CheckpointParticipation, ConfigDocument, CoreError,
+    CoreResult, EventReceiver, EventTopic, Extension, QuiescePhase, Scope, ScopeFilter,
+};
+use rcode_protocol::{
+    keys, AgentId, DialogMessage, FinishReason, LlmEventStream, LlmProvider, LlmRequest,
+    LlmResponse, LlmStreamEvent, ProviderRegistry, SessionController, SessionId, SessionMeta,
+    SessionStore, SubagentSpawner, ToolCallRequest, ToolCallResult, ToolExecutor, ToolRegistry,
+    TokenUsage, TurnId, TurnSubmittedEvent,
+};
+use std::collections::{BTreeMap, HashMap};
+use std::future::Future;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use rcode_protocol::topics;
+
+/// Coerces a fake provider into the registry's trait-object service type.
+pub fn as_provider(provider: Arc<FakeProvider>) -> Arc<dyn LlmProvider> {
+    provider
+}
+
+/// Coerces a fake executor into the `ToolExecutor` service type.
+pub fn as_executor(executor: Arc<FakeExecutor>) -> Arc<dyn ToolExecutor> {
+    executor
+}
+
+/// Coerces the recording store into the `SessionStore` service type.
+pub fn as_store(store: Arc<MemoryStore>) -> Arc<dyn SessionStore> {
+    store
+}
+
+/// Serializable initial configuration for a `Scope::new_root` composition.
+pub fn config_document(config: &AgentRuntimeConfig) -> ConfigDocument {
+    let mut document = ConfigDocument::new();
+    document.insert(
+        "agent_runtime".to_string(),
+        serde_json::to_value(config).expect("agent runtime config must serialize"),
+    );
+    document
+}
+
+/// Bounded cooperative wait (no sleeps): yields until `condition` holds.
+pub async fn wait_until<F: FnMut() -> bool>(mut condition: F) {
+    for _ in 0..100_000 {
+        if condition() {
+            return;
+        }
+        tokio::task::yield_now().await;
+    }
+    panic!("condition was not satisfied before the bounded yield budget elapsed");
+}
+
+/// Wraps a scenario in a bounded timeout so a regression fails instead of hanging.
+pub async fn within<F: Future>(future: F) -> F::Output {
+    tokio::time::timeout(Duration::from_secs(10), future)
+        .await
+        .expect("test scenario exceeded its bounded deadline")
+}
+
+/// One-shot, lost-wakeup-free asynchronous gate built on `tokio::sync::watch`.
+#[derive(Clone)]
+pub struct Gate {
+    sender: tokio::sync::watch::Sender<bool>,
+    receiver: tokio::sync::watch::Receiver<bool>,
+}
+
+impl Default for Gate {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Gate {
+    pub fn new() -> Self {
+        let (sender, receiver) = tokio::sync::watch::channel(false);
+        Self { sender, receiver }
+    }
+
+    pub fn open(&self) {
+        let _ = self.sender.send(true);
+    }
+
+    pub fn is_open(&self) -> bool {
+        *self.receiver.borrow()
+    }
+
+    pub async fn wait(&self) {
+        let mut receiver = self.receiver.clone();
+        loop {
+            if *receiver.borrow() {
+                return;
+            }
+            if receiver.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+}
+
+// --- Fake LLM provider ---
+
+/// Test responder receiving the caller scope, the request, and the 0-based call index.
+pub type Respond =
+    Arc<dyn Fn(Scope, LlmRequest, usize) -> BoxFuture<'static, CoreResult<LlmResponse>> + Send + Sync>;
+
+pub struct FakeProvider {
+    id: String,
+    responder: Respond,
+    calls: Mutex<Vec<LlmRequest>>,
+    scopes: Mutex<Vec<Scope>>,
+}
+
+impl FakeProvider {
+    pub fn new(id: &str, responder: Respond) -> Arc<Self> {
+        Arc::new(Self {
+            id: id.to_string(),
+            responder,
+            calls: Mutex::new(Vec::new()),
+            scopes: Mutex::new(Vec::new()),
+        })
+    }
+
+    pub fn call_count(&self) -> usize {
+        self.calls.lock().unwrap().len()
+    }
+
+    pub fn requests(&self) -> Vec<LlmRequest> {
+        self.calls.lock().unwrap().clone()
+    }
+
+    pub fn request(&self, index: usize) -> LlmRequest {
+        self.calls.lock().unwrap()[index].clone()
+    }
+
+    pub fn scopes(&self) -> Vec<Scope> {
+        self.scopes.lock().unwrap().clone()
+    }
+
+    pub fn scope(&self, index: usize) -> Scope {
+        self.scopes.lock().unwrap()[index].clone()
+    }
+}
+
+#[async_trait]
+impl LlmProvider for FakeProvider {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    async fn complete(&self, scope: &Scope, req: &LlmRequest) -> CoreResult<LlmResponse> {
+        let index = {
+            let mut calls = self.calls.lock().unwrap();
+            let index = calls.len();
+            calls.push(req.clone());
+            index
+        };
+        self.scopes.lock().unwrap().push(scope.clone());
+        (self.responder)(scope.clone(), req.clone(), index).await
+    }
+
+    async fn stream(&self, scope: &Scope, req: &LlmRequest) -> CoreResult<LlmEventStream> {
+        // The runtime assembles the response through a streaming delta plus Completed event.
+        let response = self.complete(scope, req).await?;
+        let content = response.message.content.clone();
+        let mut items: Vec<CoreResult<LlmStreamEvent>> = Vec::with_capacity(2);
+        if !content.is_empty() {
+            items.push(Ok(LlmStreamEvent::TextDelta(content)));
+        }
+        items.push(Ok(LlmStreamEvent::Completed(response)));
+        Ok(Box::pin(futures_util::stream::iter(items)))
+    }
+}
+
+/// Assistant text response with deterministic token accounting.
+pub fn text_response(content: &str) -> LlmResponse {
+    LlmResponse {
+        message: DialogMessage::assistant(content.to_string(), Vec::new(), 1),
+        finish_reason: FinishReason::Stop,
+        usage: TokenUsage {
+            input_tokens: 3,
+            output_tokens: 5,
+        },
+        extra: serde_json::Map::new(),
+    }
+}
+
+/// Assistant response requesting one or more tool calls.
+pub fn tool_response(content: &str, calls: Vec<ToolCallRequest>) -> LlmResponse {
+    LlmResponse {
+        message: DialogMessage::assistant(content.to_string(), calls, 1),
+        finish_reason: FinishReason::ToolCalls,
+        usage: TokenUsage {
+            input_tokens: 2,
+            output_tokens: 4,
+        },
+        extra: serde_json::Map::new(),
+    }
+}
+
+pub fn tool_call(id: &str, name: &str, args: &[(&str, serde_json::Value)]) -> ToolCallRequest {
+    let mut arguments = serde_json::Map::new();
+    for (key, value) in args {
+        arguments.insert((*key).to_string(), value.clone());
+    }
+    ToolCallRequest {
+        id: id.to_string(),
+        name: name.to_string(),
+        arguments,
+    }
+}
+
+pub fn ok_results(calls: &[ToolCallRequest]) -> Vec<ToolCallResult> {
+    calls
+        .iter()
+        .map(|call| ToolCallResult {
+            call_id: call.id.clone(),
+            name: call.name.clone(),
+            output: format!("executed:{}", call.name),
+            is_error: false,
+            truncated: false,
+        })
+        .collect()
+}
+
+pub fn last_message(req: &LlmRequest) -> Option<&DialogMessage> {
+    req.messages.last()
+}
+
+/// Boxes an already-assembled provider response as a fake responder result.
+pub fn respond_ok(
+    response: LlmResponse,
+) -> BoxFuture<'static, CoreResult<LlmResponse>> {
+    Box::pin(async move { Ok(response) })
+}
+
+/// Boxes an immediate successful tool batch result.
+pub fn respond_ok_results(
+    calls: Vec<ToolCallRequest>,
+) -> BoxFuture<'static, CoreResult<Vec<ToolCallResult>>> {
+    Box::pin(async move { Ok(ok_results(&calls)) })
+}
+
+/// Builds an `Isolated`-style spec that tests can adjust field-by-field.
+pub fn subagent_spec(task: &str, context_mode: rcode_protocol::ContextMode) -> rcode_protocol::SubagentSpec {
+    rcode_protocol::SubagentSpec {
+        name: None,
+        task: task.to_string(),
+        context_mode,
+        system_prompt_override: None,
+        provider_override: None,
+        model_override: None,
+        allowed_tools: None,
+        max_iterations: None,
+        timeout_ms: None,
+        extra: serde_json::Map::new(),
+    }
+}
+
+// --- Fake tool executor ---
+
+#[derive(Clone)]
+pub struct CapturedBatch {
+    pub batch_id: String,
+    pub calls: Vec<ToolCallRequest>,
+    /// `TURN_STATE.iteration` as observed at execution time, before the live scope advances.
+    pub iteration: Option<u32>,
+}
+
+pub type ExecuteBatch =
+    Arc<dyn Fn(Scope, String, Vec<ToolCallRequest>) -> BoxFuture<'static, CoreResult<Vec<ToolCallResult>>> + Send + Sync>;
+
+pub struct FakeExecutor {
+    responder: ExecuteBatch,
+    batches: Mutex<Vec<CapturedBatch>>,
+    scopes: Mutex<Vec<Scope>>,
+}
+
+impl FakeExecutor {
+    pub fn new(responder: ExecuteBatch) -> Arc<Self> {
+        Arc::new(Self {
+            responder,
+            batches: Mutex::new(Vec::new()),
+            scopes: Mutex::new(Vec::new()),
+        })
+    }
+
+    pub fn batches(&self) -> Vec<CapturedBatch> {
+        self.batches.lock().unwrap().clone()
+    }
+
+    pub fn scopes(&self) -> Vec<Scope> {
+        self.scopes.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl ToolExecutor for FakeExecutor {
+    async fn execute_batch(
+        &self,
+        scope: &Scope,
+        batch_id: String,
+        calls: Vec<ToolCallRequest>,
+    ) -> CoreResult<Vec<ToolCallResult>> {
+        let iteration = scope
+            .get_local(&keys::TURN_STATE)
+            .ok()
+            .flatten()
+            .map(|state| state.iteration);
+        self.batches.lock().unwrap().push(CapturedBatch {
+            batch_id: batch_id.clone(),
+            calls: calls.clone(),
+            iteration,
+        });
+        self.scopes.lock().unwrap().push(scope.clone());
+        (self.responder)(scope.clone(), batch_id, calls).await
+    }
+}
+
+// --- Fake session store ---
+
+/// Extension identity carried by this test double's `CoreError::External` (`PROTO-API-06`).
+pub const STORE_IDENTITY: &str = "memory_store";
+
+fn store_external(message: String) -> CoreError {
+    CoreError::External {
+        extension: STORE_IDENTITY.to_string(),
+        message,
+    }
+}
+
+fn missing_session(session_id: &SessionId) -> CoreError {
+    store_external(format!("unknown session '{}'", session_id.0))
+}
+
+fn duplicate_session(session_id: &SessionId) -> CoreError {
+    store_external(format!("session '{}' already exists", session_id.0))
+}
+
+/// One lease-bound operation observed by [`MemoryStore`], used to prove handle propagation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeaseOp {
+    pub lease_id: usize,
+    pub agent_id: AgentId,
+    pub operation: &'static str,
+}
+
+#[derive(Default)]
+struct StoreInner {
+    sessions: Mutex<HashMap<SessionId, SessionMeta>>,
+    messages: Mutex<HashMap<(SessionId, AgentId), Vec<DialogMessage>>>,
+    forks: Mutex<Vec<(SessionId, AgentId, AgentId)>>,
+    locks: Mutex<HashMap<SessionId, Arc<tokio::sync::Semaphore>>>,
+    next_lease_id: AtomicUsize,
+    lease_session_calls: AtomicUsize,
+    lease_releases: AtomicUsize,
+    active_leases: AtomicUsize,
+    load_session_calls: AtomicUsize,
+    create_session_calls: AtomicUsize,
+    internal_lease_acquisitions: AtomicUsize,
+    internal_lease_releases: AtomicUsize,
+    lease_handles: Mutex<Vec<usize>>,
+    lease_ops: Mutex<Vec<LeaseOp>>,
+    /// Test-controlled gate inside `load_session`, to overlap concurrent attaches.
+    load_entered: Gate,
+    load_gate: Mutex<Option<Gate>>,
+    /// Test-controlled gate inside `create_session`, to park the ingress consumer.
+    create_entered: Mutex<Gate>,
+    create_gate: Mutex<Option<Gate>>,
+}
+
+/// Recording session store with exclusive per-session leases, matching `PROTO-API-06`.
+pub struct MemoryStore {
+    inner: Arc<StoreInner>,
+}
+
+impl Default for MemoryStore {
+    fn default() -> Self {
+        Self {
+            inner: Arc::new(StoreInner::default()),
+        }
+    }
+}
+
+impl MemoryStore {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub fn messages(&self, session: &SessionId, agent: &AgentId) -> Vec<DialogMessage> {
+        self.inner
+            .messages
+            .lock()
+            .unwrap()
+            .get(&(session.clone(), agent.clone()))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// All messages for one session across every agent, sorted by (agent, insertion order).
+    pub fn session_messages(&self, session: &SessionId) -> Vec<(AgentId, Vec<DialogMessage>)> {
+        let mut entries: Vec<(AgentId, Vec<DialogMessage>)> = self
+            .inner
+            .messages
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|((stored_session, _), _)| stored_session == session)
+            .map(|((_, agent), messages)| (agent.clone(), messages.clone()))
+            .collect();
+        entries.sort_by(|left, right| left.0.0.cmp(&right.0.0));
+        entries
+    }
+
+    pub fn forks(&self) -> Vec<(SessionId, AgentId, AgentId)> {
+        self.inner.forks.lock().unwrap().clone()
+    }
+
+    pub fn lease_session_calls(&self) -> usize {
+        self.inner.lease_session_calls.load(Ordering::SeqCst)
+    }
+
+    pub fn lease_releases(&self) -> usize {
+        self.inner.lease_releases.load(Ordering::SeqCst)
+    }
+
+    pub fn active_lease_count(&self) -> usize {
+        self.inner.active_leases.load(Ordering::SeqCst)
+    }
+
+    pub fn load_session_calls(&self) -> usize {
+        self.inner.load_session_calls.load(Ordering::SeqCst)
+    }
+
+    pub fn create_session_calls(&self) -> usize {
+        self.inner.create_session_calls.load(Ordering::SeqCst)
+    }
+
+    pub fn internal_lease_acquisitions(&self) -> usize {
+        self.inner.internal_lease_acquisitions.load(Ordering::SeqCst)
+    }
+
+    pub fn internal_lease_releases(&self) -> usize {
+        self.inner.internal_lease_releases.load(Ordering::SeqCst)
+    }
+
+    pub fn lease_handles(&self) -> Vec<usize> {
+        self.inner.lease_handles.lock().unwrap().clone()
+    }
+
+    pub fn lease_ops(&self) -> Vec<LeaseOp> {
+        self.inner.lease_ops.lock().unwrap().clone()
+    }
+
+    /// Blocks [`load_session`](SessionStore::load_session) inside the standalone read until the
+    /// gate opens, so attach tests can deterministically overlap concurrent attaches.
+    pub fn hold_loads_until(&self, gate: Gate) {
+        *self.inner.load_gate.lock().unwrap() = Some(gate);
+    }
+
+    pub fn load_entered(&self) -> Gate {
+        self.inner.load_entered.clone()
+    }
+
+    /// Blocks [`create_session`](SessionStore::create_session) inside the store until the gate
+    /// opens, deterministically parking the runtime ingress consumer during a drain test.
+    pub fn hold_creates_until(&self, gate: Gate) {
+        *self.inner.create_entered.lock().unwrap() = Gate::new();
+        *self.inner.create_gate.lock().unwrap() = Some(gate);
+    }
+
+    pub fn create_entered(&self) -> Gate {
+        self.inner.create_entered.lock().unwrap().clone()
+    }
+
+    async fn acquire_internal(
+        &self,
+        lock: &Arc<tokio::sync::Semaphore>,
+    ) -> CoreResult<tokio::sync::OwnedSemaphorePermit> {
+        let permit = Arc::clone(lock)
+            .acquire_owned()
+            .await
+            .map_err(|_| store_external("session lease is unavailable".to_string()))?;
+        self.inner
+            .internal_lease_acquisitions
+            .fetch_add(1, Ordering::SeqCst);
+        Ok(permit)
+    }
+
+    fn release_internal(&self, permit: tokio::sync::OwnedSemaphorePermit) {
+        drop(permit);
+        self.inner
+            .internal_lease_releases
+            .fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[async_trait]
+impl SessionStore for MemoryStore {
+    async fn create_session(&self, meta: SessionMeta) -> CoreResult<()> {
+        self.inner.create_entered.lock().unwrap().open();
+        let create_gate = self.inner.create_gate.lock().unwrap().clone();
+        if let Some(gate) = create_gate {
+            gate.wait().await;
+        }
+        self.inner.create_session_calls.fetch_add(1, Ordering::SeqCst);
+        let lock = Arc::new(tokio::sync::Semaphore::new(1));
+        {
+            let mut sessions = self.inner.sessions.lock().unwrap();
+            if sessions.contains_key(&meta.session_id) {
+                return Err(duplicate_session(&meta.session_id));
+            }
+            sessions.insert(meta.session_id.clone(), meta.clone());
+            self.inner
+                .locks
+                .lock()
+                .unwrap()
+                .insert(meta.session_id.clone(), Arc::clone(&lock));
+        }
+        let permit = self.acquire_internal(&lock).await?;
+        let current = self
+            .inner
+            .locks
+            .lock()
+            .unwrap()
+            .get(&meta.session_id)
+            .map_or(false, |current| Arc::ptr_eq(current, &lock));
+        self.release_internal(permit);
+        if current {
+            Ok(())
+        } else {
+            Err(missing_session(&meta.session_id))
+        }
+    }
+
+    async fn list_sessions(&self) -> CoreResult<Vec<SessionMeta>> {
+        let mut sessions: Vec<SessionMeta> = self
+            .inner
+            .sessions
+            .lock()
+            .unwrap()
+            .values()
+            .cloned()
+            .collect();
+        sessions.sort_by(|left, right| left.session_id.0.cmp(&right.session_id.0));
+        Ok(sessions)
+    }
+
+    async fn load_session(&self, session_id: &SessionId) -> CoreResult<SessionMeta> {
+        self.inner
+            .load_session_calls
+            .fetch_add(1, Ordering::SeqCst);
+        self.inner.load_entered.open();
+        let load_gate = self.inner.load_gate.lock().unwrap().clone();
+        if let Some(gate) = load_gate {
+            gate.wait().await;
+        }
+        let (meta, lock) = {
+            let sessions = self.inner.sessions.lock().unwrap();
+            let meta = sessions
+                .get(session_id)
+                .cloned()
+                .ok_or_else(|| missing_session(session_id))?;
+            let lock = self
+                .inner
+                .locks
+                .lock()
+                .unwrap()
+                .get(session_id)
+                .cloned()
+                .ok_or_else(|| missing_session(session_id))?;
+            (meta, lock)
+        };
+        let permit = self.acquire_internal(&lock).await?;
+        let current = self
+            .inner
+            .locks
+            .lock()
+            .unwrap()
+            .get(session_id)
+            .map_or(false, |current| Arc::ptr_eq(current, &lock));
+        self.release_internal(permit);
+        if current {
+            Ok(meta)
+        } else {
+            Err(missing_session(session_id))
+        }
+    }
+
+    async fn delete_session(&self, session_id: &SessionId) -> CoreResult<()> {
+        let lock = {
+            let sessions = self.inner.sessions.lock().unwrap();
+            if !sessions.contains_key(session_id) {
+                return Ok(());
+            }
+            self.inner.locks.lock().unwrap().get(session_id).cloned()
+        };
+        let Some(lock) = lock else {
+            return Ok(());
+        };
+        let permit = self.acquire_internal(&lock).await?;
+        let removed = {
+            let mut sessions = self.inner.sessions.lock().unwrap();
+            let mut locks = self.inner.locks.lock().unwrap();
+            if locks
+                .get(session_id)
+                .map_or(false, |current| Arc::ptr_eq(current, &lock))
+            {
+                sessions.remove(session_id);
+                locks.remove(session_id);
+                true
+            } else {
+                false
+            }
+        };
+        if removed {
+            self.inner
+                .messages
+                .lock()
+                .unwrap()
+                .retain(|(stored_session, _), _| stored_session != session_id);
+        }
+        self.release_internal(permit);
+        Ok(())
+    }
+
+    async fn lease_session(
+        &self,
+        session_id: &SessionId,
+    ) -> CoreResult<Arc<dyn rcode_protocol::SessionLease>> {
+        self.inner
+            .lease_session_calls
+            .fetch_add(1, Ordering::SeqCst);
+        let lock = self
+            .inner
+            .locks
+            .lock()
+            .unwrap()
+            .get(session_id)
+            .cloned()
+            .ok_or_else(|| missing_session(session_id))?;
+        let permit = Arc::clone(&lock)
+            .acquire_owned()
+            .await
+            .map_err(|_| store_external("session lease is unavailable".to_string()))?;
+        let current = self
+            .inner
+            .locks
+            .lock()
+            .unwrap()
+            .get(session_id)
+            .map_or(false, |current| Arc::ptr_eq(current, &lock));
+        if !current {
+            return Err(missing_session(session_id));
+        }
+        let lease_id = self.inner.next_lease_id.fetch_add(1, Ordering::SeqCst);
+        self.inner.active_leases.fetch_add(1, Ordering::SeqCst);
+        self.inner.lease_handles.lock().unwrap().push(lease_id);
+        Ok(Arc::new(MemoryLease {
+            lease_id,
+            session_id: session_id.clone(),
+            inner: Arc::clone(&self.inner),
+            permit: Mutex::new(Some(permit)),
+        }))
+    }
+}
+
+struct MemoryLease {
+    lease_id: usize,
+    session_id: SessionId,
+    inner: Arc<StoreInner>,
+    permit: Mutex<Option<tokio::sync::OwnedSemaphorePermit>>,
+}
+
+impl MemoryLease {
+    fn ensure_active(&self) -> CoreResult<()> {
+        if self.permit.lock().unwrap().is_none() {
+            return Err(store_external(format!(
+                "session lease already released: {}",
+                self.session_id.0
+            )));
+        }
+        Ok(())
+    }
+
+    fn record(&self, operation: &'static str, agent_id: &AgentId) {
+        self.inner.lease_ops.lock().unwrap().push(LeaseOp {
+            lease_id: self.lease_id,
+            agent_id: agent_id.clone(),
+            operation,
+        });
+    }
+}
+
+impl Drop for MemoryLease {
+    fn drop(&mut self) {
+        if let Some(permit) = self.permit.lock().unwrap().take() {
+            drop(permit);
+            self.inner.active_leases.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
+
+#[async_trait]
+impl rcode_protocol::SessionLease for MemoryLease {
+    fn session_id(&self) -> &SessionId {
+        &self.session_id
+    }
+
+    async fn append_message(
+        &self,
+        agent_id: &AgentId,
+        message: DialogMessage,
+    ) -> CoreResult<()> {
+        self.ensure_active()?;
+        self.record("append", agent_id);
+        if !self
+            .inner
+            .sessions
+            .lock()
+            .unwrap()
+            .contains_key(&self.session_id)
+        {
+            return Err(missing_session(&self.session_id));
+        }
+        self.inner
+            .messages
+            .lock()
+            .unwrap()
+            .entry((self.session_id.clone(), agent_id.clone()))
+            .or_default()
+            .push(message);
+        Ok(())
+    }
+
+    async fn load_messages(&self, agent_id: &AgentId) -> CoreResult<Vec<DialogMessage>> {
+        self.ensure_active()?;
+        self.record("load", agent_id);
+        if !self
+            .inner
+            .sessions
+            .lock()
+            .unwrap()
+            .contains_key(&self.session_id)
+        {
+            return Err(missing_session(&self.session_id));
+        }
+        Ok(self
+            .inner
+            .messages
+            .lock()
+            .unwrap()
+            .get(&(self.session_id.clone(), agent_id.clone()))
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    async fn fork_messages(
+        &self,
+        source_agent: &AgentId,
+        target_agent: &AgentId,
+    ) -> CoreResult<()> {
+        self.ensure_active()?;
+        self.record("fork-source", source_agent);
+        self.record("fork-target", target_agent);
+        if !self
+            .inner
+            .sessions
+            .lock()
+            .unwrap()
+            .contains_key(&self.session_id)
+        {
+            return Err(missing_session(&self.session_id));
+        }
+        let snapshot = self
+            .inner
+            .messages
+            .lock()
+            .unwrap()
+            .get(&(self.session_id.clone(), source_agent.clone()))
+            .cloned()
+            .unwrap_or_default();
+        self.inner
+            .messages
+            .lock()
+            .unwrap()
+            .insert((self.session_id.clone(), target_agent.clone()), snapshot);
+        self.inner.forks.lock().unwrap().push((
+            self.session_id.clone(),
+            source_agent.clone(),
+            target_agent.clone(),
+        ));
+        Ok(())
+    }
+
+    async fn release(&self) -> CoreResult<()> {
+        let permit = self.permit.lock().unwrap().take();
+        if let Some(permit) = permit {
+            drop(permit);
+            self.inner.active_leases.fetch_sub(1, Ordering::SeqCst);
+            self.inner.lease_releases.fetch_add(1, Ordering::SeqCst);
+        }
+        Ok(())
+    }
+}
+
+// --- Harness ---
+
+pub struct Harness {
+    pub root: Scope,
+    pub extension: Arc<dyn Extension>,
+    pub providers: Arc<ProviderRegistry>,
+    pub tools: Arc<ToolRegistry>,
+    pub controller: Arc<dyn SessionController>,
+    pub spawner: Arc<dyn SubagentSpawner>,
+    run_task: Option<tokio::task::JoinHandle<CoreResult<()>>>,
+}
+
+impl Harness {
+    pub async fn start<F>(config: &AgentRuntimeConfig, setup: F) -> Self
+    where
+        F: FnOnce(&Scope, &Arc<ProviderRegistry>, &Arc<ToolRegistry>),
+    {
+        let root = Scope::new_root(config_document(config));
+        let providers = Arc::new(ProviderRegistry::new());
+        let tools = Arc::new(ToolRegistry::new());
+        root.register_service::<ProviderRegistry>(Arc::clone(&providers))
+            .expect("provider registry service");
+        root.register_service::<ToolRegistry>(Arc::clone(&tools))
+            .expect("tool registry service");
+        setup(&root, &providers, &tools);
+
+        let extension = create_extension().expect("agent runtime factory");
+        extension.init(&root).await.expect("agent runtime init");
+        // Standalone `Scope::new_root` compositions are not driven by `Engine::init`, so the
+        // startup configuration must be frozen explicitly before any test may hot-reload.
+        root.config_store()
+            .freeze_startup()
+            .expect("freeze standalone startup configuration");
+        let controller = root
+            .require_service::<dyn SessionController>()
+            .expect("session controller service");
+        let spawner = root
+            .require_service::<dyn SubagentSpawner>()
+            .expect("subagent spawner service");
+
+        let run_scope = root.clone();
+        let run_extension = Arc::clone(&extension);
+        let run_task = tokio::spawn(async move { run_extension.run(run_scope).await });
+
+        Self {
+            root,
+            extension,
+            providers,
+            tools,
+            controller,
+            spawner,
+            run_task: Some(run_task),
+        }
+    }
+
+    pub async fn stop(mut self) {
+        self.root.cancel();
+        if let Some(run_task) = self.run_task.take() {
+            let _ = run_task.await;
+        }
+        self.extension
+            .shutdown(&self.root)
+            .await
+            .expect("agent runtime shutdown");
+    }
+
+    pub async fn create_session(&self) -> SessionMeta {
+        self.controller
+            .create_session(None, Vec::new(), BTreeMap::new())
+            .await
+            .expect("create session")
+    }
+
+    /// Samples the extension's structural checkpoint participant (`AGT-API-08`).
+    pub fn checkpoint_participant(&self) -> Arc<dyn CheckpointParticipant> {
+        match self.extension.checkpoint_participation() {
+            CheckpointParticipation::Participant(participant) => participant,
+            CheckpointParticipation::Stateless => {
+                panic!("agent_runtime must declare a checkpoint participant")
+            }
+        }
+    }
+
+    /// Drives one graceful-quiescence phase through the extension's public lifecycle contract.
+    pub async fn quiesce(&self, phase: QuiescePhase) {
+        self.extension
+            .quiesce(&self.root, phase)
+            .await
+            .expect("agent runtime quiesce phase");
+    }
+
+    pub fn subscribe<T: Send + Sync + 'static>(&self, topic: &EventTopic<T>) -> EventReceiver<T> {
+        self.root
+            .event_bus()
+            .subscribe(topic, ScopeFilter::All)
+            .expect("subscribe")
+    }
+
+    pub fn observe<T: Send + Sync + 'static>(&self, topic: &EventTopic<T>) -> EventReceiver<T> {
+        self.root
+            .event_bus()
+            .subscribe_observer(topic, ScopeFilter::All)
+            .expect("observe")
+    }
+
+    pub async fn publish<T: Send + Sync + 'static>(&self, topic: &EventTopic<T>, payload: T) {
+        self.root
+            .event_bus()
+            .publish(topic, &self.root, "test", None, payload)
+            .await
+            .expect("publish event");
+    }
+
+    pub async fn submit(&self, session: &SessionId, turn: &str, input: &str) {
+        self.publish(
+            &topics::SESSION_TURN_SUBMITTED,
+            TurnSubmittedEvent {
+                session_id: session.clone(),
+                turn_id: TurnId::new(turn),
+                input: input.to_string(),
+                source_frontend: "test".to_string(),
+            },
+        )
+        .await;
+    }
+
+    pub async fn next_completion(
+        receiver: &mut EventReceiver<rcode_protocol::TurnCompletedEvent>,
+        turn_id: &TurnId,
+    ) -> rcode_protocol::TurnCompletedEvent {
+        loop {
+            let envelope = receiver.recv().await.expect("turn completed channel closed");
+            if &envelope.payload.turn_id == turn_id {
+                return (*envelope.payload).clone();
+            }
+        }
+    }
+
+    /// Registers an executor service; the runtime resolves it per turn through the caller scope.
+    pub fn register_executor(&self, executor: Arc<dyn ToolExecutor>) {
+        self.root
+            .register_service::<dyn ToolExecutor>(executor)
+            .expect("tool executor service");
+    }
+
+    /// Registers an external session store service (`AGT-DEC-02` upgrade path).
+    pub fn register_store(&self, store: Arc<dyn SessionStore>) {
+        self.root
+            .register_service::<dyn SessionStore>(store)
+            .expect("session store service");
+    }
+}
+
+// --- Shared test state helpers ---
+
+#[derive(Default)]
+pub struct Counter {
+    value: AtomicUsize,
+}
+
+impl Counter {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub fn increment(&self) -> usize {
+        self.value.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    pub fn decrement(&self) -> usize {
+        self.value.fetch_sub(1, Ordering::SeqCst) - 1
+    }
+
+    pub fn get(&self) -> usize {
+        self.value.load(Ordering::SeqCst)
+    }
+}
+
+/// Mimics `AtomicBool` peaking without a separate crate; used by concurrency tests.
+#[derive(Default)]
+pub struct Peak {
+    value: AtomicUsize,
+}
+
+impl Peak {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub fn observe(&self, value: usize) {
+        self.value.fetch_max(value, Ordering::SeqCst);
+    }
+
+    pub fn get(&self) -> usize {
+        self.value.load(Ordering::SeqCst)
+    }
+}

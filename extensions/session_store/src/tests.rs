@@ -1,0 +1,3143 @@
+//! Deterministic, isolated tests for both storage backends (`STR-ACC-01..11`, `CTR-INV-07`).
+//!
+//! Every test builds its own `Scope::new_root(...)` (never a `std::env` / CWD mutation) and the
+//! JSONL tests own a unique `tempfile::TempDir`. The default-layout tests inject a temporary
+//! home reader and never consult the real home directory. Concurrency is synchronized with a
+//! `Barrier` or a per-instance transaction/listing gate, and hot-reload tests observe the
+//! store's settings watch channel, never sleeps. Lease tests use poll-once futures plus
+//! (where a multi-step operation must complete) a bounded safety timeout, never a
+//! synchronization sleep.
+//!
+//! Spec: STR-ACC-01..16
+
+use super::*;
+use crate::home::HomeReader;
+use crate::jsonl::{JsonlSessionStore, ListingGate, TransactionGate};
+use crate::locks::shared_session_gate;
+use crate::runtime::{HotSettings, StoreRuntime};
+use rcode_core::{
+    ConfigDocument, ConfigPath, ConfigReloadStatus, CoreError, CoreResult, EventEnvelope,
+    EventReceiver, Extension, Scope, ScopeFilter, TOPIC_CONFIG_RELOADED,
+    TOPIC_CONFIG_RESTART_REQUIRED,
+};
+use rcode_protocol::{
+    AgentId, DialogMessage, Role, SessionId, SessionMeta, SessionStore, ToolCallRequest,
+    ToolCallResult,
+};
+use serde_json::{json, Map, Value};
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+struct Harness {
+    scope: Scope,
+    extension: Arc<SessionStoreExtension>,
+    store: Arc<dyn SessionStore>,
+}
+
+fn memory_config() -> SessionStoreConfig {
+    SessionStoreConfig {
+        backend: StoreBackend::Memory,
+        data_dir: None,
+        max_messages_per_context: None,
+        fsync_on_append: false,
+    }
+}
+
+fn jsonl_config(data_dir: &Path) -> SessionStoreConfig {
+    SessionStoreConfig {
+        backend: StoreBackend::Jsonl,
+        data_dir: Some(data_dir.to_path_buf()),
+        max_messages_per_context: None,
+        fsync_on_append: false,
+    }
+}
+
+/// JSONL configuration with the omitted `data_dir` (default home layout).
+fn home_jsonl_config(max_messages_per_context: Option<usize>) -> SessionStoreConfig {
+    SessionStoreConfig {
+        backend: StoreBackend::Jsonl,
+        data_dir: None,
+        max_messages_per_context,
+        fsync_on_append: false,
+    }
+}
+
+fn document(config: &SessionStoreConfig) -> ConfigDocument {
+    let mut document = ConfigDocument::new();
+    document.insert(
+        CONFIG_NAMESPACE.to_string(),
+        serde_json::to_value(config).expect("serialize session_store config"),
+    );
+    document
+}
+
+fn raw_document(section: Value) -> ConfigDocument {
+    let mut document = ConfigDocument::new();
+    document.insert(CONFIG_NAMESPACE.to_string(), section);
+    document
+}
+
+fn restart_paths() -> Vec<ConfigPath> {
+    vec![
+        ConfigPath::new([CONFIG_NAMESPACE, "backend"]).expect("valid backend path"),
+        ConfigPath::new([CONFIG_NAMESPACE, "data_dir"]).expect("valid data_dir path"),
+    ]
+}
+
+fn data_dir_path() -> ConfigPath {
+    ConfigPath::new([CONFIG_NAMESPACE, "data_dir"]).expect("valid data_dir path")
+}
+
+fn home_reader(home: impl Into<PathBuf>) -> HomeReader {
+    let home = home.into();
+    Arc::new(move || Some(home.clone()))
+}
+
+fn missing_home_reader() -> HomeReader {
+    Arc::new(|| None)
+}
+
+async fn setup(config: SessionStoreConfig) -> Harness {
+    setup_document(document(&config)).await
+}
+
+async fn setup_document(initial: ConfigDocument) -> Harness {
+    let scope = Scope::new_root(initial);
+    let extension = Arc::new(SessionStoreExtension::new());
+    extension.init(&scope).await.expect("extension init");
+    scope.config_store().freeze_startup().expect("freeze config store");
+    let store = scope
+        .require_service::<dyn SessionStore>()
+        .expect("SessionStore service registered");
+    Harness { scope, extension, store }
+}
+
+async fn setup_with_home(config: SessionStoreConfig, home: HomeReader) -> Harness {
+    let scope = Scope::new_root(document(&config));
+    let extension = Arc::new(SessionStoreExtension::with_home_reader(home));
+    extension.init(&scope).await.expect("extension init");
+    scope.config_store().freeze_startup().expect("freeze config store");
+    let store = scope
+        .require_service::<dyn SessionStore>()
+        .expect("SessionStore service registered");
+    Harness { scope, extension, store }
+}
+
+fn spawn_run(
+    extension: &Arc<SessionStoreExtension>,
+    scope: &Scope,
+) -> tokio::task::JoinHandle<CoreResult<()>> {
+    let extension = Arc::clone(extension);
+    let scope = scope.clone();
+    tokio::spawn(async move { extension.run(scope).await })
+}
+
+async fn wait_for_settings(
+    mut settings: tokio::sync::watch::Receiver<HotSettings>,
+    max_messages: Option<usize>,
+    fsync: bool,
+) {
+    loop {
+        let applied = {
+            let hot = settings.borrow();
+            hot.max_messages_per_context == max_messages && hot.fsync_on_append == fsync
+        };
+        if applied {
+            return;
+        }
+        settings.changed().await.expect("session_store settings watch closed");
+    }
+}
+
+/// Polls an observer receiver exactly once: a queued event wins over the immediately-ready
+/// fallback, so absent events are detected without sleeps or timeouts.
+async fn try_recv<T: Send + Sync + 'static>(
+    receiver: &mut EventReceiver<T>,
+) -> Option<EventEnvelope<T>> {
+    tokio::select! {
+        biased;
+        event = receiver.recv() => event,
+        _ = std::future::ready(()) => None,
+    }
+}
+
+fn json_map(entries: &[(&str, Value)]) -> Map<String, Value> {
+    entries.iter().map(|(key, value)| ((*key).to_string(), value.clone())).collect()
+}
+
+fn rich_meta(session_id: &SessionId, created_at_ms: u64) -> SessionMeta {
+    SessionMeta {
+        session_id: session_id.clone(),
+        title: Some(format!("session {}", session_id.0)),
+        created_at_ms,
+        tags: vec!["alpha".to_string(), "beta".to_string()],
+        metadata: BTreeMap::from([
+            ("owner".to_string(), "tester".to_string()),
+            ("nested:key".to_string(), "值".to_string()),
+        ]),
+        extra: json_map(&[("custom", json!({"count": [1, 2, 3], "flag": true}))]),
+    }
+}
+
+fn rich_messages() -> Vec<DialogMessage> {
+    let mut user = DialogMessage::user("hello", 11);
+    user.extra.insert("request_id".to_string(), json!("req-1"));
+
+    let tool_call = ToolCallRequest {
+        id: "call-1".to_string(),
+        name: "shell".to_string(),
+        arguments: json_map(&[("argv", json!(["ls", "-la"]))]),
+    };
+    let mut assistant = DialogMessage::assistant("", vec![tool_call], 12);
+    assistant
+        .extra
+        .insert("provider".to_string(), json!({"name": "mock", "latency_ms": 7}));
+
+    let result = ToolCallResult {
+        call_id: "call-1".to_string(),
+        name: "shell".to_string(),
+        output: "ok".to_string(),
+        is_error: false,
+        truncated: false,
+    };
+    vec![
+        DialogMessage::system("be helpful", 10),
+        user,
+        assistant,
+        DialogMessage::tool_result(&result, 13),
+    ]
+}
+
+fn assert_external_identity<T>(result: CoreResult<T>, operation: &str) {
+    match result {
+        Err(CoreError::External { extension, message }) => {
+            assert_eq!(extension, "session_store", "{operation}: extension identity");
+            assert!(!message.is_empty(), "{operation}: empty error message");
+        }
+        Err(other) => panic!("{operation}: expected CoreError::External, got {other:?}"),
+        Ok(_) => panic!("{operation}: expected CoreError::External, got Ok"),
+    }
+}
+
+fn assert_external_session_error(result: CoreResult<()>, operation: &str) {
+    assert_external_identity(result, operation);
+}
+
+const TEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Bounded safety net for an operation that must eventually complete; it is never used to
+/// synchronize with another task.
+async fn must_complete<F: Future>(future: F) -> F::Output {
+    tokio::time::timeout(TEST_TIMEOUT, future)
+        .await
+        .expect("operation did not complete before the safety timeout")
+}
+
+/// Polls a lease-acquisition future exactly once and asserts it is still pending while
+/// another holder owns the lease (`STR-ACC-08`, `STR-ACC-09`).
+async fn assert_pending<F: Future>(future: &mut Pin<Box<F>>, operation: &str) {
+    tokio::select! {
+        biased;
+        _ = &mut *future => panic!("{operation}: acquisition completed while the lease was held"),
+        _ = std::future::ready(()) => {}
+    }
+}
+
+/// Test-only convenience for the message operations that now exist only on `SessionLease`:
+/// every helper acquires, uses, and releases a fresh lease (`STR-API-05`).
+#[async_trait::async_trait]
+trait StandaloneMessageOps {
+    async fn append_message(
+        &self,
+        session_id: &SessionId,
+        agent_id: &AgentId,
+        message: DialogMessage,
+    ) -> CoreResult<()>;
+    async fn load_messages(
+        &self,
+        session_id: &SessionId,
+        agent_id: &AgentId,
+    ) -> CoreResult<Vec<DialogMessage>>;
+    async fn fork_messages(
+        &self,
+        session_id: &SessionId,
+        source_agent: &AgentId,
+        target_agent: &AgentId,
+    ) -> CoreResult<()>;
+}
+
+#[async_trait::async_trait]
+impl<T: SessionStore + ?Sized> StandaloneMessageOps for T {
+    async fn append_message(
+        &self,
+        session_id: &SessionId,
+        agent_id: &AgentId,
+        message: DialogMessage,
+    ) -> CoreResult<()> {
+        let lease = self.lease_session(session_id).await?;
+        let result = lease.append_message(agent_id, message).await;
+        crate::common::released(result, lease.release().await)
+    }
+
+    async fn load_messages(
+        &self,
+        session_id: &SessionId,
+        agent_id: &AgentId,
+    ) -> CoreResult<Vec<DialogMessage>> {
+        let lease = self.lease_session(session_id).await?;
+        let result = lease.load_messages(agent_id).await;
+        crate::common::released(result, lease.release().await)
+    }
+
+    async fn fork_messages(
+        &self,
+        session_id: &SessionId,
+        source_agent: &AgentId,
+        target_agent: &AgentId,
+    ) -> CoreResult<()> {
+        let lease = self.lease_session(session_id).await?;
+        let result = lease.fork_messages(source_agent, target_agent).await;
+        crate::common::released(result, lease.release().await)
+    }
+}
+
+struct Snapshot {
+    sessions: Vec<SessionMeta>,
+    histories: Vec<(SessionId, AgentId, Vec<DialogMessage>)>,
+}
+
+/// Backend-agnostic contract exercise shared by the memory and JSONL tests (`STR-ACC-01..03`).
+async fn exercise_contract(store: &dyn SessionStore) -> Snapshot {
+    let main = SessionId::new("s1-main");
+    let unrelated = SessionId::new("s2-other");
+    let main_meta = rich_meta(&main, 100);
+    let unrelated_meta = rich_meta(&unrelated, 200);
+    store.create_session(main_meta.clone()).await.expect("create main");
+    store.create_session(unrelated_meta.clone()).await.expect("create other");
+
+    assert_eq!(
+        store.list_sessions().await.expect("list sessions"),
+        vec![main_meta.clone(), unrelated_meta.clone()]
+    );
+    assert_eq!(
+        must_complete(store.load_session(&main)).await.expect("load main metadata"),
+        main_meta
+    );
+
+    let main_agent = AgentId::new("main");
+    let child_agent = AgentId::new("child-1");
+    let second_child = AgentId::new("child-2");
+    let never_used = AgentId::new("never-used");
+    let empty_fork = AgentId::new("empty-fork");
+
+    // Missing-session operations are External errors carrying the store identity
+    // (`PROTO-API-06`, `STR-ACC-01`).
+    let ghost = SessionId::new("ghost");
+    assert_external_identity(
+        must_complete(store.load_session(&ghost)).await,
+        "load missing session",
+    );
+    assert_external_session_error(
+        store.append_message(&ghost, &main_agent, DialogMessage::user("x", 0)).await,
+        "append to missing session",
+    );
+    match store.load_messages(&ghost, &main_agent).await {
+        Err(CoreError::External { extension, .. }) => assert_eq!(extension, "session_store"),
+        other => panic!("load from missing session: expected External, got {other:?}"),
+    }
+    assert_external_session_error(
+        store.fork_messages(&ghost, &main_agent, &child_agent).await,
+        "fork from missing session",
+    );
+    store.delete_session(&ghost).await.expect("delete missing session is a no-op");
+
+    // Missing agents inside an existing session are empty, never errors (`STR-ACC-01`).
+    assert!(store
+        .load_messages(&main, &main_agent)
+        .await
+        .expect("empty history")
+        .is_empty());
+    store
+        .fork_messages(&main, &never_used, &empty_fork)
+        .await
+        .expect("fork missing source");
+    assert!(store
+        .load_messages(&main, &empty_fork)
+        .await
+        .expect("empty fork snapshot")
+        .is_empty());
+
+    let messages = rich_messages();
+    for message in &messages {
+        store
+            .append_message(&main, &main_agent, message.clone())
+            .await
+            .expect("append message");
+    }
+    assert_eq!(
+        store.load_messages(&main, &main_agent).await.expect("load main history"),
+        messages
+    );
+    assert!(store
+        .load_messages(&main, &never_used)
+        .await
+        .expect("unknown agent history")
+        .is_empty());
+
+    // Point-in-time fork, then strict divergence (`STR-ACC-03`, `STR-EXC-04`).
+    store
+        .fork_messages(&main, &main_agent, &child_agent)
+        .await
+        .expect("fork snapshot");
+    assert_eq!(
+        store.load_messages(&main, &child_agent).await.expect("child snapshot"),
+        messages
+    );
+    let parent_next = DialogMessage::user("parent next", 14);
+    let child_next = DialogMessage::user("child next", 15);
+    store
+        .append_message(&main, &main_agent, parent_next.clone())
+        .await
+        .expect("append parent");
+    store
+        .append_message(&main, &child_agent, child_next.clone())
+        .await
+        .expect("append child");
+    let parent_history = store.load_messages(&main, &main_agent).await.expect("parent history");
+    let child_history = store.load_messages(&main, &child_agent).await.expect("child history");
+    assert_eq!(parent_history.len(), 5);
+    assert_eq!(parent_history[4], parent_next);
+    assert_eq!(child_history.len(), 5);
+    assert_eq!(child_history[4], child_next);
+    assert!(parent_history.iter().all(|message| message.content != "child next"));
+    assert!(child_history.iter().all(|message| message.content != "parent next"));
+
+    // A later fork snapshots the parent state at that instant, including `parent_next`.
+    store
+        .fork_messages(&main, &main_agent, &second_child)
+        .await
+        .expect("second fork");
+    let second_history =
+        store.load_messages(&main, &second_child).await.expect("second child history");
+    assert_eq!(second_history, parent_history);
+
+    // Duplicate creates fail without overwriting metadata or history (`PROTO-API-06`).
+    match store.create_session(rich_meta(&main, 999)).await {
+        Err(CoreError::External { extension, .. }) => assert_eq!(extension, "session_store"),
+        other => panic!("duplicate create: expected External, got {other:?}"),
+    }
+    assert_eq!(
+        store.list_sessions().await.expect("metadata intact"),
+        vec![main_meta.clone(), unrelated_meta.clone()]
+    );
+    assert_eq!(
+        store.load_messages(&main, &main_agent).await.expect("parent history intact"),
+        parent_history
+    );
+    assert_eq!(
+        store.load_messages(&main, &child_agent).await.expect("child history intact"),
+        child_history
+    );
+
+    // Delete removes metadata plus histories and is idempotent.
+    store.delete_session(&unrelated).await.expect("delete session");
+    assert_eq!(store.list_sessions().await.expect("list after delete"), vec![main_meta.clone()]);
+    assert_external_identity(
+        must_complete(store.load_session(&unrelated)).await,
+        "load deleted session",
+    );
+    match store.load_messages(&unrelated, &main_agent).await {
+        Err(CoreError::External { extension, .. }) => assert_eq!(extension, "session_store"),
+        other => panic!("load deleted session: expected External, got {other:?}"),
+    }
+    store.delete_session(&unrelated).await.expect("delete missing session");
+    let recreated = rich_meta(&unrelated, 900);
+    store.create_session(recreated.clone()).await.expect("recreate session");
+    assert!(store
+        .load_messages(&unrelated, &main_agent)
+        .await
+        .expect("recreated history")
+        .is_empty());
+
+    let sessions = store.list_sessions().await.expect("final session list");
+    Snapshot {
+        sessions,
+        histories: vec![
+            (main.clone(), main_agent, parent_history),
+            (main.clone(), child_agent, child_history),
+            (main.clone(), second_child, second_history),
+            (main.clone(), empty_fork, Vec::new()),
+            (unrelated, never_used, Vec::new()),
+        ],
+    }
+}
+
+#[tokio::test]
+async fn extension_identity_and_required_section() {
+    let extension = create_extension().expect("factory");
+    assert_eq!(extension.name(), "session_store");
+    assert!(extension.depends_on().is_empty());
+    assert_eq!(extension.after(), &["config_loader"][..]);
+
+    // The section is required: absence is a Config error and registers no service.
+    let scope = Scope::new_root(ConfigDocument::new());
+    let error = SessionStoreExtension::new()
+        .init(&scope)
+        .await
+        .expect_err("missing section must fail");
+    assert!(matches!(error, CoreError::Config(_)));
+    assert!(scope.service::<dyn SessionStore>().is_none());
+
+    // A required section selecting Memory initializes without touching the home directory.
+    let harness = setup(memory_config()).await;
+    assert!(harness.scope.service::<dyn SessionStore>().is_some());
+}
+
+#[tokio::test]
+async fn required_fields_and_optional_defaults() {
+    // `backend` is required (no serde default).
+    let scope = Scope::new_root(raw_document(json!({"fsync_on_append": false})));
+    let error = SessionStoreExtension::new()
+        .init(&scope)
+        .await
+        .expect_err("missing backend must fail");
+    assert!(matches!(error, CoreError::Config(_)));
+
+    // `fsync_on_append` is required (no serde default).
+    let scope = Scope::new_root(raw_document(json!({"backend": "memory"})));
+    let error = SessionStoreExtension::new()
+        .init(&scope)
+        .await
+        .expect_err("missing fsync_on_append must fail");
+    assert!(matches!(error, CoreError::Config(_)));
+
+    let scope = Scope::new_root(raw_document(
+        json!({"backend": "sqlite", "fsync_on_append": false}),
+    ));
+    let error = SessionStoreExtension::new()
+        .init(&scope)
+        .await
+        .expect_err("unknown backend must fail");
+    assert!(matches!(error, CoreError::Config(_)));
+
+    // `data_dir` / `max_messages_per_context` may be omitted for Memory.
+    let scope = Scope::new_root(raw_document(
+        json!({"backend": "memory", "fsync_on_append": false}),
+    ));
+    let extension = SessionStoreExtension::new();
+    extension.init(&scope).await.expect("memory with optional fields omitted");
+    let store = scope.require_service::<dyn SessionStore>().expect("service");
+    let session = SessionId::new("optional-fields");
+    let agent = AgentId::new("main");
+    store.create_session(rich_meta(&session, 1)).await.expect("create");
+    store
+        .append_message(&session, &agent, DialogMessage::user("hi", 2))
+        .await
+        .expect("append");
+    assert_eq!(store.load_messages(&session, &agent).await.expect("load").len(), 1);
+
+    // The same omission for JSONL resolves through the injected home default.
+    let home = tempfile::tempdir().expect("home temp dir");
+    let scope = Scope::new_root(raw_document(
+        json!({"backend": "jsonl", "fsync_on_append": false}),
+    ));
+    let extension = SessionStoreExtension::with_home_reader(home_reader(home.path()));
+    extension.init(&scope).await.expect("jsonl home default");
+    let store = scope.require_service::<dyn SessionStore>().expect("service");
+    let session = SessionId::new("home-required-fields");
+    store.create_session(rich_meta(&session, 1)).await.expect("create");
+    store
+        .append_message(&session, &agent, DialogMessage::user("hi", 2))
+        .await
+        .expect("append");
+    let agent_path = home
+        .path()
+        .join(".rcode")
+        .join("sessions")
+        .join(session.0.as_str())
+        .join("data")
+        .join("agents")
+        .join("main.jsonl");
+    assert!(tokio::fs::metadata(&agent_path).await.is_ok(), "home default layout not used");
+}
+
+#[tokio::test]
+async fn jsonl_missing_home_is_config_error() {
+    let config = home_jsonl_config(None);
+    let scope = Scope::new_root(document(&config));
+    let extension = SessionStoreExtension::with_home_reader(missing_home_reader());
+    let error = extension.init(&scope).await.expect_err("missing home must fail");
+    assert!(matches!(error, CoreError::Config(_)));
+    assert!(scope.service::<dyn SessionStore>().is_none());
+
+    // An explicit data_dir never consults the home reader.
+    let temp = tempfile::tempdir().expect("temp dir");
+    let scope = Scope::new_root(document(&jsonl_config(temp.path())));
+    let extension = SessionStoreExtension::with_home_reader(missing_home_reader());
+    extension.init(&scope).await.expect("explicit data_dir does not require home");
+    assert!(scope.service::<dyn SessionStore>().is_some());
+}
+
+#[tokio::test]
+async fn memory_backend_contract_round_trips() {
+    let harness = setup(memory_config()).await;
+    let snapshot = exercise_contract(&*harness.store).await;
+    assert_eq!(harness.store.list_sessions().await.expect("relist"), snapshot.sessions);
+    for (session, agent, history) in snapshot.histories {
+        assert_eq!(
+            harness.store.load_messages(&session, &agent).await.expect("reload history"),
+            history
+        );
+    }
+}
+
+#[tokio::test]
+async fn jsonl_explicit_layout_contract_survives_reopen() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let config = jsonl_config(temp.path());
+    let harness = setup(config.clone()).await;
+    let snapshot = exercise_contract(&*harness.store).await;
+
+    let session_dir = temp.path().join("sessions").join("s1-main");
+    assert!(tokio::fs::metadata(session_dir.join("meta.json")).await.is_ok());
+    assert!(tokio::fs::metadata(session_dir.join("agents").join("main.jsonl")).await.is_ok());
+
+    harness.extension.shutdown(&harness.scope).await.expect("flush");
+    drop(harness);
+
+    let reopened = setup(config).await;
+    assert_eq!(reopened.store.list_sessions().await.expect("relist"), snapshot.sessions);
+    for (session, agent, history) in snapshot.histories {
+        assert_eq!(
+            reopened.store.load_messages(&session, &agent).await.expect("reload history"),
+            history
+        );
+    }
+}
+
+#[tokio::test]
+async fn jsonl_home_default_layout_round_trips() {
+    let home = tempfile::tempdir().expect("home temp dir");
+    let config = home_jsonl_config(None);
+    let harness = setup_with_home(config.clone(), home_reader(home.path())).await;
+    let snapshot = exercise_contract(&*harness.store).await;
+
+    let session_dir = home.path().join(".rcode").join("sessions").join("s1-main").join("data");
+    assert!(tokio::fs::metadata(session_dir.join("meta.json")).await.is_ok());
+    assert!(tokio::fs::metadata(session_dir.join("agents").join("main.jsonl")).await.is_ok());
+    assert!(!home.path().join("sessions").exists(), "explicit root layout must not be used");
+
+    harness.extension.shutdown(&harness.scope).await.expect("flush");
+    drop(harness);
+
+    let reopened = setup_with_home(config, home_reader(home.path())).await;
+    assert_eq!(reopened.store.list_sessions().await.expect("relist"), snapshot.sessions);
+    for (session, agent, history) in snapshot.histories {
+        assert_eq!(
+            reopened.store.load_messages(&session, &agent).await.expect("reload history"),
+            history
+        );
+    }
+}
+
+#[tokio::test]
+async fn path_traversal_ids_are_rejected_with_config_errors() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let memory = setup(memory_config()).await;
+    let jsonl = setup(jsonl_config(temp.path())).await;
+    let safe_session = SessionId::new("safe-session");
+    let safe_agent = AgentId::new("main");
+
+    for store in [&memory.store, &jsonl.store] {
+        store
+            .create_session(rich_meta(&safe_session, 1))
+            .await
+            .expect("create safe session");
+        for illegal in [
+            "../escape",
+            "..",
+            ".",
+            "",
+            "nested/agent",
+            "agent with space",
+            "back\\slash",
+            "line\nbreak",
+        ] {
+            let session = SessionId::new(illegal);
+            let agent = AgentId::new(illegal);
+            assert!(
+                matches!(
+                    store.create_session(rich_meta(&session, 2)).await,
+                    Err(CoreError::Config(_))
+                ),
+                "create_session accepted {illegal:?}"
+            );
+            assert!(
+                matches!(store.delete_session(&session).await, Err(CoreError::Config(_))),
+                "delete_session accepted {illegal:?}"
+            );
+            assert!(
+                matches!(
+                    store.append_message(&session, &safe_agent, DialogMessage::user("x", 0)).await,
+                    Err(CoreError::Config(_))
+                ),
+                "append_message accepted session {illegal:?}"
+            );
+            assert!(
+                matches!(
+                    store.append_message(&safe_session, &agent, DialogMessage::user("x", 0)).await,
+                    Err(CoreError::Config(_))
+                ),
+                "append_message accepted agent {illegal:?}"
+            );
+            assert!(
+                matches!(
+                    store.load_messages(&session, &safe_agent).await,
+                    Err(CoreError::Config(_))
+                ),
+                "load_messages accepted session {illegal:?}"
+            );
+            assert!(
+                matches!(
+                    store.load_messages(&safe_session, &agent).await,
+                    Err(CoreError::Config(_))
+                ),
+                "load_messages accepted agent {illegal:?}"
+            );
+            assert!(
+                matches!(
+                    store.fork_messages(&session, &safe_agent, &safe_agent).await,
+                    Err(CoreError::Config(_))
+                ),
+                "fork_messages accepted session {illegal:?}"
+            );
+            assert!(
+                matches!(
+                    store.fork_messages(&safe_session, &agent, &safe_agent).await,
+                    Err(CoreError::Config(_))
+                ),
+                "fork_messages accepted source agent {illegal:?}"
+            );
+            assert!(
+                matches!(
+                    store.fork_messages(&safe_session, &safe_agent, &agent).await,
+                    Err(CoreError::Config(_))
+                ),
+                "fork_messages accepted target agent {illegal:?}"
+            );
+        }
+        assert_eq!(store.list_sessions().await.expect("safe list").len(), 1);
+    }
+
+    // Nothing escaped the data directory and no illegal session directory was created.
+    let sessions_root = temp.path().join("sessions");
+    for escaped in ["escape", "nested", "agent with space"] {
+        assert!(
+            !temp.path().join(escaped).exists(),
+            "path traversal created {escaped:?}"
+        );
+        assert!(
+            !sessions_root.join(escaped).exists(),
+            "illegal id created a session directory {escaped:?}"
+        );
+    }
+    let mut entries = tokio::fs::read_dir(&sessions_root).await.expect("sessions dir");
+    let mut names = Vec::new();
+    while let Some(entry) = entries.next_entry().await.expect("dir entry") {
+        names.push(entry.file_name());
+    }
+    names.sort();
+    assert_eq!(
+        names,
+        vec![
+            std::ffi::OsString::from("safe-session"),
+            std::ffi::OsString::from("safe-session.lock"),
+        ],
+        "only the safe session directory and its stable sibling lock file may exist"
+    );
+}
+
+fn spawn_appenders(
+    store: &Arc<dyn SessionStore>,
+    sessions: &'static [&'static str],
+    agents: &'static [&'static str],
+    per_agent: usize,
+) -> Vec<tokio::task::JoinHandle<()>> {
+    let barrier = Arc::new(tokio::sync::Barrier::new(sessions.len() * agents.len()));
+    let mut tasks = Vec::with_capacity(sessions.len() * agents.len());
+    for session in sessions {
+        for agent in agents {
+            let store = Arc::clone(store);
+            let barrier = Arc::clone(&barrier);
+            tasks.push(tokio::spawn(async move {
+                let _ = barrier.wait().await;
+                for index in 0..per_agent {
+                    let message =
+                        DialogMessage::user(format!("{session}/{agent}/{index}"), index as u64);
+                    store
+                        .append_message(&SessionId::new(*session), &AgentId::new(*agent), message)
+                        .await
+                        .expect("concurrent append");
+                }
+            }));
+        }
+    }
+    tasks
+}
+
+async fn assert_per_agent_order(
+    store: &dyn SessionStore,
+    sessions: &[&str],
+    agents: &[&str],
+    per_agent: usize,
+) {
+    for session in sessions {
+        for agent in agents {
+            let messages = store
+                .load_messages(&SessionId::new(*session), &AgentId::new(*agent))
+                .await
+                .expect("load concurrent history");
+            assert_eq!(messages.len(), per_agent, "unexpected count for {session}/{agent}");
+            for (index, message) in messages.iter().enumerate() {
+                assert_eq!(message.content, format!("{session}/{agent}/{index}"));
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn memory_concurrent_appends_stay_ordered_per_agent() {
+    const SESSIONS: &[&str] = &["m-a", "m-b"];
+    const AGENTS: &[&str] = &["main", "worker"];
+    const PER_AGENT: usize = 16;
+
+    let harness = setup(memory_config()).await;
+    for session in SESSIONS {
+        harness
+            .store
+            .create_session(rich_meta(&SessionId::new(*session), 1))
+            .await
+            .expect("create");
+    }
+    for task in spawn_appenders(&harness.store, SESSIONS, AGENTS, PER_AGENT) {
+        task.await.expect("append task");
+    }
+    assert_per_agent_order(&*harness.store, SESSIONS, AGENTS, PER_AGENT).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jsonl_concurrent_appends_persist_without_corruption() {
+    const SESSIONS: &[&str] = &["session-a", "session-b", "session-c"];
+    const AGENTS: &[&str] = &["main", "researcher"];
+    const PER_AGENT: usize = 20;
+
+    let temp = tempfile::tempdir().expect("temp dir");
+    let config = jsonl_config(temp.path());
+    let harness = setup(config.clone()).await;
+    for session in SESSIONS {
+        harness
+            .store
+            .create_session(rich_meta(&SessionId::new(*session), 10))
+            .await
+            .expect("create");
+    }
+    for task in spawn_appenders(&harness.store, SESSIONS, AGENTS, PER_AGENT) {
+        task.await.expect("append task");
+    }
+    assert_per_agent_order(&*harness.store, SESSIONS, AGENTS, PER_AGENT).await;
+
+    // Every raw line is one complete JSON record in per-agent append order.
+    for session in SESSIONS {
+        for agent in AGENTS {
+            let path = temp
+                .path()
+                .join("sessions")
+                .join(session)
+                .join("agents")
+                .join(format!("{agent}.jsonl"));
+            let encoded = tokio::fs::read(&path).await.expect("read jsonl");
+            assert_eq!(encoded.last(), Some(&b'\n'), "missing newline in {}", path.display());
+            let text = std::str::from_utf8(&encoded).expect("utf-8 jsonl");
+            let lines = text.lines().collect::<Vec<_>>();
+            assert_eq!(lines.len(), PER_AGENT);
+            for (index, line) in lines.iter().enumerate() {
+                let message: DialogMessage =
+                    serde_json::from_str(line).expect("complete json line");
+                assert_eq!(message.content, format!("{session}/{agent}/{index}"));
+            }
+        }
+    }
+
+    // Reopening from the explicit `data_dir` reproduces the histories exactly.
+    harness.extension.shutdown(&harness.scope).await.expect("flush");
+    drop(harness);
+    let reopened = setup(config).await;
+    assert_eq!(
+        reopened.store.list_sessions().await.expect("list").len(),
+        SESSIONS.len()
+    );
+    assert_per_agent_order(&*reopened.store, SESSIONS, AGENTS, PER_AGENT).await;
+}
+
+/// Exercises concurrent duplicate `create_session` calls: exactly one wins, the rest fail as
+/// `External` duplicates, and the winning metadata plus later history remain intact.
+async fn assert_concurrent_duplicate_creates(harness: &Harness) {
+    const TASKS: u64 = 6;
+    let session = SessionId::new("contended");
+    let barrier = Arc::new(tokio::sync::Barrier::new(TASKS as usize));
+    let mut tasks = Vec::with_capacity(TASKS as usize);
+    for candidate in 0..TASKS {
+        let store = Arc::clone(&harness.store);
+        let barrier = Arc::clone(&barrier);
+        let session = session.clone();
+        let created_at = 1_000 + candidate;
+        tasks.push(tokio::spawn(async move {
+            let _ = barrier.wait().await;
+            match store.create_session(rich_meta(&session, created_at)).await {
+                Ok(()) => Some(created_at),
+                Err(CoreError::External { extension, .. }) => {
+                    assert_eq!(extension, "session_store");
+                    None
+                }
+                Err(other) => panic!("unexpected duplicate-create error: {other:?}"),
+            }
+        }));
+    }
+    let mut winners = Vec::new();
+    for task in tasks {
+        if let Some(created_at) = task.await.expect("create task") {
+            winners.push(created_at);
+        }
+    }
+    assert_eq!(winners.len(), 1, "exactly one concurrent create may win");
+
+    let sessions = harness.store.list_sessions().await.expect("list sessions");
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].created_at_ms, winners[0]);
+
+    let agent = AgentId::new("main");
+    harness
+        .store
+        .append_message(&session, &agent, DialogMessage::user("after", 1))
+        .await
+        .expect("append after duplicate rejects");
+    assert_eq!(
+        harness.store.load_messages(&session, &agent).await.expect("history").len(),
+        1
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn memory_concurrent_duplicate_creates_accept_one() {
+    let harness = setup(memory_config()).await;
+    assert_concurrent_duplicate_creates(&harness).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn jsonl_concurrent_duplicate_creates_accept_one() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let harness = setup(jsonl_config(temp.path())).await;
+    assert_concurrent_duplicate_creates(&harness).await;
+
+    // No temporary artifacts survive the winning metadata commit.
+    let session_dir = temp.path().join("sessions").join("contended");
+    let mut entries = tokio::fs::read_dir(&session_dir).await.expect("session dir");
+    while let Some(entry) = entries.next_entry().await.expect("entry") {
+        assert!(
+            !entry.file_name().to_string_lossy().contains(".tmp."),
+            "leftover temporary file in session dir"
+        );
+    }
+}
+
+#[tokio::test]
+async fn jsonl_normal_appends_are_append_only() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let harness = setup(jsonl_config(temp.path())).await;
+    let session = SessionId::new("append-only");
+    let agent = AgentId::new("main");
+    harness.store.create_session(rich_meta(&session, 1)).await.expect("create");
+
+    harness
+        .store
+        .append_message(&session, &agent, DialogMessage::user("first", 1))
+        .await
+        .expect("append first");
+    let path = temp
+        .path()
+        .join("sessions")
+        .join("append-only")
+        .join("agents")
+        .join("main.jsonl");
+    let first = tokio::fs::read(&path).await.expect("first bytes");
+
+    harness
+        .store
+        .append_message(&session, &agent, DialogMessage::user("second", 2))
+        .await
+        .expect("append second");
+    let second = tokio::fs::read(&path).await.expect("second bytes");
+
+    assert!(second.starts_with(&first), "normal append rewrote earlier records");
+    assert!(second.len() > first.len());
+    assert_eq!(second.last(), Some(&b'\n'), "record is not newline-terminated");
+    assert_eq!(
+        harness.store.load_messages(&session, &agent).await.expect("history").len(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn jsonl_retention_compaction_is_atomic_and_durable() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let mut config = jsonl_config(temp.path());
+    config.max_messages_per_context = Some(3);
+    let harness = setup(config.clone()).await;
+    let session = SessionId::new("compaction");
+    let agent = AgentId::new("main");
+    harness.store.create_session(rich_meta(&session, 1)).await.expect("create");
+    harness
+        .store
+        .append_message(&session, &agent, DialogMessage::system("system", 0))
+        .await
+        .expect("append system");
+    for index in 0..6u64 {
+        harness
+            .store
+            .append_message(
+                &session,
+                &agent,
+                DialogMessage::user(format!("user-{index}"), index + 1),
+            )
+            .await
+            .expect("append user");
+    }
+
+    let path = temp
+        .path()
+        .join("sessions")
+        .join("compaction")
+        .join("agents")
+        .join("main.jsonl");
+    let encoded = tokio::fs::read(&path).await.expect("compacted file");
+    assert_eq!(encoded.last(), Some(&b'\n'));
+    let text = std::str::from_utf8(&encoded).expect("utf-8 jsonl");
+    let lines = text.lines().collect::<Vec<_>>();
+    assert_eq!(lines.len(), 3, "compaction did not enforce retention");
+    for line in &lines {
+        serde_json::from_str::<DialogMessage>(line).expect("valid compacted record");
+    }
+    let history = harness.store.load_messages(&session, &agent).await.expect("history");
+    assert_eq!(history.len(), 3);
+    assert_eq!(history[0].role, Role::System);
+    assert_eq!(history[1].content, "user-4");
+    assert_eq!(history[2].content, "user-5");
+
+    // Compaction leaves no temporary artifact behind.
+    let mut entries = tokio::fs::read_dir(path.parent().expect("agents dir"))
+        .await
+        .expect("agents dir");
+    while let Some(entry) = entries.next_entry().await.expect("entry") {
+        assert!(
+            !entry.file_name().to_string_lossy().contains(".tmp."),
+            "compaction left a temporary file"
+        );
+    }
+
+    harness
+        .store
+        .append_message(&session, &agent, DialogMessage::user("user-6", 7))
+        .await
+        .expect("append after compaction");
+    let final_history = harness.store.load_messages(&session, &agent).await.expect("final history");
+    assert_eq!(final_history.len(), 3);
+    assert_eq!(final_history[1].content, "user-5");
+    assert_eq!(final_history[2].content, "user-6");
+
+    harness.extension.shutdown(&harness.scope).await.expect("flush");
+    drop(harness);
+    let reopened = setup(config).await;
+    assert_eq!(
+        reopened.store.load_messages(&session, &agent).await.expect("reloaded history"),
+        final_history
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jsonl_concurrent_compaction_keeps_valid_records() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let mut config = jsonl_config(temp.path());
+    config.max_messages_per_context = Some(4);
+    let harness = setup(config).await;
+    const SESSIONS: &[&str] = &["c-a", "c-b"];
+    const AGENTS: &[&str] = &["main", "worker"];
+
+    for session in SESSIONS {
+        harness
+            .store
+            .create_session(rich_meta(&SessionId::new(*session), 1))
+            .await
+            .expect("create");
+    }
+
+    // One deterministic appender per context; contexts compact concurrently.
+    let barrier = Arc::new(tokio::sync::Barrier::new(SESSIONS.len() * AGENTS.len()));
+    let mut tasks = Vec::new();
+    for session in SESSIONS {
+        for agent in AGENTS {
+            let store = Arc::clone(&harness.store);
+            let barrier = Arc::clone(&barrier);
+            tasks.push(tokio::spawn(async move {
+                let _ = barrier.wait().await;
+                let session = SessionId::new(*session);
+                let agent = AgentId::new(*agent);
+                store
+                    .append_message(&session, &agent, DialogMessage::system("system", 0))
+                    .await
+                    .expect("append system");
+                for index in 0..6u64 {
+                    store
+                        .append_message(
+                            &session,
+                            &agent,
+                            DialogMessage::user(format!("user-{index}"), index + 1),
+                        )
+                        .await
+                        .expect("append user");
+                }
+            }));
+        }
+    }
+    for task in tasks {
+        task.await.expect("compaction task");
+    }
+    for session in SESSIONS {
+        for agent in AGENTS {
+            let session_id = SessionId::new(*session);
+            let agent_id = AgentId::new(*agent);
+            let history = harness
+                .store
+                .load_messages(&session_id, &agent_id)
+                .await
+                .expect("compacted history");
+            assert_eq!(history.len(), 4);
+            assert_eq!(history[0].role, Role::System);
+            assert_eq!(history[1].content, "user-3");
+            assert_eq!(history[2].content, "user-4");
+            assert_eq!(history[3].content, "user-5");
+            let path = temp
+                .path()
+                .join("sessions")
+                .join(session)
+                .join("agents")
+                .join(format!("{agent}.jsonl"));
+            let encoded = tokio::fs::read(&path).await.expect("compacted file");
+            let text = std::str::from_utf8(&encoded).expect("utf-8 jsonl");
+            let lines = text.lines().collect::<Vec<_>>();
+            assert_eq!(lines.len(), 4);
+            for line in lines {
+                serde_json::from_str::<DialogMessage>(line).expect("valid compacted record");
+            }
+        }
+    }
+
+    // Same-agent concurrent appends + compaction never duplicate or corrupt retained records.
+    let shared_session = SessionId::new("c-a");
+    let shared_agent = AgentId::new("shared");
+    let barrier = Arc::new(tokio::sync::Barrier::new(4));
+    let mut tasks = Vec::new();
+    for worker in 0..4u64 {
+        let store = Arc::clone(&harness.store);
+        let barrier = Arc::clone(&barrier);
+        let session = shared_session.clone();
+        let agent = shared_agent.clone();
+        tasks.push(tokio::spawn(async move {
+            let _ = barrier.wait().await;
+            for index in 0..4u64 {
+                store
+                    .append_message(
+                        &session,
+                        &agent,
+                        DialogMessage::user(format!("shared-{worker}-{index}"), worker * 10 + index),
+                    )
+                    .await
+                    .expect("shared append");
+            }
+        }));
+    }
+    for task in tasks {
+        task.await.expect("shared append task");
+    }
+    let history = harness
+        .store
+        .load_messages(&shared_session, &shared_agent)
+        .await
+        .expect("shared history");
+    assert_eq!(history.len(), 4);
+    let mut contents = history.iter().map(|message| message.content.clone()).collect::<Vec<_>>();
+    contents.sort();
+    contents.dedup();
+    assert_eq!(contents.len(), 4, "retained records must be unique");
+    assert!(history.iter().all(|message| message.content.starts_with("shared-")));
+
+    let path = temp
+        .path()
+        .join("sessions")
+        .join("c-a")
+        .join("agents")
+        .join("shared.jsonl");
+    let encoded = tokio::fs::read(&path).await.expect("shared compacted file");
+    let text = std::str::from_utf8(&encoded).expect("utf-8 jsonl");
+    let lines = text.lines().collect::<Vec<_>>();
+    assert_eq!(lines.len(), 4);
+    for line in lines {
+        serde_json::from_str::<DialogMessage>(line).expect("valid compacted record");
+    }
+}
+
+#[tokio::test]
+async fn jsonl_valid_unterminated_record_loads_and_appends() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let harness = setup(jsonl_config(temp.path())).await;
+    let session = SessionId::new("unterminated");
+    let agent = AgentId::new("imported");
+    harness.store.create_session(rich_meta(&session, 1)).await.expect("create");
+    let path = temp
+        .path()
+        .join("sessions")
+        .join("unterminated")
+        .join("agents")
+        .join("imported.jsonl");
+
+    let first = DialogMessage::user("kept", 7);
+    let original = serde_json::to_vec(&first).expect("encode valid record");
+    assert!(!original.ends_with(b"\n"));
+    tokio::fs::write(&path, &original).await.expect("write unterminated record");
+
+    // A complete final JSON value without a newline is valid JSON Lines and is preserved.
+    assert_eq!(
+        harness.store.load_messages(&session, &agent).await.expect("load unterminated"),
+        vec![first.clone()]
+    );
+    assert_eq!(
+        tokio::fs::read(&path).await.expect("bytes after load"),
+        original,
+        "loading must not add a newline"
+    );
+
+    // The next append inserts exactly one separator before the new record and never rewrites
+    // the stored bytes.
+    let second = DialogMessage::user("appended", 8);
+    harness
+        .store
+        .append_message(&session, &agent, second.clone())
+        .await
+        .expect("append after unterminated record");
+    let appended = tokio::fs::read(&path).await.expect("bytes after append");
+    assert!(appended.starts_with(&original), "append rewrote the stored record");
+    assert_eq!(appended.get(original.len()), Some(&b'\n'), "missing separator newline");
+
+    let text = std::str::from_utf8(&appended).expect("utf-8 jsonl");
+    let lines = text.lines().collect::<Vec<_>>();
+    assert_eq!(lines.len(), 2);
+    let decoded = lines
+        .iter()
+        .map(|line| serde_json::from_str::<DialogMessage>(line).expect("valid record"))
+        .collect::<Vec<_>>();
+    assert_eq!(decoded, vec![first, second]);
+    assert_eq!(
+        harness.store.load_messages(&session, &agent).await.expect("reload"),
+        decoded
+    );
+}
+
+#[tokio::test]
+async fn jsonl_corrupt_tail_errors_and_preserves_bytes() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let harness = setup(jsonl_config(temp.path())).await;
+    let session = SessionId::new("torn");
+    harness.store.create_session(rich_meta(&session, 1)).await.expect("create");
+    let agents_dir = temp.path().join("sessions").join("torn").join("agents");
+    let system = serde_json::to_vec(&DialogMessage::system("system", 0)).expect("encode system");
+    let next = DialogMessage::user("next", 3);
+
+    // Unparseable, unterminated trailing record.
+    let torn_agent = AgentId::new("torn");
+    let torn_path = agents_dir.join("torn.jsonl");
+    let mut torn = system.clone();
+    torn.push(b'\n');
+    torn.extend_from_slice(br#"{"role":"user","content":"torn"#);
+    tokio::fs::write(&torn_path, &torn).await.expect("write torn tail");
+    match harness.store.load_messages(&session, &torn_agent).await {
+        Err(CoreError::External { extension, .. }) => assert_eq!(extension, "session_store"),
+        other => panic!("expected corrupt-tail error, got {other:?}"),
+    }
+    assert_eq!(
+        tokio::fs::read(&torn_path).await.expect("bytes after load"),
+        torn,
+        "loading must not modify the corrupt file"
+    );
+    assert_external_session_error(
+        harness
+            .store
+            .append_message(&session, &torn_agent, next.clone())
+            .await,
+        "append after unparseable tail",
+    );
+    assert_eq!(
+        tokio::fs::read(&torn_path).await.expect("bytes after append"),
+        torn,
+        "append must not modify the corrupt file"
+    );
+
+    // Invalid but newline-terminated trailing record.
+    let bad_agent = AgentId::new("bad-tail");
+    let bad_path = agents_dir.join("bad-tail.jsonl");
+    let mut bad = system;
+    bad.push(b'\n');
+    bad.extend_from_slice(b"not-json\n");
+    tokio::fs::write(&bad_path, &bad).await.expect("write invalid tail");
+    assert!(harness.store.load_messages(&session, &bad_agent).await.is_err());
+    assert_eq!(tokio::fs::read(&bad_path).await.expect("bytes after load"), bad);
+    assert_external_session_error(
+        harness.store.append_message(&session, &bad_agent, next).await,
+        "append after invalid tail",
+    );
+    assert_eq!(
+        tokio::fs::read(&bad_path).await.expect("bytes after append"),
+        bad,
+        "append must not modify the corrupt file"
+    );
+
+    // Flush/shutdown must not truncate, repair, or rewrite corrupt bytes.
+    harness.extension.shutdown(&harness.scope).await.expect("flush");
+    assert_eq!(tokio::fs::read(&torn_path).await.expect("torn bytes after shutdown"), torn);
+    assert_eq!(tokio::fs::read(&bad_path).await.expect("bad bytes after shutdown"), bad);
+
+    let mut entries = tokio::fs::read_dir(&agents_dir).await.expect("agents dir");
+    while let Some(entry) = entries.next_entry().await.expect("entry") {
+        assert!(
+            !entry.file_name().to_string_lossy().contains(".tmp."),
+            "loading, appending, or flush created a repair temporary file"
+        );
+    }
+}
+
+#[tokio::test]
+async fn config_validation_requires_section_and_fields_and_defers_topology_changes() {
+    let harness = setup(memory_config()).await;
+    let scope = harness.scope.clone();
+
+    // init declares exactly the two topology paths (`STR-API-04`).
+    assert_eq!(scope.config_store().restart_required_paths(), restart_paths());
+    assert!(scope.config_store().pending_restart_paths().is_empty());
+
+    // A missing section is rejected by the hook (`STR-ACC-04`).
+    let error = scope
+        .config_store()
+        .propose_reload(&scope, ConfigDocument::new())
+        .await
+        .expect_err("missing section rejected");
+    assert!(matches!(error, CoreError::ConfigReloadRejected { .. }));
+
+    // Missing required fields, unknown backend tags, and a non-path data_dir are rejected.
+    for section in [
+        json!({"fsync_on_append": false}),
+        json!({"backend": "memory"}),
+        json!({"backend": "sqlite", "fsync_on_append": false}),
+        json!({"backend": "memory", "fsync_on_append": false, "data_dir": {"bad": true}}),
+    ] {
+        let error = scope
+            .config_store()
+            .propose_reload(&scope, raw_document(section))
+            .await
+            .expect_err("invalid section rejected");
+        assert!(matches!(error, CoreError::ConfigReloadRejected { .. }));
+    }
+    assert_eq!(scope.config().version(), 1);
+    assert!(scope.config_store().pending_restart_paths().is_empty());
+
+    // A valid topology change is accepted as pending, not rejected (`STR-ACC-05`).
+    let mut switched = memory_config();
+    switched.backend = StoreBackend::Jsonl;
+    switched.data_dir = Some(PathBuf::from("deferred-jsonl"));
+    let outcome = scope
+        .config_store()
+        .propose_reload(&scope, document(&switched))
+        .await
+        .expect("valid topology change is pending");
+    assert_eq!(outcome.status, ConfigReloadStatus::Partial);
+    assert_eq!(outcome.version, 1);
+    assert_eq!(outcome.pending_paths, restart_paths());
+    assert_eq!(scope.config_store().pending_restart_paths(), restart_paths());
+
+    // A data_dir-only change with the active Memory backend is pending as well.
+    let mut moved = memory_config();
+    moved.data_dir = Some(PathBuf::from("deferred-data-dir"));
+    let outcome = scope
+        .config_store()
+        .propose_reload(&scope, document(&moved))
+        .await
+        .expect("valid data_dir change is pending");
+    assert_eq!(outcome.status, ConfigReloadStatus::Partial);
+    assert_eq!(outcome.version, 1);
+    assert_eq!(outcome.pending_paths, vec![data_dir_path()]);
+    assert_eq!(scope.config_store().pending_restart_paths(), vec![data_dir_path()]);
+
+    // Effective active values still use the original Memory backend and no data_dir.
+    let active = scope
+        .config()
+        .section::<SessionStoreConfig>(CONFIG_NAMESPACE)
+        .expect("active section deserializes")
+        .expect("active section present");
+    assert_eq!(active.backend, StoreBackend::Memory);
+    assert_eq!(active.data_dir, None);
+
+    // The active store keeps working while topology changes stay pending.
+    let session = SessionId::new("after-pending");
+    let agent = AgentId::new("main");
+    harness
+        .store
+        .create_session(rich_meta(&session, 1))
+        .await
+        .expect("store usable");
+    harness
+        .store
+        .append_message(&session, &agent, DialogMessage::user("ok", 2))
+        .await
+        .expect("append");
+
+    // Reverting the topology to the active values clears pending paths; the hot field applies.
+    let mut hot = memory_config();
+    hot.max_messages_per_context = Some(2);
+    let outcome = scope
+        .config_store()
+        .propose_reload(&scope, document(&hot))
+        .await
+        .expect("valid hot reload");
+    assert_eq!(outcome.status, ConfigReloadStatus::Applied);
+    assert_eq!(outcome.version, 2);
+    assert!(outcome.pending_paths.is_empty());
+    assert!(scope.config_store().pending_restart_paths().is_empty());
+    assert_eq!(scope.config().version(), 2);
+}
+
+#[tokio::test]
+async fn partial_reload_keeps_effective_store_and_applies_hot_fields() {
+    let harness = setup(memory_config()).await;
+    let scope = harness.scope.clone();
+    let runtime = harness.extension.runtime_handle().expect("runtime initialized");
+    let settings = runtime.watch();
+    let run = spawn_run(&harness.extension, &scope);
+    let mut reloaded = scope
+        .event_bus()
+        .subscribe_observer(&TOPIC_CONFIG_RELOADED, ScopeFilter::All)
+        .expect("observe config.reloaded");
+    let mut restart = scope
+        .event_bus()
+        .subscribe_observer(&TOPIC_CONFIG_RESTART_REQUIRED, ScopeFilter::All)
+        .expect("observe config.restart_required");
+
+    let temp = tempfile::tempdir().expect("temp dir");
+    let pending_data_dir = temp.path().join("pending-jsonl");
+    let mut topology = memory_config();
+    topology.backend = StoreBackend::Jsonl;
+    topology.data_dir = Some(pending_data_dir.clone());
+
+    // Pending-only reload: no effective change, no version bump, no JSONL initialization.
+    let outcome = scope
+        .config_store()
+        .propose_reload(&scope, document(&topology))
+        .await
+        .expect("valid topology change is pending");
+    assert_eq!(outcome.status, ConfigReloadStatus::Partial);
+    assert_eq!(outcome.version, 1);
+    assert_eq!(outcome.pending_paths, restart_paths());
+    assert_eq!(scope.config().version(), 1);
+    assert!(!pending_data_dir.exists(), "pending backend must create no JSONL directories");
+
+    let event = try_recv(&mut restart).await.expect("config.restart_required");
+    assert_eq!(event.payload.version, 1);
+    assert_eq!(event.payload.pending_paths, restart_paths());
+    assert!(
+        !format!("{:?}", event.payload).contains("pending-jsonl"),
+        "restart events must not expose data_dir values"
+    );
+    assert!(
+        try_recv(&mut reloaded).await.is_none(),
+        "a pending-only reload must not publish config.reloaded"
+    );
+
+    let effective = scope
+        .config()
+        .section::<SessionStoreConfig>(CONFIG_NAMESPACE)
+        .expect("effective section deserializes")
+        .expect("effective section present");
+    assert_eq!(effective.backend, StoreBackend::Memory);
+    assert_eq!(effective.data_dir, None);
+
+    // The active Memory store keeps serving sessions created after the pending reload.
+    let session = SessionId::new("after-pending-reload");
+    let agent = AgentId::new("main");
+    harness
+        .store
+        .create_session(rich_meta(&session, 1))
+        .await
+        .expect("create after reload");
+    harness
+        .store
+        .append_message(&session, &agent, DialogMessage::user("kept", 2))
+        .await
+        .expect("append after reload");
+    assert_eq!(
+        harness.store.load_messages(&session, &agent).await.expect("history").len(),
+        1
+    );
+    assert!(!pending_data_dir.exists(), "active Memory store must stay zero-I/O");
+
+    // A valid hot change alongside the pending topology applies to the effective snapshot.
+    let mut hot = topology.clone();
+    hot.max_messages_per_context = Some(2);
+    let outcome = scope
+        .config_store()
+        .propose_reload(&scope, document(&hot))
+        .await
+        .expect("desired schema with changed topology and hot field is valid");
+    assert_eq!(outcome.status, ConfigReloadStatus::Partial);
+    assert_eq!(outcome.version, 2);
+    assert_eq!(outcome.pending_paths, restart_paths());
+
+    let event = try_recv(&mut reloaded).await.expect("config.reloaded");
+    assert_eq!(event.payload.previous_version, 1);
+    assert_eq!(event.payload.new_version, 2);
+    assert_eq!(event.payload.changed_sections, vec![CONFIG_NAMESPACE.to_string()]);
+    assert!(
+        try_recv(&mut restart).await.is_none(),
+        "an unchanged pending path set must not republish config.restart_required"
+    );
+    wait_for_settings(settings, Some(2), false).await;
+
+    let effective = scope
+        .config()
+        .section::<SessionStoreConfig>(CONFIG_NAMESPACE)
+        .expect("effective section deserializes")
+        .expect("effective section present");
+    assert_eq!(effective.backend, StoreBackend::Memory);
+    assert_eq!(effective.data_dir, None);
+    assert_eq!(effective.max_messages_per_context, Some(2));
+
+    // The committed hot threshold governs subsequent appends on the still-active Memory store.
+    let pruned = SessionId::new("pending-hot-prune");
+    harness
+        .store
+        .create_session(rich_meta(&pruned, 3))
+        .await
+        .expect("create pruned session");
+    harness
+        .store
+        .append_message(&pruned, &agent, DialogMessage::system("system", 0))
+        .await
+        .expect("append system");
+    for index in 0..4u64 {
+        harness
+            .store
+            .append_message(
+                &pruned,
+                &agent,
+                DialogMessage::user(format!("user-{index}"), index + 1),
+            )
+            .await
+            .expect("append hot user");
+    }
+    let history = harness.store.load_messages(&pruned, &agent).await.expect("pruned history");
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[0].role, Role::System);
+    assert_eq!(history[1].content, "user-3");
+    assert!(!pending_data_dir.exists(), "hot reload must not initialize the pending backend");
+
+    // Reverting topology to the active values clears pending paths without a version bump.
+    let mut reverted = memory_config();
+    reverted.max_messages_per_context = Some(2);
+    let outcome = scope
+        .config_store()
+        .propose_reload(&scope, document(&reverted))
+        .await
+        .expect("reverting pending topology");
+    assert_eq!(outcome.status, ConfigReloadStatus::Unchanged);
+    assert_eq!(outcome.version, 2);
+    assert!(outcome.pending_paths.is_empty());
+    assert!(scope.config_store().pending_restart_paths().is_empty());
+    assert_eq!(scope.config().version(), 2);
+
+    let event = try_recv(&mut restart).await.expect("empty config.restart_required");
+    assert_eq!(event.payload.version, 2);
+    assert!(event.payload.pending_paths.is_empty());
+    assert!(
+        try_recv(&mut reloaded).await.is_none(),
+        "a pending clear with unchanged effective config must not publish config.reloaded"
+    );
+
+    harness.extension.shutdown(&scope).await.expect("flush");
+    drop(harness);
+    scope.cancel();
+    run.await.expect("run task").expect("run result");
+}
+
+#[tokio::test]
+async fn jsonl_data_dir_change_is_pending_restart() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let initial = jsonl_config(temp.path());
+    let harness = setup(initial.clone()).await;
+    let scope = harness.scope.clone();
+
+    let elsewhere = temp.path().join("elsewhere");
+    let mut moved = initial.clone();
+    moved.data_dir = Some(elsewhere.clone());
+    let outcome = scope
+        .config_store()
+        .propose_reload(&scope, document(&moved))
+        .await
+        .expect("valid data_dir change is pending");
+    assert_eq!(outcome.status, ConfigReloadStatus::Partial);
+    assert_eq!(outcome.version, 1);
+    assert_eq!(outcome.pending_paths, vec![data_dir_path()]);
+    assert_eq!(scope.config_store().pending_restart_paths(), vec![data_dir_path()]);
+
+    // The committed effective snapshot and the active files keep using the init path.
+    let active = scope
+        .config()
+        .section::<SessionStoreConfig>(CONFIG_NAMESPACE)
+        .expect("active section deserializes")
+        .expect("active section present");
+    assert_eq!(active.data_dir, initial.data_dir);
+    assert!(!elsewhere.exists(), "pending data_dir must not be initialized");
+
+    let session = SessionId::new("still-works");
+    harness
+        .store
+        .create_session(rich_meta(&session, 1))
+        .await
+        .expect("store usable after pending move");
+    let old_meta = temp.path().join("sessions").join("still-works").join("meta.json");
+    assert!(tokio::fs::metadata(old_meta).await.is_ok(), "active layout must remain in use");
+    assert!(!elsewhere.exists(), "pending layout must stay untouched");
+}
+
+#[tokio::test]
+async fn normalized_restart_comparators_apply_representation_only_changes() {
+    // Active `session_store` section without a `data_dir` key (`STR-ACC-07`).
+    let mut section = match document(&memory_config()).remove(CONFIG_NAMESPACE) {
+        Some(Value::Object(section)) => section,
+        _ => panic!("session_store section must be an object"),
+    };
+    assert!(section.remove("data_dir").is_some(), "fixture must omit data_dir");
+    let harness = setup_document(raw_document(Value::Object(section.clone()))).await;
+    let scope = harness.scope.clone();
+    assert_eq!(scope.config_store().restart_required_paths(), restart_paths());
+    assert!(scope.config_store().pending_restart_paths().is_empty());
+
+    let mut reloaded = scope
+        .event_bus()
+        .subscribe_observer(&TOPIC_CONFIG_RELOADED, ScopeFilter::All)
+        .expect("observe config.reloaded");
+    let mut restart = scope
+        .event_bus()
+        .subscribe_observer(&TOPIC_CONFIG_RESTART_REQUIRED, ScopeFilter::All)
+        .expect("observe config.restart_required");
+
+    // Omitted `data_dir` and explicit `null` normalize to the same `None`.
+    let mut explicit_null = section.clone();
+    explicit_null.insert("data_dir".to_string(), Value::Null);
+    let outcome = scope
+        .config_store()
+        .propose_reload(&scope, raw_document(Value::Object(explicit_null)))
+        .await
+        .expect("explicit null data_dir is representation-only");
+    assert_eq!(outcome.status, ConfigReloadStatus::Applied);
+    assert_eq!(outcome.version, 2);
+    assert!(outcome.pending_paths.is_empty());
+    assert!(scope.config_store().pending_restart_paths().is_empty());
+    let event = try_recv(&mut reloaded).await.expect("config.reloaded");
+    assert_eq!(event.payload.changed_sections, vec![CONFIG_NAMESPACE.to_string()]);
+    assert!(try_recv(&mut restart).await.is_none(), "equivalent paths must not be pending");
+
+    // Removing the explicit `null` applies again as a representation-only change.
+    let outcome = scope
+        .config_store()
+        .propose_reload(&scope, raw_document(Value::Object(section.clone())))
+        .await
+        .expect("removing explicit null is representation-only");
+    assert_eq!(outcome.status, ConfigReloadStatus::Applied);
+    assert_eq!(outcome.version, 3);
+    assert!(outcome.pending_paths.is_empty());
+    assert!(scope.config_store().pending_restart_paths().is_empty());
+    assert!(try_recv(&mut restart).await.is_none(), "no restart path is pending");
+
+    // Unknown-key-only changes that leave backend/data_dir normalized-equal also apply.
+    let mut extended = section.clone();
+    extended.insert("future_option".to_string(), json!({"nested": [1, 2, 3]}));
+    let outcome = scope
+        .config_store()
+        .propose_reload(&scope, raw_document(Value::Object(extended)))
+        .await
+        .expect("unknown key is representation-only");
+    assert_eq!(outcome.status, ConfigReloadStatus::Applied);
+    assert_eq!(outcome.version, 4);
+    assert!(outcome.pending_paths.is_empty());
+    assert!(scope.config_store().pending_restart_paths().is_empty());
+    assert!(try_recv(&mut restart).await.is_none(), "no restart path is pending");
+
+    // The active backend and omitted data_dir are unchanged throughout.
+    let active = scope
+        .config()
+        .section::<SessionStoreConfig>(CONFIG_NAMESPACE)
+        .expect("active section deserializes")
+        .expect("active section present");
+    assert_eq!(active.backend, StoreBackend::Memory);
+    assert_eq!(active.data_dir, None);
+}
+
+#[tokio::test]
+async fn data_dir_comparator_is_lexical_and_performs_no_io() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let data_dir = temp.path().join("store");
+    let harness = setup(jsonl_config(&data_dir)).await;
+    let scope = harness.scope.clone();
+    let session = SessionId::new("lexical-dir");
+    let agent = AgentId::new("main");
+    harness.store.create_session(rich_meta(&session, 1)).await.expect("create");
+
+    let mut reloaded = scope
+        .event_bus()
+        .subscribe_observer(&TOPIC_CONFIG_RELOADED, ScopeFilter::All)
+        .expect("observe config.reloaded");
+    let mut restart = scope
+        .event_bus()
+        .subscribe_observer(&TOPIC_CONFIG_RESTART_REQUIRED, ScopeFilter::All)
+        .expect("observe config.restart_required");
+
+    // A trailing separator is lexically equal, so it applies without a pending path.
+    let mut version = 1;
+    let trailing = PathBuf::from(format!("{}{}", data_dir.display(), std::path::MAIN_SEPARATOR));
+    let outcome = scope
+        .config_store()
+        .propose_reload(&scope, document(&jsonl_config(&trailing)))
+        .await
+        .expect("trailing separator is representation-only");
+    version += 1;
+    assert_eq!(outcome.status, ConfigReloadStatus::Applied);
+    assert_eq!(outcome.version, version);
+    assert!(outcome.pending_paths.is_empty());
+    let event = try_recv(&mut reloaded).await.expect("config.reloaded");
+    assert_eq!(event.payload.new_version, version);
+    assert!(try_recv(&mut restart).await.is_none(), "trailing separator is not pending");
+
+    // The active layout keeps serving after the representation-only change.
+    harness
+        .store
+        .append_message(&session, &agent, DialogMessage::user("after-trailing", 2))
+        .await
+        .expect("append after applied alias");
+    assert_eq!(harness.store.load_messages(&session, &agent).await.expect("history").len(), 1);
+    let active_agent = data_dir
+        .join("sessions")
+        .join("lexical-dir")
+        .join("agents")
+        .join("main.jsonl");
+    assert!(tokio::fs::metadata(&active_agent).await.is_ok(), "active layout remains in use");
+
+    // Redundant separators are lexically equal as well.
+    #[cfg(unix)]
+    {
+        let raw = data_dir.to_string_lossy().into_owned();
+        let separator = std::path::MAIN_SEPARATOR;
+        let (prefix, name) = raw.rsplit_once(separator).expect("data_dir has a parent");
+        let redundant = PathBuf::from(format!("{prefix}{separator}{separator}{name}"));
+        let outcome = scope
+            .config_store()
+            .propose_reload(&scope, document(&jsonl_config(&redundant)))
+            .await
+            .expect("redundant separators are representation-only");
+        version += 1;
+        assert_eq!(outcome.status, ConfigReloadStatus::Applied);
+        assert_eq!(outcome.version, version);
+        assert!(outcome.pending_paths.is_empty());
+        assert!(try_recv(&mut reloaded).await.is_some(), "raw change is committed");
+        assert!(try_recv(&mut restart).await.is_none(), "equivalent spelling is not pending");
+    }
+
+    // A symlink alias resolves to the active directory but is lexically different, proving the
+    // comparison never resolves symlinks.
+    #[cfg(unix)]
+    {
+        let alias = temp.path().join("alias-store");
+        std::os::unix::fs::symlink(&data_dir, &alias).expect("symlink alias");
+        let outcome = scope
+            .config_store()
+            .propose_reload(&scope, document(&jsonl_config(&alias)))
+            .await
+            .expect("symlink alias is a lexical difference");
+        assert_eq!(outcome.status, ConfigReloadStatus::Partial);
+        assert_eq!(outcome.version, version);
+        assert_eq!(outcome.pending_paths, vec![data_dir_path()]);
+        assert!(
+            try_recv(&mut reloaded).await.is_none(),
+            "pending-only reload must not publish config.reloaded"
+        );
+        let event = try_recv(&mut restart).await.expect("config.restart_required");
+        assert_eq!(event.payload.pending_paths, vec![data_dir_path()]);
+        assert!(try_recv(&mut restart).await.is_none(), "unchanged pending set is not republished");
+    }
+
+    // A nonexistent lexically different path is pending: canonicalization or stat would fail.
+    let missing = data_dir.join("..").join("nonexistent-store");
+    let outcome = scope
+        .config_store()
+        .propose_reload(&scope, document(&jsonl_config(&missing)))
+        .await
+        .expect("nonexistent paths compare without filesystem I/O");
+    assert_eq!(outcome.status, ConfigReloadStatus::Partial);
+    assert_eq!(outcome.version, version);
+    assert_eq!(outcome.pending_paths, vec![data_dir_path()]);
+    assert!(
+        try_recv(&mut reloaded).await.is_none(),
+        "pending-only reload must not publish config.reloaded"
+    );
+    #[cfg(not(unix))]
+    {
+        let event = try_recv(&mut restart).await.expect("config.restart_required");
+        assert_eq!(event.payload.pending_paths, vec![data_dir_path()]);
+    }
+    #[cfg(unix)]
+    assert!(try_recv(&mut restart).await.is_none(), "unchanged pending set is not republished");
+    assert!(
+        !temp.path().join("nonexistent-store").exists(),
+        "pending data_dir must not be created or resolved"
+    );
+
+    // A comparator-equivalent spelling clears the pending path while the store keeps serving.
+    let outcome = scope
+        .config_store()
+        .propose_reload(&scope, document(&jsonl_config(&data_dir)))
+        .await
+        .expect("reverting to a comparator-equivalent spelling");
+    version += 1;
+    assert_eq!(outcome.status, ConfigReloadStatus::Applied);
+    assert_eq!(outcome.version, version);
+    assert!(outcome.pending_paths.is_empty());
+    assert!(scope.config_store().pending_restart_paths().is_empty());
+    let event = try_recv(&mut reloaded).await.expect("config.reloaded for the raw change");
+    assert_eq!(event.payload.new_version, version);
+    let event = try_recv(&mut restart).await.expect("pending set cleared");
+    assert!(event.payload.pending_paths.is_empty());
+
+    harness
+        .store
+        .append_message(&session, &agent, DialogMessage::user("after-pending", 3))
+        .await
+        .expect("active store still serving");
+    assert_eq!(harness.store.load_messages(&session, &agent).await.expect("history").len(), 2);
+    assert!(tokio::fs::metadata(&active_agent).await.is_ok(), "active layout remains in use");
+    assert!(!temp.path().join("nonexistent-store").exists(), "no pending directory was created");
+}
+
+#[tokio::test]
+async fn home_availability_does_not_block_hot_reload() {
+    let home = tempfile::tempdir().expect("home temp dir");
+    let available = Arc::new(AtomicBool::new(true));
+    let root = home.path().to_path_buf();
+    let flag = Arc::clone(&available);
+    let reader: HomeReader =
+        Arc::new(move || if flag.load(Ordering::SeqCst) { Some(root.clone()) } else { None });
+
+    let config = home_jsonl_config(None);
+    let harness = setup_with_home(config.clone(), reader).await;
+    let scope = harness.scope.clone();
+    let session = SessionId::new("home-reload");
+    let agent = AgentId::new("main");
+    harness
+        .store
+        .create_session(rich_meta(&session, 1))
+        .await
+        .expect("create");
+    harness
+        .store
+        .append_message(&session, &agent, DialogMessage::user("before", 2))
+        .await
+        .expect("append before");
+
+    // The home was resolved once at init; a later environment change must not make the
+    // schema-valid hot candidate fail, and the active layout keeps serving (`STR-API-04`).
+    available.store(false, Ordering::SeqCst);
+    let mut hot = config;
+    hot.max_messages_per_context = Some(2);
+    let outcome = scope
+        .config_store()
+        .propose_reload(&scope, document(&hot))
+        .await
+        .expect("hot reload does not re-resolve home");
+    assert_eq!(outcome.status, ConfigReloadStatus::Applied);
+    assert_eq!(outcome.version, 2);
+    assert!(outcome.pending_paths.is_empty());
+
+    harness
+        .store
+        .append_message(&session, &agent, DialogMessage::user("after", 3))
+        .await
+        .expect("append after reload");
+    assert_eq!(
+        harness.store.load_messages(&session, &agent).await.expect("history").len(),
+        2
+    );
+    let agent_path = home
+        .path()
+        .join(".rcode")
+        .join("sessions")
+        .join("home-reload")
+        .join("data")
+        .join("agents")
+        .join("main.jsonl");
+    assert!(tokio::fs::metadata(agent_path).await.is_ok(), "injected home layout must remain in use");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn jsonl_hot_reload_applies_compaction() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let initial = jsonl_config(temp.path());
+    let harness = setup(initial.clone()).await;
+    let scope = harness.scope.clone();
+    let runtime = harness.extension.runtime_handle().expect("runtime initialized");
+    let settings = runtime.watch();
+    let run = spawn_run(&harness.extension, &scope);
+
+    let mut hot = initial;
+    hot.max_messages_per_context = Some(2);
+    hot.fsync_on_append = true;
+    let outcome = scope
+        .config_store()
+        .propose_reload(&scope, document(&hot))
+        .await
+        .expect("valid hot reload");
+    assert_eq!(outcome.status, ConfigReloadStatus::Applied);
+    assert_eq!(outcome.version, 2);
+    assert!(outcome.pending_paths.is_empty());
+    wait_for_settings(settings, Some(2), true).await;
+
+    let session = SessionId::new("jsonl-hot-prune");
+    let agent = AgentId::new("main");
+    harness
+        .store
+        .create_session(rich_meta(&session, 1))
+        .await
+        .expect("create");
+    harness
+        .store
+        .append_message(&session, &agent, DialogMessage::system("system", 0))
+        .await
+        .expect("append system");
+    for index in 0..4u64 {
+        harness
+            .store
+            .append_message(
+                &session,
+                &agent,
+                DialogMessage::user(format!("user-{index}"), index + 1),
+            )
+            .await
+            .expect("append user");
+    }
+    let history = harness.store.load_messages(&session, &agent).await.expect("pruned history");
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[0].role, Role::System);
+    assert_eq!(history[1].content, "user-3");
+
+    harness.extension.shutdown(&scope).await.expect("flush");
+    drop(harness);
+    scope.cancel();
+    run.await.expect("run task").expect("run result");
+
+    let reopened = setup(hot).await;
+    let history = reopened.store.load_messages(&session, &agent).await.expect("reloaded history");
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[0].role, Role::System);
+    assert_eq!(history[1].content, "user-3");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn memory_hot_reload_applies_pruning() {
+    let harness = setup(memory_config()).await;
+    let scope = harness.scope.clone();
+    let runtime = harness.extension.runtime_handle().expect("runtime initialized");
+    let settings = runtime.watch();
+    let run = spawn_run(&harness.extension, &scope);
+
+    let mut hot = memory_config();
+    hot.max_messages_per_context = Some(3);
+    let outcome = scope
+        .config_store()
+        .propose_reload(&scope, document(&hot))
+        .await
+        .expect("valid hot reload");
+    assert_eq!(outcome.status, ConfigReloadStatus::Applied);
+    assert_eq!(outcome.version, 2);
+    assert!(outcome.pending_paths.is_empty());
+    wait_for_settings(settings, Some(3), false).await;
+
+    let session = SessionId::new("memory-prune");
+    let agent = AgentId::new("main");
+    harness
+        .store
+        .create_session(rich_meta(&session, 1))
+        .await
+        .expect("create");
+    harness
+        .store
+        .append_message(&session, &agent, DialogMessage::system("system", 0))
+        .await
+        .expect("append system");
+    for index in 0..5u64 {
+        harness
+            .store
+            .append_message(
+                &session,
+                &agent,
+                DialogMessage::user(format!("user-{index}"), index + 1),
+            )
+            .await
+            .expect("append user");
+    }
+    let history = harness.store.load_messages(&session, &agent).await.expect("pruned history");
+    assert_eq!(history.len(), 3);
+    assert_eq!(history[0].role, Role::System);
+    assert_eq!(history[1].content, "user-3");
+    assert_eq!(history[2].content, "user-4");
+
+    scope.cancel();
+    run.await.expect("run task").expect("run result");
+}
+
+#[cfg(unix)]
+fn file_inode(path: &Path) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path).expect("lock file metadata").ino()
+}
+
+/// `release` is idempotent, released handles reject every message operation with the store
+/// identity error without writing, and a missing session cannot be leased (`STR-ACC-09`).
+#[tokio::test]
+async fn lease_release_is_idempotent_and_rejects_released_operations() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let memory = setup(memory_config()).await;
+    let jsonl = setup(jsonl_config(temp.path())).await;
+
+    for store in [&memory.store, &jsonl.store] {
+        let session = SessionId::new("released-lease");
+        let agent = AgentId::new("main");
+        store.create_session(rich_meta(&session, 1)).await.expect("create");
+
+        let lease = must_complete(store.lease_session(&session)).await.expect("lease");
+        assert_eq!(lease.session_id(), &session);
+        lease
+            .append_message(&agent, DialogMessage::user("kept", 2))
+            .await
+            .expect("append under lease");
+        must_complete(lease.release()).await.expect("release");
+        must_complete(lease.release()).await.expect("release is idempotent");
+        assert_eq!(lease.session_id(), &session, "released handle keeps its binding");
+
+        assert_external_session_error(
+            lease.append_message(&agent, DialogMessage::user("rejected", 3)).await,
+            "append after release",
+        );
+        assert_external_identity(lease.load_messages(&agent).await, "load after release");
+        assert_external_session_error(
+            lease.fork_messages(&agent, &agent).await,
+            "fork after release",
+        );
+
+        let fresh = must_complete(store.lease_session(&session)).await.expect("fresh lease");
+        let history = fresh.load_messages(&agent).await.expect("history");
+        assert_eq!(history.len(), 1, "released operations must not write");
+        assert_eq!(history[0].content, "kept");
+        must_complete(fresh.release()).await.expect("release fresh lease");
+
+        assert_external_identity(
+            must_complete(store.lease_session(&SessionId::new("missing-lease"))).await,
+            "lease missing session",
+        );
+    }
+}
+
+/// Memory leases are process-local exclusive handles; dropping the last handle releases the
+/// gate synchronously (`STR-API-05`, `STR-ACC-09`).
+#[tokio::test]
+async fn memory_lease_is_exclusive_and_drop_releases_it() {
+    let harness = setup(memory_config()).await;
+    let session = SessionId::new("memory-lease");
+    let agent = AgentId::new("main");
+    harness.store.create_session(rich_meta(&session, 1)).await.expect("create");
+
+    let first = must_complete(harness.store.lease_session(&session)).await.expect("first lease");
+    let mut second = Box::pin(harness.store.lease_session(&session));
+    assert_pending(&mut second, "second memory lease").await;
+    first
+        .append_message(&agent, DialogMessage::user("during", 2))
+        .await
+        .expect("append while queued lease waits");
+
+    must_complete(first.release()).await.expect("release first");
+    let second = must_complete(second).await.expect("second lease after release");
+    assert_eq!(second.session_id(), &session);
+    must_complete(second.release()).await.expect("release second");
+
+    let dropped = must_complete(harness.store.lease_session(&session)).await.expect("third lease");
+    drop(dropped);
+    let fourth = must_complete(harness.store.lease_session(&session))
+        .await
+        .expect("dropping the last handle releases the gate");
+    must_complete(fourth.release()).await.expect("release fourth");
+    assert_eq!(
+        harness.store.load_messages(&session, &agent).await.expect("history").len(),
+        1
+    );
+}
+
+/// Two independent JSONL stores over one data directory serialize the same session, keep
+/// distinct sessions parallel, and make standalone `load_session`/duplicate
+/// `create_session` wait for the holder (`STR-ACC-08`).
+#[tokio::test]
+async fn jsonl_two_instances_serialize_same_session_and_parallelize_distinct() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let config = jsonl_config(temp.path());
+    let first = setup(config.clone()).await;
+    let second = setup(config).await;
+    let held_session = SessionId::new("two-instances-a");
+    let other_session = SessionId::new("two-instances-b");
+    let agent = AgentId::new("main");
+    first
+        .store
+        .create_session(rich_meta(&held_session, 1))
+        .await
+        .expect("create held session");
+    first
+        .store
+        .create_session(rich_meta(&other_session, 2))
+        .await
+        .expect("create other session");
+
+    let held = must_complete(first.store.lease_session(&held_session))
+        .await
+        .expect("first instance lease");
+    let mut blocked = Box::pin(second.store.lease_session(&held_session));
+    assert_pending(&mut blocked, "second instance same session").await;
+
+    let mut load = Box::pin(first.store.load_session(&held_session));
+    assert_pending(&mut load, "standalone load while leased").await;
+    drop(load);
+    let mut duplicate = Box::pin(second.store.create_session(rich_meta(&held_session, 50)));
+    assert_pending(&mut duplicate, "duplicate create while leased").await;
+    drop(duplicate);
+
+    let other = must_complete(second.store.lease_session(&other_session))
+        .await
+        .expect("distinct session proceeds while the first is held");
+    other
+        .append_message(&agent, DialogMessage::user("other", 3))
+        .await
+        .expect("append distinct session");
+    must_complete(other.release()).await.expect("release distinct session");
+
+    held.append_message(&agent, DialogMessage::user("held", 4))
+        .await
+        .expect("append held session");
+    must_complete(held.release()).await.expect("release held session");
+
+    let acquired = must_complete(blocked).await.expect("queued lease after release");
+    assert_eq!(acquired.session_id(), &held_session);
+    must_complete(acquired.release()).await.expect("release acquired lease");
+
+    let loaded = must_complete(first.store.load_session(&held_session))
+        .await
+        .expect("standalone load after release");
+    assert_eq!(loaded.session_id, held_session);
+    assert_external_session_error(
+        second.store.create_session(rich_meta(&held_session, 60)).await,
+        "duplicate create after release",
+    );
+}
+
+/// `delete_session` waits for a held lease, removes only the session directory, and leaves the
+/// sibling lock file at the same path and inode for a re-created session (`STR-ACC-08`,
+/// `STR-EXC-05`).
+#[tokio::test]
+async fn jsonl_delete_waits_for_lease_and_preserves_lock_file_identity() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let config = jsonl_config(temp.path());
+    let first = setup(config.clone()).await;
+    let second = setup(config).await;
+    let session = SessionId::new("stable-lock");
+    let agent = AgentId::new("main");
+    first.store.create_session(rich_meta(&session, 1)).await.expect("create");
+
+    let sessions_root = temp.path().join("sessions");
+    let lock_path = sessions_root.join("stable-lock.lock");
+    let session_root = sessions_root.join("stable-lock");
+    assert!(tokio::fs::metadata(&lock_path).await.is_ok(), "lease lock file must exist");
+    std::fs::write(&lock_path, b"stable-marker").expect("seed lock file bytes");
+    #[cfg(unix)]
+    let original_inode = file_inode(&lock_path);
+
+    let lease = must_complete(first.store.lease_session(&session)).await.expect("lease");
+    lease
+        .append_message(&agent, DialogMessage::user("before-delete", 2))
+        .await
+        .expect("append under lease");
+    let mut delete = Box::pin(second.store.delete_session(&session));
+    assert_pending(&mut delete, "delete while lease held").await;
+    must_complete(lease.release()).await.expect("release lease");
+    must_complete(delete).await.expect("delete after lease release");
+
+    assert!(!session_root.exists(), "delete must remove the session directory");
+    assert!(lock_path.exists(), "delete must never unlink the sibling lock file");
+    assert!(
+        first.store.list_sessions().await.expect("list after delete").is_empty(),
+        "the surviving lock file must never be listed as a session"
+    );
+    assert_eq!(
+        std::fs::read(&lock_path).expect("lock file bytes"),
+        b"stable-marker".as_slice(),
+        "the lock file must never be truncated or rewritten"
+    );
+    #[cfg(unix)]
+    assert_eq!(file_inode(&lock_path), original_inode, "lock file inode must stay stable");
+
+    assert_external_identity(
+        must_complete(second.store.lease_session(&session)).await,
+        "lease deleted session",
+    );
+
+    second
+        .store
+        .create_session(rich_meta(&session, 3))
+        .await
+        .expect("recreate session");
+    let reused = must_complete(second.store.lease_session(&session))
+        .await
+        .expect("re-created session reuses the lock safely");
+    reused
+        .append_message(&agent, DialogMessage::user("after-recreate", 4))
+        .await
+        .expect("append after recreate");
+    must_complete(reused.release()).await.expect("release reused lease");
+    assert!(lock_path.exists());
+    assert_eq!(
+        std::fs::read(&lock_path).expect("lock file bytes"),
+        b"stable-marker".as_slice()
+    );
+    #[cfg(unix)]
+    assert_eq!(file_inode(&lock_path), original_inode);
+    assert_eq!(
+        first.store.load_messages(&session, &agent).await.expect("history").len(),
+        1,
+        "history was reset by delete and then re-created"
+    );
+}
+
+/// A rename performed while no lease is held is never orphaned by a writer cached from an
+/// earlier lease: the next append lands in the current file (`STR-ACC-10`).
+#[tokio::test]
+async fn jsonl_writer_gap_appends_to_the_current_file() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let config = jsonl_config(temp.path());
+    let first = setup(config.clone()).await;
+    let second = setup(config).await;
+    let session = SessionId::new("writer-gap");
+    let agent = AgentId::new("main");
+    let imported = AgentId::new("imported");
+    first.store.create_session(rich_meta(&session, 1)).await.expect("create");
+
+    let initial = must_complete(first.store.lease_session(&session)).await.expect("initial lease");
+    initial
+        .append_message(&agent, DialogMessage::user("before", 2))
+        .await
+        .expect("append before");
+    must_complete(initial.release()).await.expect("release initial");
+
+    let seed = must_complete(second.store.lease_session(&session)).await.expect("seed lease");
+    seed.append_message(&imported, DialogMessage::user("imported-1", 3))
+        .await
+        .expect("append imported-1");
+    seed.append_message(&imported, DialogMessage::user("imported-2", 4))
+        .await
+        .expect("append imported-2");
+    must_complete(seed.release()).await.expect("release seed");
+
+    // No lease is held here: this is exactly the gap in which a cooperating process may
+    // atomically rename the file.
+    let compactor = must_complete(second.store.lease_session(&session)).await.expect("compact lease");
+    compactor
+        .fork_messages(&imported, &agent)
+        .await
+        .expect("atomic rename over the agent file");
+    must_complete(compactor.release()).await.expect("release compactor");
+    let compacted = second.store.load_messages(&session, &agent).await.expect("compacted history");
+    assert_eq!(
+        compacted.iter().map(|message| message.content.as_str()).collect::<Vec<_>>(),
+        vec!["imported-1", "imported-2"]
+    );
+
+    let reacquired = must_complete(first.store.lease_session(&session)).await.expect("reacquired");
+    reacquired
+        .append_message(&agent, DialogMessage::user("after", 5))
+        .await
+        .expect("append into the current file");
+    must_complete(reacquired.release()).await.expect("release reacquired");
+
+    let history = first.store.load_messages(&session, &agent).await.expect("final history");
+    assert_eq!(
+        history.iter().map(|message| message.content.as_str()).collect::<Vec<_>>(),
+        vec!["imported-1", "imported-2", "after"],
+        "the new record must land in the current file, not an orphaned inode"
+    );
+
+    // Dropping the last handle without `release` similarly discards writer state; the next
+    // acquisition starts from the current on-disk file.
+    let dropped = must_complete(first.store.lease_session(&session)).await.expect("dropped lease");
+    dropped
+        .append_message(&agent, DialogMessage::user("dropped-append", 6))
+        .await
+        .expect("append before drop");
+    drop(dropped);
+    let after_drop = must_complete(first.store.lease_session(&session)).await.expect("after drop");
+    let history = after_drop.load_messages(&agent).await.expect("history after drop");
+    assert_eq!(history.last().expect("last record").content, "dropped-append");
+    must_complete(after_drop.release()).await.expect("release after drop");
+
+    let raw_path = temp
+        .path()
+        .join("sessions")
+        .join("writer-gap")
+        .join("agents")
+        .join("main.jsonl");
+    let raw = tokio::fs::read(&raw_path).await.expect("current agent file");
+    let text = std::str::from_utf8(&raw).expect("utf-8 jsonl");
+    let decoded = text
+        .lines()
+        .map(|line| serde_json::from_str::<DialogMessage>(line).expect("valid record"))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        decoded.iter().map(|message| message.content.as_str()).collect::<Vec<_>>(),
+        vec!["imported-1", "imported-2", "after", "dropped-append"]
+    );
+}
+
+/// A queued acquisition that is dropped leaves the holder intact and releases nothing it does
+/// not own; the next acquisition waits for the real holder's release (`STR-ACC-09`).
+#[tokio::test]
+async fn jsonl_cancelled_acquisition_never_releases_the_holder() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let config = jsonl_config(temp.path());
+    let first = setup(config.clone()).await;
+    let second = setup(config).await;
+    let session = SessionId::new("cancelled-acquisition");
+    let agent = AgentId::new("main");
+    first.store.create_session(rich_meta(&session, 1)).await.expect("create");
+
+    let holder = must_complete(first.store.lease_session(&session)).await.expect("holder");
+    {
+        let mut queued = Box::pin(second.store.lease_session(&session));
+        assert_pending(&mut queued, "queued acquisition").await;
+        drop(queued);
+    }
+
+    holder
+        .append_message(&agent, DialogMessage::user("still-owned", 2))
+        .await
+        .expect("dropping the waiter must not affect the holder");
+
+    let mut still_blocked = Box::pin(second.store.lease_session(&session));
+    assert_pending(&mut still_blocked, "acquisition after cancelled waiter").await;
+    drop(still_blocked);
+    must_complete(holder.release()).await.expect("release holder");
+
+    let acquired = must_complete(second.store.lease_session(&session))
+        .await
+        .expect("acquisition succeeds only after the holder releases");
+    assert_eq!(
+        acquired.load_messages(&agent).await.expect("history")[0].content,
+        "still-owned"
+    );
+    must_complete(acquired.release()).await.expect("release acquired");
+}
+
+/// Parallel subagent tasks share the turn's single lease and only contend on their own
+/// per-agent context; every line stays complete and reloads identically (`STR-API-03`,
+/// `STR-API-05`, `STR-ACC-02`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jsonl_subagents_share_one_lease_and_append_in_parallel() {
+    const AGENTS: &[&str] = &["agent-a", "agent-b", "agent-c"];
+    const PER_AGENT: usize = 12;
+
+    let temp = tempfile::tempdir().expect("temp dir");
+    let config = jsonl_config(temp.path());
+    let harness = setup(config.clone()).await;
+    let session = SessionId::new("shared-lease");
+    harness.store.create_session(rich_meta(&session, 1)).await.expect("create");
+
+    let lease = must_complete(harness.store.lease_session(&session))
+        .await
+        .expect("turn lease");
+    let barrier = Arc::new(tokio::sync::Barrier::new(AGENTS.len()));
+    let mut tasks = Vec::new();
+    for name in AGENTS {
+        let lease = Arc::clone(&lease);
+        let barrier = Arc::clone(&barrier);
+        tasks.push(tokio::spawn(async move {
+            let name = *name;
+            let agent = AgentId::new(name);
+            let _ = barrier.wait().await;
+            for index in 0..PER_AGENT {
+                lease
+                    .append_message(
+                        &agent,
+                        DialogMessage::user(format!("{name}/{index}"), index as u64),
+                    )
+                    .await
+                    .expect("parallel subagent append");
+            }
+        }));
+    }
+    for task in tasks {
+        task.await.expect("subagent task");
+    }
+    for name in AGENTS {
+        let agent = AgentId::new(*name);
+        let history = lease.load_messages(&agent).await.expect("subagent history");
+        assert_eq!(history.len(), PER_AGENT);
+        for (index, message) in history.iter().enumerate() {
+            assert_eq!(message.content, format!("{name}/{index}"));
+        }
+    }
+    must_complete(lease.release()).await.expect("release turn lease");
+    drop(harness);
+
+    let reopened = setup(config).await;
+    for name in AGENTS {
+        let agent = AgentId::new(*name);
+        let history = reopened
+            .store
+            .load_messages(&session, &agent)
+            .await
+            .expect("reloaded subagent history");
+        assert_eq!(history.len(), PER_AGENT);
+        for (index, message) in history.iter().enumerate() {
+            assert_eq!(message.content, format!("{name}/{index}"));
+        }
+        let path = temp
+            .path()
+            .join("sessions")
+            .join("shared-lease")
+            .join("agents")
+            .join(format!("{name}.jsonl"));
+        let encoded = tokio::fs::read(&path).await.expect("agent file");
+        assert_eq!(encoded.last(), Some(&b'\n'));
+        assert_eq!(std::str::from_utf8(&encoded).expect("utf-8").lines().count(), PER_AGENT);
+    }
+}
+
+/// `list_sessions` is the passive lease-free read and ignores sibling `*.lock` files
+/// (`STR-API-05`).
+#[tokio::test]
+async fn jsonl_list_sessions_is_passive_while_a_lease_is_held() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let config = jsonl_config(temp.path());
+    let first = setup(config.clone()).await;
+    let second = setup(config).await;
+    let session = SessionId::new("passive-list");
+    first.store.create_session(rich_meta(&session, 1)).await.expect("create");
+    assert!(tokio::fs::metadata(temp.path().join("sessions").join("passive-list.lock"))
+        .await
+        .is_ok());
+
+    let lease = must_complete(first.store.lease_session(&session)).await.expect("lease");
+    let listed = must_complete(first.store.list_sessions()).await.expect("passive list");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].session_id, session);
+    let listed = must_complete(second.store.list_sessions()).await.expect("second passive list");
+    assert_eq!(listed.len(), 1, "lock files must never appear as sessions");
+    must_complete(lease.release()).await.expect("release");
+}
+
+/// An enumerated session deleted through another store before its metadata is read is
+/// skipped, while a survivor remains listed under its held lease without lease acquisition
+/// or blocking (`STR-ACC-16`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn jsonl_list_skips_session_deleted_after_enumeration() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let mut first = Arc::new(direct_jsonl_store(temp.path()).await);
+    let second = Arc::new(direct_jsonl_store(temp.path()).await);
+    let vanished = SessionId::new("list-a-vanish");
+    let survivor = SessionId::new("list-b-survivor");
+    let later = SessionId::new("list-c-survivor");
+    let survivor_meta = rich_meta(&survivor, 2);
+    let later_meta = rich_meta(&later, 3);
+
+    first.create_session(rich_meta(&vanished, 1)).await.expect("create vanished");
+    first.create_session(survivor_meta.clone()).await.expect("create survivor");
+    first.create_session(later_meta.clone()).await.expect("create later");
+    let gate = ListingGate::new(vanished.clone());
+    attach_test_list_gate(&mut first, &gate);
+
+    // The listing must complete without acquiring this lease or blocking behind it.
+    let lease = first.lease_session(&survivor).await.expect("hold survivor lease");
+    let list_store = Arc::clone(&first);
+    let list = tokio::spawn(async move { list_store.list_sessions().await });
+    must_complete(gate.wait_entered()).await;
+
+    // The vanished entry was already enumerated; delete it through an independent store
+    // while the gated listing is suspended before its file type/metadata read.
+    second.delete_session(&vanished).await.expect("delete enumerated session");
+    gate.release();
+    let listed = must_complete(list).await.expect("list task").expect("list sessions");
+    assert_eq!(listed, vec![survivor_meta, later_meta]);
+    must_complete(lease.release()).await.expect("release survivor");
+}
+
+/// A metadata file that disappears after its directory was enumerated is skipped as a
+/// vanished entry, not reported as an error (`STR-ACC-16`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn jsonl_list_skips_metadata_removed_after_enumeration() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let mut store = Arc::new(direct_jsonl_store(temp.path()).await);
+    let session = SessionId::new("list-meta-vanish");
+    store.create_session(rich_meta(&session, 1)).await.expect("create");
+    let gate = ListingGate::new(session.clone());
+    attach_test_list_gate(&mut store, &gate);
+
+    let list_store = Arc::clone(&store);
+    let list = tokio::spawn(async move { list_store.list_sessions().await });
+    must_complete(gate.wait_entered()).await;
+    let meta_path = temp.path().join("sessions").join(session.0.as_str()).join("meta.json");
+    std::fs::remove_file(&meta_path).expect("remove metadata after enumeration");
+    gate.release();
+
+    let listed = must_complete(list).await.expect("list task").expect("list sessions");
+    assert!(listed.is_empty(), "vanished metadata entry must be skipped");
+}
+
+/// A missing JSONL root lists as an empty snapshot and passive listing never recreates it.
+#[tokio::test]
+async fn jsonl_list_returns_empty_for_absent_root() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let store = Arc::new(direct_jsonl_store(temp.path()).await);
+    let sessions_root = temp.path().join("sessions");
+    std::fs::remove_dir_all(&sessions_root).expect("remove sessions root");
+
+    let listed = store.list_sessions().await.expect("absent root is an empty listing");
+    assert!(listed.is_empty());
+    assert!(!sessions_root.exists(), "passive listing must not recreate the root");
+}
+
+/// `NotFound` is the only skippable per-entry error: corrupt metadata fails the listing.
+#[tokio::test]
+async fn jsonl_list_propagates_corrupt_metadata() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let store = Arc::new(direct_jsonl_store(temp.path()).await);
+    let session = SessionId::new("corrupt-list");
+    store.create_session(rich_meta(&session, 1)).await.expect("create");
+    let meta_path = temp.path().join("sessions").join(session.0.as_str()).join("meta.json");
+    std::fs::write(&meta_path, b"{ not valid session metadata").expect("corrupt metadata");
+
+    match store.list_sessions().await {
+        Err(CoreError::External { extension, message }) => {
+            assert_eq!(extension, "session_store");
+            assert!(message.contains("failed to decode"), "{message}");
+        }
+        other => panic!("corrupt metadata must fail listing, got {other:?}"),
+    }
+}
+
+/// A non-`NotFound` metadata read error is propagated instead of being skipped as vanished.
+#[tokio::test]
+async fn jsonl_list_propagates_non_not_found_metadata_error() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let store = Arc::new(direct_jsonl_store(temp.path()).await);
+    let session = SessionId::new("unreadable-list");
+    store.create_session(rich_meta(&session, 1)).await.expect("create");
+    let meta_path = temp.path().join("sessions").join(session.0.as_str()).join("meta.json");
+    std::fs::remove_file(&meta_path).expect("remove metadata file");
+    std::fs::create_dir(&meta_path).expect("directory at metadata path");
+
+    let error = store.list_sessions().await.expect_err("unreadable metadata must fail listing");
+    match error {
+        CoreError::Io(error) => {
+            assert_ne!(error.kind(), std::io::ErrorKind::NotFound);
+        }
+        other => panic!("expected CoreError::Io for unreadable metadata, got {other:?}"),
+    }
+}
+
+/// The deterministic root agent ID and explicit safe IDs map to their JSONL path verbatim;
+/// separators outside `[A-Za-z0-9._-]` are rejected rather than translated (`STR-ACC-11`).
+#[tokio::test]
+async fn jsonl_root_agent_id_round_trips_verbatim() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let harness = setup(jsonl_config(temp.path())).await;
+    let session = SessionId::new("session.01234567-89ab-4cde-8f01-23456789abcd");
+    let root_agent = AgentId::new(format!("{}.agent-0", session.0));
+    harness.store.create_session(rich_meta(&session, 1)).await.expect("create");
+
+    let lease = must_complete(harness.store.lease_session(&session)).await.expect("lease");
+    lease
+        .append_message(&root_agent, DialogMessage::user("root", 2))
+        .await
+        .expect("append root agent");
+    let history = lease.load_messages(&root_agent).await.expect("load root agent");
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].content, "root");
+    let expected = temp
+        .path()
+        .join("sessions")
+        .join(session.0.as_str())
+        .join("agents")
+        .join(format!("{}.jsonl", root_agent.0));
+    assert!(tokio::fs::metadata(&expected).await.is_ok(), "root agent path was rewritten");
+
+    let invalid_agent = AgentId::new("agent:0");
+    assert!(matches!(
+        lease.append_message(&invalid_agent, DialogMessage::user("x", 3)).await,
+        Err(CoreError::Config(_))
+    ));
+    assert!(matches!(
+        lease.load_messages(&invalid_agent).await,
+        Err(CoreError::Config(_))
+    ));
+    must_complete(lease.release()).await.expect("release");
+
+    let invalid_session = SessionId::new("session:0");
+    assert!(matches!(
+        must_complete(harness.store.lease_session(&invalid_session)).await,
+        Err(CoreError::Config(_))
+    ));
+    assert!(matches!(
+        must_complete(harness.store.load_session(&invalid_session)).await,
+        Err(CoreError::Config(_))
+    ));
+}
+
+/// Opens a JSONL backend directly so a test can install a per-instance transaction gate
+/// without either a global environment change or a second cooperating process.
+async fn direct_jsonl_store(data_dir: &Path) -> JsonlSessionStore {
+    let config = jsonl_config(data_dir);
+    let runtime = Arc::new(
+        StoreRuntime::new(&config, &missing_home_reader()).expect("jsonl store runtime"),
+    );
+    JsonlSessionStore::open(runtime).await.expect("open direct jsonl store")
+}
+
+/// Installs the gate once setup traffic is done; the store must still be uniquely owned.
+fn attach_test_gate(store: &mut Arc<JsonlSessionStore>, gate: &Arc<TransactionGate>) {
+    Arc::get_mut(store)
+        .expect("test store must be uniquely owned when installing its gate")
+        .install_test_gate(Arc::clone(gate));
+}
+
+/// Installs the listing seam while the store is still uniquely owned.
+fn attach_test_list_gate(store: &mut Arc<JsonlSessionStore>, gate: &Arc<ListingGate>) {
+    Arc::get_mut(store)
+        .expect("test store must be uniquely owned when installing its listing gate")
+        .install_test_list_gate(Arc::clone(gate));
+}
+
+/// Stable sibling lock path used by the explicit-`data_dir` JSONL layout.
+fn session_lock_path(data_dir: &Path, session: &SessionId) -> PathBuf {
+    data_dir.join("sessions").join(format!("{}.lock", session.0))
+}
+
+fn open_lock_file(path: &Path) -> std::fs::File {
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .expect("open session lock file")
+}
+
+/// Synchronously proves the kernel lease is still owned; `try_lock` never sleeps or yields.
+fn assert_kernel_lock_held(path: &Path) {
+    assert!(
+        open_lock_file(path).try_lock().is_err(),
+        "kernel lease must stay locked while the blocking transaction is in flight"
+    );
+}
+
+/// Synchronously proves the kernel lease was released before the observed future returned.
+fn assert_kernel_lock_released(path: &Path) {
+    open_lock_file(path)
+        .try_lock()
+        .expect("kernel lease must be unlocked before release returns");
+}
+
+/// Synchronously proves the process-local session gate is still retained by the lease hold.
+fn assert_session_gate_held(path: &Path) {
+    assert!(
+        shared_session_gate(path.to_path_buf()).try_lock().is_err(),
+        "session gate must stay held while the blocking transaction is in flight"
+    );
+}
+
+/// Synchronously proves the process-local session gate was released before return.
+fn assert_session_gate_released(path: &Path) {
+    let gate = shared_session_gate(path.to_path_buf());
+    let guard = gate.try_lock().expect("session gate must be free before release returns");
+    drop(guard);
+}
+
+/// Polls a future exactly once and requires the synchronous released-lease rejection, so a
+/// racing operation cannot hide behind a release that still owns the lease state lock.
+async fn assert_immediate_session_error<F>(future: &mut Pin<Box<F>>, operation: &str)
+where
+    F: Future<Output = CoreResult<()>>,
+{
+    tokio::select! {
+        biased;
+        result = &mut *future => assert_external_session_error(result, operation),
+        _ = std::future::ready(()) => {
+            panic!("{operation}: operation remained blocked instead of being rejected")
+        }
+    }
+}
+
+/// Cancelling the caller future of an append must not release the kernel lock or the
+/// process-local gate while the blocking write transaction is still in flight
+/// (`STR-ACC-09`). The second store can acquire only after the OS work truly finishes, and
+/// the held record is complete when it does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn jsonl_cancelled_append_holds_lease_until_blocking_write_finishes() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let session = SessionId::new("cancelled-append");
+    let agent = AgentId::new("main");
+
+    let mut first = Arc::new(direct_jsonl_store(temp.path()).await);
+    first.create_session(rich_meta(&session, 1)).await.expect("create");
+    let gate = Arc::new(TransactionGate::new());
+    attach_test_gate(&mut first, &gate);
+    let second = Arc::new(direct_jsonl_store(temp.path()).await);
+
+    let lease = first.lease_session(&session).await.expect("lease");
+    let append_lease = Arc::clone(&lease);
+    let append_agent = agent.clone();
+    let append = tokio::spawn(async move {
+        append_lease
+            .append_message(&append_agent, DialogMessage::user("held-write", 2))
+            .await
+    });
+    must_complete(gate.wait_entered()).await;
+    append.abort();
+    assert!(
+        append.await.expect_err("append future must be cancelled").is_cancelled(),
+        "append task was not cancelled"
+    );
+    drop(lease);
+
+    let mut second_lease = Box::pin(second.lease_session(&session));
+    assert_pending(&mut second_lease, "lease after cancelled append").await;
+
+    gate.release();
+    let second_lease = must_complete(second_lease)
+        .await
+        .expect("lease after the blocking append completes");
+    let history = second_lease.load_messages(&agent).await.expect("history");
+    assert_eq!(
+        history.iter().map(|message| message.content.as_str()).collect::<Vec<_>>(),
+        vec!["held-write"],
+        "the cancelled append must have completed exactly once"
+    );
+    must_complete(second_lease.release()).await.expect("release second lease");
+}
+
+/// An explicit release must wait for the blocking transaction's operation guard, and
+/// dropping the release future while it waits must not unlock early (`STR-ACC-09`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn jsonl_release_waits_for_in_flight_blocking_write() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let session = SessionId::new("release-waits");
+    let agent = AgentId::new("main");
+
+    let mut first = Arc::new(direct_jsonl_store(temp.path()).await);
+    first.create_session(rich_meta(&session, 1)).await.expect("create");
+    let gate = Arc::new(TransactionGate::new());
+    attach_test_gate(&mut first, &gate);
+    let second = Arc::new(direct_jsonl_store(temp.path()).await);
+
+    let lease = first.lease_session(&session).await.expect("lease");
+    let append_lease = Arc::clone(&lease);
+    let append_agent = agent.clone();
+    let append = tokio::spawn(async move {
+        append_lease
+            .append_message(&append_agent, DialogMessage::user("release-waits", 2))
+            .await
+    });
+    must_complete(gate.wait_entered()).await;
+
+    let mut release = Box::pin(lease.release());
+    assert_pending(&mut release, "explicit release while the write is in flight").await;
+    gate.release();
+    must_complete(release).await.expect("release after the blocking write");
+    must_complete(append).await.expect("append task").expect("append result");
+
+    let acquired = must_complete(second.lease_session(&session))
+        .await
+        .expect("lease after explicit release completed");
+    let history = acquired.load_messages(&agent).await.expect("history");
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].content, "release-waits");
+    must_complete(acquired.release()).await.expect("release acquired");
+}
+
+/// Dropping a release future that is waiting for an in-flight operation leaves the lock
+/// held until that operation finishes; a queued second store must stay pending throughout
+/// (`STR-ACC-09`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn jsonl_dropped_waiting_release_never_unlocks_early() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let session = SessionId::new("dropped-release");
+    let agent = AgentId::new("main");
+
+    let mut first = Arc::new(direct_jsonl_store(temp.path()).await);
+    first.create_session(rich_meta(&session, 1)).await.expect("create");
+    let gate = Arc::new(TransactionGate::new());
+    attach_test_gate(&mut first, &gate);
+    let second = Arc::new(direct_jsonl_store(temp.path()).await);
+
+    let lease = first.lease_session(&session).await.expect("lease");
+    let append_lease = Arc::clone(&lease);
+    let append_agent = agent.clone();
+    let append = tokio::spawn(async move {
+        append_lease
+            .append_message(&append_agent, DialogMessage::user("dropped-release", 2))
+            .await
+    });
+    must_complete(gate.wait_entered()).await;
+    {
+        let mut release = Box::pin(lease.release());
+        assert_pending(&mut release, "release waiting for the blocking write").await;
+        drop(release);
+    }
+
+    let mut second_lease = Box::pin(second.lease_session(&session));
+    assert_pending(&mut second_lease, "lease after the release future was dropped").await;
+
+    gate.release();
+    must_complete(append).await.expect("append task").expect("append result");
+    // The canceled release left the hold in the lease state; dropping the closed lease
+    // after the OS work finished releases it.
+    drop(lease);
+    let second_lease = must_complete(second_lease)
+        .await
+        .expect("lease after the canceled holder is dropped");
+    let history = second_lease.load_messages(&agent).await.expect("history");
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].content, "dropped-release");
+    must_complete(second_lease.release()).await.expect("release second lease");
+}
+
+/// A canceled release must not strand a half-released lease: a second idempotent `release`
+/// must wait for the still-running blocking OS work before it can succeed (`STR-ACC-09`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn jsonl_second_release_waits_after_cancelled_release() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let session = SessionId::new("resumed-release");
+    let agent = AgentId::new("main");
+
+    let mut first = Arc::new(direct_jsonl_store(temp.path()).await);
+    first.create_session(rich_meta(&session, 1)).await.expect("create");
+    let gate = Arc::new(TransactionGate::new());
+    attach_test_gate(&mut first, &gate);
+    let second = Arc::new(direct_jsonl_store(temp.path()).await);
+
+    let lease = first.lease_session(&session).await.expect("lease");
+    let append_lease = Arc::clone(&lease);
+    let append_agent = agent.clone();
+    let append = tokio::spawn(async move {
+        append_lease
+            .append_message(&append_agent, DialogMessage::user("resumed-release", 2))
+            .await
+    });
+    must_complete(gate.wait_entered()).await;
+
+    {
+        let mut cancelled = Box::pin(lease.release());
+        assert_pending(&mut cancelled, "first release while the write is in flight").await;
+        drop(cancelled);
+    }
+    let mut resumed = Box::pin(lease.release());
+    assert_pending(
+        &mut resumed,
+        "idempotent release after a canceled release with the write still in flight",
+    )
+    .await;
+
+    gate.release();
+    must_complete(resumed).await.expect("resumed release after the blocking write");
+    must_complete(append).await.expect("append task").expect("append result");
+
+    let acquired = must_complete(second.lease_session(&session))
+        .await
+        .expect("lease after the resumed release unlocked");
+    let history = acquired.load_messages(&agent).await.expect("history");
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].content, "resumed-release");
+    must_complete(acquired.release()).await.expect("release acquired");
+}
+
+/// A completed explicit release must have dropped the sole lease-hold before returning: on
+/// the same poll, with no yield or sleep, a fresh fd can take the kernel lock and the
+/// process-local gate is free even though the blocking write has only just finished
+/// (`STR-ACC-09`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn jsonl_release_drops_gate_and_lock_before_returning() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let session = SessionId::new("release-drops-gate");
+    let agent = AgentId::new("main");
+
+    let mut first = Arc::new(direct_jsonl_store(temp.path()).await);
+    first.create_session(rich_meta(&session, 1)).await.expect("create");
+    let gate = Arc::new(TransactionGate::new());
+    attach_test_gate(&mut first, &gate);
+
+    let lease = first.lease_session(&session).await.expect("lease");
+    let append_lease = Arc::clone(&lease);
+    let append_agent = agent.clone();
+    let append = tokio::spawn(async move {
+        append_lease
+            .append_message(&append_agent, DialogMessage::user("release-drops", 2))
+            .await
+    });
+    must_complete(gate.wait_entered()).await;
+
+    let mut release = Box::pin(lease.release());
+    assert_pending(&mut release, "release while the blocking write is in flight").await;
+    gate.release();
+    must_complete(release).await.expect("release after the blocking write");
+
+    let lock_path = session_lock_path(temp.path(), &session);
+    assert_kernel_lock_released(&lock_path);
+    assert_session_gate_released(&lock_path);
+
+    must_complete(append).await.expect("append task").expect("append result");
+    let history = {
+        let acquired = must_complete(first.lease_session(&session))
+            .await
+            .expect("lease after release returned");
+        let history = acquired.load_messages(&agent).await.expect("history");
+        must_complete(acquired.release()).await.expect("release acquired");
+        history
+    };
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].content, "release-drops");
+}
+
+/// Concurrent releases wait on the same tracker. A racing operation must fail on its first
+/// poll while they wait, proving the released state is visible without the write lock being
+/// held across `wait_idle`; both releases then remain idempotent (`STR-ACC-09`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn jsonl_concurrent_release_waits_for_unlock_and_rejects_racing_ops_immediately() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let session = SessionId::new("concurrent-release");
+    let agent = AgentId::new("main");
+
+    let mut first = Arc::new(direct_jsonl_store(temp.path()).await);
+    first.create_session(rich_meta(&session, 1)).await.expect("create");
+    let gate = Arc::new(TransactionGate::new());
+    attach_test_gate(&mut first, &gate);
+
+    let lease = first.lease_session(&session).await.expect("lease");
+    let append_lease = Arc::clone(&lease);
+    let append_agent = agent.clone();
+    let append = tokio::spawn(async move {
+        append_lease
+            .append_message(&append_agent, DialogMessage::user("concurrent-release", 2))
+            .await
+    });
+    must_complete(gate.wait_entered()).await;
+
+    let mut release_one = Box::pin(lease.release());
+    let mut release_two = Box::pin(lease.release());
+    assert_pending(&mut release_one, "first concurrent release").await;
+    assert_pending(&mut release_two, "second concurrent release").await;
+
+    let mut racing =
+        Box::pin(lease.append_message(&agent, DialogMessage::user("rejected", 3)));
+    assert_immediate_session_error(&mut racing, "racing append on a released lease").await;
+
+    gate.release();
+    must_complete(release_one).await.expect("first concurrent release completed");
+    must_complete(release_two).await.expect("second concurrent release completed");
+    must_complete(lease.release()).await.expect("release remains idempotent");
+
+    let lock_path = session_lock_path(temp.path(), &session);
+    assert_kernel_lock_released(&lock_path);
+    assert_session_gate_released(&lock_path);
+    must_complete(append).await.expect("append task").expect("append result");
+}
+
+/// Cancelling `create_session` at the atomic metadata rename keeps the lease until the
+/// rename finishes, so a concurrent load never observes a missing or partial metadata file
+/// and no temporary file survives (`STR-ACC-09`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn jsonl_cancelled_create_holds_lease_until_atomic_meta_rename_finishes() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let session = SessionId::new("cancelled-create");
+    let expected = rich_meta(&session, 1);
+
+    let mut first = Arc::new(direct_jsonl_store(temp.path()).await);
+    let gate = Arc::new(TransactionGate::new());
+    attach_test_gate(&mut first, &gate);
+    let second = Arc::new(direct_jsonl_store(temp.path()).await);
+
+    let create_store = Arc::clone(&first);
+    let create_meta = expected.clone();
+    let create = tokio::spawn(async move { create_store.create_session(create_meta).await });
+    must_complete(gate.wait_entered()).await;
+
+    create.abort();
+    let cancelled = must_complete(create)
+        .await
+        .expect_err("create task must be cancelled while the gate is held");
+    assert!(cancelled.is_cancelled(), "create task must report cancellation");
+
+    let lock_path = session_lock_path(temp.path(), &session);
+    assert_kernel_lock_held(&lock_path);
+    assert_session_gate_held(&lock_path);
+
+    let mut load = Box::pin(second.load_session(&session));
+    assert_pending(&mut load, "load during the cancelled create").await;
+
+    gate.release();
+    let meta = must_complete(load).await.expect("load after the cancelled create");
+    assert_eq!(meta, expected);
+
+    assert_kernel_lock_released(&lock_path);
+    assert_session_gate_released(&lock_path);
+
+    let session_dir = temp.path().join("sessions").join(session.0.as_str());
+    let leftovers: Vec<_> = std::fs::read_dir(&session_dir)
+        .expect("session directory")
+        .map(|entry| entry.expect("session entry").file_name())
+        .filter(|name| name.to_string_lossy().contains(".tmp."))
+        .collect();
+    assert!(leftovers.is_empty(), "atomic metadata write left temporary files: {leftovers:?}");
+    assert!(session_dir.join("meta.json").is_file(), "metadata rename did not commit");
+}
+
+/// Cancelling a fork future while its atomic rename is in flight keeps the lease until the
+/// rename finishes, then the next holder observes the complete target snapshot
+/// (`STR-ACC-09`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn jsonl_cancelled_fork_holds_lease_until_atomic_rename_finishes() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let session = SessionId::new("cancelled-fork");
+    let source = AgentId::new("source");
+    let target = AgentId::new("target");
+
+    let mut first = Arc::new(direct_jsonl_store(temp.path()).await);
+    first.create_session(rich_meta(&session, 1)).await.expect("create");
+    {
+        let seed = first.lease_session(&session).await.expect("seed lease");
+        seed.append_message(&source, DialogMessage::user("fork-1", 2))
+            .await
+            .expect("append source 1");
+        seed.append_message(&source, DialogMessage::user("fork-2", 3))
+            .await
+            .expect("append source 2");
+        must_complete(seed.release()).await.expect("release seed lease");
+    }
+    let gate = Arc::new(TransactionGate::new());
+    attach_test_gate(&mut first, &gate);
+    let second = Arc::new(direct_jsonl_store(temp.path()).await);
+
+    let lease = first.lease_session(&session).await.expect("fork lease");
+    let fork_lease = Arc::clone(&lease);
+    let fork_source = source.clone();
+    let fork_target = target.clone();
+    let fork = tokio::spawn(async move {
+        fork_lease.fork_messages(&fork_source, &fork_target).await
+    });
+    must_complete(gate.wait_entered()).await;
+    fork.abort();
+    assert!(
+        fork.await.expect_err("fork future must be cancelled").is_cancelled(),
+        "fork task was not cancelled"
+    );
+    drop(lease);
+
+    let mut second_lease = Box::pin(second.lease_session(&session));
+    assert_pending(&mut second_lease, "lease after cancelled fork rename").await;
+
+    gate.release();
+    let second_lease = must_complete(second_lease)
+        .await
+        .expect("lease after the atomic rename completes");
+    let history = second_lease.load_messages(&target).await.expect("forked history");
+    assert_eq!(
+        history.iter().map(|message| message.content.as_str()).collect::<Vec<_>>(),
+        vec!["fork-1", "fork-2"],
+        "the cancelled fork must have completed its atomic replacement"
+    );
+    must_complete(second_lease.release()).await.expect("release second lease");
+}
+
+/// Cancelling a standalone delete while its blocking removal is in flight keeps the lease
+/// until the directory removal finishes; a concurrent load stays pending and then sees the
+/// deleted session's identity error (`STR-ACC-09`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn jsonl_cancelled_delete_holds_lease_until_blocking_removal_finishes() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let session = SessionId::new("cancelled-delete");
+    let agent = AgentId::new("main");
+    let session_root = temp.path().join("sessions").join("cancelled-delete");
+
+    let mut first = Arc::new(direct_jsonl_store(temp.path()).await);
+    first.create_session(rich_meta(&session, 1)).await.expect("create");
+    {
+        let seed = first.lease_session(&session).await.expect("seed lease");
+        seed.append_message(&agent, DialogMessage::user("before-delete", 2))
+            .await
+            .expect("append before delete");
+        must_complete(seed.release()).await.expect("release seed lease");
+    }
+    let gate = Arc::new(TransactionGate::new());
+    attach_test_gate(&mut first, &gate);
+    let second = Arc::new(direct_jsonl_store(temp.path()).await);
+
+    let delete_store = Arc::clone(&first);
+    let delete_session = session.clone();
+    let delete =
+        tokio::spawn(async move { delete_store.delete_session(&delete_session).await });
+    must_complete(gate.wait_entered()).await;
+    delete.abort();
+    assert!(
+        delete.await.expect_err("delete future must be cancelled").is_cancelled(),
+        "delete task was not cancelled"
+    );
+    assert!(session_root.exists(), "the blocked delete must not have removed the directory");
+
+    let mut load = Box::pin(second.load_session(&session));
+    assert_pending(&mut load, "load after cancelled delete").await;
+
+    gate.release();
+    assert_external_identity(
+        must_complete(load).await,
+        "load after the blocking delete completes",
+    );
+    assert!(!session_root.exists(), "the cancelled delete must still complete its removal");
+    assert!(
+        temp.path().join("sessions").join("cancelled-delete.lock").exists(),
+        "delete must never unlink the stable sibling lock file"
+    );
+}

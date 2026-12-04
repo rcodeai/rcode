@@ -1,0 +1,911 @@
+//! Stateful checkpoint participant and graceful quiescence (`AGT-API-08`, `AGT-INV-01`).
+//!
+//! The participant owns process-local runtime state only: live handles (with an external-mode
+//! `SessionMeta` handle snapshot), root mailboxes, artifacts, and the complete internal fallback
+//! store. Capture requires a completed quiesce fence and never inspects the external store.
+//! Restore is two-phase and in-memory only: `prepare_restore` validates the payload without
+//! mutating live state or acquiring leases, and `apply_restore` installs the prepared state
+//! directly without store I/O, leases, or events.
+
+use crate::config::read_config;
+use crate::memory::FallbackSessionSnapshot;
+use crate::runtime::{root_agent_id, CapturedMailbox, RuntimeCore, SessionHandle, SessionQuota};
+use crate::util::lock_or_recover;
+use async_trait::async_trait;
+use rcode_core::{
+    CheckpointParticipant, CoreError, CoreResult, PreparedRestore, Scope,
+};
+use rcode_protocol::keys;
+use rcode_protocol::{
+    AgentContextState, AgentId, AgentMailbox, AgentMailboxMessage, ArtifactEntry, ArtifactStore,
+    ContextMode, DialogMessage, SessionId, SessionLease, SessionMeta, SessionStore,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use tokio::sync::mpsc;
+
+/// Payload schema version emitted by this participant (`AGT-API-08`).
+pub const AGENT_RUNTIME_CHECKPOINT_SCHEMA_VERSION: u32 = 1;
+
+/// Shared extension runtime slot, resolved after `init`; samples are structural.
+pub(crate) type RuntimeSlot = Arc<Mutex<Option<Arc<RuntimeCore>>>>;
+
+/// Opaque v1 checkpoint payload; private to this crate and never a protocol type.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AgentRuntimeCheckpointV1 {
+    store_mode: CapturedStoreMode,
+    /// Sorted ascending by `SessionId` and unique.
+    sessions: Vec<LiveSessionV1>,
+    /// `Some` iff `store_mode == Fallback`; the sole owner of fallback metadata/history.
+    fallback: Option<FallbackStoreV1>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum CapturedStoreMode {
+    External,
+    Fallback,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LiveSessionV1 {
+    session_id: SessionId,
+    /// `Some` for `External` (handle snapshot, never written back); `None` for `Fallback`.
+    meta: Option<SessionMeta>,
+    root_agent_id: AgentId,
+    mailbox: MailboxSnapshotV1,
+    artifacts: Vec<ArtifactEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MailboxSnapshotV1 {
+    capacity: usize,
+    unread: Vec<AgentMailboxMessage>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FallbackStoreV1 {
+    /// Sorted ascending by session ID and unique.
+    sessions: Vec<FallbackSessionV1>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FallbackSessionV1 {
+    meta: SessionMeta,
+    /// Sorted ascending by agent ID and unique.
+    agents: Vec<AgentMessagesV1>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AgentMessagesV1 {
+    agent_id: AgentId,
+    messages: Vec<DialogMessage>,
+}
+
+/// Validated, side-effect-free restore state consumed by `apply_restore`.
+pub(crate) struct PreparedRuntimeRestore {
+    snapshot: AgentRuntimeCheckpointV1,
+    fallback_sessions: Vec<FallbackSessionSnapshot>,
+}
+
+/// Stateful checkpoint participant backed by the extension's shared runtime handle.
+pub(crate) struct AgentRuntimeParticipant {
+    runtime: RuntimeSlot,
+}
+
+impl AgentRuntimeParticipant {
+    pub(crate) fn new(runtime: RuntimeSlot) -> Self {
+        Self { runtime }
+    }
+
+    fn runtime(&self) -> CoreResult<Arc<RuntimeCore>> {
+        lock_or_recover(&self.runtime)
+            .clone()
+            .ok_or_else(|| checkpoint_error("agent_runtime is not initialized"))
+    }
+}
+
+#[async_trait]
+impl CheckpointParticipant for AgentRuntimeParticipant {
+    fn schema_version(&self) -> u32 {
+        AGENT_RUNTIME_CHECKPOINT_SCHEMA_VERSION
+    }
+
+    async fn capture(&self, _scope: &Scope) -> CoreResult<Vec<u8>> {
+        let runtime = self.runtime()?;
+        runtime.capture_checkpoint().await
+    }
+
+    async fn prepare_restore(
+        &self,
+        _scope: &Scope,
+        schema_version: u32,
+        payload: &[u8],
+    ) -> CoreResult<PreparedRestore> {
+        if schema_version != AGENT_RUNTIME_CHECKPOINT_SCHEMA_VERSION {
+            return Err(checkpoint_error(
+                "unsupported agent_runtime checkpoint schema version",
+            ));
+        }
+        let runtime = self.runtime()?;
+        let prepared = runtime.prepare_checkpoint_restore(payload)?;
+        Ok(Box::new(prepared))
+    }
+
+    async fn apply_restore(&self, _scope: &Scope, prepared: PreparedRestore) -> CoreResult<()> {
+        let runtime = self.runtime()?;
+        let prepared = prepared.downcast::<PreparedRuntimeRestore>().map_err(|_| {
+            checkpoint_error("agent_runtime restore state has an unexpected type")
+        })?;
+        runtime.apply_checkpoint_restore(*prepared)
+    }
+}
+
+impl RuntimeCore {
+    /// Quiesce phase `DrainProducers` (`AGT-API-08`).
+    ///
+    /// Admission stays open: this phase fences queued trusted publications before concluding
+    /// zero active turns, waits for every dispatched turn/subagent tree and admitted lifecycle
+    /// call, then performs the final mailbox fence after the last turn finishes. It never seals,
+    /// cancels, closes, or publishes.
+    pub(crate) async fn drain_producers(&self) -> CoreResult<()> {
+        if self.admission.sealed() {
+            return Ok(());
+        }
+        self.begin_preparation();
+        loop {
+            // A trusted producer joins its publish before its own `DrainProducers` returns, so
+            // the queued envelope may not have been consumed yet. Poll the reliable receivers to
+            // empty before the worker-idle check can claim there is no turn.
+            self.fence_ingress(false).await?;
+            self.wait_for_drained_state().await?;
+
+            // After the last turn/tree finished, route late mailbox messages those turns (or a
+            // compliant late mailbox producer) published while settling.
+            let late = self.fence_ingress(false).await?;
+            self.admission.wait_settled().await?;
+            if late.dispatched_turns == 0
+                && self.admission.active() == 0
+                && self.workers_idle()
+                && self.quotas_idle()
+            {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Quiesce phase `DrainObservers` (`AGT-API-08`).
+    ///
+    /// Installs the durable internal turn/controller/mailbox seal first, then drains every
+    /// already-queued reliable event without discarding it, waits for those turns, their nested
+    /// trees, and every admitted lifecycle call, and only then moves unread root mailboxes into
+    /// the runtime-owned capture buffer.
+    pub(crate) async fn drain_observers(&self) -> CoreResult<()> {
+        if self.observers_drained() {
+            return Ok(());
+        }
+        self.begin_preparation();
+        self.seal_ingress();
+        if !self.final_fence_done() {
+            self.fence_ingress(true).await?;
+            self.mark_final_fence_done();
+        }
+        self.wait_for_drained_state().await?;
+
+        let sessions = self.sorted_sessions();
+        self.verify_drained_state(&sessions)?;
+
+        let buffer: Vec<(SessionId, CapturedMailbox)> = sessions
+            .iter()
+            .map(|handle| {
+                (
+                    handle.session_id.clone(),
+                    CapturedMailbox {
+                        capacity: handle.mailbox_capacity,
+                        unread: handle.root_mailbox.drain_all(),
+                    },
+                )
+            })
+            .collect();
+        *lock_or_recover(&self.captured_mailboxes) = Some(buffer);
+
+        // Sealed admission makes the live set stable; re-check before claiming quiescence.
+        self.verify_drained_state(&sessions)?;
+        self.mark_observers_drained();
+        Ok(())
+    }
+
+    /// Waits until no admitted call, queued job, active turn, or live subagent permit remains.
+    async fn wait_for_drained_state(&self) -> CoreResult<()> {
+        loop {
+            self.admission.wait_settled().await?;
+            self.wait_workers_idle().await?;
+            self.wait_quotas_idle().await?;
+            if self.admission.active() == 0 && self.workers_idle() && self.quotas_idle() {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Waits until every live session's nested subagent tree has released its quota permits.
+    async fn wait_quotas_idle(&self) -> CoreResult<()> {
+        for handle in self.live_sessions() {
+            let mut wakeup = handle.quota.subscribe();
+            while handle.quota.active() > 0 {
+                wakeup.changed().await.map_err(|_| {
+                    checkpoint_error("agent runtime subagent waiters were dropped")
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    fn quotas_idle(&self) -> bool {
+        self.live_sessions()
+            .iter()
+            .all(|handle| handle.quota.active() == 0)
+    }
+
+    fn sorted_sessions(&self) -> Vec<Arc<SessionHandle>> {
+        let mut sessions = self.live_sessions();
+        sessions.sort_by(|left, right| left.session_id.0.cmp(&right.session_id.0));
+        sessions
+    }
+
+    /// Fails unless no active turn, live subagent tree, active quota permit, or queued job exists.
+    fn verify_drained_state(&self, sessions: &[Arc<SessionHandle>]) -> CoreResult<()> {
+        if self.admission.active() != 0 {
+            return Err(checkpoint_error(
+                "agent runtime observed an admitted ingress call",
+            ));
+        }
+        if !self.workers_idle() {
+            return Err(checkpoint_error(
+                "agent runtime observed an active turn or queued job",
+            ));
+        }
+        for handle in sessions {
+            if handle.quota.active() > 0 {
+                return Err(checkpoint_error(
+                    "agent runtime observed a live subagent tree",
+                ));
+            }
+            if lock_or_recover(&handle.active_turn).is_some() {
+                return Err(checkpoint_error(
+                    "agent runtime observed an active turn",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Captures this participant's opaque payload after re-validating quiescence.
+    pub(crate) async fn capture_checkpoint(&self) -> CoreResult<Vec<u8>> {
+        if !self.preparation_started() || !self.admission.sealed() {
+            return Err(checkpoint_error(
+                "agent_runtime capture requires a completed DrainObservers seal",
+            ));
+        }
+        if !self.observers_drained() {
+            return Err(checkpoint_error(
+                "agent_runtime capture requires a completed DrainObservers drain",
+            ));
+        }
+        if self.admission.active() != 0 {
+            return Err(checkpoint_error(
+                "agent_runtime capture observed an admitted ingress call",
+            ));
+        }
+        if !self.workers_idle() {
+            return Err(checkpoint_error(
+                "agent_runtime capture observed an active turn or queued job",
+            ));
+        }
+
+        let buffer = lock_or_recover(&self.captured_mailboxes)
+            .clone()
+            .ok_or_else(|| checkpoint_error("agent_runtime mailbox capture buffer is missing"))?;
+
+        let sessions = self.sorted_sessions();
+        if buffer.len() != sessions.len()
+            || !buffer
+                .iter()
+                .zip(&sessions)
+                .all(|((session_id, _), handle)| session_id == &handle.session_id)
+        {
+            return Err(checkpoint_error(
+                "agent_runtime live set changed after the final drain",
+            ));
+        }
+        for handle in &sessions {
+            if handle.meta.session_id != handle.session_id
+                || handle.agent_id != root_agent_id(&handle.session_id)
+            {
+                return Err(checkpoint_error(
+                    "agent_runtime live session identity is inconsistent",
+                ));
+            }
+            if !handle.root_mailbox.is_empty() {
+                return Err(checkpoint_error(
+                    "agent_runtime root mailbox received messages after the drain",
+                ));
+            }
+            if let Some((_, mailbox)) =
+                buffer.iter().find(|(session_id, _)| session_id == &handle.session_id)
+            {
+                for message in &mailbox.unread {
+                    if message.session_id != handle.session_id || message.to != handle.agent_id {
+                        return Err(checkpoint_error(
+                            "agent_runtime captured mailbox message targets another agent",
+                        ));
+                    }
+                }
+            }
+            if handle.quota.active() > 0 {
+                return Err(checkpoint_error(
+                    "agent_runtime capture observed a live subagent tree",
+                ));
+            }
+            if lock_or_recover(&handle.active_turn).is_some() {
+                return Err(checkpoint_error(
+                    "agent_runtime capture observed an active turn",
+                ));
+            }
+        }
+
+        let store_mode = self.current_store_mode();
+        let mut live = Vec::with_capacity(sessions.len());
+        for (handle, (_, mailbox)) in sessions.iter().zip(buffer) {
+            live.push(LiveSessionV1 {
+                session_id: handle.session_id.clone(),
+                meta: match store_mode {
+                    CapturedStoreMode::External => Some(handle.meta.clone()),
+                    CapturedStoreMode::Fallback => None,
+                },
+                root_agent_id: handle.agent_id.clone(),
+                mailbox: MailboxSnapshotV1 {
+                    capacity: mailbox.capacity,
+                    unread: mailbox.unread,
+                },
+                artifacts: capture_artifacts(handle)?,
+            });
+        }
+
+        let fallback = match store_mode {
+            CapturedStoreMode::External => None,
+            CapturedStoreMode::Fallback => Some(self.capture_fallback_store().await?),
+        };
+
+        // Re-validate that the drain fence still holds after the fallback snapshot round.
+        if self.admission.active() != 0 || !self.workers_idle() || !self.quotas_idle() {
+            return Err(checkpoint_error(
+                "agent_runtime state changed during checkpoint capture",
+            ));
+        }
+        let mut after: Vec<String> = self
+            .live_sessions()
+            .iter()
+            .map(|handle| handle.session_id.0.clone())
+            .collect();
+        after.sort_unstable();
+        if after.len() != sessions.len()
+            || !after
+                .iter()
+                .zip(&sessions)
+                .all(|(id, handle)| id == &handle.session_id.0)
+        {
+            return Err(checkpoint_error(
+                "agent_runtime live set changed during checkpoint capture",
+            ));
+        }
+
+        serde_json::to_vec(&AgentRuntimeCheckpointV1 {
+            store_mode,
+            sessions: live,
+            fallback,
+        })
+        .map_err(|_| checkpoint_error("failed to encode agent_runtime checkpoint payload"))
+    }
+
+    fn current_store_mode(&self) -> CapturedStoreMode {
+        if self.root.service::<dyn SessionStore>().is_some() {
+            CapturedStoreMode::External
+        } else {
+            CapturedStoreMode::Fallback
+        }
+    }
+
+    /// Captures the complete fallback store under its process-local leases (`AGT-API-08`).
+    async fn capture_fallback_store(&self) -> CoreResult<FallbackStoreV1> {
+        let store = &self.fallback_store;
+        let mut session_ids: Vec<SessionId> = store
+            .list_sessions()
+            .await?
+            .into_iter()
+            .map(|meta| meta.session_id)
+            .collect();
+        session_ids.sort_by(|left, right| left.0.cmp(&right.0));
+        let mut leases: Vec<Arc<dyn SessionLease>> = Vec::with_capacity(session_ids.len());
+        let mut failure: Option<CoreError> = None;
+        for session_id in &session_ids {
+            match store.lease_session(session_id).await {
+                Ok(lease) => leases.push(lease),
+                Err(error) => {
+                    failure = Some(error);
+                    break;
+                }
+            }
+        }
+
+        let mut sessions = Vec::new();
+        if failure.is_none() {
+            'sessions: for (index, session_id) in session_ids.iter().enumerate() {
+                // Read the fallback store's authoritative metadata copy while its lease is held.
+                let meta = match store.session_meta(session_id) {
+                    Ok(meta) => meta,
+                    Err(error) => {
+                        failure = Some(error);
+                        break;
+                    }
+                };
+                if &meta.session_id != session_id {
+                    failure = Some(checkpoint_error(
+                        "fallback session metadata identity is inconsistent",
+                    ));
+                    break;
+                }
+                let agents = match store.agent_ids(session_id) {
+                    Ok(agents) => agents,
+                    Err(error) => {
+                        failure = Some(error);
+                        break;
+                    }
+                };
+                let mut captured = Vec::with_capacity(agents.len());
+                for agent_id in agents {
+                    match leases[index].load_messages(&agent_id).await {
+                        Ok(messages) => captured.push(AgentMessagesV1 {
+                            agent_id,
+                            messages,
+                        }),
+                        Err(error) => {
+                            failure = Some(error);
+                            break 'sessions;
+                        }
+                    }
+                }
+                sessions.push(FallbackSessionV1 {
+                    meta,
+                    agents: captured,
+                });
+            }
+            // Compare the live handle metadata against the fallback store's own authoritative
+            // copy while every fallback lease is still retained (`AGT-ACC-13`).
+            if failure.is_none() {
+                for handle in self.live_sessions() {
+                    match sessions
+                        .iter()
+                        .find(|session| session.meta.session_id == handle.session_id)
+                    {
+                        Some(session) if session.meta == handle.meta => {}
+                        Some(_) => {
+                            failure = Some(checkpoint_error(
+                                "live session metadata diverged from the fallback store",
+                            ));
+                            break;
+                        }
+                        None => {
+                            failure = Some(checkpoint_error(
+                                "live session is missing from the fallback store",
+                            ));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        for lease in leases {
+            if let Err(error) = lease.release().await {
+                if failure.is_none() {
+                    failure = Some(error);
+                }
+            }
+        }
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        Ok(FallbackStoreV1 { sessions })
+    }
+
+    /// Decodes, validates, and prepares a version-1 payload without touching live state or I/O.
+    pub(crate) fn prepare_checkpoint_restore(
+        &self,
+        payload: &[u8],
+    ) -> CoreResult<PreparedRuntimeRestore> {
+        let snapshot: AgentRuntimeCheckpointV1 = serde_json::from_slice(payload)
+            .map_err(|_| checkpoint_error("invalid agent_runtime checkpoint payload"))?;
+        validate_snapshot(&snapshot, self.current_store_mode())?;
+
+        let fallback_sessions = match &snapshot.fallback {
+            Some(fallback) => fallback
+                .sessions
+                .iter()
+                .map(|session| FallbackSessionSnapshot {
+                    meta: session.meta.clone(),
+                    agents: session
+                        .agents
+                        .iter()
+                        .map(|agent| (agent.agent_id.clone(), agent.messages.clone()))
+                        .collect(),
+                })
+                .collect(),
+            None => Vec::new(),
+        };
+
+        Ok(PreparedRuntimeRestore {
+            snapshot,
+            fallback_sessions,
+        })
+    }
+
+    /// Installs prepared live handles, mailboxes, artifacts, and fallback state in memory only.
+    pub(crate) fn apply_checkpoint_restore(
+        &self,
+        prepared: PreparedRuntimeRestore,
+    ) -> CoreResult<()> {
+        let PreparedRuntimeRestore {
+            snapshot,
+            fallback_sessions,
+        } = prepared;
+        let mode = snapshot.store_mode;
+        if mode != self.current_store_mode() {
+            return Err(checkpoint_error(
+                "agent_runtime checkpoint store mode no longer matches the live runtime",
+            ));
+        }
+        let config = read_config(&self.root)?;
+
+        // Resolve every stored metadata copy before any mutation so a failure leaves state intact.
+        let fallback_metas: HashMap<String, SessionMeta> = fallback_sessions
+            .iter()
+            .map(|session| (session.meta.session_id.0.clone(), session.meta.clone()))
+            .collect();
+        let mut metas = Vec::with_capacity(snapshot.sessions.len());
+        for live in &snapshot.sessions {
+            let meta = match mode {
+                CapturedStoreMode::External => live.meta.clone(),
+                CapturedStoreMode::Fallback => {
+                    fallback_metas.get(&live.session_id.0).cloned()
+                }
+            }
+            .ok_or_else(|| checkpoint_error("restored session metadata is missing"))?;
+            if meta.session_id != live.session_id {
+                return Err(checkpoint_error(
+                    "restored session metadata does not match its identifier",
+                ));
+            }
+            metas.push(meta);
+        }
+
+        let store: Arc<dyn SessionStore> = match mode {
+            CapturedStoreMode::External => self
+                .root
+                .require_service::<dyn SessionStore>()
+                .map_err(|_| checkpoint_error("external session store is not registered"))?,
+            CapturedStoreMode::Fallback => {
+                let fallback: Arc<dyn SessionStore> = self.fallback_store.clone();
+                fallback
+            }
+        };
+
+        let mut live = lock_or_recover(&self.sessions);
+        if !live.is_empty() {
+            return Err(checkpoint_error(
+                "agent_runtime cannot restore over a non-empty live session set",
+            ));
+        }
+        if mode == CapturedStoreMode::Fallback {
+            self.fallback_store.replace_all(fallback_sessions);
+        }
+
+        let mut built = Vec::with_capacity(snapshot.sessions.len());
+        for (meta, restored) in metas.into_iter().zip(&snapshot.sessions) {
+            built.push(self.build_restored_handle(
+                meta,
+                restored,
+                Arc::clone(&store),
+                &config,
+            ));
+        }
+
+        // All handles and mailboxes become visible together, and only after every item exists.
+        for (handle, _) in &built {
+            live.insert(handle.session_id.clone(), Arc::clone(handle));
+        }
+        for (handle, _) in &built {
+            self.register_agent_mailbox(&handle.session_id, &handle.agent_id, &handle.root_mailbox);
+        }
+        drop(live);
+
+        for (handle, queue) in built {
+            self.spawn_worker(&handle, queue);
+        }
+        Ok(())
+    }
+
+    /// Builds one restored live handle; no store, lease, event, or attach path is used.
+    fn build_restored_handle(
+        &self,
+        meta: SessionMeta,
+        restored: &LiveSessionV1,
+        store: Arc<dyn SessionStore>,
+        config: &crate::AgentRuntimeConfig,
+    ) -> (Arc<SessionHandle>, mpsc::UnboundedReceiver<Arc<rcode_protocol::TurnSubmittedEvent>>) {
+        let session_id = meta.session_id.clone();
+        let scope = self.root.fork();
+        scope.set_local(&keys::SESSION_META, meta.clone());
+        let artifacts = Arc::new(ArtifactStore::new());
+        for entry in &restored.artifacts {
+            artifacts.append(entry.clone());
+        }
+        scope.set_local(&keys::SHARED_ARTIFACTS, artifacts);
+
+        let agent_scope = scope.fork();
+        let agent_id = restored.root_agent_id.clone();
+        agent_scope.set_local(
+            &keys::AGENT_CONTEXT,
+            AgentContextState {
+                session_id: session_id.clone(),
+                agent_id: agent_id.clone(),
+                parent_agent_id: None,
+                depth: 0,
+                context_mode: ContextMode::Isolated,
+                allowed_tools: None,
+            },
+        );
+        let mailbox = Arc::new(AgentMailbox::new(restored.mailbox.capacity));
+        for message in &restored.mailbox.unread {
+            mailbox.push(message.clone());
+        }
+        agent_scope.set_local(&keys::AGENT_MAILBOX, Arc::clone(&mailbox));
+
+        let (queue, queue_rx) = mpsc::unbounded_channel();
+        let handle = Arc::new(SessionHandle {
+            meta,
+            session_id,
+            agent_id,
+            scope,
+            agent_scope,
+            root_mailbox: mailbox,
+            mailbox_capacity: restored.mailbox.capacity,
+            store,
+            quota: SessionQuota::new(config.max_concurrent_subagents),
+            queue,
+            worker: Mutex::new(None),
+            activity: Mutex::new(Default::default()),
+            active_turn: Mutex::new(None),
+        });
+        (handle, queue_rx)
+    }
+}
+
+fn capture_artifacts(handle: &SessionHandle) -> CoreResult<Vec<ArtifactEntry>> {
+    let store = handle
+        .scope
+        .get_local(&keys::SHARED_ARTIFACTS)?
+        .ok_or_else(|| checkpoint_error("live session artifact store is missing"))?;
+    let mut entries = Vec::new();
+    for key in store.keys() {
+        entries.extend(store.history(&key));
+    }
+    Ok(entries)
+}
+
+fn checkpoint_error(message: &str) -> CoreError {
+    CoreError::Checkpoint(message.to_string())
+}
+
+fn validate_snapshot(
+    snapshot: &AgentRuntimeCheckpointV1,
+    current_mode: CapturedStoreMode,
+) -> CoreResult<()> {
+    if snapshot.store_mode != current_mode {
+        return Err(checkpoint_error(
+            "agent_runtime checkpoint store mode does not match the live runtime",
+        ));
+    }
+    for pair in snapshot.sessions.windows(2) {
+        if pair[0].session_id.0 >= pair[1].session_id.0 {
+            return Err(checkpoint_error(
+                "restored sessions must be sorted by unique session ID",
+            ));
+        }
+    }
+
+    match snapshot.store_mode {
+        CapturedStoreMode::External => {
+            if snapshot.fallback.is_some() {
+                return Err(checkpoint_error(
+                    "external mode must not contain fallback store state",
+                ));
+            }
+        }
+        CapturedStoreMode::Fallback => {
+            let fallback = snapshot.fallback.as_ref().ok_or_else(|| {
+                checkpoint_error("fallback mode checkpoint is missing fallback store state")
+            })?;
+            validate_fallback(fallback)?;
+            for live in &snapshot.sessions {
+                if !fallback
+                    .sessions
+                    .iter()
+                    .any(|session| session.meta.session_id == live.session_id)
+                {
+                    return Err(checkpoint_error(
+                        "a restored live session is missing from the fallback store",
+                    ));
+                }
+            }
+        }
+    }
+
+    for live in &snapshot.sessions {
+        if live.root_agent_id != root_agent_id(&live.session_id) {
+            return Err(checkpoint_error(
+                "restored root agent ID does not match its session ID",
+            ));
+        }
+        match (&snapshot.store_mode, &live.meta) {
+            (CapturedStoreMode::External, Some(meta)) => {
+                if meta.session_id != live.session_id {
+                    return Err(checkpoint_error(
+                        "restored session metadata does not match its identifier",
+                    ));
+                }
+            }
+            (CapturedStoreMode::External, None) => {
+                return Err(checkpoint_error(
+                    "external mode live session is missing its metadata snapshot",
+                ));
+            }
+            (CapturedStoreMode::Fallback, Some(_)) => {
+                return Err(checkpoint_error(
+                    "fallback mode must not duplicate live session metadata",
+                ));
+            }
+            (CapturedStoreMode::Fallback, None) => {}
+        }
+
+        if live.mailbox.capacity == 0 || live.mailbox.unread.len() > live.mailbox.capacity {
+            return Err(checkpoint_error(
+                "restored mailbox capacity and unread messages are inconsistent",
+            ));
+        }
+        for message in &live.mailbox.unread {
+            if message.session_id != live.session_id || message.to != live.root_agent_id {
+                return Err(checkpoint_error(
+                    "restored mailbox message does not target its owning root agent",
+                ));
+            }
+        }
+
+        for entry in &live.artifacts {
+            if entry.key.is_empty() || entry.author.0.is_empty() {
+                return Err(checkpoint_error("restored artifact entry is invalid"));
+            }
+        }
+        for pair in live.artifacts.windows(2) {
+            if pair[0].key.as_str() > pair[1].key.as_str() {
+                return Err(checkpoint_error(
+                    "restored artifacts are not grouped by ascending key",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rcode_core::ConfigDocument;
+    use rcode_protocol::SessionController;
+    use std::collections::BTreeMap;
+
+    async fn runtime_with_session() -> (Arc<RuntimeCore>, SessionMeta) {
+        let root = Scope::new_root(ConfigDocument::new());
+        let runtime = RuntimeCore::new(root);
+        let meta = runtime
+            .create_session(
+                Some("original".to_string()),
+                Vec::new(),
+                BTreeMap::new(),
+            )
+            .await
+            .expect("create fallback session");
+        (runtime, meta)
+    }
+
+    /// `AGT-ACC-13`: the fallback store owns an authoritative metadata copy; a diverged live
+    /// handle fails capture while fallback leases are retained.
+    #[tokio::test]
+    async fn capture_rejects_diverged_fallback_metadata() {
+        let (runtime, meta) = runtime_with_session().await;
+        let mut diverged = meta.clone();
+        diverged.title = Some("diverged".to_string());
+        runtime.fallback_store.replace_all(vec![FallbackSessionSnapshot {
+            meta: diverged,
+            agents: Vec::new(),
+        }]);
+
+        runtime.drain_producers().await.expect("drain producers");
+        runtime.drain_observers().await.expect("drain observers");
+        let error = runtime
+            .capture_checkpoint()
+            .await
+            .expect_err("diverged fallback metadata must fail capture");
+        match error {
+            CoreError::Checkpoint(message) => {
+                assert!(message.contains("metadata"), "unexpected error: {message}")
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+        runtime.shutdown().await;
+    }
+
+    /// `AGT-ACC-13`: a live handle missing from the fallback snapshot fails capture.
+    #[tokio::test]
+    async fn capture_rejects_a_live_session_missing_from_the_fallback_store() {
+        let (runtime, _meta) = runtime_with_session().await;
+        runtime.fallback_store.replace_all(Vec::new());
+
+        runtime.drain_producers().await.expect("drain producers");
+        runtime.drain_observers().await.expect("drain observers");
+        let error = runtime
+            .capture_checkpoint()
+            .await
+            .expect_err("a live session missing from the fallback store must fail capture");
+        match error {
+            CoreError::Checkpoint(message) => {
+                assert!(message.contains("missing"), "unexpected error: {message}")
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+        runtime.shutdown().await;
+    }
+}
+
+fn validate_fallback(fallback: &FallbackStoreV1) -> CoreResult<()> {
+    for pair in fallback.sessions.windows(2) {
+        if pair[0].meta.session_id.0 >= pair[1].meta.session_id.0 {
+            return Err(checkpoint_error(
+                "restored fallback sessions must be sorted by unique session ID",
+            ));
+        }
+    }
+    for session in &fallback.sessions {
+        for pair in session.agents.windows(2) {
+            if pair[0].agent_id.0 >= pair[1].agent_id.0 {
+                return Err(checkpoint_error(
+                    "restored fallback agent histories must be sorted by unique agent ID",
+                ));
+            }
+        }
+        for agent in &session.agents {
+            if agent.agent_id.0.is_empty() {
+                return Err(checkpoint_error(
+                    "restored fallback agent history has an empty agent ID",
+                ));
+            }
+        }
+    }
+    Ok(())
+}

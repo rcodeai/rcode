@@ -1,0 +1,1402 @@
+//! Deterministic checkpoint participant tests.
+//!
+//! Complete `Memory` and JSONL capture/restore is covered end to end, including exact
+//! fingerprint preflight, accepted post-preflight drift, and cancellation-safe lease waits.
+//! Every test builds its own root `Scope` and unique temporary directory; no process-global
+//! environment or CWD is touched.
+//!
+//! Spec: STR-API-06, STR-ACC-12..15
+
+use async_trait::async_trait;
+use rcode_core::{
+    CheckpointParticipant, CheckpointParticipation, ConfigDocument, CoreError, CoreResult,
+    Extension, Scope,
+};
+use rcode_protocol::{
+    AgentId, DialogMessage, Role, SessionController, SessionId, SessionLease, SessionMeta,
+    SessionStore, ToolCallRequest, ToolCallResult, TurnId,
+};
+use rcode_session_store::SessionStoreExtension;
+use serde::Deserialize;
+use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tempfile::TempDir;
+
+const ROOT_AGENT: &str = "root-agent";
+const SUB_AGENT: &str = "sub-agent";
+const TIMEOUT: Duration = Duration::from_secs(10);
+
+struct Harness {
+    scope: Scope,
+    extension: Arc<SessionStoreExtension>,
+    store: Arc<dyn SessionStore>,
+}
+
+fn memory_document(max_messages_per_context: Option<usize>) -> ConfigDocument {
+    let mut document = ConfigDocument::new();
+    document.insert(
+        "session_store".to_string(),
+        json!({
+            "backend": "memory",
+            "fsync_on_append": false,
+            "max_messages_per_context": max_messages_per_context,
+        }),
+    );
+    document
+}
+
+async fn setup(document: ConfigDocument) -> Harness {
+    let scope = Scope::new_root(document);
+    let extension = Arc::new(SessionStoreExtension::new());
+    extension.init(&scope).await.expect("extension init");
+    scope
+        .config_store()
+        .freeze_startup()
+        .expect("freeze config store");
+    let store = scope
+        .require_service::<dyn SessionStore>()
+        .expect("SessionStore service registered");
+    Harness { scope, extension, store }
+}
+
+fn jsonl_document(data_dir: &Path, max_messages_per_context: Option<usize>) -> ConfigDocument {
+    let mut document = ConfigDocument::new();
+    document.insert(
+        "session_store".to_string(),
+        json!({
+            "backend": "jsonl",
+            "data_dir": data_dir.to_string_lossy(),
+            "fsync_on_append": false,
+            "max_messages_per_context": max_messages_per_context,
+        }),
+    );
+    document
+}
+
+struct JsonlHarness {
+    harness: Harness,
+    _temp: TempDir,
+}
+
+impl JsonlHarness {
+    fn data_dir(&self) -> &Path {
+        self._temp.path()
+    }
+}
+
+async fn setup_jsonl() -> JsonlHarness {
+    let temp = tempfile::tempdir().expect("unique jsonl temp directory");
+    let harness = setup(jsonl_document(temp.path(), None)).await;
+    JsonlHarness { harness, _temp: temp }
+}
+
+fn managed_path(data_dir: &Path, session_id: &SessionId, relative_path: &str) -> PathBuf {
+    data_dir
+        .join("sessions")
+        .join(session_id.0.as_str())
+        .join(relative_path)
+}
+
+fn participant(harness: &Harness) -> Arc<dyn CheckpointParticipant> {
+    match harness.extension.checkpoint_participation() {
+        CheckpointParticipation::Participant(participant) => participant,
+        CheckpointParticipation::Stateless => {
+            panic!("session_store must declare a stateful checkpoint participant")
+        }
+    }
+}
+
+enum ActiveSessions {
+    Items(Vec<SessionMeta>),
+    Error,
+}
+
+struct MockController {
+    active: Mutex<ActiveSessions>,
+}
+
+impl MockController {
+    fn new(active: Vec<SessionMeta>) -> Self {
+        Self { active: Mutex::new(ActiveSessions::Items(active)) }
+    }
+
+    fn set(&self, active: Vec<SessionMeta>) {
+        *self.active.lock().expect("mock controller lock") = ActiveSessions::Items(active);
+    }
+
+    fn fail(&self) {
+        *self.active.lock().expect("mock controller lock") = ActiveSessions::Error;
+    }
+}
+
+fn mock_unused() -> CoreError {
+    CoreError::Checkpoint("mock SessionController method is unused".to_string())
+}
+
+#[async_trait]
+impl SessionController for MockController {
+    async fn create_session(
+        &self,
+        _title: Option<String>,
+        _tags: Vec<String>,
+        _metadata: BTreeMap<String, String>,
+    ) -> CoreResult<SessionMeta> {
+        Err(mock_unused())
+    }
+
+    async fn list_active_sessions(&self) -> CoreResult<Vec<SessionMeta>> {
+        match &*self.active.lock().expect("mock controller lock") {
+            ActiveSessions::Items(items) => Ok(items.clone()),
+            ActiveSessions::Error => Err(CoreError::Checkpoint(
+                "mock list_active_sessions failure".to_string(),
+            )),
+        }
+    }
+
+    async fn attach_session(&self, _session_id: &SessionId) -> CoreResult<SessionMeta> {
+        Err(mock_unused())
+    }
+
+    async fn close_session(&self, _session_id: &SessionId, _reason: String) -> CoreResult<()> {
+        Err(mock_unused())
+    }
+
+    async fn cancel_turn(
+        &self,
+        _session_id: &SessionId,
+        _turn_id: Option<&TurnId>,
+    ) -> CoreResult<bool> {
+        Err(mock_unused())
+    }
+}
+
+fn register_controller(harness: &Harness, controller: Arc<MockController>) {
+    let service: Arc<dyn SessionController> = controller;
+    harness
+        .scope
+        .register_service::<dyn SessionController>(service)
+        .expect("register mock SessionController");
+}
+
+fn rich_meta(session_id: &SessionId, created_at_ms: u64) -> SessionMeta {
+    let mut metadata = BTreeMap::new();
+    metadata.insert("user.extension".to_string(), "kept-verbatim".to_string());
+    metadata.insert("user.secret".to_string(), "user-owned value".to_string());
+    let mut extra = Map::new();
+    extra.insert(
+        "ui".to_string(),
+        json!({"pinned": true, "labels": ["alpha", "beta"]}),
+    );
+    SessionMeta {
+        session_id: session_id.clone(),
+        title: Some(format!("session {}", session_id.0)),
+        created_at_ms,
+        tags: vec!["checkpoint".to_string(), "user-tag".to_string()],
+        metadata,
+        extra,
+    }
+}
+
+fn user_message(content: &str, timestamp_ms: u64) -> DialogMessage {
+    let mut message = DialogMessage::user(content, timestamp_ms);
+    message
+        .extra
+        .insert("source".to_string(), json!("user-extension"));
+    message
+}
+
+fn assistant_message(content: &str, timestamp_ms: u64) -> DialogMessage {
+    let request = ToolCallRequest {
+        id: "call-1".to_string(),
+        name: "read_file".to_string(),
+        arguments: Map::new(),
+    };
+    DialogMessage::assistant(content, vec![request], timestamp_ms)
+}
+
+fn tool_message(timestamp_ms: u64) -> DialogMessage {
+    let result = ToolCallResult {
+        call_id: "call-1".to_string(),
+        name: "read_file".to_string(),
+        output: "tool output".to_string(),
+        is_error: false,
+        truncated: false,
+    };
+    DialogMessage::tool_result(&result, timestamp_ms)
+}
+
+async fn create_session(store: &Arc<dyn SessionStore>, meta: SessionMeta) {
+    must_complete(store.create_session(meta))
+        .await
+        .expect("create session");
+}
+
+async fn append_history(
+    store: &Arc<dyn SessionStore>,
+    session_id: &SessionId,
+    agent_id: &AgentId,
+    messages: &[DialogMessage],
+) {
+    let lease = must_complete(store.lease_session(session_id))
+        .await
+        .expect("lease for append");
+    for message in messages {
+        lease
+            .append_message(agent_id, message.clone())
+            .await
+            .expect("append message");
+    }
+    must_complete(lease.release()).await.expect("release after append");
+}
+
+async fn load_history(
+    store: &Arc<dyn SessionStore>,
+    session_id: &SessionId,
+    agent_id: &AgentId,
+) -> Vec<DialogMessage> {
+    let lease = must_complete(store.lease_session(session_id))
+        .await
+        .expect("lease for history");
+    let messages = lease.load_messages(agent_id).await.expect("load history");
+    must_complete(lease.release()).await.expect("release after history");
+    messages
+}
+
+async fn capture_payload(harness: &Harness) -> Vec<u8> {
+    must_complete(participant(harness).capture(&harness.scope))
+        .await
+        .expect("checkpoint capture")
+}
+
+async fn prepare_and_apply(harness: &Harness, payload: &[u8]) {
+    let participant = participant(harness);
+    let prepared = must_complete(
+        participant.prepare_restore(&harness.scope, 1, payload),
+    )
+    .await
+    .expect("prepare restore");
+    must_complete(participant.apply_restore(&harness.scope, prepared))
+        .await
+        .expect("apply restore");
+}
+
+fn assert_checkpoint_error<T>(result: CoreResult<T>, context: &str) {
+    match result {
+        Err(CoreError::Checkpoint(message)) => {
+            assert!(!message.is_empty(), "{context}: empty checkpoint error");
+        }
+        Err(other) => panic!("{context}: expected CoreError::Checkpoint, got {other:?}"),
+        Ok(_) => panic!("{context}: expected an error"),
+    }
+}
+
+async fn must_complete<F: Future>(future: F) -> F::Output {
+    tokio::time::timeout(TIMEOUT, future)
+        .await
+        .unwrap_or_else(|_| panic!("operation did not complete before the safety timeout"))
+}
+
+/// Polls exactly once, so a blocked acquisition is observed without sleeps.
+async fn assert_pending_once<F: Future>(future: &mut Pin<Box<F>>, operation: &str) {
+    tokio::select! {
+        biased;
+        _ = &mut *future => panic!("{operation}: completed while the lease was held"),
+        _ = std::future::ready(()) => {}
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct PayloadView {
+    backend: String,
+    sessions: Vec<SessionView>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SessionView {
+    meta: SessionMeta,
+    agents: Vec<AgentView>,
+    files: Vec<FileView>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AgentView {
+    agent_id: AgentId,
+    messages: Vec<DialogMessage>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FileView {
+    relative_path: String,
+    byte_len: u64,
+    sha256: [u8; 32],
+}
+
+fn payload_view(payload: &[u8]) -> PayloadView {
+    serde_json::from_slice(payload).expect("checkpoint payload JSON")
+}
+
+fn read_managed(data_dir: &Path, session_id: &SessionId, relative_path: &str) -> Vec<u8> {
+    std::fs::read(managed_path(data_dir, session_id, relative_path))
+        .expect("read managed JSONL file")
+}
+
+fn assert_file_fingerprint(
+    data_dir: &Path,
+    session_id: &SessionId,
+    file: &FileView,
+) {
+    let bytes = read_managed(data_dir, session_id, &file.relative_path);
+    assert_eq!(
+        file.byte_len,
+        bytes.len() as u64,
+        "byte length for {}",
+        file.relative_path
+    );
+    let digest: [u8; 32] = Sha256::digest(&bytes).into();
+    assert_eq!(file.sha256, digest, "digest for {}", file.relative_path);
+}
+
+async fn assert_prepare_checkpoint_error(
+    harness: &Harness,
+    payload: &[u8],
+    context: &str,
+) {
+    let result = must_complete(
+        participant(harness).prepare_restore(&harness.scope, 1, payload),
+    )
+    .await;
+    assert_checkpoint_error(result, context);
+}
+
+/// One live JSONL session with two agents, full metadata, and a capture payload.
+async fn jsonl_baseline() -> (
+    JsonlHarness,
+    Vec<u8>,
+    SessionId,
+    AgentId,
+    Vec<DialogMessage>,
+) {
+    let jsonl = setup_jsonl().await;
+    let session = SessionId::new("jsonl-baseline");
+    let meta = rich_meta(&session, 300);
+    create_session(&jsonl.harness.store, meta.clone()).await;
+    let agent = AgentId::new(ROOT_AGENT);
+    let history = vec![
+        DialogMessage::system("jsonl system", 1),
+        user_message("jsonl user text", 2),
+        assistant_message("jsonl assistant text", 3),
+    ];
+    append_history(&jsonl.harness.store, &session, &agent, &history).await;
+    let controller = Arc::new(MockController::new(vec![meta]));
+    register_controller(&jsonl.harness, controller);
+    let payload = capture_payload(&jsonl.harness).await;
+    (jsonl, payload, session, agent, history)
+}
+
+#[tokio::test]
+async fn memory_capture_restores_complete_state_and_histories() {
+    let harness = setup(memory_document(None)).await;
+    let first = SessionId::new("session-one");
+    let second = SessionId::new("session-two");
+    let first_meta = rich_meta(&first, 100);
+    let second_meta = rich_meta(&second, 200);
+    create_session(&harness.store, first_meta.clone()).await;
+    create_session(&harness.store, second_meta.clone()).await;
+
+    let root = AgentId::new(ROOT_AGENT);
+    let sub = AgentId::new(SUB_AGENT);
+    let root_history = vec![
+        DialogMessage::system("system prompt", 1),
+        user_message("user text with a pasted secret value", 2),
+        assistant_message("assistant reply", 3),
+        tool_message(4),
+    ];
+    let sub_history = vec![
+        user_message("subagent task", 5),
+        assistant_message("subagent result", 6),
+    ];
+    append_history(&harness.store, &first, &root, &root_history).await;
+    append_history(&harness.store, &first, &sub, &sub_history).await;
+    append_history(&harness.store, &second, &root, &[user_message("stored-only", 7)]).await;
+
+    let payload = capture_payload(&harness).await;
+    let view = payload_view(&payload);
+    assert_eq!(view.backend, "memory");
+    assert_eq!(view.sessions.len(), 2, "every process-local session is captured");
+    assert_eq!(view.sessions[0].meta, first_meta);
+    assert_eq!(view.sessions[1].meta, second_meta);
+    assert!(view.sessions.iter().all(|session| session.files.is_empty()));
+    let first_view = &view.sessions[0];
+    assert_eq!(first_view.agents.len(), 2);
+    assert_eq!(first_view.agents[0].agent_id, root);
+    assert_eq!(first_view.agents[0].messages, root_history);
+    assert_eq!(first_view.agents[1].agent_id, sub);
+    assert_eq!(first_view.agents[1].messages, sub_history);
+
+    let restored = setup(memory_document(Some(1))).await;
+    let stale = SessionId::new("pre-restore-stale");
+    create_session(&restored.store, rich_meta(&stale, 999)).await;
+    prepare_and_apply(&restored, &payload).await;
+
+    let listed = must_complete(restored.store.list_sessions())
+        .await
+        .expect("list restored sessions");
+    assert_eq!(listed, vec![first_meta.clone(), second_meta.clone()]);
+    assert!(
+        listed.iter().all(|meta| meta.session_id != stale),
+        "restore replaces the complete Memory store state"
+    );
+    assert_eq!(
+        must_complete(restored.store.load_session(&first))
+            .await
+            .expect("load restored session"),
+        first_meta
+    );
+    assert_eq!(
+        load_history(&restored.store, &first, &root).await,
+        root_history,
+        "restored history must not be truncated by the current hot threshold"
+    );
+    assert_eq!(load_history(&restored.store, &first, &sub).await, sub_history);
+
+    let lease = must_complete(restored.store.lease_session(&first))
+        .await
+        .expect("restored lease");
+    lease
+        .append_message(&root, user_message("post-restore append", 8))
+        .await
+        .expect("append after restore");
+    must_complete(lease.release()).await.expect("release restored lease");
+    let pruned = load_history(&restored.store, &first, &root).await;
+    assert_eq!(pruned.len(), 1, "the current hot threshold applies to later appends");
+    assert_eq!(pruned[0].role, Role::System);
+}
+
+#[tokio::test]
+async fn memory_empty_payload_is_structural_and_restores_empty_state() {
+    let harness = setup(memory_document(None)).await;
+    let payload = capture_payload(&harness).await;
+    let view = payload_view(&payload);
+    assert_eq!(view.backend, "memory");
+    assert!(view.sessions.is_empty());
+
+    let restored = setup(memory_document(None)).await;
+    prepare_and_apply(&restored, &payload).await;
+    assert!(must_complete(restored.store.list_sessions())
+        .await
+        .expect("list empty restored store")
+        .is_empty());
+}
+
+#[tokio::test]
+async fn memory_capture_cross_checks_complete_metadata_and_aba() {
+    let harness = setup(memory_document(None)).await;
+    let session = SessionId::new("memory-aba");
+    let authoritative = rich_meta(&session, 200);
+    create_session(&harness.store, authoritative.clone()).await;
+
+    let mut stale = authoritative.clone();
+    stale.title = Some("stale live handle".to_string());
+    stale.created_at_ms = 100;
+    stale.tags.push("stale-tag".to_string());
+    stale.metadata.insert("stale".to_string(), "value".to_string());
+    stale.extra.insert("stale".to_string(), json!(true));
+
+    let controller = Arc::new(MockController::new(vec![stale]));
+    register_controller(&harness, Arc::clone(&controller));
+    assert_checkpoint_error(
+        must_complete(participant(&harness).capture(&harness.scope)).await,
+        "Memory ABA delete/recreate metadata mismatch",
+    );
+
+    controller.set(vec![authoritative.clone()]);
+    let payload = capture_payload(&harness).await;
+    assert_eq!(payload_view(&payload).sessions[0].meta, authoritative);
+
+    controller.set(vec![rich_meta(&SessionId::new("missing-live"), 1)]);
+    assert_checkpoint_error(
+        must_complete(participant(&harness).capture(&harness.scope)).await,
+        "active handle without a store record",
+    );
+
+    controller.fail();
+    assert_checkpoint_error(
+        must_complete(participant(&harness).capture(&harness.scope)).await,
+        "controller list failure",
+    );
+}
+
+#[tokio::test]
+async fn memory_restore_rejects_invalid_payload_shapes_before_apply() {
+    let harness = setup(memory_document(None)).await;
+    let session = SessionId::new("shape-session");
+    let meta = rich_meta(&session, 100);
+    create_session(&harness.store, meta.clone()).await;
+    append_history(
+        &harness.store,
+        &session,
+        &AgentId::new(ROOT_AGENT),
+        &[user_message("shape history", 1)],
+    )
+    .await;
+    let payload = capture_payload(&harness).await;
+    let baseline: Value = serde_json::from_slice(&payload).expect("payload value");
+
+    let mut with_files = baseline.clone();
+    let zeros = vec![0u8; 32];
+    with_files["sessions"][0]["files"] = json!([{
+        "relative_path": "meta.json",
+        "byte_len": 0,
+        "sha256": zeros,
+    }]);
+    let tampered = serde_json::to_vec(&with_files).expect("tampered payload");
+    assert_checkpoint_error(
+        must_complete(participant(&harness).prepare_restore(&harness.scope, 1, &tampered)).await,
+        "Memory payload with fingerprints",
+    );
+
+    let mut duplicate_agents = baseline.clone();
+    let agents = duplicate_agents["sessions"][0]["agents"]
+        .as_array_mut()
+        .expect("agents array");
+    let first = agents[0].clone();
+    agents.push(first);
+    let tampered = serde_json::to_vec(&duplicate_agents).expect("tampered payload");
+    assert_checkpoint_error(
+        must_complete(participant(&harness).prepare_restore(&harness.scope, 1, &tampered)).await,
+        "duplicate agent histories",
+    );
+
+    let mut unsafe_id = baseline.clone();
+    unsafe_id["sessions"][0]["meta"]["session_id"] = json!("../escape");
+    let tampered = serde_json::to_vec(&unsafe_id).expect("tampered payload");
+    assert_checkpoint_error(
+        must_complete(participant(&harness).prepare_restore(&harness.scope, 1, &tampered)).await,
+        "unsafe payload session id",
+    );
+
+    assert_eq!(
+        must_complete(harness.store.list_sessions())
+            .await
+            .expect("store remains authoritative"),
+        vec![meta],
+        "failed prepare must not apply any restore state"
+    );
+}
+
+#[tokio::test]
+async fn participant_fails_closed_before_init_and_quiesce_is_safe() {
+    let scope = Scope::new_root(ConfigDocument::new());
+    let extension = Arc::new(SessionStoreExtension::new());
+    let participant = match extension.checkpoint_participation() {
+        CheckpointParticipation::Participant(participant) => participant,
+        CheckpointParticipation::Stateless => {
+            panic!("session_store must declare a stateful checkpoint participant")
+        }
+    };
+
+    assert_checkpoint_error(
+        must_complete(participant.capture(&scope)).await,
+        "capture before init",
+    );
+    assert_checkpoint_error(
+        must_complete(participant.prepare_restore(&scope, 1, b"{}")).await,
+        "prepare before init",
+    );
+    assert_checkpoint_error(
+        must_complete(participant.apply_restore(&scope, Box::new(0u8))).await,
+        "apply before init",
+    );
+    for phase in [
+        rcode_core::QuiescePhase::StopIngress,
+        rcode_core::QuiescePhase::DrainProducers,
+        rcode_core::QuiescePhase::DrainObservers,
+    ] {
+        extension
+            .quiesce(&scope, phase)
+            .await
+            .expect("quiesce is safe before init");
+    }
+}
+
+#[tokio::test]
+async fn restore_rejects_schema_and_backend_mismatches_before_apply() {
+    let memory = setup(memory_document(None)).await;
+    let memory_payload = capture_payload(&memory).await;
+    assert_checkpoint_error(
+        must_complete(participant(&memory).prepare_restore(&memory.scope, 2, &memory_payload))
+            .await,
+        "unsupported schema version",
+    );
+
+    let jsonl_payload = br#"{"backend":"jsonl","sessions":[]}"#;
+    assert_checkpoint_error(
+        must_complete(participant(&memory).prepare_restore(&memory.scope, 1, jsonl_payload)).await,
+        "JSONL payload with active Memory backend",
+    );
+
+    let mut malformed = memory_payload;
+    malformed[0] = b'[';
+    assert_checkpoint_error(
+        must_complete(participant(&memory).prepare_restore(&memory.scope, 1, &malformed)).await,
+        "malformed payload",
+    );
+    assert!(must_complete(memory.store.list_sessions())
+        .await
+        .expect("store remains authoritative")
+        .is_empty());
+}
+
+#[tokio::test]
+async fn jsonl_capture_selects_only_live_sessions_with_exact_fingerprints() {
+    let jsonl = setup_jsonl().await;
+    let live_a = SessionId::new("session-a");
+    let live_b = SessionId::new("session-b");
+    let stored_only = SessionId::new("session-stored-only");
+    let a_meta = rich_meta(&live_a, 100);
+    let b_meta = rich_meta(&live_b, 200);
+    let stored_meta = rich_meta(&stored_only, 300);
+    create_session(&jsonl.harness.store, a_meta.clone()).await;
+    create_session(&jsonl.harness.store, b_meta.clone()).await;
+    create_session(&jsonl.harness.store, stored_meta.clone()).await;
+
+    let root = AgentId::new(ROOT_AGENT);
+    let sub = AgentId::new(SUB_AGENT);
+    let a_root = vec![
+        DialogMessage::system("a system", 1),
+        user_message("a user", 2),
+        assistant_message("a assistant", 3),
+    ];
+    let a_sub = vec![user_message("a subagent", 4)];
+    let b_root = vec![user_message("b user", 5)];
+    append_history(&jsonl.harness.store, &live_a, &root, &a_root).await;
+    append_history(&jsonl.harness.store, &live_a, &sub, &a_sub).await;
+    append_history(&jsonl.harness.store, &live_b, &root, &b_root).await;
+    append_history(
+        &jsonl.harness.store,
+        &stored_only,
+        &root,
+        &[user_message("stored only", 6)],
+    )
+    .await;
+    // Corrupt the stored-only history: it must be irrelevant because JSONL capture uses the
+    // controller set, never the shared namespace.
+    let stored_history = managed_path(
+        jsonl.data_dir(),
+        &stored_only,
+        &format!("agents/{}.jsonl", root.0),
+    );
+    std::fs::write(&stored_history, b"{\"incomplete\":")
+        .expect("corrupt stored-only history");
+
+    // Deliberately unsorted controller output: capture must normalize selection order.
+    let controller = Arc::new(MockController::new(vec![b_meta.clone(), a_meta.clone()]));
+    register_controller(&jsonl.harness, controller);
+
+    let payload = capture_payload(&jsonl.harness).await;
+    let view = payload_view(&payload);
+    assert_eq!(view.backend, "jsonl");
+    let selected = view
+        .sessions
+        .iter()
+        .map(|session| session.meta.session_id.0.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(selected, vec!["session-a", "session-b"]);
+    assert!(
+        view.sessions
+            .iter()
+            .all(|session| session.meta.session_id != stored_only),
+        "stored-only shared sessions are never selected"
+    );
+
+    let a_view = &view.sessions[0];
+    assert_eq!(a_view.meta, a_meta);
+    assert_eq!(a_view.agents.len(), 2);
+    assert_eq!(a_view.agents[0].agent_id, root);
+    assert_eq!(a_view.agents[0].messages, a_root);
+    assert_eq!(a_view.agents[1].agent_id, sub);
+    assert_eq!(a_view.agents[1].messages, a_sub);
+    assert_eq!(
+        a_view
+            .files
+            .iter()
+            .map(|file| file.relative_path.as_str())
+            .collect::<Vec<_>>(),
+        vec!["agents/root-agent.jsonl", "agents/sub-agent.jsonl", "meta.json"]
+    );
+    for file in &a_view.files {
+        assert_file_fingerprint(jsonl.data_dir(), &live_a, file);
+    }
+
+    let b_view = &view.sessions[1];
+    assert_eq!(b_view.meta, b_meta);
+    assert_eq!(b_view.agents.len(), 1);
+    assert_eq!(b_view.agents[0].agent_id, root);
+    assert_eq!(b_view.agents[0].messages, b_root);
+    assert_eq!(
+        b_view
+            .files
+            .iter()
+            .map(|file| file.relative_path.as_str())
+            .collect::<Vec<_>>(),
+        vec!["agents/root-agent.jsonl", "meta.json"]
+    );
+    for file in &b_view.files {
+        assert_file_fingerprint(jsonl.data_dir(), &live_b, file);
+    }
+
+    // Capture released every lease exactly once.
+    assert_eq!(
+        load_history(&jsonl.harness.store, &live_a, &root).await,
+        a_root
+    );
+    let listed = must_complete(jsonl.harness.store.list_sessions())
+        .await
+        .expect("passive listing remains available");
+    assert_eq!(
+        listed
+            .iter()
+            .map(|meta| meta.session_id.0.as_str())
+            .collect::<Vec<_>>(),
+        vec!["session-a", "session-b", "session-stored-only"]
+    );
+}
+
+#[tokio::test]
+async fn jsonl_capture_without_controller_is_empty_and_does_not_scan_namespace() {
+    let jsonl = setup_jsonl().await;
+    let stored_only = SessionId::new("stored-only");
+    let meta = rich_meta(&stored_only, 100);
+    create_session(&jsonl.harness.store, meta.clone()).await;
+    let root = AgentId::new(ROOT_AGENT);
+    let history = vec![user_message("stored history", 1)];
+    append_history(&jsonl.harness.store, &stored_only, &root, &history).await;
+
+    let payload = capture_payload(&jsonl.harness).await;
+    let view = payload_view(&payload);
+    assert_eq!(view.backend, "jsonl");
+    assert!(
+        view.sessions.is_empty(),
+        "without a liveness source the shared namespace is not scanned"
+    );
+
+    // The structural empty snapshot is valid and must not clear or overwrite durable data.
+    prepare_and_apply(&jsonl.harness, &payload).await;
+    assert_eq!(
+        must_complete(jsonl.harness.store.list_sessions())
+            .await
+            .expect("stored-only session survives empty restore"),
+        vec![meta]
+    );
+    assert_eq!(
+        load_history(&jsonl.harness.store, &stored_only, &root).await,
+        history
+    );
+}
+
+#[tokio::test]
+async fn jsonl_capture_waiting_for_lease_is_cancel_safe() {
+    let jsonl = setup_jsonl().await;
+    let session = SessionId::new("jsonl-blocked");
+    let meta = rich_meta(&session, 100);
+    create_session(&jsonl.harness.store, meta.clone()).await;
+    let controller = Arc::new(MockController::new(vec![meta]));
+    register_controller(&jsonl.harness, controller);
+
+    let held = must_complete(jsonl.harness.store.lease_session(&session))
+        .await
+        .expect("hold selected session lease");
+    let participant = participant(&jsonl.harness);
+    let mut capture = Box::pin(participant.capture(&jsonl.harness.scope));
+    assert_pending_once(&mut capture, "capture waiting for selected lease").await;
+    drop(capture);
+
+    must_complete(held.release())
+        .await
+        .expect("release held lease after dropping capture");
+    // A cancelled capture leaves no detached waiter or lock: a fresh capture completes.
+    let payload = capture_payload(&jsonl.harness).await;
+    assert_eq!(
+        payload_view(&payload).sessions[0].meta.session_id,
+        session
+    );
+}
+
+#[tokio::test]
+async fn jsonl_capture_held_lease_does_not_complete_before_preparation_deadline() {
+    let jsonl = setup_jsonl().await;
+    let session = SessionId::new("jsonl-deadline");
+    let meta = rich_meta(&session, 100);
+    create_session(&jsonl.harness.store, meta.clone()).await;
+    let controller = Arc::new(MockController::new(vec![meta]));
+    register_controller(&jsonl.harness, controller);
+
+    let held = must_complete(jsonl.harness.store.lease_session(&session))
+        .await
+        .expect("hold selected session lease");
+    let expired = tokio::time::timeout(
+        Duration::from_millis(25),
+        participant(&jsonl.harness).capture(&jsonl.harness.scope),
+    )
+    .await;
+    assert!(
+        expired.is_err(),
+        "a held selected lease must keep capture pending past the preparation deadline"
+    );
+    must_complete(held.release())
+        .await
+        .expect("release held lease after expired capture");
+    let payload = capture_payload(&jsonl.harness).await;
+    assert_eq!(payload_view(&payload).sessions.len(), 1);
+}
+
+#[tokio::test]
+async fn jsonl_capture_cross_checks_active_metadata_and_controller_failures() {
+    let jsonl = setup_jsonl().await;
+    let session = SessionId::new("jsonl-aba");
+    let authoritative = rich_meta(&session, 200);
+    create_session(&jsonl.harness.store, authoritative.clone()).await;
+
+    let mut stale = authoritative.clone();
+    stale.title = Some("stale live handle".to_string());
+    stale.tags.push("stale-tag".to_string());
+    stale.metadata.insert("stale".to_string(), "value".to_string());
+    stale.extra.insert("stale".to_string(), json!(true));
+
+    let controller = Arc::new(MockController::new(vec![stale]));
+    register_controller(&jsonl.harness, Arc::clone(&controller));
+    assert!(
+        must_complete(participant(&jsonl.harness).capture(&jsonl.harness.scope))
+            .await
+            .is_err(),
+        "active-handle metadata mismatch fails capture"
+    );
+    // The failed capture released its kernel lease.
+    let lease = must_complete(jsonl.harness.store.lease_session(&session))
+        .await
+        .expect("lease after failed capture");
+    must_complete(lease.release()).await.expect("release probe lease");
+
+    controller.set(vec![authoritative.clone()]);
+    let payload = capture_payload(&jsonl.harness).await;
+    assert_eq!(payload_view(&payload).sessions[0].meta, authoritative);
+
+    controller.set(vec![rich_meta(&SessionId::new("missing-live"), 1)]);
+    assert!(
+        must_complete(participant(&jsonl.harness).capture(&jsonl.harness.scope))
+            .await
+            .is_err(),
+        "active handle without a stored record fails capture"
+    );
+
+    controller.fail();
+    assert!(
+        must_complete(participant(&jsonl.harness).capture(&jsonl.harness.scope))
+            .await
+            .is_err(),
+        "controller listing failure fails capture"
+    );
+}
+
+#[tokio::test]
+async fn jsonl_capture_rejects_aba_delete_recreate_metadata_skew() {
+    let jsonl = setup_jsonl().await;
+    let session = SessionId::new("jsonl-recreate");
+    let original = rich_meta(&session, 100);
+    create_session(&jsonl.harness.store, original.clone()).await;
+    let controller = Arc::new(MockController::new(vec![original.clone()]));
+    register_controller(&jsonl.harness, controller);
+
+    // Another cooperative writer deletes and recreates the same SessionId with a different
+    // complete metadata record while the mock live handle still carries the original.
+    let replacement = rich_meta(&session, 500);
+    must_complete(jsonl.harness.store.delete_session(&session))
+        .await
+        .expect("delete live session");
+    create_session(&jsonl.harness.store, replacement).await;
+    assert!(
+        must_complete(participant(&jsonl.harness).capture(&jsonl.harness.scope))
+            .await
+            .is_err(),
+        "complete metadata skew after delete/recreate fails capture"
+    );
+
+    // Recreating with an identical complete SessionMeta is intentionally indistinguishable.
+    must_complete(jsonl.harness.store.delete_session(&session))
+        .await
+        .expect("delete replacement session");
+    create_session(&jsonl.harness.store, original.clone()).await;
+    let payload = capture_payload(&jsonl.harness).await;
+    assert_eq!(payload_view(&payload).sessions[0].meta, original);
+}
+
+#[tokio::test]
+async fn jsonl_capture_rejects_corrupt_history_without_repair() {
+    let jsonl = setup_jsonl().await;
+    let session = SessionId::new("jsonl-corrupt");
+    let meta = rich_meta(&session, 100);
+    create_session(&jsonl.harness.store, meta.clone()).await;
+    let agent = AgentId::new(ROOT_AGENT);
+    append_history(
+        &jsonl.harness.store,
+        &session,
+        &agent,
+        &[user_message("valid record", 1)],
+    )
+    .await;
+    let controller = Arc::new(MockController::new(vec![meta]));
+    register_controller(&jsonl.harness, controller);
+
+    let path = managed_path(
+        jsonl.data_dir(),
+        &session,
+        &format!("agents/{}.jsonl", agent.0),
+    );
+    let mut corrupt = std::fs::read(&path).expect("read history file");
+    corrupt.extend_from_slice(b"{\"role\":");
+    std::fs::write(&path, &corrupt).expect("write corrupt trailing record");
+
+    assert!(
+        must_complete(participant(&jsonl.harness).capture(&jsonl.harness.scope))
+            .await
+            .is_err(),
+        "invalid trailing JSONL record fails capture"
+    );
+    assert_eq!(
+        std::fs::read(&path).expect("reread history file"),
+        corrupt,
+        "capture never repairs or truncates corrupt history"
+    );
+    let lease = must_complete(jsonl.harness.store.lease_session(&session))
+        .await
+        .expect("lease after failed capture");
+    must_complete(lease.release()).await.expect("release probe lease");
+}
+
+#[tokio::test]
+async fn jsonl_restore_preflight_accepts_absent_agents_directory_as_empty_set() {
+    let jsonl = setup_jsonl().await;
+    let session = SessionId::new("jsonl-no-agents");
+    let meta = rich_meta(&session, 100);
+    create_session(&jsonl.harness.store, meta.clone()).await;
+    let controller = Arc::new(MockController::new(vec![meta.clone()]));
+    register_controller(&jsonl.harness, controller);
+    let payload = capture_payload(&jsonl.harness).await;
+    let view = payload_view(&payload);
+    assert_eq!(view.sessions.len(), 1);
+    assert!(view.sessions[0].agents.is_empty());
+    assert_eq!(
+        view.sessions[0]
+            .files
+            .iter()
+            .map(|file| file.relative_path.as_str())
+            .collect::<Vec<_>>(),
+        vec!["meta.json"]
+    );
+
+    // An absent `agents/` directory is equivalent to an empty captured agent set.
+    let agents_dir = managed_path(jsonl.data_dir(), &session, "agents");
+    std::fs::remove_dir(&agents_dir).expect("remove empty agents directory");
+    assert!(!agents_dir.exists());
+    prepare_and_apply(&jsonl.harness, &payload).await;
+    assert_eq!(
+        must_complete(jsonl.harness.store.load_session(&session))
+            .await
+            .expect("load session after empty-agent preflight"),
+        meta
+    );
+}
+
+#[tokio::test]
+async fn jsonl_restore_preflight_accepts_exact_data_and_releases_leases() {
+    let (jsonl, payload, session, agent, history) = jsonl_baseline().await;
+    let meta_before = read_managed(jsonl.data_dir(), &session, "meta.json");
+    let agent_path = format!("agents/{}.jsonl", agent.0);
+    let history_before = read_managed(jsonl.data_dir(), &session, &agent_path);
+
+    let participant = participant(&jsonl.harness);
+    let prepared = must_complete(participant.prepare_restore(
+        &jsonl.harness.scope,
+        1,
+        &payload,
+    ))
+    .await
+    .expect("exact baseline passes preflight");
+
+    // Every preflight lease is released before prepare_restore returns.
+    let probe = must_complete(jsonl.harness.store.lease_session(&session))
+        .await
+        .expect("lease after prepare");
+    // Apply must not acquire or revalidate the captured session lease.
+    must_complete(participant.apply_restore(&jsonl.harness.scope, prepared))
+        .await
+        .expect("apply jsonl restore while an external lease is held");
+    must_complete(probe.release()).await.expect("release probe lease");
+    assert_eq!(
+        read_managed(jsonl.data_dir(), &session, "meta.json"),
+        meta_before
+    );
+    assert_eq!(
+        read_managed(jsonl.data_dir(), &session, &agent_path),
+        history_before
+    );
+    assert_eq!(
+        load_history(&jsonl.harness.store, &session, &agent).await,
+        history
+    );
+}
+
+#[tokio::test]
+async fn jsonl_restore_preflight_rejects_missing_session() {
+    let (jsonl, payload, session, _agent, _history) = jsonl_baseline().await;
+    must_complete(jsonl.harness.store.delete_session(&session))
+        .await
+        .expect("delete captured session");
+    assert_prepare_checkpoint_error(
+        &jsonl.harness,
+        &payload,
+        "missing captured session must fail preflight",
+    );
+}
+
+#[tokio::test]
+async fn jsonl_restore_preflight_rejects_missing_added_and_renamed_agent_files() {
+    {
+        let (jsonl, payload, session, agent, _history) = jsonl_baseline().await;
+        let path = managed_path(
+            jsonl.data_dir(),
+            &session,
+            &format!("agents/{}.jsonl", agent.0),
+        );
+        std::fs::remove_file(&path).expect("remove captured agent file");
+        assert_prepare_checkpoint_error(
+            &jsonl.harness,
+            &payload,
+            "missing captured agent file must fail preflight",
+        );
+    }
+    {
+        let (jsonl, payload, session, agent, _history) = jsonl_baseline().await;
+        let extra = managed_path(
+            jsonl.data_dir(),
+            &session,
+            &format!("agents/{}.jsonl", agent.0),
+        );
+        let renamed = managed_path(jsonl.data_dir(), &session, "agents/renamed.jsonl");
+        std::fs::rename(&extra, &renamed).expect("rename captured agent file");
+        assert_prepare_checkpoint_error(
+            &jsonl.harness,
+            &payload,
+            "renamed captured agent file must fail preflight",
+        );
+    }
+    {
+        let (jsonl, payload, session, _agent, _history) = jsonl_baseline().await;
+        let extra = managed_path(jsonl.data_dir(), &session, "agents/added.jsonl");
+        std::fs::write(&extra, b"").expect("add empty agent file");
+        assert_prepare_checkpoint_error(
+            &jsonl.harness,
+            &payload,
+            "added agent file must fail exact managed-set preflight",
+        );
+    }
+}
+
+#[tokio::test]
+async fn jsonl_restore_preflight_rejects_byte_drift_even_when_parsed_state_matches() {
+    {
+        let (jsonl, payload, session, agent, _history) = jsonl_baseline().await;
+        let relative = format!("agents/{}.jsonl", agent.0);
+        let path = managed_path(jsonl.data_dir(), &session, &relative);
+        let mut bytes = std::fs::read(&path).expect("read agent file");
+        let newline = bytes
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .expect("agent record newline");
+        // JSON permits trailing whitespace; the parsed history is unchanged while the exact
+        // captured bytes and digest differ.
+        bytes.insert(newline, b' ');
+        std::fs::write(&path, &bytes).expect("write whitespace drift");
+        assert_prepare_checkpoint_error(
+            &jsonl.harness,
+            &payload,
+            "agent byte drift must fail even with equal parsed messages",
+        );
+        assert_eq!(
+            std::fs::read(&path).expect("reread agent file"),
+            bytes,
+            "preflight never repairs drift"
+        );
+    }
+    {
+        let (jsonl, payload, session, _agent, _history) = jsonl_baseline().await;
+        let path = managed_path(jsonl.data_dir(), &session, "meta.json");
+        let mut bytes = std::fs::read(&path).expect("read metadata");
+        bytes.push(b' ');
+        std::fs::write(&path, &bytes).expect("write metadata whitespace drift");
+        assert_prepare_checkpoint_error(
+            &jsonl.harness,
+            &payload,
+            "metadata byte drift must fail even with equal parsed metadata",
+        );
+        assert_eq!(
+            std::fs::read(&path).expect("reread metadata"),
+            bytes,
+            "preflight never rewrites metadata"
+        );
+    }
+}
+
+#[tokio::test]
+async fn jsonl_restore_preflight_rejects_corrupt_history() {
+    let (jsonl, payload, session, agent, _history) = jsonl_baseline().await;
+    let path = managed_path(
+        jsonl.data_dir(),
+        &session,
+        &format!("agents/{}.jsonl", agent.0),
+    );
+    let mut corrupt = std::fs::read(&path).expect("read agent file");
+    corrupt.extend_from_slice(b"{\"incomplete\":");
+    std::fs::write(&path, &corrupt).expect("write corrupt trailing record");
+    assert_prepare_checkpoint_error(
+        &jsonl.harness,
+        &payload,
+        "corrupt history must fail preflight",
+    );
+    assert_eq!(
+        std::fs::read(&path).expect("reread agent file"),
+        corrupt,
+        "preflight never repairs corrupt history"
+    );
+    let probe = must_complete(jsonl.harness.store.lease_session(&session))
+        .await
+        .expect("lease after failed preflight");
+    must_complete(probe.release()).await.expect("release probe lease");
+}
+
+#[tokio::test]
+async fn jsonl_apply_accepts_post_preflight_drift_without_overwriting_it() {
+    let (jsonl, payload, session, agent, mut history) = jsonl_baseline().await;
+    let participant = participant(&jsonl.harness);
+    let prepared = must_complete(participant.prepare_restore(
+        &jsonl.harness.scope,
+        1,
+        &payload,
+    ))
+    .await
+    .expect("baseline preflight");
+
+    // A cooperating process appends after preflight and before overall restore apply.
+    let post_preflight = user_message("post-preflight append", 99);
+    let lease = must_complete(jsonl.harness.store.lease_session(&session))
+        .await
+        .expect("lease for post-preflight append");
+    lease
+        .append_message(&agent, post_preflight.clone())
+        .await
+        .expect("append after preflight");
+    must_complete(lease.release()).await.expect("release append lease");
+    history.push(post_preflight);
+
+    // An unrelated session created after preflight is also left untouched.
+    let newer = SessionId::new("jsonl-newer");
+    let newer_meta = rich_meta(&newer, 400);
+    create_session(&jsonl.harness.store, newer_meta.clone()).await;
+
+    must_complete(participant.apply_restore(&jsonl.harness.scope, prepared))
+        .await
+        .expect("apply after accepted drift");
+    assert_eq!(
+        load_history(&jsonl.harness.store, &session, &agent).await,
+        history,
+        "apply never overwrites newer appended history"
+    );
+    let listed = must_complete(jsonl.harness.store.list_sessions())
+        .await
+        .expect("list after apply");
+    assert!(listed.contains(&newer_meta));
+}
+
+#[tokio::test]
+async fn jsonl_apply_accepts_post_preflight_delete_recreate_without_overwrite() {
+    let (jsonl, payload, session, agent, _history) = jsonl_baseline().await;
+    let participant = participant(&jsonl.harness);
+    let prepared = must_complete(participant.prepare_restore(
+        &jsonl.harness.scope,
+        1,
+        &payload,
+    ))
+    .await
+    .expect("baseline preflight");
+
+    // Delete/recreate the same SessionId with a different complete metadata record after
+    // preflight; this is accepted live multiwriter behavior and must not be overwritten.
+    must_complete(jsonl.harness.store.delete_session(&session))
+        .await
+        .expect("delete captured session after preflight");
+    let replacement = rich_meta(&session, 900);
+    create_session(&jsonl.harness.store, replacement.clone()).await;
+
+    must_complete(participant.apply_restore(&jsonl.harness.scope, prepared))
+        .await
+        .expect("apply after accepted delete/recreate");
+    assert_eq!(
+        must_complete(jsonl.harness.store.load_session(&session))
+            .await
+            .expect("load recreated session"),
+        replacement
+    );
+    assert_eq!(
+        load_history(&jsonl.harness.store, &session, &agent).await,
+        Vec::<DialogMessage>::new(),
+        "apply never restores payload history onto a recreated session"
+    );
+}
+
+#[tokio::test]
+async fn jsonl_restore_preflight_rejects_payload_under_different_data_dir() {
+    let source = setup_jsonl().await;
+    let session = SessionId::new("jsonl-other-root");
+    let meta = rich_meta(&session, 100);
+    create_session(&source.harness.store, meta.clone()).await;
+    let controller = Arc::new(MockController::new(vec![meta.clone()]));
+    register_controller(&source.harness, controller);
+    let payload = capture_payload(&source.harness).await;
+
+    let target = setup_jsonl().await;
+    assert_prepare_checkpoint_error(
+        &target.harness,
+        &payload,
+        "captured files missing under a different active data_dir",
+    );
+    assert_eq!(
+        must_complete(source.harness.store.list_sessions())
+            .await
+            .expect("source namespace remains authoritative"),
+        vec![meta]
+    );
+}
+
+#[tokio::test]
+async fn jsonl_payload_validation_rejects_invalid_or_tampered_fingerprints() {
+    let (jsonl, payload, _session, _agent, _history) = jsonl_baseline().await;
+    let baseline: Value = serde_json::from_slice(&payload).expect("payload value");
+
+    let mut unsafe_path = baseline.clone();
+    unsafe_path["sessions"][0]["files"][0]["relative_path"] = json!("../meta.json");
+    assert_prepare_checkpoint_error(
+        &jsonl.harness,
+        &serde_json::to_vec(&unsafe_path).expect("unsafe path payload"),
+        "unsafe managed relative path",
+    );
+
+    let mut missing_meta = baseline.clone();
+    missing_meta["sessions"][0]["files"]
+        .as_array_mut()
+        .expect("files array")
+        .retain(|file| file["relative_path"].as_str() != Some("meta.json"));
+    assert_prepare_checkpoint_error(
+        &jsonl.harness,
+        &serde_json::to_vec(&missing_meta).expect("missing meta payload"),
+        "missing metadata fingerprint",
+    );
+
+    let mut extra = baseline.clone();
+    extra["sessions"][0]["files"]
+        .as_array_mut()
+        .expect("files array")
+        .push(json!({
+            "relative_path": "agents/extra.jsonl",
+            "byte_len": 0,
+            "sha256": vec![0u8; 32],
+        }));
+    assert_prepare_checkpoint_error(
+        &jsonl.harness,
+        &serde_json::to_vec(&extra).expect("extra fingerprint payload"),
+        "fingerprint without a captured agent",
+    );
+
+    let mut unsorted = baseline.clone();
+    unsorted["sessions"][0]["files"]
+        .as_array_mut()
+        .expect("files array")
+        .reverse();
+    assert_prepare_checkpoint_error(
+        &jsonl.harness,
+        &serde_json::to_vec(&unsorted).expect("unsorted payload"),
+        "unsorted fingerprint paths",
+    );
+
+    let mut byte_len = baseline.clone();
+    let files = byte_len["sessions"][0]["files"]
+        .as_array_mut()
+        .expect("files array");
+    let meta_file = files
+        .iter_mut()
+        .find(|file| file["relative_path"].as_str() == Some("meta.json"))
+        .expect("metadata fingerprint");
+    meta_file["byte_len"] = json!(0);
+    assert_prepare_checkpoint_error(
+        &jsonl.harness,
+        &serde_json::to_vec(&byte_len).expect("byte length payload"),
+        "fingerprint byte length drift",
+    );
+
+    let mut other_session = baseline.clone();
+    other_session["sessions"][0]["meta"]["session_id"] = json!("jsonl-other");
+    assert_prepare_checkpoint_error(
+        &jsonl.harness,
+        &serde_json::to_vec(&other_session).expect("session id payload"),
+        "payload session id without a matching stored session",
+    );
+
+    let mut metadata_content = baseline.clone();
+    metadata_content["sessions"][0]["meta"]["title"] = json!("tampered title");
+    assert_prepare_checkpoint_error(
+        &jsonl.harness,
+        &serde_json::to_vec(&metadata_content).expect("metadata content payload"),
+        "payload metadata differing from authoritative bytes",
+    );
+
+    let mut history_content = baseline.clone();
+    history_content["sessions"][0]["agents"][0]["messages"][0]["content"] =
+        json!("tampered history");
+    assert_prepare_checkpoint_error(
+        &jsonl.harness,
+        &serde_json::to_vec(&history_content).expect("history content payload"),
+        "payload history differing from authoritative bytes",
+    );
+
+    // Failed prepare calls never mutated the live namespace.
+    assert_eq!(
+        must_complete(jsonl.harness.store.list_sessions())
+            .await
+            .expect("list after failed prepares"),
+        vec![rich_meta(&SessionId::new("jsonl-baseline"), 300)]
+    );
+}
+
+#[tokio::test]
+async fn jsonl_restore_rejects_memory_payload() {
+    let memory = setup(memory_document(None)).await;
+    let memory_session = SessionId::new("memory-payload");
+    create_session(
+        &memory.store,
+        rich_meta(&memory_session, 100),
+    )
+    .await;
+    let memory_payload = capture_payload(&memory).await;
+
+    let jsonl = setup_jsonl().await;
+    assert_prepare_checkpoint_error(
+        &jsonl.harness,
+        &memory_payload,
+        "Memory payload with active JSONL backend",
+    );
+}

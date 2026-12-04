@@ -1,0 +1,275 @@
+//! Redacted credential sources plus hot-reloadable provider configuration validation.
+//!
+//! Spec: LLM-API-02, LLM-EXC-03, LLM-ACC-01
+
+use crate::CONFIG_NAMESPACE;
+use rcode_core::{CoreError, CoreResult};
+use secrecy::{ExposeSecret, SecretString};
+use std::collections::HashMap;
+use std::fmt;
+
+/// Injectable environment-variable lookup so tests never mutate process-global env
+/// (`CTR-INV-07`).
+pub trait EnvSource: Send + Sync {
+    /// Returns the value of `name`, or `None` when it is unset or empty.
+    fn get(&self, name: &str) -> Option<String>;
+}
+
+/// Production environment lookup (`std::env`), read lazily at request time.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SystemEnv;
+
+impl EnvSource for SystemEnv {
+    fn get(&self, name: &str) -> Option<String> {
+        std::env::var(name).ok().filter(|value| !value.is_empty())
+    }
+}
+
+/// Redacted credential source for one configured provider.
+///
+/// `Debug` never exposes secret material: secrets render as `[REDACTED]` and environment
+/// references render only the variable name (`LLM-ACC-01`, `CTR-INV-06`).
+#[derive(Clone)]
+pub enum ApiKeySource {
+    /// Reads the API key from the named environment variable at request time.
+    Env(String),
+    /// In-memory secret never persisted or serialized (`secrecy::SecretString`).
+    Secret(SecretString),
+}
+
+impl fmt::Debug for ApiKeySource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Env(name) => f.debug_tuple("Env").field(name).finish(),
+            Self::Secret(_) => f.write_str("Secret([REDACTED])"),
+        }
+    }
+}
+
+impl ApiKeySource {
+    /// Returns the environment-variable name backing this source, when any.
+    pub(crate) fn env_name(&self) -> Option<&str> {
+        match self {
+            Self::Env(name) => Some(name),
+            Self::Secret(_) => None,
+        }
+    }
+
+    /// Materializes the credential value for the `Authorization`/`x-api-key` header.
+    ///
+    /// The returned string is request-scoped and is never logged, formatted, or serialized.
+    pub(crate) fn resolve(&self, env: &dyn EnvSource) -> Option<String> {
+        match self {
+            Self::Env(name) => env.get(name),
+            Self::Secret(secret) => Some(secret.expose_secret().to_owned()),
+        }
+    }
+}
+
+/// One provider registration entry inside the `"llm_providers"` namespace.
+///
+/// Spec: LLM-API-02
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub struct ProviderEntryConfig {
+    /// Wire protocol kind: `"openai"`, `"anthropic"`, or `"openai_compat"`.
+    pub kind: String,
+    /// Single canonical base URL (endpoint path is appended by the adapter). `None` uses the
+    /// kind's built-in default; `"openai_compat"` requires an explicit value.
+    #[serde(default)]
+    pub base_url: Option<String>,
+    /// Environment variable holding the API key.
+    #[serde(default)]
+    pub api_key_env: Option<String>,
+    /// Provider-level timeout fallback used when a request leaves `timeout_ms` as `None`.
+    /// A positive request value overrides it; `Some(0)` disables any deadline.
+    #[serde(default)]
+    pub default_timeout_ms: Option<u64>,
+    /// Provider-level retry fallback used when a request leaves `max_retries` as `None`.
+    /// A request value overrides it; `Some(0)` disables retries.
+    #[serde(default)]
+    pub default_max_retries: Option<u32>,
+    /// Additional default request headers; values are redacted from `Debug` output.
+    #[serde(default)]
+    pub extra_headers: HashMap<String, String>,
+}
+
+impl fmt::Debug for ProviderEntryConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let header_names: Vec<&str> = self.extra_headers.keys().map(String::as_str).collect();
+        f.debug_struct("ProviderEntryConfig")
+            .field("kind", &self.kind)
+            .field("base_url", &self.base_url.as_deref().map(redacted_url))
+            .field("api_key_env", &self.api_key_env)
+            .field("default_timeout_ms", &self.default_timeout_ms)
+            .field("default_max_retries", &self.default_max_retries)
+            .field("extra_header_names", &header_names)
+            .finish()
+    }
+}
+
+/// Strips userinfo, query, and fragment from a URL before it appears in diagnostics
+/// (`LLM-EXC-03`, `CTR-INV-06`).
+fn redacted_url(base_url: &str) -> String {
+    match reqwest::Url::parse(base_url) {
+        Ok(mut url) => {
+            let _ = url.set_username("");
+            let _ = url.set_password(None);
+            url.set_query(None);
+            url.set_fragment(None);
+            url.to_string()
+        }
+        Err(_) => "<invalid-url>".to_string(),
+    }
+}
+
+/// Root `"llm_providers"` configuration section (`LLM-API-02`).
+///
+/// Only environment-variable names and non-secret settings are persisted; plaintext secrets
+/// never appear in serialized snapshots (`CTR-INV-06`).
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct LlmProvidersConfig {
+    #[serde(default)]
+    pub providers: HashMap<String, ProviderEntryConfig>,
+}
+
+/// Construction settings shared by the concrete provider adapters.
+///
+/// `Debug` redacts the credential and every configured header value (`LLM-ACC-01`).
+#[derive(Clone, Default)]
+pub struct ProviderSettings {
+    pub base_url: String,
+    pub api_key: Option<ApiKeySource>,
+    /// Used only when the request's `timeout_ms` is `None`; absent means no deadline.
+    pub default_timeout_ms: Option<u64>,
+    /// Used only when the request's `max_retries` is `None`; absent means no retries.
+    pub default_max_retries: Option<u32>,
+    pub extra_headers: HashMap<String, String>,
+}
+
+impl fmt::Debug for ProviderSettings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let header_names: Vec<&str> = self.extra_headers.keys().map(String::as_str).collect();
+        f.debug_struct("ProviderSettings")
+            .field("base_url", &redacted_url(&self.base_url))
+            .field("api_key", &self.api_key)
+            .field("default_timeout_ms", &self.default_timeout_ms)
+            .field("default_max_retries", &self.default_max_retries)
+            .field("extra_header_names", &header_names)
+            .finish()
+    }
+}
+
+/// Default environment-variable fallback for a built-in provider kind (`LLM-API-02`).
+pub(crate) fn default_api_key_env(kind: &str) -> Option<&'static str> {
+    match kind {
+        "openai" => Some("OPENAI_API_KEY"),
+        "anthropic" => Some("ANTHROPIC_API_KEY"),
+        _ => None,
+    }
+}
+
+/// Built-in base URL for a provider kind; `"openai_compat"` intentionally has none.
+pub(crate) fn default_base_url(kind: &str) -> Option<&'static str> {
+    match kind {
+        "openai" => Some("https://api.openai.com/v1"),
+        "anthropic" => Some("https://api.anthropic.com/v1"),
+        _ => None,
+    }
+}
+
+/// Whether the compiled feature set can serve `kind` (`LLM-API-01`).
+pub(crate) fn kind_enabled(kind: &str) -> bool {
+    match kind {
+        "openai" => cfg!(feature = "openai"),
+        "anthropic" => cfg!(feature = "anthropic"),
+        "openai_compat" => cfg!(feature = "openai-compat"),
+        _ => false,
+    }
+}
+
+fn known_kind(kind: &str) -> bool {
+    matches!(kind, "openai" | "anthropic" | "openai_compat")
+}
+
+/// Validates the whole `"llm_providers"` section, returning a human-readable rejection reason.
+///
+/// Spec: LLM-API-01 (hook `config.validate`), LLM-ACC-04
+pub(crate) fn validate_config(config: &LlmProvidersConfig) -> Result<(), String> {
+    // Deterministic validation order so the reported reason is reproducible.
+    let mut entries: Vec<(&String, &ProviderEntryConfig)> = config.providers.iter().collect();
+    entries.sort_by(|left, right| left.0.cmp(right.0));
+    for (provider_id, entry) in entries {
+        if provider_id.trim().is_empty() {
+            return Err("provider ids must not be empty".to_string());
+        }
+        let kind = entry.kind.as_str();
+        if !known_kind(kind) {
+            return Err(format!(
+                "provider '{provider_id}': unsupported kind '{kind}'; expected one of \
+                 \"openai\", \"anthropic\", or \"openai_compat\""
+            ));
+        }
+        if !kind_enabled(kind) {
+            return Err(format!(
+                "provider '{provider_id}': kind '{kind}' is not enabled in this build"
+            ));
+        }
+        match &entry.base_url {
+            Some(base_url) => validate_base_url(provider_id, base_url)?,
+            None if kind == "openai_compat" => {
+                return Err(format!(
+                    "provider '{provider_id}': kind \"openai_compat\" requires an explicit base_url"
+                ));
+            }
+            None => {}
+        }
+        if entry.default_timeout_ms == Some(0) {
+            return Err(format!(
+                "provider '{provider_id}': default_timeout_ms must be greater than zero"
+            ));
+        }
+        if let Some(name) = &entry.api_key_env {
+            if name.trim().is_empty() {
+                return Err(format!("provider '{provider_id}': api_key_env must not be empty"));
+            }
+        }
+        for (name, value) in &entry.extra_headers {
+            reqwest::header::HeaderName::from_bytes(name.as_bytes()).map_err(|_| {
+                format!("provider '{provider_id}': invalid extra header name '{name}'")
+            })?;
+            reqwest::header::HeaderValue::from_str(value).map_err(|_| {
+                format!(
+                    "provider '{provider_id}': invalid value for extra header '{name}'"
+                )
+            })?;
+        }
+    }
+    Ok(())
+}
+
+/// Validates one base URL as an absolute `http`/`https` endpoint (`LLM-ACC-04`).
+pub(crate) fn validate_base_url(provider_id: &str, base_url: &str) -> Result<(), String> {
+    let url = reqwest::Url::parse(base_url).map_err(|error| {
+        format!("provider '{provider_id}': invalid base_url: {error}")
+    })?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(format!(
+            "provider '{provider_id}': base_url must use the http or https scheme"
+        ));
+    }
+    if url.host_str().is_none() {
+        return Err(format!(
+            "provider '{provider_id}': base_url is missing a host"
+        ));
+    }
+    Ok(())
+}
+
+/// Loads and validates the current namespace section from a configuration snapshot.
+pub(crate) fn load_config(
+    snapshot: &rcode_core::ConfigSnapshot,
+) -> CoreResult<LlmProvidersConfig> {
+    let config = snapshot.section_or_default::<LlmProvidersConfig>(CONFIG_NAMESPACE)?;
+    validate_config(&config).map_err(CoreError::Config)?;
+    Ok(config)
+}

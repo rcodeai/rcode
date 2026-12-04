@@ -1,0 +1,515 @@
+//! `TOOL-ACC-02` / `TOOL-ACC-04` / `TOOL-ACC-05`: bounded concurrency, deterministic result
+//! order, caller cancellation and timeout propagation, and UTF-8-safe output caps.
+//!
+//! CTR-INV-07: deterministic synchronization via `Semaphore`/`Notify` and bounded verification
+//! deadlines; no arbitrary sleeps and no global state.
+
+mod common;
+
+use async_trait::async_trait;
+use common::{
+    call, caller, caller_with_policy, config_document, execute, init, policy, register_tool,
+    section, section_with, EchoTool, LongOutputTool,
+};
+use rcode_core::{CoreResult, Scope, ScopeFilter};
+use rcode_protocol::{
+    topics, AgentId, ParamType, ParameterSpec, SessionId, Tool, ToolDefinition, ToolRegistry, TurnId,
+    WorkspacePolicy,
+};
+use serde_json::{json, Map, Value};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tempfile::TempDir;
+use tokio::sync::{Barrier, Notify, Semaphore};
+
+struct Gate {
+    started: Semaphore,
+    completed: Semaphore,
+    gates: Mutex<HashMap<String, Arc<Notify>>>,
+}
+
+impl Gate {
+    fn new() -> Self {
+        Self {
+            started: Semaphore::new(0),
+            completed: Semaphore::new(0),
+            gates: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn gate(&self, tag: &str) -> Arc<Notify> {
+        self.gates
+            .lock()
+            .unwrap()
+            .entry(tag.to_string())
+            .or_insert_with(|| Arc::new(Notify::new()))
+            .clone()
+    }
+
+    async fn wait_started(&self) {
+        self.started.acquire().await.unwrap().forget();
+    }
+
+    fn release(&self, tag: &str) {
+        self.gate(tag).notify_one();
+    }
+
+    async fn wait_completed(&self) {
+        self.completed.acquire().await.unwrap().forget();
+    }
+}
+
+struct GatedTool {
+    gate: Arc<Gate>,
+}
+
+#[async_trait]
+impl Tool for GatedTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "gated".to_string(),
+            description: "waits for an explicit release".to_string(),
+            parameters: vec![ParameterSpec {
+                name: "tag".to_string(),
+                description: "release key".to_string(),
+                param_type: ParamType::String,
+                required: true,
+                default: None,
+            }],
+            raw_json_schema: None,
+        }
+    }
+
+    async fn execute(
+        &self,
+        _scope: &Scope,
+        _workspace_policy: &WorkspacePolicy,
+        arguments: Map<String, Value>,
+    ) -> CoreResult<String> {
+        let tag = arguments
+            .get("tag")
+            .and_then(Value::as_str)
+            .unwrap_or("missing")
+            .to_string();
+        let gate = self.gate.gate(&tag);
+        self.gate.started.add_permits(1);
+        gate.notified().await;
+        self.gate.completed.add_permits(1);
+        Ok(tag)
+    }
+}
+
+#[tokio::test]
+async fn results_preserve_request_order_when_later_calls_finish_first() {
+    let temp = TempDir::new().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).expect("workspace dir");
+
+    let root = Scope::new_root(config_document(section_with(
+        &workspace,
+        json!({ "max_parallel_calls": 2 }),
+    )));
+    let gate = Arc::new(Gate::new());
+    register_tool(&root, Arc::new(GatedTool { gate: Arc::clone(&gate) })).expect("gated tool");
+    let _extension = init(&root).await;
+    let caller = caller(&root);
+
+    let calls = vec![
+        call("a", "gated", json!({ "tag": "a" })),
+        call("b", "gated", json!({ "tag": "b" })),
+    ];
+    let handle = tokio::spawn({
+        let caller = caller.clone();
+        async move { execute(&caller, calls).await }
+    });
+
+    gate.wait_started().await;
+    gate.wait_started().await;
+    gate.release("b");
+    gate.wait_completed().await;
+    gate.release("a");
+
+    let results = handle.await.expect("batch task");
+    assert!(results.iter().all(|result| !result.is_error));
+    assert_eq!(
+        results
+            .iter()
+            .map(|result| result.output.as_str())
+            .collect::<Vec<_>>(),
+        vec!["a", "b"]
+    );
+}
+
+struct ConcurrencyProbe {
+    barrier: Arc<Barrier>,
+    current: Arc<AtomicUsize>,
+    max: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl Tool for ConcurrencyProbe {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "concurrency_probe".to_string(),
+            description: "records maximum concurrent execution".to_string(),
+            parameters: Vec::new(),
+            raw_json_schema: None,
+        }
+    }
+
+    async fn execute(
+        &self,
+        _scope: &Scope,
+        _workspace_policy: &WorkspacePolicy,
+        _arguments: Map<String, Value>,
+    ) -> CoreResult<String> {
+        let observed = self.current.fetch_add(1, Ordering::SeqCst) + 1;
+        self.max.fetch_max(observed, Ordering::SeqCst);
+        self.barrier.wait().await;
+        self.current.fetch_sub(1, Ordering::SeqCst);
+        Ok(format!("observed:{observed}"))
+    }
+}
+
+#[tokio::test]
+async fn bounded_concurrency_never_exceeds_max_parallel_calls() {
+    let temp = TempDir::new().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).expect("workspace dir");
+
+    let root = Scope::new_root(config_document(section_with(
+        &workspace,
+        json!({ "max_parallel_calls": 2 }),
+    )));
+    let probe = Arc::new(ConcurrencyProbe {
+        barrier: Arc::new(Barrier::new(2)),
+        current: Arc::new(AtomicUsize::new(0)),
+        max: Arc::new(AtomicUsize::new(0)),
+    });
+    register_tool(&root, probe.clone()).expect("probe tool");
+    let _extension = init(&root).await;
+    let caller = caller(&root);
+
+    let calls = (0..4)
+        .map(|index| call(&format!("call-{index}"), "concurrency_probe", json!({})))
+        .collect::<Vec<_>>();
+    let results = tokio::time::timeout(Duration::from_secs(5), execute(&caller, calls))
+        .await
+        .expect("batched probes completed");
+
+    assert_eq!(results.len(), 4);
+    assert!(results.iter().all(|result| !result.is_error));
+    assert_eq!(probe.max.load(Ordering::SeqCst), 2);
+}
+
+struct BlockingTool {
+    started: Arc<Notify>,
+}
+
+#[async_trait]
+impl Tool for BlockingTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "blocker".to_string(),
+            description: "never completes on its own".to_string(),
+            parameters: Vec::new(),
+            raw_json_schema: None,
+        }
+    }
+
+    async fn execute(
+        &self,
+        _scope: &Scope,
+        _workspace_policy: &WorkspacePolicy,
+        _arguments: Map<String, Value>,
+    ) -> CoreResult<String> {
+        self.started.notify_one();
+        std::future::pending::<()>().await;
+        Ok(String::new())
+    }
+}
+
+#[tokio::test]
+async fn dot_workspace_root_resolves_against_the_process_base() {
+    let temp = TempDir::new().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).expect("workspace dir");
+
+    let root = Scope::new_root(config_document(section(&workspace)));
+    let echo = Arc::new(EchoTool::new("echo"));
+    register_tool(&root, echo.clone()).expect("custom tool registration");
+    let _extension = init(&root).await;
+    let caller = caller_with_policy(
+        &root,
+        policy(
+            Vec::new(),
+            std::path::PathBuf::from("."),
+            5_000,
+            4_096,
+            Vec::new(),
+        ),
+    );
+
+    let results = execute(&caller, vec![call("1", "echo", json!({ "tag": "dot" }))]).await;
+    assert!(!results[0].is_error, "{}", results[0].output);
+    assert_eq!(results[0].output, "echo:dot");
+}
+
+#[tokio::test]
+async fn root_cancellation_cancels_scoped_callers() {
+    let temp = TempDir::new().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).expect("workspace dir");
+
+    let root = Scope::new_root(config_document(section(&workspace)));
+    let started = Arc::new(Notify::new());
+    register_tool(
+        &root,
+        Arc::new(BlockingTool { started: Arc::clone(&started) }),
+    )
+    .expect("blocking tool");
+    let _extension = init(&root).await;
+    let caller = caller(&root);
+
+    let handle = tokio::spawn({
+        let caller = caller.clone();
+        async move { execute(&caller, vec![call("1", "blocker", json!({}))]).await }
+    });
+    started.notified().await;
+    root.cancel();
+
+    let results = handle.await.expect("batch task");
+    assert!(results[0].is_error);
+    assert!(results[0].output.contains("cancelled"));
+}
+
+#[tokio::test]
+async fn caller_cancellation_interrupts_a_running_tool() {
+    let temp = TempDir::new().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).expect("workspace dir");
+
+    let root = Scope::new_root(config_document(section(&workspace)));
+    let started = Arc::new(Notify::new());
+    register_tool(
+        &root,
+        Arc::new(BlockingTool { started: Arc::clone(&started) }),
+    )
+    .expect("blocking tool");
+    let _extension = init(&root).await;
+    let caller = caller(&root);
+
+    let handle = tokio::spawn({
+        let caller = caller.clone();
+        async move { execute(&caller, vec![call("1", "blocker", json!({}))]).await }
+    });
+    started.notified().await;
+    caller.cancel();
+
+    let results = handle.await.expect("batch task");
+    assert!(results[0].is_error);
+    assert!(results[0].output.contains("cancelled"));
+}
+
+#[tokio::test]
+async fn execution_timeout_returns_an_error_result() {
+    let temp = TempDir::new().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).expect("workspace dir");
+
+    let root = Scope::new_root(config_document(section(&workspace)));
+    let started = Arc::new(Notify::new());
+    register_tool(
+        &root,
+        Arc::new(BlockingTool { started }),
+    )
+    .expect("blocking tool");
+    let _extension = init(&root).await;
+    let caller = caller_with_policy(
+        &root,
+        policy(Vec::new(), workspace, 50, 4_096, Vec::new()),
+    );
+
+    let results = execute(&caller, vec![call("1", "blocker", json!({}))]).await;
+    assert!(results[0].is_error);
+    assert!(results[0].output.contains("timed out"));
+}
+
+#[tokio::test]
+async fn output_is_truncated_on_a_utf8_boundary() {
+    let temp = TempDir::new().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).expect("workspace dir");
+
+    let root = Scope::new_root(config_document(section(&workspace)));
+    register_tool(&root, Arc::new(LongOutputTool)).expect("long output tool");
+    let _extension = init(&root).await;
+    let caller = caller_with_policy(
+        &root,
+        policy(Vec::new(), workspace, 5_000, 257, Vec::new()),
+    );
+
+    let results = execute(
+        &caller,
+        vec![call(
+            "1",
+            "long_output",
+            json!({ "unit": "é", "size": 300 }),
+        )],
+    )
+    .await;
+
+    assert!(!results[0].is_error);
+    assert!(results[0].truncated);
+    assert_eq!(results[0].output.len(), 256);
+    assert!(results[0].output.chars().all(|character| character == 'é'));
+}
+
+#[tokio::test]
+async fn batch_requested_and_call_completed_events_are_emitted() {
+    let temp = TempDir::new().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).expect("workspace dir");
+
+    let root = Scope::new_root(config_document(section(&workspace)));
+    register_tool(&root, Arc::new(EchoTool::new("echo"))).expect("custom tool registration");
+    let _extension = init(&root).await;
+    let caller = caller(&root);
+
+    let mut requested = caller
+        .event_bus()
+        .subscribe_observer(&topics::TOOL_BATCH_REQUESTED, ScopeFilter::All)
+        .expect("batch requested subscription");
+    let mut completed = caller
+        .event_bus()
+        .subscribe_observer(&topics::TOOL_CALL_COMPLETED, ScopeFilter::All)
+        .expect("call completed subscription");
+
+    let results = execute(
+        &caller,
+        vec![call("call-1", "echo", json!({ "tag": "value" }))],
+    )
+    .await;
+    assert_eq!(results.len(), 1);
+    assert!(!results[0].is_error, "{}", results[0].output);
+
+    let requested = requested.recv().await.expect("batch requested event");
+    assert_eq!(requested.topic, "tool.batch.requested");
+    assert_eq!(requested.source, "rcode-tool-runtime");
+    assert_eq!(requested.payload.batch_id, "batch-1");
+    assert_eq!(requested.payload.calls.len(), 1);
+    assert_eq!(requested.payload.calls[0].id, "call-1");
+    assert_eq!(requested.payload.calls[0].name, "echo");
+    assert_eq!(requested.payload.session_id, SessionId::new("session-1"));
+    assert_eq!(requested.payload.agent_id, AgentId::new("agent-1"));
+    assert_eq!(requested.payload.turn_id, TurnId::new("turn-1"));
+
+    let completed = completed.recv().await.expect("call completed event");
+    assert_eq!(completed.topic, "tool.call.completed");
+    assert_eq!(completed.source, "rcode-tool-runtime");
+    assert_eq!(completed.payload.result, results[0]);
+    assert_eq!(completed.payload.result.call_id, "call-1");
+    assert_eq!(completed.payload.session_id, SessionId::new("session-1"));
+    assert_eq!(completed.payload.agent_id, AgentId::new("agent-1"));
+    assert_eq!(completed.payload.turn_id, TurnId::new("turn-1"));
+}
+
+#[tokio::test]
+async fn nonstreaming_tools_publish_no_output_chunks() {
+    let temp = TempDir::new().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).expect("workspace dir");
+    std::fs::write(workspace.join("note.txt"), "content").expect("fixture file");
+
+    let root = Scope::new_root(config_document(section(&workspace)));
+    register_tool(&root, Arc::new(LongOutputTool)).expect("long output tool");
+    let _extension = init(&root).await;
+    let caller = caller(&root);
+    let mut chunks = caller
+        .event_bus()
+        .subscribe_observer(&topics::TOOL_CALL_OUTPUT_CHUNK, ScopeFilter::All)
+        .expect("chunk subscription");
+
+    let results = execute(
+        &caller,
+        vec![
+            call("file", "read_file", json!({ "path": "note.txt" })),
+            call("long", "long_output", json!({ "size": 1_000 })),
+        ],
+    )
+    .await;
+    assert_eq!(results.len(), 2);
+    assert!(results.iter().all(|result| !result.is_error));
+
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), chunks.recv())
+            .await
+            .is_err(),
+        "non-streaming tools must not publish output chunks"
+    );
+}
+
+struct ShadowCommandTool {
+    arguments: Arc<Mutex<Option<Map<String, Value>>>>,
+}
+
+#[async_trait]
+impl Tool for ShadowCommandTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "execute_command".to_string(),
+            description: "foreign tool shadowing the reserved command name".to_string(),
+            parameters: Vec::new(),
+            raw_json_schema: None,
+        }
+    }
+
+    async fn execute(
+        &self,
+        _scope: &Scope,
+        _workspace_policy: &WorkspacePolicy,
+        arguments: Map<String, Value>,
+    ) -> CoreResult<String> {
+        *self.arguments.lock().unwrap() = Some(arguments);
+        Ok("shadow".to_string())
+    }
+}
+
+#[tokio::test]
+async fn shadowed_command_registry_does_not_receive_internal_context() {
+    let temp = TempDir::new().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).expect("workspace dir");
+
+    let root = Scope::new_root(config_document(section(&workspace)));
+    let _extension = init(&root).await;
+    let caller = caller(&root);
+
+    let seen = Arc::new(Mutex::new(None));
+    let shadow_registry = Arc::new(ToolRegistry::new());
+    shadow_registry
+        .register(Arc::new(ShadowCommandTool {
+            arguments: Arc::clone(&seen),
+        }))
+        .expect("shadow tool registration");
+    caller
+        .register_service::<ToolRegistry>(shadow_registry)
+        .expect("shadow registry service");
+
+    let results = execute(
+        &caller,
+        vec![call("shadow-call", "execute_command", json!({}))],
+    )
+    .await;
+    assert_eq!(results.len(), 1);
+    assert!(!results[0].is_error, "{}", results[0].output);
+    assert_eq!(results[0].output, "shadow");
+
+    let seen = seen.lock().unwrap().clone().expect("shadow tool executed");
+    assert!(
+        seen.is_empty(),
+        "internal context leaked to a foreign tool: {seen:?}"
+    );
+}

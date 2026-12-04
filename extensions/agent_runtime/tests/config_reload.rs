@@ -1,0 +1,207 @@
+//! `AGT-ACC-05` / `AGT-API-02`: atomic hot reload, per-turn snapshot pinning, and rejection of
+//! invalid `"agent_runtime"` candidates.
+
+mod common;
+
+use common::{as_provider, config_document, within, FakeProvider, Gate, Harness, Respond};
+use rcode_agent_runtime::AgentRuntimeConfig;
+use rcode_core::{
+    BoxFuture, ConfigDocument, ConfigReloadStatus, CoreError, CoreResult, Scope,
+};
+use rcode_protocol::{topics, LlmRequest, LlmResponse, Role, TurnCompletionStatus, TurnId};
+use std::sync::Arc;
+
+fn last_user(request: &LlmRequest) -> String {
+    request
+        .messages
+        .iter()
+        .rev()
+        .find(|message| message.role == Role::User)
+        .map(|message| message.content.clone())
+        .unwrap_or_default()
+}
+
+#[tokio::test]
+async fn reload_applies_to_new_turns_without_mutating_the_pinned_turn() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "fake".to_string(),
+            default_model: "model-a".to_string(),
+            ..AgentRuntimeConfig::default()
+        };
+        let message_gate = Gate::new();
+        let request_started = Gate::new();
+        let responder: Respond = Arc::new({
+            let message_gate = message_gate.clone();
+            let request_started = request_started.clone();
+            move |_scope: Scope,
+                  request: LlmRequest,
+                  _index: usize|
+                  -> BoxFuture<'static, CoreResult<LlmResponse>> {
+                let input = last_user(&request);
+                let message_gate = message_gate.clone();
+                let request_started = request_started.clone();
+                Box::pin(async move {
+                    if input == "block" {
+                        request_started.open();
+                        message_gate.wait().await;
+                        Ok(common::text_response("pinned reply"))
+                    } else {
+                        Ok(common::text_response("next reply"))
+                    }
+                })
+            }
+        });
+        let provider = FakeProvider::new("fake", responder);
+        let harness = Harness::start(&config, |_root, providers, _tools| {
+            providers.register(as_provider(Arc::clone(&provider))).unwrap();
+        })
+        .await;
+        let mut started = harness.observe(&topics::SESSION_TURN_STARTED);
+        let meta = harness.create_session().await;
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+
+        harness.submit(&meta.session_id, "pinned", "block").await;
+        request_started.wait().await;
+        assert_eq!(provider.request(0).model, "model-a");
+
+        let mut reloaded = config.clone();
+        reloaded.default_model = "model-b".to_string();
+        let outcome = harness
+            .root
+            .config_store()
+            .propose_reload(&harness.root, config_document(&reloaded))
+            .await
+            .expect("valid reload must commit");
+        assert_eq!(outcome.status, ConfigReloadStatus::Applied);
+        assert_eq!(outcome.version, 2);
+        assert!(outcome.pending_paths.is_empty());
+        assert_eq!(harness.root.config().version(), 2);
+
+        // The in-flight turn continues on its pinned model.
+        message_gate.open();
+        let pinned = Harness::next_completion(&mut completed, &TurnId::new("pinned")).await;
+        assert_eq!(pinned.status, TurnCompletionStatus::Completed);
+        assert_eq!(pinned.final_content.as_deref(), Some("pinned reply"));
+        assert_eq!(provider.request(0).model, "model-a");
+
+        // Subsequent turns observe the new snapshot.
+        harness.submit(&meta.session_id, "next", "next").await;
+        let next_completion = Harness::next_completion(&mut completed, &TurnId::new("next")).await;
+        assert_eq!(next_completion.status, TurnCompletionStatus::Completed);
+        assert_eq!(next_completion.final_content.as_deref(), Some("next reply"));
+        assert_eq!(provider.request(1).model, "model-b");
+
+        let first_started = started.recv().await.expect("first turn started");
+        let second_started = started.recv().await.expect("second turn started");
+        assert_eq!(first_started.payload.config_version, 1);
+        assert_eq!(second_started.payload.config_version, 2);
+        harness.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn invalid_reload_is_rejected_and_the_active_snapshot_is_unchanged() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "fake".to_string(),
+            default_model: "stable-model".to_string(),
+            max_tool_iterations: 4,
+            ..AgentRuntimeConfig::default()
+        };
+        let responder: Respond = Arc::new(
+            |_scope: Scope, _request: LlmRequest, _index: usize| -> BoxFuture<
+                'static,
+                CoreResult<LlmResponse>,
+            > { Box::pin(async move { Ok(common::text_response("ok")) }) },
+        );
+        let provider = FakeProvider::new("fake", responder);
+        let harness = Harness::start(&config, |_root, providers, _tools| {
+            providers.register(as_provider(Arc::clone(&provider))).unwrap();
+        })
+        .await;
+        let active_version = harness.root.config().version();
+
+        let mut invalid = config.clone();
+        invalid.max_tool_iterations = 0;
+        let error = harness
+            .root
+            .config_store()
+            .propose_reload(&harness.root, config_document(&invalid))
+            .await
+            .expect_err("max_tool_iterations = 0 must be rejected");
+        match error {
+            CoreError::ConfigReloadRejected { reason } => {
+                assert!(
+                    reason.contains("max_tool_iterations"),
+                    "unexpected rejection reason: {reason}"
+                );
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+        assert_eq!(harness.root.config().version(), active_version);
+
+        let mut malformed = ConfigDocument::new();
+        malformed.insert(
+            "agent_runtime".to_string(),
+            serde_json::json!("not-an-object"),
+        );
+        let error = harness
+            .root
+            .config_store()
+            .propose_reload(&harness.root, malformed)
+            .await
+            .expect_err("malformed section must be rejected");
+        assert!(matches!(error, CoreError::ConfigReloadRejected { .. }));
+        assert_eq!(harness.root.config().version(), active_version);
+
+        // The still-active snapshot remains functional.
+        let meta = harness.create_session().await;
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        harness.submit(&meta.session_id, "after-reject", "hi").await;
+        let done = Harness::next_completion(&mut completed, &TurnId::new("after-reject")).await;
+        assert_eq!(done.status, TurnCompletionStatus::Completed);
+        assert_eq!(provider.request(0).model, "stable-model");
+        harness.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn zero_mailbox_capacity_reload_is_rejected_without_changing_the_active_snapshot() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "fake".to_string(),
+            mailbox_capacity: 2,
+            ..AgentRuntimeConfig::default()
+        };
+        let harness = Harness::start(&config, |_root, _providers, _tools| {}).await;
+        let active_version = harness.root.config().version();
+
+        let mut invalid = config.clone();
+        invalid.mailbox_capacity = 0;
+        let error = harness
+            .root
+            .config_store()
+            .propose_reload(&harness.root, config_document(&invalid))
+            .await
+            .expect_err("mailbox_capacity = 0 must be rejected on reload");
+        match error {
+            CoreError::ConfigReloadRejected { reason } => assert!(
+                reason.contains("mailbox_capacity"),
+                "unexpected rejection reason: {reason}"
+            ),
+            other => panic!("unexpected error: {other:?}"),
+        }
+        assert_eq!(harness.root.config().version(), active_version);
+        let active = harness
+            .root
+            .config()
+            .section_or_default::<AgentRuntimeConfig>("agent_runtime")
+            .expect("active agent runtime section");
+        assert_eq!(active.mailbox_capacity, 2);
+        harness.stop().await;
+    })
+    .await;
+}

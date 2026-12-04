@@ -1,0 +1,37 @@
+[package]
+name = "rcode-frontend-cli"
+version = "0.1.0"
+edition = "2021"
+rust-version.workspace = true
+description = "Interactive multi-session terminal CLI/TUI frontend for rcode agents"
+
+[package.metadata.rcode]
+entry = "create_extension"
+
+[features]
+# CLI-EXC-03: TUI crates stay opt-in and are never part of the default build.
+default = []
+tui = ["dep:ratatui", "dep:crossterm"]
+
+[dependencies]
+rcode-core = { path = "../../core" }
+rcode-protocol = { path = "../../protocol" }
+async-trait = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+# Approved exact-byte history fingerprints (`CLI-API-05`).
+sha2 = { workspace = true }
+# UUIDv4 generated turn IDs (`CLI-API-03`).
+uuid = { workspace = true }
+# `select!` comes from the "macros" feature (rcode-core enables it for every preset).
+tokio = { workspace = true, features = ["io-std", "io-util", "sync", "macros"] }
+tracing = { workspace = true }
+ratatui = { workspace = true, optional = true }
+crossterm = { workspace = true, optional = true }
+
+# CTR-INV-07: component tests use only foundation crates, injectable terminal streams, and
+# unique per-test temporary directories.
+[dev-dependencies]
+async-trait = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["io-std", "io-util", "sync", "macros", "rt", "time"] }

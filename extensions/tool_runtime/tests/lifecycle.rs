@@ -1,0 +1,501 @@
+//! `TOOL-ACC-01` / `TOOL-ACC-05`: extension lifecycle, registry contents, allowlists, subagent
+//! bridging, short-circuit hooks, and hot-reload policy updates.
+//!
+//! CTR-INV-07: isolated scopes, mock spawner, unique temp dirs, and no global state.
+
+mod common;
+
+use common::{
+    call, caller, caller_with_allowed, config_document, execute, init, initialized, register_tool,
+    section, section_with, workspace_policy, EchoTool, LongOutputTool, PinnedRun, SpawnerMock,
+};
+use rcode_core::{BoxFuture, ConfigDocument, CoreResult, HookOutcome, Scope};
+use rcode_protocol::{
+    hooks, ContextMode, SubagentSpawner, ToolCallResult, ToolExecuteHookPayload, ToolExecutor,
+    ToolRegistry, ToolResultHookPayload,
+};
+use serde_json::json;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use tempfile::TempDir;
+
+#[test]
+fn factory_identity_and_ordering_match_contract() {
+    let extension = rcode_tool_runtime::create_extension().expect("factory");
+    assert_eq!(extension.name(), "tool_runtime");
+    assert!(extension.depends_on().is_empty());
+    assert_eq!(extension.after().len(), 1);
+    assert_eq!(extension.after()[0], "config_loader");
+}
+
+#[tokio::test]
+async fn init_installs_trusted_root_policy_and_services() {
+    let temp = TempDir::new().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).expect("workspace dir");
+
+    let (root, _extension) = initialized(section(&workspace)).await;
+
+    let installed = workspace_policy(&root);
+    assert!(installed.ancestor_roots.is_empty());
+    assert_eq!(installed.workspace_root, workspace);
+    assert_eq!(installed.default_timeout_ms, 5_000);
+    assert_eq!(installed.max_output_bytes, 4_096);
+    assert!(installed.allowed_commands.is_empty());
+
+    let registry = root
+        .require_service::<ToolRegistry>()
+        .expect("tool registry service");
+    assert_eq!(
+        registry.list(),
+        vec![
+            "execute_command".to_string(),
+            "read_file".to_string(),
+            "write_file".to_string()
+        ]
+    );
+    assert!(registry.is_reserved("spawn_subagent"));
+    assert!(!registry.is_registered("spawn_subagent"));
+    assert!(registry.get("spawn_subagent").is_none());
+    assert!(root.require_service::<dyn ToolExecutor>().is_ok());
+}
+
+#[tokio::test]
+async fn absent_section_uses_fallback_defaults() {
+    let root = Scope::new_root(ConfigDocument::new());
+    let _extension = init(&root).await;
+
+    let policy = workspace_policy(&root);
+    assert!(policy.ancestor_roots.is_empty());
+    assert_eq!(policy.workspace_root, std::path::PathBuf::from("."));
+    assert_eq!(policy.default_timeout_ms, 30_000);
+    assert_eq!(policy.max_output_bytes, 64 * 1024);
+    assert!(policy.allowed_commands.is_empty());
+
+    let registry = root
+        .require_service::<ToolRegistry>()
+        .expect("tool registry service");
+    assert_eq!(
+        registry.list(),
+        vec![
+            "execute_command".to_string(),
+            "read_file".to_string(),
+            "write_file".to_string()
+        ]
+    );
+    assert!(registry.is_reserved("spawn_subagent"));
+    assert!(!registry.is_registered("spawn_subagent"));
+}
+
+#[tokio::test]
+async fn invalid_startup_configuration_is_rejected() {
+    let temp = TempDir::new().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).expect("workspace dir");
+
+    let root = Scope::new_root(config_document(section_with(
+        &workspace,
+        json!({ "max_parallel_calls": 0 }),
+    )));
+    let extension = rcode_tool_runtime::create_extension().expect("factory");
+    assert!(extension.init(&root).await.is_err());
+}
+
+#[tokio::test]
+async fn builtin_tool_groups_can_be_disabled() {
+    let temp = TempDir::new().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).expect("workspace dir");
+
+    let root = Scope::new_root(config_document(section_with(
+        &workspace,
+        json!({
+            "enable_builtin_fs": false,
+            "enable_builtin_command": false,
+            "enable_builtin_subagent_tool": false
+        }),
+    )));
+    let _extension = init(&root).await;
+
+    let registry = root
+        .require_service::<ToolRegistry>()
+        .expect("tool registry service");
+    assert!(registry.list().is_empty());
+    assert!(root.require_service::<dyn ToolExecutor>().is_ok());
+}
+
+#[tokio::test]
+async fn registry_shares_custom_tools_and_rejects_duplicates() {
+    let temp = TempDir::new().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).expect("workspace dir");
+
+    let root = Scope::new_root(config_document(section(&workspace)));
+    let echo = Arc::new(EchoTool::new("echo"));
+    register_tool(&root, echo.clone()).expect("custom tool registration");
+    let _extension = init(&root).await;
+
+    let registry = root
+        .require_service::<ToolRegistry>()
+        .expect("tool registry service");
+    assert!(registry.get("echo").is_some());
+    assert!(registry.get("read_file").is_some());
+    assert!(registry.register(Arc::new(EchoTool::new("read_file"))).is_err());
+    assert!(register_tool(&root, Arc::new(EchoTool::new("echo"))).is_err());
+}
+
+#[tokio::test]
+async fn allowed_tools_filters_calls_without_aborting_siblings() {
+    let temp = TempDir::new().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).expect("workspace dir");
+
+    let root = Scope::new_root(config_document(section(&workspace)));
+    let echo = Arc::new(EchoTool::new("echo"));
+    register_tool(&root, echo.clone()).expect("custom tool registration");
+    let _extension = init(&root).await;
+
+    let caller = caller_with_allowed(&root, Some(vec!["echo".to_string()]));
+    let results = execute(
+        &caller,
+        vec![
+            call("1", "read_file", json!({ "path": "file.txt" })),
+            call("2", "echo", json!({ "tag": "ok" })),
+            call("3", "missing_tool", json!({})),
+        ],
+    )
+    .await;
+
+    assert_eq!(results.len(), 3);
+    assert!(results[0].is_error);
+    assert!(results[0].output.contains("not allowed"));
+    assert!(!results[1].is_error);
+    assert_eq!(results[1].output, "echo:ok");
+    assert!(results[2].is_error);
+    assert_eq!(echo.executions.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn spawn_subagent_bridge_passes_the_caller_scope() {
+    let temp = TempDir::new().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).expect("workspace dir");
+
+    let root = Scope::new_root(config_document(section(&workspace)));
+    let spawner = Arc::new(SpawnerMock::default());
+    let service: Arc<dyn SubagentSpawner> = spawner.clone();
+    root.register_service::<dyn SubagentSpawner>(service)
+        .expect("spawner service");
+    let extension = init(&root).await;
+    common::post_init(&extension, &root).await;
+
+    let caller = caller(&root);
+    let results = execute(
+        &caller,
+        vec![call(
+            "1",
+            "spawn_subagent",
+            json!({
+                "task": "inspect the workspace",
+                "context_mode": "shared_workspace",
+                "allowed_tools": ["read_file"],
+                "name": "helper"
+            }),
+        )],
+    )
+    .await;
+
+    assert!(!results[0].is_error, "{}", results[0].output);
+    assert!(!results[0].truncated);
+    assert_eq!(
+        results[0].output,
+        "subagent status: completed\nsubagent output"
+    );
+
+    assert_eq!(*spawner.parent_scope.lock().unwrap(), Some(caller.id()));
+    let spec = spawner
+        .last_spec
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("recorded subagent spec");
+    assert_eq!(spec.task, "inspect the workspace");
+    assert_eq!(spec.context_mode, ContextMode::SharedWorkspace);
+    assert_eq!(spec.allowed_tools, Some(vec!["read_file".to_string()]));
+    assert_eq!(spec.name.as_deref(), Some("helper"));
+}
+
+fn short_circuit_with_result<'a>(
+    _scope: &'a Scope,
+    payload: &'a mut ToolExecuteHookPayload,
+) -> BoxFuture<'a, CoreResult<HookOutcome>> {
+    Box::pin(async move {
+        payload.short_circuit_result = Some(ToolCallResult {
+            call_id: payload.call.id.clone(),
+            name: payload.call.name.clone(),
+            output: "blocked by hook".to_string(),
+            is_error: true,
+            truncated: false,
+        });
+        Ok(HookOutcome::ShortCircuit)
+    })
+}
+
+fn short_circuit_without_result<'a>(
+    _scope: &'a Scope,
+    _payload: &'a mut ToolExecuteHookPayload,
+) -> BoxFuture<'a, CoreResult<HookOutcome>> {
+    Box::pin(async move { Ok(HookOutcome::ShortCircuit) })
+}
+
+fn rewrite_after_execute<'a>(
+    _scope: &'a Scope,
+    payload: &'a mut ToolResultHookPayload,
+) -> BoxFuture<'a, CoreResult<HookOutcome>> {
+    Box::pin(async move {
+        payload.result.output.push_str(":after");
+        Ok(HookOutcome::Continue)
+    })
+}
+
+#[tokio::test]
+async fn after_execute_hook_rewrites_the_returned_result() {
+    let temp = TempDir::new().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).expect("workspace dir");
+
+    let root = Scope::new_root(config_document(section(&workspace)));
+    register_tool(&root, Arc::new(EchoTool::new("echo"))).expect("custom tool registration");
+    root.hooks()
+        .register(&hooks::TOOL_AFTER_EXECUTE, 0, rewrite_after_execute)
+        .expect("after_execute hook registration");
+    let _extension = init(&root).await;
+
+    let caller = caller(&root);
+    let results = execute(&caller, vec![call("1", "echo", json!({ "tag": "value" }))]).await;
+
+    assert!(!results[0].is_error, "{}", results[0].output);
+    assert_eq!(results[0].output, "echo:value:after");
+}
+
+#[tokio::test]
+async fn before_execute_short_circuit_uses_hook_result() {
+    let temp = TempDir::new().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).expect("workspace dir");
+
+    let root = Scope::new_root(config_document(section(&workspace)));
+    let echo = Arc::new(EchoTool::new("echo"));
+    register_tool(&root, echo.clone()).expect("custom tool registration");
+    root.hooks()
+        .register(&hooks::TOOL_BEFORE_EXECUTE, 0, short_circuit_with_result)
+        .expect("hook registration");
+    let _extension = init(&root).await;
+
+    let caller = caller(&root);
+    let results = execute(&caller, vec![call("1", "echo", json!({}))]).await;
+
+    assert!(results[0].is_error);
+    assert_eq!(results[0].output, "blocked by hook");
+    assert_eq!(results[0].call_id, "1");
+    assert_eq!(results[0].name, "echo");
+    assert_eq!(echo.executions.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn before_execute_short_circuit_without_result_denies_by_default() {
+    let temp = TempDir::new().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).expect("workspace dir");
+
+    let root = Scope::new_root(config_document(section(&workspace)));
+    let echo = Arc::new(EchoTool::new("echo"));
+    register_tool(&root, echo.clone()).expect("custom tool registration");
+    root.hooks()
+        .register(&hooks::TOOL_BEFORE_EXECUTE, 0, short_circuit_without_result)
+        .expect("hook registration");
+    let _extension = init(&root).await;
+
+    let caller = caller(&root);
+    let results = execute(&caller, vec![call("1", "echo", json!({}))]).await;
+
+    assert!(results[0].is_error);
+    assert!(results[0].output.contains("denied"));
+    assert_eq!(echo.executions.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn hot_reload_updates_policy_and_rejects_invalid_candidates() {
+    let temp = TempDir::new().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).expect("workspace dir");
+
+    let root = Scope::new_root(config_document(section_with(
+        &workspace,
+        json!({ "max_output_bytes": 4_096 }),
+    )));
+    let extension = init(&root).await;
+    root.config_store()
+        .freeze_startup()
+        .expect("freeze startup configuration");
+    register_tool(&root, Arc::new(LongOutputTool)).expect("long output tool");
+    let caller = caller(&root);
+
+    let before = execute(
+        &caller,
+        vec![call("1", "long_output", json!({ "size": 1_000 }))],
+    )
+    .await;
+    assert!(!before[0].is_error, "{}", before[0].output);
+    assert!(!before[0].truncated);
+    assert_eq!(before[0].output.len(), 1_000);
+
+    let mut run = PinnedRun::start(&extension, &root);
+
+    let invalid = config_document(section_with(
+        &workspace,
+        json!({ "default_timeout_ms": 10 }),
+    ));
+    assert!(root.config_store().propose_reload(&root, invalid).await.is_err());
+    assert_eq!(workspace_policy(&root).max_output_bytes, 4_096);
+
+    let valid = config_document(section_with(
+        &workspace,
+        json!({ "max_output_bytes": 256 }),
+    ));
+    run.reload(valid).await;
+    assert_eq!(workspace_policy(&root).max_output_bytes, 256);
+
+    let after = execute(
+        &caller,
+        vec![call("2", "long_output", json!({ "size": 1_000 }))],
+    )
+    .await;
+    assert_eq!(after[0].output.len(), 256);
+    assert!(after[0].truncated);
+
+    run.stop().await;
+}
+
+#[tokio::test]
+async fn hot_reload_widens_and_narrows_workspace_root() {
+    let temp = TempDir::new().expect("temp dir");
+    let outer = temp.path().join("outer");
+    let inner = outer.join("inner");
+    std::fs::create_dir_all(&inner).expect("workspace dirs");
+    std::fs::write(outer.join("wide.txt"), "wide").expect("fixture file");
+
+    let root = Scope::new_root(config_document(section(&inner)));
+    let extension = init(&root).await;
+    root.config_store()
+        .freeze_startup()
+        .expect("freeze startup configuration");
+    let mut run = PinnedRun::start(&extension, &root);
+    let caller = caller(&root);
+    let target = outer.join("wide.txt").to_string_lossy().into_owned();
+
+    let outside = execute(
+        &caller,
+        vec![call("1", "read_file", json!({ "path": target.clone() }))],
+    )
+    .await;
+    assert!(outside[0].is_error, "{}", outside[0].output);
+    assert!(
+        outside[0].output.contains("workspace policy violation"),
+        "{}",
+        outside[0].output
+    );
+
+    run.reload(config_document(section(&outer))).await;
+    assert_eq!(workspace_policy(&root).workspace_root, outer);
+    let widened = execute(
+        &caller,
+        vec![call("2", "read_file", json!({ "path": target.clone() }))],
+    )
+    .await;
+    assert!(!widened[0].is_error, "{}", widened[0].output);
+    assert_eq!(widened[0].output, "wide");
+
+    run.reload(config_document(section(&inner))).await;
+    assert_eq!(workspace_policy(&root).workspace_root, inner);
+    let narrowed = execute(
+        &caller,
+        vec![call("3", "read_file", json!({ "path": target }))],
+    )
+    .await;
+    assert!(narrowed[0].is_error, "{}", narrowed[0].output);
+    assert!(
+        narrowed[0].output.contains("workspace policy violation"),
+        "{}",
+        narrowed[0].output
+    );
+
+    run.stop().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn hot_reload_adds_and_removes_allowed_commands() {
+    let temp = TempDir::new().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).expect("workspace dir");
+
+    let root = Scope::new_root(config_document(section(&workspace)));
+    let extension = init(&root).await;
+    root.config_store()
+        .freeze_startup()
+        .expect("freeze startup configuration");
+    let mut run = PinnedRun::start(&extension, &root);
+    let caller = caller(&root);
+
+    let denied = execute(
+        &caller,
+        vec![call(
+            "1",
+            "execute_command",
+            json!({ "program": "printf", "args": ["%s", "first"] }),
+        )],
+    )
+    .await;
+    assert!(denied[0].is_error, "{}", denied[0].output);
+    assert!(denied[0].output.contains("not allowed"), "{}", denied[0].output);
+
+    run.reload(config_document(section_with(
+        &workspace,
+        json!({ "allowed_commands": ["printf"] }),
+    )))
+    .await;
+    assert!(workspace_policy(&root)
+        .allowed_commands
+        .iter()
+        .any(|command| command == "printf"));
+
+    let allowed = execute(
+        &caller,
+        vec![call(
+            "2",
+            "execute_command",
+            json!({ "program": "printf", "args": ["%s", "hot"] }),
+        )],
+    )
+    .await;
+    assert!(!allowed[0].is_error, "{}", allowed[0].output);
+    assert_eq!(allowed[0].output, "hot");
+
+    run.reload(config_document(section(&workspace))).await;
+    assert!(workspace_policy(&root).allowed_commands.is_empty());
+
+    let removed = execute(
+        &caller,
+        vec![call(
+            "3",
+            "execute_command",
+            json!({ "program": "printf", "args": ["%s", "gone"] }),
+        )],
+    )
+    .await;
+    assert!(removed[0].is_error, "{}", removed[0].output);
+    assert!(removed[0].output.contains("not allowed"), "{}", removed[0].output);
+
+    run.stop().await;
+}

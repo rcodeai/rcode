@@ -1,0 +1,963 @@
+//! Layered TOML/environment configuration loading and debounced atomic hot reload.
+//!
+//! The loader is schema-agnostic (`CFG-EXC-01`): it discovers a TOML file through fixed
+//! external selectors, merges preset defaults, preset overrides, and configured environment
+//! overrides, installs the initial snapshot through `ConfigStore::replace_initial`, and
+//! drives native filesystem, `SIGHUP`, and programmatic reloads through the core two-phase
+//! transaction (`CFG-API-01..07`, `CFG-EXC-02..04`, `CTR-INV-04`, `CTR-INV-06`, `CTR-INV-07`).
+//! Configuration is startup-derived and never checkpointed; `StopIngress` seals watcher,
+//! `SIGHUP`, and debounce ingress while programmatic reloads stay admitted through
+//! `DrainProducers`, and `DrainObservers` seals that gate and drains every previously admitted
+//! transaction before a graceful generation is captured (`CFG-API-07`, `CFG-DEC-07`).
+
+#![forbid(unsafe_code)]
+
+mod merge;
+mod watch;
+
+#[cfg(test)]
+mod tests;
+
+use async_trait::async_trait;
+use rcode_core::{
+    BoxFuture, CheckpointParticipation, ConfigDocument, ConfigPath, ConfigReloadFailedEvent,
+    ConfigReloadOutcome, ConfigReloader, ConfigValidationPayload, CoreError, CoreResult, Extension,
+    HookOutcome, QuiescePhase, Scope, HOOK_CONFIG_VALIDATE, TOPIC_CONFIG_RELOAD_FAILED,
+};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+use tokio::sync::{mpsc, watch as ingress_watch, Notify};
+use tokio::time::Instant;
+
+/// Configuration namespace owned by this extension.
+const NAMESPACE: &str = "config_loader";
+/// Explicit fixed configuration-file selector (`CFG-API-02`).
+const CONFIG_PATH_ENV: &str = "RCODE_CONFIG";
+/// Fixed bootstrap configuration-file selector (`CFG-API-02`).
+const BOOTSTRAP_PATH_ENV: &str = "RCODE__CONFIG_LOADER__PATH";
+/// Default configuration file, used only when it already exists (`CFG-API-02`).
+const DEFAULT_CONFIG_FILE: &str = "rcode.toml";
+/// Default structured environment-override prefix (`CFG-API-02`).
+const DEFAULT_ENV_PREFIX: &str = "RCODE__";
+/// Default filesystem-event debounce (`CFG-API-04`).
+const DEFAULT_DEBOUNCE_MS: u64 = 200;
+/// Minimum accepted debounce enforced by `HOOK_CONFIG_VALIDATE` (`CFG-API-02`).
+const MIN_DEBOUNCE_MS: u64 = 20;
+/// Event source name attached to loader-originated failure events.
+const EVENT_SOURCE: &str = NAMESPACE;
+/// Stable comparator ID for `config_loader.path` restart equivalence (`CFG-API-05`).
+const PATH_COMPARATOR_ID: &str = "config_loader.path";
+
+/// `"config_loader"` namespace settings (`CFG-API-02`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ConfigLoaderConfig {
+    /// Active TOML path. Restart-required; the active file is fixed for the process lifetime.
+    pub path: Option<PathBuf>,
+    /// Whether native filesystem watching runs in `Extension::run`.
+    pub watch_enabled: bool,
+    /// Filesystem event coalescing window; validated at `>= 20ms`.
+    pub debounce_ms: u64,
+    /// Env variable prefix for normal structured overrides. Defaults to `"RCODE__"`.
+    pub env_prefix: String,
+}
+
+impl Default for ConfigLoaderConfig {
+    fn default() -> Self {
+        Self {
+            path: None,
+            watch_enabled: true,
+            debounce_ms: DEFAULT_DEBOUNCE_MS,
+            env_prefix: DEFAULT_ENV_PREFIX.to_string(),
+        }
+    }
+}
+
+/// Read-only startup defaults supplied by a preset before `Engine::init` (`CFG-API-06`).
+///
+/// Deliberately exposes neither `Debug` nor `Display`: the contained document is
+/// schema-agnostic and may include sensitive values (`CTR-INV-06`).
+pub struct PresetDefaults {
+    document: ConfigDocument,
+}
+
+impl PresetDefaults {
+    pub fn new(document: ConfigDocument) -> Self {
+        Self { document }
+    }
+
+    pub fn document(&self) -> &ConfigDocument {
+        &self.document
+    }
+}
+
+/// Injectable environment lookup seam; production reads the process environment and tests
+/// inject a map without mutating process-global state (`CFG-ACC-01`, `CTR-INV-07`).
+trait Environment: Send + Sync {
+    fn get(&self, key: &str) -> Option<String>;
+    /// Returns variables whose names start with `prefix`; unrelated plaintext values never
+    /// enter the loader (`CFG-EXC-04`).
+    fn prefixed(&self, prefix: &str) -> Vec<(String, String)>;
+}
+
+struct ProcessEnvironment;
+
+impl Environment for ProcessEnvironment {
+    fn get(&self, key: &str) -> Option<String> {
+        std::env::var(key).ok()
+    }
+
+    fn prefixed(&self, prefix: &str) -> Vec<(String, String)> {
+        std::env::vars_os()
+            .filter_map(|(name, value)| {
+                let name = name.into_string().ok()?;
+                if !name.starts_with(prefix) {
+                    return None;
+                }
+                Some((name, value.into_string().ok()?))
+            })
+            .collect()
+    }
+}
+
+struct LoaderState {
+    /// Root scope captured during `init` so the registered `ConfigReloader` service can
+    /// run the same two-phase transaction as watcher/SIGHUP reloads (`CFG-API-03`).
+    scope: Option<Scope>,
+    /// Resolved active file; fixed for the process lifetime of the extension.
+    path: Option<PathBuf>,
+    /// Preset initial document captured before the first merge; reapplied on every reload.
+    preset_overrides: ConfigDocument,
+    /// PresetDefaults document captured once; reapplied on every reload.
+    preset_defaults: ConfigDocument,
+    /// Effective loader settings after startup or a committed reload.
+    settings: ConfigLoaderConfig,
+    /// Native watcher handle, dropped by `run` completion or `shutdown`.
+    watcher: Option<notify::RecommendedWatcher>,
+    /// Durable external-ingress latch installed by `quiesce(StopIngress)`. Once set, no
+    /// watcher may be started and no watcher/SIGHUP/debounce reload may be admitted
+    /// (`CFG-API-07`).
+    external_ingress_closed: bool,
+    /// Durable programmatic-reload latch installed at the start of `quiesce(DrainObservers)`.
+    /// Once set, every `reload_now()` is refused with `CoreError::Cancelled` (`CFG-API-07`).
+    reload_gate_closed: bool,
+    /// Reload transactions admitted through either ingress path that have not committed or
+    /// rejected yet (`CFG-API-07`).
+    in_flight_reloads: usize,
+    /// Pending debounce deadline; `StopIngress` clears it under the same latch (`CFG-API-07`).
+    debounce_deadline: Option<Instant>,
+}
+
+/// Admission permit for one reload transaction (`CFG-API-07`).
+///
+/// Dropping it marks the transaction finished so `DrainObservers` can await quiescence; the
+/// permit never cancels or interrupts the transaction itself.
+struct ReloadPermit<'a> {
+    core: &'a LoaderCore,
+}
+
+impl Drop for ReloadPermit<'_> {
+    fn drop(&mut self) {
+        let idle = {
+            let mut state = lock(&self.core.state);
+            debug_assert!(state.in_flight_reloads > 0);
+            state.in_flight_reloads = state.in_flight_reloads.saturating_sub(1);
+            state.in_flight_reloads == 0
+        };
+        if idle {
+            self.core.reload_idle.notify_waiters();
+        }
+    }
+}
+
+/// Shared loader core: owned by the extension for lifecycle and registered as
+/// `Arc<dyn ConfigReloader>` for frontends and user extensions (`CFG-API-03`, `CTR-API-02`).
+struct LoaderCore {
+    environment: Arc<dyn Environment>,
+    state: Mutex<LoaderState>,
+    /// Wakes `DrainObservers` when the last admitted reload transaction finishes (`CFG-API-07`).
+    reload_idle: Notify,
+    /// Broadcasts the durable external-ingress latch to the run loop so it promptly drops the
+    /// watcher, the signal receiver, and any pending debounce deadline (`CFG-API-07`).
+    ingress: ingress_watch::Sender<bool>,
+    #[cfg(test)]
+    test_signals: Mutex<Option<mpsc::UnboundedReceiver<()>>>,
+    #[cfg(test)]
+    run_ready: tokio::sync::Notify,
+    #[cfg(test)]
+    debounce_scheduled: AtomicBool,
+    #[cfg(test)]
+    default_config_file: Option<PathBuf>,
+}
+
+impl LoaderCore {
+    fn new() -> Self {
+        let (ingress, _receiver) = ingress_watch::channel(false);
+        Self {
+            environment: Arc::new(ProcessEnvironment),
+            state: Mutex::new(LoaderState {
+                scope: None,
+                path: None,
+                preset_overrides: ConfigDocument::new(),
+                preset_defaults: ConfigDocument::new(),
+                settings: ConfigLoaderConfig::default(),
+                watcher: None,
+                external_ingress_closed: false,
+                reload_gate_closed: false,
+                in_flight_reloads: 0,
+                debounce_deadline: None,
+            }),
+            reload_idle: Notify::new(),
+            ingress,
+            #[cfg(test)]
+            test_signals: Mutex::new(None),
+            #[cfg(test)]
+            run_ready: tokio::sync::Notify::new(),
+            #[cfg(test)]
+            debounce_scheduled: AtomicBool::new(false),
+            #[cfg(test)]
+            default_config_file: None,
+        }
+    }
+
+    #[cfg(test)]
+    fn for_test(
+        environment: Arc<dyn Environment>,
+        signals: Option<mpsc::UnboundedReceiver<()>>,
+    ) -> Self {
+        let mut core = Self::new();
+        core.environment = environment;
+        core.test_signals = Mutex::new(signals);
+        core
+    }
+
+    /// Admits one watcher/SIGHUP/debounce reload transaction unless `StopIngress` has sealed
+    /// the durable external-ingress latch (`CFG-API-07`).
+    ///
+    /// The check and the in-flight count update happen under the same lock as
+    /// [`Self::stop_external_ingress`]'s latch, so a reload that passed the check is counted
+    /// before the latch can be installed and `DrainObservers` can await it.
+    fn admit_external_reload(&self) -> Option<ReloadPermit<'_>> {
+        let mut state = lock(&self.state);
+        if state.external_ingress_closed {
+            return None;
+        }
+        state.in_flight_reloads += 1;
+        Some(ReloadPermit { core: self })
+    }
+
+    /// Admits one programmatic `reload_now()` transaction unless `DrainObservers` has sealed
+    /// the programmatic reload gate (`CFG-API-07`).
+    ///
+    /// The check and the in-flight count update are linearized with
+    /// [`Self::drain_observers`]'s seal, so a concurrent `reload_now()` is either admitted
+    /// before the seal and drained there, or refused afterwards with `CoreError::Cancelled`.
+    fn admit_programmatic_reload(&self) -> Option<ReloadPermit<'_>> {
+        let mut state = lock(&self.state);
+        if state.reload_gate_closed {
+            return None;
+        }
+        state.in_flight_reloads += 1;
+        Some(ReloadPermit { core: self })
+    }
+
+    /// Runs one external reload only while external ingress is open; `None` means the durable
+    /// `StopIngress` latch refused it (`CFG-API-07`).
+    async fn reload_if_admitted(
+        &self,
+        scope: &Scope,
+    ) -> Option<CoreResult<ConfigReloadOutcome>> {
+        let _permit = self.admit_external_reload()?;
+        Some(self.reload_and_report(scope).await)
+    }
+
+    /// Installs the durable external-ingress latch, drops watcher/signal ingress, and clears
+    /// any pending debounce deadline without waiting on admitted reloads (`CFG-API-07`).
+    ///
+    /// Programmatic `ConfigReloader::reload_now()` admission stays open until
+    /// [`Self::drain_observers`] seals it.
+    fn stop_external_ingress(&self) {
+        {
+            let mut state = lock(&self.state);
+            state.external_ingress_closed = true;
+            state.debounce_deadline = None;
+            let watcher = state.watcher.take();
+            drop(state);
+            drop(watcher);
+        }
+        self.mark_debounce_scheduled(false);
+        // Wake the run loop so it drops the signal receiver promptly even when it is otherwise
+        // idle; the latch (not this notification) is what refuses external reloads.
+        self.ingress.send_replace(true);
+    }
+
+    /// Installs the durable programmatic-reload seal and awaits every reload transaction
+    /// admitted before it, without cancelling any (`CFG-API-07`).
+    ///
+    /// The seal is linearized with [`Self::admit_programmatic_reload`] under the state lock,
+    /// and the external latch installed by [`Self::stop_external_ingress`] already prevents
+    /// new watcher/SIGHUP/debounce admissions, so the in-flight count only decreases here.
+    async fn drain_observers(&self) {
+        lock(&self.state).reload_gate_closed = true;
+        loop {
+            let idle = self.reload_idle.notified();
+            tokio::pin!(idle);
+            idle.as_mut().enable();
+            if lock(&self.state).in_flight_reloads == 0 {
+                return;
+            }
+            idle.await;
+        }
+    }
+
+    fn external_ingress_closed(&self) -> bool {
+        lock(&self.state).external_ingress_closed
+    }
+
+    /// Captures startup layers, selects the external file, installs the initial snapshot,
+    /// registers validation/restart metadata, and preserves the selected path consistently
+    /// across the snapshot, reader, and watcher (`CFG-API-01`, `CFG-API-02`, `CFG-API-06`).
+    async fn initialize(&self, scope: &Scope) -> CoreResult<()> {
+        let preset_overrides = scope.config().document().clone();
+        let preset_defaults = scope
+            .service::<PresetDefaults>()
+            .map(|service| service.document().clone())
+            .unwrap_or_default();
+        let selected_path = self
+            .resolve_path_selectors(&preset_overrides, &preset_defaults)
+            .await?;
+
+        {
+            let mut state = lock(&self.state);
+            state.scope = Some(scope.clone());
+            state.path = selected_path.clone();
+            state.preset_overrides = preset_overrides;
+            state.preset_defaults = preset_defaults;
+            state.settings = ConfigLoaderConfig::default();
+        }
+
+        let merged = self
+            .build_candidate(selected_path.as_deref(), selected_path.as_deref())
+            .await?;
+        let effective_settings = merge::loader_config_from(&merged)?;
+        {
+            lock(&self.state).settings = effective_settings;
+        }
+
+        scope.config_store().replace_initial(merged)?;
+        scope
+            .hooks()
+            .register(&HOOK_CONFIG_VALIDATE, 0, validate_loader_config)?;
+        let restart_path = ConfigPath::new([NAMESPACE, "path"])?;
+        scope
+            .config_store()
+            .declare_restart_required_with_comparator(
+                restart_path,
+                PATH_COMPARATOR_ID,
+                compare_path_setting,
+            )?;
+        Ok(())
+    }
+
+    /// Resolves the desired external selector path without reading any TOML.
+    async fn resolve_path_selectors(
+        &self,
+        preset_overrides: &ConfigDocument,
+        preset_defaults: &ConfigDocument,
+    ) -> CoreResult<Option<PathBuf>> {
+        resolve_path_selectors(
+            self.environment.as_ref(),
+            preset_overrides,
+            preset_defaults,
+            self.default_file(),
+        )
+        .await
+    }
+
+    /// Rebuilds the full layered candidate from the active file + preset layers + environment,
+    /// then writes the selected/desired path into the candidate without changing the reader.
+    async fn build_candidate(
+        &self,
+        active_path: Option<&Path>,
+        desired_path: Option<&Path>,
+    ) -> CoreResult<ConfigDocument> {
+        let (preset_overrides, preset_defaults) = {
+            let state = lock(&self.state);
+            (
+                state.preset_overrides.clone(),
+                state.preset_defaults.clone(),
+            )
+        };
+
+        let mut document = ConfigDocument::new();
+        merge::merge_document(&mut document, preset_defaults);
+
+        if let Some(path) = active_path {
+            let contents = tokio::fs::read_to_string(path).await.map_err(|_| {
+                CoreError::Config("failed to read the active configuration file".to_string())
+            })?;
+            let from_file = merge::parse_toml_document(&contents).map_err(|_| {
+                CoreError::Config("invalid TOML in the active configuration file".to_string())
+            })?;
+            if merge::toml_defines_path(&from_file) {
+                return Err(CoreError::Config(format!(
+                    "the selected TOML file must not define '{NAMESPACE}.path'"
+                )));
+            }
+            merge::merge_document(&mut document, from_file);
+        }
+
+        merge::merge_document(&mut document, preset_overrides);
+
+        // Derive the prefix from file/preset layers before merging env. Environment variables
+        // cannot choose which environment variables are read (`CFG-API-02`). An empty prefix
+        // disables normal overrides while fixed selectors stay active (`CFG-EXC-04`).
+        let env_prefix = merge::env_prefix_from(&document)?;
+        if env_prefix.is_empty() {
+            tracing::warn!(
+                "'{}.env_prefix' is empty; environment overrides are disabled",
+                NAMESPACE
+            );
+        } else {
+            let variables = self.environment.prefixed(&env_prefix);
+            let normal: Vec<(String, String)> = variables
+                .into_iter()
+                .filter(|(name, _)| name != BOOTSTRAP_PATH_ENV)
+                .collect();
+            if merge::env_attempts_env_prefix_override(&normal, &env_prefix) {
+                return Err(CoreError::Config(format!(
+                    "environment overrides may not modify '{}.env_prefix'",
+                    NAMESPACE
+                )));
+            }
+            if merge::env_attempts_path_override(&normal, &env_prefix) {
+                return Err(CoreError::Config(format!(
+                    "environment overrides may not modify '{}.path'",
+                    NAMESPACE
+                )));
+            }
+            merge::apply_env_overrides(&mut document, &normal, &env_prefix);
+        }
+
+        write_selected_path(&mut document, desired_path);
+        Ok(document)
+    }
+
+    /// Resolves desired selectors, reads only the active file, and commits through the core
+    /// two-phase transaction (`CFG-API-03`, `CFG-API-05`).
+    async fn reload_and_report(&self, scope: &Scope) -> CoreResult<ConfigReloadOutcome> {
+        let (active_path, preset_overrides, preset_defaults) = {
+            let state = lock(&self.state);
+            (
+                state.path.clone(),
+                state.preset_overrides.clone(),
+                state.preset_defaults.clone(),
+            )
+        };
+
+        let desired_path = match resolve_path_selectors(
+            self.environment.as_ref(),
+            &preset_overrides,
+            &preset_defaults,
+            self.default_file(),
+        )
+        .await
+        {
+            Ok(path) => path,
+            Err(error) => {
+                let reason = error.to_string();
+                tracing::warn!(reason = %reason, "configuration selector resolution failed");
+                self.publish_failure(scope, &reason).await;
+                return Err(CoreError::ConfigReloadRejected { reason });
+            }
+        };
+
+        let candidate = match self
+            .build_candidate(active_path.as_deref(), desired_path.as_deref())
+            .await
+        {
+            Ok(candidate) => candidate,
+            Err(error) => {
+                let reason = error.to_string();
+                tracing::warn!(reason = %reason, "configuration reload failed");
+                self.publish_failure(scope, &reason).await;
+                return Err(CoreError::ConfigReloadRejected { reason });
+            }
+        };
+
+        match scope.config_store().propose_reload(scope, candidate).await {
+            Ok(outcome) => {
+                if let Ok(settings) = merge::loader_config_from(scope.config().document()) {
+                    lock(&self.state).settings = settings;
+                }
+                tracing::debug!(
+                    version = outcome.version,
+                    pending = outcome.pending_paths.len(),
+                    "configuration snapshot reloaded"
+                );
+                Ok(outcome)
+            }
+            Err(error) => {
+                tracing::warn!(%error, "configuration reload rejected by validation");
+                Err(error)
+            }
+        }
+    }
+
+    fn default_file(&self) -> &Path {
+        #[cfg(test)]
+        if let Some(path) = self.default_config_file.as_deref() {
+            return path;
+        }
+        Path::new(DEFAULT_CONFIG_FILE)
+    }
+
+    async fn publish_failure(&self, scope: &Scope, reason: &str) {
+        let event = ConfigReloadFailedEvent {
+            active_version: scope.config().version(),
+            reason: reason.to_string(),
+        };
+        if let Err(error) = scope
+            .event_bus()
+            .publish(&TOPIC_CONFIG_RELOAD_FAILED, scope, EVENT_SOURCE, None, event)
+            .await
+        {
+            tracing::warn!(%error, "failed to publish config.reload.failed");
+        }
+    }
+
+    fn start_watcher(
+        &self,
+        target: Option<&Path>,
+    ) -> Option<mpsc::UnboundedReceiver<notify::Result<notify::Event>>> {
+        let target = target?;
+        // Installation and the external-ingress latch share one critical section, so
+        // `StopIngress` never returns while a fresh native watcher is being installed
+        // (`CFG-API-07`).
+        let mut state = lock(&self.state);
+        if state.external_ingress_closed {
+            return None;
+        }
+        let watch::StartedWatcher { watcher, events } = match watch::start(target) {
+            Some(started) => started,
+            None => {
+                tracing::warn!(
+                    path = %target.display(),
+                    "failed to start the configuration watcher; manual reloads remain available"
+                );
+                return None;
+            }
+        };
+        state.watcher = Some(watcher);
+        drop(state);
+        Some(events)
+    }
+
+    fn stop_watcher(&self) {
+        let watcher = lock(&self.state).watcher.take();
+        drop(watcher);
+    }
+
+    /// Releases the watcher and retained root scope on shutdown, breaking the service/scope
+    /// reference cycle once reloads are no longer meaningful.
+    fn shutdown_cleanup(&self) {
+        let (watcher, scope) = {
+            let mut state = lock(&self.state);
+            (state.watcher.take(), state.scope.take())
+        };
+        drop(watcher);
+        drop(scope);
+    }
+
+    #[cfg(test)]
+    fn take_test_signals(&self) -> Option<mpsc::UnboundedReceiver<()>> {
+        lock(&self.test_signals).take()
+    }
+
+    #[cfg(not(test))]
+    fn take_test_signals(&self) -> Option<mpsc::UnboundedReceiver<()>> {
+        None
+    }
+
+    #[cfg(test)]
+    fn mark_debounce_scheduled(&self, scheduled: bool) {
+        self.debounce_scheduled.store(scheduled, Ordering::SeqCst);
+    }
+
+    #[cfg(not(test))]
+    fn mark_debounce_scheduled(&self, _scheduled: bool) {}
+
+    /// Runs the debounced native watcher, manual/SIGHUP trigger, configuration-change observer,
+    /// and cancellation loop (`CFG-API-04`, `CFG-API-05`). Reload errors never terminate the
+    /// watcher (`CFG-EXC-03`).
+    async fn run_loop(&self, scope: Scope) -> CoreResult<()> {
+        let (target, mut settings) = {
+            let state = lock(&self.state);
+            (state.path.clone(), state.settings.clone())
+        };
+        if let Ok(current) = merge::loader_config_from(scope.config().document()) {
+            settings = current;
+        }
+
+        let mut config_changes = scope.config_store().subscribe();
+        let mut ingress = self.ingress.subscribe();
+        let sealed = *ingress.borrow();
+        let mut watch_enabled = settings.watch_enabled && !sealed;
+        let mut debounce = Duration::from_millis(settings.debounce_ms.max(MIN_DEBOUNCE_MS));
+        let mut watcher_receiver = if watch_enabled {
+            self.start_watcher(target.as_deref())
+        } else {
+            None
+        };
+
+        let mut signal_receiver = if sealed { None } else { self.take_test_signals() };
+        if signal_receiver.is_none() && !sealed {
+            signal_receiver = watch::spawn_hangup_listener(&scope);
+        }
+
+        #[cfg(test)]
+        self.run_ready.notify_one();
+
+        loop {
+            if scope.cancellation().is_cancelled() {
+                break;
+            }
+            tokio::select! {
+                _ = scope.cancellation().cancelled() => break,
+                changed = ingress.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                    let _ = ingress.borrow_and_update();
+                    // The durable latch may have been installed while this branch was queued:
+                    // drop every ingress source and pending debounce without reloading.
+                    lock(&self.state).debounce_deadline = None;
+                    self.mark_debounce_scheduled(false);
+                    watch_enabled = false;
+                    watcher_receiver = None;
+                    signal_receiver = None;
+                    self.stop_watcher();
+                }
+                changed = config_changes.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                    if let Ok(settings) = merge::loader_config_from(scope.config().document()) {
+                        debounce = Duration::from_millis(
+                            settings.debounce_ms.max(MIN_DEBOUNCE_MS)
+                        );
+                        watch_enabled = settings.watch_enabled && !self.external_ingress_closed();
+                        if !watch_enabled {
+                            self.stop_watcher();
+                            watcher_receiver = None;
+                            lock(&self.state).debounce_deadline = None;
+                            self.mark_debounce_scheduled(false);
+                        } else if watcher_receiver.is_none() {
+                            // `start_watcher` refuses once the latch is installed, so a late
+                            // hot `watch_enabled = true` cannot revive filesystem ingress.
+                            watcher_receiver = self.start_watcher(target.as_deref());
+                        }
+                        lock(&self.state).settings = settings;
+                    }
+                }
+                received = watch::next_signal(&mut signal_receiver) => {
+                    if received {
+                        lock(&self.state).debounce_deadline = None;
+                        self.mark_debounce_scheduled(false);
+                        let _ = self.reload_if_admitted(&scope).await;
+                    }
+                }
+                event = watch::next_watch_event(&mut watcher_receiver) => {
+                    match event {
+                        None => {}
+                        Some(Ok(event)) => {
+                            if watch_enabled && watch::event_targets_file(&event, target.as_deref()) {
+                                match Instant::now().checked_add(debounce) {
+                                    Some(next) => {
+                                        // Scheduling and the external-ingress latch share one
+                                        // critical section so no deadline is created after
+                                        // sealing.
+                                        let mut state = lock(&self.state);
+                                        if !state.external_ingress_closed {
+                                            state.debounce_deadline = Some(next);
+                                            self.mark_debounce_scheduled(true);
+                                        }
+                                    }
+                                    None => tracing::warn!(
+                                        "configured debounce window is too large to schedule"
+                                    ),
+                                }
+                            }
+                        }
+                        Some(Err(error)) => {
+                            tracing::warn!(%error, "configuration file watcher error");
+                        }
+                    }
+                }
+                _ = watch::wait_deadline(lock(&self.state).debounce_deadline) => {
+                    if lock(&self.state).debounce_deadline.take().is_some() {
+                        self.mark_debounce_scheduled(false);
+                        let _ = self.reload_if_admitted(&scope).await;
+                    }
+                }
+            }
+        }
+
+        self.stop_watcher();
+        lock(&self.state).debounce_deadline = None;
+        self.mark_debounce_scheduled(false);
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl ConfigReloader for LoaderCore {
+    /// Triggers an immediate disk + environment reload through the registered root service
+    /// (`CFG-API-03`, `CFG-ACC-04`). It stays admitted after `StopIngress` (the
+    /// trusted-producer drain window) and fails with `CoreError::Cancelled` only once
+    /// `DrainObservers` has sealed the programmatic gate, before touching files, environment,
+    /// or configuration state (`CFG-API-07`).
+    async fn reload_now(&self) -> CoreResult<ConfigReloadOutcome> {
+        let permit = self
+            .admit_programmatic_reload()
+            .ok_or(CoreError::Cancelled)?;
+        let scope = lock(&self.state)
+            .scope
+            .clone()
+            .ok_or_else(|| {
+                CoreError::Config(format!("'{NAMESPACE}' has not been initialized"))
+            })?;
+        let outcome = self.reload_and_report(&scope).await;
+        drop(permit);
+        outcome
+    }
+}
+
+struct ConfigLoaderExtension {
+    core: Arc<LoaderCore>,
+}
+
+#[async_trait]
+impl Extension for ConfigLoaderExtension {
+    // Spec: CFG-API-01
+    fn name(&self) -> &str {
+        NAMESPACE
+    }
+
+    fn depends_on(&self) -> &[&str] {
+        &[]
+    }
+
+    fn after(&self) -> &[&str] {
+        &[]
+    }
+
+    // Spec: CFG-API-07, CFG-DEC-07
+    fn checkpoint_participation(&self) -> CheckpointParticipation {
+        CheckpointParticipation::Stateless
+    }
+
+    /// `StopIngress` seals watcher/SIGHUP/debounce ingress without waiting on admitted
+    /// reloads, `DrainProducers` has no loader producer to drain, and `DrainObservers` seals
+    /// programmatic admission and awaits every previously admitted transaction
+    /// (`CFG-API-07`).
+    async fn quiesce(&self, _scope: &Scope, phase: QuiescePhase) -> CoreResult<()> {
+        match phase {
+            QuiescePhase::StopIngress => self.core.stop_external_ingress(),
+            QuiescePhase::DrainProducers => {}
+            QuiescePhase::DrainObservers => self.core.drain_observers().await,
+        }
+        Ok(())
+    }
+
+    // Spec: CFG-API-01, CFG-API-02, CFG-API-05, CFG-API-06
+    async fn init(&self, scope: &Scope) -> CoreResult<()> {
+        if let Err(error) = self.core.initialize(scope).await {
+            self.core.shutdown_cleanup();
+            return Err(error);
+        }
+        let core: Arc<LoaderCore> = Arc::clone(&self.core);
+        let service: Arc<dyn ConfigReloader> = core;
+        if let Err(error) = scope.register_service::<dyn ConfigReloader>(service) {
+            self.core.shutdown_cleanup();
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    // Spec: CFG-API-01, CFG-API-04, CFG-API-05
+    async fn run(&self, scope: Scope) -> CoreResult<()> {
+        self.core.run_loop(scope).await
+    }
+
+    // Spec: CFG-API-01
+    async fn shutdown(&self, _scope: &Scope) -> CoreResult<()> {
+        self.core.shutdown_cleanup();
+        Ok(())
+    }
+}
+
+/// Static factory consumed by `rcode-build` discovery (`BLD-API-01`, `CFG-API-01`).
+pub fn create_extension() -> CoreResult<Arc<dyn Extension>> {
+    Ok(Arc::new(ConfigLoaderExtension {
+        core: Arc::new(LoaderCore::new()),
+    }))
+}
+
+/// Selects the active configuration file from external selectors only (`CFG-API-02`).
+async fn resolve_path_selectors(
+    environment: &dyn Environment,
+    preset_overrides: &ConfigDocument,
+    preset_defaults: &ConfigDocument,
+    default_file: &Path,
+) -> CoreResult<Option<PathBuf>> {
+    if let Some(path) = non_empty_environment_path(environment, CONFIG_PATH_ENV) {
+        return Ok(Some(path));
+    }
+    if let Some(path) = non_empty_environment_path(environment, BOOTSTRAP_PATH_ENV) {
+        return Ok(Some(path));
+    }
+    if let Some(path) = non_empty_path(merge::configured_path_from(preset_overrides)?) {
+        return Ok(Some(path));
+    }
+    if let Some(path) = non_empty_path(merge::configured_path_from(preset_defaults)?) {
+        return Ok(Some(path));
+    }
+
+    match tokio::fs::try_exists(default_file).await {
+        Ok(exists) if exists => Ok(Some(default_file.to_path_buf())),
+        Ok(_) => Ok(None),
+        Err(error) => {
+            tracing::debug!(
+                %error,
+                path = %default_file.display(),
+                "unable to probe the default configuration path"
+            );
+            Ok(None)
+        }
+    }
+}
+
+fn non_empty_environment_path(environment: &dyn Environment, key: &str) -> Option<PathBuf> {
+    environment
+        .get(key)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
+fn non_empty_path(path: Option<PathBuf>) -> Option<PathBuf> {
+    path.filter(|path| !path.as_os_str().is_empty())
+}
+
+/// Writes the selected desired path into the document; lower layers never win (`CFG-API-02`).
+fn write_selected_path(document: &mut ConfigDocument, path: Option<&Path>) {
+    let section = match document.get_mut(NAMESPACE) {
+        Some(serde_json::Value::Object(section)) => section,
+        Some(_) => return,
+        None => {
+            let Some(path) = path else {
+                return;
+            };
+            let mut section = ConfigDocument::new();
+            section.insert(
+                "path".to_string(),
+                serde_json::Value::String(path_string(path)),
+            );
+            document.insert(NAMESPACE.to_string(), serde_json::Value::Object(section));
+            return;
+        }
+    };
+
+    match path {
+        Some(path) => {
+            section.insert(
+                "path".to_string(),
+                serde_json::Value::String(path_string(path)),
+            );
+        }
+        None => {
+            section.remove("path");
+        }
+    }
+}
+
+fn path_string(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+/// Restart-equivalence for `["config_loader", "path"]` under the `ConfigLoaderConfig` schema.
+///
+/// An omitted value and an explicit `null` both normalize to no path, while a present string
+/// compares as a lexical `Path` (component-wise, including redundant separators). Values are
+/// borrowed from the documents and never resolved against the filesystem (`CFG-API-05`,
+/// `CFG-DEC-06`).
+fn compare_path_setting(
+    active: &ConfigDocument,
+    desired: &ConfigDocument,
+    path: &ConfigPath,
+) -> CoreResult<bool> {
+    Ok(normalized_path(active, path.segments())? == normalized_path(desired, path.segments())?)
+}
+
+/// Normalizes one document's value at `segments` to an optional lexical path.
+///
+/// A malformed value is rejected value-free; normal reload validation rejects the candidate
+/// before any comparator runs (`CFG-API-02`, `CORE-INV-07`).
+fn normalized_path<'a>(
+    document: &'a ConfigDocument,
+    segments: &[String],
+) -> CoreResult<Option<&'a Path>> {
+    let Some((first, rest)) = segments.split_first() else {
+        return Err(CoreError::Config(
+            "restart-required path must not be empty".to_string(),
+        ));
+    };
+    let mut value = document.get(first.as_str());
+    for segment in rest {
+        value = value.and_then(|value| value.get(segment.as_str()));
+    }
+    match value {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(path)) => Ok(Some(Path::new(path))),
+        Some(_) => Err(CoreError::Config(format!(
+            "invalid '{}.path' configuration: expected a string",
+            NAMESPACE
+        ))),
+    }
+}
+
+/// Startup and reload validator for the owning namespace (`CFG-API-02`, `CFG-API-05`).
+///
+/// Side-effect-free and value-free: it neither reads files nor mutates loader state, and its
+/// rejection reasons never echo configuration values.
+fn validate_loader_config<'a>(
+    _scope: &'a Scope,
+    payload: &'a mut ConfigValidationPayload,
+) -> BoxFuture<'a, CoreResult<HookOutcome>> {
+    Box::pin(async move {
+        let outcome = match merge::loader_config_from(payload.candidate.document()) {
+            Err(_) => Err(format!("invalid '{NAMESPACE}' configuration")),
+            Ok(config) if config.debounce_ms < MIN_DEBOUNCE_MS => Err(format!(
+                "'{NAMESPACE}.debounce_ms' must be at least {MIN_DEBOUNCE_MS}ms"
+            )),
+            Ok(_) => Ok(HookOutcome::Continue),
+        };
+
+        match outcome {
+            Ok(outcome) => Ok(outcome),
+            Err(reason) => {
+                payload.rejection_reason = Some(reason);
+                Ok(HookOutcome::ShortCircuit)
+            }
+        }
+    })
+}
+
+/// Recovers from poisoned locks: no loader invariant can be left half-updated by a panic.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}

@@ -1,0 +1,32 @@
+[package]
+name = "rcode-frontend-daemon"
+version = "0.1.0"
+edition = "2021"
+rust-version.workspace = true
+description = "Headless multi-session NDJSON/JSON-RPC daemon frontend for rcode"
+
+[package.metadata.rcode]
+entry = "create_extension"
+
+[dependencies]
+rcode-core = { path = "../../core" }
+rcode-protocol = { path = "../../protocol" }
+async-trait = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["net", "io-std", "io-util", "sync", "time", "rt", "macros"] }
+tracing = { workspace = true }
+uuid = { workspace = true }
+
+# `tempfile` provides unique per-test directories and `tokio` exposes the runtime
+# macros; no global process state is mutated (CTR-INV-07).
+#
+# Spec: DMN-ACC-12, DMN-EXC-02. The two workspace path crates below are the only
+# permitted real cross-extension consumers, and they exist solely as test-only
+# dependencies for the deterministic shutdown regression. They are intentionally
+# absent from `[dependencies]` and from every default/optional feature.
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt", "macros", "net", "io-util", "sync", "time", "test-util"] }
+tempfile = { workspace = true }
+rcode-agent-runtime = { path = "../agent_runtime" }
+rcode-config-loader = { path = "../config_loader" }

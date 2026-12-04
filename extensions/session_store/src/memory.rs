@@ -1,0 +1,339 @@
+//! Zero-I/O in-memory backend with per-context isolation (`STR-API-01`, `STR-API-03`,
+//! `STR-API-05`).
+//!
+//! Session metadata and every agent context live behind their own synchronous mutexes, so
+//! concurrent sessions and parallel subagents only contend on the same context. All operations
+//! are synchronous and never touch the filesystem.
+//!
+//! `lease_session` is a process-local exclusive handle: the lease holds a per-session async
+//! gate for its lifetime and releases it synchronously when dropped. `create_session`,
+//! `load_session`, and `delete_session` acquire that same gate internally and release it before
+//! returning (`STR-API-05`).
+
+use crate::common::{
+    duplicate_session, prune_messages, released, released_lease, sort_sessions, unknown_session,
+};
+use crate::id;
+use crate::locks::KeyedLocks;
+use crate::runtime::StoreRuntime;
+use rcode_core::CoreResult;
+use rcode_protocol::{AgentId, DialogMessage, SessionId, SessionLease, SessionMeta};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use tokio::sync::{OwnedMutexGuard, RwLock};
+
+/// In-memory `SessionStore` backend; histories are dropped when the store is dropped.
+pub(crate) struct MemorySessionStore {
+    runtime: Arc<StoreRuntime>,
+    sessions: Mutex<HashMap<SessionId, Arc<MemorySession>>>,
+    session_gates: KeyedLocks<SessionId>,
+}
+
+/// Complete checkpointed state of one in-memory session (`STR-API-06`).
+///
+/// The metadata is the authoritative leased record and every context is an exact ordered
+/// history; the checkpoint participant owns no other memory-backed session state.
+// Spec: STR-API-06
+pub(crate) struct MemorySessionState {
+    pub(crate) meta: SessionMeta,
+    /// Sorted ascending by `AgentId` and unique.
+    pub(crate) agents: Vec<MemoryAgentState>,
+}
+
+/// One agent context inside a [`MemorySessionState`] (`STR-API-06`).
+// Spec: STR-API-06
+pub(crate) struct MemoryAgentState {
+    pub(crate) agent_id: AgentId,
+    pub(crate) messages: Vec<DialogMessage>,
+}
+
+struct MemorySession {
+    meta: SessionMeta,
+    contexts: Mutex<HashMap<AgentId, Arc<Mutex<Vec<DialogMessage>>>>>,
+}
+
+impl MemorySession {
+    fn new(meta: SessionMeta) -> Self {
+        Self { meta, contexts: Mutex::new(HashMap::new()) }
+    }
+
+    fn from_state(state: MemorySessionState) -> Self {
+        let mut contexts = HashMap::with_capacity(state.agents.len());
+        for agent in state.agents {
+            contexts.insert(agent.agent_id, Arc::new(Mutex::new(agent.messages)));
+        }
+        Self { meta: state.meta, contexts: Mutex::new(contexts) }
+    }
+
+    fn meta(&self) -> SessionMeta {
+        self.meta.clone()
+    }
+
+    /// Captures the complete leased session state with deterministic agent ordering
+    /// (`STR-API-06`). Callers must hold the session lease.
+    fn state(&self) -> MemorySessionState {
+        let mut agents = crate::locks::lock_or_recover(&self.contexts)
+            .iter()
+            .map(|(agent_id, context)| MemoryAgentState {
+                agent_id: agent_id.clone(),
+                messages: crate::locks::lock_or_recover(context).clone(),
+            })
+            .collect::<Vec<_>>();
+        agents.sort_by(|left, right| left.agent_id.0.cmp(&right.agent_id.0));
+        MemorySessionState { meta: self.meta.clone(), agents }
+    }
+
+    /// Returns the context for `agent_id`, creating an empty one on first use.
+    fn context(&self, agent_id: &AgentId) -> Arc<Mutex<Vec<DialogMessage>>> {
+        let mut contexts = crate::locks::lock_or_recover(&self.contexts);
+        if let Some(context) = contexts.get(agent_id) {
+            return Arc::clone(context);
+        }
+        let context = Arc::new(Mutex::new(Vec::new()));
+        contexts.insert(agent_id.clone(), Arc::clone(&context));
+        context
+    }
+
+    fn existing_context(&self, agent_id: &AgentId) -> Option<Arc<Mutex<Vec<DialogMessage>>>> {
+        crate::locks::lock_or_recover(&self.contexts).get(agent_id).cloned()
+    }
+}
+
+impl MemorySessionStore {
+    pub(crate) fn new(runtime: Arc<StoreRuntime>) -> Self {
+        Self {
+            runtime,
+            sessions: Mutex::new(HashMap::new()),
+            session_gates: KeyedLocks::new(),
+        }
+    }
+
+    fn session(&self, session_id: &SessionId) -> CoreResult<Arc<MemorySession>> {
+        crate::locks::lock_or_recover(&self.sessions)
+            .get(session_id)
+            .cloned()
+            .ok_or_else(|| unknown_session(session_id))
+    }
+
+    /// Acquires the process-local exclusive session gate (`STR-API-05`).
+    async fn acquire_lease(self: &Arc<Self>, session_id: &SessionId) -> MemorySessionLease {
+        let gate = self.session_gates.lock(session_id);
+        let gate = gate.lock_owned().await;
+        MemorySessionLease::new(session_id.clone(), Arc::clone(self), gate)
+    }
+
+    /// Standalone acquisition used by `load_session`/`delete_session` and checkpoint capture:
+    /// a missing session is the store's identity error (`PROTO-API-06`, `STR-API-06`).
+    pub(crate) async fn existing_lease(
+        self: &Arc<Self>,
+        session_id: &SessionId,
+    ) -> CoreResult<MemorySessionLease> {
+        let lease = self.acquire_lease(session_id).await;
+        match self.session(session_id) {
+            Ok(_) => Ok(lease),
+            Err(error) => {
+                let _ = lease.release().await;
+                Err(error)
+            }
+        }
+    }
+
+    /// Creates a session under its internally acquired lease, rejecting an existing
+    /// `SessionId` without touching metadata or history (`PROTO-API-06`, `STR-API-05`).
+    pub(crate) async fn create_session(
+        self: &Arc<Self>,
+        meta: SessionMeta,
+    ) -> CoreResult<()> {
+        let session_id = meta.session_id.clone();
+        let lease = self.acquire_lease(&session_id).await;
+        let result = self.create_session_locked(meta);
+        released(result, lease.release().await)
+    }
+
+    fn create_session_locked(&self, meta: SessionMeta) -> CoreResult<()> {
+        let session_id = meta.session_id.clone();
+        let mut sessions = crate::locks::lock_or_recover(&self.sessions);
+        if sessions.contains_key(&session_id) {
+            return Err(duplicate_session(&session_id));
+        }
+        sessions.insert(session_id, Arc::new(MemorySession::new(meta)));
+        Ok(())
+    }
+
+    /// Acquires the process-local exclusive lease after confirming the session exists
+    /// (`PROTO-API-06`, `STR-API-05`).
+    pub(crate) async fn lease_session(
+        self: &Arc<Self>,
+        session_id: &SessionId,
+    ) -> CoreResult<Arc<dyn SessionLease>> {
+        let lease: Arc<dyn SessionLease> = Arc::new(self.existing_lease(session_id).await?);
+        Ok(lease)
+    }
+
+    /// Standalone leased metadata read (`PROTO-API-06`, `STR-API-05`).
+    pub(crate) async fn load_session(
+        self: &Arc<Self>,
+        session_id: &SessionId,
+    ) -> CoreResult<SessionMeta> {
+        let lease = self.existing_lease(session_id).await?;
+        let result = self.session(session_id).map(|session| session.meta());
+        released(result, lease.release().await)
+    }
+
+    /// Passive, lease-free metadata list sorted ascending (`PROTO-API-06`).
+    pub(crate) fn list_sessions(&self) -> Vec<SessionMeta> {
+        let mut metas = {
+            let sessions = crate::locks::lock_or_recover(&self.sessions);
+            sessions.values().map(|session| session.meta()).collect::<Vec<_>>()
+        };
+        sort_sessions(&mut metas);
+        metas
+    }
+
+    /// Removes the session and every agent history under its internally acquired lease;
+    /// deleting an unknown session is a no-op (`PROTO-API-06`, `STR-API-05`).
+    pub(crate) async fn delete_session(self: &Arc<Self>, session_id: &SessionId) -> CoreResult<()> {
+        let lease = self.acquire_lease(session_id).await;
+        crate::locks::lock_or_recover(&self.sessions).remove(session_id);
+        lease.release().await
+    }
+
+    /// Atomically replaces the complete process-local state with a prepared restore
+    /// (`STR-API-06`). The replacement is built before taking the store lock, so no reader can
+    /// observe a partially restored store; no config-driven pruning is applied and no lease or
+    /// writer state is created.
+    // Spec: STR-API-06
+    pub(crate) fn replace_checkpoint_state(&self, sessions: Vec<MemorySessionState>) {
+        let mut replacement = HashMap::with_capacity(sessions.len());
+        for state in sessions {
+            let session_id = state.meta.session_id.clone();
+            replacement.insert(session_id, Arc::new(MemorySession::from_state(state)));
+        }
+        *crate::locks::lock_or_recover(&self.sessions) = replacement;
+    }
+}
+
+/// Process-local lease resource: the per-session async gate (`STR-API-05`).
+struct MemoryLeaseHold {
+    _gate: OwnedMutexGuard<()>,
+}
+
+impl MemoryLeaseHold {
+    fn release(self) -> CoreResult<()> {
+        drop(self);
+        Ok(())
+    }
+}
+
+/// Session-bound in-memory lease (`PROTO-API-06`, `STR-API-05`).
+pub(crate) struct MemorySessionLease {
+    session_id: SessionId,
+    store: Arc<MemorySessionStore>,
+    state: RwLock<MemoryLeaseState>,
+}
+
+struct MemoryLeaseState {
+    released: bool,
+    hold: Option<MemoryLeaseHold>,
+}
+
+impl MemorySessionLease {
+    fn new(
+        session_id: SessionId,
+        store: Arc<MemorySessionStore>,
+        gate: OwnedMutexGuard<()>,
+    ) -> Self {
+        Self {
+            session_id,
+            store,
+            state: RwLock::new(MemoryLeaseState {
+                released: false,
+                hold: Some(MemoryLeaseHold { _gate: gate }),
+            }),
+        }
+    }
+
+    /// Obtains an operation guard, rejecting every operation after `release` (`STR-API-05`).
+    async fn open(&self) -> CoreResult<tokio::sync::RwLockReadGuard<'_, MemoryLeaseState>> {
+        let state = self.state.read().await;
+        if state.released {
+            return Err(released_lease(&self.session_id));
+        }
+        Ok(state)
+    }
+
+    /// Reads the authoritative metadata and every agent history under the held lease
+    /// (`STR-API-06`). The session is stable for the lease lifetime because every mutating
+    /// store operation shares the same process-local gate.
+    // Spec: STR-API-06
+    pub(crate) async fn capture_state(&self) -> CoreResult<MemorySessionState> {
+        let _state = self.open().await?;
+        let session = self.store.session(&self.session_id)?;
+        Ok(session.state())
+    }
+}
+
+#[async_trait::async_trait]
+impl SessionLease for MemorySessionLease {
+    fn session_id(&self) -> &SessionId {
+        &self.session_id
+    }
+
+    async fn append_message(&self, agent_id: &AgentId, message: DialogMessage) -> CoreResult<()> {
+        let _state = self.open().await?;
+        id::validate_agent_id(agent_id)?;
+        let session = self.store.session(&self.session_id)?;
+        let context = session.context(agent_id);
+        let mut messages = crate::locks::lock_or_recover(&context);
+        messages.push(message);
+        prune_messages(
+            &mut messages,
+            self.store.runtime.hot().max_messages_per_context,
+        );
+        Ok(())
+    }
+
+    async fn load_messages(&self, agent_id: &AgentId) -> CoreResult<Vec<DialogMessage>> {
+        let _state = self.open().await?;
+        id::validate_agent_id(agent_id)?;
+        let session = self.store.session(&self.session_id)?;
+        let Some(context) = session.existing_context(agent_id) else {
+            return Ok(Vec::new());
+        };
+        let messages = crate::locks::lock_or_recover(&context).clone();
+        Ok(messages)
+    }
+
+    async fn fork_messages(
+        &self,
+        source_agent: &AgentId,
+        target_agent: &AgentId,
+    ) -> CoreResult<()> {
+        let _state = self.open().await?;
+        id::validate_agent_id(source_agent)?;
+        id::validate_agent_id(target_agent)?;
+        let session = self.store.session(&self.session_id)?;
+        if source_agent == target_agent {
+            return Ok(());
+        }
+        let snapshot = match session.existing_context(source_agent) {
+            Some(context) => crate::locks::lock_or_recover(&context).clone(),
+            None => Vec::new(),
+        };
+        let target = session.context(target_agent);
+        *crate::locks::lock_or_recover(&target) = snapshot;
+        Ok(())
+    }
+
+    async fn release(&self) -> CoreResult<()> {
+        let mut state = self.state.write().await;
+        if state.released {
+            return Ok(());
+        }
+        state.released = true;
+        match state.hold.take() {
+            Some(hold) => hold.release(),
+            None => Ok(()),
+        }
+    }
+}
