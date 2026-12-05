@@ -269,14 +269,23 @@ fn conversation_dtos_roundtrip() {
 fn session_agent_and_turn_state_roundtrip() {
     assert_roundtrip(sample_meta());
 
-    assert_roundtrip(AgentContextState {
+    let child_context = AgentContextState {
         session_id: SessionId::new("session-1"),
         agent_id: AgentId::new("agent-child"),
         parent_agent_id: Some(AgentId::new("agent-root")),
         depth: 2,
         context_mode: ContextMode::ForkedSnapshot,
         allowed_tools: Some(vec!["read_file".to_string(), "write_file".to_string()]),
-    });
+        role: None,
+    };
+    let encoded_child_context = serde_json::to_value(&child_context).expect("serialize");
+    assert!(encoded_child_context.get("role").is_none());
+    let decoded_child_context: AgentContextState =
+        serde_json::from_value(encoded_child_context).expect("deserialize legacy context");
+    assert_eq!(decoded_child_context, child_context);
+    let mut child_context_with_role = child_context.clone();
+    child_context_with_role.role = Some("writer".to_string());
+    assert_roundtrip(child_context_with_role);
 
     assert_roundtrip(AgentContextState {
         session_id: SessionId::new("session-1"),
@@ -285,6 +294,7 @@ fn session_agent_and_turn_state_roundtrip() {
         depth: 0,
         context_mode: ContextMode::Isolated,
         allowed_tools: None,
+        role: None,
     });
 
     assert_roundtrip(TurnState {
@@ -618,17 +628,46 @@ fn tool_llm_subagent_and_metrics_dtos_roundtrip() {
         extra: args(&[("provider_request_id", json!("req-7"))]),
     });
 
-    assert_roundtrip(SubagentSpec {
+    let subagent_spec = SubagentSpec {
         name: Some("writer".to_string()),
         task: "document the protocol crate".to_string(),
         context_mode: ContextMode::SharedWorkspace,
+        role: Some("writer".to_string()),
         system_prompt_override: None,
         provider_override: Some("anthropic".to_string()),
         model_override: None,
+        thinking_level: Some(ThinkingLevel::High),
         allowed_tools: Some(vec!["read_file".to_string()]),
         max_iterations: Some(12),
         timeout_ms: Some(90_000),
         extra: args(&[("quota_class", json!("background"))]),
+    };
+    let encoded_subagent_spec = serde_json::to_value(&subagent_spec).expect("serialize");
+    assert_eq!(encoded_subagent_spec["role"], json!("writer"));
+    assert_eq!(encoded_subagent_spec["thinking_level"], json!("high"));
+    assert_roundtrip(subagent_spec.clone());
+
+    let subagent_spec_without_role_and_thinking = SubagentSpec {
+        role: None,
+        thinking_level: None,
+        ..subagent_spec
+    };
+    let encoded_subagent_spec_without_role_and_thinking =
+        serde_json::to_value(&subagent_spec_without_role_and_thinking).expect("serialize");
+    assert!(encoded_subagent_spec_without_role_and_thinking
+        .get("role")
+        .is_none());
+    assert!(encoded_subagent_spec_without_role_and_thinking
+        .get("thinking_level")
+        .is_none());
+    let decoded_subagent_spec: SubagentSpec =
+        serde_json::from_value(encoded_subagent_spec_without_role_and_thinking)
+            .expect("deserialize spec without role or thinking level");
+    assert_eq!(decoded_subagent_spec, subagent_spec_without_role_and_thinking);
+
+    assert_roundtrip(SubagentRoleInfo {
+        name: "writer".to_string(),
+        description: "Produces concise documentation".to_string(),
     });
 
     assert_roundtrip(SubagentResult {

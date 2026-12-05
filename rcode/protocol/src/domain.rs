@@ -421,6 +421,9 @@ pub struct AgentContextState {
     pub context_mode: ContextMode,
     /// Optional narrowed allowlist of tool names; `None` inherits parent's effective allowlist.
     pub allowed_tools: Option<Vec<String>>,
+    /// Optional subagent role name (`None` for root agent or non-role custom subagents).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
 }
 
 /// Live state of one in-flight turn (`CTR-API-03` key `turn.state`).

@@ -7,15 +7,17 @@ use common::{
     as_executor, as_provider, as_store, config_document, subagent_spec, within, FakeExecutor,
     FakeProvider, Gate, Harness, MemoryStore, Respond,
 };
-use rcode_agent_runtime::AgentRuntimeConfig;
+use rcode_agent_runtime::{AgentRuntimeConfig, SubagentRoleConfig};
 use rcode_core::{
     BoxFuture, ConfigReloadStatus, CoreError, CoreResult, HookOutcome, Scope,
 };
 use rcode_protocol::{
-    hooks, keys, topics, ArtifactEntry, ContextMode, LlmRequest, LlmResponse, Role, SessionStore,
-    SubagentResult, SubagentResultHookPayload, SubagentSpawnHookPayload, SubagentSpawner,
-    ToolCallRequest, ToolCallResult, TurnCompletionStatus, TurnId, WorkspacePolicy,
+    hooks, keys, topics, ArtifactEntry, ContextMode, LlmRequest, LlmResponse, Role,
+    SessionStore, SubagentResult, SubagentResultHookPayload,
+    SubagentSpawnHookPayload, SubagentSpawner, ThinkingLevel, ToolCallRequest, ToolCallResult,
+    TurnCompletionStatus, TurnId, WorkspacePolicy,
 };
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -87,6 +89,37 @@ fn delegate_executor(
                 spec.allowed_tools = allowed_tools;
                 let outcome = spawner.run_subagent(&scope, None, spec).await;
                 outcomes.lock().unwrap().push(outcome);
+                Ok(common::ok_results(&calls))
+            })
+        },
+    ))
+}
+
+fn role_delegate_executor(
+    outcomes: SpawnOutcomes,
+    task: &'static str,
+    role: &'static str,
+    mode: ContextMode,
+    allowed_tools: Option<Vec<String>>,
+) -> Arc<FakeExecutor> {
+    FakeExecutor::new(Arc::new(
+        move |scope: Scope,
+              _batch_id: String,
+              calls: Vec<ToolCallRequest>|
+              -> BoxFuture<'static, CoreResult<Vec<ToolCallResult>>> {
+            let outcomes = Arc::clone(&outcomes);
+            let allowed_tools = allowed_tools.clone();
+            Box::pin(async move {
+                if calls.iter().any(|call| call.name == "delegate") {
+                    let spawner = scope
+                        .require_service::<dyn SubagentSpawner>()
+                        .expect("subagent spawner service");
+                    let mut spec = subagent_spec(task, mode);
+                    spec.role = Some(role.to_string());
+                    spec.allowed_tools = allowed_tools;
+                    let outcome = spawner.run_subagent(&scope, None, spec).await;
+                    outcomes.lock().unwrap().push(outcome);
+                }
                 Ok(common::ok_results(&calls))
             })
         },
@@ -1886,6 +1919,442 @@ async fn before_subagent_spawn_hook_can_deny_the_run() {
             CoreError::Config(message) => assert!(message.contains("policy disabled")),
             other => panic!("unexpected error: {other:?}"),
         }
+        harness.stop().await;
+    })
+    .await;
+}
+
+/// Spec: AGT-ACC-16
+#[tokio::test]
+async fn default_task_role_inherits_session_models_and_fallbacks() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "config-primary".to_string(),
+            default_model: "default-model".to_string(),
+            fallback_models: vec!["config-fallback/config-model".to_string()],
+            max_retries: 0,
+            ..AgentRuntimeConfig::default()
+        };
+        let primary_responder: Respond = Arc::new(
+            |_scope: Scope, request: LlmRequest, _index: usize| -> BoxFuture<
+                'static,
+                CoreResult<LlmResponse>,
+            > {
+                if last_user_content(&request) == "sub task" {
+                    Box::pin(async move {
+                        Err(CoreError::External {
+                            extension: "subagent-role-tests".to_string(),
+                            message: "session primary failed before streaming".to_string(),
+                        })
+                    })
+                } else if last_is_tool_result(&request) {
+                    Box::pin(async move { Ok(common::text_response("parent done")) })
+                } else {
+                    Box::pin(async move {
+                        Ok(common::tool_response(
+                            "delegating",
+                            vec![common::tool_call("delegate-1", "delegate", &[])],
+                        ))
+                    })
+                }
+            },
+        );
+        let fallback_responder: Respond = Arc::new(
+            |_scope: Scope, _request: LlmRequest, _index: usize| -> BoxFuture<
+                'static,
+                CoreResult<LlmResponse>,
+            > { Box::pin(async move { Ok(common::text_response("subagent done")) }) },
+        );
+        let primary = FakeProvider::new("session-primary", primary_responder);
+        let fallback = FakeProvider::new("session-fallback", fallback_responder);
+        let outcomes: SpawnOutcomes = Arc::new(Mutex::new(Vec::new()));
+        let executor = role_delegate_executor(
+            Arc::clone(&outcomes),
+            "sub task",
+            "task",
+            ContextMode::Isolated,
+            None,
+        );
+        let primary_for_setup = Arc::clone(&primary);
+        let fallback_for_setup = Arc::clone(&fallback);
+        let executor_for_setup = Arc::clone(&executor);
+        let harness = Harness::start(&config, move |root, providers, _tools| {
+            providers
+                .register(as_provider(primary_for_setup))
+                .expect("register session primary provider");
+            providers
+                .register(as_provider(fallback_for_setup))
+                .expect("register session fallback provider");
+            root.register_service::<dyn rcode_protocol::ToolExecutor>(as_executor(
+                executor_for_setup,
+            ))
+            .expect("tool executor service");
+        })
+        .await;
+
+        let roles = harness.spawner.available_roles();
+        assert_eq!(roles.len(), 1);
+        assert_eq!(roles[0].name, "task");
+        assert_eq!(
+            roles[0].description,
+            "General-purpose subagent matching the main agent's model and settings"
+        );
+
+        let mut metadata = BTreeMap::new();
+        metadata.insert("model".to_string(), "session-primary/session-model:high".to_string());
+        metadata.insert(
+            "model_fallbacks".to_string(),
+            "session-fallback/session-backup:low".to_string(),
+        );
+        let session = harness
+            .controller
+            .create_session(None, Vec::new(), metadata)
+            .await
+            .expect("create session with model metadata");
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        harness
+            .submit(&session.session_id, "task-role", "parent task")
+            .await;
+        let completion =
+            Harness::next_completion(&mut completed, &TurnId::new("task-role")).await;
+        assert_eq!(completion.status, TurnCompletionStatus::Completed);
+
+        let primary_request = primary.request(1);
+        assert_eq!(primary_request.provider, "session-primary");
+        assert_eq!(primary_request.model, "session-model");
+        assert_eq!(primary_request.thinking_level, Some(ThinkingLevel::High));
+        let fallback_request = fallback.request(0);
+        assert_eq!(fallback_request.provider, "session-fallback");
+        assert_eq!(fallback_request.model, "session-backup");
+        assert_eq!(fallback_request.thinking_level, Some(ThinkingLevel::Low));
+        assert_eq!(last_user_content(&fallback_request), "sub task");
+
+        let child_context = fallback
+            .scope(0)
+            .get_inherited(&keys::AGENT_CONTEXT)
+            .expect("child context lookup")
+            .expect("child agent context");
+        assert_eq!(child_context.role.as_deref(), Some("task"));
+        let outcomes = outcomes.lock().unwrap();
+        assert_eq!(outcomes.len(), 1);
+        assert_eq!(
+            outcomes[0]
+                .as_ref()
+                .expect("default task role spawn")
+                .status,
+            TurnCompletionStatus::Completed
+        );
+        drop(outcomes);
+        harness.stop().await;
+    })
+    .await;
+}
+
+/// Spec: AGT-ACC-16
+#[tokio::test]
+async fn unknown_role_is_rejected_when_default_roles_are_enabled() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "parent".to_string(),
+            max_retries: 0,
+            ..AgentRuntimeConfig::default()
+        };
+        let responder: Respond = Arc::new(
+            |_scope: Scope, request: LlmRequest, _index: usize| -> BoxFuture<
+                'static,
+                CoreResult<LlmResponse>,
+            > {
+                if last_is_tool_result(&request) {
+                    Box::pin(async move { Ok(common::text_response("parent done")) })
+                } else {
+                    Box::pin(async move {
+                        Ok(common::tool_response(
+                            "delegating",
+                            vec![common::tool_call("delegate-1", "delegate", &[])],
+                        ))
+                    })
+                }
+            },
+        );
+        let provider = FakeProvider::new("parent", responder);
+        let outcomes: SpawnOutcomes = Arc::new(Mutex::new(Vec::new()));
+        let executor = role_delegate_executor(
+            Arc::clone(&outcomes),
+            "sub task",
+            "unknown",
+            ContextMode::Isolated,
+            None,
+        );
+        let provider_for_setup = Arc::clone(&provider);
+        let executor_for_setup = Arc::clone(&executor);
+        let harness = Harness::start(&config, move |root, providers, _tools| {
+            providers
+                .register(as_provider(provider_for_setup))
+                .expect("register parent provider");
+            root.register_service::<dyn rcode_protocol::ToolExecutor>(as_executor(
+                executor_for_setup,
+            ))
+            .expect("tool executor service");
+        })
+        .await;
+        let session = harness.create_session().await;
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        harness
+            .submit(&session.session_id, "unknown-role", "parent task")
+            .await;
+        let completion =
+            Harness::next_completion(&mut completed, &TurnId::new("unknown-role")).await;
+        assert_eq!(completion.status, TurnCompletionStatus::Completed);
+        assert_eq!(provider.call_count(), 2, "unknown role must not start a child turn");
+
+        let outcomes = outcomes.lock().unwrap();
+        assert_eq!(outcomes.len(), 1);
+        match outcomes[0].as_ref().expect_err("unknown role must be rejected") {
+            CoreError::Config(message) => assert!(message.contains("unknown")),
+            other => panic!("unexpected error: {other:?}"),
+        }
+        drop(outcomes);
+        harness.stop().await;
+    })
+    .await;
+}
+
+/// Spec: AGT-ACC-16
+#[tokio::test]
+async fn configured_roles_exclude_and_reject_the_implicit_task_role() {
+    within(async {
+        let mut roles = BTreeMap::new();
+        roles.insert(
+            "reviewer".to_string(),
+            SubagentRoleConfig {
+                description: "Reviews code changes".to_string(),
+                ..SubagentRoleConfig::default()
+            },
+        );
+        let config = AgentRuntimeConfig {
+            default_provider: "parent".to_string(),
+            subagent_roles: roles,
+            max_retries: 0,
+            ..AgentRuntimeConfig::default()
+        };
+        let responder: Respond = Arc::new(
+            |_scope: Scope, request: LlmRequest, _index: usize| -> BoxFuture<
+                'static,
+                CoreResult<LlmResponse>,
+            > {
+                if last_is_tool_result(&request) {
+                    Box::pin(async move { Ok(common::text_response("parent done")) })
+                } else {
+                    Box::pin(async move {
+                        Ok(common::tool_response(
+                            "delegating",
+                            vec![common::tool_call("delegate-1", "delegate", &[])],
+                        ))
+                    })
+                }
+            },
+        );
+        let provider = FakeProvider::new("parent", responder);
+        let outcomes: SpawnOutcomes = Arc::new(Mutex::new(Vec::new()));
+        let executor = role_delegate_executor(
+            Arc::clone(&outcomes),
+            "sub task",
+            "task",
+            ContextMode::Isolated,
+            None,
+        );
+        let provider_for_setup = Arc::clone(&provider);
+        let executor_for_setup = Arc::clone(&executor);
+        let harness = Harness::start(&config, move |root, providers, _tools| {
+            providers
+                .register(as_provider(provider_for_setup))
+                .expect("register parent provider");
+            root.register_service::<dyn rcode_protocol::ToolExecutor>(as_executor(
+                executor_for_setup,
+            ))
+            .expect("tool executor service");
+        })
+        .await;
+        let available = harness.spawner.available_roles();
+        assert_eq!(available.len(), 1);
+        assert_eq!(available[0].name, "reviewer");
+        assert_eq!(available[0].description, "Reviews code changes");
+
+        let session = harness.create_session().await;
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        harness
+            .submit(&session.session_id, "task-role", "parent task")
+            .await;
+        let completion =
+            Harness::next_completion(&mut completed, &TurnId::new("task-role")).await;
+        assert_eq!(completion.status, TurnCompletionStatus::Completed);
+        assert_eq!(provider.call_count(), 2, "undefined task role must not start a child turn");
+
+        let outcomes = outcomes.lock().unwrap();
+        assert_eq!(outcomes.len(), 1);
+        match outcomes[0].as_ref().expect_err("undefined task role must be rejected") {
+            CoreError::Config(message) => assert!(message.contains("task")),
+            other => panic!("unexpected error: {other:?}"),
+        }
+        drop(outcomes);
+        harness.stop().await;
+    })
+    .await;
+}
+
+/// Spec: AGT-ACC-16
+#[tokio::test]
+async fn configured_role_applies_routing_limits_prompt_and_tool_narrowing() {
+    within(async {
+        let mut roles = BTreeMap::new();
+        roles.insert(
+            "reviewer".to_string(),
+            SubagentRoleConfig {
+                description: "Reviews code changes".to_string(),
+                model: Some("role-primary/role-model:medium".to_string()),
+                fallback_models: vec!["role-fallback/role-backup:low".to_string()],
+                system_prompt: Some("Review changes carefully".to_string()),
+                allowed_tools: Some(vec!["read".to_string(), "write".to_string()]),
+                max_iterations: Some(1),
+                temperature: Some(0.75),
+                max_tokens: Some(321),
+            },
+        );
+        let config = AgentRuntimeConfig {
+            default_provider: "parent".to_string(),
+            default_model: "parent-model".to_string(),
+            fallback_models: vec!["config-fallback/config-backup".to_string()],
+            temperature: Some(0.25),
+            max_tokens: Some(999),
+            max_tool_iterations: 4,
+            max_retries: 0,
+            subagent_roles: roles,
+            ..AgentRuntimeConfig::default()
+        };
+        let parent_responder: Respond = Arc::new(
+            |_scope: Scope, request: LlmRequest, _index: usize| -> BoxFuture<
+                'static,
+                CoreResult<LlmResponse>,
+            > {
+                if last_is_tool_result(&request) {
+                    Box::pin(async move { Ok(common::text_response("parent done")) })
+                } else {
+                    Box::pin(async move {
+                        Ok(common::tool_response(
+                            "delegating",
+                            vec![common::tool_call("delegate-1", "delegate", &[])],
+                        ))
+                    })
+                }
+            },
+        );
+        let primary_responder: Respond = Arc::new(
+            |_scope: Scope, _request: LlmRequest, _index: usize| -> BoxFuture<
+                'static,
+                CoreResult<LlmResponse>,
+            > {
+                Box::pin(async move {
+                    Err(CoreError::External {
+                        extension: "subagent-role-tests".to_string(),
+                        message: "role primary failed before streaming".to_string(),
+                    })
+                })
+            },
+        );
+        let fallback_responder: Respond = Arc::new(
+            |_scope: Scope, _request: LlmRequest, _index: usize| -> BoxFuture<
+                'static,
+                CoreResult<LlmResponse>,
+            > {
+                Box::pin(async move {
+                    Ok(common::tool_response(
+                        "calling the narrowed tool",
+                        vec![common::tool_call("write-1", "write", &[])],
+                    ))
+                })
+            },
+        );
+        let parent = FakeProvider::new("parent", parent_responder);
+        let primary = FakeProvider::new("role-primary", primary_responder);
+        let fallback = FakeProvider::new("role-fallback", fallback_responder);
+        let outcomes: SpawnOutcomes = Arc::new(Mutex::new(Vec::new()));
+        let executor = role_delegate_executor(
+            Arc::clone(&outcomes),
+            "role task",
+            "reviewer",
+            ContextMode::Isolated,
+            Some(vec!["write".to_string()]),
+        );
+        let parent_for_setup = Arc::clone(&parent);
+        let primary_for_setup = Arc::clone(&primary);
+        let fallback_for_setup = Arc::clone(&fallback);
+        let executor_for_setup = Arc::clone(&executor);
+        let harness = Harness::start(&config, move |root, providers, _tools| {
+            providers
+                .register(as_provider(parent_for_setup))
+                .expect("register parent provider");
+            providers
+                .register(as_provider(primary_for_setup))
+                .expect("register role primary provider");
+            providers
+                .register(as_provider(fallback_for_setup))
+                .expect("register role fallback provider");
+            root.register_service::<dyn rcode_protocol::ToolExecutor>(as_executor(
+                executor_for_setup,
+            ))
+            .expect("tool executor service");
+        })
+        .await;
+        let available = harness.spawner.available_roles();
+        assert_eq!(available.len(), 1);
+        assert_eq!(available[0].name, "reviewer");
+
+        let session = harness.create_session().await;
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        harness
+            .submit(&session.session_id, "configured-role", "parent task")
+            .await;
+        let completion = Harness::next_completion(
+            &mut completed,
+            &TurnId::new("configured-role"),
+        )
+        .await;
+        assert_eq!(completion.status, TurnCompletionStatus::Completed);
+
+        let primary_request = primary.request(0);
+        assert_eq!(primary_request.provider, "role-primary");
+        assert_eq!(primary_request.model, "role-model");
+        assert_eq!(primary_request.thinking_level, Some(ThinkingLevel::Medium));
+        assert_eq!(primary_request.system_prompt.as_deref(), Some("Review changes carefully"));
+        assert_eq!(primary_request.temperature, Some(0.75));
+        assert_eq!(primary_request.max_tokens, Some(321));
+
+        assert_eq!(fallback.call_count(), 1, "role fallback must be tried before streaming");
+        let fallback_request = fallback.request(0);
+        assert_eq!(fallback_request.provider, "role-fallback");
+        assert_eq!(fallback_request.model, "role-backup");
+        assert_eq!(fallback_request.thinking_level, Some(ThinkingLevel::Low));
+        assert_eq!(fallback_request.system_prompt.as_deref(), Some("Review changes carefully"));
+        assert_eq!(fallback_request.temperature, Some(0.75));
+        assert_eq!(fallback_request.max_tokens, Some(321));
+
+        let child_context = fallback
+            .scope(0)
+            .get_inherited(&keys::AGENT_CONTEXT)
+            .expect("child context lookup")
+            .expect("child agent context");
+        assert_eq!(child_context.role.as_deref(), Some("reviewer"));
+        assert_eq!(child_context.allowed_tools, Some(vec!["write".to_string()]));
+        let outcomes = outcomes.lock().unwrap();
+        assert_eq!(outcomes.len(), 1);
+        assert_eq!(
+            outcomes[0]
+                .as_ref()
+                .expect("configured role spawn")
+                .status,
+            TurnCompletionStatus::MaxIterationsReached
+        );
+        drop(outcomes);
         harness.stop().await;
     })
     .await;

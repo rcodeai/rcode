@@ -10,7 +10,7 @@ pub(crate) use command::{
     ExecuteCommandTool, CALL_ID_ARGUMENT, EXECUTE_COMMAND_TOOL_NAME,
 };
 pub(crate) use fs::{ReadFileTool, WriteFileTool};
-pub(crate) use subagent::SpawnSubagentTool;
+pub(crate) use subagent::{SpawnCustomSubagentTool, SpawnSubagentTool};
 
 use crate::policy;
 use rcode_core::CoreResult;

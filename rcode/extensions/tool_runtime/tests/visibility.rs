@@ -27,9 +27,10 @@ use std::sync::{Arc, Mutex};
 use tempfile::TempDir;
 use tokio::sync::{Barrier, Notify};
 
-const BUILTIN_NAMES: [&str; 4] = [
+const BUILTIN_NAMES: [&str; 5] = [
     "execute_command",
     "read_file",
+    "spawn_custom_subagent",
     "spawn_subagent",
     "write_file",
 ];
@@ -118,6 +119,9 @@ async fn init_reserves_names_and_post_init_binds_a_spawner_registered_after_init
     assert!(registry.is_reserved("spawn_subagent"));
     assert!(!registry.is_registered("spawn_subagent"));
     assert!(registry.get("spawn_subagent").is_none());
+    assert!(registry.is_reserved("spawn_custom_subagent"));
+    assert!(!registry.is_registered("spawn_custom_subagent"));
+    assert!(registry.get("spawn_custom_subagent").is_none());
 
     let caller = caller(&root);
     let results = execute(
@@ -140,6 +144,8 @@ async fn init_reserves_names_and_post_init_binds_a_spawner_registered_after_init
     post_init(&extension, &root).await;
     assert!(registry.is_registered("spawn_subagent"));
     assert!(registry.get("spawn_subagent").is_some());
+    assert!(registry.is_registered("spawn_custom_subagent"));
+    assert!(registry.get("spawn_custom_subagent").is_none());
     // A repeated barrier lookup never creates a second callable registration.
     post_init(&extension, &root).await;
     assert_eq!(
@@ -154,7 +160,11 @@ async fn init_reserves_names_and_post_init_binds_a_spawner_registered_after_init
 
     let results = execute(
         &caller,
-        vec![call("after-post-init", "spawn_subagent", json!({ "task": "run" }))],
+        vec![call(
+            "after-post-init",
+            "spawn_subagent",
+            json!({ "role": "general", "task": "run" }),
+        )],
     )
     .await;
     assert!(!results[0].is_error, "{}", results[0].output);
@@ -181,13 +191,16 @@ async fn missing_spawner_stays_reservation_only_across_reloads_and_late_registra
     assert!(registry.get("spawn_subagent").is_none());
     assert_eq!(visible_builtin_definitions(&registry), registered_builtins(&registry));
     assert!(!visible_builtin_definitions(&registry).contains(&"spawn_subagent".to_string()));
+    assert!(registry.is_reserved("spawn_custom_subagent"));
+    assert!(!registry.is_registered("spawn_custom_subagent"));
+    assert!(registry.get("spawn_custom_subagent").is_none());
 
     let mut run = PinnedRun::start(&extension, &root);
 
     // A committed enable reload must not synthesize the bridge.
     run.reload(config_document(section_with(
         &workspace_root,
-        json!({ "enable_builtin_fs": false }),
+        json!({ "enable_builtin_fs": false, "enable_custom_subagent": true }),
     )))
     .await;
     assert!(registry.get("read_file").is_none());
@@ -199,7 +212,7 @@ async fn missing_spawner_stays_reservation_only_across_reloads_and_late_registra
     register_spawner(&root, Arc::new(SpawnerMock::default()));
     run.reload(config_document(section_with(
         &workspace_root,
-        json!({ "enable_builtin_subagent_tool": true }),
+        json!({ "enable_builtin_subagent_tool": true, "enable_custom_subagent": true }),
     )))
     .await;
     assert!(registry.get("read_file").is_some());
@@ -209,6 +222,9 @@ async fn missing_spawner_stays_reservation_only_across_reloads_and_late_registra
     assert!(registry.get("spawn_subagent").is_none());
     assert!(!registered_builtins(&registry).contains(&"spawn_subagent".to_string()));
     assert!(!visible_builtin_definitions(&registry).contains(&"spawn_subagent".to_string()));
+    assert!(registry.is_reserved("spawn_custom_subagent"));
+    assert!(!registry.is_registered("spawn_custom_subagent"));
+    assert!(registry.get("spawn_custom_subagent").is_none());
 
     let caller = caller(&root);
     let results = execute(
@@ -218,6 +234,57 @@ async fn missing_spawner_stays_reservation_only_across_reloads_and_late_registra
     .await;
     assert!(results[0].is_error);
     assert!(results[0].output.contains("unknown tool 'spawn_subagent'"));
+
+    run.stop().await;
+}
+
+/// Spec: TOOL-API-02, TOOL-DEC-04
+#[tokio::test]
+async fn custom_subagent_defaults_hidden_and_hot_toggles_when_spawner_is_bound() {
+    assert!(!rcode_tool_runtime::ToolRuntimeConfig::default().enable_custom_subagent);
+
+    let temp = TempDir::new().expect("temp dir");
+    let workspace_root = workspace(&temp, "workspace");
+    let mut configuration = section(&workspace_root);
+    configuration
+        .as_object_mut()
+        .expect("tool_runtime section object")
+        .remove("enable_custom_subagent")
+        .expect("default custom subagent flag");
+    let root = Scope::new_root(config_document(configuration));
+    register_spawner(&root, Arc::new(SpawnerMock::default()));
+    let extension = init(&root).await;
+    root.config_store()
+        .freeze_startup()
+        .expect("freeze startup configuration");
+    post_init(&extension, &root).await;
+
+    let registry = root
+        .require_service::<ToolRegistry>()
+        .expect("tool registry service");
+    assert!(registry.is_reserved("spawn_custom_subagent"));
+    assert!(registry.is_registered("spawn_custom_subagent"));
+    assert!(registry.get("spawn_custom_subagent").is_none());
+    assert!(!visible_builtin_definitions(&registry)
+        .contains(&"spawn_custom_subagent".to_string()));
+
+    let mut run = PinnedRun::start(&extension, &root);
+    run.reload(config_document(section_with(
+        &workspace_root,
+        json!({ "enable_custom_subagent": true }),
+    )))
+    .await;
+    assert!(registry.get("spawn_custom_subagent").is_some());
+    assert!(visible_builtin_definitions(&registry)
+        .contains(&"spawn_custom_subagent".to_string()));
+
+    run.reload(config_document(section_with(
+        &workspace_root,
+        json!({ "enable_custom_subagent": false }),
+    )))
+    .await;
+    assert!(registry.is_registered("spawn_custom_subagent"));
+    assert!(registry.get("spawn_custom_subagent").is_none());
 
     run.stop().await;
 }
@@ -258,7 +325,12 @@ async fn disabled_builtins_stay_reserved_hidden_and_toggle_without_rebinding() {
     }
 
     let caller = caller(&root);
-    for (id, name) in [("1", "read_file"), ("2", "execute_command"), ("3", "spawn_subagent")] {
+    for (id, name) in [
+        ("1", "read_file"),
+        ("2", "execute_command"),
+        ("3", "spawn_subagent"),
+        ("4", "spawn_custom_subagent"),
+    ] {
         let results = execute(&caller, vec![call(id, name, json!({}) )]).await;
         assert!(results[0].is_error, "{name} must not be callable while hidden");
         assert!(results[0].output.contains(&format!("unknown tool '{name}'")));
@@ -439,7 +511,11 @@ async fn in_flight_spawn_subagent_survives_a_disable_and_narrowing_reload() {
     let batch = tokio::spawn(async move {
         execute(
             &task_caller,
-            vec![call("inflight", "spawn_subagent", json!({ "task": "gated" }))],
+            vec![call(
+                "inflight",
+                "spawn_subagent",
+                json!({ "role": "general", "task": "gated" }),
+            )],
         )
         .await
     });

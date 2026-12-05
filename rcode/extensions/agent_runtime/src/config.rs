@@ -8,9 +8,26 @@ use rcode_core::{
 };
 use serde::{Deserialize, Serialize};
 use rcode_protocol::ModelSpec;
+use std::collections::BTreeMap;
 
 /// Configuration namespace owned by this extension.
 pub const SECTION: &str = "agent_runtime";
+
+/// Configuration for one named subagent role.
+///
+/// Spec: AGT-API-02
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SubagentRoleConfig {
+    pub description: String,
+    pub model: Option<String>,
+    pub fallback_models: Vec<String>,
+    pub system_prompt: Option<String>,
+    pub allowed_tools: Option<Vec<String>>,
+    pub max_iterations: Option<u32>,
+    pub temperature: Option<f32>,
+    pub max_tokens: Option<u32>,
+}
 
 /// Hot-reloadable orchestration policy, read once per turn from the pinned `ConfigSnapshot`.
 ///
@@ -27,6 +44,7 @@ pub struct AgentRuntimeConfig {
     ///
     /// Spec: AGT-API-02, AGT-ACC-15
     pub fallback_models: Vec<String>,
+    pub subagent_roles: BTreeMap<String, SubagentRoleConfig>,
     pub system_prompt: Option<String>,
     pub temperature: Option<f32>,
     pub max_tokens: Option<u32>,
@@ -51,6 +69,7 @@ impl Default for AgentRuntimeConfig {
             default_provider: "openai".to_string(),
             default_model: "gpt-4o-mini".to_string(),
             fallback_models: Vec::new(),
+            subagent_roles: BTreeMap::new(),
             system_prompt: None,
             temperature: None,
             max_tokens: None,
@@ -106,6 +125,43 @@ impl AgentRuntimeConfig {
         }
         for fallback in &self.fallback_models {
             ModelSpec::parse(fallback)?;
+        }
+        for (name, role_cfg) in &self.subagent_roles {
+            if name.is_empty()
+                || !name.bytes().all(|byte| {
+                    byte.is_ascii_lowercase()
+                        || byte.is_ascii_digit()
+                        || matches!(byte, b'_' | b'-')
+                })
+            {
+                return Err(CoreError::Config(format!(
+                    "agent_runtime configuration invalid: subagent role name '{name}' must be non-empty and contain only ASCII lowercase letters, digits, '_' or '-'"
+                )));
+            }
+            if role_cfg.description.trim().is_empty() {
+                return Err(CoreError::Config(format!(
+                    "agent_runtime configuration invalid: subagent role '{name}' description must be non-empty"
+                )));
+            }
+            if let Some(model) = &role_cfg.model {
+                ModelSpec::parse(model).map_err(|error| {
+                    CoreError::Config(format!(
+                        "agent_runtime configuration invalid: subagent role '{name}' has invalid model: {error}"
+                    ))
+                })?;
+            }
+            for fallback in &role_cfg.fallback_models {
+                ModelSpec::parse(fallback).map_err(|error| {
+                    CoreError::Config(format!(
+                        "agent_runtime configuration invalid: subagent role '{name}' has invalid fallback model: {error}"
+                    ))
+                })?;
+            }
+            if role_cfg.max_iterations == Some(0) {
+                return Err(CoreError::Config(format!(
+                    "agent_runtime configuration invalid: subagent role '{name}' max_iterations must be >= 1"
+                )));
+            }
         }
         Ok(())
     }

@@ -318,3 +318,112 @@ async fn fallback_models_validation_accepts_valid_and_rejects_invalid_specs() {
     })
     .await;
 }
+
+/// Spec: AGT-API-02, AGT-ACC-16
+#[tokio::test]
+async fn subagent_role_configuration_is_validated_on_reload() {
+    within(async {
+        let harness = Harness::start(&AgentRuntimeConfig::default(), |_root, _providers, _tools| {})
+            .await;
+        let role_document = |name: &str, role: serde_json::Value| {
+            let mut roles = serde_json::Map::new();
+            roles.insert(name.to_string(), role);
+            let mut document = ConfigDocument::new();
+            document.insert(
+                "agent_runtime".to_string(),
+                serde_json::json!({ "subagent_roles": roles }),
+            );
+            document
+        };
+
+        let valid = role_document(
+            "code-review",
+            serde_json::json!({
+                "description": "Reviews code changes",
+                "model": "openai/gpt-4o:high",
+                "fallback_models": ["anthropic/claude-3-7-sonnet:medium"],
+                "max_iterations": 2,
+            }),
+        );
+        let applied = harness
+            .root
+            .config_store()
+            .propose_reload(&harness.root, valid)
+            .await
+            .expect("valid subagent role configuration must be accepted");
+        assert_eq!(applied.status, ConfigReloadStatus::Applied);
+        let active_version = applied.version;
+        let active = harness
+            .root
+            .config()
+            .section_or_default::<AgentRuntimeConfig>("agent_runtime")
+            .expect("active agent runtime config");
+        assert_eq!(active.subagent_roles.len(), 1);
+        assert_eq!(
+            active.subagent_roles["code-review"].description,
+            "Reviews code changes"
+        );
+
+        let invalid_roles = [
+            (
+                "CodeReview",
+                serde_json::json!({ "description": "Reviews code changes" }),
+                "subagent role name",
+            ),
+            (
+                "",
+                serde_json::json!({ "description": "Reviews code changes" }),
+                "subagent role name",
+            ),
+            (
+                "reviewer",
+                serde_json::json!({ "description": "  " }),
+                "description",
+            ),
+            (
+                "reviewer",
+                serde_json::json!({
+                    "description": "Reviews code changes",
+                    "model": "model-without-provider",
+                }),
+                "model specification",
+            ),
+            (
+                "reviewer",
+                serde_json::json!({
+                    "description": "Reviews code changes",
+                    "fallback_models": ["invalid-fallback"],
+                }),
+                "model specification",
+            ),
+            (
+                "reviewer",
+                serde_json::json!({
+                    "description": "Reviews code changes",
+                    "max_iterations": 0,
+                }),
+                "max_iterations",
+            ),
+        ];
+        for (name, role, expected_reason) in invalid_roles {
+            let error = harness
+                .root
+                .config_store()
+                .propose_reload(&harness.root, role_document(name, role))
+                .await
+                .expect_err("invalid subagent role configuration must be rejected");
+            match error {
+                CoreError::ConfigReloadRejected { reason } => {
+                    assert!(
+                        reason.contains(expected_reason),
+                        "unexpected rejection reason: {reason}"
+                    );
+                }
+                other => panic!("unexpected error: {other:?}"),
+            }
+            assert_eq!(harness.root.config().version(), active_version);
+        }
+        harness.stop().await;
+    })
+    .await;
+}

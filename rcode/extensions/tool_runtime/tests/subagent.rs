@@ -7,8 +7,8 @@ mod common;
 use common::{call, caller, execute, init, section_with, SpawnerMock};
 use rcode_core::{BoxFuture, ConfigDocument, CoreResult, Extension, HookOutcome, Scope, StateKey};
 use rcode_protocol::{
-    hooks, AgentId, SubagentResult, SubagentSpawner, TokenUsage, ToolErrorHookPayload,
-    TurnCompletionStatus,
+    hooks, AgentId, ContextMode, SubagentResult, SubagentRoleInfo, SubagentSpawner, ThinkingLevel,
+    TokenUsage, Tool, ToolErrorHookPayload, TurnCompletionStatus,
 };
 use serde_json::json;
 use std::path::PathBuf;
@@ -39,13 +39,23 @@ fn preset(spawner: &SpawnerMock, status: TurnCompletionStatus, output: impl Into
 async fn setup(
     max_output_bytes: usize,
 ) -> (TempDir, Scope, Arc<SpawnerMock>, Arc<dyn Extension>) {
+    setup_with_custom(max_output_bytes, false).await
+}
+
+async fn setup_with_custom(
+    max_output_bytes: usize,
+    enable_custom_subagent: bool,
+) -> (TempDir, Scope, Arc<SpawnerMock>, Arc<dyn Extension>) {
     let temp = TempDir::new().expect("temp dir");
     let workspace = temp.path().join("workspace");
     std::fs::create_dir(&workspace).expect("workspace dir");
 
     let root = Scope::new_root(common::config_document(section_with(
         &workspace,
-        json!({ "max_output_bytes": max_output_bytes }),
+        json!({
+            "max_output_bytes": max_output_bytes,
+            "enable_custom_subagent": enable_custom_subagent,
+        }),
     )));
     let spawner = Arc::new(SpawnerMock::default());
     let service: Arc<dyn SubagentSpawner> = spawner.clone();
@@ -59,6 +69,194 @@ async fn setup(
     (temp, root, spawner, extension)
 }
 
+/// Spec: TOOL-API-04
+#[tokio::test]
+async fn spawn_subagent_defines_roles_and_rejects_missing_or_custom_arguments() {
+    let (_temp, root, spawner, _extension) = setup(4_096).await;
+    *spawner.roles.lock().expect("spawner roles lock") = vec![
+        SubagentRoleInfo {
+            name: "researcher".to_string(),
+            description: "Investigates questions and gathers evidence".to_string(),
+        },
+        SubagentRoleInfo {
+            name: "writer".to_string(),
+            description: "Writes concise summaries".to_string(),
+        },
+    ];
+
+    let registry = common::registry(&root);
+    let definition = registry
+        .get("spawn_subagent")
+        .expect("visible spawn_subagent")
+        .definition();
+    let role = definition
+        .parameters
+        .iter()
+        .find(|parameter| parameter.name == "role")
+        .expect("role parameter");
+    assert!(role.required);
+    assert!(role.description.contains(
+        "researcher: Investigates questions and gathers evidence"
+    ));
+    assert!(role.description.contains("writer: Writes concise summaries"));
+
+    let schema = definition.raw_json_schema.expect("role JSON Schema");
+    assert_eq!(
+        schema["properties"]["role"]["enum"],
+        json!(["researcher", "writer"])
+    );
+    assert_eq!(schema["required"], json!(["role", "task"]));
+    assert_eq!(schema["additionalProperties"], false);
+    for parameter in ["task", "context_mode", "allowed_tools", "name"] {
+        assert!(schema["properties"].get(parameter).is_some(), "{parameter}");
+    }
+
+    let caller = caller(&root);
+    let missing_role = execute(
+        &caller,
+        vec![call("missing-role", "spawn_subagent", json!({ "task": "delegate" }))],
+    )
+    .await;
+    assert!(missing_role[0].is_error);
+    assert!(missing_role[0].output.contains("role"));
+
+    let unknown_argument = execute(
+        &caller,
+        vec![call(
+            "unknown-argument",
+            "spawn_subagent",
+            json!({ "role": "researcher", "task": "delegate", "unexpected": true }),
+        )],
+    )
+    .await;
+    assert!(unknown_argument[0].is_error);
+    assert!(unknown_argument[0]
+        .output
+        .contains("unknown parameter 'unexpected'"));
+
+    let model_override = execute(
+        &caller,
+        vec![call(
+            "model-override",
+            "spawn_subagent",
+            json!({ "role": "researcher", "task": "delegate", "model": "openai/gpt-4.1" }),
+        )],
+    )
+    .await;
+    assert!(model_override[0].is_error);
+    assert!(model_override[0]
+        .output
+        .contains("unknown parameter 'model'"));
+
+    let result = execute(
+        &caller,
+        vec![call(
+            "role-call",
+            "spawn_subagent",
+            json!({
+                "role": "researcher",
+                "task": "delegate",
+                "context_mode": "forked_snapshot",
+                "allowed_tools": ["read_file"],
+                "name": "research child"
+            }),
+        )],
+    )
+    .await;
+    assert!(!result[0].is_error, "{}", result[0].output);
+    let spec = spawner
+        .last_spec
+        .lock()
+        .expect("last spec lock")
+        .clone()
+        .expect("spawner invoked");
+    assert_eq!(spec.role.as_deref(), Some("researcher"));
+    assert_eq!(spec.context_mode, ContextMode::ForkedSnapshot);
+    assert_eq!(spec.allowed_tools, Some(vec!["read_file".to_string()]));
+    assert_eq!(spec.name.as_deref(), Some("research child"));
+    assert!(spec.provider_override.is_none());
+    assert!(spec.model_override.is_none());
+    assert!(spec.thinking_level.is_none());
+}
+
+/// Spec: TOOL-API-04
+#[tokio::test]
+async fn spawn_custom_subagent_parses_model_and_forwards_overrides() {
+    let (_temp, root, spawner, _extension) = setup_with_custom(4_096, true).await;
+    let caller = caller(&root);
+    caller.set_local(&SUBAGENT_ERRORS, 0usize);
+
+    let result = execute(
+        &caller,
+        vec![call(
+            "custom-subagent",
+            "spawn_custom_subagent",
+            json!({
+                "task": "delegate with a custom model",
+                "context_mode": "shared_workspace",
+                "allowed_tools": ["read_file", "write_file"],
+                "name": "custom child",
+                "model": "openai/gpt-4.1:high",
+                "system_prompt": "Follow the custom prompt.",
+                "max_iterations": 3
+            }),
+        )],
+    )
+    .await;
+    assert!(!result[0].is_error, "{}", result[0].output);
+
+    let spec = spawner
+        .last_spec
+        .lock()
+        .expect("last spec lock")
+        .clone()
+        .expect("spawner invoked");
+    assert_eq!(spec.name.as_deref(), Some("custom child"));
+    assert_eq!(spec.task, "delegate with a custom model");
+    assert_eq!(spec.context_mode, ContextMode::SharedWorkspace);
+    assert_eq!(spec.role, None);
+    assert_eq!(
+        spec.system_prompt_override.as_deref(),
+        Some("Follow the custom prompt.")
+    );
+    assert_eq!(spec.provider_override.as_deref(), Some("openai"));
+    assert_eq!(spec.model_override.as_deref(), Some("gpt-4.1"));
+    assert_eq!(spec.thinking_level, Some(ThinkingLevel::High));
+    assert_eq!(
+        spec.allowed_tools,
+        Some(vec!["read_file".to_string(), "write_file".to_string()])
+    );
+    assert_eq!(spec.max_iterations, Some(3));
+
+    let invalid_model = execute(
+        &caller,
+        vec![call(
+            "invalid-model",
+            "spawn_custom_subagent",
+            json!({ "task": "invalid model", "model": "not-a-model" }),
+        )],
+    )
+    .await;
+    assert!(invalid_model[0].is_error);
+    assert!(invalid_model[0]
+        .output
+        .contains("invalid model specification"));
+
+    let invalid_max_iterations = execute(
+        &caller,
+        vec![call(
+            "invalid-max-iterations",
+            "spawn_custom_subagent",
+            json!({ "task": "invalid iterations", "max_iterations": 0 }),
+        )],
+    )
+    .await;
+    assert!(invalid_max_iterations[0].is_error);
+    assert!(invalid_max_iterations[0]
+        .output
+        .contains("greater than or equal to 1"));
+}
+
 #[tokio::test]
 async fn spawn_subagent_forwards_the_captured_policy_snapshot() {
     let (_temp, root, spawner, _extension) = setup(4_096).await;
@@ -67,7 +265,11 @@ async fn spawn_subagent_forwards_the_captured_policy_snapshot() {
 
     let results = execute(
         &caller,
-        vec![call("1", "spawn_subagent", json!({ "task": "delegate" }))],
+        vec![call(
+            "1",
+            "spawn_subagent",
+            json!({ "role": "general", "task": "delegate" }),
+        )],
     )
     .await;
     assert!(!results[0].is_error, "{}", results[0].output);
@@ -106,7 +308,10 @@ async fn default_dot_root_config_forwards_the_captured_policy_snapshot() {
         vec![call(
             "1",
             "spawn_subagent",
-            json!({ "task": "delegate default dot root" }),
+            json!({
+                "role": "general",
+                "task": "delegate default dot root"
+            }),
         )],
     )
     .await;
@@ -146,7 +351,7 @@ async fn subagent_statuses_map_to_success_or_error_and_preserve_the_status() {
             vec![call(
                 &call_id,
                 "spawn_subagent",
-                json!({ "task": "inspect the workspace" }),
+                json!({ "role": "general", "task": "inspect the workspace" }),
             )],
         )
         .await;
@@ -191,7 +396,11 @@ async fn oversized_subagent_output_is_truncated_for_success_and_error() {
     preset(&spawner, TurnCompletionStatus::Completed, "y".repeat(1_000));
     let results = execute(
         &caller,
-        vec![call("1", "spawn_subagent", json!({ "task": "large success" }))],
+        vec![call(
+            "1",
+            "spawn_subagent",
+            json!({ "role": "general", "task": "large success" }),
+        )],
     )
     .await;
     let result = &results[0];
@@ -214,7 +423,11 @@ async fn oversized_subagent_output_is_truncated_for_success_and_error() {
     preset(&spawner, TurnCompletionStatus::Failed, "z".repeat(1_000));
     let results = execute(
         &caller,
-        vec![call("2", "spawn_subagent", json!({ "task": "large failure" }))],
+        vec![call(
+            "2",
+            "spawn_subagent",
+            json!({ "role": "general", "task": "large failure" }),
+        )],
     )
     .await;
     let result = &results[0];

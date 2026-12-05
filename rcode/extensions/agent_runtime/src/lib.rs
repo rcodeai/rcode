@@ -8,7 +8,7 @@ mod turn;
 mod util;
 
 pub use checkpoint::AGENT_RUNTIME_CHECKPOINT_SCHEMA_VERSION;
-pub use config::AgentRuntimeConfig;
+pub use config::{AgentRuntimeConfig, SubagentRoleConfig};
 
 use crate::checkpoint::AgentRuntimeParticipant;
 use crate::runtime::{
@@ -771,11 +771,13 @@ mod tests {
                     None,
                     SubagentSpec {
                         name: None,
+                        role: None,
                         task: "child task".to_string(),
                         context_mode: ContextMode::Isolated,
                         system_prompt_override: None,
                         provider_override: None,
                         model_override: None,
+                        thinking_level: None,
                         allowed_tools: None,
                         max_iterations: None,
                         timeout_ms: None,

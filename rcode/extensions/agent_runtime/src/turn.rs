@@ -330,6 +330,8 @@ impl RuntimeCore {
             candidates,
             config.system_prompt.clone(),
             config.max_tool_iterations,
+            config.temperature,
+            config.max_tokens,
             lease,
         )
         .await
@@ -345,10 +347,11 @@ impl RuntimeCore {
         config: &AgentRuntimeConfig,
         turn_id: &TurnId,
         task: &str,
-        system_prompt: Option<String>,
-        provider: String,
-        model: String,
+        candidates: Vec<ModelSpec>,
         max_iterations: u32,
+        temperature: Option<f32>,
+        max_tokens: Option<u32>,
+        system_prompt: Option<String>,
         lease: &Arc<dyn SessionLease>,
     ) -> TurnOutcome {
         let task_message = DialogMessage::user(task.to_string(), now_ms());
@@ -361,13 +364,11 @@ impl RuntimeCore {
             agent,
             config,
             turn_id,
-            vec![ModelSpec {
-                provider,
-                model,
-                thinking_level: None,
-            }],
+            candidates,
             system_prompt,
             max_iterations,
+            temperature,
+            max_tokens,
             lease,
         )
         .await
@@ -384,6 +385,8 @@ impl RuntimeCore {
         candidates: Vec<ModelSpec>,
         system_prompt: Option<String>,
         max_iterations: u32,
+        temperature: Option<f32>,
+        max_tokens: Option<u32>,
         lease: &Arc<dyn SessionLease>,
     ) -> TurnOutcome {
         let Some(initial_candidate) = candidates.first() else {
@@ -490,8 +493,8 @@ impl RuntimeCore {
                     system_prompt: system_prompt.clone(),
                     messages,
                     tools,
-                    temperature: config.temperature,
-                    max_tokens: config.max_tokens,
+                    temperature,
+                    max_tokens,
                     timeout_ms: Some(config.request_timeout_ms),
                     max_retries: Some(config.max_retries),
                     thinking_level: candidate.thinking_level.clone(),

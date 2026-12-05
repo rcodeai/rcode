@@ -27,6 +27,8 @@ pub struct ToolRuntimeConfig {
     pub enable_builtin_fs: bool,
     pub enable_builtin_command: bool,
     pub enable_builtin_subagent_tool: bool,
+    #[serde(default)]
+    pub enable_custom_subagent: bool,
 }
 
 impl Default for ToolRuntimeConfig {
@@ -46,6 +48,7 @@ impl Default for ToolRuntimeConfig {
             enable_builtin_fs: true,
             enable_builtin_command: true,
             enable_builtin_subagent_tool: true,
+            enable_custom_subagent: false,
         }
     }
 }

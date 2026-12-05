@@ -875,6 +875,7 @@ impl RuntimeCore {
                 parent_agent_id: None,
                 depth: 0,
                 context_mode: ContextMode::Isolated,
+                role: None,
                 allowed_tools: None,
             },
         );

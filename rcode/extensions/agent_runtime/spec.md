@@ -68,11 +68,30 @@ pub struct AgentRuntimeConfig {
     /// Reloadable, but creation-time only: existing mailboxes keep their capacity; new agent
     /// contexts use the effective value (`AGT-API-06`).
     pub mailbox_capacity: usize,
+    /// Named subagent roles (`[agent_runtime.subagent_roles.<name>]`).
+    /// When empty, `SubagentSpawner::available_roles()` synthesizes a single `task` role matching
+    /// the main agent's active model/settings; when non-empty, `task` is not synthesized.
+    pub subagent_roles: std::collections::BTreeMap<String, SubagentRoleConfig>,
 }
 ```
 
+/// Per-role subagent configuration (`AGT-API-02`, `AGT-API-05`).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SubagentRoleConfig {
+    pub description: String,
+    pub model: Option<String>,
+    pub fallback_models: Vec<String>,
+    pub system_prompt: Option<String>,
+    pub allowed_tools: Option<Vec<String>>,
+    pub max_iterations: Option<u32>,
+    pub temperature: Option<f32>,
+    pub max_tokens: Option<u32>,
+}
+
 Validation rules enforced in `HOOK_CONFIG_VALIDATE`:
 - `max_tool_iterations >= 1`, `max_concurrent_sessions >= 1`, `max_concurrent_subagents >= 1`, `request_timeout_ms >= 100`, `tool_batch_timeout_ms >= 100`, `mailbox_capacity >= 1`.
+- For each `(name, role)` in `subagent_roles`: `name` is non-empty ASCII `[a-z0-9_-]+`, `role.description.trim()` is non-empty, `role.model` (when `Some`) and every entry in `role.fallback_models` pass `ModelSpec::parse`, and `role.max_iterations` (when `Some(n)`) satisfies `n >= 1`.
 - Rejected reloads return `Err(CoreError::ConfigReloadRejected { .. })`, keeping the active snapshot intact.
 
 Defaults (`AGT-API-02`): `AgentRuntimeConfig` uses `#[serde(default, deny_unknown_fields)]`, so both an absent `"agent_runtime"` section and a partial `"agent_runtime"` table fill omitted fields from `AgentRuntimeConfig::default()`: `default_provider = "openai"`, `default_model = "gpt-4o-mini"`, `system_prompt = None`, `temperature = None`, `max_tokens = None`, `request_timeout_ms = 120000`, `max_retries = 2`, `stream_responses = true`, `max_tool_iterations = 8`, `max_concurrent_sessions = 8`, `max_subagent_depth = 3`, `max_concurrent_subagents = 4`, `tool_batch_timeout_ms = 120000`, `auto_create_session = false`, and `mailbox_capacity = 32`.
@@ -119,6 +138,7 @@ For each turn inside a `Turn Scope` (`agent_scope.fork_pinned()`), the turn acqu
 - **Monotonic Permission Narrowing**: Effective child `allowed_tools` MUST be the intersection of parent's effective tools and `spec.allowed_tools`; requesting a tool outside parent's allowlist is rejected with `CoreError::Config`.
 - **Captured Workspace Policy (Optional)**: `run_subagent` and `run_subagents_parallel` accept `captured_policy: Option<&WorkspacePolicy>` — the caller's captured parent policy snapshot. When `Some`, the child policy MUST be derived from that supplied snapshot through the existing monotonic `WorkspacePolicy::narrow` (`PROTO-INV-02`), which can only narrow, and that derived policy is what the child turn and its tool calls capture; the snapshot is frozen, so a live reload during the spawn does not affect it. When `None`, no explicit snapshot was supplied and the existing fallback is preserved: if `parent_scope` carries an inherited `keys::WORKSPACE_POLICY`, the child policy is derived from that inherited value by the same monotonic narrowing; if `parent_scope` carries none, the child has no workspace policy. `None` never invents a policy, never reads one from an unrelated source, and never widens. `SubagentSpec` carries no policy field. In both cases `parent_scope` remains the source for cancellation, agent/turn context, services, mailbox, the propagated session lease, and — on the fallback path — the live effective policy itself; the snapshot is an additional narrowing input, never a replacement for the caller's `Scope` (`PROTO-INV-02`, `PROTO-API-06`).
 - **Completion & Events**: Emits `topics::AGENT_SUBAGENT_SPAWNED` on start, runs the same homogeneous `AgentLoop`, invokes `hooks::AGENT_AFTER_SUBAGENT_COMPLETE`, emits `topics::AGENT_SUBAGENT_COMPLETED`, and returns `SubagentResult`.
+- **Role-Based Subagent Routing (`AGT-API-05`)**: `SubagentSpawner::available_roles()` returns a synthesized `task` role when `subagent_roles` is empty, or the configured `subagent_roles` (without `task`) when non-empty. When `spec.role` is `Some(role_name)`, `spawn_subagent` validates it against the active role set (rejecting unknown roles with `CoreError::Config`), resolves `task` from the parent session's `/model` overrides (falling back to `[agent_runtime]` defaults), resolves configured roles with precedence `spec` override > `role` > `config`, applies monotonic `allowed_tools` intersection (`parent ∩ role ∩ spec`), sets `AgentContextState.role`, and routes subagent turns through pre-stream fallback candidates.
 
 ### `AGT-API-06`: Mailbox Capacity Creation-Time Semantics
 
@@ -273,6 +293,9 @@ struct AgentMessagesV1 {
   - A new session omits `model` / `model_fallbacks` from `SessionMeta.metadata` by default and dynamically follows `AgentRuntimeConfig.{default_provider, default_model, fallback_models}` across hot reloads.
   - Calling `SessionController::update_session_metadata` validates `provider/model[:thinking_level]` strings (rejecting invalid syntax), updates the store, live `SessionHandle`, and `keys::SESSION_META`, emits `topics::SESSION_METADATA_UPDATED`, and takes effect on the next turn without mutating an in-flight turn. Clearing `model` / `model_fallbacks` reverts the session to config defaults.
   - When the primary candidate fails before any stream delta is emitted (e.g., unregistered provider or HTTP error on `stream`/`complete`), `agent_runtime` falls back in order to the next candidate; once a stream delta is emitted, a mid-stream error fails the turn without switching models.
+- **`AGT-ACC-16`**: Subagent role configuration & routing:
+  - When `subagent_roles` is empty, `available_roles()` returns only `task`, `role = Some("task")` inherits the parent session's `/model` and `model_fallbacks` (or config defaults), and unknown roles fail with `CoreError::Config`.
+  - When `subagent_roles` is non-empty, `task` is omitted and rejected; configured roles apply their `model` (including `thinking_level`), `fallback_models`, `system_prompt`, `max_iterations`, `temperature`, `max_tokens`, and monotonically narrowed `allowed_tools`.
 ## Decisions
 
 | ID | Choice | Rejected Alternatives | Rationale |

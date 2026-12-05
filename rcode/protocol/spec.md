@@ -182,6 +182,9 @@ pub struct AgentContextState {
     pub context_mode: ContextMode,
     /// Optional narrowed allowlist of tool names; `None` inherits parent's effective allowlist.
     pub allowed_tools: Option<Vec<String>>,
+    /// Optional subagent role name (`None` for root agent or non-role custom subagents).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -896,15 +899,24 @@ pub struct SubagentSpec {
     pub name: Option<String>,
     pub task: String,
     pub context_mode: ContextMode,
+    pub role: Option<String>,
     pub system_prompt_override: Option<String>,
     pub provider_override: Option<String>,
     pub model_override: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_level: Option<ThinkingLevel>,
     /// Optional narrowed allowlist; MUST be a subset of parent's effective tools.
     pub allowed_tools: Option<Vec<String>>,
     pub max_iterations: Option<u32>,
     pub timeout_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
     pub extra: serde_json::Map<String, Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubagentRoleInfo {
+    pub name: String,
+    pub description: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -945,6 +957,10 @@ pub trait SubagentSpawner: Send + Sync {
         captured_policy: Option<&WorkspacePolicy>,
         specs: Vec<SubagentSpec>,
     ) -> rcode_core::CoreResult<Vec<SubagentResult>>;
+    /// Returns the currently available subagent roles and their descriptions.
+    fn available_roles(&self) -> Vec<SubagentRoleInfo> {
+        Vec::new()
+    }
 }
 ```
 

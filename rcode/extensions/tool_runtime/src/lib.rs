@@ -31,7 +31,7 @@ use rcode_protocol::{
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-/// Registry-lifetime ownership handles and bindings for the four built-in tool names.
+/// Registry-lifetime ownership handles and bindings for the five built-in tool names.
 ///
 /// Spec: TOOL-API-01, TOOL-API-04, TOOL-DEC-04
 struct BuiltinBindings {
@@ -40,22 +40,23 @@ struct BuiltinBindings {
     write_file: ToolReservation,
     execute_command: ToolReservation,
     spawn_subagent: ToolReservation,
-    /// Set once the `post_init` spawner lookup succeeded and the bridge was registered.
+    spawn_custom_subagent: ToolReservation,
+    /// Set once `post_init` found the spawner service and registered both subagent bridges.
     spawner_bound: bool,
 }
 
 impl BuiltinBindings {
     /// Complete desired visibility of every bound built-in, in one batch ready for commit.
     ///
-    /// `spawn_subagent` participates only when its bridge was actually bound at `post_init`;
-    /// a reservation-only name must never enter a visibility transaction.
+    /// Both subagent bridges participate only when a spawner was actually bound at `post_init`;
+    /// reservation-only names must never enter a visibility transaction.
     ///
     /// Spec: TOOL-API-01, TOOL-ACC-06
     fn visibility_updates(
         &self,
         configuration: &ToolRuntimeConfig,
     ) -> Vec<(&ToolReservation, ToolVisibility)> {
-        let mut updates = Vec::with_capacity(4);
+        let mut updates = Vec::with_capacity(5);
         updates.push((&self.read_file, visibility(configuration.enable_builtin_fs)));
         updates.push((&self.write_file, visibility(configuration.enable_builtin_fs)));
         updates.push((
@@ -66,6 +67,10 @@ impl BuiltinBindings {
             updates.push((
                 &self.spawn_subagent,
                 visibility(configuration.enable_builtin_subagent_tool),
+            ));
+            updates.push((
+                &self.spawn_custom_subagent,
+                visibility(configuration.enable_custom_subagent),
             ));
         }
         updates
@@ -151,6 +156,7 @@ impl Extension for ToolRuntimeExtension {
         let write_file = registry.reserve("write_file")?;
         let execute_command = registry.reserve(tools::EXECUTE_COMMAND_TOOL_NAME)?;
         let spawn_subagent = registry.reserve("spawn_subagent")?;
+        let spawn_custom_subagent = registry.reserve("spawn_custom_subagent")?;
 
         // Bind the fs/command implementations once; a disabled tool stays callable-registered
         // but hidden so a later enable only reveals the existing implementation.
@@ -179,6 +185,7 @@ impl Extension for ToolRuntimeExtension {
             write_file,
             execute_command,
             spawn_subagent,
+            spawn_custom_subagent,
             spawner_bound: false,
         });
 
@@ -191,14 +198,13 @@ impl Extension for ToolRuntimeExtension {
         Ok(())
     }
 
-    /// Binds the optional `spawn_subagent` bridge once the spawner service is visible at the
-    /// post-init barrier. A missing spawner leaves the name reservation-only and is not an error.
-    ///
+    /// Binds both subagent bridges once the spawner service is visible at the post-init barrier.
+    /// A missing spawner leaves both names reservation-only and is not an error.
     /// Spec: TOOL-API-01, TOOL-API-04, TOOL-DEC-03, TOOL-DEC-04
     async fn post_init(&self, scope: &Scope) -> CoreResult<()> {
-        if scope.service::<dyn SubagentSpawner>().is_none() {
+        let Some(spawner) = scope.service::<dyn SubagentSpawner>() else {
             return Ok(());
-        }
+        };
         let configuration = config::load(scope)?;
         if let Err(reason) = configuration.validate() {
             return Err(CoreError::Config(reason));
@@ -215,8 +221,13 @@ impl Extension for ToolRuntimeExtension {
         }
         bindings.registry.register_reserved(
             &bindings.spawn_subagent,
-            Arc::new(tools::SpawnSubagentTool),
+            Arc::new(tools::SpawnSubagentTool::new(Arc::clone(&spawner))),
             visibility(configuration.enable_builtin_subagent_tool),
+        )?;
+        bindings.registry.register_reserved(
+            &bindings.spawn_custom_subagent,
+            Arc::new(tools::SpawnCustomSubagentTool),
+            visibility(configuration.enable_custom_subagent),
         )?;
         bindings.spawner_bound = true;
         Ok(())

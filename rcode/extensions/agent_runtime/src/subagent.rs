@@ -6,7 +6,7 @@
 //!
 //! Spec: AGT-API-05, AGT-ACC-03, AGT-EXC-05, AGT-DEC-03, PROTO-API-06
 
-use crate::config::read_config_snapshot;
+use crate::config::{read_config_snapshot, AgentRuntimeConfig};
 use crate::lease::SESSION_LEASE;
 use crate::runtime::RuntimeCore;
 use crate::turn::TurnOutcome;
@@ -17,9 +17,10 @@ use rcode_protocol::hooks;
 use rcode_protocol::keys;
 use rcode_protocol::topics;
 use rcode_protocol::{
-    AgentContextState, AgentId, AgentMailbox, ContextMode, SubagentCompletedEvent,
-    SubagentResult, SubagentResultHookPayload, SubagentSpawnHookPayload, SubagentSpawner,
-    SubagentSpec, TurnCompletionStatus, TurnId, TurnState, WorkspacePolicy,
+    AgentContextState, AgentId, AgentMailbox, ContextMode, ModelSpec, SessionModelConfig,
+    SubagentCompletedEvent, SubagentResult, SubagentResultHookPayload, SubagentRoleInfo,
+    SubagentSpawnHookPayload, SubagentSpawner, SubagentSpec, TurnCompletionStatus, TurnId,
+    TurnState, WorkspacePolicy,
 };
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -28,6 +29,31 @@ use uuid::Uuid;
 
 #[async_trait]
 impl SubagentSpawner for RuntimeCore {
+    /// Lists configured roles, including the built-in `task` role when none are configured.
+    ///
+    /// Spec: AGT-API-05, AGT-ACC-16
+    fn available_roles(&self) -> Vec<SubagentRoleInfo> {
+        let config = read_config_snapshot(&self.root.config()).unwrap_or_else(|error| {
+            tracing::error!(%error, "failed to read active agent runtime config for available roles");
+            AgentRuntimeConfig::default()
+        });
+        if config.subagent_roles.is_empty() {
+            return vec![SubagentRoleInfo {
+                name: "task".to_string(),
+                description: "General-purpose subagent matching the main agent's model and settings"
+                    .to_string(),
+            }];
+        }
+        config
+            .subagent_roles
+            .into_iter()
+            .map(|(name, role)| SubagentRoleInfo {
+                name,
+                description: role.description,
+            })
+            .collect()
+    }
+
     async fn run_subagent(
         &self,
         parent_scope: &Scope,
@@ -125,10 +151,99 @@ impl RuntimeCore {
             }
             Err(error) => return Err(error),
         };
+        // Spec: AGT-API-05, AGT-ACC-16
+        let role_config = match spec.role.as_deref() {
+            None => None,
+            Some("task") if config.subagent_roles.is_empty() => None,
+            Some(role_name) if config.subagent_roles.is_empty() => {
+                return Err(CoreError::Config(format!(
+                    "unknown subagent role '{role_name}'; only 'task' is available"
+                )))
+            }
+            Some(role_name) => Some(config.subagent_roles.get(role_name).ok_or_else(|| {
+                CoreError::Config(format!("unknown subagent role '{role_name}'"))
+            })?),
+        };
+        let inherits_session_model =
+            spec.role.as_deref() == Some("task") && config.subagent_roles.is_empty();
+        let session_model = if inherits_session_model {
+            Some(SessionModelConfig::from_metadata(&session.meta().metadata)?)
+        } else {
+            None
+        };
+        let (session_primary, session_fallbacks) = match session_model {
+            Some(settings) => (settings.primary, settings.fallbacks),
+            None => (None, Vec::new()),
+        };
+        let role_primary = role_config
+            .and_then(|role| role.model.as_deref())
+            .map(ModelSpec::parse)
+            .transpose()?;
+        let mut primary = session_primary
+            .or(role_primary)
+            .unwrap_or(ModelSpec {
+                provider: config.default_provider.clone(),
+                model: config.default_model.clone(),
+                thinking_level: None,
+            });
+        if !inherits_session_model {
+            if let Some(provider) = spec.provider_override.take() {
+                primary.provider = provider;
+            }
+            if let Some(model) = spec.model_override.take() {
+                primary.model = model;
+            }
+            if let Some(thinking_level) = spec.thinking_level.take() {
+                primary.thinking_level = Some(thinking_level);
+            }
+        }
+        let fallback_candidates = if inherits_session_model {
+            if session_fallbacks.is_empty() {
+                parse_fallback_models(&config.fallback_models)?
+            } else {
+                session_fallbacks
+            }
+        } else {
+            let fallback_models = role_config
+                .map(|role| role.fallback_models.as_slice())
+                .filter(|fallbacks| !fallbacks.is_empty())
+                .unwrap_or(config.fallback_models.as_slice());
+            parse_fallback_models(fallback_models)?
+        };
+        let mut candidates = Vec::with_capacity(1 + fallback_candidates.len());
+        candidates.push(primary);
+        candidates.extend(fallback_candidates);
+        let system_prompt = if inherits_session_model {
+            config.system_prompt.clone()
+        } else {
+            spec.system_prompt_override
+                .take()
+                .or_else(|| role_config.and_then(|role| role.system_prompt.clone()))
+                .or_else(|| config.system_prompt.clone())
+        };
+        let max_iterations = spec
+            .max_iterations
+            .or_else(|| role_config.and_then(|role| role.max_iterations))
+            .unwrap_or(config.max_tool_iterations)
+            .clamp(1, config.max_tool_iterations.max(1));
+        let temperature = role_config
+            .and_then(|role| role.temperature)
+            .or(config.temperature);
+        let max_tokens = role_config
+            .and_then(|role| role.max_tokens)
+            .or(config.max_tokens);
 
-        // Monotonic narrowing: a child can never gain tools its parent could not use.
-        let allowed_tools =
-            narrow_tool_allowlist(parent.allowed_tools.as_deref(), spec.allowed_tools.take())?;
+        // Monotonic narrowing: role and request allowlists can only narrow the parent's tools.
+        let mut allowed_tools = match role_config {
+            Some(role) => {
+                narrow_tool_allowlist(parent.allowed_tools.as_deref(), role.allowed_tools.clone())?
+            }
+            None => narrow_tool_allowlist(parent.allowed_tools.as_deref(), None)?,
+        };
+        if let Some(requested_tools) = spec.allowed_tools.take() {
+            allowed_tools = narrow_tool_allowlist(allowed_tools.as_deref(), Some(requested_tools))?;
+        }
+
         // Derive a strictly narrower workspace policy: a supplied captured snapshot is frozen and
         // authoritative; otherwise fall back to the live inherited `parent_scope` policy. Absent
         // both, the child simply has no policy (`AGT-API-05`, `PROTO-INV-02`).
@@ -185,6 +300,7 @@ impl RuntimeCore {
             parent_agent_id: Some(parent.agent_id.clone()),
             depth: child_depth,
             context_mode: spec.context_mode,
+            role: spec.role.clone(),
             allowed_tools: allowed_tools.clone(),
         };
         child_scope.set_local(&keys::AGENT_CONTEXT, child_context.clone());
@@ -221,21 +337,6 @@ impl RuntimeCore {
 
         let turn_scope = child_scope.fork_pinned();
         let turn_id = TurnId::new(format!("turn-{}", Uuid::new_v4()));
-        let provider = spec
-            .provider_override
-            .clone()
-            .unwrap_or_else(|| config.default_provider.clone());
-        let model = spec
-            .model_override
-            .clone()
-            .unwrap_or_else(|| config.default_model.clone());
-        let system_prompt = spec
-            .system_prompt_override
-            .clone()
-            .or_else(|| config.system_prompt.clone());
-        let max_iterations = spec.max_iterations.map_or(config.max_tool_iterations, |requested| {
-            requested.clamp(1, config.max_tool_iterations.max(1))
-        });
         turn_scope.set_local(
             &keys::TURN_STATE,
             TurnState {
@@ -243,8 +344,8 @@ impl RuntimeCore {
                 agent_id: child_agent_id.clone(),
                 turn_id: turn_id.clone(),
                 iteration: 0,
-                provider: provider.clone(),
-                model: model.clone(),
+                provider: candidates[0].provider.clone(),
+                model: candidates[0].model.clone(),
                 started_at_ms: now_ms(),
             },
         );
@@ -256,10 +357,11 @@ impl RuntimeCore {
             &config,
             &turn_id,
             &spec.task,
-            system_prompt,
-            provider,
-            model,
+            candidates,
             max_iterations,
+            temperature,
+            max_tokens,
+            system_prompt,
             &lease,
         );
         let outcome = match spec.timeout_ms {
@@ -328,6 +430,10 @@ fn subagent_output(outcome: &TurnOutcome) -> String {
             outcome.error.clone().unwrap_or_default()
         }
     }
+}
+
+fn parse_fallback_models(models: &[String]) -> CoreResult<Vec<ModelSpec>> {
+    models.iter().map(|model| ModelSpec::parse(model)).collect()
 }
 
 fn task_summary(task: &str) -> String {

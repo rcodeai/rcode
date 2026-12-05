@@ -33,6 +33,7 @@ fn agent_state(session: &str, agent: &str) -> AgentContextState {
         depth: 0,
         context_mode: ContextMode::Isolated,
         allowed_tools: None,
+        role: None,
     }
 }
 

@@ -29,6 +29,7 @@ The default provider is an ID, not a protocol kind. It must match a configured p
 | `tool_batch_timeout_ms` | `120000` | Maximum time for one batch of tool calls to finish, in milliseconds. Must be at least `100`. Each tool call can also have the separate `tool_runtime.default_timeout_ms` limit. |
 | `auto_create_session` | `false` | When true, a submitted turn for an unknown session ID creates that session automatically instead of failing. This can help daemon or scheduled producers that submit work under a new ID; leave false when callers should explicitly create sessions first. |
 | `mailbox_capacity` | `32` | Maximum unread messages buffered for each agent before the oldest unread messages are dropped. Must be at least `1`. A reload changes the capacity only for agent contexts created afterward; existing mailboxes keep the capacity they were created with. |
+| `subagent_roles` | `{}` | Map of named subagent roles (`[agent_runtime.subagent_roles.<name>]`) with `description`, `model`, `fallback_models`, `system_prompt`, `allowed_tools`, `max_iterations`, `temperature`, and `max_tokens`. When empty, `spawn_subagent` exposes a default `task` role matching the main agent's active model and settings; when non-empty, `task` is omitted (`AGT-API-02`, `AGT-API-05`). |
 
 Only `max_tool_iterations`, `max_concurrent_sessions`, `max_concurrent_subagents`, `request_timeout_ms`, `tool_batch_timeout_ms`, and `mailbox_capacity` have additional numeric validation bounds listed above. `temperature` and `max_tokens` are optional; provider APIs may impose their own limits.
 
@@ -54,6 +55,12 @@ max_concurrent_subagents = 4
 tool_batch_timeout_ms = 120000
 auto_create_session = false
 mailbox_capacity = 32
+
+[agent_runtime.subagent_roles.scout]
+description = "Fast read-only codebase exploration"
+model = "openai/gpt-4o-mini:low"
+allowed_tools = ["read_file"]
+max_iterations = 6
 ```
 
 ## Reload behavior

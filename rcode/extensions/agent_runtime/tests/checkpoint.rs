@@ -1939,6 +1939,7 @@ async fn graceful_shutdown_waits_for_an_active_nested_subagent_before_commit() {
                 parent_agent_id: None,
                 depth: 0,
                 context_mode: ContextMode::Isolated,
+                role: None,
                 allowed_tools: None,
             },
         );

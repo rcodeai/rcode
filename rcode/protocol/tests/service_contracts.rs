@@ -74,10 +74,12 @@ fn spec(task: &str) -> SubagentSpec {
         name: None,
         task: task.to_string(),
         context_mode: ContextMode::Isolated,
+        role: None,
         system_prompt_override: None,
         provider_override: None,
         model_override: None,
         allowed_tools: None,
+        thinking_level: None,
         max_iterations: None,
         timeout_ms: None,
         extra: Map::new(),
@@ -812,6 +814,7 @@ impl SubagentSpawner for StubSpawner {
 fn subagent_spawner_runs_single_and_parallel_specs() {
     let scope = new_scope();
     let spawner: Arc<dyn SubagentSpawner> = Arc::new(StubSpawner);
+    assert!(spawner.available_roles().is_empty());
 
     let single = poll_ready(spawner.run_subagent(&scope, None, spec("write docs")))
         .expect("single run");

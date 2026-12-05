@@ -2,7 +2,9 @@
 //!
 //! Spec: PROTO-API-06, PROTO-DEC-03
 
-use crate::{AgentId, ContextMode, DialogMessage, SessionId, SessionMeta, TokenUsage};
+use crate::{
+    AgentId, ContextMode, DialogMessage, SessionId, SessionMeta, ThinkingLevel, TokenUsage,
+};
 use crate::{TurnCompletionStatus, TurnId, WorkspacePolicy};
 use rcode_core::{CoreError, CoreResult, Scope};
 use serde::{Deserialize, Serialize};
@@ -175,15 +177,28 @@ pub struct SubagentSpec {
     pub name: Option<String>,
     pub task: String,
     pub context_mode: ContextMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
     pub system_prompt_override: Option<String>,
     pub provider_override: Option<String>,
     pub model_override: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_level: Option<ThinkingLevel>,
     /// Optional narrowed allowlist; MUST be a subset of parent's effective tools.
     pub allowed_tools: Option<Vec<String>>,
     pub max_iterations: Option<u32>,
     pub timeout_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
     pub extra: serde_json::Map<String, Value>,
+}
+
+/// Information about one available subagent role.
+///
+/// Spec: PROTO-API-06
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubagentRoleInfo {
+    pub name: String,
+    pub description: String,
 }
 
 /// Terminal outcome of one subagent run.
@@ -235,4 +250,10 @@ pub trait SubagentSpawner: Send + Sync {
         captured_policy: Option<&WorkspacePolicy>,
         specs: Vec<SubagentSpec>,
     ) -> CoreResult<Vec<SubagentResult>>;
+    /// Returns the currently available subagent roles and their descriptions.
+    ///
+    /// Spec: PROTO-API-06
+    fn available_roles(&self) -> Vec<SubagentRoleInfo> {
+        Vec::new()
+    }
 }

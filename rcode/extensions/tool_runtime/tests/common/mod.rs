@@ -13,9 +13,9 @@ use rcode_core::{
 };
 use rcode_protocol::{
     keys, AgentContextState, AgentId, ContextMode, ParamType, ParameterSpec, SessionId,
-    SubagentResult, SubagentSpec, SubagentSpawner, TokenUsage, Tool, ToolCallRequest,
-    ToolCallResult, ToolDefinition, ToolExecutor, ToolRegistry, TurnCompletionStatus, TurnId,
-    TurnState, WorkspacePolicy,
+    SubagentResult, SubagentRoleInfo, SubagentSpec, SubagentSpawner, TokenUsage, Tool,
+    ToolCallRequest, ToolCallResult, ToolDefinition, ToolExecutor, ToolRegistry,
+    TurnCompletionStatus, TurnId, TurnState, WorkspacePolicy,
 };
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
@@ -32,6 +32,7 @@ pub fn section(workspace_root: &Path) -> Value {
         "enable_builtin_fs": true,
         "enable_builtin_command": true,
         "enable_builtin_subagent_tool": true,
+        "enable_custom_subagent": false,
     })
 }
 
@@ -172,6 +173,7 @@ pub fn caller_with_allowed(root: &Scope, allowed_tools: Option<Vec<String>>) -> 
             depth: 0,
             context_mode: ContextMode::Isolated,
             allowed_tools,
+            role: None,
         },
     );
     caller.set_local(
@@ -354,6 +356,7 @@ pub struct SpawnerMock {
     pub parent_scope: Mutex<Option<ScopeId>>,
     pub captured_policy: Mutex<Option<Option<WorkspacePolicy>>>,
     pub last_spec: Mutex<Option<SubagentSpec>>,
+    pub roles: Mutex<Vec<SubagentRoleInfo>>,
     pub result: Mutex<Option<SubagentResult>>,
     pub started: Option<Arc<tokio::sync::Notify>>,
     pub release: Option<Arc<tokio::sync::Notify>>,
@@ -396,5 +399,9 @@ impl SubagentSpawner for SpawnerMock {
             results.push(self.run_subagent(parent_scope, captured_policy, spec).await?);
         }
         Ok(results)
+    }
+
+    fn available_roles(&self) -> Vec<SubagentRoleInfo> {
+        self.roles.lock().unwrap().clone()
     }
 }

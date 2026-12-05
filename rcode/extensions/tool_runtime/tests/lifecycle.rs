@@ -196,6 +196,7 @@ async fn spawn_subagent_bridge_passes_the_caller_scope() {
             "1",
             "spawn_subagent",
             json!({
+                "role": "general",
                 "task": "inspect the workspace",
                 "context_mode": "shared_workspace",
                 "allowed_tools": ["read_file"],

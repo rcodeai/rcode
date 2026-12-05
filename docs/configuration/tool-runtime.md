@@ -5,7 +5,7 @@ description: Configure workspace access, built-in tools, command allowlists, and
 
 # Tool runtime
 
-`tool_runtime` controls the built-in tools available to the agent, the filesystem workspace they can use, and the resource limits applied to calls. Omit `[tool_runtime]` entirely to use built-in defaults. If you write the table, include **all 8 fields**; a partial table is not filled in from the defaults.
+`tool_runtime` controls the built-in tools available to the agent, the filesystem workspace they can use, and the resource limits applied to calls. Omit `[tool_runtime]` entirely to use built-in defaults. If you write the table, include **all 9 fields**; a partial table is not filled in from the defaults.
 
 ## Configuration fields
 
@@ -19,6 +19,7 @@ description: Configure workspace access, built-in tools, command allowlists, and
 | `enable_builtin_fs` | `true` | Makes the `read_file` and `write_file` tools visible. Set false to disable both for future calls. |
 | `enable_builtin_command` | `true` | Makes `execute_command` visible. This does not add any executable to the allowlist; with `allowed_commands = []`, all command requests are still denied. |
 | `enable_builtin_subagent_tool` | `true` | Makes `spawn_subagent` visible. Subagent depth and per-session concurrency are configured separately in [Agent runtime](/configuration/agent-runtime). |
+| `enable_custom_subagent` | `false` | Makes `spawn_custom_subagent` visible (allowing ad-hoc `model`, `system_prompt`, and `max_iterations` overrides). Keep `false` to restrict the model to configured roles via `spawn_subagent`. |
 
 The runtime rejects values below the numeric minimums above. Workspace policy and built-in visibility are hot-reloaded together for future calls. A call that has already resolved its tool and captured its policy keeps the original settings; turning a built-in off or removing a command from the allowlist does not cancel work already in progress.
 
@@ -29,7 +30,8 @@ The runtime rejects values below the numeric minimums above. Workspace policy an
 | `read_file` | `path: string` | — | Reads a UTF-8 text file. `path` can be relative to `workspace_root` or absolute inside it. A path or symlink that escapes the workspace is rejected. |
 | `write_file` | `path: string`, `content: string` | `create_parents: boolean` (default `true`) | Writes the complete UTF-8 content atomically to a file inside the workspace. Missing parent directories are created by default; set `create_parents = false` to require them to exist. |
 | `execute_command` | `program: string` | `args: array of strings` (default `[]`), `cwd: string` (defaults to the workspace root) | Runs one allowlisted executable with arguments passed directly as an argv array. `cwd` must resolve to a directory inside the workspace. It does not run a shell or interpret shell syntax. Output is bounded and a non-zero exit is reported as a tool error. |
-| `spawn_subagent` | `task: string` | `context_mode: string` (default `"isolated"`), `allowed_tools: array of strings`, `name: string` | Starts a child agent to work on the task and returns its result. `allowed_tools`, when supplied, only narrows the parent's effective tool allowlist; it cannot grant the child extra tools. |
+| `spawn_subagent` | `role: string`, `task: string` | `context_mode: string` (default `"isolated"`), `allowed_tools: array of strings`, `name: string` | Spawns a child agent using a configured role from `[agent_runtime.subagent_roles]` (or the default `task` role when none are configured). `allowed_tools`, when supplied, only narrows the role and parent's effective allowlist. |
+| `spawn_custom_subagent` | `task: string` | `context_mode: string` (default `"isolated"`), `allowed_tools: array of strings`, `name: string`, `model: string`, `system_prompt: string`, `max_iterations: integer` | Optional custom subagent tool (visible only when `enable_custom_subagent = true`) that allows ad-hoc `provider/model[:thinking_level]` and prompt overrides. |
 
 `spawn_subagent.context_mode` accepts exactly:
 
@@ -59,6 +61,7 @@ max_parallel_calls = 4
 enable_builtin_fs = true
 enable_builtin_command = true
 enable_builtin_subagent_tool = true
+enable_custom_subagent = false
 ```
 
 To permit `git` and `rg`, keep the complete table and change only the allowlist:
@@ -73,6 +76,7 @@ max_parallel_calls = 4
 enable_builtin_fs = true
 enable_builtin_command = true
 enable_builtin_subagent_tool = true
+enable_custom_subagent = false
 ```
 
 In the second example the `program` arguments must be exactly `"git"` or `"rg"`; it does not implicitly allow `"/usr/bin/git"`, `"grep"`, or a shell command.

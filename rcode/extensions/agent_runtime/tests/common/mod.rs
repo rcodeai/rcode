@@ -256,12 +256,14 @@ pub fn subagent_spec(task: &str, context_mode: rcode_protocol::ContextMode) -> r
     rcode_protocol::SubagentSpec {
         name: None,
         task: task.to_string(),
+        role: None,
         context_mode,
         system_prompt_override: None,
         provider_override: None,
         model_override: None,
         allowed_tools: None,
         max_iterations: None,
+        thinking_level: None,
         timeout_ms: None,
         extra: serde_json::Map::new(),
     }
