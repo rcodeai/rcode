@@ -2,7 +2,7 @@
 //! panic. This integration test is its own process (one test target), so the deliberate global
 //! subscriber installation cannot leak into the crate's isolated unit tests (`CTR-INV-07`).
 
-use rcode_core::{ConfigDocument, Extension, Scope};
+use rcode_core::{ConfigDocument, Scope};
 use rcode_protocol::MetricsReader;
 
 #[tokio::test]

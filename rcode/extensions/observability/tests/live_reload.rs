@@ -4,7 +4,7 @@
 //! This integration test owns its process (one test target), so installing the extension's global
 //! subscriber cannot interfere with the isolated unit tests (`CTR-INV-07`).
 
-use rcode_core::{ConfigDocument, ConfigReloadStatus, Extension, Scope};
+use rcode_core::{ConfigDocument, ConfigReloadStatus, Scope};
 use rcode_protocol::MetricsReader;
 use serde_json::json;
 use std::time::Duration;

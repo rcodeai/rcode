@@ -15,6 +15,7 @@ pub(crate) enum OutputKind {
 }
 
 /// User intent produced by the active surface (`CLI-ACC-01`).
+#[cfg_attr(not(feature = "tui"), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum InputEvent {
     /// A submitted input line; commands start with `/`.
@@ -28,6 +29,7 @@ pub(crate) enum InputEvent {
 }
 
 /// Immutable, lock-guarded view of frontend state for surface synchronization.
+#[cfg_attr(not(feature = "tui"), allow(dead_code))]
 pub(crate) struct UiView<'a> {
     pub(crate) config: &'a CliConfig,
     pub(crate) config_version: u64,

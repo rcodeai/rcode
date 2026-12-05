@@ -8,9 +8,9 @@ use common::{
     Respond,
 };
 use rcode_agent_runtime::AgentRuntimeConfig;
-use rcode_core::{BoxFuture, CoreResult, Extension, Scope, ScopeFilter};
+use rcode_core::{BoxFuture, CoreResult, Scope, ScopeFilter};
 use rcode_protocol::{
-    topics, LlmRequest, LlmResponse, Role, SessionController, SubagentResult, SubagentSpawner,
+    topics, LlmRequest, LlmResponse, Role, SubagentResult, SubagentSpawner,
     ToolCallRequest, ToolCallResult, TurnCompletionStatus, TurnId,
 };
 use std::sync::{Arc, Mutex};

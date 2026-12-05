@@ -8,7 +8,7 @@ use common::{call, caller, execute, init, section_with, SpawnerMock};
 use rcode_core::{BoxFuture, ConfigDocument, CoreResult, Extension, HookOutcome, Scope, StateKey};
 use rcode_protocol::{
     hooks, AgentId, ContextMode, SubagentResult, SubagentRoleInfo, SubagentSpawner, ThinkingLevel,
-    TokenUsage, Tool, ToolErrorHookPayload, TurnCompletionStatus,
+    TokenUsage, ToolErrorHookPayload, TurnCompletionStatus,
 };
 use serde_json::json;
 use std::path::PathBuf;

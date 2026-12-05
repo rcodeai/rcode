@@ -2102,7 +2102,7 @@ async fn drain_observers_waits_for_an_in_flight_admitted_lifecycle_call() {
         store.hold_creates_until(hold.clone());
         let entered = store.create_entered();
         let controller = Arc::clone(&harness.controller);
-        let mut create = tokio::spawn(async move {
+        let create = tokio::spawn(async move {
             controller
                 .create_session(
                     Some("in-flight-created".to_string()),
@@ -2115,7 +2115,7 @@ async fn drain_observers_waits_for_an_in_flight_admitted_lifecycle_call() {
 
         let extension = Arc::clone(&harness.extension);
         let root = harness.root.clone();
-        let mut drain = tokio::spawn(async move {
+        let drain = tokio::spawn(async move {
             extension
                 .quiesce(&root, QuiescePhase::DrainObservers)
                 .await
@@ -2212,7 +2212,7 @@ async fn drain_producers_waits_for_a_controller_call_admitted_during_the_phase()
 
         let extension = Arc::clone(&harness.extension);
         let root = harness.root.clone();
-        let mut drain = tokio::spawn(async move {
+        let drain = tokio::spawn(async move {
             extension
                 .quiesce(&root, QuiescePhase::DrainProducers)
                 .await
@@ -2226,7 +2226,7 @@ async fn drain_producers_waits_for_a_controller_call_admitted_during_the_phase()
         store.hold_creates_until(hold.clone());
         let create_entered = store.create_entered();
         let controller = Arc::clone(&harness.controller);
-        let mut create = tokio::spawn(async move {
+        let create = tokio::spawn(async move {
             controller
                 .create_session(
                     Some("during-drain".to_string()),

@@ -17,6 +17,7 @@ pub(crate) enum Command {
     Unknown(String),
 }
 
+#[cfg_attr(not(any(feature = "tui", test)), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CommandSpec {
     pub name: &'static str,
@@ -28,6 +29,7 @@ pub(crate) struct CommandSpec {
 
 macro_rules! define_command_specs {
     ($(($name:literal, $usage:literal, $summary:literal, $padding:literal, $takes_argument:literal, $aliases:expr)),+ $(,)?) => {
+        #[cfg_attr(not(any(feature = "tui", test)), allow(dead_code))]
         pub(crate) const COMMAND_SPECS: &[CommandSpec] = &[
             $(CommandSpec {
                 name: $name,
