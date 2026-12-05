@@ -286,6 +286,16 @@ fn config_document(config: &CliConfig) -> ConfigDocument {
     document
 }
 
+#[cfg(feature = "tui")]
+fn keybindings_document(keybindings: serde_json::Value) -> ConfigDocument {
+    let mut document = ConfigDocument::new();
+    document.insert(
+        "frontend_cli".to_string(),
+        serde_json::json!({ "keybindings": keybindings }),
+    );
+    document
+}
+
 fn scope_with(config: &CliConfig) -> Scope {
     Scope::new_root(config_document(config))
 }
@@ -1700,6 +1710,28 @@ async fn invalid_frontend_cli_config_is_rejected_by_the_validate_hook() {
 #[cfg(feature = "tui")]
 #[tokio::test]
 async fn tui_keybindings_are_validated_at_startup_and_reload() {
+    // CLI-ACC-08: the configured newline chord stays distinct from the submit chord.
+    let defaults = TuiKeybindings::default();
+    assert_eq!(defaults.newline, "shift+enter");
+
+    let ctrl_submit: CliConfig = serde_json::from_value(serde_json::json!({
+        "keybindings": { "submit": "ctrl+s" }
+    }))
+    .expect("partial keybindings deserialize");
+    assert_eq!(ctrl_submit.keybindings.newline, "enter");
+
+    let return_submit: CliConfig = serde_json::from_value(serde_json::json!({
+        "keybindings": { "submit": "return" }
+    }))
+    .expect("return submit keybinding deserializes");
+    assert_eq!(return_submit.keybindings.newline, "shift+enter");
+
+    let explicit_newline: CliConfig = serde_json::from_value(serde_json::json!({
+        "keybindings": { "submit": "ctrl+s", "newline": "alt+enter" }
+    }))
+    .expect("explicit newline deserializes");
+    assert_eq!(explicit_newline.keybindings.newline, "alt+enter");
+
     let mut invalid = CliConfig::default();
     invalid.keybindings.submit = String::new();
     let startup_scope = scope_with(&invalid);
@@ -1735,16 +1767,49 @@ async fn tui_keybindings_are_validated_at_startup_and_reload() {
     assert_eq!(active.keybindings, TuiKeybindings::default());
     assert_eq!(scope.config().version(), 1);
 
+    let outcome = scope
+        .config_store()
+        .propose_reload(
+            &scope,
+            keybindings_document(serde_json::json!({ "submit": "ctrl+s" })),
+        )
+        .await
+        .expect("partial submit binding validates with its derived newline chord");
+    assert_eq!(outcome.status, ConfigReloadStatus::Applied);
+    let active = scope
+        .config()
+        .section::<CliConfig>("frontend_cli")
+        .expect("active CLI config")
+        .expect("CLI section present");
+    assert_eq!(active.keybindings.submit, "ctrl+s");
+    assert_eq!(active.keybindings.newline, "enter");
+    assert_eq!(scope.config().version(), 2);
+
+    let error = scope
+        .config_store()
+        .propose_reload(
+            &scope,
+            keybindings_document(serde_json::json!({
+                "submit": "ctrl+s",
+                "newline": "ctrl+s"
+            })),
+        )
+        .await
+        .expect_err("duplicate submit and newline bindings are rejected");
+    assert!(matches!(error, CoreError::ConfigReloadRejected { .. }));
+    assert_eq!(scope.config().version(), 2);
+
     let mut valid = config.clone();
     valid.keybindings.submit = "ctrl+s".to_string();
     valid.keybindings.scroll_down = "alt+down".to_string();
+    assert_eq!(valid.keybindings.newline, "shift+enter");
     let outcome = scope
         .config_store()
         .propose_reload(&scope, config_document(&valid))
         .await
         .expect("distinct supported chords are accepted");
     assert_eq!(outcome.status, ConfigReloadStatus::Applied);
-    assert_eq!(scope.config().version(), 2);
+    assert_eq!(scope.config().version(), 3);
 
     extension.shutdown(&scope).await.expect("shutdown");
 }

@@ -66,10 +66,10 @@ impl CliConfig {
 ///
 /// Spec: CLI-API-02
 #[cfg(feature = "tui")]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TuiKeybindings {
     pub submit: String,
+    pub newline: String,
     pub cancel_turn: String,
     pub next_session: String,
     pub scroll_up: String,
@@ -78,10 +78,48 @@ pub struct TuiKeybindings {
 }
 
 #[cfg(feature = "tui")]
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct TuiKeybindingsFields {
+    submit: Option<String>,
+    newline: Option<String>,
+    cancel_turn: Option<String>,
+    next_session: Option<String>,
+    scroll_up: Option<String>,
+    scroll_down: Option<String>,
+    quit: Option<String>,
+}
+
+#[cfg(feature = "tui")]
+impl<'de> Deserialize<'de> for TuiKeybindings {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let fields = TuiKeybindingsFields::deserialize(deserializer)?;
+        let defaults = Self::default();
+        let submit = fields.submit.unwrap_or(defaults.submit);
+        let newline = fields.newline.unwrap_or_else(|| {
+            crate::keys::default_newline_for_submit(&submit).to_string()
+        });
+        Ok(Self {
+            submit,
+            newline,
+            cancel_turn: fields.cancel_turn.unwrap_or(defaults.cancel_turn),
+            next_session: fields.next_session.unwrap_or(defaults.next_session),
+            scroll_up: fields.scroll_up.unwrap_or(defaults.scroll_up),
+            scroll_down: fields.scroll_down.unwrap_or(defaults.scroll_down),
+            quit: fields.quit.unwrap_or(defaults.quit),
+        })
+    }
+}
+
+#[cfg(feature = "tui")]
 impl Default for TuiKeybindings {
     fn default() -> Self {
         Self {
             submit: "enter".to_string(),
+            newline: "shift+enter".to_string(),
             cancel_turn: "ctrl+c".to_string(),
             next_session: "ctrl+n".to_string(),
             scroll_up: "pageup".to_string(),

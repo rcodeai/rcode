@@ -8,7 +8,7 @@
 //! backing file is either the capture baseline or the CLI's exact canonical persisted form.
 
 use crate::config::{CliConfig, CONFIG_NAMESPACE};
-use crate::history::History;
+use crate::history::{for_each_encoded_part, History};
 use crate::state::{lock, CliState};
 use async_trait::async_trait;
 use rcode_core::{CheckpointParticipant, CoreError, CoreResult, PreparedRestore, Scope};
@@ -241,8 +241,8 @@ fn read_file_fingerprint(path: &Path) -> CoreResult<Option<FileFingerprint>> {
     }))
 }
 
-/// Exact bytes the existing atomic `History::save` routine writes for these entries
-/// (`CLI-API-05`). Empty history writes nothing, so there is no canonical persisted form.
+/// Exact bytes written by `History::save`, using its shared escaped-entry helper
+/// (`CLI-API-05`, `CLI-API-06`). Empty history writes nothing, so no canonical form exists.
 fn canonical_fingerprint(entries: &[String]) -> Option<FileFingerprint> {
     if entries.is_empty() {
         return None;
@@ -250,8 +250,10 @@ fn canonical_fingerprint(entries: &[String]) -> Option<FileFingerprint> {
     let mut hasher = Sha256::new();
     let mut length = 0u64;
     for entry in entries {
-        length = length.saturating_add((entry.len() as u64).saturating_add(1));
-        hasher.update(entry.as_bytes());
+        let encoded_length = for_each_encoded_part(entry, |part| hasher.update(part.as_bytes()));
+        length = length
+            .saturating_add(encoded_length as u64)
+            .saturating_add(1);
         hasher.update([b'\n']);
     }
     Some(FileFingerprint {

@@ -10,8 +10,9 @@ use crate::keys::{KeyAction, ParsedKeybindings};
 use crate::surface::{InputEvent, OutputKind, Surface, UiView};
 use async_trait::async_trait;
 use crossterm::event::{
-    DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
-    MouseEvent, MouseEventKind,
+    DisableMouseCapture, EnableMouseCapture, Event, KeyboardEnhancementFlags, KeyCode, KeyEvent,
+    KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind, PopKeyboardEnhancementFlags,
+    PushKeyboardEnhancementFlags,
 };
 use crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen};
 use crossterm::{cursor::Hide, execute};
@@ -31,6 +32,7 @@ use tokio::sync::mpsc;
 
 const MAX_TRANSCRIPT_LINES: usize = 2_000;
 const SCROLL_STEP: u16 = 3;
+const MAX_INPUT_LINES: usize = 6;
 
 /// Whether both process stdin and stdout are attached to an interactive terminal.
 pub(crate) fn terminal_available() -> bool {
@@ -626,6 +628,7 @@ impl TuiModel {
     }
 
     fn handle_key(&mut self, key: &KeyEvent) -> ModelKeyOutcome {
+        // CLI-API-02: configured actions take precedence over built-in key handling.
         if let Some(action) = self.action(key) {
             return match action {
                 KeyAction::CancelTurn => ModelKeyOutcome::Input(InputEvent::Interrupt),
@@ -637,6 +640,10 @@ impl TuiModel {
                 }
                 KeyAction::ScrollDown => {
                     self.scroll_down();
+                    ModelKeyOutcome::Consumed
+                }
+                KeyAction::Newline => {
+                    self.insert_char('\n');
                     ModelKeyOutcome::Consumed
                 }
                 KeyAction::Submit => {
@@ -693,6 +700,13 @@ impl TuiModel {
                         }
                         return ModelKeyOutcome::Consumed;
                     }
+                    // CLI-API-06: vertical movement stays within a draft before history navigation.
+                    if self.history_index.is_none()
+                        && self.input.contains('\n')
+                        && self.move_cursor_vertically(key.code == KeyCode::Down)
+                    {
+                        return ModelKeyOutcome::Consumed;
+                    }
                     let changed = if key.code == KeyCode::Up {
                         self.history_up()
                     } else {
@@ -713,6 +727,44 @@ impl TuiModel {
         } else {
             ModelKeyOutcome::Ignored
         }
+    }
+
+    fn move_cursor_vertically(&mut self, down: bool) -> bool {
+        let (line_index, line_start, line_end) = self.cursor_line_bounds();
+        let column = self.cursor.saturating_sub(line_start);
+        let char_count = self.input.chars().count();
+
+        if down {
+            if line_end >= char_count {
+                return false;
+            }
+            let target_start = line_end + 1;
+            let target_end = self
+                .input
+                .chars()
+                .enumerate()
+                .skip(target_start)
+                .find_map(|(index, character)| (character == '\n').then_some(index))
+                .unwrap_or(char_count);
+            self.cursor = target_start + column.min(target_end - target_start);
+        } else {
+            if line_index == 0 {
+                return false;
+            }
+            let target_end = line_start - 1;
+            let target_start = self
+                .input
+                .chars()
+                .enumerate()
+                .take(target_end)
+                .filter_map(|(index, character)| {
+                    (character == '\n').then_some(index + 1)
+                })
+                .last()
+                .unwrap_or(0);
+            self.cursor = target_start + column.min(target_end - target_start);
+        }
+        true
     }
 
     fn scroll_up(&mut self) {
@@ -741,8 +793,26 @@ impl TuiModel {
         if trimmed.is_empty() {
             return;
         }
-        let text = format!("{}{trimmed}", self.prompt);
-        self.push_echo(text);
+        let continuation_prefix = if trimmed.contains('\n') {
+            " ".repeat(Span::raw(self.prompt.as_str()).width())
+        } else {
+            String::new()
+        };
+        for (index, submitted_line) in trimmed.split('\n').enumerate() {
+            let text = if index == 0 {
+                format!("{}{submitted_line}", self.prompt)
+            } else {
+                format!("{continuation_prefix}{submitted_line}")
+            };
+            self.push_echo(text);
+        }
+    }
+
+    fn insert_char(&mut self, character: char) {
+        let byte = self.byte_index(self.cursor);
+        self.input.insert(byte, character);
+        self.cursor += 1;
+        self.input_edited();
     }
 
     fn edit(&mut self, key: &KeyEvent) -> bool {
@@ -751,10 +821,7 @@ impl TuiModel {
                 if !key.modifiers.contains(KeyModifiers::CONTROL)
                     && !key.modifiers.contains(KeyModifiers::ALT) =>
             {
-                let byte = self.byte_index(self.cursor);
-                self.input.insert(byte, character);
-                self.cursor += 1;
-                self.input_edited();
+                self.insert_char(character);
                 true
             }
             KeyCode::Backspace if self.cursor > 0 => {
@@ -779,11 +846,13 @@ impl TuiModel {
                 true
             }
             KeyCode::Home => {
-                self.cursor = 0;
+                let (_, line_start, _) = self.cursor_line_bounds();
+                self.cursor = line_start;
                 true
             }
             KeyCode::End => {
-                self.cursor = self.input.chars().count();
+                let (_, _, line_end) = self.cursor_line_bounds();
+                self.cursor = line_end;
                 true
             }
             _ => false,
@@ -797,16 +866,49 @@ impl TuiModel {
             .map_or(self.input.len(), |(byte, _)| byte)
     }
 
+    fn cursor_line_bounds(&self) -> (usize, usize, usize) {
+        let mut line_index = 0;
+        let mut line_start = 0;
+        let mut char_count = 0;
+        for (index, character) in self.input.chars().enumerate() {
+            char_count = index + 1;
+            if character == '\n' {
+                if index < self.cursor {
+                    line_index += 1;
+                    line_start = index + 1;
+                } else {
+                    return (line_index, line_start, index);
+                }
+            }
+        }
+        (line_index, line_start, char_count)
+    }
+
     fn render(&mut self, frame: &mut Frame) {
         let area = frame.area();
         if area.width == 0 || area.height == 0 {
             return;
         }
+
+        let desired_input_height = self.input.split('\n').count().min(MAX_INPUT_LINES) as u16;
+        // CLI-API-06: retain the prompt while giving compact terminals a safe layout.
+        let (header_height, body_height, status_height, input_height) = if area.height >= 4 {
+            let input_height = desired_input_height
+                .min(area.height.saturating_sub(3))
+                .max(1);
+            (1, area.height - 2 - input_height, 1, input_height)
+        } else {
+            match area.height {
+                3 => (1, 1, 0, 1),
+                2 => (1, 0, 0, 1),
+                _ => (0, 0, 0, 1),
+            }
+        };
         let chunks = Layout::vertical([
-            Constraint::Length(1),
-            Constraint::Min(1),
-            Constraint::Length(1),
-            Constraint::Length(1),
+            Constraint::Length(header_height),
+            Constraint::Length(body_height),
+            Constraint::Length(status_height),
+            Constraint::Length(input_height),
         ])
         .split(area);
         let header_area = chunks[0];
@@ -886,27 +988,91 @@ impl TuiModel {
         );
     }
 
-    fn render_input(&self, frame: &mut Frame, area: ratatui::layout::Rect) {
-        let (before, at, after) = self.input_parts();
-        let mut spans = Vec::with_capacity(5);
-        if self.input_blocked {
-            spans.push(Span::styled(
-                "[turn running] ",
-                Style::default().fg(Color::Yellow),
-            ));
-        }
-        spans.push(Span::styled(
-            self.prompt.clone(),
-            Style::default().add_modifier(Modifier::BOLD),
-        ));
-        spans.push(Span::raw(before));
-        spans.push(Span::styled(
-            at,
-            Style::default().add_modifier(Modifier::REVERSED),
-        ));
-        spans.push(Span::raw(after));
-        frame.render_widget(Paragraph::new(Line::from(spans)), area);
+    fn input_prefix_width(&self) -> usize {
+        let prompt_width = Span::raw(self.prompt.as_str()).width();
+        let badge_width = if self.input_blocked {
+            Span::raw("[turn running] ").width()
+        } else {
+            0
+        };
+        badge_width + prompt_width
     }
+
+    fn render_input(&self, frame: &mut Frame, area: ratatui::layout::Rect) {
+        if area.width == 0 || area.height == 0 {
+            return;
+        }
+        let line_count = self.input.split('\n').count();
+        let visible_lines = usize::from(area.height).min(line_count);
+        let (cursor_line, line_start, _) = self.cursor_line_bounds();
+        let first_visible_line = cursor_line
+            .saturating_add(1)
+            .saturating_sub(visible_lines)
+            .min(line_count.saturating_sub(visible_lines));
+        let cursor_column = self.cursor.saturating_sub(line_start);
+        let continuation_prefix = if line_count > 1
+            && (first_visible_line > 0 || visible_lines > 1)
+        {
+            " ".repeat(self.input_prefix_width())
+        } else {
+            String::new()
+        };
+        let cursor_style = Style::default().add_modifier(Modifier::REVERSED);
+        let mut lines = Vec::with_capacity(visible_lines);
+
+        for (line_index, input_line) in self
+            .input
+            .split('\n')
+            .enumerate()
+            .skip(first_visible_line)
+            .take(visible_lines)
+        {
+            let mut spans = Vec::with_capacity(5);
+            if line_index == 0 {
+                if self.input_blocked {
+                    spans.push(Span::styled(
+                        "[turn running] ",
+                        Style::default().fg(Color::Yellow),
+                    ));
+                }
+                spans.push(Span::styled(
+                    self.prompt.as_str(),
+                    Style::default().add_modifier(Modifier::BOLD),
+                ));
+            } else {
+                spans.push(Span::raw(continuation_prefix.as_str()));
+            }
+
+            if line_index == cursor_line {
+                let cursor_column = cursor_column.min(input_line.chars().count());
+                let cursor_byte = input_line
+                    .char_indices()
+                    .nth(cursor_column)
+                    .map_or(input_line.len(), |(byte, _)| byte);
+                spans.push(Span::raw(&input_line[..cursor_byte]));
+                if cursor_byte == input_line.len() {
+                    spans.push(Span::styled(" ", cursor_style));
+                } else {
+                    let cursor_end = cursor_byte
+                        + input_line[cursor_byte..]
+                            .chars()
+                            .next()
+                            .expect("cursor byte is inside the input line")
+                            .len_utf8();
+                    spans.push(Span::styled(
+                        &input_line[cursor_byte..cursor_end],
+                        cursor_style,
+                    ));
+                    spans.push(Span::raw(&input_line[cursor_end..]));
+                }
+            } else {
+                spans.push(Span::raw(input_line));
+            }
+            lines.push(Line::from(spans));
+        }
+        frame.render_widget(Paragraph::new(lines), area);
+    }
+
     fn render_popup(
         &self,
         frame: &mut Frame,
@@ -1019,24 +1185,6 @@ impl TuiModel {
     }
 
 
-    fn input_parts(&self) -> (String, String, String) {
-        let mut before = String::new();
-        let mut at = String::new();
-        let mut after = String::new();
-        for (index, character) in self.input.chars().enumerate() {
-            if index < self.cursor {
-                before.push(character);
-            } else if index == self.cursor {
-                at.push(character);
-            } else {
-                after.push(character);
-            }
-        }
-        if at.is_empty() {
-            at.push(' ');
-        }
-        (before, at, after)
-    }
 }
 
 pub(crate) struct TuiSurface {
@@ -1208,17 +1356,26 @@ fn mouse_scroll_input(mouse: MouseEvent) -> Option<TerminalInput> {
 /// including panics (`CLI-EXC-04`).
 struct TerminalGuard {
     active: bool,
+    keyboard_enhancement: bool,
 }
 
 impl TerminalGuard {
     fn enter() -> std::io::Result<Self> {
         crossterm::terminal::enable_raw_mode()?;
-        let mut guard = Self { active: true };
+        let mut guard = Self {
+            active: true,
+            keyboard_enhancement: false,
+        };
         let mut stdout = std::io::stdout();
         if let Err(error) = execute!(stdout, EnterAlternateScreen, Hide) {
             guard.restore();
             return Err(error);
         }
+        guard.keyboard_enhancement = execute!(
+            stdout,
+            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+        )
+        .is_ok();
         Ok(guard)
     }
 
@@ -1228,6 +1385,10 @@ impl TerminalGuard {
         }
         self.active = false;
         let mut stdout = std::io::stdout();
+        if self.keyboard_enhancement {
+            self.keyboard_enhancement = false;
+            let _ = execute!(stdout, PopKeyboardEnhancementFlags);
+        }
         let _ = execute!(
             stdout,
             DisableMouseCapture,
@@ -1329,6 +1490,16 @@ mod tests {
                 }
             }
             text.push('\n');
+        }
+        text
+    }
+
+    fn buffer_row_text(buffer: &Buffer, y: u16) -> String {
+        let mut text = String::new();
+        for x in 0..buffer.area.width {
+            if let Some(cell) = buffer.cell((x, y)) {
+                text.push_str(cell.symbol());
+            }
         }
         text
     }
@@ -1440,6 +1611,164 @@ mod tests {
         model.echo_submitted("/help");
         let rendered = render_text(&mut model);
         assert!(rendered.contains("/help"), "submitted input is echoed");
+    }
+
+    #[test]
+    fn shift_enter_inserts_and_renders_multiline_input_with_anchored_hint() {
+        let config = CliConfig::default();
+        let mut model = TuiModel::new(&config);
+        type_input(&mut model, "/help");
+
+        let before = render_buffer_at(&mut model, 80, 16);
+        let prompt_row_before = (0..before.area.height)
+            .find(|&y| buffer_row_text(&before, y).contains("rcode> /help"))
+            .expect("single-line prompt is visible");
+        let shift_enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT);
+        assert_eq!(model.action(&shift_enter), Some(KeyAction::Newline));
+        assert_eq!(model.handle_key(&shift_enter), ModelKeyOutcome::Consumed);
+        assert_eq!(model.input, "/help\n");
+        assert!(model.lines.is_empty(), "newline does not submit the input");
+
+        let popup_hint = model
+            .completion_popup()
+            .expect("command hint remains available")
+            .hint;
+        let after = render_buffer_at(&mut model, 80, 16);
+        let prompt_row_after = (0..after.area.height)
+            .find(|&y| buffer_row_text(&after, y).contains("rcode> /help"))
+            .expect("first prompt line is visible");
+        assert_eq!(prompt_row_before, prompt_row_after + 1);
+        assert_eq!(prompt_row_after + 1, after.area.height - 1);
+
+        let cursor_x = Span::raw(model.prompt.as_str()).width() as u16;
+        assert!(after
+            .cell((cursor_x, prompt_row_after + 1))
+            .is_some_and(|cell| cell.modifier.contains(Modifier::REVERSED)));
+
+        let popup_row = (0..prompt_row_after)
+            .find(|&y| buffer_row_text(&after, y).contains(&popup_hint))
+            .expect("completion hint renders above the multiline prompt");
+        assert!(popup_row < prompt_row_after);
+    }
+
+    #[test]
+    fn multiline_input_scrolls_cursor_into_view_when_height_is_limited() {
+        let config = CliConfig::default();
+        let mut model = TuiModel::new(&config);
+        model.input = "a\nb\nc\nd\ne\nf\ng\nh".to_string();
+        model.cursor = model.input.chars().count();
+
+        let buffer = render_buffer_at(&mut model, 80, 16);
+        assert!(buffer_row_text(&buffer, 10).contains("       c"));
+        assert!(buffer_row_text(&buffer, 15).contains("       h"));
+        assert!(buffer
+            .cell((8, 15))
+            .is_some_and(|cell| cell.modifier.contains(Modifier::REVERSED)));
+
+        let tiny = render_buffer_at(&mut model, 10, 4);
+        assert_eq!((tiny.area.width, tiny.area.height), (10, 4));
+        assert!(buffer_row_text(&tiny, 3).contains("       h"));
+        assert!(tiny
+            .cell((8, 3))
+            .is_some_and(|cell| cell.modifier.contains(Modifier::REVERSED)));
+    }
+
+    #[test]
+    fn multiline_vertical_navigation_enters_history_only_at_line_boundaries() {
+        let config = CliConfig::default();
+        let history = vec!["older\nentry".to_string(), "newer\nentry".to_string()];
+        let mut model = TuiModel::new(&config);
+        apply_test_view(&mut model, &config, &[], &history);
+        model.input = "ab\nwxyz".to_string();
+        model.cursor = model.input.chars().count();
+
+        assert_eq!(
+            model.handle_key(&KeyEvent::new(KeyCode::Up, KeyModifiers::NONE)),
+            ModelKeyOutcome::Consumed
+        );
+        assert_eq!(model.cursor, 2, "Up clamps to the first line's length");
+        assert_eq!(model.history_index, None);
+        assert_eq!(
+            model.handle_key(&KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)),
+            ModelKeyOutcome::Consumed
+        );
+        assert_eq!(model.cursor, 5, "Down preserves the clamped column");
+        assert_eq!(
+            model.handle_key(&KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)),
+            ModelKeyOutcome::Ignored,
+            "Down on the last draft line falls through to history navigation"
+        );
+        assert_eq!(model.input, "ab\nwxyz");
+        assert_eq!(model.history_index, None);
+
+        assert_eq!(
+            model.handle_key(&KeyEvent::new(KeyCode::Up, KeyModifiers::NONE)),
+            ModelKeyOutcome::Consumed
+        );
+        assert_eq!(model.cursor, 2);
+        assert_eq!(
+            model.handle_key(&KeyEvent::new(KeyCode::Up, KeyModifiers::NONE)),
+            ModelKeyOutcome::Consumed
+        );
+        assert_eq!(model.input, "newer\nentry");
+        assert_eq!(model.history_index, Some(1));
+        assert_eq!(
+            model.handle_key(&KeyEvent::new(KeyCode::Up, KeyModifiers::NONE)),
+            ModelKeyOutcome::Consumed
+        );
+        assert_eq!(model.input, "older\nentry", "history entries remain navigable");
+        assert_eq!(model.history_index, Some(0));
+        model.handle_key(&KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        model.handle_key(&KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(model.input, "ab\nwxyz", "history restores the multiline draft");
+        assert_eq!(model.history_index, None);
+
+        model.cursor = 5;
+        assert_eq!(
+            model.handle_key(&KeyEvent::new(KeyCode::Home, KeyModifiers::NONE)),
+            ModelKeyOutcome::Consumed
+        );
+        assert_eq!(model.cursor, 3, "Home moves to the current line start");
+        assert_eq!(
+            model.handle_key(&KeyEvent::new(KeyCode::End, KeyModifiers::NONE)),
+            ModelKeyOutcome::Consumed
+        );
+        assert_eq!(model.cursor, 7, "End moves to the current line end");
+    }
+
+    #[test]
+    fn newline_binding_tracks_submit_default_and_echoes_multiline_submission() {
+        let config: CliConfig = serde_json::from_value(serde_json::json!({
+            "keybindings": { "submit": "ctrl+s" }
+        }))
+        .expect("partial config uses the submit-dependent newline default");
+        assert_eq!(config.keybindings.newline, "enter");
+        let mut model = TuiModel::new(&config);
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        let shift_enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT);
+        let ctrl_s = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL);
+        assert_eq!(model.action(&enter), Some(KeyAction::Newline));
+        assert_eq!(model.action(&ctrl_s), Some(KeyAction::Submit));
+        assert_eq!(model.action(&shift_enter), None);
+
+        type_input(&mut model, "first");
+        assert_eq!(model.handle_key(&enter), ModelKeyOutcome::Consumed);
+        type_input(&mut model, "second");
+        assert_eq!(
+            model.handle_key(&ctrl_s),
+            ModelKeyOutcome::Input(InputEvent::Line("first\nsecond".to_string()))
+        );
+        assert_eq!(model.lines.len(), 2);
+        assert_eq!(model.lines[0].text, format!("{}first", model.prompt));
+        let continuation_prefix = " ".repeat(Span::raw(model.prompt.as_str()).width());
+        assert_eq!(
+            model.lines[1].text,
+            format!("{continuation_prefix}second")
+        );
+        assert!(model
+            .lines
+            .iter()
+            .all(|transcript_line| !transcript_line.text.contains('\n')));
     }
 
     #[test]
@@ -1888,6 +2217,8 @@ mod tests {
         const SHOW: &str = "\x1b[?25h";
         const MOUSE_CAPTURE_ON: &str = "\x1b[?1000h";
         const MOUSE_CAPTURE_OFF: &str = "\x1b[?1000l";
+        const KEYBOARD_ENHANCEMENT_ON: &str = "\x1b[>1u";
+        const KEYBOARD_ENHANCEMENT_OFF: &str = "\x1b[<1u";
 
         let enters = transcript
             .match_indices(ENTER)
@@ -1957,6 +2288,23 @@ mod tests {
             assert!(
                 mouse_on < mouse_off,
                 "case {} mouse capture must be disabled after being enabled\n{transcript}",
+                case + 1
+            );
+            let kbd_on = segment.find(KEYBOARD_ENHANCEMENT_ON).unwrap_or_else(|| {
+                panic!(
+                    "case {} must enable keyboard enhancement after entering\n{transcript}",
+                    case + 1
+                )
+            });
+            let kbd_off = segment.find(KEYBOARD_ENHANCEMENT_OFF).unwrap_or_else(|| {
+                panic!(
+                    "case {} must restore keyboard enhancement before leaving\n{transcript}",
+                    case + 1
+                )
+            });
+            assert!(
+                kbd_on < kbd_off,
+                "case {} keyboard enhancement must be disabled after being enabled\n{transcript}",
                 case + 1
             );
         }

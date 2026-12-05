@@ -23,6 +23,7 @@ Use `[frontend_cli]` to adjust the interactive chatbot prompt, local history, an
 | Setting | Default | Action |
 | --- | --- | --- |
 | `submit` | `"enter"` | Submit the current input. |
+| `newline` | `"shift+enter"` (`"enter"` if `submit` is neither `"enter"` nor `"return"`) | Insert a newline in the prompt. |
 | `cancel_turn` | `"ctrl+c"` | Cancel the focused session's active turn. |
 | `next_session` | `"ctrl+n"` | Focus the next session. |
 | `scroll_up` | `"pageup"` | Scroll the transcript up. |
@@ -37,7 +38,7 @@ Write each binding as optional modifiers followed by one key name, separated by 
 
 Supported key names are any single-character key; `space`; `enter` or `return`; `esc` or `escape`; `tab`; `backspace`; `delete` or `del`; `insert` or `ins`; `up`, `down`, `left`, or `right`; `home`; `end`; `pageup` or `page-up`; `pagedown` or `page-down`; and `f1` through `f12`.
 
-All six actions must use distinct key chords. Empty, unsupported, or duplicate bindings make a configuration candidate invalid; on reload, rcode keeps the active bindings. For build instructions and the plain CLI/TUI distinction, see the [chatbot preset guide](/presets/chatbot).
+All seven actions must use distinct key chords. Empty, unsupported, or duplicate bindings make a configuration candidate invalid; on reload, rcode keeps the active bindings. The `newline` default is `"shift+enter"` unless `submit` is overridden to something other than `"enter"` or `"return"`, in which case it is `"enter"`. For build instructions and the plain CLI/TUI distinction, see the [chatbot preset guide](/presets/chatbot).
 
 ```toml
 [frontend_cli]
@@ -50,6 +51,7 @@ enable_mouse_scroll = false
 
 [frontend_cli.keybindings]
 submit = "enter"
+newline = "shift+enter"
 cancel_turn = "ctrl+c"
 next_session = "ctrl+n"
 scroll_up = "pageup"
@@ -59,7 +61,9 @@ quit = "ctrl+q"
 
 ## TUI prompt completion and history
 
-Typing `/` opens floating command completions and usage hints above the prompt; a prefix such as `/switch ` shows matching completions. Press `Tab` to insert a completion into the input, including known session IDs for `/switch` and `/close`. While the popup is open, `Up` and `Down` select candidates; `Esc` dismisses it. With the popup closed, `Up` and `Down` navigate input history, and moving past the newest entry restores the unsent draft.
+Typing `/` opens floating command completions and usage hints above the prompt; a prefix such as `/switch ` shows matching completions. Press `Tab` to insert a completion into the input, including known session IDs for `/switch` and `/close`. While the popup is open, `Up` and `Down` select candidates; `Esc` dismisses it. Use the `newline` binding to enter multi-line input (`Shift+Enter` by default, or `Enter` if `submit` is set to something other than `enter` or `return`). With the popup closed, `Up` and `Down` move between input lines before navigating input history; moving past the newest entry restores the unsent draft.
+
+On TUI startup, `rcode` enables Kitty keyboard disambiguation (`DISAMBIGUATE_ESCAPE_CODES`), so terminals supporting the Kitty keyboard protocol—such as Kitty, Ghostty, WezTerm, Alacritty, iTerm2 with CSI-u, and Windows Terminal—can distinguish `Shift+Enter` from `Enter`. If your terminal or multiplexer does not forward modified `Enter` chords (for example, macOS Terminal.app or `tmux` without `extended-keys`), rebind `submit` (for example, `submit = "ctrl+s"`), which automatically defaults `newline` to `"enter"`, or set an explicit chord for `newline`.
 
 Transcript scrolling uses `PageUp` and `PageDown` by default. To scroll with the mouse wheel, set `enable_mouse_scroll = true` under `[frontend_cli]`; it is disabled by default and hot-reloadable.
 

@@ -9,6 +9,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum KeyAction {
     Submit,
+    Newline,
     CancelTurn,
     NextSession,
     ScrollUp,
@@ -89,9 +90,21 @@ pub(crate) fn parse_binding(text: &str) -> Option<KeySpec> {
     Some(KeySpec { code, modifiers })
 }
 
+/// Chooses a newline chord that does not collide with the configured submit chord (`CLI-API-02`).
+pub(crate) fn default_newline_for_submit(submit: &str) -> &'static str {
+    if parse_binding(submit).is_some_and(|spec| {
+        spec.code == KeyCode::Enter && spec.modifiers == KeyModifiers::NONE
+    }) {
+        "shift+enter"
+    } else {
+        "enter"
+    }
+}
+
 /// Validated key bindings resolved from [`TuiKeybindings`].
 pub(crate) struct ParsedKeybindings {
     submit: KeySpec,
+    newline: KeySpec,
     cancel_turn: KeySpec,
     next_session: KeySpec,
     scroll_up: KeySpec,
@@ -103,6 +116,7 @@ impl ParsedKeybindings {
     pub(crate) fn parse(bindings: &TuiKeybindings) -> Option<Self> {
         Some(Self {
             submit: parse_binding(&bindings.submit)?,
+            newline: parse_binding(&bindings.newline)?,
             cancel_turn: parse_binding(&bindings.cancel_turn)?,
             next_session: parse_binding(&bindings.next_session)?,
             scroll_up: parse_binding(&bindings.scroll_up)?,
@@ -121,6 +135,8 @@ impl ParsedKeybindings {
             Some(KeyAction::NextSession)
         } else if self.submit.matches(key) {
             Some(KeyAction::Submit)
+        } else if self.newline.matches(key) {
+            Some(KeyAction::Newline)
         } else if self.scroll_up.matches(key) {
             Some(KeyAction::ScrollUp)
         } else if self.scroll_down.matches(key) {
@@ -142,6 +158,7 @@ impl Default for ParsedKeybindings {
 pub(crate) fn validate(bindings: &TuiKeybindings) -> Result<(), String> {
     let named = [
         ("submit", &bindings.submit),
+        ("newline", &bindings.newline),
         ("cancel_turn", &bindings.cancel_turn),
         ("next_session", &bindings.next_session),
         ("scroll_up", &bindings.scroll_up),
@@ -205,6 +222,7 @@ mod tests {
     fn default_bindings_match_the_documented_chords() {
         let defaults = TuiKeybindings::default();
         assert_eq!(defaults.submit, "enter");
+        assert_eq!(defaults.newline, "shift+enter");
         assert_eq!(defaults.cancel_turn, "ctrl+c");
         assert_eq!(defaults.next_session, "ctrl+n");
         assert_eq!(defaults.scroll_up, "pageup");
@@ -213,11 +231,25 @@ mod tests {
     }
 
     #[test]
+    fn default_newline_depends_on_the_submit_chord() {
+        assert_eq!(default_newline_for_submit("enter"), "shift+enter");
+        assert_eq!(default_newline_for_submit("return"), "shift+enter");
+        assert_eq!(default_newline_for_submit("ENTER"), "shift+enter");
+        assert_eq!(default_newline_for_submit("ctrl+s"), "enter");
+        assert_eq!(default_newline_for_submit(""), "enter");
+        assert_eq!(default_newline_for_submit("invalid"), "enter");
+    }
+
+    #[test]
     fn default_bindings_map_to_actions() {
         let bindings = ParsedKeybindings::default();
         assert_eq!(
             bindings.action(&KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
             Some(KeyAction::Submit)
+        );
+        assert_eq!(
+            bindings.action(&KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT)),
+            Some(KeyAction::Newline)
         );
         assert_eq!(
             bindings.action(&KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
@@ -251,6 +283,15 @@ mod tests {
         assert!(validate(&bindings).is_ok());
 
         bindings.submit = String::new();
+        assert!(validate(&bindings).is_err());
+
+        let mut bindings = TuiKeybindings::default();
+        bindings.newline = String::new();
+        assert!(validate(&bindings).is_err());
+
+        let mut bindings = TuiKeybindings::default();
+        bindings.submit = "ctrl+s".to_string();
+        bindings.newline = "ctrl+s".to_string();
         assert!(validate(&bindings).is_err());
 
         let mut bindings = TuiKeybindings::default();

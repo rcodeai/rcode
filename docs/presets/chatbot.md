@@ -74,6 +74,7 @@ The default bindings are:
 | Key | Action |
 | --- | --- |
 | `Enter` | Submit the current input. |
+| `Shift+Enter` | Insert a newline (`newline`); defaults to `Enter` if `submit` is set to something other than `enter` or `return`. |
 | `Ctrl+C` | Interrupt the focused session's active turn; when idle, use the graceful interrupt path. |
 | `Ctrl+N` | Focus the next known session. |
 | `Up` / `Down` | Navigate input history; while the completion popup is open, move through candidates. |
@@ -87,6 +88,7 @@ enable_mouse_scroll = true
 
 [frontend_cli.keybindings]
 submit = "enter"
+newline = "shift+enter"
 cancel_turn = "ctrl+c"
 next_session = "ctrl+n"
 scroll_up = "pageup"
@@ -100,6 +102,8 @@ The TUI keybindings are available only when the binary is built with `--features
 
 ### Prompt completion and history
 
-The TUI provides floating slash-command completions and usage hints above the prompt. Type `/` to browse commands, then press `Tab` to complete the selected candidate; after `/switch ` or `/close `, `Tab` can complete a known session ID. While the popup is open, `Up` / `Down` selects candidates and `Esc` dismisses it. With the popup closed, `Up` / `Down` navigates input history and restores an unsent draft when moving past the newest entry.
+The TUI provides floating slash-command completions and usage hints above the prompt. Type `/` to browse commands, then press `Tab` to complete the selected candidate; after `/switch ` or `/close `, `Tab` can complete a known session ID. While the popup is open, `Up` / `Down` selects candidates and `Esc` dismisses it. Use `Shift+Enter` (`newline`) to enter multi-line prompts. With the popup closed, `Up` / `Down` first move between input lines, then navigate input history and restore an unsent draft when moving past the newest entry.
+
+On TUI startup, `rcode` enables Kitty keyboard disambiguation (`DISAMBIGUATE_ESCAPE_CODES`), so terminals supporting the Kitty keyboard protocol—such as Kitty, Ghostty, WezTerm, Alacritty, iTerm2 with CSI-u, and Windows Terminal—can distinguish `Shift+Enter` from `Enter`. If your terminal or multiplexer does not forward modified `Enter` chords (for example, macOS Terminal.app or `tmux` without `extended-keys`), rebind `submit` (for example, `submit = "ctrl+s"`), which automatically defaults `newline` to `"enter"`, or set an explicit chord for `newline`.
 
 Mouse-wheel transcript scrolling is optional and disabled by default. Set `enable_mouse_scroll = true` in `[frontend_cli]` to enable it; the setting hot-reloads.
