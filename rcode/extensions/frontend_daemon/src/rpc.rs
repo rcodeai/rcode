@@ -15,7 +15,8 @@ use rcode_core::{
     ConfigReloader, CoreError, CoreResult, EventBus, EventReceiver, Scope, ScopeFilter,
 };
 use rcode_protocol::{
-    topics, AgentMetrics, LlmResponseChunkEvent, MetricsReader, ModelSpec, SessionClosedEvent,
+    complete_input, topics, AgentMetrics, CommandContext, CommandRegistry, CommandSpec,
+    CompletionSession, LlmResponseChunkEvent, MetricsReader, ModelSpec, SessionClosedEvent,
     SessionController, SessionCreatedEvent, SessionId, SessionStore, SubagentCompletedEvent,
     SubagentSpawnedEvent, ToolCallCompletedEvent, ToolCallStartedEvent, ToolOutputChunkEvent,
     TurnCompletedEvent, TurnId, TurnSubmittedEvent,
@@ -987,9 +988,85 @@ async fn dispatch(
         "session.close" => session_close(scope, params).await.map(Dispatch::Value),
         "turn.submit" => turn_submit(id, params, state, scope, work).await,
         "turn.cancel" => turn_cancel(scope, params).await.map(Dispatch::Value),
+        "command.list" => command_list(scope).map(Dispatch::Value),
+        "command.complete" => command_complete(scope, params).await.map(Dispatch::Value),
+        "command.execute" => command_execute(scope, params).await.map(Dispatch::Value),
         "config.reload" => config_reload(scope).await.map(Dispatch::Value),
         other => Err(RpcError::method_not_found(other)),
     }
+}
+
+fn command_list(scope: &Scope) -> Result<Value, RpcError> {
+    let specs = scope
+        .service::<CommandRegistry>()
+        .map_or_else(Vec::<CommandSpec>::new, |registry| registry.specs());
+    serde_json::to_value(specs).map_err(RpcError::from)
+}
+
+async fn command_complete(scope: &Scope, params: Value) -> Result<Value, RpcError> {
+    #[derive(Deserialize)]
+    struct CommandCompleteParams {
+        input: String,
+        #[serde(default)]
+        cursor: Option<usize>,
+        #[serde(default)]
+        session_id: Option<String>,
+    }
+
+    let CommandCompleteParams {
+        input,
+        cursor,
+        session_id,
+    } = parse_params(params)?;
+    let specs = scope
+        .service::<CommandRegistry>()
+        .map_or_else(Vec::<CommandSpec>::new, |registry| registry.specs());
+    let sessions = if let Some(controller) = scope.service::<dyn SessionController>() {
+        controller.list_active_sessions().await.map_err(RpcError::from)?
+    } else if let Some(store) = scope.service::<dyn SessionStore>() {
+        store.list_sessions().await.map_err(RpcError::from)?
+    } else {
+        Vec::new()
+    };
+    let sessions: Vec<CompletionSession> = sessions
+        .into_iter()
+        .map(|session| {
+            let focused = session_id.as_deref() == Some(session.session_id.0.as_str());
+            CompletionSession {
+                id: session.session_id,
+                title: session.title,
+                focused,
+                busy: false,
+            }
+        })
+        .collect();
+    let result = complete_input(
+        &input,
+        cursor.unwrap_or(input.len()),
+        &specs,
+        &sessions,
+    );
+    serde_json::to_value(result).map_err(RpcError::from)
+}
+
+async fn command_execute(scope: &Scope, params: Value) -> Result<Value, RpcError> {
+    #[derive(Deserialize)]
+    struct CommandExecuteParams {
+        input: String,
+        #[serde(default)]
+        session_id: Option<String>,
+    }
+
+    let CommandExecuteParams { input, session_id } = parse_params(params)?;
+    let registry = scope
+        .service::<CommandRegistry>()
+        .ok_or_else(|| RpcError::new(INTERNAL_ERROR, "command registry not registered"))?;
+    let context = CommandContext {
+        session_id: session_id.map(SessionId::new),
+        extra: serde_json::Map::new(),
+    };
+    let output = registry.execute(scope, &context, &input).await?;
+    serde_json::to_value(output).map_err(RpcError::from)
 }
 
 fn health(scope: &Scope) -> Result<Value, RpcError> {

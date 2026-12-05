@@ -1,5 +1,7 @@
 //! Local slash-command parsing (`CLI-ACC-01`).
 
+use rcode_protocol::CommandArgKind;
+
 /// Built-in frontend command or a normal prompt destined for the focused session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Command {
@@ -25,21 +27,11 @@ pub(crate) struct CommandSpec {
     pub usage: &'static str,
     pub summary: &'static str,
     pub takes_argument: bool,
+    pub arg_kind: CommandArgKind,
 }
 
-macro_rules! define_command_specs {
-    ($(($name:literal, $usage:literal, $summary:literal, $padding:literal, $takes_argument:literal, $aliases:expr)),+ $(,)?) => {
-        #[cfg_attr(not(any(feature = "tui", test)), allow(dead_code))]
-        pub(crate) const COMMAND_SPECS: &[CommandSpec] = &[
-            $(CommandSpec {
-                name: $name,
-                usage: $usage,
-                summary: $summary,
-                aliases: $aliases,
-                takes_argument: $takes_argument,
-            },)+
-        ];
-
+macro_rules! define_help_text {
+    ($(($usage:literal, $summary:literal, $padding:literal)),+ $(,)?) => {
         pub(crate) const HELP_TEXT: &str = concat!(
             "commands:\n",
             $("  ", $usage, $padding, $summary, "\n",)+
@@ -48,17 +40,45 @@ macro_rules! define_command_specs {
     };
 }
 
-define_command_specs! {
-    ("/help", "/help", "show this help", "              ", false, &[]),
-    ("/config", "/config", "show the active frontend_cli configuration", "            ", false, &[]),
-    ("/model", "/model [spec|fallbacks|reset]", "show or update session model and fallbacks", "        ", true, &[]),
-    ("/new", "/new [title]", "create and focus a new session", "       ", true, &[]),
-    ("/sessions", "/sessions", "list known sessions", "          ", false, &[]),
-    ("/switch", "/switch <id>", "focus another session", "       ", true, &[]),
-    ("/close", "/close [id]", "close the focused or given session", "        ", true, &[]),
-    ("/reload", "/reload", "reload configuration from disk/environment", "            ", false, &[]),
-    ("/exit", "/exit, /q", "exit the CLI", "          ", false, &["/q"]),
+define_help_text! {
+    ("/help", "show this help", "              "),
+    ("/config", "show the active frontend_cli configuration", "            "),
+    ("/model [spec|fallbacks|reset]", "show or update session model and fallbacks", "        "),
+    ("/new [title]", "create and focus a new session", "       "),
+    ("/sessions", "list known sessions", "          "),
+    ("/switch <id>", "focus another session", "       "),
+    ("/close [id]", "close the focused or given session", "        "),
+    ("/reload", "reload configuration from disk/environment", "            "),
+    ("/exit, /q", "exit the CLI", "          "),
 }
+
+#[cfg_attr(not(any(feature = "tui", test)), allow(dead_code))]
+pub(crate) const LOCAL_COMMAND_SPECS: &[CommandSpec] = &[
+    CommandSpec {
+        name: "/config",
+        aliases: &[],
+        usage: "/config",
+        summary: "show the active frontend_cli configuration",
+        takes_argument: false,
+        arg_kind: CommandArgKind::None,
+    },
+    CommandSpec {
+        name: "/switch",
+        aliases: &[],
+        usage: "/switch <id>",
+        summary: "focus another session",
+        takes_argument: true,
+        arg_kind: CommandArgKind::SessionId,
+    },
+    CommandSpec {
+        name: "/exit",
+        aliases: &["/q"],
+        usage: "/exit, /q",
+        summary: "exit the CLI",
+        takes_argument: false,
+        arg_kind: CommandArgKind::None,
+    },
+];
 
 /// Parses one input line without performing any I/O.
 pub(crate) fn parse(input: &str) -> Command {
@@ -118,11 +138,15 @@ mod tests {
             parse("/model openai/gpt-4.1:high openai/o3"),
             Command::Model(Some("openai/gpt-4.1:high openai/o3".to_string()))
         );
-        let model = COMMAND_SPECS
+        let switch = LOCAL_COMMAND_SPECS
             .iter()
-            .find(|spec| spec.name == "/model")
-            .expect("model command is registered");
-        assert!(model.takes_argument);
+            .find(|spec| spec.name == "/switch")
+            .expect("switch is a local command");
+        assert!(switch.takes_argument);
+        assert_eq!(switch.arg_kind, CommandArgKind::SessionId);
+        assert!(!LOCAL_COMMAND_SPECS
+            .iter()
+            .any(|spec| spec.name == "/model"));
         assert!(HELP_TEXT.contains("/model [spec|fallbacks|reset]"));
     }
 }

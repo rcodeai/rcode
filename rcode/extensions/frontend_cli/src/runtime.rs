@@ -18,8 +18,9 @@ use rcode_core::{
 use rcode_protocol::hooks;
 use rcode_protocol::topics;
 use rcode_protocol::{
-    session_metadata_keys, FrontendOutputDisplayEvent, FrontendOutputHookPayload, ModelSpec,
-    SessionController, SessionId, TurnCompletionStatus, TurnSubmittedEvent,
+    session_metadata_keys, CommandContext, CommandRegistry, CommandSpec, FrontendOutputDisplayEvent,
+    FrontendOutputHookPayload, ModelSpec, SessionController, SessionId, TurnCompletionStatus,
+    TurnSubmittedEvent,
 };
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -58,6 +59,7 @@ pub(crate) struct Ui {
     config_rx: watch::Receiver<Arc<ConfigSnapshot>>,
     config_watch_open: bool,
     config_version: u64,
+    command_specs: Vec<CommandSpec>,
     stream_open: bool,
     /// Sessions whose active turn produced assistant text (prevents duplicate fallback text).
     turn_text: HashSet<SessionId>,
@@ -74,6 +76,10 @@ impl Ui {
     ) -> Self {
         let config_rx = scope.config_store().subscribe();
         let config_version = scope.config().version();
+        let command_specs = scope
+            .service::<CommandRegistry>()
+            .map(|registry| registry.specs())
+            .unwrap_or_default();
         Self {
             scope,
             state,
@@ -83,6 +89,7 @@ impl Ui {
             config_rx,
             config_watch_open: true,
             config_version,
+            command_specs,
             stream_open: false,
             turn_text: HashSet::new(),
             interrupt_count: 0,
@@ -357,6 +364,7 @@ impl Ui {
         let view = UiView {
             config: &state.config,
             config_version: self.config_version,
+            command_specs: &self.command_specs,
             sessions: &state.sessions,
             history: state.history.entries(),
             focused: state.focused.as_ref(),
@@ -868,6 +876,31 @@ impl Ui {
             self.notice("a turn is already running; wait for it to finish")
                 .await?;
             return Ok(LineOutcome::Continue);
+        }
+        if !matches!(
+            &command,
+            Command::Config
+                | Command::Switch(_)
+                | Command::Exit
+                | Command::Prompt(_)
+                | Command::Empty
+        ) {
+            if let Some(registry) = self.scope.service::<CommandRegistry>() {
+                let context = CommandContext {
+                    session_id: lock(&self.state).focused.clone(),
+                    ..CommandContext::default()
+                };
+                match registry.execute(&self.scope, &context, trimmed).await {
+                    Ok(output) => {
+                        self.notice(&output.content).await?;
+                    }
+                    Err(error) => {
+                        self.notice(&error.to_string()).await?;
+                    }
+                }
+                self.finish_command().await?;
+                return Ok(LineOutcome::Continue);
+            }
         }
 
         match command {

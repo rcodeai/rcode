@@ -1,4 +1,5 @@
 mod checkpoint;
+mod commands;
 mod config;
 mod lease;
 mod memory;
@@ -20,7 +21,7 @@ use rcode_core::{
     CheckpointParticipation, CoreError, CoreResult, Extension, QuiescePhase, Scope, ScopeFilter,
 };
 use rcode_protocol::topics;
-use rcode_protocol::{AgentMailboxMessage, TurnSubmittedEvent};
+use rcode_protocol::{AgentMailboxMessage, CommandRegistry, TurnSubmittedEvent};
 use std::sync::{Arc, Mutex};
 
 /// Event source recorded on every event published by this extension.
@@ -83,11 +84,11 @@ impl Extension for AgentRuntimeExtension {
         ))))
     }
 
-    /// Reads/validates initial configuration, registers `config.validate`, registers the
-    /// `SessionController`/`SubagentSpawner` services, and subscribes to the two consumed topics
-    /// before `run` starts.
+    /// Reads/validates initial configuration, registers `config.validate`,
+    /// `SessionController`/`SubagentSpawner`, and shared session/model commands, then subscribes
+    /// to the two consumed topics before `run` starts.
     ///
-    /// Spec: AGT-API-01, AGT-API-02, CTR-API-02, PROTO-API-06
+    /// Spec: AGT-API-01, AGT-API-02, AGT-API-09, CTR-API-02, PROTO-API-06
     async fn init(&self, scope: &Scope) -> CoreResult<()> {
         let initial_config = config::read_config(scope)?;
         initial_config.validate()?;
@@ -102,6 +103,10 @@ impl Extension for AgentRuntimeExtension {
         config::register_validator(scope)?;
         let runtime = RuntimeCore::new(scope.clone());
         runtime.register(scope)?;
+        let registry = scope.get_or_init_service::<CommandRegistry, _>(|| {
+            Arc::new(CommandRegistry::default())
+        });
+        commands::register(&registry)?;
 
         // Subscriptions are established before `run` so no submission can be lost. Ownership is
         // handed to the runtime so a quiesce phase can drain them when `run` never started.

@@ -907,6 +907,7 @@ dependencies = [
  "async-trait",
  "notify",
  "rcode-core",
+ "rcode-protocol",
  "serde",
  "serde_json",
  "tokio",

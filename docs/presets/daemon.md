@@ -82,6 +82,9 @@ A server notification has a `method` and `params` but no `id`. With `stdio_ndjso
 | `turn.submit` | Required `session_id` (string) and `input` (string). | Waits for the turn to finish and returns the full `TurnCompletedEvent`—not an immediate turn ID. The connection is subscribed to that session for streamed events. |
 | `turn.cancel` | Required `session_id` (string); optional `turn_id` (string). | Boolean indicating whether a turn was cancelled. |
 | `config.reload` | None; use `{}` or omit `params`. | Configuration reload outcome with `status` (`Applied`, `Partial`, or `Unchanged`), `version`, and `pending_paths`. |
+| `command.list` | None; use `{}` or omit `params`. | Array of `CommandSpec` objects registered in `CommandRegistry` (including `/help` and extension-registered shared commands). |
+| `command.complete` | Required `input` (string); optional `cursor` (byte offset integer, defaults to `input.len()`) and `session_id` (string). | `CompletionResult` object (`candidates`, `hint`, `replace_range`) or `null` when no command completion applies. |
+| `command.execute` | Required `input` (string); optional `session_id` (string). | `CommandOutput` object (`content`, optional `data`) from executing a registered shared command (`DMN-ACC-14`). |
 
 A `TurnCompletedEvent` result contains `session_id`, `agent_id`, `turn_id`, `status`, `final_content`, `error`, and `total_usage` (`input_tokens` and `output_tokens`). `status` is one of `completed`, `short_circuited`, `cancelled`, `max_iterations_reached`, or `failed`. A `Partial` reload has at least one pending restart-required path; `Unchanged` means there are no pending paths and no effective configuration change.
 

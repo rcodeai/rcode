@@ -1,0 +1,48 @@
+//! `CFG-ACC-17`: `/reload` is registered as a shared command and reports reload outcomes.
+
+use rcode_core::{ConfigDocument, ConfigPath, Scope};
+use rcode_protocol::{CommandContext, CommandRegistry};
+use serde_json::json;
+
+#[tokio::test]
+async fn reload_command_triggers_reload_and_formats_pending_restart_paths() {
+    let directory = tempfile::tempdir().expect("temporary config directory");
+    let config_path = directory.path().join("config.toml");
+    std::fs::write(&config_path, "[example]\nvalue = 1\n").expect("write initial config");
+
+    let mut initial_config = ConfigDocument::new();
+    initial_config.insert(
+        "config_loader".to_string(),
+        json!({"path": config_path.to_string_lossy().to_string()}),
+    );
+    let scope = Scope::new_root(initial_config);
+    scope
+        .config_store()
+        .declare_restart_required(
+            ConfigPath::new(["example", "value"]).expect("restart-required path"),
+        )
+        .expect("declare restart-required path");
+
+    let extension = rcode_config_loader::create_extension().expect("extension factory");
+    extension.init(&scope).await.expect("initialize config loader");
+    scope
+        .config_store()
+        .freeze_startup()
+        .expect("freeze startup configuration");
+
+    std::fs::write(&config_path, "[example]\nvalue = 2\n").expect("write changed config");
+    let registry = scope
+        .require_service::<CommandRegistry>()
+        .expect("shared command registry");
+    let output = registry
+        .execute(&scope, &CommandContext::default(), "/reload")
+        .await
+        .expect("reload command succeeds");
+
+    assert_eq!(
+        output.content,
+        "config reloaded: Partial (version 1); pending restart-required paths: example.value"
+    );
+    assert!(!output.is_error);
+    extension.shutdown(&scope).await.expect("shutdown config loader");
+}

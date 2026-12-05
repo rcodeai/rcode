@@ -3,7 +3,7 @@
 use crate::config::CliConfig;
 use async_trait::async_trait;
 use rcode_core::CoreResult;
-use rcode_protocol::{SessionId, SessionMeta, TurnId};
+use rcode_protocol::{CommandSpec, SessionId, SessionMeta, TurnId};
 use std::collections::{HashMap, HashSet};
 
 /// Visual classification of one output write.
@@ -33,6 +33,7 @@ pub(crate) enum InputEvent {
 pub(crate) struct UiView<'a> {
     pub(crate) config: &'a CliConfig,
     pub(crate) config_version: u64,
+    pub(crate) command_specs: &'a [CommandSpec],
     pub(crate) sessions: &'a [SessionMeta],
     pub(crate) history: &'a [String],
     pub(crate) focused: Option<&'a SessionId>,

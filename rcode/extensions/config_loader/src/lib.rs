@@ -22,7 +22,11 @@ use async_trait::async_trait;
 use rcode_core::{
     BoxFuture, CheckpointParticipation, ConfigDocument, ConfigPath, ConfigReloadFailedEvent,
     ConfigReloadOutcome, ConfigReloader, ConfigValidationPayload, CoreError, CoreResult, Extension,
+    ConfigReloadStatus,
     HookOutcome, QuiescePhase, Scope, HOOK_CONFIG_VALIDATE, TOPIC_CONFIG_RELOAD_FAILED,
+};
+use rcode_protocol::{
+    CommandArgKind, CommandContext, CommandOutput, CommandRegistry, CommandSpec, SharedCommand,
 };
 use serde::{Deserialize, Serialize};
 use std::io::Write;
@@ -823,6 +827,73 @@ impl ConfigReloader for LoaderCore {
     }
 }
 
+struct ReloadCommand {
+    spec: CommandSpec,
+}
+
+impl ReloadCommand {
+    fn new() -> Self {
+        Self {
+            spec: CommandSpec {
+                name: "/reload".to_string(),
+                aliases: Vec::new(),
+                usage: "/reload".to_string(),
+                summary: "reload configuration from disk/environment".to_string(),
+                takes_argument: false,
+                arg_kind: CommandArgKind::None,
+            },
+        }
+    }
+}
+
+#[async_trait]
+impl SharedCommand for ReloadCommand {
+    fn spec(&self) -> &CommandSpec {
+        &self.spec
+    }
+
+    async fn execute(
+        &self,
+        scope: &Scope,
+        _ctx: &CommandContext,
+        _args: Option<&str>,
+    ) -> CoreResult<CommandOutput> {
+        let reloader = scope
+            .service::<dyn ConfigReloader>()
+            .ok_or(CoreError::ServiceMissing(std::any::type_name::<dyn ConfigReloader>()))?;
+        let outcome = reloader.reload_now().await?;
+        Ok(CommandOutput {
+            content: format_reload_outcome(&outcome),
+            is_error: false,
+            extra: serde_json::Map::new(),
+        })
+    }
+}
+
+fn format_reload_outcome(outcome: &ConfigReloadOutcome) -> String {
+    let status = match outcome.status {
+        ConfigReloadStatus::Applied => "Applied",
+        ConfigReloadStatus::Partial => "Partial",
+        ConfigReloadStatus::Unchanged => "Unchanged",
+    };
+    let mut text = format!("config reloaded: {status} (version {})", outcome.version);
+    if !outcome.pending_paths.is_empty() {
+        text.push_str("; pending restart-required paths: ");
+        for (path_index, path) in outcome.pending_paths.iter().enumerate() {
+            if path_index > 0 {
+                text.push_str(", ");
+            }
+            for (segment_index, segment) in path.segments().iter().enumerate() {
+                if segment_index > 0 {
+                    text.push('.');
+                }
+                text.push_str(segment);
+            }
+        }
+    }
+    text
+}
+
 struct ConfigLoaderExtension {
     core: Arc<LoaderCore>,
 }
@@ -869,6 +940,13 @@ impl Extension for ConfigLoaderExtension {
         let core: Arc<LoaderCore> = Arc::clone(&self.core);
         let service: Arc<dyn ConfigReloader> = core;
         if let Err(error) = scope.register_service::<dyn ConfigReloader>(service) {
+            self.core.shutdown_cleanup();
+            return Err(error);
+        }
+        let registry = scope.get_or_init_service(|| {
+            Arc::new(CommandRegistry::default())
+        });
+        if let Err(error) = registry.register(Arc::new(ReloadCommand::new())) {
             self.core.shutdown_cleanup();
             return Err(error);
         }

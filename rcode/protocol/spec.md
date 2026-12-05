@@ -17,6 +17,7 @@
 - **LLM Provider Contract & Registry (`PROTO-API-05`)**: `LlmRequest`, `LlmStreamEvent`, `LlmResponse`, async `LlmProvider` trait, and thread-safe `ProviderRegistry` (supporting registration, hot upsert, and removal).
 - **Session Store, Session Lease, Session Controller, & Subagent Spawner Traits (`PROTO-API-06`)**: Async `SessionStore`, `SessionLease`, `SessionController`, and `SubagentSpawner` traits so storage backends, frontends, and tools/user extensions never couple to `rcode-agent-runtime` or `rcode-session-store`. A shared multiwriter backend exposes per-session exclusive leases through a session-bound `SessionLease` handle, distinguishes passive stored-session listings from process-local active listings, admits already-stored sessions through explicit attach, and lets spawn methods accept an optional caller-captured `WorkspacePolicy` snapshot that only ever narrows children.
 - **Read-Only Metrics Contract (`PROTO-API-07`)**: `AgentMetrics` DTO and read-only `MetricsReader` service trait so frontends and user extensions can query live observability metrics without depending on `rcode-observability`.
+- **Shared Command Registry & Completion (`PROTO-API-08`)**: Serializable `CommandSpec` / `CommandArgKind`, `CommandContext`, `CommandOutput`, `SharedCommand` trait, thread-safe `CommandRegistry` (pre-registering only `/help`), and pure `complete_input` helper with `CompletionSession` / `CompletionCandidate` / `CompletionResult` so extensions register shared commands and both CLI/TUI and daemon frontends share one command/completion engine.
 
 ## Public Contract
 
@@ -998,6 +999,112 @@ pub trait MetricsReader: Send + Sync {
 }
 ```
 
+- **`PROTO-API-08` (Shared Command Registry & Completion Contract)**: Enables extensions to register shared slash commands without coupling to frontends, and enables CLI/TUI and daemon frontends to share one zero-I/O command execution and completion engine (`DIR-INV-02`, `ARCH-INV-02`).
+
+```rust
+// Spec: PROTO-API-08
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommandArgKind {
+    None,
+    FreeText,
+    SessionId,
+    Custom,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandSpec {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
+    pub usage: String,
+    pub summary: String,
+    pub takes_argument: bool,
+    pub arg_kind: CommandArgKind,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandContext {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<SessionId>,
+    #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
+    pub extra: serde_json::Map<String, Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandOutput {
+    pub content: String,
+    #[serde(default)]
+    pub is_error: bool,
+    #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
+    pub extra: serde_json::Map<String, Value>,
+}
+
+#[async_trait::async_trait]
+pub trait SharedCommand: Send + Sync {
+    fn spec(&self) -> &CommandSpec;
+    async fn execute(
+        &self,
+        scope: &rcode_core::Scope,
+        ctx: &CommandContext,
+        args: Option<&str>,
+    ) -> rcode_core::CoreResult<CommandOutput>;
+}
+
+pub struct CommandRegistry {
+    /* thread-safe RwLock storage; Default pre-registers `/help` */
+}
+
+impl CommandRegistry {
+    pub fn new() -> Self;
+    pub fn register(&self, command: std::sync::Arc<dyn SharedCommand>) -> rcode_core::CoreResult<()>;
+    pub fn get(&self, name_or_alias: &str) -> Option<std::sync::Arc<dyn SharedCommand>>;
+    pub fn specs(&self) -> Vec<CommandSpec>;
+    pub async fn execute(
+        &self,
+        scope: &rcode_core::Scope,
+        ctx: &CommandContext,
+        input: &str,
+    ) -> rcode_core::CoreResult<CommandOutput>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompletionSession {
+    pub id: SessionId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub focused: bool,
+    #[serde(default)]
+    pub busy: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompletionCandidate {
+    pub insert_text: String,
+    pub label: String,
+    pub description: String,
+    pub trailing_space: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompletionResult {
+    pub candidates: Vec<CompletionCandidate>,
+    pub hint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replace_range: Option<(usize, usize)>,
+}
+
+pub fn complete_input(
+    input: &str,
+    cursor: usize,
+    commands: &[CommandSpec],
+    sessions: &[CompletionSession],
+) -> Option<CompletionResult>;
+```
+
+Command registry semantics (`PROTO-API-08`): `CommandRegistry::default()` (and `new()`) pre-registers only `/help`, which reads `specs()` from the registry itself without referencing any extension or domain command. `register` validates that `spec.name` starts with `/` (and every alias starts with `/`) and rejects duplicate command names or colliding aliases with `CoreError::External`. `specs()` returns deterministic sorted `CommandSpec` entries. `execute` parses `/<cmd> [args]`, resolves by name or alias, and invokes `SharedCommand::execute`. `complete_input` is pure and zero-I/O: it matches command names/aliases by prefix when completing the command token, and matches `SessionId` / title (case-insensitive prefix) for `CommandArgKind::SessionId` arguments, returning `replace_range` in byte offsets.
+
 ### Invariants
 
 - **`PROTO-INV-01` (Pure Contract Layer)**: `rcode-protocol` contains only DTOs, typed key/topic/hook constants, pure validation/narrowing helpers (`WorkspacePolicy::narrow`), and thin thread-safe registries/traits with zero I/O or async runtime spawning.
@@ -1013,6 +1120,7 @@ pub trait MetricsReader: Send + Sync {
 - **`PROTO-EXC-04`**: MUST NOT depend directly on `tokio`, HTTP, TLS, UI, or any crate under `extensions/`, `user_extensions/`, `presets/`, or `build_support/`.
 - **`PROTO-EXC-05`**: MUST NOT encode official extension identities, built-in tool names, built-in enable flags, or `rcode-tool-runtime` configuration semantics in `ToolRegistry` or any `PROTO-API-04` type.
 
+- **`PROTO-EXC-06`**: MUST NOT hardcode or pre-register extension-owned business commands (such as `/new`, `/sessions`, `/close`, `/model`, `/reload`, `/config`, `/switch`, or `/exit`) in `CommandRegistry` or `rcode-protocol`; only `/help` (which depends solely on `CommandRegistry::specs()`) may be pre-registered.
 ## Dependencies & Configuration
 
 - **Crate Dependencies**:
@@ -1034,6 +1142,7 @@ pub trait MetricsReader: Send + Sync {
 - **`PROTO-ACC-06`**: Deterministic batch-visibility tests verify `set_visibility_batch` validate-all-before-commit: a batch containing one foreign/reservation-only reservation or a duplicate name is rejected and leaves every name's visibility unchanged; a valid multi-name batch switching a set of reserved tools from one visibility map to another applies as one atomic transition. Concurrent reader threads started behind a `std::sync::Barrier` repeatedly call `list`/`definitions`/`get` while the batch commits; every observed `list`/`definitions` result restricted to the batch names is exactly the old visibility map or exactly the new one (never mixed), each single-name `get` observes old or new, and an `Arc<dyn Tool>` obtained before the commit remains usable. Synchronization uses only barriers/oneshot-style gates, with no sleeps.
 - **`PROTO-ACC-07`**: Deterministic mock-based tests verify the session lease surface: `dyn SessionStore` and `dyn SessionLease` are object-safe and usable behind `Arc`; `lease_session` returns a handle whose `session_id` equals the acquired ID; `append_message`/`load_messages`/`fork_messages` take no session ID and operate only on that bound session; an explicit `release` is idempotent, and operations after release return the identity-populated `CoreError::External` without writing; cloning the `Arc` does not acquire a second lease; and `cargo check -p rcode-protocol` still shows no direct `tokio`, filesystem, or `uuid` dependency (`PROTO-ACC-02`).
 - **`PROTO-ACC-08`**: Deterministic mock-based tests verify passive-listing semantics under concurrent deletion (`PROTO-API-06`, `PROTO-INV-04`): `list_sessions` acquires no lease, so a call completes while another caller holds a session lease, and the listing is non-atomic by contract. When the store reports `NotFound` for an entry enumerated before its metadata is read (simulating another cooperating process deleting that session mid-listing), the listing skips that entry and returns the remaining metadata in ascending `SessionId` order; when the store reports any non-`NotFound` failure for an entry — permission, malformed metadata, corruption, or another I/O error — the `list_sessions` call fails with that propagated error instead of silently dropping the entry; and a store whose namespace root is absent (enumeration reports `NotFound` for the root itself) still returns `Ok` with an empty list, preserving the initial empty-root semantics rather than treating the root as a vanished entry.
+- **`PROTO-ACC-09`**: Unit tests verify `CommandRegistry` (`/help` pre-registration, custom `SharedCommand` registration, duplicate/alias collision rejection, deterministic `specs()`, and `execute` dispatch) and `complete_input` (command prefix matching, alias matching, `SessionId` argument filtering by ID and case-insensitive title, `replace_range` calculation, and DTO JSON round-trips).
 
 ## Decisions
 

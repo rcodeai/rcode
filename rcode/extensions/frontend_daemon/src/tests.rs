@@ -17,12 +17,13 @@ use rcode_core::{
     TOPIC_CONFIG_RESTART_REQUIRED,
 };
 use rcode_protocol::{
-    topics, AgentId, AgentMetrics, ContextMode, DialogMessage, FinishReason, LlmEventStream,
-    LlmProvider, LlmRequest, LlmResponse, LlmResponseChunkEvent, MetricsReader, ProviderRegistry,
-    SessionClosedEvent, SessionController, SessionCreatedEvent, SessionId, SessionMeta,
+    topics, AgentId, AgentMetrics, CommandArgKind, CommandContext, CommandOutput, CommandRegistry,
+    CommandSpec, ContextMode, DialogMessage, FinishReason, LlmEventStream, LlmProvider, LlmRequest,
+    LlmResponse, LlmResponseChunkEvent, MetricsReader, ProviderRegistry, SessionClosedEvent,
+    SessionController, SessionCreatedEvent, SessionId, SessionMeta, SharedCommand,
     SubagentCompletedEvent, SubagentSpawnedEvent, TokenUsage, ToolCallCompletedEvent,
-    ToolCallRequest, ToolCallResult, ToolCallStartedEvent, ToolOutputChunkEvent,
-    TurnCompletedEvent, TurnCompletionStatus, TurnId,
+    ToolCallRequest, ToolCallResult, ToolCallStartedEvent, ToolOutputChunkEvent, TurnCompletedEvent,
+    TurnCompletionStatus, TurnId,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -303,6 +304,38 @@ impl SessionController for MockController {
         lock_or_recover(&self.cancelled)
             .push((session_id.0.clone(), turn_id.map(|id| id.0.clone())));
         Ok(true)
+    }
+}
+
+struct SessionContextCommand {
+    spec: CommandSpec,
+}
+
+#[async_trait::async_trait]
+impl SharedCommand for SessionContextCommand {
+    fn spec(&self) -> &CommandSpec {
+        &self.spec
+    }
+
+    async fn execute(
+        &self,
+        _scope: &Scope,
+        context: &CommandContext,
+        args: Option<&str>,
+    ) -> CoreResult<CommandOutput> {
+        Ok(CommandOutput {
+            content: format!(
+                "context={}; args={}",
+                context
+                    .session_id
+                    .as_ref()
+                    .map(|session_id| session_id.0.as_str())
+                    .unwrap_or_default(),
+                args.unwrap_or_default()
+            ),
+            is_error: false,
+            extra: serde_json::Map::new(),
+        })
     }
 }
 
@@ -1135,6 +1168,147 @@ async fn stdio_ndjson_rpc_methods_generate_and_preserve_turn_ids() {
         .await
         .expect("stdio connection shutdown");
     runtime.abort();
+}
+
+// Spec: DMN-ACC-14.
+#[tokio::test]
+async fn command_rpc_lists_completes_and_executes_shared_commands() {
+    let config = DaemonConfig {
+        transport: DaemonTransport::StdioNdjson,
+        ..DaemonConfig::default()
+    };
+    let scope = Scope::new_root(document(&config));
+    scope
+        .register_service::<dyn SessionController>(Arc::new(MockController::default()))
+        .expect("register session controller");
+    let registry = Arc::new(CommandRegistry::new());
+    registry
+        .register(Arc::new(SessionContextCommand {
+            spec: CommandSpec {
+                name: "/focus".to_string(),
+                aliases: vec!["/f".to_string()],
+                usage: "/focus <session_id>".to_string(),
+                summary: "select a session".to_string(),
+                takes_argument: true,
+                arg_kind: CommandArgKind::SessionId,
+            },
+        }))
+        .expect("register focus command");
+    scope
+        .register_service::<CommandRegistry>(registry)
+        .expect("register command registry");
+    let (mut client, serve_task) = creator_client(&scope).await;
+    let session_id = client.create_session("commands").await;
+
+    let list_id = client.send_request("command.list", json!({})).await;
+    let (list, _) = client.read_until_response(list_id).await;
+    let specs = list["result"].as_array().expect("command spec array");
+    assert!(specs.iter().any(|spec| {
+        spec["name"].as_str() == Some("/focus") && spec["aliases"] == json!(["/f"])
+    }));
+    assert!(specs
+        .iter()
+        .any(|spec| spec["name"].as_str() == Some("/help")));
+
+    let alias_id = client
+        .send_request("command.complete", json!({ "input": "/f" }))
+        .await;
+    let (alias_completion, _) = client.read_until_response(alias_id).await;
+    assert_eq!(
+        alias_completion["result"]["candidates"][0]["insert_text"],
+        json!("/focus")
+    );
+    assert_eq!(alias_completion["result"]["replace_range"], json!([0, 2]));
+
+    let session_completion_id = client
+        .send_request(
+            "command.complete",
+            json!({ "input": "/focus ", "session_id": session_id.as_str() }),
+        )
+        .await;
+    let (session_completion, _) = client.read_until_response(session_completion_id).await;
+    let candidates = session_completion["result"]["candidates"]
+        .as_array()
+        .expect("session completion candidates");
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0]["insert_text"], json!(session_id));
+    assert_eq!(
+        candidates[0]["label"],
+        json!(format!("{session_id} (commands) [*]"))
+    );
+    assert_eq!(
+        session_completion["result"]["replace_range"],
+        json!([7, 7])
+    );
+
+    let execute_id = client
+        .send_request(
+            "command.execute",
+            json!({
+                "input": format!("/focus {session_id}"),
+                "session_id": session_id.as_str(),
+            }),
+        )
+        .await;
+    let (execute, _) = client.read_until_response(execute_id).await;
+    assert_eq!(
+        execute["result"]["content"],
+        json!(format!("context={session_id}; args={session_id}"))
+    );
+    assert_eq!(execute["result"]["is_error"], json!(false));
+
+    let help_id = client
+        .send_request("command.execute", json!({ "input": "/help" }))
+        .await;
+    let (help, _) = client.read_until_response(help_id).await;
+    assert!(help["result"]["content"]
+        .as_str()
+        .expect("help content")
+        .contains("/focus <session_id>"));
+
+    scope.request_shutdown();
+    finish_run(serve_task)
+        .await
+        .expect("stdio connection shutdown");
+}
+
+// Spec: DMN-ACC-14.
+#[tokio::test]
+async fn command_rpc_handles_missing_registry() {
+    let config = DaemonConfig {
+        transport: DaemonTransport::StdioNdjson,
+        ..DaemonConfig::default()
+    };
+    let scope = Scope::new_root(document(&config));
+    scope
+        .register_service::<dyn SessionController>(Arc::new(MockController::default()))
+        .expect("register session controller");
+    let (mut client, serve_task) = creator_client(&scope).await;
+
+    let list_id = client.send_request("command.list", json!({})).await;
+    let (list, _) = client.read_until_response(list_id).await;
+    assert_eq!(list["result"], json!([]));
+
+    let complete_id = client
+        .send_request("command.complete", json!({ "input": "/" }))
+        .await;
+    let (complete, _) = client.read_until_response(complete_id).await;
+    assert_eq!(complete["result"]["candidates"], json!([]));
+
+    let execute_id = client
+        .send_request("command.execute", json!({ "input": "/help" }))
+        .await;
+    let (execute, _) = client.read_until_response(execute_id).await;
+    assert_eq!(execute["error"]["code"], json!(-32603));
+    assert_eq!(
+        execute["error"]["message"],
+        json!("command registry not registered")
+    );
+
+    scope.request_shutdown();
+    finish_run(serve_task)
+        .await
+        .expect("stdio connection shutdown");
 }
 
 // Spec: DMN-ACC-13.

@@ -4,7 +4,7 @@
 //! (`CLI-EXC-03`). Terminal restoration is RAII-guarded so raw mode is never left active
 //! (`CLI-EXC-04`).
 
-use crate::commands::COMMAND_SPECS;
+use crate::commands::LOCAL_COMMAND_SPECS;
 use crate::config::{CliConfig, TuiKeybindings};
 use crate::keys::{KeyAction, ParsedKeybindings};
 use crate::surface::{InputEvent, OutputKind, Surface, UiView};
@@ -23,6 +23,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use ratatui::{Frame, Terminal};
 use rcode_core::{CoreError, CoreResult};
+use rcode_protocol::CompletionSession;
 use std::io::IsTerminal;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -64,19 +65,8 @@ impl TuiLine {
     }
 }
 
-struct SessionTab {
-    id: String,
-    title: Option<String>,
-    focused: bool,
-    busy: bool,
-}
-#[derive(Debug, Clone)]
-struct CompletionCandidate {
-    insert_text: String,
-    label: String,
-    description: String,
-    trailing_space: bool,
-}
+type SessionTab = CompletionSession;
+type CompletionCandidate = rcode_protocol::CompletionCandidate;
 
 struct CompletionPopup {
     candidates: Vec<CompletionCandidate>,
@@ -96,18 +86,19 @@ enum TerminalInput {
     MouseScroll(bool),
 }
 
-fn command_hint(usage: &str, summary: &str) -> String {
-    format!("{usage} — {summary}")
+fn completion_specs(shared: &[rcode_protocol::CommandSpec]) -> Vec<rcode_protocol::CommandSpec> {
+    let mut specs = Vec::with_capacity(LOCAL_COMMAND_SPECS.len() + shared.len());
+    specs.extend(LOCAL_COMMAND_SPECS.iter().map(|spec| rcode_protocol::CommandSpec {
+        name: spec.name.to_string(),
+        aliases: spec.aliases.iter().map(|alias| (*alias).to_string()).collect(),
+        usage: spec.usage.to_string(),
+        summary: spec.summary.to_string(),
+        takes_argument: spec.takes_argument,
+        arg_kind: spec.arg_kind,
+    }));
+    specs.extend_from_slice(shared);
+    specs
 }
-
-fn starts_with_case_insensitive(value: &str, prefix: &str) -> bool {
-    let mut value = value.chars().flat_map(char::to_lowercase);
-    prefix
-        .chars()
-        .flat_map(char::to_lowercase)
-        .all(|character| value.next() == Some(character))
-}
-
 
 struct TuiModel {
     lines: Vec<TuiLine>,
@@ -122,6 +113,7 @@ struct TuiModel {
     bindings: ParsedKeybindings,
     bindings_source: Option<TuiKeybindings>,
     sessions: Vec<SessionTab>,
+    completion_specs: Vec<rcode_protocol::CommandSpec>,
     history: Vec<String>,
     history_index: Option<usize>,
     history_draft: Option<String>,
@@ -150,6 +142,7 @@ impl TuiModel {
             bindings: ParsedKeybindings::default(),
             bindings_source: None,
             sessions: Vec::new(),
+            completion_specs: completion_specs(&[]),
             history: Vec::new(),
             history_index: None,
             history_draft: None,
@@ -195,13 +188,20 @@ impl TuiModel {
         {
             self.reset_history_navigation();
         }
+        let local_spec_count = LOCAL_COMMAND_SPECS.len();
+        let specs_match = self.completion_specs.len()
+            == local_spec_count + view.command_specs.len()
+            && self.completion_specs.get(local_spec_count..) == Some(view.command_specs);
+        if !specs_match {
+            self.completion_specs = completion_specs(view.command_specs);
+        }
         self.sessions.clear();
         for meta in view.sessions {
             let focused = view.focused == Some(&meta.session_id);
             let busy = view.busy.contains(&meta.session_id)
                 || view.active_turns.contains_key(&meta.session_id);
-            self.sessions.push(SessionTab {
-                id: meta.session_id.0.clone(),
+            self.sessions.push(CompletionSession {
+                id: meta.session_id.clone(),
                 title: meta.title.clone(),
                 focused,
                 busy,
@@ -459,149 +459,21 @@ impl TuiModel {
             });
         }
 
-        let input = self.input.as_str();
-        let cursor_byte = self.byte_index(self.cursor);
-        let input_prefix = &input[..cursor_byte];
-        let trimmed = input_prefix.trim_start();
-        let full_trimmed = input.trim_start();
-        if !trimmed.starts_with('/') {
-            return None;
-        }
-        let full_leading_bytes = input.len() - full_trimmed.len();
-        let command_end = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
-        let command = &trimmed[..command_end];
-        let command_spec = COMMAND_SPECS
-            .iter()
-            .find(|spec| spec.name == command || spec.aliases.contains(&command));
-        let full_command_end = full_trimmed
-            .find(char::is_whitespace)
-            .unwrap_or(full_trimmed.len());
-
-        if command_end == trimmed.len() {
-            if let Some(spec) = command_spec {
-                if !spec.takes_argument {
-                    return Some(CompletionPopup {
-                        candidates: Vec::new(),
-                        hint: command_hint(spec.usage, spec.summary),
-                        replace_range: None,
-                    });
-                }
-            }
-            let candidates = COMMAND_SPECS
-                .iter()
-                .filter(|spec| {
-                    spec.name.starts_with(command)
-                        || spec.aliases.iter().any(|alias| alias.starts_with(command))
-                })
-                .map(|spec| {
-                    let insert_text = if spec.name.starts_with(command) {
-                        spec.name
-                    } else {
-                        spec.aliases
-                            .iter()
-                            .find(|alias| alias.starts_with(command))
-                            .copied()
-                            .unwrap_or(spec.name)
-                    };
-                    CompletionCandidate {
-                        insert_text: insert_text.to_string(),
-                        label: spec.usage.to_string(),
-                        description: spec.summary.to_string(),
-                        trailing_space: spec.takes_argument,
-                    }
-                })
-                .collect();
-            return Some(CompletionPopup {
-                candidates,
-                hint: self.completion_navigation_hint(),
-                replace_range: Some((full_leading_bytes, full_leading_bytes + full_command_end)),
-            });
-        }
-
-        if command == "/switch" || command == "/close" {
-            let prefix_separator_bytes = trimmed[command_end..]
-                .chars()
-                .take_while(|character| character.is_whitespace())
-                .map(char::len_utf8)
-                .sum::<usize>();
-            let prefix_argument_start = command_end + prefix_separator_bytes;
-            let prefix_arguments = &trimmed[prefix_argument_start..];
-            let prefix_argument_end = prefix_arguments
-                .find(char::is_whitespace)
-                .unwrap_or(prefix_arguments.len());
-            let prefix = &prefix_arguments[..prefix_argument_end];
-
-            let full_separator_bytes = full_trimmed[full_command_end..]
-                .chars()
-                .take_while(|character| character.is_whitespace())
-                .map(char::len_utf8)
-                .sum::<usize>();
-            let full_argument_start = full_command_end + full_separator_bytes;
-            let full_arguments = &full_trimmed[full_argument_start..];
-            let full_argument_end = full_arguments
-                .find(char::is_whitespace)
-                .unwrap_or(full_arguments.len());
-            let has_second_argument = full_arguments[full_argument_end..]
-                .chars()
-                .any(|character| !character.is_whitespace());
-            let spec = command_spec.expect("switch and close have command descriptors");
-            if !has_second_argument {
-                let candidates = self
-                    .sessions
-                    .iter()
-                    .filter(|session| {
-                        starts_with_case_insensitive(&session.id, prefix)
-                            || session.title.as_deref().is_some_and(|title| {
-                                starts_with_case_insensitive(title, prefix)
-                            })
-                    })
-                    .map(|session| {
-                        let mut label = session.id.clone();
-                        if let Some(title) = &session.title {
-                            label.push_str(" (");
-                            label.push_str(title);
-                            label.push(')');
-                        }
-                        if session.focused {
-                            label.push_str(" [*]");
-                        }
-                        if session.busy {
-                            label.push_str(" [~]");
-                        }
-                        CompletionCandidate {
-                            insert_text: session.id.clone(),
-                            label,
-                            description: session
-                                .title
-                                .clone()
-                                .unwrap_or_else(|| "session".to_string()),
-                            trailing_space: false,
-                        }
-                    })
-                    .collect();
-                let hint = if self.sessions.is_empty() {
-                    "no active sessions".to_string()
-                } else {
-                    command_hint(spec.usage, spec.summary)
-                };
-                let start = full_leading_bytes + full_argument_start;
-                return Some(CompletionPopup {
-                    candidates,
-                    hint,
-                    replace_range: Some((start, start + full_argument_end)),
-                });
-            }
-            return Some(CompletionPopup {
-                candidates: Vec::new(),
-                hint: command_hint(spec.usage, spec.summary),
-                replace_range: None,
-            });
-        }
-
-        command_spec.map(|spec| CompletionPopup {
-            candidates: Vec::new(),
-            hint: command_hint(spec.usage, spec.summary),
-            replace_range: None,
+        let result = rcode_protocol::complete_input(
+            &self.input,
+            self.byte_index(self.cursor),
+            &self.completion_specs,
+            &self.sessions,
+        )?;
+        let hint = if result.hint == "Command completion" {
+            self.completion_navigation_hint()
+        } else {
+            result.hint
+        };
+        Some(CompletionPopup {
+            candidates: result.candidates,
+            hint,
+            replace_range: result.replace_range,
         })
     }
 
@@ -961,7 +833,7 @@ impl TuiModel {
                 if !label.is_empty() {
                     label.push(' ');
                 }
-                label.push_str(session.title.as_deref().unwrap_or(&session.id));
+                label.push_str(session.title.as_deref().unwrap_or(session.id.0.as_str()));
                 let style = if session.focused {
                     Style::default().add_modifier(Modifier::BOLD | Modifier::REVERSED)
                 } else {
@@ -1445,6 +1317,19 @@ mod tests {
             extra: serde_json::Map::new(),
         }
     }
+    fn shared_test_command_specs() -> Vec<rcode_protocol::CommandSpec> {
+        let mut specs = rcode_protocol::CommandRegistry::default().specs();
+        specs.push(rcode_protocol::CommandSpec {
+            name: "/close".to_string(),
+            aliases: Vec::new(),
+            usage: "/close [id]".to_string(),
+            summary: "close the focused or given session".to_string(),
+            takes_argument: true,
+            arg_kind: rcode_protocol::CommandArgKind::SessionId,
+        });
+        specs
+    }
+
     fn apply_test_view(
         model: &mut TuiModel,
         config: &CliConfig,
@@ -1453,9 +1338,11 @@ mod tests {
     ) {
         let active_turns = HashMap::new();
         let busy = HashSet::new();
+        let command_specs = shared_test_command_specs();
         let view = UiView {
             config,
             config_version: 0,
+            command_specs: &command_specs,
             sessions,
             focused: None,
             history,
@@ -1531,6 +1418,7 @@ mod tests {
         let view = UiView {
             config: &config,
             config_version: 4,
+            command_specs: &[],
             sessions: &sessions,
             focused,
             history: &[],
@@ -1585,6 +1473,7 @@ mod tests {
         let view = UiView {
             config: &config,
             config_version: 7,
+            command_specs: &[],
             sessions: &sessions,
             focused: None,
             history: &[],
@@ -1633,6 +1522,7 @@ mod tests {
     fn shift_enter_inserts_and_renders_multiline_input_with_anchored_hint() {
         let config = CliConfig::default();
         let mut model = TuiModel::new(&config);
+        apply_test_view(&mut model, &config, &[], &[]);
         type_input(&mut model, "/help");
 
         let before = render_buffer_at(&mut model, 80, 16);
@@ -1802,6 +1692,7 @@ mod tests {
         let view = UiView {
             config: &config,
             config_version: 1,
+            command_specs: &[],
             sessions: &sessions,
             history: &[],
             focused,
@@ -1823,6 +1714,7 @@ mod tests {
     fn slash_prefix_renders_floating_completion_and_hint() {
         let config = CliConfig::default();
         let mut model = TuiModel::new(&config);
+        apply_test_view(&mut model, &config, &[], &[]);
         model.push(OutputKind::Content, "hello world", false);
         type_input(&mut model, "/");
 
@@ -1837,6 +1729,7 @@ mod tests {
     fn complete_commands_show_syntax_and_empty_sessions_show_a_hint() {
         let config = CliConfig::default();
         let mut help_model = TuiModel::new(&config);
+        apply_test_view(&mut help_model, &config, &[], &[]);
         type_input(&mut help_model, "/help");
         let help_popup = help_model.completion_popup().expect("command hint popup");
         assert!(help_popup.candidates.is_empty());
