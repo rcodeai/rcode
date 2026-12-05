@@ -53,6 +53,7 @@ use rcode_protocol::{
     AgentId, DialogMessage, SessionId, SessionLease, SessionMeta,
 };
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -300,6 +301,47 @@ impl JsonlSessionStore {
             serde_json::from_slice::<SessionMeta>(&encoded).map_err(|error| {
                 data_error(format!("failed to decode {}: {error}", path.display()))
             })
+        })
+        .await;
+        released(result, lease.release().await)
+    }
+
+    /// Atomically replaces only the stored metadata map under the internally acquired session
+    /// lease (`STR-API-03`, `STR-API-05`).
+    // Spec: STR-API-03, STR-API-05, STR-ACC-17
+    pub(crate) async fn update_session_metadata(
+        self: &Arc<Self>,
+        session_id: &SessionId,
+        metadata: BTreeMap<String, String>,
+    ) -> CoreResult<SessionMeta> {
+        let lease = self.existing_lease(session_id).await?;
+        let operation = lease.begin_operation().await?;
+        let path = self.meta_path(session_id);
+        let owned_session = session_id.clone();
+        let fsync = self.runtime.hot().fsync_on_append;
+        #[cfg(test)]
+        let pause = self.test_pause();
+        let result = run_blocking(operation, move || -> CoreResult<SessionMeta> {
+            let encoded = std::fs::read(&path).map_err(|error| {
+                if error.kind() == ErrorKind::NotFound {
+                    unknown_session(&owned_session)
+                } else {
+                    error.into()
+                }
+            })?;
+            let mut meta = serde_json::from_slice::<SessionMeta>(&encoded).map_err(|error| {
+                data_error(format!("failed to decode {}: {error}", path.display()))
+            })?;
+            meta.metadata = metadata;
+            let encoded = serde_json::to_vec_pretty(&meta).map_err(|error| {
+                data_error(format!("failed to encode session metadata: {error}"))
+            })?;
+            #[cfg(test)]
+            let written = write_atomic_sync(&path, &encoded, fsync, &pause);
+            #[cfg(not(test))]
+            let written = write_atomic_sync(&path, &encoded, fsync);
+            written?;
+            Ok(meta)
         })
         .await;
         released(result, lease.release().await)

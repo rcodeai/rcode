@@ -1,0 +1,482 @@
+//! Session metadata model switching and pre-stream fallback acceptance tests.
+//!
+//! Spec: AGT-ACC-15
+
+mod common;
+
+use common::{
+    as_provider, config_document, text_response, within, FakeProvider, Gate, Harness, Respond,
+};
+use rcode_agent_runtime::AgentRuntimeConfig;
+use rcode_core::{BoxFuture, ConfigReloadStatus, CoreError, CoreResult, Scope};
+use rcode_protocol::{
+    keys, topics, LlmEventStream, LlmProvider, LlmRequest, LlmResponse, LlmStreamEvent,
+    SessionMeta, ThinkingLevel, TurnCompletionStatus, TurnId, TurnState,
+};
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+
+fn successful_responder() -> Respond {
+    Arc::new(
+        |_scope: Scope, _request: LlmRequest, _index: usize| -> BoxFuture<
+            'static,
+            CoreResult<LlmResponse>,
+        > { Box::pin(async move { Ok(text_response("response")) }) },
+    )
+}
+
+fn error_responder(message: &'static str) -> Respond {
+    Arc::new(
+        move |_scope: Scope, _request: LlmRequest, _index: usize| -> BoxFuture<
+            'static,
+            CoreResult<LlmResponse>,
+        > {
+            let message = message.to_string();
+            Box::pin(async move {
+                Err(CoreError::External {
+                    extension: "session-model-tests".to_string(),
+                    message,
+                })
+            })
+        },
+    )
+}
+
+#[tokio::test]
+async fn sessions_without_model_overrides_follow_hot_reloaded_defaults_and_fallbacks() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "initial".to_string(),
+            default_model: "model-a".to_string(),
+            max_retries: 0,
+            ..AgentRuntimeConfig::default()
+        };
+        let initial = FakeProvider::new("initial", successful_responder());
+        let reloaded_primary = FakeProvider::new(
+            "reloaded-primary",
+            error_responder("primary failed before streaming"),
+        );
+        let fallback = FakeProvider::new("fallback", successful_responder());
+        let initial_for_setup = Arc::clone(&initial);
+        let reloaded_for_setup = Arc::clone(&reloaded_primary);
+        let fallback_for_setup = Arc::clone(&fallback);
+        let harness = Harness::start(&config, move |_root, providers, _tools| {
+            providers
+                .register(as_provider(initial_for_setup))
+                .expect("register initial provider");
+            providers
+                .register(as_provider(reloaded_for_setup))
+                .expect("register reloaded primary");
+            providers
+                .register(as_provider(fallback_for_setup))
+                .expect("register fallback provider");
+        })
+        .await;
+
+        let meta = harness.create_session().await;
+        assert!(!meta.metadata.contains_key("model"));
+        assert!(!meta.metadata.contains_key("model_fallbacks"));
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+
+        harness.submit(&meta.session_id, "initial-turn", "hello").await;
+        let first = Harness::next_completion(&mut completed, &TurnId::new("initial-turn")).await;
+        assert_eq!(first.status, TurnCompletionStatus::Completed);
+        assert_eq!(initial.request(0).provider, "initial");
+        assert_eq!(initial.request(0).model, "model-a");
+
+        let mut reloaded = config.clone();
+        reloaded.default_provider = "reloaded-primary".to_string();
+        reloaded.default_model = "model-b".to_string();
+        reloaded.fallback_models = vec!["fallback/fallback-model:low".to_string()];
+        let outcome = harness
+            .root
+            .config_store()
+            .propose_reload(&harness.root, config_document(&reloaded))
+            .await
+            .expect("valid model-routing reload must commit");
+        assert_eq!(outcome.status, ConfigReloadStatus::Applied);
+
+        harness.submit(&meta.session_id, "reloaded-turn", "hello again").await;
+        let second =
+            Harness::next_completion(&mut completed, &TurnId::new("reloaded-turn")).await;
+        assert_eq!(second.status, TurnCompletionStatus::Completed);
+        assert_eq!(reloaded_primary.request(0).provider, "reloaded-primary");
+        assert_eq!(reloaded_primary.request(0).model, "model-b");
+        assert_eq!(fallback.call_count(), 1);
+        let fallback_request = fallback.request(0);
+        assert_eq!(fallback_request.provider, "fallback");
+        assert_eq!(fallback_request.model, "fallback-model");
+        assert_eq!(fallback_request.thinking_level, Some(ThinkingLevel::Low));
+
+        let fallback_scope = fallback.scope(0);
+        let turn_state: TurnState = fallback_scope
+            .get_inherited(&keys::TURN_STATE)
+            .expect("turn state lookup")
+            .expect("active fallback candidate is recorded in turn state");
+        assert_eq!(turn_state.provider, "fallback");
+        assert_eq!(turn_state.model, "fallback-model");
+        let scoped_meta: SessionMeta = fallback_scope
+            .get_inherited(&keys::SESSION_META)
+            .expect("session metadata lookup")
+            .expect("session metadata remains inherited by the turn");
+        assert_eq!(scoped_meta.session_id, meta.session_id);
+        assert!(!scoped_meta.metadata.contains_key("model"));
+        assert!(!scoped_meta.metadata.contains_key("model_fallbacks"));
+        harness.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn metadata_updates_validate_sync_publish_and_apply_to_subsequent_turns() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "defaults".to_string(),
+            default_model: "default-model".to_string(),
+            ..AgentRuntimeConfig::default()
+        };
+        let request_started = Gate::new();
+        let request_gate = Gate::new();
+        let defaults_responder: Respond = Arc::new({
+            let request_started = request_started.clone();
+            let request_gate = request_gate.clone();
+            move |_scope: Scope, request: LlmRequest, _index: usize| -> BoxFuture<
+                'static,
+                CoreResult<LlmResponse>,
+            > {
+                let block = request
+                    .messages
+                    .last()
+                    .map(|message| message.content.as_str())
+                    == Some("in-flight");
+                let request_started = request_started.clone();
+                let request_gate = request_gate.clone();
+                Box::pin(async move {
+                    if block {
+                        request_started.open();
+                        request_gate.wait().await;
+                    }
+                    Ok(text_response("response"))
+                })
+            }
+        });
+        let defaults = FakeProvider::new("defaults", defaults_responder);
+        let selected = FakeProvider::new("selected", successful_responder());
+        let defaults_for_setup = Arc::clone(&defaults);
+        let selected_for_setup = Arc::clone(&selected);
+        let harness = Harness::start(&config, move |_root, providers, _tools| {
+            providers
+                .register(as_provider(defaults_for_setup))
+                .expect("register default provider");
+            providers
+                .register(as_provider(selected_for_setup))
+                .expect("register selected provider");
+        })
+        .await;
+
+        let mut initial_metadata = BTreeMap::new();
+        initial_metadata.insert("custom".to_string(), "original".to_string());
+        let initial = harness
+            .controller
+            .create_session(
+                Some("session title".to_string()),
+                vec!["tag".to_string()],
+                initial_metadata,
+            )
+            .await
+            .expect("create session");
+        let mut updated_events = harness.subscribe(&topics::SESSION_METADATA_UPDATED);
+
+        let mut invalid_model = BTreeMap::new();
+        invalid_model.insert("model".to_string(), "invalid-model-spec".to_string());
+        let error = harness
+            .controller
+            .update_session_metadata(&initial.session_id, invalid_model)
+            .await
+            .expect_err("invalid primary model metadata must be rejected");
+        assert!(matches!(error, CoreError::Config(_)));
+
+        let mut invalid_fallbacks = BTreeMap::new();
+        invalid_fallbacks.insert("model_fallbacks".to_string(), "invalid-fallback".to_string());
+        let error = harness
+            .controller
+            .update_session_metadata(&initial.session_id, invalid_fallbacks)
+            .await
+            .expect_err("invalid fallback metadata must be rejected");
+        assert!(matches!(error, CoreError::Config(_)));
+        assert_eq!(
+            harness
+                .controller
+                .list_active_sessions()
+                .await
+                .expect("list active sessions"),
+            vec![initial.clone()]
+        );
+
+        let mut selected_metadata = BTreeMap::new();
+        selected_metadata.insert("custom".to_string(), "updated".to_string());
+        selected_metadata.insert("model".to_string(), "selected/selected-model:high".to_string());
+        selected_metadata.insert(
+            "model_fallbacks".to_string(),
+            "backup/backup-model:low".to_string(),
+        );
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        harness
+            .submit(&initial.session_id, "in-flight-turn", "in-flight")
+            .await;
+        request_started.wait().await;
+
+        let update_controller = Arc::clone(&harness.controller);
+        let update_session_id = initial.session_id.clone();
+        let update_metadata = selected_metadata.clone();
+        let (update_started_tx, update_started_rx) = tokio::sync::oneshot::channel();
+        let mut update = tokio::spawn(async move {
+            let _ = update_started_tx.send(());
+            update_controller
+                .update_session_metadata(&update_session_id, update_metadata)
+                .await
+        });
+        update_started_rx
+            .await
+            .expect("metadata update task started");
+        tokio::select! {
+            biased;
+            result = &mut update => panic!("metadata update bypassed the active turn lease: {result:?}"),
+            _ = tokio::task::yield_now() => {}
+        }
+
+        request_gate.open();
+        let in_flight_turn =
+            Harness::next_completion(&mut completed, &TurnId::new("in-flight-turn")).await;
+        assert_eq!(in_flight_turn.status, TurnCompletionStatus::Completed);
+        assert_eq!(defaults.request(0).provider, "defaults");
+        assert_eq!(defaults.request(0).model, "default-model");
+
+        let updated = update
+            .await
+            .expect("metadata update task")
+            .expect("valid metadata update");
+        let mut expected = initial.clone();
+        expected.metadata = selected_metadata;
+        assert_eq!(updated, expected);
+        assert_eq!(
+            harness
+                .controller
+                .list_active_sessions()
+                .await
+                .expect("updated live metadata"),
+            vec![updated.clone()]
+        );
+        let event = updated_events
+            .recv()
+            .await
+            .expect("metadata update event must be published");
+        assert_eq!(event.payload.meta, updated);
+        harness
+            .submit(&initial.session_id, "selected-turn", "use session model")
+            .await;
+        let selected_turn =
+            Harness::next_completion(&mut completed, &TurnId::new("selected-turn")).await;
+        assert_eq!(selected_turn.status, TurnCompletionStatus::Completed);
+        let selected_request = selected.request(0);
+        assert_eq!(selected_request.provider, "selected");
+        assert_eq!(selected_request.model, "selected-model");
+        assert_eq!(selected_request.thinking_level, Some(ThinkingLevel::High));
+        let selected_scope = selected.scope(0);
+        let scoped_meta: SessionMeta = selected_scope
+            .get_inherited(&keys::SESSION_META)
+            .expect("session metadata lookup")
+            .expect("updated session metadata is inherited by the turn");
+        assert_eq!(scoped_meta, updated);
+
+        harness
+            .controller
+            .close_session(&initial.session_id, "reattach for persistence check".to_string())
+            .await
+            .expect("close session before store read");
+        let stored_update = harness
+            .controller
+            .attach_session(&initial.session_id)
+            .await
+            .expect("attach reads updated metadata from the store");
+        assert_eq!(stored_update, updated);
+
+        let cleared = harness
+            .controller
+            .update_session_metadata(&initial.session_id, BTreeMap::new())
+            .await
+            .expect("clearing model metadata must succeed");
+        assert!(cleared.metadata.is_empty());
+        let clear_event = updated_events
+            .recv()
+            .await
+            .expect("clearing metadata must publish an event");
+        assert_eq!(clear_event.payload.meta, cleared);
+
+        harness
+            .submit(&initial.session_id, "default-turn", "use config model")
+            .await;
+        let default_turn =
+            Harness::next_completion(&mut completed, &TurnId::new("default-turn")).await;
+        assert_eq!(default_turn.status, TurnCompletionStatus::Completed);
+        let default_request = defaults.request(1);
+        assert_eq!(default_request.provider, "defaults");
+        assert_eq!(default_request.model, "default-model");
+        let default_scope = defaults.scope(1);
+        let scoped_meta: SessionMeta = default_scope
+            .get_inherited(&keys::SESSION_META)
+            .expect("session metadata lookup")
+            .expect("cleared metadata remains inherited by the turn");
+        assert_eq!(scoped_meta, cleared);
+
+        harness
+            .controller
+            .close_session(&initial.session_id, "reattach after clear".to_string())
+            .await
+            .expect("close session before final store read");
+        let stored_clear = harness
+            .controller
+            .attach_session(&initial.session_id)
+            .await
+            .expect("attach reads cleared metadata from the store");
+        assert_eq!(stored_clear, cleared);
+        harness.stop().await;
+    })
+    .await;
+}
+
+struct MidStreamErrorProvider {
+    id: String,
+    requests: Mutex<Vec<LlmRequest>>,
+}
+
+impl MidStreamErrorProvider {
+    fn new(id: &str) -> Arc<Self> {
+        Arc::new(Self {
+            id: id.to_string(),
+            requests: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn request(&self, index: usize) -> LlmRequest {
+        self.requests.lock().unwrap()[index].clone()
+    }
+
+    fn call_count(&self) -> usize {
+        self.requests.lock().unwrap().len()
+    }
+}
+
+#[async_trait::async_trait]
+impl LlmProvider for MidStreamErrorProvider {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    async fn complete(&self, _scope: &Scope, _request: &LlmRequest) -> CoreResult<LlmResponse> {
+        Err(CoreError::External {
+            extension: "session-model-tests".to_string(),
+            message: "complete is not used by the streaming test".to_string(),
+        })
+    }
+
+    async fn stream(&self, _scope: &Scope, request: &LlmRequest) -> CoreResult<LlmEventStream> {
+        self.requests.lock().unwrap().push(request.clone());
+        let events = vec![
+            Ok(LlmStreamEvent::TextDelta("partial output".to_string())),
+            Err(CoreError::External {
+                extension: "session-model-tests".to_string(),
+                message: "failure after text delta".to_string(),
+            }),
+        ];
+        Ok(Box::pin(futures_util::stream::iter(events)))
+    }
+}
+
+#[tokio::test]
+async fn pre_stream_failure_uses_fallback_but_mid_stream_failure_stops_routing() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "pre-stream".to_string(),
+            default_model: "primary-model".to_string(),
+            fallback_models: vec!["fallback/fallback-model:low".to_string()],
+            max_retries: 0,
+            ..AgentRuntimeConfig::default()
+        };
+        let pre_stream = FakeProvider::new(
+            "pre-stream",
+            error_responder("failure before any stream delta"),
+        );
+        let fallback = FakeProvider::new("fallback", successful_responder());
+        let mid_stream = MidStreamErrorProvider::new("mid-stream");
+        let pre_stream_for_setup = Arc::clone(&pre_stream);
+        let fallback_for_setup = Arc::clone(&fallback);
+        let mid_stream_for_setup: Arc<dyn LlmProvider> = mid_stream.clone();
+        let harness = Harness::start(&config, move |_root, providers, _tools| {
+            providers
+                .register(as_provider(pre_stream_for_setup))
+                .expect("register pre-stream failure provider");
+            providers
+                .register(as_provider(fallback_for_setup))
+                .expect("register fallback provider");
+            providers
+                .register(mid_stream_for_setup)
+                .expect("register mid-stream failure provider");
+        })
+        .await;
+
+        let default_session = harness.create_session().await;
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        let mut chunks = harness.subscribe(&topics::LLM_RESPONSE_CHUNK);
+        let mut llm_errors = harness.subscribe(&topics::LLM_ERROR);
+        harness
+            .submit(&default_session.session_id, "pre-stream-turn", "try fallback")
+            .await;
+        let pre_stream_turn =
+            Harness::next_completion(&mut completed, &TurnId::new("pre-stream-turn")).await;
+        assert_eq!(pre_stream_turn.status, TurnCompletionStatus::Completed);
+        assert_eq!(pre_stream.call_count(), 1);
+        assert_eq!(pre_stream.request(0).model, "primary-model");
+        assert_eq!(fallback.call_count(), 1);
+        assert_eq!(fallback.request(0).model, "fallback-model");
+
+        let mut metadata = BTreeMap::new();
+        metadata.insert("model".to_string(), "mid-stream/mid-model".to_string());
+        metadata.insert(
+            "model_fallbacks".to_string(),
+            "fallback/fallback-model:low".to_string(),
+        );
+        let mid_session = harness
+            .controller
+            .create_session(None, Vec::new(), metadata)
+            .await
+            .expect("create session with mid-stream override");
+        harness
+            .submit(&mid_session.session_id, "mid-stream-turn", "do not switch")
+            .await;
+        let mid_stream_turn =
+            Harness::next_completion(&mut completed, &TurnId::new("mid-stream-turn")).await;
+        assert_eq!(mid_stream_turn.status, TurnCompletionStatus::Failed);
+        assert!(mid_stream_turn
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("failure after text delta"));
+        assert_eq!(mid_stream.call_count(), 1);
+        assert_eq!(mid_stream.request(0).provider, "mid-stream");
+        assert_eq!(mid_stream.request(0).model, "mid-model");
+        assert_eq!(fallback.call_count(), 1, "mid-stream failure must not switch models");
+
+        let partial = loop {
+            let event = chunks.recv().await.expect("response chunk event");
+            if &event.payload.turn_id == &TurnId::new("mid-stream-turn") {
+                break event;
+            }
+        };
+        assert_eq!(partial.payload.delta, "partial output");
+        let error = llm_errors.recv().await.expect("mid-stream LLM error event");
+        assert_eq!(error.payload.provider, "mid-stream");
+        harness.stop().await;
+    })
+    .await;
+}

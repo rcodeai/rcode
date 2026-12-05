@@ -1,12 +1,13 @@
 //! Hot-reloadable `"agent_runtime"` configuration and its `config.validate` participation.
 //!
-//! Spec: AGT-API-02, AGT-ACC-05, CTR-INV-04
+//! Spec: AGT-API-02, AGT-ACC-05, AGT-ACC-15, CTR-INV-04
 
 use rcode_core::{
     BoxFuture, ConfigSnapshot, ConfigValidationPayload, CoreError, CoreResult, HookOutcome, Scope,
     HOOK_CONFIG_VALIDATE,
 };
 use serde::{Deserialize, Serialize};
+use rcode_protocol::ModelSpec;
 
 /// Configuration namespace owned by this extension.
 pub const SECTION: &str = "agent_runtime";
@@ -18,9 +19,14 @@ pub const SECTION: &str = "agent_runtime";
 ///
 /// Spec: AGT-API-02
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct AgentRuntimeConfig {
     pub default_provider: String,
     pub default_model: String,
+    /// Ordered model fallbacks used when no session-specific fallback list is configured.
+    ///
+    /// Spec: AGT-API-02, AGT-ACC-15
+    pub fallback_models: Vec<String>,
     pub system_prompt: Option<String>,
     pub temperature: Option<f32>,
     pub max_tokens: Option<u32>,
@@ -44,6 +50,7 @@ impl Default for AgentRuntimeConfig {
         Self {
             default_provider: "openai".to_string(),
             default_model: "gpt-4o-mini".to_string(),
+            fallback_models: Vec::new(),
             system_prompt: None,
             temperature: None,
             max_tokens: None,
@@ -62,7 +69,7 @@ impl Default for AgentRuntimeConfig {
 }
 
 impl AgentRuntimeConfig {
-    /// Enforces the numeric bounds from `AGT-API-02`.
+    /// Enforces numeric bounds and fallback-model syntax from `AGT-API-02`.
     pub(crate) fn validate(&self) -> CoreResult<()> {
         let checks = [
             (
@@ -96,6 +103,9 @@ impl AgentRuntimeConfig {
                     "agent_runtime configuration invalid: {message}"
                 )));
             }
+        }
+        for fallback in &self.fallback_models {
+            ModelSpec::parse(fallback)?;
         }
         Ok(())
     }

@@ -5,6 +5,7 @@
 //! subagents) execute concurrently.
 //!
 //! Spec: AGT-API-01, AGT-API-03, AGT-ACC-01, AGT-ACC-04, AGT-ACC-08, AGT-ACC-09,
+//! Session model metadata is validated before persistence and updated atomically for live sessions.
 //! CTR-INV-01
 
 use crate::config::{read_config, AgentRuntimeConfig};
@@ -18,8 +19,8 @@ use rcode_protocol::topics;
 use rcode_protocol::{
     AgentContextState, AgentId, AgentMailbox, AgentMailboxMessage, ArtifactStore, ContextMode,
     SessionClosedEvent, SessionController, SessionCreatedEvent, SessionId, SessionMeta,
-    SessionStore, SubagentSpawner, TokenUsage, TurnCompletedEvent, TurnCompletionStatus,
-    TurnId, TurnSubmittedEvent,
+    SessionMetadataUpdatedEvent, SessionModelConfig, SessionStore, SubagentSpawner, TokenUsage,
+    TurnCompletedEvent, TurnCompletionStatus, TurnId, TurnSubmittedEvent,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::future::{poll_fn, Future};
@@ -307,7 +308,7 @@ impl IngressBoundary {
 
 /// One registered live session and its isolated scope tree.
 pub(crate) struct SessionHandle {
-    pub(crate) meta: SessionMeta,
+    pub(crate) meta: Mutex<SessionMeta>,
     pub(crate) session_id: SessionId,
     pub(crate) agent_id: AgentId,
     /// Session `Scope` (`session.meta`, `shared.artifacts`).
@@ -327,6 +328,14 @@ pub(crate) struct SessionHandle {
     pub(crate) activity: Mutex<WorkerActivity>,
     pub(crate) active_turn: Mutex<Option<ActiveTurn>>,
 }
+
+impl SessionHandle {
+    /// Returns one coherent snapshot of the live session metadata.
+    pub(crate) fn meta(&self) -> SessionMeta {
+        lock_or_recover(&self.meta).clone()
+    }
+}
+
 
 /// Deterministic session root agent identity: `<session_id>.agent-0`.
 ///
@@ -873,7 +882,7 @@ impl RuntimeCore {
 
         let (queue, queue_rx) = mpsc::unbounded_channel();
         let handle = Arc::new(SessionHandle {
-            meta,
+            meta: Mutex::new(meta),
             session_id: session_id.clone(),
             agent_id: agent_id.clone(),
             scope,
@@ -929,6 +938,8 @@ impl RuntimeCore {
             extra: serde_json::Map::new(),
         };
 
+        // Spec: AGT-API-03, AGT-ACC-15
+        SessionModelConfig::from_metadata(&meta.metadata)?;
         let store = self.resolve_store();
         store.create_session(meta.clone()).await?;
         let (handle, queue_rx) = self.build_live_handle(meta.clone(), store, &config);
@@ -979,7 +990,7 @@ impl RuntimeCore {
         // Idempotent fast path: an already-live session needs no store read.
         let existing = lock_or_recover(&self.sessions).get(session_id).cloned();
         if let Some(handle) = existing {
-            let meta = handle.meta.clone();
+            let meta = handle.meta();
             self.release_attach_gate_if_idle(session_id, &gate);
             return Ok(meta);
         }
@@ -1009,7 +1020,7 @@ impl RuntimeCore {
             if let Some(existing) = sessions.get(session_id) {
                 // A concurrent create won the registration race; keep its handle and its
                 // mailbox registration untouched.
-                let existing_meta = existing.meta.clone();
+                let existing_meta = existing.meta();
                 drop(sessions);
                 handle.scope.cancel();
                 self.release_attach_gate_if_idle(session_id, &gate);
@@ -1171,7 +1182,7 @@ impl SessionController for RuntimeCore {
         let (handle, _) = self
             .create_session_inner(None, title, tags, metadata)
             .await?;
-        Ok(handle.meta.clone())
+        Ok(handle.meta())
     }
 
     /// Returns the exact bus-local ID of the single `session.created` publication performed by
@@ -1186,7 +1197,7 @@ impl SessionController for RuntimeCore {
         let (handle, event_id) = self
             .create_session_inner(None, title, tags, metadata)
             .await?;
-        Ok((handle.meta.clone(), Some(event_id)))
+        Ok((handle.meta(), Some(event_id)))
     }
 
     async fn attach_session(&self, session_id: &SessionId) -> CoreResult<SessionMeta> {
@@ -1194,10 +1205,39 @@ impl SessionController for RuntimeCore {
         self.attach_session_inner(session_id).await
     }
 
+    /// Replaces a live session's metadata and updates all runtime views of it.
+    ///
+    /// Spec: AGT-API-03, AGT-ACC-15
+    async fn update_session_metadata(
+        &self,
+        session_id: &SessionId,
+        metadata: BTreeMap<String, String>,
+    ) -> CoreResult<SessionMeta> {
+        let _admission = self.admit_lifecycle()?;
+        SessionModelConfig::from_metadata(&metadata)?;
+        let handle = lock_or_recover(&self.sessions)
+            .get(session_id)
+            .cloned()
+            .ok_or_else(|| CoreError::Config(format!("unknown session: {}", session_id.0)))?;
+        let updated = handle.store.update_session_metadata(session_id, metadata).await?;
+        *lock_or_recover(&handle.meta) = updated.clone();
+        handle.scope.set_local(&keys::SESSION_META, updated.clone());
+        self.publish_logged(
+            &handle.scope,
+            &topics::SESSION_METADATA_UPDATED,
+            SessionMetadataUpdatedEvent {
+                meta: updated.clone(),
+            },
+        )
+        .await;
+        Ok(updated)
+    }
+
+
     async fn list_active_sessions(&self) -> CoreResult<Vec<SessionMeta>> {
         let mut metas: Vec<SessionMeta> = lock_or_recover(&self.sessions)
             .values()
-            .map(|handle| handle.meta.clone())
+            .map(|handle| handle.meta())
             .collect();
         metas.sort_by(|left, right| left.session_id.0.cmp(&right.session_id.0));
         Ok(metas)

@@ -209,6 +209,206 @@ pub struct SessionMeta {
     pub extra: serde_json::Map<String, Value>,
 }
 
+/// Supported reasoning / thinking effort levels.
+///
+/// Spec: PROTO-API-01, PROTO-API-05
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThinkingLevel {
+    None,
+    Minimal,
+    Low,
+    Medium,
+    High,
+    Xhigh,
+    Max,
+}
+
+impl ThinkingLevel {
+    /// Returns the canonical lowercase representation of this level.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Minimal => "minimal",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Xhigh => "xhigh",
+            Self::Max => "max",
+        }
+    }
+}
+
+impl std::fmt::Display for ThinkingLevel {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for ThinkingLevel {
+    type Err = CoreError;
+
+    fn from_str(raw: &str) -> CoreResult<Self> {
+        match raw {
+            "none" => Ok(Self::None),
+            "minimal" => Ok(Self::Minimal),
+            "low" => Ok(Self::Low),
+            "medium" => Ok(Self::Medium),
+            "high" => Ok(Self::High),
+            "xhigh" => Ok(Self::Xhigh),
+            "max" => Ok(Self::Max),
+            _ => Err(CoreError::Config(format!("invalid thinking level '{raw}'"))),
+        }
+    }
+}
+
+/// Canonical `<provider>/<model>[:<thinking_level>]` model target.
+///
+/// Spec: PROTO-API-01
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelSpec {
+    pub provider: String,
+    pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_level: Option<ThinkingLevel>,
+}
+
+impl ModelSpec {
+    /// Parses a `<provider>/<model>[:<thinking_level>]` model target.
+    ///
+    /// A colon in the model portion always introduces a thinking-level suffix. An empty or
+    /// unrecognized suffix is rejected rather than treated as part of the model ID.
+    pub fn parse(raw: &str) -> CoreResult<Self> {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            return Err(invalid_model_spec(raw, "value must not be empty"));
+        }
+
+        let Some((provider, rest)) = raw.split_once('/') else {
+            return Err(invalid_model_spec(raw, "expected '<provider>/<model>'"));
+        };
+        let provider = provider.trim();
+        if provider.is_empty() {
+            return Err(invalid_model_spec(raw, "provider must not be empty"));
+        }
+        if provider.chars().any(char::is_whitespace) {
+            return Err(invalid_model_spec(raw, "provider must not contain whitespace"));
+        }
+        if rest.is_empty() {
+            return Err(invalid_model_spec(raw, "model must not be empty"));
+        }
+
+        let (model, thinking_level) = match rest.rsplit_once(':') {
+            Some((model, raw_level)) => (model, Some(raw_level.parse()?)),
+            None => (rest, None),
+        };
+        if model.is_empty() {
+            return Err(invalid_model_spec(raw, "model must not be empty"));
+        }
+        if model.chars().any(char::is_whitespace) {
+            return Err(invalid_model_spec(raw, "model must not contain whitespace"));
+        }
+
+        Ok(Self { provider: provider.to_string(), model: model.to_string(), thinking_level })
+    }
+
+    /// Parses comma-separated model targets.
+    pub fn parse_list(raw: &str) -> CoreResult<Vec<Self>> {
+        if raw.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+
+        raw.split(',')
+            .map(|item| {
+                if item.trim().is_empty() {
+                    return Err(CoreError::Config("model list contains an empty item".to_string()));
+                }
+                Self::parse(item)
+            })
+            .collect()
+    }
+
+    /// Formats model targets as a comma-separated list.
+    pub fn format_list(specs: &[Self]) -> String {
+        let mut formatted = String::new();
+        for (index, spec) in specs.iter().enumerate() {
+            if index > 0 {
+                formatted.push(',');
+            }
+            std::fmt::write(&mut formatted, format_args!("{spec}"))
+                .expect("writing a model target to a String cannot fail");
+        }
+        formatted
+    }
+}
+
+fn invalid_model_spec(raw: &str, reason: &str) -> CoreError {
+    CoreError::Config(format!("invalid model specification '{raw}': {reason}"))
+}
+
+impl std::fmt::Display for ModelSpec {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}/{}", self.provider, self.model)?;
+        if let Some(thinking_level) = self.thinking_level {
+            write!(formatter, ":{thinking_level}")?;
+        }
+        Ok(())
+    }
+}
+
+/// Reserved `SessionMeta.metadata` keys for per-session main-agent model selection.
+///
+/// Spec: PROTO-API-01
+pub mod session_metadata_keys {
+    pub const MODEL: &str = "model";
+    pub const MODEL_FALLBACKS: &str = "model_fallbacks";
+}
+
+/// Primary model and ordered fallbacks configured for one session.
+///
+/// Spec: PROTO-API-01
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionModelConfig {
+    pub primary: Option<ModelSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fallbacks: Vec<ModelSpec>,
+}
+
+impl SessionModelConfig {
+    /// Parses reserved model-selection entries from session metadata.
+    pub fn from_metadata(metadata: &BTreeMap<String, String>) -> CoreResult<Self> {
+        let primary = metadata
+            .get(session_metadata_keys::MODEL)
+            .map(|raw| ModelSpec::parse(raw))
+            .transpose()?;
+        let fallbacks = metadata
+            .get(session_metadata_keys::MODEL_FALLBACKS)
+            .map(|raw| ModelSpec::parse_list(raw))
+            .transpose()?
+            .unwrap_or_default();
+
+        Ok(Self { primary, fallbacks })
+    }
+
+    /// Writes this model configuration into session metadata, removing absent selections.
+    pub fn apply_to_metadata(&self, metadata: &mut BTreeMap<String, String>) {
+        if let Some(primary) = &self.primary {
+            metadata.insert(session_metadata_keys::MODEL.to_string(), primary.to_string());
+        } else {
+            metadata.remove(session_metadata_keys::MODEL);
+        }
+
+        if self.fallbacks.is_empty() {
+            metadata.remove(session_metadata_keys::MODEL_FALLBACKS);
+        } else {
+            metadata.insert(
+                session_metadata_keys::MODEL_FALLBACKS.to_string(),
+                ModelSpec::format_list(&self.fallbacks),
+            );
+        }
+    }
+}
+
 /// Identity and permission context of one agent scope (`CTR-API-03` key `agent.context`).
 ///
 /// Spec: PROTO-API-01

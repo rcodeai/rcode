@@ -13,8 +13,8 @@ use crate::{external, now_ms};
 use reqwest::Client;
 use rcode_core::{CoreResult, Scope};
 use rcode_protocol::{
-    DialogMessage, LlmEventStream, LlmProvider, LlmRequest, LlmResponse, Role, TokenUsage,
-    ToolCallRequest,
+    DialogMessage, LlmEventStream, LlmProvider, LlmRequest, LlmResponse, Role, ThinkingLevel,
+    TokenUsage, ToolCallRequest,
 };
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -127,6 +127,19 @@ fn request_body(req: &LlmRequest, stream: bool) -> CoreResult<Value> {
     }
     if let Some(temperature) = req.temperature {
         body.insert("temperature".to_string(), json!(temperature));
+    }
+    if let Some(level) = req.thinking_level.as_ref() {
+        let effort = match level {
+            ThinkingLevel::None => None,
+            ThinkingLevel::Minimal | ThinkingLevel::Low => Some("low"),
+            ThinkingLevel::Medium => Some("medium"),
+            ThinkingLevel::High => Some("high"),
+            ThinkingLevel::Xhigh | ThinkingLevel::Max => Some("max"),
+        };
+        if let Some(effort) = effort {
+            body.insert("thinking".to_string(), json!({ "type": "adaptive" }));
+            body.insert("output_config".to_string(), json!({ "effort": effort }));
+        }
     }
     body.insert("stream".to_string(), Value::Bool(stream));
     if !req.tools.is_empty() {

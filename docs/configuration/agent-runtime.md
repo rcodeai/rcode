@@ -5,7 +5,7 @@ description: Configure model requests, tool loops, sessions, and subagents.
 
 # Agent runtime
 
-`agent_runtime` controls how each conversation turn is routed and how the agent works with tools, sessions, and child agents. If the section is absent, rcode uses the built-in defaults below. If you write `[agent_runtime]`, supply all **12 non-optional fields**; only `system_prompt`, `temperature`, and `max_tokens` may be omitted. A partial table is not filled in field by field from these defaults, so it fails configuration validation.
+`agent_runtime` controls how each conversation turn is routed and how the agent works with tools, sessions, and child agents. If the section is absent, rcode uses the built-in defaults below. A `[agent_runtime]` table may be partial: omitted fields use their built-in defaults. Unknown keys are rejected (`deny_unknown_fields`).
 
 The default provider is an ID, not a protocol kind. It must match a configured provider such as `[llm_providers.providers.openai]`; see [LLM providers](/configuration/llm-providers).
 
@@ -15,6 +15,7 @@ The default provider is an ID, not a protocol kind. It must match a configured p
 | --- | --- | --- |
 | `default_provider` | `"openai"` | Provider **ID** used for turns unless a session/runtime override chooses another one. Configure that ID in the provider registry; the name of the provider `kind` is not a substitute for the ID. |
 | `default_model` | `"gpt-4o-mini"` | Model name sent to the selected provider. Use a model name supported by that provider. |
+| `fallback_models` | `[]` | Ordered fallback targets used when a session has no session-specific fallback list. Each target uses `provider/model[:thinking_level]` and must name a configured provider ID and supported model. The runtime tries the next candidate only if the current candidate fails before emitting a text delta; a failure after streaming begins ends the turn without switching. Hot-reloadable (`AGT-API-02`, `AGT-ACC-15`). |
 | `system_prompt` | `None` | Optional system instruction sent with model requests. Omit it to add no agent-level system prompt. |
 | `temperature` | `None` | Optional sampling temperature sent to the provider. Omit it to leave the parameter unset and let provider behavior apply; accepted numeric range is provider-specific. |
 | `max_tokens` | `None` | Optional output-token limit sent to the provider. Omit it to leave the parameter unset; any provider-specific fallback or maximum still applies. |
@@ -33,12 +34,13 @@ Only `max_tool_iterations`, `max_concurrent_sessions`, `max_concurrent_subagents
 
 ## Complete TOML example
 
-This example supplies every required field and shows all three optional fields as well. Replace `default_provider` and `default_model` with values supported by your configured provider when needed.
+This complete example includes every field. Replace `default_provider` and `default_model` with values supported by your configured provider, and ensure each fallback target names a configured provider and supported model.
 
 ```toml
 [agent_runtime]
 default_provider = "openai"
 default_model = "gpt-4o-mini"
+fallback_models = ["openai/gpt-4o"]
 system_prompt = "You are a helpful assistant. Ask for clarification when a request is ambiguous."
 temperature = 0.2
 max_tokens = 2048

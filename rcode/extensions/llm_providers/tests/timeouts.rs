@@ -42,6 +42,7 @@ fn request(timeout_ms: Option<u64>, max_retries: Option<u32>) -> LlmRequest {
     LlmRequest {
         provider: "openai".to_string(),
         model: "gpt-test".to_string(),
+        thinking_level: None,
         system_prompt: None,
         messages: Vec::new(),
         tools: Vec::new(),

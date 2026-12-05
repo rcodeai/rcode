@@ -28,6 +28,14 @@ pub struct SessionClosedEvent {
     pub reason: String,
 }
 
+/// Published when session metadata is updated.
+///
+/// Spec: PROTO-API-03
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionMetadataUpdatedEvent {
+    pub meta: SessionMeta,
+}
+
 /// Published when any frontend submits user input to a session.
 ///
 /// Spec: PROTO-API-03
@@ -363,6 +371,8 @@ pub mod topics {
         EventTopic::new("session.created", DeliveryMode::Reliable);
     pub const SESSION_CLOSED: EventTopic<SessionClosedEvent> =
         EventTopic::new("session.closed", DeliveryMode::Reliable);
+    pub const SESSION_METADATA_UPDATED: EventTopic<SessionMetadataUpdatedEvent> =
+        EventTopic::new("session.metadata_updated", DeliveryMode::Reliable);
     pub const SESSION_TURN_SUBMITTED: EventTopic<TurnSubmittedEvent> =
         EventTopic::new("session.turn.submitted", DeliveryMode::Reliable);
     pub const SESSION_TURN_STARTED: EventTopic<TurnStartedEvent> =

@@ -4,7 +4,7 @@
 
 use crate::{AgentId, ContextMode, DialogMessage, SessionId, SessionMeta, TokenUsage};
 use crate::{TurnCompletionStatus, TurnId, WorkspacePolicy};
-use rcode_core::{CoreResult, Scope};
+use rcode_core::{CoreError, CoreResult, Scope};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -36,6 +36,20 @@ pub trait SessionStore: Send + Sync {
     /// operations instead; this method never re-enters an existing lease. A missing session
     /// returns the store's `CoreError::External` identity error.
     async fn load_session(&self, session_id: &SessionId) -> CoreResult<SessionMeta>;
+    /// Updates a stored session's `metadata` map under its internally acquired exclusive lease.
+    /// The default returns `CoreError::External` for stores that do not support updates.
+    ///
+    /// Spec: PROTO-API-06
+    async fn update_session_metadata(
+        &self,
+        _session_id: &SessionId,
+        _metadata: BTreeMap<String, String>,
+    ) -> CoreResult<SessionMeta> {
+        Err(CoreError::External {
+            extension: "rcode-protocol".to_string(),
+            message: "update_session_metadata is not supported by this session store".to_string(),
+        })
+    }
     /// Deletes a stored session and its history. The implementation takes the per-session lease
     /// internally, waiting cancellation-safely; a nonexistent session succeeds as a no-op.
     async fn delete_session(&self, session_id: &SessionId) -> CoreResult<()>;
@@ -128,6 +142,20 @@ pub trait SessionController: Send + Sync {
     /// identity error.
     async fn attach_session(&self, session_id: &SessionId) -> CoreResult<SessionMeta>;
     async fn close_session(&self, session_id: &SessionId, reason: String) -> CoreResult<()>;
+    /// Replaces metadata on a live session and publishes `topics::SESSION_METADATA_UPDATED`.
+    /// Implementations validate reserved model keys before persisting; the default is unsupported.
+    ///
+    /// Spec: PROTO-API-06
+    async fn update_session_metadata(
+        &self,
+        _session_id: &SessionId,
+        _metadata: BTreeMap<String, String>,
+    ) -> CoreResult<SessionMeta> {
+        Err(CoreError::External {
+            extension: "rcode-protocol".to_string(),
+            message: "update_session_metadata is not supported by this session controller".to_string(),
+        })
+    }
     /// Cancels only the active turn (or specific `turn_id`) within `session_id`, leaving the session alive.
     async fn cancel_turn(
         &self,

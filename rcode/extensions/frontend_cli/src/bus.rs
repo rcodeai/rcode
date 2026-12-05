@@ -7,9 +7,9 @@ use rcode_core::{
 use rcode_protocol::topics;
 use rcode_protocol::{
     FrontendOutputDisplayEvent, LlmErrorEvent, LlmResponseChunkEvent, LlmResponseCompletedEvent,
-    SessionClosedEvent, SessionCreatedEvent, SubagentCompletedEvent, SubagentSpawnedEvent,
-    ToolCallCompletedEvent, ToolCallStartedEvent, ToolOutputChunkEvent, TurnCompletedEvent,
-    TurnStartedEvent,
+    SessionClosedEvent, SessionCreatedEvent, SessionMetadataUpdatedEvent, SessionMeta,
+    SubagentCompletedEvent, SubagentSpawnedEvent, ToolCallCompletedEvent, ToolCallStartedEvent,
+    ToolOutputChunkEvent, TurnCompletedEvent, TurnStartedEvent,
 };
 use std::sync::Arc;
 
@@ -17,6 +17,7 @@ use std::sync::Arc;
 pub(crate) enum BusEvent {
     SessionCreated(Arc<SessionCreatedEvent>),
     SessionClosed(Arc<SessionClosedEvent>),
+    SessionMetadataUpdated(SessionMeta),
     TurnStarted(Arc<TurnStartedEvent>),
     TurnCompleted(Arc<TurnCompletedEvent>),
     LlmChunk(Arc<LlmResponseChunkEvent>),
@@ -36,6 +37,7 @@ pub(crate) enum BusEvent {
 pub(crate) struct EventStreams {
     session_created: EventReceiver<SessionCreatedEvent>,
     session_closed: EventReceiver<SessionClosedEvent>,
+    session_metadata_updated: EventReceiver<SessionMetadataUpdatedEvent>,
     turn_started: EventReceiver<TurnStartedEvent>,
     turn_completed: EventReceiver<TurnCompletedEvent>,
     llm_chunk: EventReceiver<LlmResponseChunkEvent>,
@@ -59,6 +61,10 @@ impl EventStreams {
             session_created: bus.subscribe(&topics::SESSION_CREATED, ScopeFilter::All)?,
             session_closed: bus.subscribe(&topics::SESSION_CLOSED, ScopeFilter::All)?,
             turn_started: bus.subscribe(&topics::SESSION_TURN_STARTED, ScopeFilter::All)?,
+            session_metadata_updated: bus.subscribe(
+                &topics::SESSION_METADATA_UPDATED,
+                ScopeFilter::All,
+            )?,
             turn_completed: bus.subscribe(&topics::SESSION_TURN_COMPLETED, ScopeFilter::All)?,
             llm_chunk: bus.subscribe(&topics::LLM_RESPONSE_CHUNK, ScopeFilter::All)?,
             llm_completed: bus.subscribe(&topics::LLM_RESPONSE_COMPLETED, ScopeFilter::All)?,
@@ -90,6 +96,10 @@ impl EventStreams {
             envelope = self.session_closed.recv() => envelope
                 .map(|envelope| BusEvent::SessionClosed(envelope.payload))
                 .ok_or_else(|| closed("session.closed"))
+                .map(Some),
+            envelope = self.session_metadata_updated.recv() => envelope
+                .map(|envelope| BusEvent::SessionMetadataUpdated(envelope.payload.meta.clone()))
+                .ok_or_else(|| closed("session.metadata_updated"))
                 .map(Some),
             envelope = self.turn_started.recv() => envelope
                 .map(|envelope| BusEvent::TurnStarted(envelope.payload))

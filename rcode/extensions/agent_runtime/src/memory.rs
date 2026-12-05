@@ -27,9 +27,9 @@ fn external(message: String) -> CoreError {
     }
 }
 
-/// One process-local session: immutable committed metadata, message maps, and its lease lock.
+/// One process-local session: mutable committed metadata, message maps, and its lease lock.
 struct SessionSlot {
-    meta: SessionMeta,
+    meta: Mutex<SessionMeta>,
     messages: Mutex<HashMap<AgentId, Vec<DialogMessage>>>,
     lock: Arc<Semaphore>,
 }
@@ -67,7 +67,7 @@ impl InMemorySessionStore {
 
     /// Reads one session's authoritative metadata while the caller retains its fallback lease.
     pub(crate) fn session_meta(&self, session_id: &SessionId) -> CoreResult<SessionMeta> {
-        Ok(self.slot(session_id)?.meta.clone())
+        Ok(lock_or_recover(&self.slot(session_id)?.meta).clone())
     }
 
     /// Agent IDs with stored history in one session, sorted ascending (`AGT-API-08` capture).
@@ -91,7 +91,7 @@ impl InMemorySessionStore {
             installed.insert(
                 snapshot.meta.session_id.clone(),
                 Arc::new(SessionSlot {
-                    meta: snapshot.meta,
+                    meta: Mutex::new(snapshot.meta),
                     messages: Mutex::new(messages),
                     lock: Arc::new(Semaphore::new(1)),
                 }),
@@ -115,7 +115,7 @@ impl InMemorySessionStore {
 impl SessionStore for InMemorySessionStore {
     async fn create_session(&self, meta: SessionMeta) -> CoreResult<()> {
         let slot = Arc::new(SessionSlot {
-            meta: meta.clone(),
+            meta: Mutex::new(meta.clone()),
             messages: Mutex::new(HashMap::new()),
             lock: Arc::new(Semaphore::new(1)),
         });
@@ -149,7 +149,7 @@ impl SessionStore for InMemorySessionStore {
     async fn list_sessions(&self) -> CoreResult<Vec<SessionMeta>> {
         let mut metas: Vec<SessionMeta> = lock_or_recover(&self.sessions)
             .values()
-            .map(|slot| slot.meta.clone())
+            .map(|slot| lock_or_recover(&slot.meta).clone())
             .collect();
         metas.sort_by(|left, right| left.session_id.0.cmp(&right.session_id.0));
         Ok(metas)
@@ -163,13 +163,41 @@ impl SessionStore for InMemorySessionStore {
         let meta = {
             let sessions = lock_or_recover(&self.sessions);
             match sessions.get(session_id) {
-                Some(current) if Arc::ptr_eq(current, &slot) => Some(slot.meta.clone()),
+                Some(current) if Arc::ptr_eq(current, &slot) => {
+                    Some(lock_or_recover(&slot.meta).clone())
+                }
                 _ => None,
             }
         };
         drop(permit);
         meta.ok_or_else(|| external(format!("session not found: {}", session_id.0)))
     }
+
+    /// Atomically replaces session metadata while holding the session's internal lease.
+    ///
+    /// Spec: STR-API-03, STR-API-05, STR-ACC-17, PROTO-API-06
+    async fn update_session_metadata(
+        &self,
+        session_id: &SessionId,
+        metadata: std::collections::BTreeMap<String, String>,
+    ) -> CoreResult<SessionMeta> {
+        let slot = self.slot(session_id)?;
+        let permit = self.acquire_internal(&slot).await?;
+        let updated = {
+            let sessions = lock_or_recover(&self.sessions);
+            match sessions.get(session_id) {
+                Some(current) if Arc::ptr_eq(current, &slot) => {
+                    let mut meta = lock_or_recover(&slot.meta);
+                    meta.metadata = metadata;
+                    Some(meta.clone())
+                }
+                _ => None,
+            }
+        };
+        drop(permit);
+        updated.ok_or_else(|| external(format!("session not found: {}", session_id.0)))
+    }
+
 
     async fn delete_session(&self, session_id: &SessionId) -> CoreResult<()> {
         let slot = match lock_or_recover(&self.sessions).get(session_id).cloned() {
@@ -591,5 +619,81 @@ mod tests {
         assert_eq!(history, vec![DialogMessage::user("held", 1)]);
         second.release().await.expect("release second lease");
         second.release().await.expect("release must be idempotent");
+    }
+
+    /// Spec: STR-API-03, STR-API-05, STR-ACC-17
+    #[tokio::test]
+    async fn update_metadata_waits_for_lease_and_preserves_session_history() {
+        let store = Arc::new(InMemorySessionStore::new());
+        let mut original = session_meta("s1");
+        original.tags = vec!["tag".to_string()];
+        original
+            .extra
+            .insert("custom".to_string(), serde_json::json!("kept"));
+        let session_id = original.session_id.clone();
+        let agent_id = AgentId::new("agent-a");
+        store
+            .create_session(original.clone())
+            .await
+            .expect("create session");
+        let lease = store
+            .lease_session(&session_id)
+            .await
+            .expect("lease session");
+        lease
+            .append_message(&agent_id, DialogMessage::user("hello", 1))
+            .await
+            .expect("append history");
+
+        let mut metadata = std::collections::BTreeMap::new();
+        metadata.insert("model".to_string(), "provider/model".to_string());
+        let update_store = Arc::clone(&store);
+        let update_session_id = session_id.clone();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let mut update = tokio::spawn(async move {
+            let _ = started_tx.send(());
+            update_store
+                .update_session_metadata(&update_session_id, metadata)
+                .await
+        });
+        started_rx.await.expect("metadata update task started");
+        tokio::select! {
+            biased;
+            result = &mut update => panic!("metadata update bypassed the held lease: {result:?}"),
+            _ = tokio::task::yield_now() => {}
+        }
+
+        lease.release().await.expect("release session lease");
+        let updated = update
+            .await
+            .expect("metadata update task")
+            .expect("metadata update");
+        assert_eq!(
+            updated.metadata.get("model").map(String::as_str),
+            Some("provider/model")
+        );
+        let mut expected = original;
+        expected.metadata = updated.metadata.clone();
+        assert_eq!(updated, expected);
+        assert_eq!(
+            store
+                .load_session(&session_id)
+                .await
+                .expect("load updated session"),
+            updated
+        );
+
+        let lease = store
+            .lease_session(&session_id)
+            .await
+            .expect("lease updated session");
+        assert_eq!(
+            lease
+                .load_messages(&agent_id)
+                .await
+                .expect("history remains readable"),
+            vec![DialogMessage::user("hello", 1)]
+        );
+        lease.release().await.expect("release updated session lease");
     }
 }

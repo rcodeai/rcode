@@ -242,6 +242,7 @@ fn llm_request() -> LlmRequest {
         max_tokens: Some(64),
         timeout_ms: Some(1_000),
         max_retries: Some(0),
+        thinking_level: None,
         extra: Map::new(),
     }
 }
@@ -496,6 +497,21 @@ fn session_store_leases_and_forks_point_in_time_snapshots() {
     );
 }
 
+#[test]
+fn session_store_metadata_update_is_unsupported_by_default() {
+    let store: Arc<dyn SessionStore> = Arc::new(MemoryStore::default());
+    let session_id = SessionId::new("session-1");
+    let error = poll_ready(store.update_session_metadata(&session_id, BTreeMap::new()))
+        .expect_err("default session-store metadata update is unsupported");
+
+    assert!(matches!(
+        error,
+        CoreError::External { extension, message }
+            if extension == "rcode-protocol"
+                && message == "update_session_metadata is not supported by this session store"
+    ));
+}
+
 // --- PROTO-API-06: SessionController ---
 
 #[derive(Default)]
@@ -617,6 +633,21 @@ fn session_controller_attaches_stored_sessions_without_creating() {
         0,
         "attach must not create a new session"
     );
+}
+
+#[test]
+fn session_controller_metadata_update_is_unsupported_by_default() {
+    let controller: Arc<dyn SessionController> = Arc::new(RecordingController::default());
+    let session_id = SessionId::new("session-1");
+    let error = poll_ready(controller.update_session_metadata(&session_id, BTreeMap::new()))
+        .expect_err("default session-controller metadata update is unsupported");
+
+    assert!(matches!(
+        error,
+        CoreError::External { extension, message }
+            if extension == "rcode-protocol"
+                && message == "update_session_metadata is not supported by this session controller"
+    ));
 }
 
 #[test]

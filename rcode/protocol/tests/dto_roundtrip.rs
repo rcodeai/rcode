@@ -125,6 +125,116 @@ fn scalar_enums_use_the_contract_wire_names() {
 }
 
 #[test]
+fn thinking_levels_and_model_specs_use_canonical_strings() {
+    for (level, wire) in [
+        (ThinkingLevel::None, "none"),
+        (ThinkingLevel::Minimal, "minimal"),
+        (ThinkingLevel::Low, "low"),
+        (ThinkingLevel::Medium, "medium"),
+        (ThinkingLevel::High, "high"),
+        (ThinkingLevel::Xhigh, "xhigh"),
+        (ThinkingLevel::Max, "max"),
+    ] {
+        assert_eq!(level.as_str(), wire);
+        assert_eq!(level.to_string(), wire);
+        assert_eq!(wire.parse::<ThinkingLevel>().expect("parse thinking level"), level);
+        assert_eq!(serde_json::to_value(level).expect("serialize"), json!(wire));
+        assert_roundtrip(level);
+    }
+    assert!(matches!(
+        "invalid".parse::<ThinkingLevel>(),
+        Err(rcode_core::CoreError::Config(_))
+    ));
+
+    let parsed = ModelSpec::parse(" openai/gpt-4.1:high ").expect("parse model target");
+    assert_eq!(parsed.provider, "openai");
+    assert_eq!(parsed.model, "gpt-4.1");
+    assert_eq!(parsed.thinking_level, Some(ThinkingLevel::High));
+    assert_eq!(parsed.to_string(), "openai/gpt-4.1:high");
+    assert_roundtrip(parsed.clone());
+
+    let tagged_model = ModelSpec::parse("ollama/llama3:8b:low").expect("parse tagged model");
+    assert_eq!(tagged_model.model, "llama3:8b");
+    assert_eq!(tagged_model.thinking_level, Some(ThinkingLevel::Low));
+
+    for raw in [
+        "",
+        " ",
+        "openai",
+        "/model",
+        "openai/",
+        "open ai/model",
+        "openai/gpt 4.1",
+        "openai/gpt-4.1:bogus",
+        "openai/gpt-4.1:",
+        "ollama/llama3:latest",
+    ] {
+        assert!(matches!(
+            ModelSpec::parse(raw),
+            Err(rcode_core::CoreError::Config(_))
+        ), "invalid model target should be rejected: {raw:?}");
+    }
+
+    let models = ModelSpec::parse_list(" openai/gpt-4.1:high,anthropic/claude-sonnet-4 ")
+        .expect("parse model list");
+    assert_eq!(
+        ModelSpec::format_list(&models),
+        "openai/gpt-4.1:high,anthropic/claude-sonnet-4"
+    );
+    assert!(ModelSpec::parse_list(" \t\n").expect("empty model list").is_empty());
+    assert!(matches!(
+        ModelSpec::parse_list("openai/gpt-4.1,,anthropic/claude-sonnet-4"),
+        Err(rcode_core::CoreError::Config(_))
+    ));
+}
+
+#[test]
+fn session_model_config_roundtrips_and_maps_metadata() {
+    let config = SessionModelConfig {
+        primary: Some(ModelSpec::parse("openai/o3:high").expect("parse primary")),
+        fallbacks: ModelSpec::parse_list("anthropic/claude-sonnet-4,ollama/llama3:8b:low")
+            .expect("parse fallbacks"),
+    };
+    assert_roundtrip(config.clone());
+
+    let mut metadata = BTreeMap::new();
+    metadata.insert(session_metadata_keys::MODEL.to_string(), "openai/o3:high".to_string());
+    metadata.insert(
+        session_metadata_keys::MODEL_FALLBACKS.to_string(),
+        "anthropic/claude-sonnet-4,ollama/llama3:8b:low".to_string(),
+    );
+    metadata.insert("origin".to_string(), "test".to_string());
+    assert_eq!(SessionModelConfig::from_metadata(&metadata).expect("read model metadata"), config);
+
+    let mut applied = BTreeMap::new();
+    config.apply_to_metadata(&mut applied);
+    assert_eq!(applied.get(session_metadata_keys::MODEL).map(String::as_str), Some("openai/o3:high"));
+    assert_eq!(
+        applied.get(session_metadata_keys::MODEL_FALLBACKS).map(String::as_str),
+        Some("anthropic/claude-sonnet-4,ollama/llama3:8b:low")
+    );
+
+    let mut blank_primary = BTreeMap::new();
+    blank_primary.insert(session_metadata_keys::MODEL.to_string(), "  ".to_string());
+    assert!(matches!(
+        SessionModelConfig::from_metadata(&blank_primary),
+        Err(rcode_core::CoreError::Config(_))
+    ));
+
+    let mut clearable = BTreeMap::new();
+    clearable.insert(session_metadata_keys::MODEL.to_string(), "openai/o3".to_string());
+    clearable.insert(
+        session_metadata_keys::MODEL_FALLBACKS.to_string(),
+        "anthropic/model".to_string(),
+    );
+    clearable.insert("origin".to_string(), "test".to_string());
+    SessionModelConfig { primary: None, fallbacks: Vec::new() }.apply_to_metadata(&mut clearable);
+    assert!(!clearable.contains_key(session_metadata_keys::MODEL));
+    assert!(!clearable.contains_key(session_metadata_keys::MODEL_FALLBACKS));
+    assert_eq!(clearable.get("origin").map(String::as_str), Some("test"));
+}
+
+#[test]
 fn conversation_dtos_roundtrip() {
     assert_roundtrip(TokenUsage {
         input_tokens: 128,
@@ -274,6 +384,7 @@ fn all_event_payloads_roundtrip() {
         session_id: session_id.clone(),
         reason: "user requested shutdown".to_string(),
     });
+    assert_roundtrip(SessionMetadataUpdatedEvent { meta: sample_meta() });
     assert_roundtrip(TurnSubmittedEvent {
         session_id: session_id.clone(),
         turn_id: turn_id.clone(),
@@ -468,6 +579,7 @@ fn tool_llm_subagent_and_metrics_dtos_roundtrip() {
         max_tokens: Some(4096),
         timeout_ms: Some(60_000),
         max_retries: Some(3),
+        thinking_level: None,
         extra: args(&[("reasoning_effort", json!("medium"))]),
     };
     let encoded = serde_json::to_string(&request).expect("serialize");
@@ -485,6 +597,16 @@ fn tool_llm_subagent_and_metrics_dtos_roundtrip() {
     assert_eq!(decoded.timeout_ms, request.timeout_ms);
     assert_eq!(decoded.max_retries, request.max_retries);
     assert_eq!(decoded.extra, request.extra);
+    assert_eq!(decoded.thinking_level, request.thinking_level);
+
+    let with_thinking_level = LlmRequest {
+        thinking_level: Some(ThinkingLevel::High),
+        ..request.clone()
+    };
+    let encoded = serde_json::to_value(&with_thinking_level).expect("serialize");
+    assert_eq!(encoded["thinking_level"], json!("high"));
+    let decoded: LlmRequest = serde_json::from_value(encoded).expect("deserialize");
+    assert_eq!(decoded.thinking_level, Some(ThinkingLevel::High));
 
     assert_roundtrip(LlmResponse {
         message: DialogMessage::assistant("answer", Vec::new(), 2),
@@ -540,10 +662,12 @@ fn llm_request_timeout_and_retry_overrides_roundtrip_as_options() {
         max_tokens: None,
         timeout_ms: None,
         max_retries: None,
+        thinking_level: None,
         extra: Map::new(),
     };
 
     let encoded = serde_json::to_value(&base).expect("LlmRequest must serialize");
+    assert!(encoded.get("thinking_level").is_none());
     assert!(encoded["timeout_ms"].is_null());
     assert!(encoded["max_retries"].is_null());
     let decoded: LlmRequest = serde_json::from_value(encoded).expect("LlmRequest must deserialize");

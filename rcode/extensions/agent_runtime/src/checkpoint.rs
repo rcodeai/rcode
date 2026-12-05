@@ -325,7 +325,7 @@ impl RuntimeCore {
             ));
         }
         for handle in &sessions {
-            if handle.meta.session_id != handle.session_id
+            if handle.meta().session_id != handle.session_id
                 || handle.agent_id != root_agent_id(&handle.session_id)
             {
                 return Err(checkpoint_error(
@@ -366,7 +366,7 @@ impl RuntimeCore {
             live.push(LiveSessionV1 {
                 session_id: handle.session_id.clone(),
                 meta: match store_mode {
-                    CapturedStoreMode::External => Some(handle.meta.clone()),
+                    CapturedStoreMode::External => Some(handle.meta()),
                     CapturedStoreMode::Fallback => None,
                 },
                 root_agent_id: handle.agent_id.clone(),
@@ -494,7 +494,7 @@ impl RuntimeCore {
                         .iter()
                         .find(|session| session.meta.session_id == handle.session_id)
                     {
-                        Some(session) if session.meta == handle.meta => {}
+                        Some(session) if session.meta == handle.meta() => {}
                         Some(_) => {
                             failure = Some(checkpoint_error(
                                 "live session metadata diverged from the fallback store",
@@ -679,7 +679,7 @@ impl RuntimeCore {
 
         let (queue, queue_rx) = mpsc::unbounded_channel();
         let handle = Arc::new(SessionHandle {
-            meta,
+            meta: Mutex::new(meta),
             session_id,
             agent_id,
             scope,

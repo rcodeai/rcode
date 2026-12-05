@@ -58,6 +58,7 @@ The chatbot preset already supplies the JSONL session-store defaults (`backend =
 | `/sessions` | List known sessions and show which one is focused. |
 | `/switch <id>` | Focus a known session by its ID. |
 | `/close [id]` | Close the focused session, or the session with the given ID. |
+| `/model`<br>`/model <provider/model[:level]> [fallbacks...]`<br>`/model fallbacks <list\|clear>`<br>`/model reset` | Show the focused session's model overrides; set its primary model with optional ordered fallbacks (omitting them uses configured fallbacks); change or clear only its fallback list; or reset both overrides to inherit `agent_runtime` defaults (`CLI-API-06`). |
 | `/reload` | Reload configuration from disk and environment variables. |
 | `/exit`, `/q` | Request a graceful exit; `/q` is an alias for `/exit`. |
 

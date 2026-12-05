@@ -5,6 +5,7 @@
 //! canonical typed turn/LLM events in deterministic order.
 //!
 //! Spec: AGT-API-04, AGT-ACC-01, AGT-ACC-02, AGT-DEC-01, CTR-DEC-07
+//! Session metadata selects main-agent models; candidates fall back only before streamed output.
 
 use crate::config::{read_config_snapshot, AgentRuntimeConfig};
 use crate::lease::SESSION_LEASE;
@@ -19,9 +20,10 @@ use rcode_protocol::{
     AgentContextState, DialogMessage, FinishReason, LlmErrorEvent, LlmErrorHookPayload,
     LlmProvider, LlmRequest, LlmRequestHookPayload, LlmRequestSentEvent, LlmResponse,
     LlmResponseChunkEvent, LlmResponseCompletedEvent, LlmResponseHookPayload, LlmStreamEvent,
-    ProviderRegistry, SessionLease, TokenUsage, ToolCallRequest, ToolCallResult, ToolDefinition,
-    ToolExecutor, ToolRegistry, TurnCompleteHookPayload, TurnCompletionStatus, TurnId,
-    TurnInputHookPayload, TurnStartedEvent, TurnState, TurnSubmittedEvent,
+    ModelSpec, ProviderRegistry, SessionLease, SessionModelConfig, TokenUsage, ToolCallRequest,
+    ToolCallResult, ToolDefinition, ToolExecutor, ToolRegistry, TurnCompleteHookPayload,
+    TurnCompletionStatus, TurnId, TurnInputHookPayload, TurnStartedEvent, TurnState,
+    TurnSubmittedEvent,
 };
 use std::sync::Arc;
 use std::time::Duration;
@@ -66,7 +68,10 @@ impl TurnOutcome {
 
 enum LlmFailure {
     Cancelled,
-    Error(CoreError),
+    Error {
+        error: CoreError,
+        emitted_delta: bool,
+    },
 }
 
 enum ToolFailure {
@@ -255,6 +260,38 @@ impl RuntimeCore {
         job: &TurnSubmittedEvent,
         lease: &Arc<dyn SessionLease>,
     ) -> TurnOutcome {
+        // Spec: AGT-ACC-15
+        let session_meta = session.meta();
+        let session_model = match SessionModelConfig::from_metadata(&session_meta.metadata) {
+            Ok(session_model) => session_model,
+            Err(error) => return TurnOutcome::failed(error),
+        };
+        let SessionModelConfig {
+            primary,
+            fallbacks: session_fallbacks,
+        } = session_model;
+        let fallbacks = if session_fallbacks.is_empty() {
+            match config
+                .fallback_models
+                .iter()
+                .map(|fallback| ModelSpec::parse(fallback))
+                .collect::<CoreResult<Vec<_>>>()
+            {
+                Ok(fallbacks) => fallbacks,
+                Err(error) => return TurnOutcome::failed(error),
+            }
+        } else {
+            session_fallbacks
+        };
+        let primary = primary.unwrap_or(ModelSpec {
+            provider: config.default_provider.clone(),
+            model: config.default_model.clone(),
+            thinking_level: None,
+        });
+        let mut candidates = Vec::with_capacity(1 + fallbacks.len());
+        candidates.push(primary);
+        candidates.extend(fallbacks);
+
         let mut hook_payload = TurnInputHookPayload {
             session_id: session.session_id.clone(),
             turn_id: job.turn_id.clone(),
@@ -290,8 +327,7 @@ impl RuntimeCore {
             agent,
             config,
             &job.turn_id,
-            config.default_provider.clone(),
-            config.default_model.clone(),
+            candidates,
             config.system_prompt.clone(),
             config.max_tool_iterations,
             lease,
@@ -325,8 +361,11 @@ impl RuntimeCore {
             agent,
             config,
             turn_id,
-            provider,
-            model,
+            vec![ModelSpec {
+                provider,
+                model,
+                thinking_level: None,
+            }],
             system_prompt,
             max_iterations,
             lease,
@@ -342,12 +381,14 @@ impl RuntimeCore {
         agent: &AgentContextState,
         config: &AgentRuntimeConfig,
         turn_id: &TurnId,
-        provider: String,
-        model: String,
+        candidates: Vec<ModelSpec>,
         system_prompt: Option<String>,
         max_iterations: u32,
         lease: &Arc<dyn SessionLease>,
     ) -> TurnOutcome {
+        let Some(initial_candidate) = candidates.first() else {
+            return TurnOutcome::failed("no model candidates are configured");
+        };
         let mailbox = match turn_scope.get_inherited(&keys::AGENT_MAILBOX) {
             Ok(Some(mailbox)) => mailbox,
             Ok(None) => {
@@ -365,8 +406,8 @@ impl RuntimeCore {
                 agent_id: agent.agent_id.clone(),
                 turn_id: turn_id.clone(),
                 iteration: 0,
-                provider: provider.clone(),
-                model: model.clone(),
+                provider: initial_candidate.provider.clone(),
+                model: initial_candidate.model.clone(),
                 started_at_ms: now_ms(),
             },
         );
@@ -396,13 +437,6 @@ impl RuntimeCore {
                 }
             }
 
-            if let Err(error) = turn_scope.update_local(&keys::TURN_STATE, |state| {
-                state.iteration = iteration;
-                state.provider = provider.clone();
-                state.model = model.clone();
-            }) {
-                return TurnOutcome::failed(error);
-            }
 
             let messages = match lease.load_messages(&agent.agent_id).await {
                 Ok(messages) => messages,
@@ -412,107 +446,189 @@ impl RuntimeCore {
                 Some(registry) => registry.definitions(agent.allowed_tools.as_deref()),
                 None => Vec::new(),
             };
-            let request = LlmRequest {
-                provider: provider.clone(),
-                model: model.clone(),
-                system_prompt: system_prompt.clone(),
-                messages,
-                tools,
-                temperature: config.temperature,
-                max_tokens: config.max_tokens,
-                timeout_ms: Some(config.request_timeout_ms),
-                max_retries: Some(config.max_retries),
-                extra: serde_json::Map::new(),
-            };
+            let mut candidate_messages = Some(messages);
+            let mut candidate_tools = Some(tools);
+            let mut fallback_messages = None;
+            let mut fallback_tools = None;
+            let mut response = None;
+            for (candidate_index, candidate) in candidates.iter().enumerate() {
+                if let Err(error) = turn_scope.update_local(&keys::TURN_STATE, |state| {
+                    state.iteration = iteration;
+                    state.provider = candidate.provider.clone();
+                    state.model = candidate.model.clone();
+                }) {
+                    return TurnOutcome::failed(error);
+                }
 
-            let mut request_payload = LlmRequestHookPayload {
-                session_id: session.session_id.clone(),
-                agent_id: agent.agent_id.clone(),
-                turn_id: turn_id.clone(),
-                request,
-                short_circuit_response: None,
-            };
-            let response = match turn_scope
-                .hooks()
-                .trigger(&hooks::LLM_BEFORE_REQUEST, turn_scope, &mut request_payload)
-                .await
-            {
-                Err(error) => return TurnOutcome::failed(error),
-                Ok(HookOutcome::ShortCircuit) => match request_payload.short_circuit_response {
-                    Some(response) => response,
-                    None => LlmResponse {
-                        message: DialogMessage::assistant(String::new(), Vec::new(), now_ms()),
-                        finish_reason: FinishReason::Stop,
-                        usage: TokenUsage::default(),
-                        extra: serde_json::Map::new(),
-                    },
-                },
-                Ok(HookOutcome::Continue) => {
-                    let request = request_payload.request;
-                    let provider_impl = match self.resolve_provider(turn_scope, &request.provider) {
-                        Ok(provider_impl) => provider_impl,
-                        Err(error) => {
-                            self.report_llm_error(
-                                turn_scope,
-                                session,
-                                agent,
-                                turn_id,
-                                &request.provider,
-                                error.to_string(),
-                                false,
-                            )
-                            .await;
-                            return TurnOutcome::failed(error);
-                        }
-                    };
-                    self.publish_logged(
-                        turn_scope,
-                        &topics::LLM_REQUEST_SENT,
-                        LlmRequestSentEvent {
-                            session_id: session.session_id.clone(),
-                            agent_id: agent.agent_id.clone(),
-                            turn_id: turn_id.clone(),
-                            provider: request.provider.clone(),
-                            model: request.model.clone(),
-                            message_count: request.messages.len(),
-                            tool_count: request.tools.len(),
-                        },
+                let (messages, tools) = if candidate_index == 0 {
+                    let messages = candidate_messages
+                        .take()
+                        .expect("the first candidate owns the loaded turn messages");
+                    let tools = candidate_tools
+                        .take()
+                        .expect("the first candidate owns the loaded tool definitions");
+                    if candidates.len() > 1 {
+                        fallback_messages = Some(messages.clone());
+                        fallback_tools = Some(tools.clone());
+                    }
+                    (messages, tools)
+                } else {
+                    (
+                        fallback_messages
+                            .as_ref()
+                            .expect("fallback candidates retain the original turn messages")
+                            .clone(),
+                        fallback_tools
+                            .as_ref()
+                            .expect("fallback candidates retain the original tool definitions")
+                            .clone(),
                     )
-                    .await;
+                };
+                let request = LlmRequest {
+                    provider: candidate.provider.clone(),
+                    model: candidate.model.clone(),
+                    system_prompt: system_prompt.clone(),
+                    messages,
+                    tools,
+                    temperature: config.temperature,
+                    max_tokens: config.max_tokens,
+                    timeout_ms: Some(config.request_timeout_ms),
+                    max_retries: Some(config.max_retries),
+                    thinking_level: candidate.thinking_level.clone(),
+                    extra: serde_json::Map::new(),
+                };
 
-                    match self
-                        .invoke_llm(turn_scope, session, agent, turn_id, &provider_impl, &request, config)
-                        .await
-                    {
-                        Ok(response) => response,
-                        Err(LlmFailure::Cancelled) => {
-                            self.report_llm_error(
-                                turn_scope,
-                                session,
-                                agent,
-                                turn_id,
-                                &request.provider,
-                                "LLM call cancelled".to_string(),
-                                false,
-                            )
-                            .await;
-                            return TurnOutcome::cancelled(total_usage);
+                let mut request_payload = LlmRequestHookPayload {
+                    session_id: session.session_id.clone(),
+                    agent_id: agent.agent_id.clone(),
+                    turn_id: turn_id.clone(),
+                    request,
+                    short_circuit_response: None,
+                };
+                match turn_scope
+                    .hooks()
+                    .trigger(&hooks::LLM_BEFORE_REQUEST, turn_scope, &mut request_payload)
+                    .await
+                {
+                    Err(error) => return TurnOutcome::failed(error),
+                    Ok(HookOutcome::ShortCircuit) => {
+                        response = Some(request_payload.short_circuit_response.unwrap_or_else(|| {
+                            LlmResponse {
+                                message: DialogMessage::assistant(
+                                    String::new(),
+                                    Vec::new(),
+                                    now_ms(),
+                                ),
+                                finish_reason: FinishReason::Stop,
+                                usage: TokenUsage::default(),
+                                extra: serde_json::Map::new(),
+                            }
+                        }));
+                        break;
+                    }
+                    Ok(HookOutcome::Continue) => {}
+                }
+
+                let request = request_payload.request;
+                let provider_impl = match self.resolve_provider(turn_scope, &request.provider) {
+                    Ok(provider_impl) => provider_impl,
+                    Err(error) => {
+                        if candidate_index + 1 < candidates.len() {
+                            tracing::warn!(
+                                provider = %request.provider,
+                                model = %request.model,
+                                %error,
+                                "LLM provider resolution failed before streaming; trying the next candidate"
+                            );
+                            continue;
                         }
-                        Err(LlmFailure::Error(error)) => {
-                            self.report_llm_error(
-                                turn_scope,
-                                session,
-                                agent,
-                                turn_id,
-                                &request.provider,
-                                error.to_string(),
-                                false,
-                            )
-                            .await;
-                            return TurnOutcome::failed(error);
+                        self.report_llm_error(
+                            turn_scope,
+                            session,
+                            agent,
+                            turn_id,
+                            &request.provider,
+                            error.to_string(),
+                            false,
+                        )
+                        .await;
+                        return TurnOutcome::failed(error);
+                    }
+                };
+                self.publish_logged(
+                    turn_scope,
+                    &topics::LLM_REQUEST_SENT,
+                    LlmRequestSentEvent {
+                        session_id: session.session_id.clone(),
+                        agent_id: agent.agent_id.clone(),
+                        turn_id: turn_id.clone(),
+                        provider: request.provider.clone(),
+                        model: request.model.clone(),
+                        message_count: request.messages.len(),
+                        tool_count: request.tools.len(),
+                    },
+                )
+                .await;
+
+                match self
+                    .invoke_llm(
+                        turn_scope,
+                        session,
+                        agent,
+                        turn_id,
+                        &provider_impl,
+                        &request,
+                        config,
+                    )
+                    .await
+                {
+                    Ok(llm_response) => {
+                        response = Some(llm_response);
+                        break;
+                    }
+                    Err(LlmFailure::Cancelled) => {
+                        self.report_llm_error(
+                            turn_scope,
+                            session,
+                            agent,
+                            turn_id,
+                            &request.provider,
+                            "LLM call cancelled".to_string(),
+                            false,
+                        )
+                        .await;
+                        return TurnOutcome::cancelled(total_usage);
+                    }
+                    Err(LlmFailure::Error {
+                        error,
+                        emitted_delta,
+                    }) => {
+                        if !emitted_delta && candidate_index + 1 < candidates.len() {
+                            tracing::warn!(
+                                provider = %request.provider,
+                                model = %request.model,
+                                %error,
+                                "LLM candidate failed before emitting a text delta; trying the next candidate"
+                            );
+                            continue;
                         }
+                        self.report_llm_error(
+                            turn_scope,
+                            session,
+                            agent,
+                            turn_id,
+                            &request.provider,
+                            error.to_string(),
+                            false,
+                        )
+                        .await;
+                        return TurnOutcome::failed(error);
                     }
                 }
+            }
+            let response = match response {
+                Some(response) => response,
+                None => return TurnOutcome::failed("no model candidate produced a response"),
             };
 
             let mut response_payload = LlmResponseHookPayload {
@@ -636,6 +752,7 @@ impl RuntimeCore {
     ) -> Result<LlmResponse, LlmFailure> {
         let timeout_ms = config.request_timeout_ms;
         let mut attempt = 0u32;
+        let mut emitted_delta = false;
         loop {
             if turn_scope.cancellation().is_cancelled() {
                 return Err(LlmFailure::Cancelled);
@@ -661,20 +778,33 @@ impl RuntimeCore {
                         Duration::from_millis(timeout_ms),
                         provider.complete(turn_scope, request),
                     ) => match result {
-                        Ok(response) => response.map_err(LlmFailure::Error),
-                        Err(_) => Err(LlmFailure::Error(CoreError::Timeout {
-                            operation: "llm.complete".to_string(),
-                            timeout_ms,
-                        })),
+                        Ok(response) => response.map_err(|error| LlmFailure::Error {
+                            error,
+                            emitted_delta: false,
+                        }),
+                        Err(_) => Err(LlmFailure::Error {
+                            error: CoreError::Timeout {
+                                operation: "llm.complete".to_string(),
+                                timeout_ms,
+                            },
+                            emitted_delta: false,
+                        }),
                     },
                 }
             };
             match result {
                 Ok(response) => return Ok(response),
                 Err(LlmFailure::Cancelled) => return Err(LlmFailure::Cancelled),
-                Err(LlmFailure::Error(error)) => {
-                    if attempt >= config.max_retries {
-                        return Err(LlmFailure::Error(error));
+                Err(LlmFailure::Error {
+                    error,
+                    emitted_delta: attempt_emitted_delta,
+                }) => {
+                    emitted_delta |= attempt_emitted_delta;
+                    if emitted_delta || attempt >= config.max_retries {
+                        return Err(LlmFailure::Error {
+                            error,
+                            emitted_delta,
+                        });
                     }
                     attempt += 1;
                     tracing::debug!(attempt, %error, "retrying LLM call");
@@ -704,21 +834,33 @@ impl RuntimeCore {
                 provider.stream(turn_scope, request),
             ) => match result {
                 Ok(Ok(stream)) => stream,
-                Ok(Err(error)) => return Err(LlmFailure::Error(error)),
+                Ok(Err(error)) => return Err(LlmFailure::Error {
+                    error,
+                    emitted_delta: false,
+                }),
                 Err(_) => {
-                    return Err(LlmFailure::Error(CoreError::Timeout {
-                        operation: "llm.stream".to_string(),
-                        timeout_ms,
-                    }));
+                    return Err(LlmFailure::Error {
+                        error: CoreError::Timeout {
+                            operation: "llm.stream".to_string(),
+                            timeout_ms,
+                        },
+                        emitted_delta: false,
+                    });
                 }
             },
         };
         let mut stream = stream;
+        let mut emitted_delta = false;
 
         let collect = async {
             while let Some(item) = stream.next().await {
-                match item? {
+                let event = match item {
+                    Ok(event) => event,
+                    Err(error) => return Err(error),
+                };
+                match event {
                     LlmStreamEvent::TextDelta(delta) => {
+                        emitted_delta = true;
                         self.publish_logged(
                             turn_scope,
                             &topics::LLM_RESPONSE_CHUNK,
@@ -739,31 +881,41 @@ impl RuntimeCore {
             Ok::<Option<LlmResponse>, CoreError>(None)
         };
 
-        let collected = tokio::select! {
+        let collection_result = tokio::select! {
             biased;
             _ = turn_scope.cancellation().cancelled() => {
                 return Err(LlmFailure::Cancelled);
             }
-            result = tokio::time::timeout(Duration::from_millis(timeout_ms), collect) => {
-                match result {
-                    Ok(Ok(collected)) => collected,
-                    Ok(Err(error)) => return Err(LlmFailure::Error(error)),
-                    Err(_) => {
-                        return Err(LlmFailure::Error(CoreError::Timeout {
-                            operation: "llm.stream".to_string(),
-                            timeout_ms,
-                        }));
-                    }
-                }
+            result = tokio::time::timeout(Duration::from_millis(timeout_ms), collect) => result,
+        };
+        let collected = match collection_result {
+            Ok(Ok(collected)) => collected,
+            Ok(Err(error)) => {
+                return Err(LlmFailure::Error {
+                    error,
+                    emitted_delta,
+                });
+            }
+            Err(_) => {
+                return Err(LlmFailure::Error {
+                    error: CoreError::Timeout {
+                        operation: "llm.stream".to_string(),
+                        timeout_ms,
+                    },
+                    emitted_delta,
+                });
             }
         };
 
         match collected {
             Some(response) => Ok(response),
-            None => Err(LlmFailure::Error(CoreError::External {
-                extension: "rcode-agent-runtime".to_string(),
-                message: "LLM stream ended without a completed response".to_string(),
-            })),
+            None => Err(LlmFailure::Error {
+                error: CoreError::External {
+                    extension: "rcode-agent-runtime".to_string(),
+                    message: "LLM stream ended without a completed response".to_string(),
+                },
+                emitted_delta,
+            }),
         }
     }
 

@@ -9,6 +9,7 @@ pub(crate) enum Command {
     New(Option<String>),
     Sessions,
     Switch(Option<String>),
+    Model(Option<String>),
     Close(Option<String>),
     Exit,
     Prompt(String),
@@ -48,6 +49,7 @@ macro_rules! define_command_specs {
 define_command_specs! {
     ("/help", "/help", "show this help", "              ", false, &[]),
     ("/config", "/config", "show the active frontend_cli configuration", "            ", false, &[]),
+    ("/model", "/model [spec|fallbacks|reset]", "show or update session model and fallbacks", "        ", true, &[]),
     ("/new", "/new [title]", "create and focus a new session", "       ", true, &[]),
     ("/sessions", "/sessions", "list known sessions", "          ", false, &[]),
     ("/switch", "/switch <id>", "focus another session", "       ", true, &[]),
@@ -79,6 +81,8 @@ pub(crate) fn parse(input: &str) -> Command {
         "/new" => Command::New(argument),
         "/sessions" => Command::Sessions,
         "/switch" => Command::Switch(argument),
+        // Spec: CLI-API-06
+        "/model" => Command::Model(argument),
         "/close" => Command::Close(argument),
         "/exit" | "/q" => Command::Exit,
         other => Command::Unknown(other.to_string()),
@@ -103,5 +107,20 @@ mod tests {
         assert_eq!(parse("  hello world  "), Command::Prompt("hello world".to_string()));
         assert_eq!(parse(""), Command::Empty);
         assert_eq!(parse("/nope"), Command::Unknown("/nope".to_string()));
+    }
+
+    #[test]
+    fn parses_model_command_arguments() {
+        assert_eq!(parse("/model"), Command::Model(None));
+        assert_eq!(
+            parse("/model openai/gpt-4.1:high openai/o3"),
+            Command::Model(Some("openai/gpt-4.1:high openai/o3".to_string()))
+        );
+        let model = COMMAND_SPECS
+            .iter()
+            .find(|spec| spec.name == "/model")
+            .expect("model command is registered");
+        assert!(model.takes_argument);
+        assert!(HELP_TEXT.contains("/model [spec|fallbacks|reset]"));
     }
 }

@@ -13,8 +13,8 @@ use crate::{external, now_ms};
 use reqwest::Client;
 use rcode_core::{CoreResult, Scope};
 use rcode_protocol::{
-    DialogMessage, LlmEventStream, LlmProvider, LlmRequest, LlmResponse, Role, TokenUsage,
-    ToolCallRequest,
+    DialogMessage, LlmEventStream, LlmProvider, LlmRequest, LlmResponse, Role, ThinkingLevel,
+    TokenUsage, ToolCallRequest,
 };
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -132,6 +132,18 @@ fn request_body(req: &LlmRequest, stream: bool) -> CoreResult<Value> {
     }
     if let Some(max_tokens) = req.max_tokens {
         body.insert("max_tokens".to_string(), json!(max_tokens));
+    }
+    if let Some(level) = req.thinking_level.as_ref() {
+        let effort = match level {
+            ThinkingLevel::None => "none",
+            ThinkingLevel::Minimal => "minimal",
+            ThinkingLevel::Low => "low",
+            ThinkingLevel::Medium => "medium",
+            ThinkingLevel::High => "high",
+            ThinkingLevel::Xhigh => "xhigh",
+            ThinkingLevel::Max => "max",
+        };
+        body.insert("reasoning_effort".to_string(), json!(effort));
     }
     if !req.tools.is_empty() {
         let mut tools = Vec::with_capacity(req.tools.len());

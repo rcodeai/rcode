@@ -18,13 +18,16 @@ use rcode_core::{
 use rcode_protocol::hooks;
 use rcode_protocol::topics;
 use rcode_protocol::{
-    FrontendOutputDisplayEvent, FrontendOutputHookPayload, SessionController, SessionId,
-    TurnCompletionStatus, TurnSubmittedEvent,
+    session_metadata_keys, FrontendOutputDisplayEvent, FrontendOutputHookPayload, ModelSpec,
+    SessionController, SessionId, TurnCompletionStatus, TurnSubmittedEvent,
 };
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
+
+const MODEL_USAGE: &str =
+    "usage: /model [<provider/model[:level]> [fallback1 ...] | fallbacks <spec1,spec2,...|clear> | reset]";
 
 enum LineOutcome {
     Continue,
@@ -502,6 +505,11 @@ impl Ui {
                 self.notice(&text).await?;
                 Ok(true)
             }
+            BusEvent::SessionMetadataUpdated(meta) => {
+                // Spec: CLI-API-03
+                lock(&self.state).upsert_session(meta);
+                Ok(false)
+            }
             BusEvent::TurnStarted(payload) => {
                 lock(&self.state).busy.insert(payload.session_id.clone());
                 Ok(false)
@@ -873,6 +881,7 @@ impl Ui {
             Command::Sessions => self.list_sessions().await?,
             Command::Switch(session_id) => self.switch_session(session_id).await?,
             Command::Close(session_id) => self.close_session(session_id).await?,
+            Command::Model(arguments) => self.update_model(arguments).await?,
             Command::Exit => {
                 self.scope.request_shutdown();
                 return Ok(LineOutcome::Exit);
@@ -1142,6 +1151,154 @@ impl Ui {
             .sessions
             .iter()
             .any(|meta| &meta.session_id == session_id)
+    }
+
+    // Spec: CLI-API-06
+    async fn update_model(&mut self, arguments: Option<String>) -> CoreResult<()> {
+        let session = {
+            let state = lock(&self.state);
+            state
+                .focused
+                .as_ref()
+                .and_then(|focused| {
+                    state
+                        .sessions
+                        .iter()
+                        .find(|session| &session.session_id == focused)
+                })
+                .cloned()
+        };
+        let Some(session) = session else {
+            self.notice("no session is focused").await?;
+            self.finish_command().await?;
+            return Ok(());
+        };
+
+        let mut parts = arguments.as_deref().unwrap_or_default().split_whitespace();
+        let Some(first) = parts.next() else {
+            let model = session.metadata.get(session_metadata_keys::MODEL);
+            let fallbacks = session.metadata.get(session_metadata_keys::MODEL_FALLBACKS);
+            let text = match (model, fallbacks) {
+                (None, None) => format!(
+                    "session {} inherits global agent_runtime defaults\n{MODEL_USAGE}",
+                    session.session_id.0
+                ),
+                (model, fallbacks) => format!(
+                    "session {} model override: {}\nsession {} model_fallbacks override: {}\n{MODEL_USAGE}",
+                    session.session_id.0,
+                    model.map_or("inherited from global agent_runtime defaults", String::as_str),
+                    session.session_id.0,
+                    fallbacks.map_or("inherited from global agent_runtime defaults", String::as_str),
+                ),
+            };
+            self.notice(&text).await?;
+            self.finish_command().await?;
+            return Ok(());
+        };
+
+        let mut metadata = session.metadata.clone();
+        let confirmation = match first {
+            "reset" => {
+                if parts.next().is_some() {
+                    self.notice(MODEL_USAGE).await?;
+                    self.finish_command().await?;
+                    return Ok(());
+                }
+                metadata.remove(session_metadata_keys::MODEL);
+                metadata.remove(session_metadata_keys::MODEL_FALLBACKS);
+                format!(
+                    "reset model overrides for session {}; inheriting global agent_runtime defaults",
+                    session.session_id.0
+                )
+            }
+            "fallbacks" => {
+                let Some(raw_fallbacks) = parts.next() else {
+                    self.notice(MODEL_USAGE).await?;
+                    self.finish_command().await?;
+                    return Ok(());
+                };
+                if parts.next().is_some() {
+                    self.notice(MODEL_USAGE).await?;
+                    self.finish_command().await?;
+                    return Ok(());
+                }
+                if raw_fallbacks == "clear" {
+                    metadata.remove(session_metadata_keys::MODEL_FALLBACKS);
+                    format!("cleared model fallbacks for session {}", session.session_id.0)
+                } else {
+                    let fallback_specs = match ModelSpec::parse_list(raw_fallbacks) {
+                        Ok(specs) => specs,
+                        Err(error) => {
+                            self.notice(&format!("invalid model specification: {error}"))
+                                .await?;
+                            self.finish_command().await?;
+                            return Ok(());
+                        }
+                    };
+                    metadata.insert(
+                        session_metadata_keys::MODEL_FALLBACKS.to_string(),
+                        ModelSpec::format_list(&fallback_specs),
+                    );
+                    format!("updated model fallbacks for session {}", session.session_id.0)
+                }
+            }
+            primary_raw => {
+                let primary = match ModelSpec::parse(primary_raw) {
+                    Ok(spec) => spec,
+                    Err(error) => {
+                        self.notice(&format!("invalid model specification: {error}"))
+                            .await?;
+                        self.finish_command().await?;
+                        return Ok(());
+                    }
+                };
+                let mut fallback_specs = Vec::new();
+                for raw_fallback in parts {
+                    match ModelSpec::parse(raw_fallback) {
+                        Ok(spec) => fallback_specs.push(spec),
+                        Err(error) => {
+                            self.notice(&format!("invalid model specification: {error}"))
+                                .await?;
+                            self.finish_command().await?;
+                            return Ok(());
+                        }
+                    }
+                }
+                metadata.insert(session_metadata_keys::MODEL.to_string(), primary.to_string());
+                if fallback_specs.is_empty() {
+                    metadata.remove(session_metadata_keys::MODEL_FALLBACKS);
+                } else {
+                    metadata.insert(
+                        session_metadata_keys::MODEL_FALLBACKS.to_string(),
+                        ModelSpec::format_list(&fallback_specs),
+                    );
+                }
+                format!("updated model configuration for session {}", session.session_id.0)
+            }
+        };
+
+        let Some(controller) = self.scope.service::<dyn SessionController>() else {
+            self.notice("session controller unavailable").await?;
+            self.finish_command().await?;
+            return Ok(());
+        };
+        match controller
+            .update_session_metadata(&session.session_id, metadata)
+            .await
+        {
+            Ok(meta) => {
+                lock(&self.state).upsert_session(meta);
+                self.notice(&confirmation).await?;
+            }
+            Err(error) => {
+                self.notice(&format!(
+                    "failed to update model for session {}: {error}",
+                    session.session_id.0
+                ))
+                .await?;
+            }
+        }
+        self.finish_command().await
     }
 
     async fn close_session(&mut self, session_id: Option<String>) -> CoreResult<()> {

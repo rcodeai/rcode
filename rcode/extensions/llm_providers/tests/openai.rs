@@ -14,7 +14,7 @@ use rcode_llm_providers::{
 };
 use rcode_protocol::{
     DialogMessage, FinishReason, LlmProvider, LlmRequest, LlmStreamEvent, ParamType, ParameterSpec,
-    Role, ToolCallRequest, ToolCallResult, ToolDefinition,
+    Role, ThinkingLevel, ToolCallRequest, ToolCallResult, ToolDefinition,
     ProviderRegistry,
 };
 use secrecy::SecretString;
@@ -261,6 +261,7 @@ fn request(max_retries: u32) -> LlmRequest {
     LlmRequest {
         provider: "openai".to_string(),
         model: "gpt-test".to_string(),
+        thinking_level: None,
         system_prompt: Some("You are rcode.".to_string()),
         messages: history(),
         tools: tools(),
@@ -383,6 +384,7 @@ async fn streams_text_then_completed_with_tool_calls_and_usage() {
     assert_eq!(recorded.header("x-test-header"), Some("configured"));
     let body = recorded.json();
     assert_eq!(body["model"], json!("gpt-test"));
+    assert!(body.get("reasoning_effort").is_none());
     assert_eq!(body["stream"], json!(true));
     assert_eq!(body["stream_options"]["include_usage"], json!(true));
     assert_eq!(body["messages"][0]["role"], json!("system"));
@@ -474,6 +476,54 @@ async fn complete_parses_non_streaming_tool_calls() {
     let body = server.requests()[0].json();
     assert_eq!(body["stream"], json!(false));
     assert!(body.get("stream_options").is_none());
+}
+
+#[tokio::test]
+async fn reasoning_effort_maps_thinking_levels() {
+    let response = json!({
+        "id": "chatcmpl-thinking",
+        "model": "gpt-test",
+        "choices": [{
+            "message": {"role": "assistant", "content": "ok", "tool_calls": []},
+            "finish_reason": "stop",
+        }],
+        "usage": {"prompt_tokens": 1, "completion_tokens": 1},
+    });
+    let server = MockServer::start(
+        (0..7)
+            .map(|_| Reply::json(response.clone()))
+            .collect(),
+    )
+    .await;
+    let env = env();
+    let provider = provider(&server, &env);
+    let scope = Scope::new_root(ConfigDocument::new());
+    let levels = [
+        (ThinkingLevel::None, "none"),
+        (ThinkingLevel::Minimal, "minimal"),
+        (ThinkingLevel::Low, "low"),
+        (ThinkingLevel::Medium, "medium"),
+        (ThinkingLevel::High, "high"),
+        (ThinkingLevel::Xhigh, "xhigh"),
+        (ThinkingLevel::Max, "max"),
+    ];
+    let mut expected_efforts = Vec::with_capacity(levels.len());
+
+    for (level, effort) in levels {
+        let mut llm_request = request(0);
+        llm_request.thinking_level = Some(level);
+        provider
+            .complete(&scope, &llm_request)
+            .await
+            .expect("complete OpenAI thinking-level request");
+        expected_efforts.push(effort);
+    }
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), expected_efforts.len());
+    for (recorded, effort) in requests.iter().zip(expected_efforts) {
+        assert_eq!(recorded.json()["reasoning_effort"], json!(effort));
+    }
 }
 
 #[tokio::test]

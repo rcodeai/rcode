@@ -1,4 +1,4 @@
-//! Deterministic, isolated tests for both storage backends (`STR-ACC-01..11`, `CTR-INV-07`).
+//! Deterministic, isolated tests for both storage backends (`STR-ACC-01..17`, `CTR-INV-07`).
 //!
 //! Every test builds its own `Scope::new_root(...)` (never a `std::env` / CWD mutation) and the
 //! JSONL tests own a unique `tempfile::TempDir`. The default-layout tests inject a temporary
@@ -8,7 +8,7 @@
 //! (where a multi-step operation must complete) a bounded safety timeout, never a
 //! synchronization sleep.
 //!
-//! Spec: STR-ACC-01..16
+//! Spec: STR-ACC-01..17
 
 use super::*;
 use crate::home::HomeReader;
@@ -311,11 +311,13 @@ struct Snapshot {
     histories: Vec<(SessionId, AgentId, Vec<DialogMessage>)>,
 }
 
-/// Backend-agnostic contract exercise shared by the memory and JSONL tests (`STR-ACC-01..03`).
+/// Backend-agnostic contract exercise shared by the memory and JSONL tests (`STR-ACC-01..03`,
+/// `STR-ACC-17`).
+// Spec: STR-ACC-01..03, STR-ACC-17
 async fn exercise_contract(store: &dyn SessionStore) -> Snapshot {
     let main = SessionId::new("s1-main");
     let unrelated = SessionId::new("s2-other");
-    let main_meta = rich_meta(&main, 100);
+    let mut main_meta = rich_meta(&main, 100);
     let unrelated_meta = rich_meta(&unrelated, 200);
     store.create_session(main_meta.clone()).await.expect("create main");
     store.create_session(unrelated_meta.clone()).await.expect("create other");
@@ -341,6 +343,10 @@ async fn exercise_contract(store: &dyn SessionStore) -> Snapshot {
     assert_external_identity(
         must_complete(store.load_session(&ghost)).await,
         "load missing session",
+    );
+    assert_external_identity(
+        must_complete(store.update_session_metadata(&ghost, BTreeMap::new())).await,
+        "update metadata for missing session",
     );
     assert_external_session_error(
         store.append_message(&ghost, &main_agent, DialogMessage::user("x", 0)).await,
@@ -443,6 +449,44 @@ async fn exercise_contract(store: &dyn SessionStore) -> Snapshot {
         store.load_messages(&main, &child_agent).await.expect("child history intact"),
         child_history
     );
+
+    // Metadata replacement returns the complete updated record and preserves every history
+    // (`STR-ACC-17`).
+    let updated_metadata = BTreeMap::from([
+        ("model".to_string(), "test-provider/test-model".to_string()),
+        ("model_fallbacks".to_string(), "fallback-provider/fallback-model".to_string()),
+    ]);
+    let mut updated_main_meta = main_meta.clone();
+    updated_main_meta.metadata = updated_metadata.clone();
+    let updated = store
+        .update_session_metadata(&main, updated_metadata)
+        .await
+        .expect("update main metadata");
+    assert_eq!(updated, updated_main_meta);
+    assert_eq!(
+        store.load_session(&main).await.expect("load updated metadata"),
+        updated_main_meta
+    );
+    main_meta = updated_main_meta;
+    assert_eq!(
+        store.load_messages(&main, &main_agent).await.expect("parent history after metadata update"),
+        parent_history
+    );
+    assert_eq!(
+        store.load_messages(&main, &child_agent).await.expect("child history after metadata update"),
+        child_history
+    );
+    assert_eq!(
+        store.load_messages(&main, &second_child)
+            .await
+            .expect("second child history after metadata update"),
+        second_history
+    );
+    assert!(store
+        .load_messages(&main, &empty_fork)
+        .await
+        .expect("empty fork history after metadata update")
+        .is_empty());
 
     // Delete removes metadata plus histories and is idempotent.
     store.delete_session(&unrelated).await.expect("delete session");

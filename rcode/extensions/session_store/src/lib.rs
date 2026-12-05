@@ -9,9 +9,9 @@
 //! Every session operation is lease-bound (`STR-API-05`): the JSONL backend serializes
 //! cooperating processes with a kernel advisory lock on a stable never-unlinked sibling
 //! `<session_id>.lock` file and keeps no writer across a lease boundary, while the memory
-//! backend uses an equivalent process-local exclusive handle. Standalone `load_session`,
-//! `create_session`, and `delete_session` acquire and release the same lease internally;
-//! `list_sessions` is the only passive lease-free read.
+//! backend uses an equivalent process-local exclusive handle. Standalone `create_session`,
+//! `load_session`, `update_session_metadata`, and `delete_session` acquire and release the same
+//! lease internally; `list_sessions` is the only passive lease-free read.
 //!
 //! `SessionMeta` (`tags`, `metadata`, `extra`) and `DialogMessage::extra` round-trip losslessly
 //! through both backends (`PROTO-API-01`, `DIR-INV-04`).
@@ -44,6 +44,7 @@ use rcode_core::{
 };
 use rcode_protocol::{SessionId, SessionLease, SessionMeta, SessionStore};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -462,6 +463,19 @@ impl SessionStore for BackendStore {
         match self {
             Self::Memory(store) => store.load_session(session_id).await,
             Self::Jsonl(store) => store.load_session(session_id).await,
+        }
+    }
+
+    // Spec: STR-API-03, STR-API-05, STR-ACC-17
+    async fn update_session_metadata(
+        &self,
+        session_id: &SessionId,
+        metadata: BTreeMap<String, String>,
+    ) -> CoreResult<SessionMeta> {
+        id::validate_session_id(session_id)?;
+        match self {
+            Self::Memory(store) => store.update_session_metadata(session_id, metadata).await,
+            Self::Jsonl(store) => store.update_session_metadata(session_id, metadata).await,
         }
     }
 

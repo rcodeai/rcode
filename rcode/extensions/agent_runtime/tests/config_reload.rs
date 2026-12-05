@@ -21,6 +21,32 @@ fn last_user(request: &LlmRequest) -> String {
         .unwrap_or_default()
 }
 
+#[test]
+fn partial_agent_runtime_section_uses_default_values_for_missing_fields() {
+    let actual: AgentRuntimeConfig = serde_json::from_value(serde_json::json!({
+        "default_model": "gpt-4o",
+    }))
+    .expect("partial agent runtime section must deserialize");
+    let expected = AgentRuntimeConfig {
+        default_model: "gpt-4o".to_string(),
+        ..AgentRuntimeConfig::default()
+    };
+    assert_eq!(
+        serde_json::to_value(actual).expect("actual config must serialize"),
+        serde_json::to_value(expected).expect("expected config must serialize"),
+    );
+}
+
+#[test]
+fn unknown_agent_runtime_fields_fail_deserialization() {
+    let error = serde_json::from_value::<AgentRuntimeConfig>(serde_json::json!({
+        "default_model": "gpt-4o",
+        "unknown_field": "oops",
+    }))
+    .expect_err("unknown agent runtime fields must be rejected");
+    assert!(error.to_string().contains("unknown_field"));
+}
+
 #[tokio::test]
 async fn reload_applies_to_new_turns_without_mutating_the_pinned_turn() {
     within(async {
@@ -201,6 +227,93 @@ async fn zero_mailbox_capacity_reload_is_rejected_without_changing_the_active_sn
             .section_or_default::<AgentRuntimeConfig>("agent_runtime")
             .expect("active agent runtime section");
         assert_eq!(active.mailbox_capacity, 2);
+        harness.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn unknown_fields_in_reload_are_rejected_without_changing_active_snapshot() {
+    within(async {
+        let config = AgentRuntimeConfig::default();
+        let harness = Harness::start(&config, |_root, _providers, _tools| {}).await;
+        let active_version = harness.root.config().version();
+
+        let mut invalid = ConfigDocument::new();
+        invalid.insert(
+            "agent_runtime".to_string(),
+            serde_json::json!({
+                "default_model": "gpt-4o",
+                "unknown_field": "oops",
+            }),
+        );
+        let error = harness
+            .root
+            .config_store()
+            .propose_reload(&harness.root, invalid)
+            .await
+            .expect_err("unknown agent runtime fields must be rejected on reload");
+        match error {
+            CoreError::ConfigReloadRejected { reason } => assert!(
+                reason.contains("unknown_field"),
+                "unexpected rejection reason: {reason}"
+            ),
+            other => panic!("unexpected error: {other:?}"),
+        }
+        assert_eq!(harness.root.config().version(), active_version);
+        harness.stop().await;
+    })
+    .await;
+}
+
+/// Spec: AGT-API-02, AGT-ACC-15
+#[tokio::test]
+async fn fallback_models_validation_accepts_valid_and_rejects_invalid_specs() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            fallback_models: vec!["openai/gpt-4o:high".to_string()],
+            ..AgentRuntimeConfig::default()
+        };
+        let harness = Harness::start(&config, |_root, _providers, _tools| {}).await;
+
+        let mut valid = config.clone();
+        valid.fallback_models = vec!["anthropic/claude-3-7-sonnet:medium".to_string()];
+        let applied = harness
+            .root
+            .config_store()
+            .propose_reload(&harness.root, config_document(&valid))
+            .await
+            .expect("valid fallback model specs must be accepted");
+        assert_eq!(applied.status, ConfigReloadStatus::Applied);
+        let active = harness
+            .root
+            .config()
+            .section_or_default::<AgentRuntimeConfig>("agent_runtime")
+            .expect("active agent runtime config");
+        assert_eq!(active.fallback_models, valid.fallback_models);
+
+        let active_version = harness.root.config().version();
+        let mut invalid = valid.clone();
+        invalid.fallback_models = vec!["model-without-provider".to_string()];
+        let error = harness
+            .root
+            .config_store()
+            .propose_reload(&harness.root, config_document(&invalid))
+            .await
+            .expect_err("invalid fallback model specs must be rejected");
+        match error {
+            CoreError::ConfigReloadRejected { reason } => {
+                assert!(reason.contains("model specification"), "unexpected reason: {reason}");
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+        assert_eq!(harness.root.config().version(), active_version);
+        let active = harness
+            .root
+            .config()
+            .section_or_default::<AgentRuntimeConfig>("agent_runtime")
+            .expect("active agent runtime config remains available");
+        assert_eq!(active.fallback_models, valid.fallback_models);
         harness.stop().await;
     })
     .await;

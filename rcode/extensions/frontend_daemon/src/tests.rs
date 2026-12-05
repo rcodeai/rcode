@@ -281,6 +281,20 @@ impl SessionController for MockController {
         Ok(())
     }
 
+    async fn update_session_metadata(
+        &self,
+        session_id: &SessionId,
+        metadata: BTreeMap<String, String>,
+    ) -> CoreResult<SessionMeta> {
+        let mut sessions = lock_or_recover(&self.created);
+        let meta = sessions
+            .iter_mut()
+            .find(|meta| &meta.session_id == session_id)
+            .ok_or_else(|| CoreError::Config(format!("unknown session: {}", session_id.0)))?;
+        meta.metadata = metadata;
+        Ok(meta.clone())
+    }
+
     async fn cancel_turn(
         &self,
         session_id: &SessionId,
@@ -1121,6 +1135,171 @@ async fn stdio_ndjson_rpc_methods_generate_and_preserve_turn_ids() {
         .await
         .expect("stdio connection shutdown");
     runtime.abort();
+}
+
+// Spec: DMN-ACC-13.
+#[tokio::test]
+async fn session_update_model_sets_clears_and_preserves_metadata() {
+    let config = DaemonConfig {
+        transport: DaemonTransport::StdioNdjson,
+        ..DaemonConfig::default()
+    };
+    let scope = Scope::new_root(document(&config));
+    let controller = Arc::new(MockController::default());
+    scope
+        .register_service::<dyn SessionController>(controller.clone())
+        .expect("register session controller");
+    let (mut client, serve_task) = creator_client(&scope).await;
+    let session_id = client.create_session("models").await;
+
+    let set_id = client
+        .send_request(
+            "session.update_model",
+            json!({
+                "session_id": session_id.as_str(),
+                "model": "provider/model:high",
+                "fallbacks": ["backup/first:low", "backup/second"]
+            }),
+        )
+        .await;
+    let (set, _) = client.read_until_response(set_id).await;
+    assert_eq!(set["result"]["session_id"], json!(session_id));
+    assert_eq!(set["result"]["metadata"]["model"], json!("provider/model:high"));
+    assert_eq!(
+        set["result"]["metadata"]["model_fallbacks"],
+        json!("backup/first:low,backup/second")
+    );
+    assert_eq!(set["result"]["metadata"]["client"], json!("models"));
+
+    let model_only_id = client
+        .send_request(
+            "session.update_model",
+            json!({ "session_id": session_id.as_str(), "model": "provider/next:medium" }),
+        )
+        .await;
+    let (model_only, _) = client.read_until_response(model_only_id).await;
+    assert_eq!(model_only["result"]["metadata"]["model"], json!("provider/next:medium"));
+    assert_eq!(
+        model_only["result"]["metadata"]["model_fallbacks"],
+        json!("backup/first:low,backup/second")
+    );
+
+    let fallbacks_only_id = client
+        .send_request(
+            "session.update_model",
+            json!({
+                "session_id": session_id.as_str(),
+                "fallbacks": ["backup/third"]
+            }),
+        )
+        .await;
+    let (fallbacks_only, _) = client.read_until_response(fallbacks_only_id).await;
+    assert_eq!(fallbacks_only["result"]["metadata"]["model"], json!("provider/next:medium"));
+    assert_eq!(
+        fallbacks_only["result"]["metadata"]["model_fallbacks"],
+        json!("backup/third")
+    );
+
+    let clear_id = client
+        .send_request(
+            "session.update_model",
+            json!({
+                "session_id": session_id.as_str(),
+                "model": null,
+                "fallbacks": null
+            }),
+        )
+        .await;
+    let (cleared, _) = client.read_until_response(clear_id).await;
+    let cleared_metadata = &cleared["result"]["metadata"];
+    assert!(cleared_metadata.get("model").is_none());
+    assert!(cleared_metadata.get("model_fallbacks").is_none());
+    assert_eq!(cleared_metadata["client"], json!("models"));
+
+    let set_fallbacks_id = client
+        .send_request(
+            "session.update_model",
+            json!({
+                "session_id": session_id.as_str(),
+                "fallbacks": ["backup/fourth"]
+            }),
+        )
+        .await;
+    let (set_fallbacks, _) = client.read_until_response(set_fallbacks_id).await;
+    assert_eq!(
+        set_fallbacks["result"]["metadata"]["model_fallbacks"],
+        json!("backup/fourth")
+    );
+    let clear_empty_fallbacks_id = client
+        .send_request(
+            "session.update_model",
+            json!({ "session_id": session_id.as_str(), "fallbacks": [] }),
+        )
+        .await;
+    let (empty_fallbacks_cleared, _) = client.read_until_response(clear_empty_fallbacks_id).await;
+    assert!(empty_fallbacks_cleared["result"]["metadata"]
+        .get("model_fallbacks")
+        .is_none());
+    assert_eq!(
+        empty_fallbacks_cleared["result"]["metadata"]["client"],
+        json!("models")
+    );
+
+    let saved = controller.sessions().remove(0);
+    assert!(!saved.metadata.contains_key("model"));
+    assert!(!saved.metadata.contains_key("model_fallbacks"));
+    assert_eq!(saved.metadata.get("client").map(String::as_str), Some("models"));
+
+    scope.request_shutdown();
+    finish_run(serve_task)
+        .await
+        .expect("stdio connection shutdown");
+}
+
+// Spec: DMN-ACC-13.
+#[tokio::test]
+async fn session_update_model_rejects_invalid_specs() {
+    let config = DaemonConfig {
+        transport: DaemonTransport::StdioNdjson,
+        ..DaemonConfig::default()
+    };
+    let scope = Scope::new_root(document(&config));
+    let controller = Arc::new(MockController::default());
+    scope
+        .register_service::<dyn SessionController>(controller.clone())
+        .expect("register session controller");
+    let (mut client, serve_task) = creator_client(&scope).await;
+    let session_id = client.create_session("invalid-models").await;
+
+    let invalid_model_id = client
+        .send_request(
+            "session.update_model",
+            json!({ "session_id": session_id.as_str(), "model": "invalid-model" }),
+        )
+        .await;
+    let (invalid_model, _) = client.read_until_response(invalid_model_id).await;
+    assert_eq!(invalid_model["error"]["code"], json!(-32602));
+
+    let invalid_fallback_id = client
+        .send_request(
+            "session.update_model",
+            json!({
+                "session_id": session_id.as_str(),
+                "fallbacks": ["backup/valid", "invalid-fallback"]
+            }),
+        )
+        .await;
+    let (invalid_fallback, _) = client.read_until_response(invalid_fallback_id).await;
+    assert_eq!(invalid_fallback["error"]["code"], json!(-32602));
+
+    let saved = controller.sessions().remove(0);
+    assert!(!saved.metadata.contains_key("model"));
+    assert!(!saved.metadata.contains_key("model_fallbacks"));
+
+    scope.request_shutdown();
+    finish_run(serve_task)
+        .await
+        .expect("stdio connection shutdown");
 }
 
 // --- DMN-API-03: generated turn IDs ---

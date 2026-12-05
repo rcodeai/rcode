@@ -78,6 +78,7 @@ A server notification has a `method` and `params` but no `id`. With `stdio_ndjso
 | `session.create` | Optional `title` (string) and `metadata` (string-to-string object). | The created session metadata: `session_id`, `title`, and `created_at_ms`; empty `tags`, `metadata`, or `extra` fields may be omitted. The connection is subscribed to the new session. |
 | `session.list` | None; use `{}` or omit `params`. | Array of session metadata objects. |
 | `session.close` | Required `session_id` (string); optional `reason` (string). | `{ "closed": true }`. |
+| `session.update_model` | Required `session_id` (string); optional `model` (`provider/model[:thinking_level]` string or `null`) and `fallbacks` (array of strings in the same format or `null`). Omitted fields leave their overrides unchanged. `model: null` inherits the `agent_runtime` default; `fallbacks: null` or `[]` clears the session list, which then inherits `agent_runtime.fallback_models`. | Updated `SessionMeta` object (`DMN-API-03`, `DMN-ACC-13`). |
 | `turn.submit` | Required `session_id` (string) and `input` (string). | Waits for the turn to finish and returns the full `TurnCompletedEvent`—not an immediate turn ID. The connection is subscribed to that session for streamed events. |
 | `turn.cancel` | Required `session_id` (string); optional `turn_id` (string). | Boolean indicating whether a turn was cancelled. |
 | `config.reload` | None; use `{}` or omit `params`. | Configuration reload outcome with `status` (`Applied`, `Partial`, or `Unchanged`), `version`, and `pending_paths`. |
@@ -102,18 +103,32 @@ Response:
 {"jsonrpc":"2.0","id":1,"result":{"session_id":"sess-1","title":"Notes","created_at_ms":1764806400000,"metadata":{"client":"example"}}}
 ```
 
+**Update a session's model**
+
+Request:
+
+```json
+{"jsonrpc":"2.0","id":2,"method":"session.update_model","params":{"session_id":"sess-1","model":"openai/gpt-4o","fallbacks":["openai/gpt-4o-mini"]}}
+```
+
+Response:
+
+```json
+{"jsonrpc":"2.0","id":2,"result":{"session_id":"sess-1","title":"Notes","created_at_ms":1764806400000,"metadata":{"client":"example","model":"openai/gpt-4o","model_fallbacks":"openai/gpt-4o-mini"}}}
+```
+
 **Submit a turn**
 
 Request:
 
 ```json
-{"jsonrpc":"2.0","id":2,"method":"turn.submit","params":{"session_id":"sess-1","input":"Say hello."}}
+{"jsonrpc":"2.0","id":3,"method":"turn.submit","params":{"session_id":"sess-1","input":"Say hello."}}
 ```
 
 The request stays pending until the turn completes. The response uses the same JSON-RPC ID and contains the complete turn result:
 
 ```json
-{"jsonrpc":"2.0","id":2,"result":{"session_id":"sess-1","agent_id":"agent-1","turn_id":"turn-123e4567-e89b-42d3-a456-426614174000","status":"completed","final_content":"Hello!","error":null,"total_usage":{"input_tokens":5,"output_tokens":2}}}
+{"jsonrpc":"2.0","id":3,"result":{"session_id":"sess-1","agent_id":"agent-1","turn_id":"turn-123e4567-e89b-42d3-a456-426614174000","status":"completed","final_content":"Hello!","error":null,"total_usage":{"input_tokens":5,"output_tokens":2}}}
 ```
 
 ### Server notifications

@@ -14,7 +14,7 @@ use rcode_llm_providers::{
 };
 use rcode_protocol::{
     DialogMessage, FinishReason, LlmProvider, LlmRequest, LlmStreamEvent, ParamType, ParameterSpec,
-    Role, ToolCallRequest, ToolCallResult, ToolDefinition,
+    Role, ThinkingLevel, ToolCallRequest, ToolCallResult, ToolDefinition,
     ProviderRegistry,
 };
 use secrecy::SecretString;
@@ -188,6 +188,7 @@ fn request(max_retries: u32) -> LlmRequest {
         provider: "anthropic".to_string(),
         model: "claude-test".to_string(),
         system_prompt: Some("You are rcode.".to_string()),
+        thinking_level: None,
         messages: history(),
         tools: tools(),
         temperature: Some(0.1),
@@ -358,6 +359,8 @@ async fn streams_text_then_completed_with_tool_use_and_usage() {
     assert!(recorded.header("authorization").is_none());
     let body = recorded.json();
     assert_eq!(body["model"], json!("claude-test"));
+    assert!(body.get("thinking").is_none());
+    assert!(body.get("output_config").is_none());
     assert_eq!(body["stream"], json!(true));
     assert_eq!(body["max_tokens"], json!(64));
     assert_eq!(
@@ -432,6 +435,61 @@ async fn complete_parses_text_and_tool_use_blocks() {
 
     let body = server.requests()[0].json();
     assert_eq!(body["stream"], json!(false));
+}
+
+#[tokio::test]
+async fn thinking_level_maps_to_adaptive_effort() {
+    let response = json!({
+        "id": "msg-thinking",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude-test",
+        "content": [{"type": "text", "text": "ok"}],
+        "stop_reason": "end_turn",
+        "usage": {"input_tokens": 1, "output_tokens": 1},
+    });
+    let server = MockServer::start(
+        (0..7)
+            .map(|_| Reply::json(response.clone()))
+            .collect(),
+    )
+    .await;
+    let env = env();
+    let provider = provider(&server, &env);
+    let scope = Scope::new_root(ConfigDocument::new());
+    let levels = [
+        (ThinkingLevel::None, None),
+        (ThinkingLevel::Minimal, Some("low")),
+        (ThinkingLevel::Low, Some("low")),
+        (ThinkingLevel::Medium, Some("medium")),
+        (ThinkingLevel::High, Some("high")),
+        (ThinkingLevel::Xhigh, Some("max")),
+        (ThinkingLevel::Max, Some("max")),
+    ];
+    let mut expected_efforts = Vec::with_capacity(levels.len());
+
+    for (level, effort) in levels {
+        let mut llm_request = request(0);
+        llm_request.thinking_level = Some(level);
+        provider
+            .complete(&scope, &llm_request)
+            .await
+            .expect("complete Anthropic thinking-level request");
+        expected_efforts.push(effort);
+    }
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), expected_efforts.len());
+    for (recorded, effort) in requests.iter().zip(expected_efforts) {
+        let body = recorded.json();
+        if let Some(effort) = effort {
+            assert_eq!(body["thinking"], json!({"type": "adaptive"}));
+            assert_eq!(body["output_config"]["effort"], json!(effort));
+        } else {
+            assert!(body.get("thinking").is_none());
+            assert!(body.get("output_config").is_none());
+        }
+    }
 }
 
 #[tokio::test]

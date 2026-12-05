@@ -84,6 +84,7 @@ fn request(provider: &str) -> LlmRequest {
     LlmRequest {
         provider: provider.to_string(),
         model: "test-model".to_string(),
+        thinking_level: None,
         system_prompt: None,
         messages: vec![DialogMessage::user("ping", 0)],
         tools: Vec::new(),

@@ -15,7 +15,7 @@ use rcode_core::{
     ConfigReloader, CoreError, CoreResult, EventBus, EventReceiver, Scope, ScopeFilter,
 };
 use rcode_protocol::{
-    topics, AgentMetrics, LlmResponseChunkEvent, MetricsReader, SessionClosedEvent,
+    topics, AgentMetrics, LlmResponseChunkEvent, MetricsReader, ModelSpec, SessionClosedEvent,
     SessionController, SessionCreatedEvent, SessionId, SessionStore, SubagentCompletedEvent,
     SubagentSpawnedEvent, ToolCallCompletedEvent, ToolCallStartedEvent, ToolOutputChunkEvent,
     TurnCompletedEvent, TurnId, TurnSubmittedEvent,
@@ -982,6 +982,8 @@ async fn dispatch(
         "health" => health(scope).map(Dispatch::Value),
         "session.create" => session_create(state, scope, params).await,
         "session.list" => session_list(scope).await.map(Dispatch::Value),
+        // Spec: DMN-ACC-13.
+        "session.update_model" => session_update_model(scope, params).await.map(Dispatch::Value),
         "session.close" => session_close(scope, params).await.map(Dispatch::Value),
         "turn.submit" => turn_submit(id, params, state, scope, work).await,
         "turn.cancel" => turn_cancel(scope, params).await.map(Dispatch::Value),
@@ -1089,6 +1091,81 @@ async fn session_list(scope: &Scope) -> Result<Value, RpcError> {
         ));
     };
     serde_json::to_value(sessions).map_err(RpcError::from)
+}
+
+/// Distinguishes a missing optional field from an explicit JSON `null`.
+fn deserialize_double_option<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
+// Spec: DMN-ACC-13. Updates validated model overrides while preserving other session metadata.
+async fn session_update_model(scope: &Scope, params: Value) -> Result<Value, RpcError> {
+    #[derive(Deserialize)]
+    struct UpdateModelParams {
+        session_id: String,
+        #[serde(default, deserialize_with = "deserialize_double_option")]
+        model: Option<Option<String>>,
+        #[serde(default, deserialize_with = "deserialize_double_option")]
+        fallbacks: Option<Option<Vec<String>>>,
+    }
+
+    let params: UpdateModelParams = parse_params(params)?;
+    if let Some(Some(model)) = &params.model {
+        ModelSpec::parse(model).map_err(|error| RpcError::invalid_params(error.to_string()))?;
+    }
+    if let Some(Some(fallbacks)) = &params.fallbacks {
+        for fallback in fallbacks {
+            ModelSpec::parse(fallback)
+                .map_err(|error| RpcError::invalid_params(error.to_string()))?;
+        }
+    }
+
+    let controller = session_controller(scope)?;
+    let session_id = SessionId::new(params.session_id);
+    let mut metadata = controller
+        .list_active_sessions()
+        .await
+        .map_err(RpcError::from)?
+        .into_iter()
+        .find(|session| session.session_id == session_id)
+        .map(|session| session.metadata)
+        .ok_or_else(|| {
+            RpcError::from(CoreError::Config(format!(
+                "unknown session: {}",
+                session_id.0
+            )))
+        })?;
+
+    if let Some(model) = params.model {
+        match model {
+            Some(model) => {
+                metadata.insert("model".to_string(), model);
+            }
+            None => {
+                metadata.remove("model");
+            }
+        }
+    }
+    if let Some(fallbacks) = params.fallbacks {
+        match fallbacks {
+            Some(fallbacks) if !fallbacks.is_empty() => {
+                metadata.insert("model_fallbacks".to_string(), fallbacks.join(","));
+            }
+            Some(_) | None => {
+                metadata.remove("model_fallbacks");
+            }
+        }
+    }
+
+    let updated = controller
+        .update_session_metadata(&session_id, metadata)
+        .await
+        .map_err(RpcError::from)?;
+    serde_json::to_value(updated).map_err(RpcError::from)
 }
 
 async fn session_close(scope: &Scope, params: Value) -> Result<Value, RpcError> {

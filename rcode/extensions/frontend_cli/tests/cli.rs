@@ -18,9 +18,10 @@ use rcode_frontend_cli::TuiKeybindings;
 use rcode_protocol::hooks;
 use rcode_protocol::topics;
 use rcode_protocol::{
-    AgentId, ContextMode, FrontendOutputDisplayEvent, FrontendOutputHookPayload,
-    SessionController, SessionId, SessionMeta, SubagentCompletedEvent, SubagentSpawnedEvent,
-    TokenUsage, ToolCallCompletedEvent, ToolCallRequest, ToolCallResult, ToolCallStartedEvent,
+    session_metadata_keys, AgentId, ContextMode, FrontendOutputDisplayEvent,
+    FrontendOutputHookPayload, SessionController, SessionId, SessionMeta,
+    SessionMetadataUpdatedEvent, SubagentCompletedEvent, SubagentSpawnedEvent, TokenUsage,
+    ToolCallCompletedEvent, ToolCallRequest, ToolCallResult, ToolCallStartedEvent,
     ToolOutputChunkEvent, TurnCompletedEvent, TurnCompletionStatus, TurnId,
 };
 use std::collections::{BTreeMap, VecDeque};
@@ -203,6 +204,24 @@ impl SessionController for MockController {
                 extension: "frontend_cli_test".to_string(),
                 message: format!("session not found: {}", session_id.0),
             })
+    }
+
+    async fn update_session_metadata(
+        &self,
+        session_id: &SessionId,
+        metadata: BTreeMap<String, String>,
+    ) -> CoreResult<SessionMeta> {
+        let mut state = self.state.lock().expect("controller lock");
+        let meta = state
+            .sessions
+            .iter_mut()
+            .find(|meta| &meta.session_id == session_id)
+            .ok_or_else(|| CoreError::External {
+                extension: "frontend_cli_test".to_string(),
+                message: format!("session not found: {}", session_id.0),
+            })?;
+        meta.metadata = metadata;
+        Ok(meta.clone())
     }
 
     async fn close_session(&self, session_id: &SessionId, _reason: String) -> CoreResult<()> {
@@ -519,6 +538,190 @@ async fn builtin_commands_degrade_gracefully_without_services() {
     assert!(output.contains("unknown session: nowhere"), "{output}");
     assert!(output.contains("no active session to close"), "{output}");
     assert!(output.contains("config reloader unavailable"), "{output}");
+}
+
+// --- CLI-API-06: session model updates ---
+
+#[tokio::test]
+async fn model_command_displays_and_updates_session_overrides() {
+    let config = CliConfig::default();
+    let scope = scope_with(&config);
+    let controller = install_controller(&scope);
+    let (io, mut terminal) = TerminalHarness::new();
+    let (extension, handle) = start(&scope, io).await;
+    terminal.wait_for(PROMPT).await;
+
+    for line in [
+        "/new model",
+        "/model",
+        "/model openai/gpt-4.1:high openai/o3 anthropic/claude-sonnet-4",
+        "/model",
+        "/model fallbacks anthropic/claude-sonnet-4,openai/o3",
+        "/model",
+        "/model fallbacks clear",
+        "/model",
+        "/model openai/gpt-4.1",
+        "/model",
+        "/model reset",
+        "/model",
+        "/exit",
+    ] {
+        terminal.send_line(line).await;
+    }
+
+    finish_run(handle).await;
+    let output = terminal.drain().await;
+    extension.shutdown(&scope).await.expect("shutdown");
+
+    assert!(output.contains("inherits global agent_runtime defaults"), "{output}");
+    assert!(output.contains("model override: openai/gpt-4.1:high"), "{output}");
+    assert!(
+        output.contains("model_fallbacks override: openai/o3,anthropic/claude-sonnet-4"),
+        "{output}"
+    );
+    assert!(
+        output.contains("model_fallbacks override: anthropic/claude-sonnet-4,openai/o3"),
+        "{output}"
+    );
+    assert!(
+        output.contains("updated model configuration for session s-1"),
+        "{output}"
+    );
+    assert!(
+        output.contains("updated model fallbacks for session s-1"),
+        "{output}"
+    );
+    assert!(output.contains("cleared model fallbacks for session s-1"), "{output}");
+    assert!(
+        output.contains(
+            "reset model overrides for session s-1; inheriting global agent_runtime defaults"
+        ),
+        "{output}"
+    );
+    assert!(output.contains("usage: /model"), "{output}");
+    let sessions = controller
+        .list_active_sessions()
+        .await
+        .expect("controller lists sessions");
+    assert_eq!(sessions.len(), 1);
+    assert!(sessions[0].metadata.is_empty());
+}
+
+#[tokio::test]
+async fn model_command_rejects_invalid_specs_without_updating_metadata() {
+    let config = CliConfig::default();
+    let scope = scope_with(&config);
+    let controller = install_controller(&scope);
+    let (io, mut terminal) = TerminalHarness::new();
+    let (extension, handle) = start(&scope, io).await;
+    terminal.wait_for(PROMPT).await;
+
+    for line in [
+        "/new model",
+        "/model not-a-model",
+        "/model openai/gpt-4.1 not-a-model",
+        "/model fallbacks openai/o3,not-a-model",
+        "/exit",
+    ] {
+        terminal.send_line(line).await;
+    }
+
+    finish_run(handle).await;
+    let output = terminal.drain().await;
+    extension.shutdown(&scope).await.expect("shutdown");
+
+    assert!(output.matches("invalid model specification").count() >= 3, "{output}");
+    let sessions = controller
+        .list_active_sessions()
+        .await
+        .expect("controller lists sessions");
+    assert_eq!(sessions.len(), 1);
+    assert!(sessions[0].metadata.is_empty());
+}
+
+#[tokio::test]
+async fn model_command_reports_missing_focus_and_controller() {
+    let config = CliConfig::default();
+    let scope = scope_with(&config);
+    let (io, mut terminal) = TerminalHarness::new();
+    let (extension, handle) = start(&scope, io).await;
+    terminal.wait_for(PROMPT).await;
+
+    terminal.send_line("/model").await;
+    terminal.wait_for("no session is focused").await;
+
+    let mut metadata = BTreeMap::new();
+    metadata.insert(
+        session_metadata_keys::MODEL.to_string(),
+        "openai/gpt-4.1".to_string(),
+    );
+    publish(
+        &scope,
+        &topics::SESSION_METADATA_UPDATED,
+        SessionMetadataUpdatedEvent {
+            meta: SessionMeta {
+                session_id: SessionId::new("s-unmanaged"),
+                title: Some("external".to_string()),
+                created_at_ms: 1,
+                tags: Vec::new(),
+                metadata,
+                extra: serde_json::Map::new(),
+            },
+        },
+    )
+    .await;
+    terminal.send_line("/model").await;
+    terminal
+        .wait_for("session s-unmanaged model override: openai/gpt-4.1")
+        .await;
+    terminal.send_line("/model anthropic/claude-sonnet-4").await;
+    terminal.wait_for("session controller unavailable").await;
+    terminal.send_line("/exit").await;
+
+    finish_run(handle).await;
+    extension.shutdown(&scope).await.expect("shutdown");
+}
+
+// Spec: CLI-API-03, CLI-API-06
+#[tokio::test]
+async fn metadata_update_events_refresh_the_focused_session_model() {
+    let config = CliConfig::default();
+    let scope = scope_with(&config);
+    let controller = install_controller(&scope);
+    let (io, mut terminal) = TerminalHarness::new();
+    let (extension, handle) = start(&scope, io).await;
+    terminal.wait_for(PROMPT).await;
+    terminal.send_line("/new model").await;
+    terminal.wait_for("created session s-1").await;
+
+    let mut metadata = BTreeMap::new();
+    metadata.insert(
+        session_metadata_keys::MODEL.to_string(),
+        "anthropic/claude-sonnet-4:low".to_string(),
+    );
+    metadata.insert(
+        session_metadata_keys::MODEL_FALLBACKS.to_string(),
+        "openai/o3".to_string(),
+    );
+    let updated = controller
+        .update_session_metadata(&SessionId::new("s-1"), metadata)
+        .await
+        .expect("controller updates session metadata");
+    publish(
+        &scope,
+        &topics::SESSION_METADATA_UPDATED,
+        SessionMetadataUpdatedEvent { meta: updated },
+    )
+    .await;
+    terminal.send_line("/model").await;
+    terminal
+        .wait_for("model override: anthropic/claude-sonnet-4:low")
+        .await;
+    terminal.wait_for("model_fallbacks override: openai/o3").await;
+    terminal.send_line("/exit").await;
+
+    finish_run(handle).await;
+    extension.shutdown(&scope).await.expect("shutdown");
 }
 
 #[tokio::test]

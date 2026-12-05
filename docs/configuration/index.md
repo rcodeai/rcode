@@ -68,12 +68,13 @@ Commands have a 10-second timeout. An empty command, spawn failure, non-zero exi
 These sections support partial TOML tables: include only the values you want to change.
 
 - `[llm_providers]`
+- `[agent_runtime]`
 - `[checkpoint]`
 - `[config_loader]`
 - `[frontend_cli]`
 - `[observability]`
 
-By contrast, omitting `[agent_runtime]` or `[tool_runtime]` uses the section's built-in defaults; if you write either table, supply every non-optional field. `[agent_runtime]` has 12 required fields; only `system_prompt`, `temperature`, and `max_tokens` are optional. `[tool_runtime]` requires all 8 fields. `[frontend_daemon]` also requires a complete table when present. See the individual pages for copyable complete examples.
+By contrast, `[tool_runtime]` uses built-in defaults when omitted and requires all 8 fields when present. `[frontend_daemon]` also requires a complete table when present. See the individual pages for copyable complete examples.
 
 `[session_store]` has a different rule: the effective configuration must contain both `backend` and `fsync_on_append`. The chatbot and daemon `PresetDefaults` provide `backend = "jsonl"` and `fsync_on_append = true`, so a table in either preset can change only optional settings. A custom preset without those preset values must provide both fields itself; this section does not have a whole-section built-in default.
 

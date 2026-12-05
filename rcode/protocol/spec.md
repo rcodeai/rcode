@@ -127,6 +127,52 @@ pub struct SessionMeta {
     pub extra: serde_json::Map<String, Value>,
 }
 
+/// Supported reasoning / thinking effort levels (`PROTO-API-05`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThinkingLevel {
+    None,
+    Minimal,
+    Low,
+    Medium,
+    High,
+    Xhigh,
+    Max,
+}
+
+/// Canonical `<provider>/<model>[:<thinking_level>]` model target (`PROTO-API-01`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelSpec {
+    pub provider: String,
+    pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_level: Option<ThinkingLevel>,
+}
+
+impl ModelSpec {
+    pub fn parse(raw: &str) -> rcode_core::CoreResult<Self>;
+    pub fn parse_list(raw: &str) -> rcode_core::CoreResult<Vec<Self>>;
+    pub fn format_list(specs: &[Self]) -> String;
+}
+
+/// Reserved `SessionMeta.metadata` keys for per-session main-agent model selection (`PROTO-API-01`).
+pub mod session_metadata_keys {
+    pub const MODEL: &str = "model";
+    pub const MODEL_FALLBACKS: &str = "model_fallbacks";
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionModelConfig {
+    pub primary: Option<ModelSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fallbacks: Vec<ModelSpec>,
+}
+
+impl SessionModelConfig {
+    pub fn from_metadata(metadata: &std::collections::BTreeMap<String, String>) -> rcode_core::CoreResult<Self>;
+    pub fn apply_to_metadata(&self, metadata: &mut std::collections::BTreeMap<String, String>);
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentContextState {
     pub session_id: SessionId,
@@ -239,6 +285,8 @@ pub struct SessionCreatedEvent { pub meta: SessionMeta, pub scope_id: rcode_core
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionClosedEvent { pub session_id: SessionId, pub reason: String }
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionMetadataUpdatedEvent { pub meta: SessionMeta }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TurnSubmittedEvent {
@@ -477,6 +525,7 @@ pub mod topics {
     use super::*;
     pub const SESSION_CREATED: EventTopic<SessionCreatedEvent> = EventTopic::new("session.created", DeliveryMode::Reliable);
     pub const SESSION_CLOSED: EventTopic<SessionClosedEvent> = EventTopic::new("session.closed", DeliveryMode::Reliable);
+    pub const SESSION_METADATA_UPDATED: EventTopic<SessionMetadataUpdatedEvent> = EventTopic::new("session.metadata_updated", DeliveryMode::Reliable);
     pub const SESSION_TURN_SUBMITTED: EventTopic<TurnSubmittedEvent> = EventTopic::new("session.turn.submitted", DeliveryMode::Reliable);
     pub const SESSION_TURN_STARTED: EventTopic<TurnStartedEvent> = EventTopic::new("session.turn.started", DeliveryMode::Broadcast);
     pub const SESSION_TURN_COMPLETED: EventTopic<TurnCompletedEvent> = EventTopic::new("session.turn.completed", DeliveryMode::Reliable);
@@ -664,6 +713,8 @@ pub struct LlmRequest {
     pub max_tokens: Option<u32>,
     pub timeout_ms: Option<u64>,
     pub max_retries: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_level: Option<ThinkingLevel>,
     #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
     pub extra: serde_json::Map<String, Value>,
 }
@@ -737,6 +788,14 @@ pub trait SessionStore: Send + Sync {
     /// operations instead; this method never re-enters an existing lease. A missing session
     /// returns the store's `CoreError::External` identity error.
     async fn load_session(&self, session_id: &SessionId) -> rcode_core::CoreResult<SessionMeta>;
+    /// Updates a stored session's `metadata` map under its internally acquired exclusive lease.
+    /// Default implementation returns `Err(CoreError::External)` for backwards compatibility with
+    /// custom external test stores; official stores persist and return the updated `SessionMeta`.
+    async fn update_session_metadata(
+        &self,
+        session_id: &SessionId,
+        metadata: std::collections::BTreeMap<String, String>,
+    ) -> rcode_core::CoreResult<SessionMeta>;
     /// Deletes a stored session and its history. The implementation takes the per-session lease
     /// internally, waiting cancellation-safely; a nonexistent session succeeds as a no-op.
     async fn delete_session(&self, session_id: &SessionId) -> rcode_core::CoreResult<()>;
@@ -816,6 +875,14 @@ pub trait SessionController: Send + Sync {
     /// identity error.
     async fn attach_session(&self, session_id: &SessionId) -> rcode_core::CoreResult<SessionMeta>;
     async fn close_session(&self, session_id: &SessionId, reason: String) -> rcode_core::CoreResult<()>;
+    /// Replaces `metadata` on a live session atomically across the store, live handle, and session
+    /// scope, emitting `topics::SESSION_METADATA_UPDATED`. Validates reserved model keys
+    /// (`model`, `model_fallbacks`) before persisting. Default returns `CoreError::External`.
+    async fn update_session_metadata(
+        &self,
+        session_id: &SessionId,
+        metadata: std::collections::BTreeMap<String, String>,
+    ) -> rcode_core::CoreResult<SessionMeta>;
     /// Cancels only the active turn (or specific `turn_id`) within `session_id`, leaving the session alive.
     async fn cancel_turn(
         &self,

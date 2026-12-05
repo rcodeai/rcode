@@ -7,8 +7,8 @@
 //!
 //! `lease_session` is a process-local exclusive handle: the lease holds a per-session async
 //! gate for its lifetime and releases it synchronously when dropped. `create_session`,
-//! `load_session`, and `delete_session` acquire that same gate internally and release it before
-//! returning (`STR-API-05`).
+//! `load_session`, `update_session_metadata`, and `delete_session` acquire that same gate
+//! internally and release it before returning (`STR-API-05`).
 
 use crate::common::{
     duplicate_session, prune_messages, released, released_lease, sort_sessions, unknown_session,
@@ -18,7 +18,7 @@ use crate::locks::KeyedLocks;
 use crate::runtime::StoreRuntime;
 use rcode_core::CoreResult;
 use rcode_protocol::{AgentId, DialogMessage, SessionId, SessionLease, SessionMeta};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{OwnedMutexGuard, RwLock};
 
@@ -48,13 +48,13 @@ pub(crate) struct MemoryAgentState {
 }
 
 struct MemorySession {
-    meta: SessionMeta,
+    meta: Mutex<SessionMeta>,
     contexts: Mutex<HashMap<AgentId, Arc<Mutex<Vec<DialogMessage>>>>>,
 }
 
 impl MemorySession {
     fn new(meta: SessionMeta) -> Self {
-        Self { meta, contexts: Mutex::new(HashMap::new()) }
+        Self { meta: Mutex::new(meta), contexts: Mutex::new(HashMap::new()) }
     }
 
     fn from_state(state: MemorySessionState) -> Self {
@@ -62,11 +62,11 @@ impl MemorySession {
         for agent in state.agents {
             contexts.insert(agent.agent_id, Arc::new(Mutex::new(agent.messages)));
         }
-        Self { meta: state.meta, contexts: Mutex::new(contexts) }
+        Self { meta: Mutex::new(state.meta), contexts: Mutex::new(contexts) }
     }
 
     fn meta(&self) -> SessionMeta {
-        self.meta.clone()
+        crate::locks::lock_or_recover(&self.meta).clone()
     }
 
     /// Captures the complete leased session state with deterministic agent ordering
@@ -80,7 +80,7 @@ impl MemorySession {
             })
             .collect::<Vec<_>>();
         agents.sort_by(|left, right| left.agent_id.0.cmp(&right.agent_id.0));
-        MemorySessionState { meta: self.meta.clone(), agents }
+        MemorySessionState { meta: self.meta(), agents }
     }
 
     /// Returns the context for `agent_id`, creating an empty one on first use.
@@ -177,6 +177,23 @@ impl MemorySessionStore {
     ) -> CoreResult<SessionMeta> {
         let lease = self.existing_lease(session_id).await?;
         let result = self.session(session_id).map(|session| session.meta());
+        released(result, lease.release().await)
+    }
+
+    /// Replaces only the stored metadata map under the internally acquired session lease
+    /// (`STR-API-03`, `STR-API-05`).
+    // Spec: STR-API-03, STR-API-05, STR-ACC-17
+    pub(crate) async fn update_session_metadata(
+        self: &Arc<Self>,
+        session_id: &SessionId,
+        metadata: BTreeMap<String, String>,
+    ) -> CoreResult<SessionMeta> {
+        let lease = self.existing_lease(session_id).await?;
+        let result = self.session(session_id).map(|session| {
+            let mut meta = crate::locks::lock_or_recover(&session.meta);
+            meta.metadata = metadata;
+            meta.clone()
+        });
         released(result, lease.release().await)
     }
 

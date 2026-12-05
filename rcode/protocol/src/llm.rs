@@ -2,7 +2,7 @@
 //!
 //! Spec: PROTO-API-05, PROTO-DEC-02, PROTO-DEC-03
 
-use crate::{DialogMessage, FinishReason, TokenUsage, ToolDefinition};
+use crate::{DialogMessage, FinishReason, ThinkingLevel, TokenUsage, ToolDefinition};
 use futures_core::Stream;
 use rcode_core::{CoreError, CoreResult, Scope};
 use serde::{Deserialize, Serialize};
@@ -34,6 +34,8 @@ pub struct LlmRequest {
     /// has none); `Some(0)` explicitly disables retries. Retry execution is owned by provider
     /// implementations, not by this contract crate.
     pub max_retries: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_level: Option<ThinkingLevel>,
     #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
     pub extra: serde_json::Map<String, Value>,
 }

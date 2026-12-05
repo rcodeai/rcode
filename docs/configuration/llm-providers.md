@@ -7,7 +7,7 @@ description: Configure provider IDs, credentials, endpoints, and request default
 
 An LLM provider is the connector that sends a model request to an API. Each configured provider has an **ID** that rcode uses for routing and a **kind** that selects the wire protocol. The ID and kind are different things: for example, `ollama` can be the ID while `openai_compat` is the kind.
 
-Having `OPENAI_API_KEY` in the process environment does **not** automatically register an OpenAI provider. Add an entry under `llm_providers.providers`, then set `agent_runtime.default_provider` to that entry's ID. See [Agent runtime](/configuration/agent-runtime) for the full-table rule and provider selection.
+Having `OPENAI_API_KEY` in the process environment does **not** automatically register an OpenAI provider. Add an entry under `llm_providers.providers`, then set `default_provider` in `[agent_runtime]` to that entry's ID (for example, `default_provider = "openai"`). See [Agent runtime](/configuration/agent-runtime) for the available fields and built-in defaults.
 
 For `rcode-chatbot` and `rcode-daemon`, add provider entries to the default `~/.rcode/config.toml` (`$HOME/.rcode/config.toml` on Unix; `%USERPROFILE%\.rcode\config.toml` on Windows). If this file is missing and no higher-priority selector is set, startup creates parent directories and a comment-only starter. If home lookup or creation fails, startup warns and continues without a config file using preset/built-in defaults. `RCODE_CONFIG` is the highest-priority selector and overrides the default; an explicitly selected missing file fails startup rather than being created. See the [configuration overview](/configuration/) for the complete path-selector order.
 
@@ -30,7 +30,7 @@ A provider entry with `kind = "openai_compat"` must specify its own `base_url`; 
 
 ## How provider routing and credentials work
 
-The runtime looks up `agent_runtime.default_provider` as a provider **ID** in the registered provider set. The `kind` value chooses how that entry speaks to the service; it does not set the runtime's provider ID. If you name an entry `local-ollama`, set `default_provider = "local-ollama"` in the complete `[agent_runtime]` table.
+The runtime looks up `agent_runtime.default_provider` as a provider **ID** in the registered provider set. The `kind` value chooses how that entry speaks to the service; it does not set the runtime's provider ID. If you name an entry `local-ollama`, set `default_provider = "local-ollama"` in `[agent_runtime]`.
 
 `api_key_env` names an environment variable; it is not the key itself. You can also set `api_key` to a literal key such as `"sk-..."` or a command such as `"!op read ..."` or `"!pass show ..."`. The environment variable named by `api_key_env` always takes precedence when it is set and non-empty. If `api_key_env` is omitted, `openai` uses `OPENAI_API_KEY` and `anthropic` uses `ANTHROPIC_API_KEY`; a non-empty value in either built-in variable has the same precedence. If the selected environment variable is unset or empty, or if no environment variable is configured, rcode uses `api_key` as the fallback. `openai_compat` has no built-in environment variable, so set `api_key_env` to use an environment-supplied key.
 
@@ -57,7 +57,7 @@ Provide the key through the process environment:
 export OPENAI_API_KEY="your-openai-key"
 ```
 
-Then choose `default_provider = "openai"` in the complete `[agent_runtime]` table.
+Then choose `default_provider = "openai"` in `[agent_runtime]`.
 
 ### Anthropic
 
@@ -85,7 +85,7 @@ base_url = "http://127.0.0.1:11434/v1"
 extra_headers = { "X-Client-Name" = "rcode" }
 ```
 
-Use `default_provider = "ollama"` in the complete `[agent_runtime]` table. If your OpenAI-compatible gateway requires a key, point `api_key_env` at your own variable name instead of putting the value in TOML:
+Use `default_provider = "ollama"` in `[agent_runtime]`. If your OpenAI-compatible gateway requires a key, point `api_key_env` at your own variable name instead of putting the value in TOML:
 
 ```toml
 [llm_providers.providers.team-gateway]
