@@ -470,7 +470,9 @@ impl TuiModel {
         let full_leading_bytes = input.len() - full_trimmed.len();
         let command_end = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
         let command = &trimmed[..command_end];
-        let command_spec = COMMAND_SPECS.iter().find(|spec| spec.name == command);
+        let command_spec = COMMAND_SPECS
+            .iter()
+            .find(|spec| spec.name == command || spec.aliases.contains(&command));
         let full_command_end = full_trimmed
             .find(char::is_whitespace)
             .unwrap_or(full_trimmed.len());
@@ -487,12 +489,26 @@ impl TuiModel {
             }
             let candidates = COMMAND_SPECS
                 .iter()
-                .filter(|spec| spec.name.starts_with(command))
-                .map(|spec| CompletionCandidate {
-                    insert_text: spec.name.to_string(),
-                    label: spec.usage.to_string(),
-                    description: spec.summary.to_string(),
-                    trailing_space: spec.takes_argument,
+                .filter(|spec| {
+                    spec.name.starts_with(command)
+                        || spec.aliases.iter().any(|alias| alias.starts_with(command))
+                })
+                .map(|spec| {
+                    let insert_text = if spec.name.starts_with(command) {
+                        spec.name
+                    } else {
+                        spec.aliases
+                            .iter()
+                            .find(|alias| alias.starts_with(command))
+                            .copied()
+                            .unwrap_or(spec.name)
+                    };
+                    CompletionCandidate {
+                        insert_text: insert_text.to_string(),
+                        label: spec.usage.to_string(),
+                        description: spec.summary.to_string(),
+                        trailing_space: spec.takes_argument,
+                    }
                 })
                 .collect();
             return Some(CompletionPopup {
@@ -1834,6 +1850,26 @@ mod tests {
             .expect("session hint popup");
         assert!(switch_popup.candidates.is_empty());
         assert_eq!(switch_popup.hint, "no active sessions");
+    }
+
+    #[test]
+    fn exit_alias_shows_hint_and_command_completion() {
+        let config = CliConfig::default();
+        let mut exit_model = TuiModel::new(&config);
+        type_input(&mut exit_model, "/q");
+        let exit_popup = exit_model.completion_popup().expect("exit alias hint popup");
+        assert!(exit_popup.candidates.is_empty());
+        assert!(exit_popup.hint.contains("/exit, /q"));
+        assert!(exit_popup.hint.contains("exit the CLI"));
+
+        let mut slash_model = TuiModel::new(&config);
+        type_input(&mut slash_model, "/");
+        let slash_popup = slash_model
+            .completion_popup()
+            .expect("slash command completion popup");
+        assert!(slash_popup.candidates.iter().any(|candidate| {
+            candidate.label == "/exit, /q" && candidate.insert_text == "/exit"
+        }));
     }
 
     #[test]

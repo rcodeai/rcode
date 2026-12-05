@@ -59,13 +59,13 @@ The chatbot preset already supplies the JSONL session-store defaults (`backend =
 | `/switch <id>` | Focus a known session by its ID. |
 | `/close [id]` | Close the focused session, or the session with the given ID. |
 | `/reload` | Reload configuration from disk and environment variables. |
-| `/exit` | Request a graceful exit. |
+| `/exit`, `/q` | Request a graceful exit; `/q` is an alias for `/exit`. |
 
 ## Interrupts and shutdown
 
 `Ctrl+C` sends `SIGINT`. If a turn is running in the focused session, the CLI cancels that turn and stays open. If the CLI is idle, the interrupt requests a graceful shutdown instead. The preset completes checkpoint preparation and commits the checkpoint before exiting.
 
-`/exit`, end-of-file (EOF) on stdin, and `SIGTERM` also request graceful shutdown and checkpointing. In TUI mode, the default `Ctrl+Q` binding requests the same graceful exit.
+`/exit` (also available as `/q`), end-of-file (EOF) on stdin, and `SIGTERM` also request graceful shutdown and checkpointing. In TUI mode, the default `Ctrl+Q` binding requests the same graceful exit.
 
 ## TUI keybindings
 

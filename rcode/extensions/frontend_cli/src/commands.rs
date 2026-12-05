@@ -19,18 +19,20 @@ pub(crate) enum Command {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CommandSpec {
     pub name: &'static str,
+    pub aliases: &'static [&'static str],
     pub usage: &'static str,
     pub summary: &'static str,
     pub takes_argument: bool,
 }
 
 macro_rules! define_command_specs {
-    ($(($name:literal, $usage:literal, $summary:literal, $padding:literal, $takes_argument:literal)),+ $(,)?) => {
+    ($(($name:literal, $usage:literal, $summary:literal, $padding:literal, $takes_argument:literal, $aliases:expr)),+ $(,)?) => {
         pub(crate) const COMMAND_SPECS: &[CommandSpec] = &[
             $(CommandSpec {
                 name: $name,
                 usage: $usage,
                 summary: $summary,
+                aliases: $aliases,
                 takes_argument: $takes_argument,
             },)+
         ];
@@ -44,14 +46,14 @@ macro_rules! define_command_specs {
 }
 
 define_command_specs! {
-    ("/help", "/help", "show this help", "              ", false),
-    ("/config", "/config", "show the active frontend_cli configuration", "            ", false),
-    ("/new", "/new [title]", "create and focus a new session", "       ", true),
-    ("/sessions", "/sessions", "list known sessions", "          ", false),
-    ("/switch", "/switch <id>", "focus another session", "       ", true),
-    ("/close", "/close [id]", "close the focused or given session", "        ", true),
-    ("/reload", "/reload", "reload configuration from disk/environment", "            ", false),
-    ("/exit", "/exit", "exit the CLI", "              ", false),
+    ("/help", "/help", "show this help", "              ", false, &[]),
+    ("/config", "/config", "show the active frontend_cli configuration", "            ", false, &[]),
+    ("/new", "/new [title]", "create and focus a new session", "       ", true, &[]),
+    ("/sessions", "/sessions", "list known sessions", "          ", false, &[]),
+    ("/switch", "/switch <id>", "focus another session", "       ", true, &[]),
+    ("/close", "/close [id]", "close the focused or given session", "        ", true, &[]),
+    ("/reload", "/reload", "reload configuration from disk/environment", "            ", false, &[]),
+    ("/exit", "/exit, /q", "exit the CLI", "          ", false, &["/q"]),
 }
 
 /// Parses one input line without performing any I/O.
@@ -78,7 +80,7 @@ pub(crate) fn parse(input: &str) -> Command {
         "/sessions" => Command::Sessions,
         "/switch" => Command::Switch(argument),
         "/close" => Command::Close(argument),
-        "/exit" => Command::Exit,
+        "/exit" | "/q" => Command::Exit,
         other => Command::Unknown(other.to_string()),
     }
 }
@@ -89,6 +91,10 @@ mod tests {
 
     #[test]
     fn parses_builtins_arguments_and_prompts() {
+        assert_eq!(parse("/exit"), Command::Exit);
+        assert_eq!(parse("/q"), Command::Exit);
+        assert_eq!(parse("  /q extra "), Command::Exit);
+        assert!(HELP_TEXT.contains("/exit, /q"));
         assert_eq!(parse("  /help extra "), Command::Help);
         assert_eq!(parse("/new my chat"), Command::New(Some("my chat".to_string())));
         assert_eq!(parse("/switch"), Command::Switch(None));

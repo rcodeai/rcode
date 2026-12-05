@@ -472,7 +472,7 @@ async fn builtin_commands_use_registered_services_without_panicking() {
         "/close s-1",
         "/sessions",
         "/help",
-        "/exit",
+        "/q",
     ] {
         terminal.send_line(line).await;
     }
@@ -494,6 +494,7 @@ async fn builtin_commands_use_registered_services_without_panicking() {
     assert!(output.contains("closed session s-1"), "{output}");
     assert!(output.contains("no active sessions."), "{output}");
     assert!(output.contains("commands:"), "{output}");
+    assert!(output.contains("/exit, /q"), "{output}");
     assert!(scope.shutdown_signal().is_cancelled());
     assert!(controller.cancelled_calls().is_empty());
 }
