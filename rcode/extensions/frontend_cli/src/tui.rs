@@ -16,7 +16,7 @@ use crossterm::event::{
 };
 use crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen};
 use crossterm::{cursor::Hide, execute};
-use ratatui::backend::CrosstermBackend;
+use ratatui::backend::{Backend, CrosstermBackend};
 use ratatui::layout::{Constraint, Layout};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -34,6 +34,88 @@ use tokio::sync::mpsc;
 const MAX_TRANSCRIPT_LINES: usize = 2_000;
 const SCROLL_STEP: u16 = 3;
 const MAX_INPUT_LINES: usize = 6;
+
+fn char_display_width(ch: char) -> usize {
+    let mut utf8 = [0; 4];
+    let text = ch.encode_utf8(&mut utf8);
+    Span::raw(&*text).width()
+}
+
+fn str_display_width(text: &str) -> usize {
+    Span::raw(text).width()
+}
+
+fn wrap_str_words(text: &str, max_width: usize) -> Vec<&str> {
+    if max_width == 0 {
+        return Vec::new();
+    }
+    if text.is_empty() {
+        return vec![""];
+    }
+
+    let mut lines = Vec::new();
+    let mut line_start = 0;
+    let mut current_width: usize = 0;
+    let mut has_non_whitespace = false;
+    let mut last_ws: Option<(usize, usize, usize)> = None;
+
+    for (index, ch) in text.char_indices() {
+        let char_end = index + ch.len_utf8();
+        let ch_width = char_display_width(ch);
+        let mut consume = true;
+
+        loop {
+            if ch_width == 0 || current_width.saturating_add(ch_width) <= max_width {
+                break;
+            }
+            if ch.is_whitespace() {
+                lines.push(&text[line_start..index]);
+                line_start = char_end;
+                current_width = 0;
+                has_non_whitespace = false;
+                last_ws = None;
+                consume = false;
+                break;
+            }
+            if let Some((ws_start, ws_end, width_after_ws)) = last_ws.take() {
+                lines.push(&text[line_start..ws_start]);
+                line_start = ws_end;
+                current_width = width_after_ws;
+                has_non_whitespace = index > ws_end;
+                continue;
+            }
+            if index > line_start {
+                lines.push(&text[line_start..index]);
+                line_start = index;
+                current_width = 0;
+                has_non_whitespace = false;
+                last_ws = None;
+            }
+            break;
+        }
+
+        if !consume {
+            continue;
+        }
+
+        current_width = current_width.saturating_add(ch_width);
+        if ch.is_whitespace() {
+            if has_non_whitespace {
+                last_ws = Some((index, char_end, 0));
+            }
+        } else {
+            has_non_whitespace = true;
+            if let Some((_, _, width_after_ws)) = &mut last_ws {
+                *width_after_ws = width_after_ws.saturating_add(ch_width);
+            }
+        }
+    }
+
+    if line_start < text.len() || lines.is_empty() {
+        lines.push(&text[line_start..]);
+    }
+    lines
+}
 
 /// Whether both process stdin and stdout are attached to an interactive terminal.
 pub(crate) fn terminal_available() -> bool {
@@ -54,15 +136,23 @@ struct TuiLine {
 }
 
 impl TuiLine {
-    fn to_line(&self, highlight: bool) -> Line<'_> {
+    fn to_line<'a>(&self, text: &'a str, highlight: bool) -> Line<'a> {
         let style = match self.kind {
             LineKind::Code if highlight => Style::default().fg(Color::Cyan),
             LineKind::Notice => Style::default().fg(Color::Yellow),
             LineKind::Error => Style::default().fg(Color::Red),
             LineKind::Text | LineKind::Code => Style::default(),
         };
-        Line::from(Span::styled(self.text.as_str(), style))
+        Line::from(Span::styled(text, style))
     }
+}
+
+struct VisualInputRow<'a> {
+    text: &'a str,
+    char_start: usize,
+    char_end: usize,
+    indent_width: usize,
+    display_width: usize,
 }
 
 type SessionTab = CompletionSession;
@@ -84,6 +174,7 @@ enum ModelKeyOutcome {
 enum TerminalInput {
     Key(KeyEvent),
     MouseScroll(bool),
+    Resize { _width: u16, _height: u16 },
 }
 
 fn completion_specs(shared: &[rcode_protocol::CommandSpec]) -> Vec<rcode_protocol::CommandSpec> {
@@ -108,6 +199,7 @@ struct TuiModel {
     cursor: usize,
     scroll: u16,
     viewport_height: usize,
+    viewport_width: usize,
     prompt: String,
     highlight: bool,
     bindings: ParsedKeybindings,
@@ -137,6 +229,7 @@ impl TuiModel {
             cursor: 0,
             scroll: 0,
             viewport_height: 0,
+            viewport_width: 0,
             prompt: String::new(),
             highlight: false,
             bindings: ParsedKeybindings::default(),
@@ -590,7 +683,6 @@ impl TuiModel {
                     }
                     // CLI-API-06: vertical movement stays within a draft before history navigation.
                     if self.history_index.is_none()
-                        && self.input.contains('\n')
                         && self.move_cursor_vertically(key.code == KeyCode::Down)
                     {
                         return ModelKeyOutcome::Consumed;
@@ -618,47 +710,75 @@ impl TuiModel {
     }
 
     fn move_cursor_vertically(&mut self, down: bool) -> bool {
-        let (line_index, line_start, line_end) = self.cursor_line_bounds();
-        let column = self.cursor.saturating_sub(line_start);
-        let char_count = self.input.chars().count();
-
-        if down {
-            if line_end >= char_count {
-                return false;
-            }
-            let target_start = line_end + 1;
-            let target_end = self
-                .input
-                .chars()
-                .enumerate()
-                .skip(target_start)
-                .find_map(|(index, character)| (character == '\n').then_some(index))
-                .unwrap_or(char_count);
-            self.cursor = target_start + column.min(target_end - target_start);
+        let width = if self.viewport_width > 0 {
+            self.viewport_width
         } else {
-            if line_index == 0 {
-                return false;
+            usize::MAX
+        };
+        let rows = self.layout_input(width);
+        let Some(current_row_index) = rows.iter().rposition(|row| {
+            self.cursor >= row.char_start && self.cursor <= row.char_end
+        }) else {
+            return false;
+        };
+        let target_row_index = if down {
+            current_row_index.checked_add(1).filter(|&index| index < rows.len())
+        } else {
+            current_row_index.checked_sub(1)
+        };
+        let Some(target_row_index) = target_row_index else {
+            return false;
+        };
+
+        let current_row = &rows[current_row_index];
+        let target_row = &rows[target_row_index];
+        let current_indent = if current_row_index == 0 {
+            self.input_prefix_width()
+        } else {
+            current_row.indent_width
+        };
+        let target_indent = if target_row_index == 0 {
+            self.input_prefix_width()
+        } else {
+            target_row.indent_width
+        };
+        let current_char_column = self
+            .cursor
+            .saturating_sub(current_row.char_start)
+            .min(current_row.text.chars().count());
+        let current_display_column = current_row
+            .text
+            .chars()
+            .take(current_char_column)
+            .map(char_display_width)
+            .sum::<usize>();
+        let target_display_column = current_indent
+            .saturating_add(current_display_column)
+            .saturating_sub(target_indent)
+            .min(target_row.display_width);
+
+        let mut target_char_column = 0;
+        let mut target_width: usize = 0;
+        for ch in target_row.text.chars() {
+            let next_width = target_width.saturating_add(char_display_width(ch));
+            if next_width > target_display_column {
+                break;
             }
-            let target_end = line_start - 1;
-            let target_start = self
-                .input
-                .chars()
-                .enumerate()
-                .take(target_end)
-                .filter_map(|(index, character)| {
-                    (character == '\n').then_some(index + 1)
-                })
-                .last()
-                .unwrap_or(0);
-            self.cursor = target_start + column.min(target_end - target_start);
+            target_width = next_width;
+            target_char_column += 1;
         }
+        self.cursor = target_row.char_start + target_char_column;
         true
     }
 
     fn scroll_up(&mut self) {
-        let max = self
+        let width = self.viewport_width.max(1);
+        let total = self
             .lines
-            .len()
+            .iter()
+            .map(|line| wrap_str_words(&line.text, width).len())
+            .sum::<usize>();
+        let max = total
             .saturating_sub(self.viewport_height)
             .min(u16::MAX as usize) as u16;
         self.scroll = self.scroll.saturating_add(SCROLL_STEP).min(max);
@@ -682,7 +802,7 @@ impl TuiModel {
             return;
         }
         let continuation_prefix = if trimmed.contains('\n') {
-            " ".repeat(Span::raw(self.prompt.as_str()).width())
+            " ".repeat(str_display_width(&self.prompt))
         } else {
             String::new()
         };
@@ -774,11 +894,15 @@ impl TuiModel {
 
     fn render(&mut self, frame: &mut Frame) {
         let area = frame.area();
+        self.viewport_width = usize::from(area.width);
         if area.width == 0 || area.height == 0 {
             return;
         }
 
-        let desired_input_height = self.input.split('\n').count().min(MAX_INPUT_LINES) as u16;
+        let desired_input_height = self
+            .layout_input(usize::from(area.width))
+            .len()
+            .clamp(1, MAX_INPUT_LINES) as u16;
         // CLI-API-06: retain the prompt while giving compact terminals a safe layout.
         let (header_height, body_height, status_height, input_height) = if area.height >= 4 {
             let input_height = desired_input_height
@@ -847,16 +971,23 @@ impl TuiModel {
 
     fn render_transcript(&mut self, frame: &mut Frame, area: ratatui::layout::Rect) {
         self.viewport_height = usize::from(area.height);
-        let total = self.lines.len();
+        self.viewport_width = usize::from(area.width);
+        if area.width == 0 || area.height == 0 {
+            return;
+        }
+
+        let mut visual_lines = Vec::with_capacity(self.lines.len());
+        for line in &self.lines {
+            for text in wrap_str_words(&line.text, usize::from(area.width)) {
+                visual_lines.push(line.to_line(text, self.highlight));
+            }
+        }
+        let total = visual_lines.len();
         let max_start = total.saturating_sub(self.viewport_height);
         let scroll = usize::from(self.scroll).min(max_start);
         let start = max_start - scroll;
         let end = (start + self.viewport_height).min(total);
-        let lines: Vec<Line<'_>> = self.lines[start..end]
-            .iter()
-            .map(|line| line.to_line(self.highlight))
-            .collect();
-        frame.render_widget(Paragraph::new(lines), area);
+        frame.render_widget(Paragraph::new(visual_lines[start..end].to_vec()), area);
     }
 
     fn render_status(&self, frame: &mut Frame, area: ratatui::layout::Rect) {
@@ -877,46 +1008,122 @@ impl TuiModel {
     }
 
     fn input_prefix_width(&self) -> usize {
-        let prompt_width = Span::raw(self.prompt.as_str()).width();
+        let prompt_width = str_display_width(&self.prompt);
         let badge_width = if self.input_blocked {
-            Span::raw("[turn running] ").width()
+            str_display_width("[turn running] ")
         } else {
             0
         };
         badge_width + prompt_width
     }
 
+    fn layout_input(&self, width: usize) -> Vec<VisualInputRow<'_>> {
+        if width == 0 {
+            return Vec::new();
+        }
+
+        let prefix_width = self.input_prefix_width();
+        let row0_avail = width.saturating_sub(prefix_width).max(1);
+        let cont_indent = if prefix_width.saturating_add(2) <= width {
+            prefix_width
+        } else {
+            0
+        };
+        let cont_avail = width.saturating_sub(cont_indent).max(1);
+        let mut rows = Vec::new();
+        let mut char_offset = 0;
+        let mut logical_lines = self.input.split('\n').peekable();
+
+        while let Some(logical_line) = logical_lines.next() {
+            let mut row_start_byte = 0;
+            let mut row_start_char = char_offset;
+            let mut char_index = char_offset;
+            let mut display_width: usize = 0;
+            let mut row_has_chars = false;
+            let mut avail = if rows.is_empty() {
+                row0_avail
+            } else {
+                cont_avail
+            };
+
+            for (byte_index, ch) in logical_line.char_indices() {
+                let ch_width = char_display_width(ch);
+                if row_has_chars
+                    && ch_width > 0
+                    && display_width.saturating_add(ch_width) > avail
+                {
+                    rows.push(VisualInputRow {
+                        text: &logical_line[row_start_byte..byte_index],
+                        char_start: row_start_char,
+                        char_end: char_index,
+                        indent_width: if rows.is_empty() { 0 } else { cont_indent },
+                        display_width,
+                    });
+                    row_start_byte = byte_index;
+                    row_start_char = char_index;
+                    display_width = 0;
+
+                    avail = cont_avail;
+                }
+                display_width = display_width.saturating_add(ch_width);
+                char_index += 1;
+                row_has_chars = true;
+            }
+
+            rows.push(VisualInputRow {
+                text: &logical_line[row_start_byte..],
+                char_start: row_start_char,
+                char_end: char_index,
+                indent_width: if rows.is_empty() { 0 } else { cont_indent },
+                display_width,
+            });
+            if self.cursor == char_index && display_width >= avail {
+                rows.push(VisualInputRow {
+                    text: "",
+                    char_start: char_index,
+                    char_end: char_index,
+                    indent_width: cont_indent,
+                    display_width: 0,
+                });
+            }
+
+            if logical_lines.peek().is_some() {
+                char_index += 1;
+            }
+            char_offset = char_index;
+        }
+
+        rows
+    }
+
     fn render_input(&self, frame: &mut Frame, area: ratatui::layout::Rect) {
         if area.width == 0 || area.height == 0 {
             return;
         }
-        let line_count = self.input.split('\n').count();
-        let visible_lines = usize::from(area.height).min(line_count);
-        let (cursor_line, line_start, _) = self.cursor_line_bounds();
-        let first_visible_line = cursor_line
+        let rows = self.layout_input(usize::from(area.width));
+        let Some(last_row) = rows.len().checked_sub(1) else {
+            return;
+        };
+        let cursor_row = rows
+            .iter()
+            .rposition(|row| self.cursor >= row.char_start && self.cursor <= row.char_end)
+            .unwrap_or(last_row);
+        let visible_lines = usize::from(area.height).min(rows.len());
+        let first_visible_line = cursor_row
             .saturating_add(1)
             .saturating_sub(visible_lines)
-            .min(line_count.saturating_sub(visible_lines));
-        let cursor_column = self.cursor.saturating_sub(line_start);
-        let continuation_prefix = if line_count > 1
-            && (first_visible_line > 0 || visible_lines > 1)
-        {
-            " ".repeat(self.input_prefix_width())
-        } else {
-            String::new()
-        };
+            .min(rows.len().saturating_sub(visible_lines));
         let cursor_style = Style::default().add_modifier(Modifier::REVERSED);
         let mut lines = Vec::with_capacity(visible_lines);
 
-        for (line_index, input_line) in self
-            .input
-            .split('\n')
+        for (row_index, row) in rows
+            .iter()
             .enumerate()
             .skip(first_visible_line)
             .take(visible_lines)
         {
             let mut spans = Vec::with_capacity(5);
-            if line_index == 0 {
+            if row_index == 0 {
                 if self.input_blocked {
                     spans.push(Span::styled(
                         "[turn running] ",
@@ -928,33 +1135,39 @@ impl TuiModel {
                     Style::default().add_modifier(Modifier::BOLD),
                 ));
             } else {
-                spans.push(Span::raw(continuation_prefix.as_str()));
+                let continuation_prefix = " ".repeat(row.indent_width);
+                spans.push(Span::raw(continuation_prefix));
             }
 
-            if line_index == cursor_line {
-                let cursor_column = cursor_column.min(input_line.chars().count());
-                let cursor_byte = input_line
+            if row_index == cursor_row {
+                let cursor_column = self
+                    .cursor
+                    .saturating_sub(row.char_start)
+                    .min(row.text.chars().count());
+                let cursor_byte = row
+                    .text
                     .char_indices()
                     .nth(cursor_column)
-                    .map_or(input_line.len(), |(byte, _)| byte);
-                spans.push(Span::raw(&input_line[..cursor_byte]));
-                if cursor_byte == input_line.len() {
+                    .map_or(row.text.len(), |(byte, _)| byte)
+                    .min(row.text.len());
+                spans.push(Span::raw(&row.text[..cursor_byte]));
+                if cursor_byte == row.text.len() {
                     spans.push(Span::styled(" ", cursor_style));
                 } else {
                     let cursor_end = cursor_byte
-                        + input_line[cursor_byte..]
+                        + row.text[cursor_byte..]
                             .chars()
                             .next()
                             .expect("cursor byte is inside the input line")
                             .len_utf8();
                     spans.push(Span::styled(
-                        &input_line[cursor_byte..cursor_end],
+                        &row.text[cursor_byte..cursor_end],
                         cursor_style,
                     ));
-                    spans.push(Span::raw(&input_line[cursor_end..]));
+                    spans.push(Span::raw(&row.text[cursor_end..]));
                 }
             } else {
-                spans.push(Span::raw(input_line));
+                spans.push(Span::raw(row.text));
             }
             lines.push(Line::from(spans));
         }
@@ -983,15 +1196,76 @@ impl TuiModel {
         }
 
         let bordered = available >= 3;
-        let desired_content = if popup.candidates.is_empty() {
-            1
+        let inner_width = if bordered {
+            usize::from(area.width.saturating_sub(2))
         } else {
-            popup.candidates.len().min(4) + 1
+            usize::from(area.width)
         };
-        let desired_height = if bordered {
-            desired_content + 2
+        let wrap_width = inner_width.max(1);
+        let hint_lines = wrap_str_words(&popup.hint, wrap_width);
+        let available_content = usize::from(available).saturating_sub(if bordered { 2 } else { 0 });
+        let candidate_limit = if popup.candidates.is_empty() {
+            0
         } else {
-            usize::from(available)
+            let candidate_slots = if available_content > 1 {
+                available_content - 1
+            } else {
+                available_content
+            };
+            popup
+                .candidates
+                .len()
+                .min(4)
+                .min(candidate_slots.max(1))
+        };
+        let mut candidate_texts = Vec::with_capacity(candidate_limit);
+        if candidate_limit > 0 {
+            let selected = self.selected_index.min(popup.candidates.len() - 1);
+            let first = selected
+                .saturating_add(1)
+                .saturating_sub(candidate_limit)
+                .min(popup.candidates.len() - candidate_limit);
+            for (offset, candidate) in popup
+                .candidates
+                .iter()
+                .enumerate()
+                .skip(first)
+                .take(candidate_limit)
+            {
+                let style = if offset == selected {
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD | Modifier::REVERSED)
+                } else {
+                    Style::default().fg(Color::White)
+                };
+                let mut text = String::with_capacity(
+                    candidate.label.len() + candidate.description.len() + 7,
+                );
+                text.push_str(if offset == selected { "> " } else { "  " });
+                text.push_str(&candidate.label);
+                if !candidate.description.is_empty() {
+                    text.push_str(" — ");
+                    text.push_str(&candidate.description);
+                }
+                candidate_texts.push((text, style));
+            }
+        }
+        let candidate_lines: Vec<(Vec<&str>, Style)> = candidate_texts
+            .iter()
+            .map(|(text, style)| (wrap_str_words(text, wrap_width), *style))
+            .collect();
+        let desired_content = candidate_lines
+            .iter()
+            .map(|(lines, _)| lines.len())
+            .sum::<usize>()
+            .saturating_add(hint_lines.len())
+            .max(1)
+            .min(usize::from(available));
+        let desired_height = if bordered {
+            desired_content.saturating_add(2)
+        } else {
+            desired_content
         };
         let height = (desired_height.min(usize::from(available)) as u16).max(1);
         let popup_area = ratatui::layout::Rect::new(
@@ -1009,55 +1283,30 @@ impl TuiModel {
         };
         let mut lines = Vec::with_capacity(inner_height);
         if popup.candidates.is_empty() {
-            lines.push(Line::styled(
-                popup.hint.as_str(),
-                Style::default().fg(Color::White),
-            ));
+            lines.extend(
+                hint_lines
+                    .iter()
+                    .take(inner_height)
+                    .map(|text| Line::styled(*text, Style::default().fg(Color::White))),
+            );
         } else {
-            let selected = self.selected_index.min(popup.candidates.len() - 1);
-            let candidate_capacity = if inner_height > 1 {
-                inner_height - 1
-            } else {
-                inner_height
-            }
-            .min(4)
-            .max(1);
-            let visible_count = popup.candidates.len().min(candidate_capacity);
-            let first = selected
-                .saturating_add(1)
-                .saturating_sub(visible_count)
-                .min(popup.candidates.len() - visible_count);
-            for (offset, candidate) in popup
-                .candidates
-                .iter()
-                .enumerate()
-                .skip(first)
-                .take(visible_count)
-            {
-                let selected_style = if offset == selected {
-                    Style::default()
-                        .fg(Color::Yellow)
-                        .add_modifier(Modifier::BOLD | Modifier::REVERSED)
-                } else {
-                    Style::default().fg(Color::White)
-                };
-                let mut spans = vec![Span::styled(
-                    if offset == selected { "> " } else { "  " },
-                    selected_style,
-                )];
-                spans.push(Span::styled(candidate.label.as_str(), selected_style));
-                if !candidate.description.is_empty() {
-                    spans.push(Span::styled(" — ", selected_style));
-                    spans.push(Span::styled(candidate.description.as_str(), selected_style));
+            let hint_capacity = hint_lines.len().min(inner_height.saturating_sub(1));
+            let mut candidate_capacity = inner_height.saturating_sub(hint_capacity);
+            for (candidate, style) in &candidate_lines {
+                for text in candidate.iter().take(candidate_capacity) {
+                    lines.push(Line::styled(*text, *style));
                 }
-                lines.push(Line::from(spans));
+                candidate_capacity = candidate_capacity.saturating_sub(candidate.len());
+                if candidate_capacity == 0 {
+                    break;
+                }
             }
-            if lines.len() < inner_height {
-                lines.push(Line::styled(
-                    popup.hint.as_str(),
-                    Style::default().fg(Color::DarkGray),
-                ));
-            }
+            lines.extend(
+                hint_lines
+                    .iter()
+                    .take(inner_height.saturating_sub(lines.len()))
+                    .map(|text| Line::styled(*text, Style::default().fg(Color::DarkGray))),
+            );
         }
 
         let paragraph = Paragraph::new(lines).style(Style::default().bg(Color::Black));
@@ -1072,19 +1321,18 @@ impl TuiModel {
         }
     }
 
-
 }
 
-pub(crate) struct TuiSurface {
-    terminal: Terminal<CrosstermBackend<std::io::Stdout>>,
+pub(crate) struct TuiSurface<B: Backend + Send = CrosstermBackend<std::io::Stdout>> {
+    terminal: Terminal<B>,
     model: TuiModel,
     keys: mpsc::UnboundedReceiver<TerminalInput>,
     stop: Arc<AtomicBool>,
     mouse_capture_enabled: bool,
-    _guard: TerminalGuard,
+    _guard: Option<TerminalGuard>,
 }
 
-impl TuiSurface {
+impl TuiSurface<CrosstermBackend<std::io::Stdout>> {
     pub(crate) fn start(config: &CliConfig) -> CoreResult<Self> {
         if !terminal_available() {
             return Err(CoreError::External {
@@ -1106,12 +1354,14 @@ impl TuiSurface {
             keys,
             stop,
             mouse_capture_enabled: config.enable_mouse_scroll,
-            _guard: guard,
+            _guard: Some(guard),
         };
         surface.draw()?;
         Ok(surface)
     }
+}
 
+impl<B: Backend + Send> TuiSurface<B> {
     fn draw(&mut self) -> CoreResult<()> {
         let terminal = &mut self.terminal;
         let model = &mut self.model;
@@ -1120,7 +1370,7 @@ impl TuiSurface {
     }
 }
 
-impl Drop for TuiSurface {
+impl<B: Backend + Send> Drop for TuiSurface<B> {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         let _ = self.terminal.show_cursor();
@@ -1129,7 +1379,7 @@ impl Drop for TuiSurface {
 }
 
 #[async_trait]
-impl Surface for TuiSurface {
+impl<B: Backend + Send> Surface for TuiSurface<B> {
     fn accepts_input_while_busy(&self) -> bool {
         true
     }
@@ -1178,6 +1428,7 @@ impl Surface for TuiSurface {
                         ModelKeyOutcome::Ignored => {}
                     }
                 }
+                TerminalInput::Resize { .. } => self.draw()?,
             }
         }
     }
@@ -1185,10 +1436,12 @@ impl Surface for TuiSurface {
     fn sync(&mut self, view: &UiView<'_>) -> CoreResult<()> {
         let mouse_capture_enabled = view.config.enable_mouse_scroll;
         if mouse_capture_enabled != self.mouse_capture_enabled {
-            if mouse_capture_enabled {
-                execute!(std::io::stdout(), EnableMouseCapture)?;
-            } else {
-                execute!(std::io::stdout(), DisableMouseCapture)?;
+            if !cfg!(test) {
+                if mouse_capture_enabled {
+                    execute!(std::io::stdout(), EnableMouseCapture)?;
+                } else {
+                    execute!(std::io::stdout(), DisableMouseCapture)?;
+                }
             }
             self.mouse_capture_enabled = mouse_capture_enabled;
         }
@@ -1209,19 +1462,13 @@ fn spawn_key_reader(
             while !stop.load(Ordering::Relaxed) {
                 match crossterm::event::poll(Duration::from_millis(50)) {
                     Ok(true) => match crossterm::event::read() {
-                        Ok(Event::Key(key)) => {
-                            if sender.send(TerminalInput::Key(key)).is_err() {
-                                break;
-                            }
-                        }
-                        Ok(Event::Mouse(mouse)) => {
-                            if let Some(input) = mouse_scroll_input(mouse) {
+                        Ok(event) => {
+                            if let Some(input) = terminal_input_from_event(event) {
                                 if sender.send(input).is_err() {
                                     break;
                                 }
                             }
                         }
-                        Ok(_) => {}
                         Err(_) => break,
                     },
                     Ok(false) => {}
@@ -1230,6 +1477,18 @@ fn spawn_key_reader(
             }
         })?;
     Ok(())
+}
+
+fn terminal_input_from_event(event: Event) -> Option<TerminalInput> {
+    match event {
+        Event::Key(key) => Some(TerminalInput::Key(key)),
+        Event::Mouse(mouse) => mouse_scroll_input(mouse),
+        Event::Resize(width, height) => Some(TerminalInput::Resize {
+            _width: width,
+            _height: height,
+        }),
+        _ => None,
+    }
 }
 
 fn mouse_scroll_input(mouse: MouseEvent) -> Option<TerminalInput> {
@@ -1405,6 +1664,222 @@ mod tests {
             }
         }
         text
+    }
+
+    #[test]
+    fn display_width_wrapping_handles_words_tokens_and_unicode() {
+        assert_eq!(char_display_width('a'), 1);
+        assert_eq!(char_display_width('界'), 2);
+        assert_eq!(char_display_width('\u{200B}'), 0);
+        assert_eq!(str_display_width("a界\u{200B}"), 3);
+        assert_eq!(wrap_str_words("alpha beta gamma", 5), vec!["alpha", "beta", "gamma"]);
+        assert_eq!(wrap_str_words("abc ", 3), vec!["abc"]);
+        assert_eq!(wrap_str_words("abcdefgh", 3), vec!["abc", "def", "gh"]);
+        assert_eq!(wrap_str_words("界面漢字", 3), vec!["界", "面", "漢", "字"]);
+        assert_eq!(wrap_str_words("界x", 1), vec!["界", "x"]);
+        assert_eq!(wrap_str_words("界\u{200B}界", 1), vec!["界\u{200B}", "界"]);
+        assert_eq!(wrap_str_words("  abc", 3), vec!["  a", "bc"]);
+        assert!(wrap_str_words("text", 0).is_empty());
+        assert_eq!(wrap_str_words("", 4), vec![""]);
+    }
+
+    #[test]
+    fn transcript_wraps_words_tokens_and_cjk_without_clipping() {
+        let config = CliConfig::default();
+        let mut model = TuiModel::new(&config);
+        let text = "alpha beta gamma https://example.com/long-token 界面漢字 ending";
+        model.push(OutputKind::Content, text, false);
+
+        let buffer = render_buffer_at(&mut model, 12, 16);
+        let mut rendered = String::new();
+        for y in 1..buffer.area.height - 2 {
+            for x in 0..buffer.area.width {
+                if let Some(cell) = buffer.cell((x, y)) {
+                    rendered.push_str(cell.symbol());
+                }
+            }
+        }
+        let compact = rendered
+            .chars()
+            .filter(|ch| !ch.is_whitespace())
+            .collect::<String>();
+        assert_eq!(
+            compact,
+            "alphabetagammahttps://example.com/long-token界面漢字ending"
+        );
+        assert!(wrap_str_words(text, usize::from(buffer.area.width)).len() > 1);
+    }
+
+    #[test]
+    fn transcript_scrolling_uses_wrapped_visual_lines() {
+        let config = CliConfig::default();
+        let mut model = TuiModel::new(&config);
+        model.push(OutputKind::Content, &"x".repeat(80), false);
+        render_buffer_at(&mut model, 8, 8);
+
+        let visual_total = wrap_str_words(&model.lines[0].text, model.viewport_width).len();
+        assert_eq!(visual_total, 10);
+        assert_eq!(model.viewport_height, 5);
+        model.scroll_up();
+        assert_eq!(model.scroll, SCROLL_STEP);
+        model.scroll_up();
+        assert_eq!(model.scroll, 5, "scrolling is capped by wrapped rows");
+        model.scroll_down();
+        assert_eq!(model.scroll, 2);
+    }
+
+    #[test]
+    fn single_line_input_wraps_grows_and_wraps_the_trailing_cursor() {
+        let config = CliConfig::default();
+        let mut model = TuiModel::new(&config);
+        model.input = "x".repeat(40);
+        model.cursor = model.input.chars().count();
+
+        let rows = model.layout_input(12);
+        assert!(model.layout_input(0).is_empty());
+        assert_eq!(rows.len(), 9);
+        assert_eq!(rows.last().unwrap().text, "");
+        assert_eq!(rows.last().unwrap().char_start, model.cursor);
+        assert_eq!(rows.last().unwrap().char_end, model.cursor);
+        assert_eq!(rows.last().unwrap().indent_width, model.input_prefix_width());
+
+        let buffer = render_buffer_at(&mut model, 12, 16);
+        assert_eq!(model.viewport_width, 12);
+        assert!(buffer_row_text(&buffer, 9).contains("config v0"));
+        assert!(buffer_row_text(&buffer, 10).starts_with("       "));
+        assert!(buffer
+            .cell((7, 15))
+            .is_some_and(|cell| cell.modifier.contains(Modifier::REVERSED)));
+    }
+
+    #[test]
+    fn wrapped_input_navigation_precedes_history_and_preserves_display_columns() {
+        let config = CliConfig::default();
+        let history = vec!["history-entry".to_string()];
+        let mut model = TuiModel::new(&config);
+        apply_test_view(&mut model, &config, &[], &history);
+        model.input = "abcdefghijklmnop".to_string();
+        model.cursor = 7;
+        render_buffer_at(&mut model, 12, 16);
+
+        assert_eq!(
+            model.handle_key(&KeyEvent::new(KeyCode::Up, KeyModifiers::NONE)),
+            ModelKeyOutcome::Consumed
+        );
+        assert_eq!(model.cursor, 2);
+        assert_eq!(
+            model.handle_key(&KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)),
+            ModelKeyOutcome::Consumed
+        );
+        assert_eq!(model.cursor, 7);
+        model.cursor = 2;
+        assert_eq!(
+            model.handle_key(&KeyEvent::new(KeyCode::Up, KeyModifiers::NONE)),
+            ModelKeyOutcome::Consumed
+        );
+        assert_eq!(model.history_index, Some(0));
+        assert_eq!(model.input, "history-entry");
+
+        let mut unicode_model = TuiModel::new(&config);
+        unicode_model.input = "a界bcdef".to_string();
+        unicode_model.cursor = 6;
+        render_buffer_at(&mut unicode_model, 12, 12);
+        assert!(unicode_model.move_cursor_vertically(false));
+        assert_eq!(unicode_model.cursor, 1, "vertical motion preserves display width");
+        assert!(unicode_model.move_cursor_vertically(true));
+        assert_eq!(unicode_model.cursor, 5);
+    }
+
+    #[test]
+    fn narrow_popup_wraps_long_hint_lines() {
+        let config = CliConfig::default();
+        let mut model = TuiModel::new(&config);
+        type_input(&mut model, "/help");
+        let hint = model.completion_popup().expect("help hint popup").hint;
+        let wrapped_hint = wrap_str_words(&hint, 16);
+        assert!(wrapped_hint.len() > 1);
+
+        let buffer = render_buffer_at(&mut model, 18, 16);
+        for line in wrapped_hint {
+            assert!((0..buffer.area.height).any(|y| buffer_row_text(&buffer, y).contains(line)));
+        }
+    }
+
+    #[test]
+    fn narrow_popup_wraps_candidate_descriptions() {
+        let config = CliConfig::default();
+        let sessions = vec![session(
+            "long-session-identifier",
+            Some("a very long session title"),
+        )];
+        let mut model = TuiModel::new(&config);
+        apply_test_view(&mut model, &config, &sessions, &[]);
+        model.input = "/switch ".to_string();
+        model.cursor = model.input.chars().count();
+        let candidate_text = {
+            let popup = model
+                .completion_popup()
+                .expect("session completion popup");
+            let candidate = popup.candidates.first().expect("session candidate");
+            format!("> {} — {}", candidate.label, candidate.description)
+        };
+        let wrapped_candidate = wrap_str_words(&candidate_text, 16);
+        assert!(wrapped_candidate.len() > 1);
+
+        let buffer = render_buffer_at(&mut model, 18, 24);
+        for line in wrapped_candidate {
+            assert!((0..buffer.area.height).any(|y| buffer_row_text(&buffer, y).contains(line)));
+        }
+    }
+
+    #[test]
+    fn terminal_resize_events_redraw_at_the_new_backend_size() {
+        assert!(matches!(
+            terminal_input_from_event(Event::Resize(8, 6)),
+            Some(TerminalInput::Resize { .. })
+        ));
+
+        let config = CliConfig::default();
+        let mut model = TuiModel::new(&config);
+        model.push(OutputKind::Content, &"0123456789".repeat(4), false);
+        let terminal = Terminal::new(TestBackend::new(20, 8)).expect("test terminal");
+        let (sender, keys) = mpsc::unbounded_channel();
+        let mut surface = TuiSurface {
+            terminal,
+            model,
+            keys,
+            stop: Arc::new(AtomicBool::new(false)),
+            mouse_capture_enabled: false,
+            _guard: None,
+        };
+        surface.draw().expect("initial test draw");
+        let old_visual_lines =
+            wrap_str_words(&surface.model.lines[0].text, surface.model.viewport_width).len();
+        assert_eq!(surface.model.viewport_width, 20);
+
+        surface
+            .terminal
+            .backend_mut()
+            .resize(8, 6);
+        assert!(sender.send(TerminalInput::Resize { _width: 8, _height: 6 }).is_ok());
+        drop(sender);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("test runtime");
+        assert!(runtime
+            .block_on(surface.next_input())
+            .expect("resize input redraws")
+            .is_none());
+
+        assert_eq!(surface.model.viewport_width, 8);
+        assert_eq!(surface.model.viewport_height, 3);
+        assert!(wrap_str_words(&surface.model.lines[0].text, surface.model.viewport_width).len()
+            > old_visual_lines);
+        let buffer = surface.terminal.backend().buffer();
+        assert_eq!((buffer.area.width, buffer.area.height), (8, 6));
+        assert!(buffer_row_text(buffer, 1).contains("67890123"));
+        assert!(buffer_row_text(buffer, 2).contains("45678901"));
+        assert!(buffer_row_text(buffer, 3).contains("23456789"));
     }
 
     #[test]
