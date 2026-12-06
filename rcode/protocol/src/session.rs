@@ -164,6 +164,14 @@ pub trait SessionController: Send + Sync {
         session_id: &SessionId,
         turn_id: Option<&TurnId>,
     ) -> CoreResult<bool>;
+    /// Loads historical dialog messages for the specified session's main agent.
+    /// Default returns an empty vector (`PROTO-API-06`).
+    async fn load_session_messages(
+        &self,
+        _session_id: &SessionId,
+    ) -> CoreResult<Vec<DialogMessage>> {
+        Ok(Vec::new())
+    }
 }
 
 /// Requested configuration of one subagent run.

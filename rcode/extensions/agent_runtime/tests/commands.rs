@@ -7,6 +7,8 @@ use rcode_agent_runtime::AgentRuntimeConfig;
 use rcode_protocol::{
     session_metadata_keys, CommandArgKind, CommandContext, CommandRegistry,
 };
+use rcode_protocol::SessionStore;
+use std::sync::Arc;
 use std::collections::BTreeMap;
 
 #[tokio::test]
@@ -132,6 +134,49 @@ async fn registered_session_commands_create_list_and_close_sessions() {
             .expect("/close without a target returns an error output");
         assert!(close_without_target.is_error);
         assert_eq!(close_without_target.content, "no active session to close");
+
+        harness.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn sessions_command_includes_stored_sessions_not_yet_attached() {
+    within(async {
+        let store = Arc::new(common::MemoryStore::new());
+        let harness = Harness::start(&AgentRuntimeConfig::default(), |root, _providers, _tools| {
+            root.register_service::<dyn rcode_protocol::SessionStore>(common::as_store(Arc::clone(&store)))
+                .expect("register store");
+        })
+        .await;
+        let registry = harness
+            .root
+            .require_service::<CommandRegistry>()
+            .expect("registry present");
+
+        // Create a stored-only session directly in store
+        let stored_meta = rcode_protocol::SessionMeta {
+            session_id: rcode_protocol::SessionId::new("stored-1"),
+            title: Some("archived".to_string()),
+            created_at_ms: 100,
+            tags: Vec::new(),
+            metadata: BTreeMap::new(),
+            extra: serde_json::Map::new(),
+        };
+        store
+            .create_session(stored_meta)
+            .await
+            .expect("seed stored session");
+
+        let listing = registry
+            .execute(&harness.root, &CommandContext::default(), "/sessions")
+            .await
+            .expect("/sessions succeeds");
+        assert!(
+            listing.content.contains("stored-1 (archived)"),
+            "output: {}",
+            listing.content
+        );
 
         harness.stop().await;
     })

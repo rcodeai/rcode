@@ -70,6 +70,7 @@ impl CliConfig {
 pub struct TuiKeybindings {
     pub submit: String,
     pub newline: String,
+    pub clear_input: String,
     pub cancel_turn: String,
     pub next_session: String,
     pub scroll_up: String,
@@ -83,6 +84,7 @@ pub struct TuiKeybindings {
 struct TuiKeybindingsFields {
     submit: Option<String>,
     newline: Option<String>,
+    clear_input: Option<String>,
     cancel_turn: Option<String>,
     next_session: Option<String>,
     scroll_up: Option<String>,
@@ -105,6 +107,7 @@ impl<'de> Deserialize<'de> for TuiKeybindings {
         Ok(Self {
             submit,
             newline,
+            clear_input: fields.clear_input.unwrap_or(defaults.clear_input),
             cancel_turn: fields.cancel_turn.unwrap_or(defaults.cancel_turn),
             next_session: fields.next_session.unwrap_or(defaults.next_session),
             scroll_up: fields.scroll_up.unwrap_or(defaults.scroll_up),
@@ -120,6 +123,7 @@ impl Default for TuiKeybindings {
         Self {
             submit: "enter".to_string(),
             newline: "shift+enter".to_string(),
+            clear_input: "ctrl+c".to_string(),
             cancel_turn: "ctrl+c".to_string(),
             next_session: "ctrl+n".to_string(),
             scroll_up: "pageup".to_string(),
@@ -128,6 +132,7 @@ impl Default for TuiKeybindings {
         }
     }
 }
+
 
 #[cfg(feature = "tui")]
 impl TuiKeybindings {

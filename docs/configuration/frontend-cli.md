@@ -24,6 +24,7 @@ Use `[frontend_cli]` to adjust the interactive chatbot prompt, local history, an
 | --- | --- | --- |
 | `submit` | `"enter"` | Submit the current input. |
 | `newline` | `"shift+enter"` (`"enter"` if `submit` is neither `"enter"` nor `"return"`) | Insert a newline in the prompt. |
+| `clear_input` | `"ctrl+c"` | Clear a non-empty draft input without interrupting. |
 | `cancel_turn` | `"ctrl+c"` | Cancel the focused session's active turn. |
 | `next_session` | `"ctrl+n"` | Focus the next session. |
 | `scroll_up` | `"pageup"` | Scroll the transcript up. |
@@ -38,7 +39,9 @@ Write each binding as optional modifiers followed by one key name, separated by 
 
 Supported key names are any single-character key; `space`; `enter` or `return`; `esc` or `escape`; `tab`; `backspace`; `delete` or `del`; `insert` or `ins`; `up`, `down`, `left`, or `right`; `home`; `end`; `pageup` or `page-up`; `pagedown` or `page-down`; and `f1` through `f12`.
 
-All seven actions must use distinct key chords. Empty, unsupported, or duplicate bindings make a configuration candidate invalid; on reload, rcode keeps the active bindings. The `newline` default is `"shift+enter"` unless `submit` is overridden to something other than `"enter"` or `"return"`, in which case it is `"enter"`. For build instructions and the plain CLI/TUI distinction, see the [chatbot preset guide](/presets/chatbot).
+Keybindings run in two priority tiers. `clear_input` has highest priority and clears the draft only when it is non-empty. The second tier contains `cancel_turn`, `quit`, `submit`, `newline`, `next_session`, `scroll_up`, and `scroll_down`. Actions in the same tier must use distinct chords, but chords may be shared across tiers. By default, `clear_input` and `cancel_turn` both use `"ctrl+c"`: a non-empty draft is cleared first, while an empty draft lets `cancel_turn` run.
+
+Empty, unsupported, or same-tier duplicate bindings make a configuration candidate invalid; on reload, rcode keeps the active bindings. The `newline` default is `"shift+enter"` unless `submit` is overridden to something other than `"enter"` or `"return"`, in which case it is `"enter"`. For build instructions and the plain CLI/TUI distinction, see the [chatbot preset guide](/presets/chatbot).
 
 ```toml
 [frontend_cli]
@@ -52,6 +55,7 @@ enable_mouse_scroll = false
 [frontend_cli.keybindings]
 submit = "enter"
 newline = "shift+enter"
+clear_input = "ctrl+c"
 cancel_turn = "ctrl+c"
 next_session = "ctrl+n"
 scroll_up = "pageup"

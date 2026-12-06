@@ -18,9 +18,9 @@ use rcode_protocol::keys;
 use rcode_protocol::topics;
 use rcode_protocol::{
     AgentContextState, AgentId, AgentMailbox, AgentMailboxMessage, ArtifactStore, ContextMode,
-    SessionClosedEvent, SessionController, SessionCreatedEvent, SessionId, SessionMeta,
-    SessionMetadataUpdatedEvent, SessionModelConfig, SessionStore, SubagentSpawner, TokenUsage,
-    TurnCompletedEvent, TurnCompletionStatus, TurnId, TurnSubmittedEvent,
+    DialogMessage, SessionClosedEvent, SessionController, SessionCreatedEvent, SessionId,
+    SessionMeta, SessionMetadataUpdatedEvent, SessionModelConfig, SessionStore, SubagentSpawner,
+    TokenUsage, TurnCompletedEvent, TurnCompletionStatus, TurnId, TurnSubmittedEvent,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::future::{poll_fn, Future};
@@ -1282,6 +1282,25 @@ impl SessionController for RuntimeCore {
                 Ok(true)
             }
             _ => Ok(false),
+        }
+    }
+
+    /// Loads historical messages for the session's root agent via the active or fallback store
+    /// (`AGT-API-03`).
+    async fn load_session_messages(
+        &self,
+        session_id: &SessionId,
+    ) -> CoreResult<Vec<DialogMessage>> {
+        let _admission = self.admit_lifecycle()?;
+        let store = self.resolve_store();
+        let agent_id = root_agent_id(session_id);
+        let lease = store.lease_session(session_id).await?;
+        let messages = lease.load_messages(&agent_id).await;
+        let release = lease.release().await;
+        match (messages, release) {
+            (Ok(messages), Ok(())) => Ok(messages),
+            (Err(error), _) => Err(error),
+            (Ok(_), Err(error)) => Err(error),
         }
     }
 }

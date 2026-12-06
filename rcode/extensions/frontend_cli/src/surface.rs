@@ -46,12 +46,47 @@ pub(crate) struct UiView<'a> {
 pub(crate) trait Surface: Send {
     /// Whether key bindings remain live while the focused session is running a turn.
     fn accepts_input_while_busy(&self) -> bool;
+    /// Whether output and stream state are isolated into per-session transcripts.
+    fn isolates_session_transcripts(&self) -> bool {
+        false
+    }
 
-    /// Writes user-visible content; `stream_chunk` content is appended without a newline.
+
+    /// Writes user-visible content for the focused session; `stream_chunk` content is appended without a newline.
     async fn write(&mut self, kind: OutputKind, content: &str, stream_chunk: bool) -> CoreResult<()>;
+
+    /// Writes output scoped to a specific session (isolating into that session's transcript on TUI).
+    async fn write_session(
+        &mut self,
+        _session_id: Option<&SessionId>,
+        kind: OutputKind,
+        content: &str,
+        stream_chunk: bool,
+    ) -> CoreResult<()> {
+        self.write(kind, content, stream_chunk).await
+    }
+
+    /// Seeds a session's transcript with historical dialog messages if not already seeded.
+    async fn seed_session_history(
+        &mut self,
+        _session_id: &SessionId,
+        _messages: &[rcode_protocol::DialogMessage],
+    ) -> CoreResult<()> {
+        Ok(())
+    }
+
+    /// Switches surface focus to the given session (updating active transcript on TUI).
+    async fn focus_session(&mut self, _session_id: Option<&SessionId>) -> CoreResult<()> {
+        Ok(())
+    }
 
     /// Terminates an open streaming line.
     async fn finish_stream(&mut self) -> CoreResult<()>;
+
+    /// Terminates an open streaming line for a specific session.
+    async fn finish_session_stream(&mut self, _session_id: Option<&SessionId>) -> CoreResult<()> {
+        self.finish_stream().await
+    }
 
     /// Displays the interactive prompt so the next input is visibly expected.
     async fn show_prompt(&mut self, prompt: &str) -> CoreResult<()>;

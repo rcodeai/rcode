@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use rcode_core::{CoreResult, Scope};
 use rcode_protocol::{
     session_metadata_keys, CommandArgKind, CommandContext, CommandOutput, CommandRegistry,
-    CommandSpec, ModelSpec, SessionController, SessionId, SessionMeta, SharedCommand,
+    CommandSpec, ModelSpec, SessionController, SessionId, SessionMeta, SessionStore, SharedCommand,
 };
 use serde_json::Map;
 use std::collections::BTreeMap;
@@ -120,11 +120,20 @@ impl SharedCommand for SessionsCommand {
         _args: Option<&str>,
     ) -> CoreResult<CommandOutput> {
         let controller = scope.require_service::<dyn SessionController>()?;
-        let sessions = controller.list_active_sessions().await?;
+        let mut sessions = controller.list_active_sessions().await?;
+        if let Some(store) = scope.service::<dyn SessionStore>() {
+            if let Ok(stored) = store.list_sessions().await {
+                for meta in stored {
+                    if !sessions.iter().any(|existing| existing.session_id == meta.session_id) {
+                        sessions.push(meta);
+                    }
+                }
+                sessions.sort_by(|a, b| a.session_id.0.cmp(&b.session_id.0));
+            }
+        }
         if sessions.is_empty() {
             return Ok(command_output("no active sessions.", false));
         }
-
         let mut content = String::from("sessions:");
         for meta in sessions {
             content.push('\n');

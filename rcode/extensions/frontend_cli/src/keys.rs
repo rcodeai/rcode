@@ -8,13 +8,30 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 /// Semantic action selected by a TUI key chord.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum KeyAction {
+    ClearInput,
+    CancelTurn,
+    Quit,
     Submit,
     Newline,
-    CancelTurn,
     NextSession,
     ScrollUp,
     ScrollDown,
-    Quit,
+}
+
+impl KeyAction {
+    /// Priority tier (smaller numbers execute first).
+    pub(crate) const fn priority(self) -> u8 {
+        match self {
+            Self::ClearInput => 1,
+            Self::CancelTurn
+            | Self::Quit
+            | Self::Submit
+            | Self::Newline
+            | Self::NextSession
+            | Self::ScrollUp
+            | Self::ScrollDown => 2,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,6 +122,7 @@ pub(crate) fn default_newline_for_submit(submit: &str) -> &'static str {
 pub(crate) struct ParsedKeybindings {
     submit: KeySpec,
     newline: KeySpec,
+    clear_input: KeySpec,
     cancel_turn: KeySpec,
     next_session: KeySpec,
     scroll_up: KeySpec,
@@ -117,6 +135,7 @@ impl ParsedKeybindings {
         Some(Self {
             submit: parse_binding(&bindings.submit)?,
             newline: parse_binding(&bindings.newline)?,
+            clear_input: parse_binding(&bindings.clear_input)?,
             cancel_turn: parse_binding(&bindings.cancel_turn)?,
             next_session: parse_binding(&bindings.next_session)?,
             scroll_up: parse_binding(&bindings.scroll_up)?,
@@ -125,25 +144,41 @@ impl ParsedKeybindings {
         })
     }
 
-    /// Resolves a key event to an action; cancel/quit take precedence over editing.
-    pub(crate) fn action(&self, key: &KeyEvent) -> Option<KeyAction> {
-        if self.cancel_turn.matches(key) {
-            Some(KeyAction::CancelTurn)
-        } else if self.quit.matches(key) {
-            Some(KeyAction::Quit)
-        } else if self.next_session.matches(key) {
-            Some(KeyAction::NextSession)
-        } else if self.submit.matches(key) {
-            Some(KeyAction::Submit)
-        } else if self.newline.matches(key) {
-            Some(KeyAction::Newline)
-        } else if self.scroll_up.matches(key) {
-            Some(KeyAction::ScrollUp)
-        } else if self.scroll_down.matches(key) {
-            Some(KeyAction::ScrollDown)
-        } else {
-            None
+    /// Resolves matching key actions ordered by descending priority tiers (`CLI-API-02`).
+    ///
+    /// Priority 1 (highest): `clear_input`
+    /// Priority 2: `cancel_turn`, `quit`, `submit`, `newline`, `next_session`, `scroll_up`, `scroll_down`
+    pub(crate) fn matching_actions(&self, key: &KeyEvent) -> Vec<KeyAction> {
+        let mut actions = Vec::with_capacity(2);
+        if self.clear_input.matches(key) {
+            actions.push(KeyAction::ClearInput);
         }
+        if self.cancel_turn.matches(key) {
+            actions.push(KeyAction::CancelTurn);
+        }
+        if self.quit.matches(key) {
+            actions.push(KeyAction::Quit);
+        }
+        if self.submit.matches(key) {
+            actions.push(KeyAction::Submit);
+        }
+        if self.newline.matches(key) {
+            actions.push(KeyAction::Newline);
+        }
+        if self.next_session.matches(key) {
+            actions.push(KeyAction::NextSession);
+        }
+        if self.scroll_up.matches(key) {
+            actions.push(KeyAction::ScrollUp);
+        }
+        if self.scroll_down.matches(key) {
+            actions.push(KeyAction::ScrollDown);
+        }
+        actions
+    }
+
+    pub(crate) fn action(&self, key: &KeyEvent) -> Option<KeyAction> {
+        self.matching_actions(key).into_iter().next()
     }
 }
 
@@ -155,8 +190,14 @@ impl Default for ParsedKeybindings {
 }
 
 /// Validates non-empty, parseable, non-conflicting key chords (`CLI-API-02`).
+///
+/// Actions within the same priority tier must differ; actions in distinct priority tiers
+/// (e.g. `clear_input` at priority 1 and `cancel_turn` at priority 2) may bind the same chord.
 pub(crate) fn validate(bindings: &TuiKeybindings) -> Result<(), String> {
-    let named = [
+    // Priority 1
+    let priority_1 = [("clear_input", &bindings.clear_input)];
+    // Priority 2
+    let priority_2 = [
         ("submit", &bindings.submit),
         ("newline", &bindings.newline),
         ("cancel_turn", &bindings.cancel_turn),
@@ -165,18 +206,26 @@ pub(crate) fn validate(bindings: &TuiKeybindings) -> Result<(), String> {
         ("scroll_down", &bindings.scroll_down),
         ("quit", &bindings.quit),
     ];
-    let mut parsed = Vec::with_capacity(named.len());
-    for (name, text) in named {
+
+    for (name, text) in priority_1.iter().chain(priority_2.iter()) {
         if text.trim().is_empty() {
             return Err(format!("frontend_cli.keybindings.{name} must not be empty"));
         }
-        let spec = parse_binding(text).ok_or_else(|| {
-            format!("frontend_cli.keybindings.{name} is not a supported key chord")
-        })?;
-        parsed.push((name, spec));
+        if parse_binding(text).is_none() {
+            return Err(format!(
+                "frontend_cli.keybindings.{name} is not a supported key chord"
+            ));
+        }
     }
-    for (index, (left_name, left)) in parsed.iter().enumerate() {
-        for (right_name, right) in parsed.iter().skip(index + 1) {
+
+    // Check uniqueness within priority 2
+    let mut parsed_p2 = Vec::with_capacity(priority_2.len());
+    for (name, text) in priority_2 {
+        let spec = parse_binding(text).expect("validated above");
+        parsed_p2.push((name, spec));
+    }
+    for (index, (left_name, left)) in parsed_p2.iter().enumerate() {
+        for (right_name, right) in parsed_p2.iter().skip(index + 1) {
             if left == right {
                 return Err(format!(
                     "frontend_cli.keybindings.{left_name} and .{right_name} must differ"
@@ -223,6 +272,7 @@ mod tests {
         let defaults = TuiKeybindings::default();
         assert_eq!(defaults.submit, "enter");
         assert_eq!(defaults.newline, "shift+enter");
+        assert_eq!(defaults.clear_input, "ctrl+c");
         assert_eq!(defaults.cancel_turn, "ctrl+c");
         assert_eq!(defaults.next_session, "ctrl+n");
         assert_eq!(defaults.scroll_up, "pageup");
@@ -252,8 +302,8 @@ mod tests {
             Some(KeyAction::Newline)
         );
         assert_eq!(
-            bindings.action(&KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
-            Some(KeyAction::CancelTurn)
+            bindings.matching_actions(&KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+            vec![KeyAction::ClearInput, KeyAction::CancelTurn]
         );
         assert_eq!(
             bindings.action(&KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL)),
@@ -278,10 +328,21 @@ mod tests {
     }
 
     #[test]
-    fn validation_rejects_invalid_and_conflicting_chords() {
+    fn validation_rejects_invalid_and_same_tier_conflicting_chords() {
         let mut bindings = TuiKeybindings::default();
         assert!(validate(&bindings).is_ok());
 
+        bindings.clear_input = "esc".to_string();
+        assert!(validate(&bindings).is_ok());
+
+        bindings.clear_input = "ctrl+q".to_string();
+        assert!(validate(&bindings).is_ok());
+
+        let mut bindings = TuiKeybindings::default();
+        bindings.clear_input = String::new();
+        assert!(validate(&bindings).is_err());
+
+        let mut bindings = TuiKeybindings::default();
         bindings.submit = String::new();
         assert!(validate(&bindings).is_err());
 

@@ -23,7 +23,8 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use ratatui::{Frame, Terminal};
 use rcode_core::{CoreError, CoreResult};
-use rcode_protocol::CompletionSession;
+use rcode_protocol::{CompletionSession, SessionId};
+use std::collections::HashMap;
 use std::io::IsTerminal;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -147,6 +148,161 @@ impl TuiLine {
     }
 }
 
+#[derive(Default)]
+struct SessionTranscript {
+    lines: Vec<TuiLine>,
+    stream_open: bool,
+    in_code_block: bool,
+    scroll: u16,
+    history_seeded: bool,
+}
+
+fn push_transcript_line(
+    lines: &mut Vec<TuiLine>,
+    in_code_block: &mut bool,
+    kind: OutputKind,
+    text: &str,
+) {
+    let kind = match kind {
+        OutputKind::Notice => LineKind::Notice,
+        OutputKind::Error => LineKind::Error,
+        OutputKind::Content if text.trim_start().starts_with("```") => {
+            *in_code_block = !*in_code_block;
+            LineKind::Code
+        }
+        OutputKind::Content if *in_code_block => LineKind::Code,
+        OutputKind::Content => LineKind::Text,
+    };
+    lines.push(TuiLine { text: text.to_string(), kind });
+}
+
+fn trim_transcript_lines(lines: &mut Vec<TuiLine>) {
+    if lines.len() > MAX_TRANSCRIPT_LINES {
+        let excess = lines.len() - MAX_TRANSCRIPT_LINES;
+        lines.drain(0..excess);
+    }
+}
+
+fn push_transcript(
+    lines: &mut Vec<TuiLine>,
+    stream_open: &mut bool,
+    in_code_block: &mut bool,
+    scroll: &mut u16,
+    kind: OutputKind,
+    content: &str,
+    stream_chunk: bool,
+) {
+    if content.is_empty() {
+        return;
+    }
+    if !stream_chunk {
+        *stream_open = false;
+    }
+    let mut segments = content.split('\n').peekable();
+    let mut first = true;
+    while let Some(segment) = segments.next() {
+        if segment.is_empty() && segments.peek().is_none() {
+            break;
+        }
+        if stream_chunk && first && *stream_open {
+            if let Some(last) = lines.last_mut() {
+                last.text.push_str(segment);
+            } else {
+                push_transcript_line(lines, in_code_block, kind, segment);
+            }
+        } else {
+            push_transcript_line(lines, in_code_block, kind, segment);
+        }
+        first = false;
+    }
+    if stream_chunk {
+        *stream_open = !content.ends_with('\n');
+    }
+    *scroll = 0;
+    trim_transcript_lines(lines);
+}
+
+fn seed_transcript_history(
+    lines: &mut Vec<TuiLine>,
+    stream_open: &mut bool,
+    in_code_block: &mut bool,
+    scroll: &mut u16,
+    history_seeded: &mut bool,
+    prompt: &str,
+    messages: &[rcode_protocol::DialogMessage],
+) {
+    if *history_seeded {
+        return;
+    }
+    *history_seeded = true;
+    if lines.is_empty() {
+        let continuation_prefix = " ".repeat(Span::raw(prompt).width());
+        for message in messages {
+            match message.role {
+                rcode_protocol::Role::User => {
+                    for (index, text) in message.content.split('\n').enumerate() {
+                        let prefix = if index == 0 { prompt } else { continuation_prefix.as_str() };
+                        lines.push(TuiLine {
+                            text: format!("{prefix}{text}"),
+                            kind: LineKind::Text,
+                        });
+                    }
+                }
+                rcode_protocol::Role::Assistant => {
+                    push_transcript(
+                        lines,
+                        stream_open,
+                        in_code_block,
+                        scroll,
+                        OutputKind::Content,
+                        &message.content,
+                        false,
+                    );
+                    for call in &message.tool_calls {
+                        let notice = format!("[tool call] {}", call.name);
+                        push_transcript(
+                            lines,
+                            stream_open,
+                            in_code_block,
+                            scroll,
+                            OutputKind::Notice,
+                            &notice,
+                            false,
+                        );
+                    }
+                }
+                rcode_protocol::Role::Tool if !message.content.is_empty() => {
+                    let notice = format!("[tool] {}", message.content);
+                    push_transcript(
+                        lines,
+                        stream_open,
+                        in_code_block,
+                        scroll,
+                        OutputKind::Notice,
+                        &notice,
+                        false,
+                    );
+                }
+                rcode_protocol::Role::System if !message.content.is_empty() => {
+                    let notice = format!("[system] {}", message.content);
+                    push_transcript(
+                        lines,
+                        stream_open,
+                        in_code_block,
+                        scroll,
+                        OutputKind::Notice,
+                        &notice,
+                        false,
+                    );
+                }
+                rcode_protocol::Role::Tool | rcode_protocol::Role::System => {}
+            }
+        }
+    }
+    *scroll = 0;
+    trim_transcript_lines(lines);
+}
+
 struct VisualInputRow<'a> {
     text: &'a str,
     char_start: usize,
@@ -198,6 +354,10 @@ struct TuiModel {
     input: String,
     cursor: usize,
     scroll: u16,
+    current_history_seeded: bool,
+    focused_session_id: Option<String>,
+    global_transcript: SessionTranscript,
+    session_transcripts: HashMap<String, SessionTranscript>,
     viewport_height: usize,
     viewport_width: usize,
     prompt: String,
@@ -228,6 +388,10 @@ impl TuiModel {
             input: String::new(),
             cursor: 0,
             scroll: 0,
+            current_history_seeded: false,
+            focused_session_id: None,
+            global_transcript: SessionTranscript::default(),
+            session_transcripts: HashMap::new(),
             viewport_height: 0,
             viewport_width: 0,
             prompt: String::new(),
@@ -315,46 +479,23 @@ impl TuiModel {
         });
         self.config_version = view.config_version;
         self.set_config(view.config);
+        if self.focused_session_id.as_deref()
+            != view.focused.map(|session_id| session_id.0.as_str())
+        {
+            self.focus_session(view.focused);
+        }
     }
 
     fn push(&mut self, kind: OutputKind, content: &str, stream_chunk: bool) {
-        if content.is_empty() {
-            return;
-        }
-        if !stream_chunk {
-            self.stream_open = false;
-        }
-        let mut segments = content.split('\n').peekable();
-        let mut first = true;
-        while let Some(segment) = segments.next() {
-            if segment.is_empty() && segments.peek().is_none() {
-                break;
-            }
-            if stream_chunk && first && self.stream_open {
-                if let Some(last) = self.lines.last_mut() {
-                    last.text.push_str(segment);
-                } else {
-                    self.push_line(kind, segment);
-                }
-            } else {
-                self.push_line(kind, segment);
-            }
-            first = false;
-        }
-        if stream_chunk {
-            self.stream_open = !content.ends_with('\n');
-        }
-        self.scroll = 0;
-        self.trim_transcript();
-    }
-
-    fn push_line(&mut self, kind: OutputKind, text: &str) {
-        let kind = match kind {
-            OutputKind::Notice => LineKind::Notice,
-            OutputKind::Error => LineKind::Error,
-            OutputKind::Content => self.classify_content(text),
-        };
-        self.lines.push(TuiLine { text: text.to_string(), kind });
+        push_transcript(
+            &mut self.lines,
+            &mut self.stream_open,
+            &mut self.in_code_block,
+            &mut self.scroll,
+            kind,
+            content,
+            stream_chunk,
+        );
     }
 
     fn push_echo(&mut self, text: String) {
@@ -363,27 +504,127 @@ impl TuiModel {
         self.trim_transcript();
     }
 
-    fn classify_content(&mut self, text: &str) -> LineKind {
-        if text.trim_start().starts_with("```") {
-            self.in_code_block = !self.in_code_block;
-            return LineKind::Code;
-        }
-        if self.in_code_block {
-            LineKind::Code
-        } else {
-            LineKind::Text
-        }
-    }
-
     fn trim_transcript(&mut self) {
-        if self.lines.len() > MAX_TRANSCRIPT_LINES {
-            let excess = self.lines.len() - MAX_TRANSCRIPT_LINES;
-            self.lines.drain(0..excess);
-        }
+        trim_transcript_lines(&mut self.lines);
     }
 
     fn finish_stream(&mut self) {
         self.stream_open = false;
+    }
+
+    fn push_for_session(
+        &mut self,
+        session_id: Option<&SessionId>,
+        kind: OutputKind,
+        content: &str,
+        stream_chunk: bool,
+    ) {
+        if session_id.map(|id| id.0.as_str()) == self.focused_session_id.as_deref() {
+            self.push(kind, content, stream_chunk);
+        } else if let Some(session_id) = session_id {
+            let transcript = self
+                .session_transcripts
+                .entry(session_id.0.clone())
+                .or_default();
+            push_transcript(
+                &mut transcript.lines,
+                &mut transcript.stream_open,
+                &mut transcript.in_code_block,
+                &mut transcript.scroll,
+                kind,
+                content,
+                stream_chunk,
+            );
+        } else {
+            let transcript = &mut self.global_transcript;
+            push_transcript(
+                &mut transcript.lines,
+                &mut transcript.stream_open,
+                &mut transcript.in_code_block,
+                &mut transcript.scroll,
+                kind,
+                content,
+                stream_chunk,
+            );
+        }
+    }
+
+    fn finish_stream_for_session(&mut self, session_id: Option<&SessionId>) {
+        if session_id.map(|id| id.0.as_str()) == self.focused_session_id.as_deref() {
+            self.finish_stream();
+        } else if let Some(session_id) = session_id {
+            if let Some(transcript) = self.session_transcripts.get_mut(&session_id.0) {
+                transcript.stream_open = false;
+            }
+        } else {
+            self.global_transcript.stream_open = false;
+        }
+    }
+
+    fn focus_session(&mut self, session_id: Option<&SessionId>) {
+        if session_id.map(|id| id.0.as_str()) == self.focused_session_id.as_deref() {
+            return;
+        }
+
+        let current = SessionTranscript {
+            lines: std::mem::take(&mut self.lines),
+            stream_open: self.stream_open,
+            in_code_block: self.in_code_block,
+            scroll: self.scroll,
+            history_seeded: self.current_history_seeded,
+        };
+        if let Some(focused_session_id) = self.focused_session_id.take() {
+            self.session_transcripts.insert(focused_session_id, current);
+        } else {
+            self.global_transcript = current;
+        }
+
+        let transcript = match session_id {
+            Some(session_id) => self
+                .session_transcripts
+                .remove(&session_id.0)
+                .unwrap_or_default(),
+            None => std::mem::take(&mut self.global_transcript),
+        };
+        self.lines = transcript.lines;
+        self.stream_open = transcript.stream_open;
+        self.in_code_block = transcript.in_code_block;
+        self.scroll = transcript.scroll;
+        self.current_history_seeded = transcript.history_seeded;
+        self.focused_session_id = session_id.map(|session_id| session_id.0.clone());
+    }
+
+    fn seed_session_history(
+        &mut self,
+        session_id: &SessionId,
+        messages: &[rcode_protocol::DialogMessage],
+    ) {
+        let prompt = self.prompt.as_str();
+        if self.focused_session_id.as_deref() == Some(session_id.0.as_str()) {
+            seed_transcript_history(
+                &mut self.lines,
+                &mut self.stream_open,
+                &mut self.in_code_block,
+                &mut self.scroll,
+                &mut self.current_history_seeded,
+                prompt,
+                messages,
+            );
+        } else {
+            let transcript = self
+                .session_transcripts
+                .entry(session_id.0.clone())
+                .or_default();
+            seed_transcript_history(
+                &mut transcript.lines,
+                &mut transcript.stream_open,
+                &mut transcript.in_code_block,
+                &mut transcript.scroll,
+                &mut transcript.history_seeded,
+                prompt,
+                messages,
+            );
+        }
     }
 
     fn action(&self, key: &KeyEvent) -> Option<KeyAction> {
@@ -610,33 +851,58 @@ impl TuiModel {
 
     fn handle_key(&mut self, key: &KeyEvent) -> ModelKeyOutcome {
         // CLI-API-02: configured actions take precedence over built-in key handling.
-        if let Some(action) = self.action(key) {
-            return match action {
-                KeyAction::CancelTurn => ModelKeyOutcome::Input(InputEvent::Interrupt),
-                KeyAction::Quit => ModelKeyOutcome::Input(InputEvent::Quit),
-                KeyAction::NextSession => ModelKeyOutcome::Input(InputEvent::NextSession),
-                KeyAction::ScrollUp => {
-                    self.scroll_up();
-                    ModelKeyOutcome::Consumed
-                }
-                KeyAction::ScrollDown => {
-                    self.scroll_down();
-                    ModelKeyOutcome::Consumed
-                }
-                KeyAction::Newline => {
-                    self.insert_char('\n');
-                    ModelKeyOutcome::Consumed
-                }
-                KeyAction::Submit => {
-                    if self.input_blocked && !self.input.trim_start().starts_with('/') {
-                        ModelKeyOutcome::Consumed
-                    } else {
-                        let line = self.take_input();
-                        self.echo_submitted(&line);
-                        ModelKeyOutcome::Input(InputEvent::Line(line))
+        let matched = self.bindings.matching_actions(key);
+        let mut tier_start = 0;
+        while tier_start < matched.len() {
+            let priority = matched[tier_start].priority();
+            let mut tier_end = tier_start;
+            let mut succeeded = false;
+            let mut input_event = None;
+            while tier_end < matched.len() && matched[tier_end].priority() == priority {
+                let (action_succeeded, action_event) = match matched[tier_end] {
+                    KeyAction::ClearInput => {
+                        if self.input.is_empty() {
+                            (false, None)
+                        } else {
+                            let _ = self.take_input();
+                            (true, None)
+                        }
                     }
+                    KeyAction::CancelTurn => (true, Some(InputEvent::Interrupt)),
+                    KeyAction::Quit => (true, Some(InputEvent::Quit)),
+                    KeyAction::NextSession => (true, Some(InputEvent::NextSession)),
+                    KeyAction::ScrollUp => {
+                        self.scroll_up();
+                        (true, None)
+                    }
+                    KeyAction::ScrollDown => {
+                        self.scroll_down();
+                        (true, None)
+                    }
+                    KeyAction::Newline => {
+                        self.insert_char('\n');
+                        (true, None)
+                    }
+                    KeyAction::Submit => {
+                        if self.input_blocked && !self.input.trim_start().starts_with('/') {
+                            (true, None)
+                        } else {
+                            let line = self.take_input();
+                            self.echo_submitted(&line);
+                            (true, Some(InputEvent::Line(line)))
+                        }
+                    }
+                };
+                succeeded |= action_succeeded;
+                if input_event.is_none() {
+                    input_event = action_event;
                 }
-            };
+                tier_end += 1;
+            }
+            if succeeded {
+                return input_event.map_or(ModelKeyOutcome::Consumed, ModelKeyOutcome::Input);
+            }
+            tier_start = tier_end;
         }
 
         if key.modifiers == KeyModifiers::NONE {
@@ -1384,6 +1650,10 @@ impl<B: Backend + Send> Surface for TuiSurface<B> {
         true
     }
 
+    fn isolates_session_transcripts(&self) -> bool {
+        true
+    }
+
     async fn write(
         &mut self,
         kind: OutputKind,
@@ -1394,8 +1664,42 @@ impl<B: Backend + Send> Surface for TuiSurface<B> {
         self.draw()
     }
 
+    async fn write_session(
+        &mut self,
+        session_id: Option<&SessionId>,
+        kind: OutputKind,
+        content: &str,
+        stream_chunk: bool,
+    ) -> CoreResult<()> {
+        self.model
+            .push_for_session(session_id, kind, content, stream_chunk);
+        self.draw()
+    }
+
+    async fn seed_session_history(
+        &mut self,
+        session_id: &SessionId,
+        messages: &[rcode_protocol::DialogMessage],
+    ) -> CoreResult<()> {
+        self.model.seed_session_history(session_id, messages);
+        self.draw()
+    }
+
+    async fn focus_session(&mut self, session_id: Option<&SessionId>) -> CoreResult<()> {
+        self.model.focus_session(session_id);
+        self.draw()
+    }
+
     async fn finish_stream(&mut self) -> CoreResult<()> {
         self.model.finish_stream();
+        Ok(())
+    }
+
+    async fn finish_session_stream(
+        &mut self,
+        session_id: Option<&SessionId>,
+    ) -> CoreResult<()> {
+        self.model.finish_stream_for_session(session_id);
         Ok(())
     }
 
@@ -2177,12 +2481,138 @@ mod tests {
         model.apply_view(&view);
 
         assert!(model.input_blocked);
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
         assert_eq!(
-            model.action(&KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
-            Some(KeyAction::CancelTurn)
+            model.bindings.matching_actions(&ctrl_c),
+            vec![KeyAction::ClearInput, KeyAction::CancelTurn]
+        );
+        type_input(&mut model, "cancel me");
+        assert_eq!(model.handle_key(&ctrl_c), ModelKeyOutcome::Consumed);
+        assert!(model.input.is_empty());
+        assert_eq!(
+            model.handle_key(&ctrl_c),
+            ModelKeyOutcome::Input(InputEvent::Interrupt)
         );
         let rendered = render_text(&mut model);
         assert!(rendered.contains("turn running"), "busy hint is visible");
+    }
+
+    #[test]
+    fn custom_clear_input_chord_prioritizes_clear_and_falls_through_when_empty() {
+        let mut config = CliConfig::default();
+        config.keybindings.clear_input = "ctrl+x".to_string();
+        config.keybindings.submit = "ctrl+x".to_string();
+        let mut model = TuiModel::new(&config);
+        let ctrl_x = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL);
+
+        assert_eq!(
+            model.bindings.matching_actions(&ctrl_x),
+            vec![KeyAction::ClearInput, KeyAction::Submit]
+        );
+        type_input(&mut model, "draft");
+        assert_eq!(model.handle_key(&ctrl_x), ModelKeyOutcome::Consumed);
+        assert!(model.input.is_empty());
+        assert!(model.lines.is_empty());
+        assert_eq!(
+            model.handle_key(&ctrl_x),
+            ModelKeyOutcome::Input(InputEvent::Line(String::new()))
+        );
+    }
+
+    #[test]
+    fn background_session_writes_are_isolated_until_focused() {
+        let config = CliConfig::default();
+        let mut model = TuiModel::new(&config);
+        let focused_id = SessionId::new("session-1");
+        let background_id = SessionId::new("session-2");
+        model.focus_session(Some(&focused_id));
+        model.push_for_session(Some(&focused_id), OutputKind::Content, "focused", false);
+        model.scroll = 7;
+
+        model.push_for_session(Some(&background_id), OutputKind::Content, "background", true);
+        assert_eq!(model.lines.len(), 1);
+        assert_eq!(model.lines[0].text, "focused");
+        assert_eq!(model.scroll, 7, "background writes leave focused scrolling unchanged");
+        assert!(model
+            .session_transcripts
+            .get(&background_id.0)
+            .is_some_and(|transcript| transcript.stream_open));
+        model.finish_stream_for_session(Some(&background_id));
+
+        model.focus_session(Some(&background_id));
+        assert_eq!(model.lines.len(), 1);
+        assert_eq!(model.lines[0].text, "background");
+        assert!(!model.stream_open);
+        model.scroll = 3;
+
+        model.push_for_session(Some(&focused_id), OutputKind::Content, "later", false);
+        assert_eq!(model.lines[0].text, "background");
+        assert_eq!(model.scroll, 3, "writes to another session do not move focused scrolling");
+        model.focus_session(Some(&focused_id));
+        assert_eq!(
+            model.lines.iter().map(|line| line.text.as_str()).collect::<Vec<_>>(),
+            vec!["focused", "later"]
+        );
+    }
+
+    #[test]
+    fn session_history_seeds_all_dialog_roles_idempotently() {
+        let mut config = CliConfig::default();
+        config.prompt = "test> ".to_string();
+        let mut model = TuiModel::new(&config);
+        let session_id = SessionId::new("history-session");
+        model.focus_session(Some(&session_id));
+        model.scroll = 12;
+        let messages = vec![
+            rcode_protocol::DialogMessage::user("user one\nuser two", 1),
+            rcode_protocol::DialogMessage::assistant(
+                "assistant reply",
+                vec![rcode_protocol::ToolCallRequest {
+                    id: "call-1".to_string(),
+                    name: "lookup".to_string(),
+                    arguments: serde_json::Map::new(),
+                }],
+                2,
+            ),
+            rcode_protocol::DialogMessage {
+                role: rcode_protocol::Role::Tool,
+                content: "tool output".to_string(),
+                tool_calls: Vec::new(),
+                tool_call_id: Some("call-1".to_string()),
+                timestamp_ms: 3,
+                extra: serde_json::Map::new(),
+            },
+            rcode_protocol::DialogMessage::system("system notice", 4),
+        ];
+
+        model.seed_session_history(&session_id, &messages);
+        assert_eq!(
+            model.lines.iter().map(|line| line.text.as_str()).collect::<Vec<_>>(),
+            vec![
+                "test> user one",
+                "      user two",
+                "assistant reply",
+                "[tool call] lookup",
+                "[tool] tool output",
+                "[system] system notice",
+            ]
+        );
+        assert_eq!(
+            model.lines.iter().map(|line| line.kind).collect::<Vec<_>>(),
+            vec![
+                LineKind::Text,
+                LineKind::Text,
+                LineKind::Text,
+                LineKind::Notice,
+                LineKind::Notice,
+                LineKind::Notice,
+            ]
+        );
+        assert!(model.current_history_seeded);
+        assert_eq!(model.scroll, 0);
+
+        model.seed_session_history(&session_id, &messages);
+        assert_eq!(model.lines.len(), 6, "seeding the same history twice is idempotent");
     }
 
     #[test]

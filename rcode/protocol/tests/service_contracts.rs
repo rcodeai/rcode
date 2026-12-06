@@ -616,6 +616,11 @@ fn session_controller_creates_closes_and_cancels_turns() {
             ("session-created".to_string(), None)
         ]
     );
+    assert!(
+        poll_ready(controller.load_session_messages(&created.session_id))
+            .expect("default load_session_messages")
+            .is_empty()
+    );
 }
 
 #[test]

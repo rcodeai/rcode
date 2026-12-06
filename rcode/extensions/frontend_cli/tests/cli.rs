@@ -18,11 +18,13 @@ use rcode_frontend_cli::TuiKeybindings;
 use rcode_protocol::hooks;
 use rcode_protocol::topics;
 use rcode_protocol::{
-    session_metadata_keys, AgentId, ContextMode, FrontendOutputDisplayEvent,
-    FrontendOutputHookPayload, SessionController, SessionId, SessionMeta,
-    SessionMetadataUpdatedEvent, SubagentCompletedEvent, SubagentSpawnedEvent, TokenUsage,
-    ToolCallCompletedEvent, ToolCallRequest, ToolCallResult, ToolCallStartedEvent,
-    ToolOutputChunkEvent, TurnCompletedEvent, TurnCompletionStatus, TurnId,
+    session_metadata_keys, AgentId, CommandArgKind, CommandContext, CommandOutput,
+    CommandRegistry, CommandSpec, ContextMode, FrontendOutputDisplayEvent,
+    FrontendOutputHookPayload, SessionController, SessionId, SessionLease, SessionMeta,
+    SessionMetadataUpdatedEvent, SessionStore, SharedCommand, SubagentCompletedEvent,
+    SubagentSpawnedEvent, TokenUsage, ToolCallCompletedEvent, ToolCallRequest,
+    ToolCallResult, ToolCallStartedEvent, ToolOutputChunkEvent, TurnCompletedEvent,
+    TurnCompletionStatus, TurnId,
 };
 use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
@@ -152,6 +154,8 @@ impl TerminalHarness {
 #[derive(Default)]
 struct ControllerState {
     sessions: Vec<SessionMeta>,
+    stored_sessions: Vec<SessionMeta>,
+    attached: Vec<SessionId>,
     next_session: u64,
     cancelled: Vec<(SessionId, Option<TurnId>)>,
 }
@@ -162,6 +166,18 @@ struct MockController {
 }
 
 impl MockController {
+    fn add_stored_session(&self, meta: SessionMeta) {
+        self.state
+            .lock()
+            .expect("controller lock")
+            .stored_sessions
+            .push(meta);
+    }
+
+    fn attached_calls(&self) -> Vec<SessionId> {
+        self.state.lock().expect("controller lock").attached.clone()
+    }
+
     fn cancelled_calls(&self) -> Vec<(SessionId, Option<TurnId>)> {
         self.state.lock().expect("controller lock").cancelled.clone()
     }
@@ -194,16 +210,29 @@ impl SessionController for MockController {
     }
 
     async fn attach_session(&self, session_id: &SessionId) -> CoreResult<SessionMeta> {
-        let state = self.state.lock().expect("controller lock");
-        state
+        let mut state = self.state.lock().expect("controller lock");
+        state.attached.push(session_id.clone());
+        if let Some(meta) = state
             .sessions
             .iter()
             .find(|meta| &meta.session_id == session_id)
             .cloned()
-            .ok_or_else(|| CoreError::External {
-                extension: "frontend_cli_test".to_string(),
-                message: format!("session not found: {}", session_id.0),
-            })
+        {
+            return Ok(meta);
+        }
+        if let Some(index) = state
+            .stored_sessions
+            .iter()
+            .position(|meta| &meta.session_id == session_id)
+        {
+            let meta = state.stored_sessions.remove(index);
+            state.sessions.push(meta.clone());
+            return Ok(meta);
+        }
+        Err(CoreError::External {
+            extension: "frontend_cli_test".to_string(),
+            message: format!("session not found: {}", session_id.0),
+        })
     }
 
     async fn update_session_metadata(
@@ -244,6 +273,114 @@ impl SessionController for MockController {
             .cancelled
             .push((session_id.clone(), turn_id.cloned()));
         Ok(true)
+    }
+}
+#[derive(Default)]
+struct MockStoreState {
+    sessions: Vec<SessionMeta>,
+    list_calls: usize,
+}
+
+#[derive(Default)]
+struct MockSessionStore {
+    state: Mutex<MockStoreState>,
+}
+
+impl MockSessionStore {
+    fn new(sessions: Vec<SessionMeta>) -> Self {
+        Self {
+            state: Mutex::new(MockStoreState { sessions, list_calls: 0 }),
+        }
+    }
+
+    fn list_calls(&self) -> usize {
+        self.state.lock().expect("store lock").list_calls
+    }
+}
+
+#[async_trait]
+impl SessionStore for MockSessionStore {
+    async fn create_session(&self, meta: SessionMeta) -> CoreResult<()> {
+        self.state.lock().expect("store lock").sessions.push(meta);
+        Ok(())
+    }
+
+    async fn list_sessions(&self) -> CoreResult<Vec<SessionMeta>> {
+        let mut state = self.state.lock().expect("store lock");
+        state.list_calls += 1;
+        Ok(state.sessions.clone())
+    }
+
+    async fn load_session(&self, session_id: &SessionId) -> CoreResult<SessionMeta> {
+        self.state
+            .lock()
+            .expect("store lock")
+            .sessions
+            .iter()
+            .find(|meta| &meta.session_id == session_id)
+            .cloned()
+            .ok_or_else(|| CoreError::External {
+                extension: "frontend_cli_test".to_string(),
+                message: format!("session not found: {}", session_id.0),
+            })
+    }
+
+    async fn delete_session(&self, session_id: &SessionId) -> CoreResult<()> {
+        self.state
+            .lock()
+            .expect("store lock")
+            .sessions
+            .retain(|meta| &meta.session_id != session_id);
+        Ok(())
+    }
+
+    async fn lease_session(
+        &self,
+        _session_id: &SessionId,
+    ) -> CoreResult<Arc<dyn SessionLease>> {
+        Err(CoreError::External {
+            extension: "frontend_cli_test".to_string(),
+            message: "session lease is not used by CLI integration tests".to_string(),
+        })
+    }
+}
+
+struct SessionsProbeCommand {
+    spec: CommandSpec,
+}
+
+impl SessionsProbeCommand {
+    fn new() -> Self {
+        Self {
+            spec: CommandSpec {
+                name: "/sessions".to_string(),
+                aliases: Vec::new(),
+                usage: "/sessions".to_string(),
+                summary: "test the command registry dispatch".to_string(),
+                takes_argument: false,
+                arg_kind: CommandArgKind::None,
+            },
+        }
+    }
+}
+
+#[async_trait]
+impl SharedCommand for SessionsProbeCommand {
+    fn spec(&self) -> &CommandSpec {
+        &self.spec
+    }
+
+    async fn execute(
+        &self,
+        _scope: &Scope,
+        _ctx: &CommandContext,
+        _args: Option<&str>,
+    ) -> CoreResult<CommandOutput> {
+        Ok(CommandOutput {
+            content: "registry sessions".to_string(),
+            is_error: false,
+            extra: serde_json::Map::new(),
+        })
     }
 }
 
@@ -327,6 +464,25 @@ fn install_controller(scope: &Scope) -> Arc<MockController> {
         .expect("controller service registers once");
     controller
 }
+fn install_session_store(scope: &Scope, sessions: Vec<SessionMeta>) -> Arc<MockSessionStore> {
+    let store = Arc::new(MockSessionStore::new(sessions));
+    let service: Arc<dyn SessionStore> = store.clone();
+    scope
+        .register_service::<dyn SessionStore>(service)
+        .expect("session store service registers once");
+    store
+}
+
+fn install_sessions_registry(scope: &Scope) {
+    let registry = Arc::new(CommandRegistry::new());
+    registry
+        .register(Arc::new(SessionsProbeCommand::new()))
+        .expect("probe sessions command registers");
+    scope
+        .register_service::<CommandRegistry>(registry)
+        .expect("command registry service registers once");
+}
+
 
 fn install_reloader(scope: &Scope, responses: impl IntoIterator<Item = ReloadResponse>) {
     let reloader: Arc<dyn ConfigReloader> = Arc::new(MockReloader::new(responses));
@@ -538,6 +694,74 @@ async fn builtin_commands_degrade_gracefully_without_services() {
     assert!(output.contains("unknown session: nowhere"), "{output}");
     assert!(output.contains("no active session to close"), "{output}");
     assert!(output.contains("config reloader unavailable"), "{output}");
+}
+
+#[tokio::test]
+async fn persisted_sessions_stay_unfocused_until_attached_by_switch() {
+    let config = CliConfig::default();
+    let scope = scope_with(&config);
+    let controller = install_controller(&scope);
+    let meta = SessionMeta {
+        session_id: SessionId::new("persisted-1"),
+        title: Some("persisted".to_string()),
+        created_at_ms: 1,
+        tags: Vec::new(),
+        metadata: BTreeMap::new(),
+        extra: serde_json::Map::new(),
+    };
+    controller.add_stored_session(meta.clone());
+    let store = install_session_store(&scope, vec![meta]);
+
+    let (io, mut terminal) = TerminalHarness::new();
+    let (extension, handle) = start(&scope, io).await;
+    terminal.wait_for(PROMPT).await;
+
+    terminal.send_line("/sessions").await;
+    terminal.wait_for("  persisted-1 (persisted)").await;
+    terminal.send_line("/switch persisted-1").await;
+    terminal.wait_for("focused session persisted-1").await;
+    terminal.send_line("/exit").await;
+
+    finish_run(handle).await;
+    let output = terminal.drain().await;
+    extension.shutdown(&scope).await.expect("shutdown");
+
+    assert!(
+        output.contains("sessions:\n  persisted-1 (persisted)"),
+        "stored-only sessions are listed without focus: {output}"
+    );
+    assert_eq!(store.list_calls(), 2, "startup and /sessions read the store");
+    assert_eq!(controller.attached_calls(), vec![SessionId::new("persisted-1")]);
+}
+
+#[tokio::test]
+async fn shared_sessions_command_refreshes_persisted_session_state() {
+    let config = CliConfig::default();
+    let scope = scope_with(&config);
+    let meta = SessionMeta {
+        session_id: SessionId::new("persisted-2"),
+        title: Some("persisted".to_string()),
+        created_at_ms: 1,
+        tags: Vec::new(),
+        metadata: BTreeMap::new(),
+        extra: serde_json::Map::new(),
+    };
+    let store = install_session_store(&scope, vec![meta]);
+    install_sessions_registry(&scope);
+
+    let (io, mut terminal) = TerminalHarness::new();
+    let (extension, handle) = start(&scope, io).await;
+    terminal.wait_for(PROMPT).await;
+    terminal.send_line("/sessions").await;
+    terminal.wait_for("registry sessions").await;
+    terminal.send_line("/exit").await;
+
+    finish_run(handle).await;
+    let output = terminal.drain().await;
+    extension.shutdown(&scope).await.expect("shutdown");
+
+    assert!(output.contains("registry sessions"), "{output}");
+    assert_eq!(store.list_calls(), 2, "startup and registry dispatch refresh the store");
 }
 
 // --- CLI-API-06: session model updates ---
@@ -1914,10 +2138,10 @@ async fn invalid_frontend_cli_config_is_rejected_by_the_validate_hook() {
 #[cfg(feature = "tui")]
 #[tokio::test]
 async fn tui_keybindings_are_validated_at_startup_and_reload() {
-    // CLI-ACC-08: the configured newline chord stays distinct from the submit chord.
+    // CLI-ACC-08: clear-input outranks turn cancellation and submit/newline stay distinct.
     let defaults = TuiKeybindings::default();
+    assert_eq!(defaults.clear_input, "ctrl+c");
     assert_eq!(defaults.newline, "shift+enter");
-
     let ctrl_submit: CliConfig = serde_json::from_value(serde_json::json!({
         "keybindings": { "submit": "ctrl+s" }
     }))
@@ -1970,6 +2194,26 @@ async fn tui_keybindings_are_validated_at_startup_and_reload() {
         .expect("CLI section present");
     assert_eq!(active.keybindings, TuiKeybindings::default());
     assert_eq!(scope.config().version(), 1);
+    let outcome = scope
+        .config_store()
+        .propose_reload(
+            &scope,
+            keybindings_document(serde_json::json!({
+                "clear_input": "ctrl+q",
+                "quit": "ctrl+q"
+            })),
+        )
+        .await
+        .expect("distinct priority tiers may share a key chord");
+    assert_eq!(outcome.status, ConfigReloadStatus::Applied);
+    let active = scope
+        .config()
+        .section::<CliConfig>("frontend_cli")
+        .expect("active CLI config")
+        .expect("CLI section present");
+    assert_eq!(active.keybindings.clear_input, "ctrl+q");
+    assert_eq!(active.keybindings.quit, "ctrl+q");
+    assert_eq!(scope.config().version(), 2);
 
     let outcome = scope
         .config_store()
@@ -1987,7 +2231,7 @@ async fn tui_keybindings_are_validated_at_startup_and_reload() {
         .expect("CLI section present");
     assert_eq!(active.keybindings.submit, "ctrl+s");
     assert_eq!(active.keybindings.newline, "enter");
-    assert_eq!(scope.config().version(), 2);
+    assert_eq!(scope.config().version(), 3);
 
     let error = scope
         .config_store()
@@ -2001,7 +2245,7 @@ async fn tui_keybindings_are_validated_at_startup_and_reload() {
         .await
         .expect_err("duplicate submit and newline bindings are rejected");
     assert!(matches!(error, CoreError::ConfigReloadRejected { .. }));
-    assert_eq!(scope.config().version(), 2);
+    assert_eq!(scope.config().version(), 3);
 
     let mut valid = config.clone();
     valid.keybindings.submit = "ctrl+s".to_string();
@@ -2013,7 +2257,7 @@ async fn tui_keybindings_are_validated_at_startup_and_reload() {
         .await
         .expect("distinct supported chords are accepted");
     assert_eq!(outcome.status, ConfigReloadStatus::Applied);
-    assert_eq!(scope.config().version(), 3);
+    assert_eq!(scope.config().version(), 4);
 
     extension.shutdown(&scope).await.expect("shutdown");
 }

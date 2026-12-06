@@ -64,7 +64,7 @@ The chatbot preset already supplies the JSONL session-store defaults (`backend =
 
 ## Interrupts and shutdown
 
-`Ctrl+C` sends `SIGINT`. If a turn is running in the focused session, the CLI cancels that turn and stays open. If the CLI is idle, the interrupt requests a graceful shutdown instead. The preset completes checkpoint preparation and commits the checkpoint before exiting.
+In the plain line-oriented CLI, `Ctrl+C` sends `SIGINT`: if a turn is running in the focused session, the CLI cancels that turn and stays open; if idle, the interrupt requests a graceful shutdown instead. In TUI mode, the default `Ctrl+C` binding first clears a non-empty draft without interrupting. When the draft is empty, it cancels the focused session's active turn, or requests graceful shutdown if idle. The preset completes checkpoint preparation and commits the checkpoint before exiting.
 
 `/exit` (also available as `/q`), end-of-file (EOF) on stdin, and `SIGTERM` also request graceful shutdown and checkpointing. In TUI mode, the default `Ctrl+Q` binding requests the same graceful exit.
 
@@ -76,7 +76,8 @@ The default bindings are:
 | --- | --- |
 | `Enter` | Submit the current input. |
 | `Shift+Enter` | Insert a newline (`newline`); defaults to `Enter` if `submit` is set to something other than `enter` or `return`. |
-| `Ctrl+C` | Interrupt the focused session's active turn; when idle, use the graceful interrupt path. |
+| `Ctrl+C` | `clear_input` clears a non-empty draft first. If the draft is empty, `cancel_turn` cancels the focused session's active turn or requests graceful shutdown when idle. |
+| `Ctrl+Q` | Request a graceful exit. |
 | `Ctrl+N` | Focus the next known session. |
 | `Up` / `Down` | Navigate input history; while the completion popup is open, move through candidates. |
 | `PageUp` / `PageDown` | Scroll the transcript up or down. |
@@ -90,6 +91,7 @@ enable_mouse_scroll = true
 [frontend_cli.keybindings]
 submit = "enter"
 newline = "shift+enter"
+clear_input = "ctrl+c"
 cancel_turn = "ctrl+c"
 next_session = "ctrl+n"
 scroll_up = "pageup"
@@ -97,13 +99,13 @@ scroll_down = "pagedown"
 quit = "ctrl+q"
 ```
 
-Key chords support single characters, `f1` through `f12`, arrow keys (`up`, `down`, `left`, `right`), and named keys such as `enter`, `esc`, `tab`, `backspace`, `delete`, `insert`, `home`, `end`, `pageup`, `pagedown`, and `space`. Add `ctrl`, `alt`, or `shift` modifiers with `+`, for example `ctrl+s` or `alt+left`. The aliases `control`, `option`, and `opt` are also accepted for modifiers. Every action must use a different key chord; duplicate bindings are rejected.
+Key chords support single characters, `f1` through `f12`, arrow keys (`up`, `down`, `left`, `right`), and named keys such as `enter`, `esc`, `tab`, `backspace`, `delete`, `insert`, `home`, `end`, `pageup`, `pagedown`, and `space`. Add `ctrl`, `alt`, or `shift` modifiers with `+`, for example `ctrl+s` or `alt+left`. The aliases `control`, `option`, and `opt` are also accepted for modifiers. Keybindings run in two priority tiers: `clear_input` runs first and clears a non-empty draft; `cancel_turn`, `quit`, `submit`, `newline`, `next_session`, `scroll_up`, and `scroll_down` are in the second tier. Actions in the same tier must use distinct chords; chords may be shared across tiers. By default, `clear_input` and `cancel_turn` both use `ctrl+c`.
 
 The TUI keybindings are available only when the binary is built with `--features tui`. See the [presets overview](/presets/) and [lifecycle guide](/guide/lifecycle) for shared preset behavior.
 
 ### Prompt completion and history
 
-The TUI provides floating slash-command completions and usage hints above the prompt. Type `/` to browse commands, then press `Tab` to complete the selected candidate; after `/switch ` or `/close `, `Tab` can complete a known session ID. While the popup is open, `Up` / `Down` selects candidates and `Esc` dismisses it. Use `Shift+Enter` (`newline`) to enter multi-line prompts. With the popup closed, `Up` / `Down` first move between input lines, then navigate input history and restore an unsent draft when moving past the newest entry.
+The TUI provides floating slash-command completions and usage hints above the prompt. Type `/` to browse commands, then press `Tab` to complete the selected candidate; after `/switch ` or `/close `, `Tab` can complete a known session ID. While the popup is open, `Up` / `Down` selects candidates and `Esc` dismisses it. Use `Shift+Enter` (`newline`) to enter multi-line prompts. With the popup closed, `Up` / `Down` first move between input lines, then navigate input history and restore an unsent draft when moving past the newest entry. Each session has its own transcript, and focusing or switching sessions loads its persisted history; `PageUp` / `PageDown` browse the focused session's transcript.
 
 On TUI startup, `rcode` enables Kitty keyboard disambiguation (`DISAMBIGUATE_ESCAPE_CODES`), so terminals supporting the Kitty keyboard protocol—such as Kitty, Ghostty, WezTerm, Alacritty, iTerm2 with CSI-u, and Windows Terminal—can distinguish `Shift+Enter` from `Enter`. If your terminal or multiplexer does not forward modified `Enter` chords (for example, macOS Terminal.app or `tmux` without `extended-keys`), rebind `submit` (for example, `submit = "ctrl+s"`), which automatically defaults `newline` to `"enter"`, or set an explicit chord for `newline`.
 

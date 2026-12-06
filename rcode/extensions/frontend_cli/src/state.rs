@@ -54,6 +54,18 @@ impl CliState {
     /// Returns `true` when the session was previously unknown so event handlers can avoid
     /// duplicate notices for locally created sessions.
     pub(crate) fn upsert_session(&mut self, meta: SessionMeta) -> bool {
+        self.upsert_session_with_focus(meta, true)
+    }
+
+    /// Inserts or refreshes a session, optionally auto-focusing it when no session is focused.
+    pub(crate) fn upsert_session_with_focus(
+        &mut self,
+        meta: SessionMeta,
+        auto_focus: bool,
+    ) -> bool {
+        if auto_focus && self.focused.is_none() {
+            self.focused = Some(meta.session_id.clone());
+        }
         if let Some(existing) = self
             .sessions
             .iter_mut()
@@ -61,9 +73,6 @@ impl CliState {
         {
             *existing = meta;
             return false;
-        }
-        if self.focused.is_none() {
-            self.focused = Some(meta.session_id.clone());
         }
         self.sessions.push(meta);
         true

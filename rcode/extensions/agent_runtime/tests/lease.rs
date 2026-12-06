@@ -467,3 +467,48 @@ async fn cancelling_a_turn_waiting_for_a_lease_drops_it_without_releasing_the_ho
     })
     .await;
 }
+
+#[tokio::test]
+async fn controller_loads_root_agent_messages_through_store_lease() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "fake".to_string(),
+            ..AgentRuntimeConfig::default()
+        };
+        let provider = FakeProvider::new(
+            "fake",
+            Arc::new(|_scope: Scope, _request: LlmRequest, _index: usize| {
+                Box::pin(async move { Ok(common::text_response("hello back")) })
+            }),
+        );
+        let harness = Harness::start(&config, |_root, providers, _tools| {
+            providers.register(as_provider(Arc::clone(&provider))).unwrap();
+        })
+        .await;
+        let meta = harness.create_session().await;
+        assert!(harness
+            .controller
+            .load_session_messages(&meta.session_id)
+            .await
+            .expect("empty initial history")
+            .is_empty());
+
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        harness.submit(&meta.session_id, "t1", "hi there").await;
+        let done = Harness::next_completion(&mut completed, &TurnId::new("t1")).await;
+        assert_eq!(done.status, TurnCompletionStatus::Completed);
+
+        let history = harness
+            .controller
+            .load_session_messages(&meta.session_id)
+            .await
+            .expect("load session history");
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].role, Role::User);
+        assert_eq!(history[0].content, "hi there");
+        assert_eq!(history[1].role, Role::Assistant);
+        assert_eq!(history[1].content, "hello back");
+        harness.stop().await;
+    })
+    .await;
+}
