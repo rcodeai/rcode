@@ -519,7 +519,9 @@ impl TuiModel {
         content: &str,
         stream_chunk: bool,
     ) {
-        if session_id.map(|id| id.0.as_str()) == self.focused_session_id.as_deref() {
+        if session_id.is_none()
+            || session_id.map(|id| id.0.as_str()) == self.focused_session_id.as_deref()
+        {
             self.push(kind, content, stream_chunk);
         } else if let Some(session_id) = session_id {
             let transcript = self
@@ -535,29 +537,18 @@ impl TuiModel {
                 content,
                 stream_chunk,
             );
-        } else {
-            let transcript = &mut self.global_transcript;
-            push_transcript(
-                &mut transcript.lines,
-                &mut transcript.stream_open,
-                &mut transcript.in_code_block,
-                &mut transcript.scroll,
-                kind,
-                content,
-                stream_chunk,
-            );
         }
     }
 
     fn finish_stream_for_session(&mut self, session_id: Option<&SessionId>) {
-        if session_id.map(|id| id.0.as_str()) == self.focused_session_id.as_deref() {
+        if session_id.is_none()
+            || session_id.map(|id| id.0.as_str()) == self.focused_session_id.as_deref()
+        {
             self.finish_stream();
         } else if let Some(session_id) = session_id {
             if let Some(transcript) = self.session_transcripts.get_mut(&session_id.0) {
                 transcript.stream_open = false;
             }
-        } else {
-            self.global_transcript.stream_open = false;
         }
     }
 
@@ -2553,6 +2544,20 @@ mod tests {
             model.lines.iter().map(|line| line.text.as_str()).collect::<Vec<_>>(),
             vec!["focused", "later"]
         );
+    }
+
+    #[test]
+    fn unscoped_notices_render_into_focused_session_view() {
+        let config = CliConfig::default();
+        let mut model = TuiModel::new(&config);
+        let focused_id = SessionId::new("session-1");
+        model.focus_session(Some(&focused_id));
+        model.push_for_session(None, OutputKind::Notice, "commands:\n  /help  Show help", false);
+
+        let rendered = render_text(&mut model);
+        assert!(rendered.contains("commands:"), "{rendered}");
+        assert!(rendered.contains("/help"), "{rendered}");
+        assert!(model.global_transcript.lines.is_empty());
     }
 
     #[test]
