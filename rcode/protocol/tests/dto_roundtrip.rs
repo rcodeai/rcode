@@ -263,6 +263,42 @@ fn conversation_dtos_roundtrip() {
     for message in messages {
         assert_roundtrip(message);
     }
+
+    let display = ThinkingDisplay {
+        turn_id: TurnId::new("turn-1"),
+        text: "weighing the alternatives".to_string(),
+    };
+    assert_eq!(THINKING_DISPLAY_KEY, "thinking_display");
+    assert_roundtrip(display.clone());
+
+    let mut extra = Map::new();
+    extra.insert(
+        THINKING_DISPLAY_KEY.to_string(),
+        serde_json::to_value(&display).expect("serialize thinking display"),
+    );
+    extra.insert("origin".to_string(), json!("reasoning-trace"));
+    let annotated = DialogMessage {
+        extra,
+        ..DialogMessage::assistant("final answer", Vec::new(), 5)
+    };
+
+    let encoded = serde_json::to_value(&annotated).expect("serialize annotated assistant");
+    assert_eq!(encoded["content"], json!("final answer"));
+    assert_eq!(
+        encoded["extra"][THINKING_DISPLAY_KEY],
+        json!({"turn_id": "turn-1", "text": "weighing the alternatives"})
+    );
+    assert_eq!(encoded["extra"]["origin"], json!("reasoning-trace"));
+    assert_roundtrip(annotated);
+
+    let legacy: DialogMessage = serde_json::from_value(json!({
+        "role": "assistant",
+        "content": "older answer",
+        "timestamp_ms": 6
+    }))
+    .expect("legacy assistant message without metadata stays readable");
+    assert!(!legacy.extra.contains_key(THINKING_DISPLAY_KEY));
+    assert_roundtrip(legacy);
 }
 
 #[test]
@@ -454,11 +490,30 @@ fn all_event_payloads_roundtrip() {
         turn_id: turn_id.clone(),
         delta: "partial output".to_string(),
     });
+    assert_roundtrip(LlmThinkingChunkEvent {
+        session_id: session_id.clone(),
+        agent_id: agent_id.clone(),
+        turn_id: turn_id.clone(),
+        delta: "considering alternatives".to_string(),
+    });
+    let mut completed_extra = Map::new();
+    completed_extra.insert(
+        THINKING_DISPLAY_KEY.to_string(),
+        serde_json::to_value(ThinkingDisplay {
+            turn_id: turn_id.clone(),
+            text: "considered the alternatives".to_string(),
+        })
+        .expect("serialize thinking display"),
+    );
+    completed_extra.insert("trace_id".to_string(), json!("trace-1"));
     assert_roundtrip(LlmResponseCompletedEvent {
         session_id: session_id.clone(),
         agent_id: agent_id.clone(),
         turn_id: turn_id.clone(),
-        message: DialogMessage::assistant("final", Vec::new(), 99),
+        message: DialogMessage {
+            extra: completed_extra,
+            ..DialogMessage::assistant("final", Vec::new(), 99)
+        },
         finish_reason: FinishReason::Stop,
         usage,
     });

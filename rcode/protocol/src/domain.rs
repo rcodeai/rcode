@@ -157,6 +157,22 @@ impl DialogMessage {
     }
 }
 
+/// Reserved `DialogMessage.extra` key for persisted display-only thinking.
+///
+/// Spec: PROTO-API-01
+pub const THINKING_DISPLAY_KEY: &str = "thinking_display";
+
+/// Persisted display-only thinking attached to an assistant message.
+///
+/// Stored in `DialogMessage.extra` under `THINKING_DISPLAY_KEY`; `text` is nonempty.
+///
+/// Spec: PROTO-API-01
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThinkingDisplay {
+    pub turn_id: TurnId,
+    pub text: String,
+}
+
 /// Token accounting for a single LLM call or an aggregated turn.
 ///
 /// Spec: PROTO-API-01

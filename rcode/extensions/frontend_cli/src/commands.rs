@@ -13,6 +13,9 @@ pub(crate) enum Command {
     Switch(Option<String>),
     Model(Option<String>),
     Close(Option<String>),
+    /// TUI-only local thinking display preference (`CLI-API-06`).
+    #[cfg(feature = "tui")]
+    Thinking(Option<String>),
     Exit,
     Prompt(String),
     Empty,
@@ -30,27 +33,48 @@ pub(crate) struct CommandSpec {
     pub arg_kind: CommandArgKind,
 }
 
-macro_rules! define_help_text {
+macro_rules! define_help_entries {
     ($(($usage:literal, $summary:literal, $padding:literal)),+ $(,)?) => {
-        pub(crate) const HELP_TEXT: &str = concat!(
-            "commands:\n",
+        concat!(
             $("  ", $usage, $padding, $summary, "\n",)+
-            "other input is submitted to the focused session"
-        );
+        )
     };
 }
 
-define_help_text! {
-    ("/help", "show this help", "              "),
-    ("/config", "show the active frontend_cli configuration", "            "),
-    ("/model [spec|fallbacks|reset]", "show or update session model and fallbacks", "        "),
-    ("/new [title]", "create and focus a new session", "       "),
-    ("/sessions", "list known sessions", "          "),
-    ("/switch <id>", "focus another session", "       "),
-    ("/close [id]", "close the focused or given session", "        "),
-    ("/reload", "reload configuration from disk/environment", "            "),
-    ("/exit, /q", "exit the CLI", "          "),
-}
+#[cfg(not(feature = "tui"))]
+pub(crate) const HELP_TEXT: &str = concat!(
+    "commands:\n",
+    define_help_entries!(
+        ("/help", "show this help", "              "),
+        ("/config", "show the active frontend_cli configuration", "            "),
+        ("/model [spec|fallbacks|reset]", "show or update session model and fallbacks", "        "),
+        ("/new [title]", "create and focus a new session", "       "),
+        ("/sessions", "list known sessions", "          "),
+        ("/switch <id>", "focus another session", "       "),
+        ("/close [id]", "close the focused or given session", "        "),
+        ("/reload", "reload configuration from disk/environment", "            "),
+        ("/exit, /q", "exit the CLI", "          "),
+    ),
+    "other input is submitted to the focused session"
+);
+
+#[cfg(feature = "tui")]
+pub(crate) const HELP_TEXT: &str = concat!(
+    "commands:\n",
+    define_help_entries!(
+        ("/help", "show this help", "              "),
+        ("/config", "show the active frontend_cli configuration", "            "),
+        ("/model [spec|fallbacks|reset]", "show or update session model and fallbacks", "        "),
+        ("/new [title]", "create and focus a new session", "       "),
+        ("/sessions", "list known sessions", "          "),
+        ("/switch <id>", "focus another session", "       "),
+        ("/close [id]", "close the focused or given session", "        "),
+        ("/reload", "reload configuration from disk/environment", "            "),
+        ("/thinking [on|off]", "expand or collapse provider thinking", " "),
+        ("/exit, /q", "exit the CLI", "          "),
+    ),
+    "other input is submitted to the focused session"
+);
 
 #[cfg_attr(not(any(feature = "tui", test)), allow(dead_code))]
 pub(crate) const LOCAL_COMMAND_SPECS: &[CommandSpec] = &[
@@ -70,6 +94,15 @@ pub(crate) const LOCAL_COMMAND_SPECS: &[CommandSpec] = &[
         takes_argument: true,
         arg_kind: CommandArgKind::SessionId,
     },
+    #[cfg(feature = "tui")]
+    CommandSpec {
+        name: "/thinking",
+        aliases: &[],
+        usage: "/thinking [on|off]",
+        summary: "expand or collapse provider thinking",
+        takes_argument: true,
+        arg_kind: CommandArgKind::FreeText,
+    },
     CommandSpec {
         name: "/exit",
         aliases: &["/q"],
@@ -79,6 +112,15 @@ pub(crate) const LOCAL_COMMAND_SPECS: &[CommandSpec] = &[
         arg_kind: CommandArgKind::None,
     },
 ];
+
+/// Formats one local command entry in the shared registry help style.
+#[cfg(feature = "tui")]
+pub(crate) fn registry_help_entry(name: &str) -> Option<String> {
+    LOCAL_COMMAND_SPECS
+        .iter()
+        .find(|spec| spec.name == name)
+        .map(|spec| format!("  {} — {}", spec.usage, spec.summary))
+}
 
 /// Parses one input line without performing any I/O.
 pub(crate) fn parse(input: &str) -> Command {
@@ -106,6 +148,9 @@ pub(crate) fn parse(input: &str) -> Command {
         // Spec: CLI-API-06
         "/model" => Command::Model(argument),
         "/close" => Command::Close(argument),
+        // Spec: CLI-API-06
+        #[cfg(feature = "tui")]
+        "/thinking" => Command::Thinking(argument),
         "/exit" | "/q" => Command::Exit,
         other => Command::Unknown(other.to_string()),
     }
@@ -129,6 +174,21 @@ mod tests {
         assert_eq!(parse("  hello world  "), Command::Prompt("hello world".to_string()));
         assert_eq!(parse(""), Command::Empty);
         assert_eq!(parse("/nope"), Command::Unknown("/nope".to_string()));
+        #[cfg(feature = "tui")]
+        {
+            assert_eq!(parse("/thinking"), Command::Thinking(None));
+            assert_eq!(parse("/thinking on"), Command::Thinking(Some("on".to_string())));
+            assert_eq!(parse("/thinking off"), Command::Thinking(Some("off".to_string())));
+            assert!(HELP_TEXT.contains("/thinking [on|off]"));
+            assert!(LOCAL_COMMAND_SPECS
+                .iter()
+                .any(|spec| spec.name == "/thinking"));
+        }
+        #[cfg(not(feature = "tui"))]
+        assert_eq!(
+            parse("/thinking on"),
+            Command::Unknown("/thinking".to_string())
+        );
     }
 
     #[test]

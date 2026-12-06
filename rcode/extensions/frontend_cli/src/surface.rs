@@ -39,6 +39,8 @@ pub(crate) struct UiView<'a> {
     pub(crate) history: &'a [String],
     pub(crate) focused: Option<&'a SessionId>,
     #[cfg(feature = "tui")]
+    pub(crate) show_thinking: bool,
+    #[cfg(feature = "tui")]
     pub(crate) prompt_explicit: bool,
     #[cfg(feature = "tui")]
     pub(crate) status_items: &'a BTreeMap<String, String>,
@@ -75,6 +77,18 @@ pub(crate) trait Surface: Send {
         stream_chunk: bool,
     ) -> CoreResult<()> {
         self.write(kind, content, stream_chunk).await
+    }
+
+    /// Appends one provider-supplied thinking fragment to the TUI transcript.
+    ///
+    /// Thinking is displayed separately from answer output and never enters the generic
+    /// output hook, relay, or transcript bookkeeping (`CLI-API-07`, `CLI-ACC-16`).
+    #[cfg(feature = "tui")]
+    async fn write_thinking(
+        &mut self,
+        _event: &rcode_protocol::LlmThinkingChunkEvent,
+    ) -> CoreResult<()> {
+        Ok(())
     }
 
     /// Seeds a session's transcript with historical dialog messages if not already seeded.

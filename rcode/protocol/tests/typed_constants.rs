@@ -98,6 +98,11 @@ fn event_topics_match_ctr_evt_02() {
         DeliveryMode::Broadcast,
     );
     assert_topic(
+        &topics::LLM_THINKING_CHUNK,
+        "llm.thinking.chunk",
+        DeliveryMode::Broadcast,
+    );
+    assert_topic(
         &topics::LLM_RESPONSE_COMPLETED,
         "llm.response.completed",
         DeliveryMode::Broadcast,
@@ -150,6 +155,7 @@ fn event_topics_match_ctr_evt_02() {
         topics::AGENT_MAILBOX_MESSAGE.name(),
         topics::LLM_REQUEST_SENT.name(),
         topics::LLM_RESPONSE_CHUNK.name(),
+        topics::LLM_THINKING_CHUNK.name(),
         topics::LLM_RESPONSE_COMPLETED.name(),
         topics::LLM_ERROR.name(),
         topics::TOOL_BATCH_REQUESTED.name(),

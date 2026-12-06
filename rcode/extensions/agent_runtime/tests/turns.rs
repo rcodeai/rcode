@@ -12,22 +12,51 @@ use rcode_core::{
     BoxFuture, CoreError, CoreResult, HookOutcome, Scope, ScopeFilter, StateKey,
 };
 use rcode_protocol::{
-    hooks, keys, topics, AgentId, AgentMailboxMessage, LlmErrorHookPayload, LlmRequest,
-    LlmRequestHookPayload, LlmResponse, LlmResponseHookPayload, Role, SessionStore, ToolCallRequest,
-    ToolCallResult, TurnCompleteHookPayload, TurnCompletionStatus, TurnId, TurnInputHookPayload,
-    WorkspacePolicy,
+    hooks, keys, topics, AgentId, AgentMailboxMessage, DialogMessage, LlmErrorHookPayload,
+    LlmEventStream, LlmProvider, LlmRequest, LlmRequestHookPayload, LlmResponse,
+    LlmResponseHookPayload, LlmStreamEvent, Role, SessionStore, ThinkingDisplay,
+    ToolCallRequest, ToolCallResult, TurnCompleteHookPayload, TurnCompletionStatus, TurnId,
+    TurnInputHookPayload, WorkspacePolicy, THINKING_DISPLAY_KEY,
 };
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 const HOOK_LOG: StateKey<Arc<Mutex<Vec<String>>>> =
     StateKey::new("test.agent_runtime.hook_log");
+const HOOK_REQUESTS: StateKey<Arc<Mutex<Vec<LlmRequest>>>> =
+    StateKey::new("test.agent_runtime.hook_requests");
 
 fn push_hook_log(scope: &Scope, entry: &str) -> CoreResult<()> {
     if let Some(log) = scope.get_inherited(&HOOK_LOG)? {
         log.lock().unwrap().push(entry.to_string());
     }
     Ok(())
+}
+
+fn record_llm_request<'a>(
+    scope: &'a Scope,
+    payload: &'a mut LlmRequestHookPayload,
+) -> BoxFuture<'a, CoreResult<HookOutcome>> {
+    Box::pin(async move {
+        if let Some(requests) = scope.get_inherited(&HOOK_REQUESTS)? {
+            requests.lock().unwrap().push(payload.request.clone());
+        }
+        Ok(HookOutcome::Continue)
+    })
+}
+
+fn display_of(message: &DialogMessage) -> Option<ThinkingDisplay> {
+    message
+        .extra
+        .get(THINKING_DISPLAY_KEY)
+        .and_then(|value| serde_json::from_value(value.clone()).ok())
+}
+
+fn expected_display(turn: &str, text: &str) -> ThinkingDisplay {
+    ThinkingDisplay {
+        turn_id: TurnId::new(turn),
+        text: text.to_string(),
+    }
 }
 
 fn log_before_turn<'a>(
@@ -116,6 +145,99 @@ fn text_responder(input_prefix: &'static str) -> Respond {
             Box::pin(async move { Ok(common::text_response(&format!("{input_prefix}{input}"))) })
         },
     )
+}
+
+fn response_with_thinking(content: &str, thinking: &str) -> LlmResponse {
+    let mut response = common::text_response(content);
+    response.extra.insert(
+        "thinking".to_string(),
+        serde_json::Value::String(thinking.to_string()),
+    );
+    response
+}
+
+type StreamScript =
+    Arc<dyn Fn(usize) -> Vec<CoreResult<LlmStreamEvent>> + Send + Sync>;
+
+/// Provider that yields a per-call scripted stream so tests can place thinking deltas and
+/// failures exactly where the retry/fallback gates inspect them.
+struct ScriptedStreamProvider {
+    id: String,
+    script: StreamScript,
+    requests: Mutex<Vec<LlmRequest>>,
+    scopes: Mutex<Vec<Scope>>,
+}
+
+impl ScriptedStreamProvider {
+    fn new(id: &str, script: StreamScript) -> Arc<Self> {
+        Arc::new(Self {
+            id: id.to_string(),
+            script,
+            requests: Mutex::new(Vec::new()),
+            scopes: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn call_count(&self) -> usize {
+        self.requests.lock().unwrap().len()
+    }
+
+    fn request(&self, index: usize) -> LlmRequest {
+        self.requests.lock().unwrap()[index].clone()
+    }
+
+    fn scope(&self, index: usize) -> Scope {
+        self.scopes.lock().unwrap()[index].clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl LlmProvider for ScriptedStreamProvider {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    async fn complete(&self, _scope: &Scope, _request: &LlmRequest) -> CoreResult<LlmResponse> {
+        Err(CoreError::External {
+            extension: "thinking-tests".to_string(),
+            message: "scripted provider only streams".to_string(),
+        })
+    }
+
+    async fn stream(&self, scope: &Scope, request: &LlmRequest) -> CoreResult<LlmEventStream> {
+        let index = {
+            let mut requests = self.requests.lock().unwrap();
+            let index = requests.len();
+            requests.push(request.clone());
+            index
+        };
+        self.scopes.lock().unwrap().push(scope.clone());
+        let events = (self.script)(index);
+        Ok(Box::pin(futures_util::stream::iter(events)))
+    }
+}
+
+fn short_circuit_llm_with_thinking<'a>(
+    _scope: &'a Scope,
+    payload: &'a mut LlmRequestHookPayload,
+) -> BoxFuture<'a, CoreResult<HookOutcome>> {
+    Box::pin(async move {
+        payload.short_circuit_response = Some(response_with_thinking("cached-llm", "cached-thought"));
+        Ok(HookOutcome::ShortCircuit)
+    })
+}
+
+fn add_completed_thinking<'a>(
+    _scope: &'a Scope,
+    payload: &'a mut LlmResponseHookPayload,
+) -> BoxFuture<'a, CoreResult<HookOutcome>> {
+    Box::pin(async move {
+        payload.response.extra.insert(
+            "thinking".to_string(),
+            serde_json::Value::String("hook-added-thought".to_string()),
+        );
+        Ok(HookOutcome::Continue)
+    })
 }
 
 #[tokio::test]
@@ -247,13 +369,22 @@ async fn multi_iteration_tool_loop_preserves_batch_and_history_order() {
             > {
                 match index {
                     0 => Box::pin(async move {
-                        Ok(common::tool_response(
+                        let mut response = common::tool_response(
                             "working",
                             vec![
                                 common::tool_call("c1", "read_file", &[]),
                                 common::tool_call("c2", "write_file", &[]),
                             ],
-                        ))
+                        );
+                        response.extra.insert(
+                            "thinking".to_string(),
+                            serde_json::Value::String("planning-thought".to_string()),
+                        );
+                        response.message.extra.insert(
+                            "provider_trace".to_string(),
+                            serde_json::Value::String("keep".to_string()),
+                        );
+                        Ok(response)
                     }),
                     _ => Box::pin(async move { Ok(common::text_response("done")) }),
                 }
@@ -301,6 +432,16 @@ async fn multi_iteration_tool_loop_preserves_batch_and_history_order() {
             root.set_local(&keys::WORKSPACE_POLICY, policy_for_setup);
         })
         .await;
+        let hook_requests = Arc::new(Mutex::new(Vec::<LlmRequest>::new()));
+        harness
+            .root
+            .set_local(&HOOK_REQUESTS, Arc::clone(&hook_requests));
+        harness
+            .root
+            .hooks()
+            .register(&hooks::LLM_BEFORE_REQUEST, 0, record_llm_request)
+            .unwrap();
+        let mut response_events = harness.observe(&topics::LLM_RESPONSE_COMPLETED);
         let meta = harness.create_session().await;
         let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
         harness.submit(&meta.session_id, "loop", "do it").await;
@@ -349,10 +490,40 @@ async fn multi_iteration_tool_loop_preserves_batch_and_history_order() {
             ]
         );
         assert_eq!(messages[1].tool_calls.len(), 2);
+        let first_display = expected_display("loop", "planning-thought");
+        assert_eq!(
+            display_of(&messages[1]),
+            Some(first_display.clone()),
+            "completed thinking must persist across tool iterations"
+        );
+        assert_eq!(
+            messages[1].extra.get("provider_trace"),
+            Some(&serde_json::Value::String("keep".to_string()))
+        );
+        assert_eq!(display_of(&messages[4]), None);
+        assert!(
+            messages
+                .iter()
+                .all(|message| message.extra.get("thinking").is_none())
+        );
         assert_eq!(messages[2].tool_call_id.as_deref(), Some("c1"));
         assert_eq!(messages[2].content, "out:read_file");
         assert_eq!(messages[3].tool_call_id.as_deref(), Some("c2"));
         assert_eq!(messages[3].content, "out:write_file");
+
+        let first_response = response_events
+            .recv()
+            .await
+            .expect("first completed response event");
+        assert_eq!(
+            display_of(&first_response.payload.message),
+            Some(first_display)
+        );
+        let second_response = response_events
+            .recv()
+            .await
+            .expect("second completed response event");
+        assert_eq!(display_of(&second_response.payload.message), None);
 
         let requests = provider.requests();
         assert_eq!(requests.len(), 2);
@@ -364,6 +535,34 @@ async fn multi_iteration_tool_loop_preserves_batch_and_history_order() {
             .map(|message| message.tool_call_id.as_deref())
             .collect();
         assert_eq!(tools, vec![Some("c1"), Some("c2")]);
+        let carried_assistant = second_request
+            .messages
+            .iter()
+            .find(|message| message.role == Role::Assistant)
+            .expect("assistant tool call in the next request");
+        assert_eq!(carried_assistant.tool_calls.len(), 2);
+        assert_eq!(display_of(carried_assistant), None);
+        assert_eq!(
+            carried_assistant.extra.get("provider_trace"),
+            Some(&serde_json::Value::String("keep".to_string()))
+        );
+        assert!(second_request
+            .messages
+            .iter()
+            .all(|message| message.extra.get(THINKING_DISPLAY_KEY).is_none()));
+
+        let recorded = hook_requests.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 2);
+        assert!(recorded.iter().all(|request| request
+            .messages
+            .iter()
+            .all(|message| message.extra.get(THINKING_DISPLAY_KEY).is_none())));
+        let hooked_assistant = recorded[1]
+            .messages
+            .iter()
+            .find(|message| message.role == Role::Assistant)
+            .expect("hook-visible assistant tool call");
+        assert_eq!(hooked_assistant.tool_calls.len(), 2);
         harness.stop().await;
     })
     .await;
@@ -869,6 +1068,603 @@ async fn streamed_deltas_and_turn_events_are_ordered_and_scoped() {
                 "turn event escaped the session scope"
             );
         }
+        harness.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn thinking_only_stream_progress_blocks_retry_and_candidate_fallback() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "thinking-primary".to_string(),
+            default_model: "primary-model".to_string(),
+            fallback_models: vec!["fallback/fallback-model".to_string()],
+            max_retries: 1,
+            ..AgentRuntimeConfig::default()
+        };
+        let primary = ScriptedStreamProvider::new(
+            "thinking-primary",
+            Arc::new(|_index: usize| {
+                vec![
+                    Ok(LlmStreamEvent::ThinkingDelta("pondering".to_string())),
+                    Err(CoreError::External {
+                        extension: "thinking-tests".to_string(),
+                        message: "failed after thinking".to_string(),
+                    }),
+                ]
+            }),
+        );
+        let fallback = FakeProvider::new("fallback", text_responder("fallback:"));
+        let primary_for_setup: Arc<dyn LlmProvider> = primary.clone();
+        let fallback_for_setup = Arc::clone(&fallback);
+        let harness = Harness::start(&config, move |_root, providers, _tools| {
+            providers
+                .register(primary_for_setup)
+                .expect("register thinking primary");
+            providers
+                .register(as_provider(fallback_for_setup))
+                .expect("register fallback provider");
+        })
+        .await;
+        let mut created = harness.subscribe(&topics::SESSION_CREATED);
+        let mut thinking_events = harness.observe(&topics::LLM_THINKING_CHUNK);
+        let meta = harness.create_session().await;
+        let created_event = created.recv().await.expect("session created");
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        harness
+            .submit(&meta.session_id, "thinking-gate", "think")
+            .await;
+        let done = Harness::next_completion(&mut completed, &TurnId::new("thinking-gate")).await;
+        assert_eq!(done.status, TurnCompletionStatus::Failed);
+        assert!(
+            done.error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("failed after thinking"),
+            "unexpected error: {:?}",
+            done.error
+        );
+        assert_eq!(
+            primary.call_count(),
+            1,
+            "streamed thinking must close the retry gate"
+        );
+        assert_eq!(
+            fallback.call_count(),
+            0,
+            "streamed thinking must close the candidate fallback gate"
+        );
+
+        let event = thinking_events.recv().await.expect("thinking chunk event");
+        assert_eq!(event.payload.delta, "pondering");
+        assert_eq!(event.payload.session_id, meta.session_id);
+        assert_eq!(event.payload.turn_id, TurnId::new("thinking-gate"));
+        let turn_scope = primary.scope(0);
+        let agent = turn_scope
+            .get_inherited(&keys::AGENT_CONTEXT)
+            .unwrap()
+            .expect("agent context");
+        assert_eq!(event.payload.agent_id, agent.agent_id);
+        assert!(
+            event
+                .scope_lineage
+                .iter()
+                .any(|id| *id == created_event.payload.scope_id),
+            "thinking event escaped the session scope"
+        );
+        harness.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn completed_thinking_is_deduplicated_and_isolated_from_answers_and_next_requests() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "fake".to_string(),
+            default_model: "m".to_string(),
+            ..AgentRuntimeConfig::default()
+        };
+        let provider = ScriptedStreamProvider::new(
+            "fake",
+            Arc::new(|index: usize| match index {
+                0 => {
+                    let mut response = response_with_thinking("answer", "answer-thought");
+                    response.message.extra.insert(
+                        "provider_trace".to_string(),
+                        serde_json::Value::String("keep".to_string()),
+                    );
+                    vec![
+                        Ok(LlmStreamEvent::ThinkingDelta("answer-thought".to_string())),
+                        Ok(LlmStreamEvent::TextDelta("answer".to_string())),
+                        Ok(LlmStreamEvent::Completed(response)),
+                    ]
+                }
+                _ => vec![
+                    Ok(LlmStreamEvent::ThinkingDelta("second-thought".to_string())),
+                    Ok(LlmStreamEvent::TextDelta("follow".to_string())),
+                    Ok(LlmStreamEvent::Completed(common::text_response("follow"))),
+                ],
+            }),
+        );
+        let store = MemoryStore::new();
+        let provider_for_setup: Arc<dyn LlmProvider> = provider.clone();
+        let store_for_setup = Arc::clone(&store);
+        let harness = Harness::start(&config, move |root, providers, _tools| {
+            providers
+                .register(provider_for_setup)
+                .expect("register scripted provider");
+            root.register_service::<dyn SessionStore>(as_store(store_for_setup))
+                .expect("session store service");
+        })
+        .await;
+        let hook_requests = Arc::new(Mutex::new(Vec::<LlmRequest>::new()));
+        harness
+            .root
+            .set_local(&HOOK_REQUESTS, Arc::clone(&hook_requests));
+        harness
+            .root
+            .hooks()
+            .register(&hooks::LLM_BEFORE_REQUEST, 0, record_llm_request)
+            .unwrap();
+        let mut thinking_events = harness.observe(&topics::LLM_THINKING_CHUNK);
+        let mut response_chunks = harness.observe(&topics::LLM_RESPONSE_CHUNK);
+        let mut response_events = harness.observe(&topics::LLM_RESPONSE_COMPLETED);
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        let meta = harness.create_session().await;
+
+        harness.submit(&meta.session_id, "first", "hello").await;
+        let first = Harness::next_completion(&mut completed, &TurnId::new("first")).await;
+        assert_eq!(first.status, TurnCompletionStatus::Completed);
+        assert_eq!(first.final_content.as_deref(), Some("answer"));
+        let first_thinking = thinking_events.recv().await.expect("first thinking chunk");
+        assert_eq!(first_thinking.payload.delta, "answer-thought");
+        assert_eq!(first_thinking.payload.turn_id, TurnId::new("first"));
+        let first_response = response_events
+            .recv()
+            .await
+            .expect("first completed response event");
+        let first_display = expected_display("first", "answer-thought");
+        assert_eq!(
+            display_of(&first_response.payload.message),
+            Some(first_display.clone()),
+            "the completed event must carry the appended display metadata"
+        );
+
+        harness.submit(&meta.session_id, "second", "again").await;
+        let second = Harness::next_completion(&mut completed, &TurnId::new("second")).await;
+        assert_eq!(second.status, TurnCompletionStatus::Completed);
+        assert_eq!(second.final_content.as_deref(), Some("follow"));
+        let second_thinking = thinking_events.recv().await.expect("second thinking chunk");
+        assert_eq!(
+            second_thinking.payload.delta, "second-thought",
+            "completed extra thinking must not be republished after streamed thinking"
+        );
+        assert_eq!(second_thinking.payload.turn_id, TurnId::new("second"));
+        let second_response = response_events
+            .recv()
+            .await
+            .expect("second completed response event");
+        assert_eq!(
+            display_of(&second_response.payload.message),
+            None,
+            "streamed-only thinking must not persist display metadata"
+        );
+
+        let first_chunk = response_chunks.recv().await.expect("first answer chunk");
+        let second_chunk = response_chunks.recv().await.expect("second answer chunk");
+        assert_eq!(first_chunk.payload.delta, "answer");
+        assert_eq!(second_chunk.payload.delta, "follow");
+
+        let entries = store.session_messages(&meta.session_id);
+        let messages = &entries[0].1;
+        let contents: Vec<&str> = messages
+            .iter()
+            .map(|message| message.content.as_str())
+            .collect();
+        assert_eq!(contents, vec!["hello", "answer", "again", "follow"]);
+        assert_eq!(
+            display_of(&messages[1]),
+            Some(first_display),
+            "completed extra thinking must persist with the generating turn"
+        );
+        assert_eq!(
+            messages[1].extra.get("provider_trace"),
+            Some(&serde_json::Value::String("keep".to_string()))
+        );
+        assert_eq!(
+            display_of(&messages[3]),
+            None,
+            "a response without completed extra thinking must not gain a display key"
+        );
+        assert!(
+            messages
+                .iter()
+                .all(|message| message.extra.get("thinking").is_none()),
+            "raw thinking must never be persisted into dialog history"
+        );
+
+        let second_request = provider.request(1);
+        let request_contents: Vec<&str> = second_request
+            .messages
+            .iter()
+            .map(|message| message.content.as_str())
+            .collect();
+        assert_eq!(request_contents, vec!["hello", "answer", "again"]);
+        let carried_assistant = second_request
+            .messages
+            .iter()
+            .find(|message| message.content == "answer")
+            .expect("persisted assistant answer in the next request");
+        assert_eq!(
+            carried_assistant.extra.get("provider_trace"),
+            Some(&serde_json::Value::String("keep".to_string())),
+            "unrelated metadata must survive request preparation"
+        );
+        assert!(
+            second_request.messages.iter().all(|message| {
+                !message.content.contains("thought")
+                    && message.extra.get("thinking").is_none()
+                    && message.extra.get(THINKING_DISPLAY_KEY).is_none()
+            }),
+            "thinking must never enter a subsequent LLM request"
+        );
+
+        let recorded = hook_requests.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 2);
+        for request in &recorded {
+            assert!(
+                request
+                    .messages
+                    .iter()
+                    .all(|message| message.extra.get(THINKING_DISPLAY_KEY).is_none()),
+                "the before-request hook must never observe display metadata"
+            );
+        }
+        let hook_contents: Vec<&str> = recorded[1]
+            .messages
+            .iter()
+            .map(|message| message.content.as_str())
+            .collect();
+        assert_eq!(hook_contents, vec!["hello", "answer", "again"]);
+        harness.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn completed_thinking_is_forwarded_for_non_stream_and_short_circuited_responses() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "fake".to_string(),
+            default_model: "m".to_string(),
+            stream_responses: false,
+            ..AgentRuntimeConfig::default()
+        };
+        let responder: Respond = Arc::new(
+            |_scope: Scope, _request: LlmRequest, _index: usize| -> BoxFuture<
+                'static,
+                CoreResult<LlmResponse>,
+            > { common::respond_ok(common::text_response("done")) },
+        );
+        let provider = FakeProvider::new("fake", responder);
+        let store = MemoryStore::new();
+        let store_for_setup = Arc::clone(&store);
+        let harness = Harness::start(&config, |root, providers, _tools| {
+            providers.register(as_provider(Arc::clone(&provider))).unwrap();
+            root.register_service::<dyn SessionStore>(as_store(store_for_setup))
+                .unwrap();
+        })
+        .await;
+        harness
+            .root
+            .hooks()
+            .register(&hooks::LLM_AFTER_RESPONSE, 0, add_completed_thinking)
+            .unwrap();
+        let mut thinking_events = harness.observe(&topics::LLM_THINKING_CHUNK);
+        let mut response_events = harness.observe(&topics::LLM_RESPONSE_COMPLETED);
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        let meta = harness.create_session().await;
+        harness
+            .submit(&meta.session_id, "non-stream", "hi")
+            .await;
+        let done = Harness::next_completion(&mut completed, &TurnId::new("non-stream")).await;
+        assert_eq!(done.status, TurnCompletionStatus::Completed);
+        assert_eq!(done.final_content.as_deref(), Some("done"));
+        assert_eq!(provider.call_count(), 1);
+        let event = thinking_events
+            .recv()
+            .await
+            .expect("completed thinking event");
+        assert_eq!(event.payload.delta, "hook-added-thought");
+        assert_eq!(event.payload.turn_id, TurnId::new("non-stream"));
+        let display = expected_display("non-stream", "hook-added-thought");
+        let response_event = response_events
+            .recv()
+            .await
+            .expect("non-stream response event");
+        assert_eq!(
+            display_of(&response_event.payload.message),
+            Some(display.clone())
+        );
+        let entries = store.session_messages(&meta.session_id);
+        let assistant = entries[0]
+            .1
+            .iter()
+            .find(|message| message.role == Role::Assistant)
+            .expect("assistant history");
+        assert_eq!(display_of(assistant), Some(display));
+        assert!(assistant.extra.get("thinking").is_none());
+        harness.stop().await;
+    })
+    .await;
+
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "fake".to_string(),
+            default_model: "m".to_string(),
+            ..AgentRuntimeConfig::default()
+        };
+        let provider = FakeProvider::new("fake", text_responder("reply:"));
+        let store = MemoryStore::new();
+        let store_for_setup = Arc::clone(&store);
+        let harness = Harness::start(&config, |root, providers, _tools| {
+            providers.register(as_provider(Arc::clone(&provider))).unwrap();
+            root.register_service::<dyn SessionStore>(as_store(store_for_setup))
+                .unwrap();
+        })
+        .await;
+        harness
+            .root
+            .hooks()
+            .register(
+                &hooks::LLM_BEFORE_REQUEST,
+                0,
+                short_circuit_llm_with_thinking,
+            )
+            .unwrap();
+        let mut thinking_events = harness.observe(&topics::LLM_THINKING_CHUNK);
+        let mut response_events = harness.observe(&topics::LLM_RESPONSE_COMPLETED);
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        let meta = harness.create_session().await;
+        harness
+            .submit(&meta.session_id, "short-circuit", "hi")
+            .await;
+        let done =
+            Harness::next_completion(&mut completed, &TurnId::new("short-circuit")).await;
+        assert_eq!(done.status, TurnCompletionStatus::Completed);
+        assert_eq!(done.final_content.as_deref(), Some("cached-llm"));
+        assert_eq!(provider.call_count(), 0);
+        let event = thinking_events
+            .recv()
+            .await
+            .expect("short-circuit thinking event");
+        assert_eq!(event.payload.delta, "cached-thought");
+        assert_eq!(event.payload.turn_id, TurnId::new("short-circuit"));
+        let display = expected_display("short-circuit", "cached-thought");
+        let response_event = response_events
+            .recv()
+            .await
+            .expect("short-circuit response event");
+        assert_eq!(
+            display_of(&response_event.payload.message),
+            Some(display.clone())
+        );
+        let entries = store.session_messages(&meta.session_id);
+        let assistant = entries[0]
+            .1
+            .iter()
+            .find(|message| message.role == Role::Assistant)
+            .expect("assistant history");
+        assert_eq!(display_of(assistant), Some(display));
+        assert!(assistant.extra.get("thinking").is_none());
+        harness.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn only_valid_completed_thinking_persists_display_metadata() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "fake".to_string(),
+            default_model: "m".to_string(),
+            stream_responses: false,
+            ..AgentRuntimeConfig::default()
+        };
+        let responder: Respond = Arc::new(
+            |_scope: Scope, _request: LlmRequest, index: usize| -> BoxFuture<
+                'static,
+                CoreResult<LlmResponse>,
+            > {
+                let mut response = common::text_response(match index {
+                    0 => "empty",
+                    1 => "malformed",
+                    _ => "valid",
+                });
+                response.message.extra.insert(
+                    THINKING_DISPLAY_KEY.to_string(),
+                    serde_json::json!({ "turn_id": "stale", "text": "stale-thought" }),
+                );
+                match index {
+                    0 => {
+                        response.extra.insert(
+                            "thinking".to_string(),
+                            serde_json::Value::String(String::new()),
+                        );
+                    }
+                    1 => {
+                        response.extra.insert("thinking".to_string(), serde_json::json!(7));
+                    }
+                    _ => {
+                        response.extra.insert(
+                            "thinking".to_string(),
+                            serde_json::Value::String("kept-thought".to_string()),
+                        );
+                    }
+                }
+                Box::pin(async move { Ok(response) })
+            },
+        );
+        let provider = FakeProvider::new("fake", responder);
+        let store = MemoryStore::new();
+        let store_for_setup = Arc::clone(&store);
+        let harness = Harness::start(&config, |root, providers, _tools| {
+            providers.register(as_provider(Arc::clone(&provider))).unwrap();
+            root.register_service::<dyn SessionStore>(as_store(store_for_setup))
+                .unwrap();
+        })
+        .await;
+        let mut response_events = harness.observe(&topics::LLM_RESPONSE_COMPLETED);
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        let meta = harness.create_session().await;
+        for (turn, input) in [("empty", "first"), ("malformed", "second"), ("valid", "third")] {
+            harness.submit(&meta.session_id, turn, input).await;
+            let done = Harness::next_completion(&mut completed, &TurnId::new(turn)).await;
+            assert_eq!(done.status, TurnCompletionStatus::Completed);
+        }
+
+        let empty_event = response_events
+            .recv()
+            .await
+            .expect("empty-thinking response event");
+        assert_eq!(
+            display_of(&empty_event.payload.message),
+            None,
+            "empty completed thinking must not persist display metadata"
+        );
+        let malformed_event = response_events
+            .recv()
+            .await
+            .expect("malformed-thinking response event");
+        assert_eq!(
+            display_of(&malformed_event.payload.message),
+            None,
+            "non-string completed thinking must not persist display metadata"
+        );
+        let valid_event = response_events
+            .recv()
+            .await
+            .expect("valid-thinking response event");
+        let valid_display = expected_display("valid", "kept-thought");
+        assert_eq!(
+            display_of(&valid_event.payload.message),
+            Some(valid_display.clone()),
+            "valid completed thinking must replace any stale reserved key"
+        );
+
+        let entries = store.session_messages(&meta.session_id);
+        let messages = &entries[0].1;
+        let contents: Vec<&str> = messages
+            .iter()
+            .map(|message| message.content.as_str())
+            .collect();
+        assert_eq!(
+            contents,
+            vec!["first", "empty", "second", "malformed", "third", "valid"]
+        );
+        assert_eq!(display_of(&messages[1]), None);
+        assert_eq!(display_of(&messages[3]), None);
+        assert_eq!(display_of(&messages[5]), Some(valid_display));
+        assert!(messages.iter().all(|message| message.extra.get("thinking").is_none()));
+        harness.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn stored_display_metadata_is_filtered_from_request_copies_without_mutating_history() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "fake".to_string(),
+            default_model: "m".to_string(),
+            ..AgentRuntimeConfig::default()
+        };
+        let provider = FakeProvider::new("fake", text_responder("reply:"));
+        let store = MemoryStore::new();
+        let store_for_setup = Arc::clone(&store);
+        let harness = Harness::start(&config, |root, providers, _tools| {
+            providers.register(as_provider(Arc::clone(&provider))).unwrap();
+            root.register_service::<dyn SessionStore>(as_store(store_for_setup))
+                .unwrap();
+        })
+        .await;
+        let hook_requests = Arc::new(Mutex::new(Vec::<LlmRequest>::new()));
+        harness
+            .root
+            .set_local(&HOOK_REQUESTS, Arc::clone(&hook_requests));
+        harness
+            .root
+            .hooks()
+            .register(&hooks::LLM_BEFORE_REQUEST, 0, record_llm_request)
+            .unwrap();
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        let meta = harness.create_session().await;
+        let agent_id = AgentId::new(format!("{}.agent-0", meta.session_id.0));
+        let display = serde_json::json!({ "broken": true });
+        let mut seeded = DialogMessage::assistant("seeded", Vec::new(), 1);
+        seeded
+            .extra
+            .insert(THINKING_DISPLAY_KEY.to_string(), display.clone());
+        seeded.extra.insert(
+            "keep_meta".to_string(),
+            serde_json::Value::String("kept".to_string()),
+        );
+        let lease = store
+            .lease_session(&meta.session_id)
+            .await
+            .expect("seed lease");
+        lease
+            .append_message(&agent_id, seeded)
+            .await
+            .expect("seed message");
+        lease.release().await.expect("release seed lease");
+
+        harness.submit(&meta.session_id, "clean", "hi").await;
+        let done = Harness::next_completion(&mut completed, &TurnId::new("clean")).await;
+        assert_eq!(done.status, TurnCompletionStatus::Completed);
+        assert_eq!(done.final_content.as_deref(), Some("reply:hi"));
+
+        let request = provider.request(0);
+        let seen = request
+            .messages
+            .iter()
+            .find(|message| message.content == "seeded")
+            .expect("seeded message visible to the provider");
+        assert!(seen.extra.get(THINKING_DISPLAY_KEY).is_none());
+        assert_eq!(
+            seen.extra.get("keep_meta"),
+            Some(&serde_json::Value::String("kept".to_string()))
+        );
+
+        let recorded = hook_requests.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 1);
+        let hooked = recorded[0]
+            .messages
+            .iter()
+            .find(|message| message.content == "seeded")
+            .expect("seeded message visible to the hook");
+        assert!(hooked.extra.get(THINKING_DISPLAY_KEY).is_none());
+        assert_eq!(
+            hooked.extra.get("keep_meta"),
+            Some(&serde_json::Value::String("kept".to_string()))
+        );
+
+        let stored = store.messages(&meta.session_id, &agent_id);
+        let stored_seeded = stored
+            .iter()
+            .find(|message| message.content == "seeded")
+            .expect("persisted seed message");
+        assert_eq!(
+            stored_seeded.extra.get(THINKING_DISPLAY_KEY),
+            Some(&display),
+            "stored history must keep its display metadata untouched"
+        );
+        assert_eq!(
+            stored_seeded.extra.get("keep_meta"),
+            Some(&serde_json::Value::String("kept".to_string()))
+        );
         harness.stop().await;
     })
     .await;

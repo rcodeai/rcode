@@ -86,6 +86,8 @@ pub struct CliConfig {
     pub show_subagent_tree: bool,
     /// Renders tool start/completion notices and raw tool output chunks.
     pub show_tool_output: bool,
+    /// Expands retained provider thinking in TUI mode (`CLI-API-07`).
+    pub show_thinking: bool,
     /// Status-bar templates resolved by the TUI (`CLI-API-07`).
     pub status_bar: Vec<String>,
     /// Named or hexadecimal divider color (`CLI-API-07`).
@@ -104,6 +106,7 @@ impl Default for CliConfig {
             enable_mouse_scroll: false,
             show_subagent_tree: true,
             show_tool_output: true,
+            show_thinking: false,
             status_bar: vec![
                 "{turn_status}".to_string(),
                 "{background_busy}".to_string(),

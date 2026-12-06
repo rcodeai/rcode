@@ -225,8 +225,9 @@ Canonical `EventTopic<T>` constants and payload DTOs live in `rcode-protocol` (`
 | `agent.subagent.completed` | `Reliable` | `SubagentCompletedEvent` | `rcode-agent-runtime` | Subagent finished with final output, status, and token summary |
 | `agent.mailbox.message` | `Reliable` | `AgentMailboxMessage` | `rcode-agent-runtime`, user extensions | Scoped asynchronous coordination message between parent/child or sibling agents |
 | `llm.request.sent` | `Broadcast` | `LlmRequestSentEvent` | `rcode-agent-runtime` | Request dispatched to a resolved `LlmProvider` |
-| `llm.response.chunk` | `Broadcast` | `LlmResponseChunkEvent` | `rcode-agent-runtime` | Incremental streamed text/reasoning delta from provider |
-| `llm.response.completed` | `Broadcast` | `LlmResponseCompletedEvent` | `rcode-agent-runtime` | Single LLM call assembled (message, finish reason, usage, tool calls) |
+| `llm.response.chunk` | `Broadcast` | `LlmResponseChunkEvent` | `rcode-agent-runtime` | Incremental streamed answer text from the provider |
+| `llm.thinking.chunk` | `Broadcast` | `LlmThinkingChunkEvent` | `rcode-agent-runtime` | Live, explicitly identified readable thinking for one agent turn; separate from answer text (`PROTO-API-03`) |
+| `llm.response.completed` | `Broadcast` | `LlmResponseCompletedEvent` | `rcode-agent-runtime` | Single LLM call assembled (message, finish reason, usage, tool calls); the message may include persisted display-only thinking (`PROTO-API-01/03`) |
 | `llm.error` | `Broadcast` | `LlmErrorEvent` | `rcode-agent-runtime` | LLM request or stream error / cancellation |
 | `tool.batch.requested` | `Broadcast` | `ToolBatchRequestedEvent` | `rcode-tool-runtime` | Observational notice that a batch of 1..N tool calls began executing |
 | `tool.call.started` | `Broadcast` | `ToolCallStartedEvent` | `rcode-tool-runtime` | Individual tool invocation started (observation only) |

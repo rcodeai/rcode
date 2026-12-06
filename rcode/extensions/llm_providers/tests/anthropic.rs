@@ -403,6 +403,178 @@ async fn streams_text_then_completed_with_tool_use_and_usage() {
 }
 
 #[tokio::test]
+async fn complete_decodes_thinking_blocks_without_answer_or_signature_leakage() {
+    let server = MockServer::start(vec![
+        Reply::json(json!({
+            "id": "msg-thinking",
+            "model": "claude-test",
+            "content": [
+                {"type": "thinking", "thinking": "plan", "signature": "sig-1"},
+                {"type": "text", "text": "answer"},
+                {"type": "thinking", "thinking": "", "signature": "sig-empty"},
+                {"type": "redacted_thinking", "data": "opaque-secret"},
+                {"type": "thinking", "thinking": " more", "signature": "sig-2"},
+            ],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 4, "output_tokens": 5},
+        })),
+        Reply::json(json!({
+            "content": [{"type": "text", "text": "plain"}],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 1, "output_tokens": 1},
+        })),
+        Reply::json(json!({
+            "content": [{"type": "redacted_thinking", "data": "opaque-secret"}],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 1, "output_tokens": 1},
+        })),
+    ])
+    .await;
+    let env = env();
+    let provider = provider(&server, &env);
+    let scope = Scope::new_root(ConfigDocument::new());
+
+    let response = provider
+        .complete(&scope, &request(0))
+        .await
+        .expect("complete with thinking blocks");
+    assert_eq!(response.message.content, "answer");
+    assert_eq!(response.extra["thinking"], json!("plan more"));
+    assert_eq!(response.usage.input_tokens, 4);
+    assert_eq!(response.usage.output_tokens, 5);
+    assert!(!response.message.content.contains("sig-1"));
+    assert!(!response.message.content.contains("opaque-secret"));
+
+    let response = provider
+        .complete(&scope, &request(0))
+        .await
+        .expect("complete without thinking blocks");
+    assert_eq!(response.message.content, "plain");
+    assert!(response.extra.get("thinking").is_none());
+
+    let response = provider
+        .complete(&scope, &request(0))
+        .await
+        .expect("complete with only redacted thinking");
+    assert_eq!(response.message.content, "");
+    assert!(response.extra.get("thinking").is_none());
+    assert_eq!(server.request_count(), 3);
+}
+
+#[tokio::test]
+async fn streams_initial_thinking_text_and_thinking_deltas_in_order() {
+    let frames = vec![
+        frame(
+            "message_start",
+            json!({
+                "type": "message_start",
+                "message": {
+                    "id": "msg-stream-thinking",
+                    "model": "claude-test",
+                    "usage": {"input_tokens": 7, "output_tokens": 1},
+                },
+            }),
+        ),
+        frame(
+            "content_block_start",
+            json!({
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": {
+                    "type": "thinking",
+                    "thinking": "plan",
+                    "signature": "sig-1",
+                },
+            }),
+        ),
+        frame(
+            "content_block_delta",
+            json!({
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "thinking_delta", "thinking": " more"},
+            }),
+        ),
+        frame(
+            "content_block_delta",
+            json!({
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "signature_delta", "signature": "sig-2"},
+            }),
+        ),
+        frame(
+            "content_block_start",
+            json!({
+                "type": "content_block_start",
+                "index": 1,
+                "content_block": {"type": "redacted_thinking", "data": "opaque-secret"},
+            }),
+        ),
+        frame(
+            "content_block_start",
+            json!({
+                "type": "content_block_start",
+                "index": 2,
+                "content_block": {"type": "text", "text": ""},
+            }),
+        ),
+        frame(
+            "content_block_delta",
+            json!({
+                "type": "content_block_delta",
+                "index": 2,
+                "delta": {"type": "text_delta", "text": "Ans"},
+            }),
+        ),
+        frame(
+            "content_block_delta",
+            json!({
+                "type": "content_block_delta",
+                "index": 2,
+                "delta": {"type": "text_delta", "text": "wer"},
+            }),
+        ),
+        frame(
+            "message_delta",
+            json!({
+                "type": "message_delta",
+                "delta": {"stop_reason": "end_turn"},
+                "usage": {"output_tokens": 5},
+            }),
+        ),
+        frame("message_stop", json!({"type": "message_stop"})),
+    ];
+    let server = MockServer::start(vec![Reply::sse(frames)]).await;
+    let env = env();
+    let provider = provider(&server, &env);
+    let scope = Scope::new_root(ConfigDocument::new());
+
+    let mut stream = provider
+        .stream(&scope, &request(0))
+        .await
+        .expect("start Anthropic stream");
+    let mut events = Vec::new();
+    while let Some(event) = stream.next().await {
+        events.push(event.expect("stream event"));
+    }
+    assert_eq!(events.len(), 5);
+    assert_eq!(events[0], LlmStreamEvent::ThinkingDelta("plan".to_string()));
+    assert_eq!(events[1], LlmStreamEvent::ThinkingDelta(" more".to_string()));
+    assert_eq!(events[2], LlmStreamEvent::TextDelta("Ans".to_string()));
+    assert_eq!(events[3], LlmStreamEvent::TextDelta("wer".to_string()));
+    let LlmStreamEvent::Completed(response) = &events[4] else {
+        panic!("expected terminal Completed event, got {:?}", events[4]);
+    };
+    assert_eq!(response.message.content, "Answer");
+    assert_eq!(response.extra["thinking"], json!("plan more"));
+    assert_eq!(response.extra["id"], json!("msg-stream-thinking"));
+    assert_eq!(response.usage.input_tokens, 7);
+    assert_eq!(response.usage.output_tokens, 5);
+    assert_eq!(server.request_count(), 1);
+}
+
+#[tokio::test]
 async fn complete_parses_text_and_tool_use_blocks() {
     let server = MockServer::start(vec![Reply::json(json!({
         "id": "msg_2",

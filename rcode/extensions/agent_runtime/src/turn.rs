@@ -20,10 +20,10 @@ use rcode_protocol::{
     AgentContextState, DialogMessage, FinishReason, LlmErrorEvent, LlmErrorHookPayload,
     LlmProvider, LlmRequest, LlmRequestHookPayload, LlmRequestSentEvent, LlmResponse,
     LlmResponseChunkEvent, LlmResponseCompletedEvent, LlmResponseHookPayload, LlmStreamEvent,
-    ModelSpec, ProviderRegistry, SessionLease, SessionModelConfig, TokenUsage, ToolCallRequest,
-    ToolCallResult, ToolDefinition, ToolExecutor, ToolRegistry, TurnCompleteHookPayload,
-    TurnCompletionStatus, TurnId, TurnInputHookPayload, TurnStartedEvent, TurnState,
-    TurnSubmittedEvent,
+    LlmThinkingChunkEvent, ModelSpec, ProviderRegistry, SessionLease, SessionModelConfig,
+    ThinkingDisplay, TokenUsage, ToolCallRequest, ToolCallResult, ToolDefinition, ToolExecutor,
+    ToolRegistry, TurnCompleteHookPayload, TurnCompletionStatus, TurnId, TurnInputHookPayload,
+    TurnStartedEvent, TurnState, TurnSubmittedEvent, THINKING_DISPLAY_KEY,
 };
 use std::sync::Arc;
 use std::time::Duration;
@@ -70,8 +70,14 @@ enum LlmFailure {
     Cancelled,
     Error {
         error: CoreError,
-        emitted_delta: bool,
+        emitted_progress: bool,
     },
+}
+
+/// One successful provider attempt plus whether that attempt already streamed thinking.
+struct LlmSuccess {
+    response: LlmResponse,
+    thinking_streamed: bool,
 }
 
 enum ToolFailure {
@@ -452,10 +458,14 @@ impl RuntimeCore {
             }
 
 
-            let messages = match lease.load_messages(&agent.agent_id).await {
+            let mut messages = match lease.load_messages(&agent.agent_id).await {
                 Ok(messages) => messages,
                 Err(error) => return TurnOutcome::failed(error),
             };
+            // Persisted display-only thinking stays in history but never reaches hooks or providers.
+            for message in &mut messages {
+                message.extra.remove(THINKING_DISPLAY_KEY);
+            }
             let tools: Vec<ToolDefinition> = match turn_scope.service::<ToolRegistry>() {
                 Some(registry) => registry.definitions(agent.allowed_tools.as_deref()),
                 None => Vec::new(),
@@ -465,6 +475,7 @@ impl RuntimeCore {
             let mut fallback_messages = None;
             let mut fallback_tools = None;
             let mut response = None;
+            let mut thinking_streamed = false;
             for (candidate_index, candidate) in candidates.iter().enumerate() {
                 if let Err(error) = turn_scope.update_local(&keys::TURN_STATE, |state| {
                     state.iteration = iteration;
@@ -596,8 +607,12 @@ impl RuntimeCore {
                     )
                     .await
                 {
-                    Ok(llm_response) => {
+                    Ok(LlmSuccess {
+                        response: llm_response,
+                        thinking_streamed: llm_thinking_streamed,
+                    }) => {
                         response = Some(llm_response);
+                        thinking_streamed = llm_thinking_streamed;
                         break;
                     }
                     Err(LlmFailure::Cancelled) => {
@@ -615,14 +630,14 @@ impl RuntimeCore {
                     }
                     Err(LlmFailure::Error {
                         error,
-                        emitted_delta,
+                        emitted_progress,
                     }) => {
-                        if !emitted_delta && candidate_index + 1 < candidates.len() {
+                        if !emitted_progress && candidate_index + 1 < candidates.len() {
                             tracing::warn!(
                                 provider = %request.provider,
                                 model = %request.model,
                                 %error,
-                                "LLM candidate failed before emitting a text delta; trying the next candidate"
+                                "LLM candidate failed before emitting stream output; trying the next candidate"
                             );
                             continue;
                         }
@@ -659,6 +674,29 @@ impl RuntimeCore {
                 return TurnOutcome::failed(error);
             }
             let response = response_payload.response;
+            // Completed thinking contributes only when it is a valid nonempty string (`AGT-API-04`).
+            let completed_thinking = response
+                .extra
+                .get("thinking")
+                .and_then(|value| value.as_str())
+                .filter(|thinking| !thinking.is_empty())
+                .map(str::to_string);
+            // Completed thinking is a fallback for attempts that never streamed it (`AGT-API-04`).
+            if !thinking_streamed {
+                if let Some(thinking) = completed_thinking.as_deref() {
+                    self.publish_logged(
+                        turn_scope,
+                        &topics::LLM_THINKING_CHUNK,
+                        LlmThinkingChunkEvent {
+                            session_id: session.session_id.clone(),
+                            agent_id: agent.agent_id.clone(),
+                            turn_id: turn_id.clone(),
+                            delta: thinking.to_string(),
+                        },
+                    )
+                    .await;
+                }
+            }
             total_usage.input_tokens = total_usage
                 .input_tokens
                 .saturating_add(response.usage.input_tokens);
@@ -666,7 +704,24 @@ impl RuntimeCore {
                 .output_tokens
                 .saturating_add(response.usage.output_tokens);
 
-            let assistant = response.message.clone();
+            let mut assistant = response.message;
+            // Only this turn's completed thinking may persist; provider-supplied keys never survive.
+            assistant.extra.remove(THINKING_DISPLAY_KEY);
+            if let Some(thinking) = completed_thinking {
+                if let Ok(display) = serde_json::to_value(ThinkingDisplay {
+                    turn_id: turn_id.clone(),
+                    text: thinking,
+                }) {
+                    assistant.extra.insert(THINKING_DISPLAY_KEY.to_string(), display);
+                }
+            }
+            let content = assistant.content.clone();
+            let has_tool_calls = !assistant.tool_calls.is_empty();
+            let tool_calls = if has_tool_calls {
+                assistant.tool_calls.clone()
+            } else {
+                Vec::new()
+            };
             if let Err(error) = lease
                 .append_message(&agent.agent_id, assistant.clone())
                 .await
@@ -680,21 +735,21 @@ impl RuntimeCore {
                     session_id: session.session_id.clone(),
                     agent_id: agent.agent_id.clone(),
                     turn_id: turn_id.clone(),
-                    message: assistant.clone(),
+                    message: assistant,
                     finish_reason: response.finish_reason,
                     usage: response.usage,
                 },
             )
             .await;
 
-            last_content = Some(assistant.content.clone());
-            if assistant.tool_calls.is_empty() {
-                return TurnOutcome::completed(assistant.content, total_usage);
+            if !has_tool_calls {
+                return TurnOutcome::completed(content, total_usage);
             }
+            last_content = Some(content);
 
             let batch_id = format!("{}:batch-{}", turn_id.0, iteration);
             match self
-                .invoke_tools(turn_scope, batch_id, &assistant.tool_calls, config)
+                .invoke_tools(turn_scope, batch_id, &tool_calls, config)
                 .await
             {
                 Ok(results) => {
@@ -707,7 +762,7 @@ impl RuntimeCore {
                 }
                 Err(ToolFailure::Cancelled) => return TurnOutcome::cancelled(total_usage),
                 Err(ToolFailure::Error(error)) => {
-                    let results = error_results(&assistant.tool_calls, &error);
+                    let results = error_results(&tool_calls, &error);
                     if let Err(error) = self
                         .append_tool_results(lease, agent, &results)
                         .await
@@ -763,10 +818,10 @@ impl RuntimeCore {
         provider: &Arc<dyn LlmProvider>,
         request: &LlmRequest,
         config: &AgentRuntimeConfig,
-    ) -> Result<LlmResponse, LlmFailure> {
+    ) -> Result<LlmSuccess, LlmFailure> {
         let timeout_ms = config.request_timeout_ms;
         let mut attempt = 0u32;
-        let mut emitted_delta = false;
+        let mut emitted_progress = false;
         loop {
             if turn_scope.cancellation().is_cancelled() {
                 return Err(LlmFailure::Cancelled);
@@ -792,32 +847,37 @@ impl RuntimeCore {
                         Duration::from_millis(timeout_ms),
                         provider.complete(turn_scope, request),
                     ) => match result {
-                        Ok(response) => response.map_err(|error| LlmFailure::Error {
-                            error,
-                            emitted_delta: false,
-                        }),
+                        Ok(response) => response
+                            .map(|response| LlmSuccess {
+                                response,
+                                thinking_streamed: false,
+                            })
+                            .map_err(|error| LlmFailure::Error {
+                                error,
+                                emitted_progress: false,
+                            }),
                         Err(_) => Err(LlmFailure::Error {
                             error: CoreError::Timeout {
                                 operation: "llm.complete".to_string(),
                                 timeout_ms,
                             },
-                            emitted_delta: false,
+                            emitted_progress: false,
                         }),
                     },
                 }
             };
             match result {
-                Ok(response) => return Ok(response),
+                Ok(success) => return Ok(success),
                 Err(LlmFailure::Cancelled) => return Err(LlmFailure::Cancelled),
                 Err(LlmFailure::Error {
                     error,
-                    emitted_delta: attempt_emitted_delta,
+                    emitted_progress: attempt_emitted_progress,
                 }) => {
-                    emitted_delta |= attempt_emitted_delta;
-                    if emitted_delta || attempt >= config.max_retries {
+                    emitted_progress |= attempt_emitted_progress;
+                    if emitted_progress || attempt >= config.max_retries {
                         return Err(LlmFailure::Error {
                             error,
-                            emitted_delta,
+                            emitted_progress,
                         });
                     }
                     attempt += 1;
@@ -837,7 +897,7 @@ impl RuntimeCore {
         provider: &Arc<dyn LlmProvider>,
         request: &LlmRequest,
         timeout_ms: u64,
-    ) -> Result<LlmResponse, LlmFailure> {
+    ) -> Result<LlmSuccess, LlmFailure> {
         let stream = tokio::select! {
             biased;
             _ = turn_scope.cancellation().cancelled() => {
@@ -850,7 +910,7 @@ impl RuntimeCore {
                 Ok(Ok(stream)) => stream,
                 Ok(Err(error)) => return Err(LlmFailure::Error {
                     error,
-                    emitted_delta: false,
+                    emitted_progress: false,
                 }),
                 Err(_) => {
                     return Err(LlmFailure::Error {
@@ -858,13 +918,14 @@ impl RuntimeCore {
                             operation: "llm.stream".to_string(),
                             timeout_ms,
                         },
-                        emitted_delta: false,
+                        emitted_progress: false,
                     });
                 }
             },
         };
         let mut stream = stream;
-        let mut emitted_delta = false;
+        let mut emitted_progress = false;
+        let mut thinking_streamed = false;
 
         let collect = async {
             while let Some(item) = stream.next().await {
@@ -874,7 +935,7 @@ impl RuntimeCore {
                 };
                 match event {
                     LlmStreamEvent::TextDelta(delta) => {
-                        emitted_delta = true;
+                        emitted_progress = true;
                         self.publish_logged(
                             turn_scope,
                             &topics::LLM_RESPONSE_CHUNK,
@@ -886,6 +947,23 @@ impl RuntimeCore {
                             },
                         )
                         .await;
+                    }
+                    LlmStreamEvent::ThinkingDelta(delta) => {
+                        if !delta.is_empty() {
+                            emitted_progress = true;
+                            thinking_streamed = true;
+                            self.publish_logged(
+                                turn_scope,
+                                &topics::LLM_THINKING_CHUNK,
+                                LlmThinkingChunkEvent {
+                                    session_id: session.session_id.clone(),
+                                    agent_id: agent.agent_id.clone(),
+                                    turn_id: turn_id.clone(),
+                                    delta,
+                                },
+                            )
+                            .await;
+                        }
                     }
                     LlmStreamEvent::Completed(response) => {
                         return Ok::<Option<LlmResponse>, CoreError>(Some(response));
@@ -907,7 +985,7 @@ impl RuntimeCore {
             Ok(Err(error)) => {
                 return Err(LlmFailure::Error {
                     error,
-                    emitted_delta,
+                    emitted_progress,
                 });
             }
             Err(_) => {
@@ -916,19 +994,22 @@ impl RuntimeCore {
                         operation: "llm.stream".to_string(),
                         timeout_ms,
                     },
-                    emitted_delta,
+                    emitted_progress,
                 });
             }
         };
 
         match collected {
-            Some(response) => Ok(response),
+            Some(response) => Ok(LlmSuccess {
+                response,
+                thinking_streamed,
+            }),
             None => Err(LlmFailure::Error {
                 error: CoreError::External {
                     extension: "rcode-agent-runtime".to_string(),
                     message: "LLM stream ended without a completed response".to_string(),
                 },
-                emitted_delta,
+                emitted_progress,
             }),
         }
     }

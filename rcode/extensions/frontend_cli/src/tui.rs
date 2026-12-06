@@ -25,8 +25,11 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use ratatui::{Frame, Terminal};
 use rcode_core::{CoreError, CoreResult};
-use rcode_protocol::{CompletionSession, SessionId};
-use std::collections::{BTreeMap, HashMap};
+use rcode_protocol::{
+    CompletionSession, LlmThinkingChunkEvent, SessionId, ThinkingDisplay, TurnId,
+    THINKING_DISPLAY_KEY,
+};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::IsTerminal;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -274,6 +277,15 @@ fn wrap_str_words(text: &str, max_width: usize) -> Vec<&str> {
     lines
 }
 
+fn thinking_hint_line() -> Line<'static> {
+    Line::from(Span::styled(
+        "thinking",
+        Style::default()
+            .fg(Color::DarkGray)
+            .add_modifier(Modifier::DIM),
+    ))
+}
+
 /// Whether both process stdin and stdout are attached to an interactive terminal.
 pub(crate) fn terminal_available() -> bool {
     std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
@@ -285,12 +297,15 @@ enum LineKind {
     Code,
     Notice,
     Error,
+    Thinking,
 }
 
 struct TuiLine {
     text: String,
     kind: LineKind,
     prompt: Option<Arc<StyledText>>,
+    /// Turn whose retained thinking produced this line (`CLI-API-07`).
+    turn: Option<Arc<TurnId>>,
 }
 
 impl TuiLine {
@@ -299,6 +314,7 @@ impl TuiLine {
             LineKind::Code if highlight => Style::default().fg(Color::Cyan),
             LineKind::Notice => Style::default().fg(Color::Yellow),
             LineKind::Error => Style::default().fg(Color::Red),
+            LineKind::Thinking => Style::default().fg(Color::DarkGray),
             LineKind::Text | LineKind::Code => Style::default(),
         };
         let Some(prompt) = self.prompt.as_ref() else {
@@ -338,10 +354,25 @@ impl TuiLine {
     }
 }
 
+/// Continuation state of a session's retained thinking transcript (`CLI-API-07`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum ThinkingState {
+    /// Other output or a block boundary ended the previous thinking run, so a
+    /// chunk-leading newline marks a run boundary instead of a blank line.
+    #[default]
+    Interrupted,
+    /// The last thinking chunk ended with a newline; a leading newline in the next
+    /// chunk is a genuine blank line.
+    Closed,
+    /// The last thinking chunk left an unterminated line that a continuation appends to.
+    Open,
+}
+
 #[derive(Default)]
 struct SessionTranscript {
     lines: Vec<TuiLine>,
     stream_open: bool,
+    thinking: ThinkingState,
     in_code_block: bool,
     scroll: u16,
     history_seeded: bool,
@@ -367,7 +398,75 @@ fn push_transcript_line(
         text: text.to_string(),
         kind,
         prompt: None,
+        turn: None,
     });
+}
+
+/// Appends retained provider thinking without disturbing answer stream or code-fence state
+/// (`CLI-API-07`). Chunk partition must not change the expanded logical lines.
+fn push_thinking_transcript(
+    lines: &mut Vec<TuiLine>,
+    thinking: &mut ThinkingState,
+    turn_id: &TurnId,
+    content: &str,
+) {
+    if content.is_empty() {
+        return;
+    }
+    let turn = Arc::new(turn_id.clone());
+    let mut segments = content.split('\n').peekable();
+    let mut first = true;
+    let mut append_to_open = *thinking == ThinkingState::Open
+        && lines.last().is_some_and(|line| {
+            line.kind == LineKind::Thinking && line.turn.as_deref() == Some(turn_id)
+        });
+    while let Some(segment) = segments.next() {
+        if segment.is_empty() && segments.peek().is_none() {
+            break;
+        }
+        if first {
+            if segment.is_empty() {
+                match *thinking {
+                    ThinkingState::Interrupted => {
+                        // The run boundary newline is not a blank thinking line.
+                        first = false;
+                        continue;
+                    }
+                    ThinkingState::Open => {
+                        // This newline closes the open line without adding a blank row.
+                        append_to_open = false;
+                        first = false;
+                        continue;
+                    }
+                    ThinkingState::Closed => {
+                        // The previous chunk's terminal newline ended a line, so this
+                        // leading newline is a genuine blank line.
+                    }
+                }
+            } else if append_to_open {
+                if let Some(last) = lines.last_mut() {
+                    last.text.push_str(segment);
+                    append_to_open = false;
+                    first = false;
+                    continue;
+                }
+            }
+        }
+        lines.push(TuiLine {
+            text: segment.to_string(),
+            kind: LineKind::Thinking,
+            prompt: None,
+            turn: Some(Arc::clone(&turn)),
+        });
+        append_to_open = false;
+        first = false;
+    }
+    *thinking = if content.ends_with('\n') {
+        ThinkingState::Closed
+    } else {
+        ThinkingState::Open
+    };
+    trim_transcript_lines(lines);
 }
 
 fn trim_transcript_lines(lines: &mut Vec<TuiLine>) {
@@ -388,6 +487,7 @@ fn finish_transcript_block(lines: &mut Vec<TuiLine>) {
         text: String::new(),
         kind: LineKind::Text,
         prompt: None,
+        turn: None,
     });
     trim_transcript_lines(lines);
 }
@@ -395,6 +495,7 @@ fn finish_transcript_block(lines: &mut Vec<TuiLine>) {
 fn push_transcript(
     lines: &mut Vec<TuiLine>,
     stream_open: &mut bool,
+    thinking: &mut ThinkingState,
     in_code_block: &mut bool,
     scroll: &mut u16,
     kind: OutputKind,
@@ -404,6 +505,7 @@ fn push_transcript(
     if content.is_empty() {
         return;
     }
+    *thinking = ThinkingState::Interrupted;
     if !stream_chunk {
         *stream_open = false;
     }
@@ -414,8 +516,14 @@ fn push_transcript(
             break;
         }
         if stream_chunk && first && *stream_open {
-            if let Some(last) = lines.last_mut() {
-                last.text.push_str(segment);
+            // The open answer line can sit before retained thinking rows, so find the
+            // last non-thinking line instead of assuming it is the tail.
+            if let Some(open) = lines
+                .iter_mut()
+                .rev()
+                .find(|line| line.kind != LineKind::Thinking)
+            {
+                open.text.push_str(segment);
             } else {
                 push_transcript_line(lines, in_code_block, kind, segment);
             }
@@ -434,6 +542,7 @@ fn push_transcript(
 fn seed_transcript_history(
     lines: &mut Vec<TuiLine>,
     stream_open: &mut bool,
+    thinking: &mut ThinkingState,
     in_code_block: &mut bool,
     scroll: &mut u16,
     history_seeded: &mut bool,
@@ -460,14 +569,34 @@ fn seed_transcript_history(
                             text: format!("{prefix}{text}"),
                             kind: LineKind::Text,
                             prompt: (index == 0).then(|| Arc::clone(prompt)),
+                            turn: None,
                         });
                     }
                     finish_transcript_block(lines);
                 }
                 rcode_protocol::Role::Assistant => {
+                    if let Some(display) = message
+                        .extra
+                        .get(THINKING_DISPLAY_KEY)
+                        .and_then(|value| {
+                            serde_json::from_value::<ThinkingDisplay>(value.clone()).ok()
+                        })
+                        .filter(|display| !display.text.is_empty())
+                    {
+                        // Each stored response is its own completed thinking run, even
+                        // when the next assistant message follows without answer text.
+                        *thinking = ThinkingState::Interrupted;
+                        push_thinking_transcript(
+                            lines,
+                            thinking,
+                            &display.turn_id,
+                            &display.text,
+                        );
+                    }
                     push_transcript(
                         lines,
                         stream_open,
+                        thinking,
                         in_code_block,
                         scroll,
                         OutputKind::Content,
@@ -479,6 +608,7 @@ fn seed_transcript_history(
                         push_transcript(
                             lines,
                             stream_open,
+                            thinking,
                             in_code_block,
                             scroll,
                             OutputKind::Notice,
@@ -493,6 +623,7 @@ fn seed_transcript_history(
                     push_transcript(
                         lines,
                         stream_open,
+                        thinking,
                         in_code_block,
                         scroll,
                         OutputKind::Notice,
@@ -506,6 +637,7 @@ fn seed_transcript_history(
                     push_transcript(
                         lines,
                         stream_open,
+                        thinking,
                         in_code_block,
                         scroll,
                         OutputKind::Notice,
@@ -570,7 +702,9 @@ fn completion_specs(shared: &[rcode_protocol::CommandSpec]) -> Vec<rcode_protoco
 struct TuiModel {
     lines: Vec<TuiLine>,
     stream_open: bool,
+    thinking: ThinkingState,
     in_code_block: bool,
+    show_thinking: bool,
     input: String,
     cursor: usize,
     scroll: u16,
@@ -607,7 +741,9 @@ impl TuiModel {
         let mut model = Self {
             lines: Vec::new(),
             stream_open: false,
+            thinking: ThinkingState::default(),
             in_code_block: false,
+            show_thinking: config.show_thinking,
             input: String::new(),
             cursor: 0,
             scroll: 0,
@@ -723,6 +859,7 @@ impl TuiModel {
         self.input_blocked = view.focused.map_or(false, |session_id| {
             view.active_turns.contains_key(session_id) || view.busy.contains(session_id)
         });
+        self.show_thinking = view.show_thinking;
         let status_bar_changed = self.set_config(view.config, view.prompt_explicit);
         if status_items_changed || status_bar_changed {
             self.refresh_status_bar();
@@ -738,6 +875,7 @@ impl TuiModel {
         push_transcript(
             &mut self.lines,
             &mut self.stream_open,
+            &mut self.thinking,
             &mut self.in_code_block,
             &mut self.scroll,
             kind,
@@ -751,10 +889,12 @@ impl TuiModel {
     }
 
     fn push_echo(&mut self, text: String, prompt: Option<Arc<StyledText>>) {
+        self.thinking = ThinkingState::Interrupted;
         self.lines.push(TuiLine {
             text,
             kind: LineKind::Text,
             prompt,
+            turn: None,
         });
         self.scroll = 0;
         self.trim_transcript();
@@ -787,6 +927,7 @@ impl TuiModel {
             push_transcript(
                 &mut transcript.lines,
                 &mut transcript.stream_open,
+                &mut transcript.thinking,
                 &mut transcript.in_code_block,
                 &mut transcript.scroll,
                 kind,
@@ -797,6 +938,38 @@ impl TuiModel {
                 finish_transcript_block(&mut transcript.lines);
                 transcript.scroll = 0;
             }
+        }
+    }
+
+    fn push_thinking_for_session(
+        &mut self,
+        session_id: &SessionId,
+        turn_id: &TurnId,
+        content: &str,
+    ) {
+        if content.is_empty() {
+            return;
+        }
+        if self.focused_session_id.as_deref() == Some(session_id.0.as_str()) {
+            push_thinking_transcript(
+                &mut self.lines,
+                &mut self.thinking,
+                turn_id,
+                content,
+            );
+            self.scroll = 0;
+        } else {
+            let transcript = self
+                .session_transcripts
+                .entry(session_id.0.clone())
+                .or_default();
+            push_thinking_transcript(
+                &mut transcript.lines,
+                &mut transcript.thinking,
+                turn_id,
+                content,
+            );
+            transcript.scroll = 0;
         }
     }
 
@@ -817,11 +990,13 @@ impl TuiModel {
             || session_id.map(|id| id.0.as_str()) == self.focused_session_id.as_deref()
         {
             self.finish_stream();
+            self.thinking = ThinkingState::Interrupted;
             finish_transcript_block(&mut self.lines);
             self.scroll = 0;
         } else if let Some(session_id) = session_id {
             if let Some(transcript) = self.session_transcripts.get_mut(&session_id.0) {
                 transcript.stream_open = false;
+                transcript.thinking = ThinkingState::Interrupted;
                 finish_transcript_block(&mut transcript.lines);
                 transcript.scroll = 0;
             }
@@ -836,6 +1011,7 @@ impl TuiModel {
         let current = SessionTranscript {
             lines: std::mem::take(&mut self.lines),
             stream_open: self.stream_open,
+            thinking: self.thinking,
             in_code_block: self.in_code_block,
             scroll: self.scroll,
             history_seeded: self.current_history_seeded,
@@ -855,6 +1031,7 @@ impl TuiModel {
         };
         self.lines = transcript.lines;
         self.stream_open = transcript.stream_open;
+        self.thinking = transcript.thinking;
         self.in_code_block = transcript.in_code_block;
         self.scroll = transcript.scroll;
         self.current_history_seeded = transcript.history_seeded;
@@ -871,6 +1048,7 @@ impl TuiModel {
             seed_transcript_history(
                 &mut self.lines,
                 &mut self.stream_open,
+                &mut self.thinking,
                 &mut self.in_code_block,
                 &mut self.scroll,
                 &mut self.current_history_seeded,
@@ -885,6 +1063,7 @@ impl TuiModel {
             seed_transcript_history(
                 &mut transcript.lines,
                 &mut transcript.stream_open,
+                &mut transcript.thinking,
                 &mut transcript.in_code_block,
                 &mut transcript.scroll,
                 &mut transcript.history_seeded,
@@ -1306,11 +1485,7 @@ impl TuiModel {
 
     fn scroll_up(&mut self) {
         let width = self.viewport_width.max(1);
-        let total = self
-            .lines
-            .iter()
-            .map(|line| wrap_str_words(&line.text, width).len())
-            .sum::<usize>();
+        let total = self.transcript_visual_lines(width).len();
         let max = total
             .saturating_sub(self.viewport_height)
             .min(u16::MAX as usize) as u16;
@@ -1509,6 +1684,32 @@ impl TuiModel {
         frame.render_widget(Paragraph::new(Line::from(spans)), area);
     }
 
+    /// Wrapping and scroll extents use only lines the active display mode would show, so hidden
+    /// thinking still shares the logical retention bound without occupying rows (`CLI-API-07`).
+    fn transcript_visual_lines(&self, width: usize) -> Vec<Line<'_>> {
+        let mut visual_lines = Vec::with_capacity(self.lines.len());
+        if width == 0 {
+            return visual_lines;
+        }
+        let mut hinted_turns: HashSet<&str> = HashSet::new();
+        for line in &self.lines {
+            if line.kind == LineKind::Thinking && !self.show_thinking {
+                let Some(turn) = line.turn.as_deref() else {
+                    continue;
+                };
+                if !hinted_turns.insert(turn.0.as_str()) {
+                    continue;
+                }
+                visual_lines.push(thinking_hint_line());
+                continue;
+            }
+            for text in wrap_str_words(&line.text, width) {
+                visual_lines.push(line.to_line(text, self.highlight));
+            }
+        }
+        visual_lines
+    }
+
     fn render_transcript(&mut self, frame: &mut Frame, area: ratatui::layout::Rect) {
         self.viewport_height = usize::from(area.height);
         self.viewport_width = usize::from(area.width);
@@ -1516,12 +1717,7 @@ impl TuiModel {
             return;
         }
 
-        let mut visual_lines = Vec::with_capacity(self.lines.len());
-        for line in &self.lines {
-            for text in wrap_str_words(&line.text, usize::from(area.width)) {
-                visual_lines.push(line.to_line(text, self.highlight));
-            }
-        }
+        let visual_lines = self.transcript_visual_lines(usize::from(area.width));
         let total = visual_lines.len();
         let max_start = total.saturating_sub(self.viewport_height);
         let scroll = usize::from(self.scroll).min(max_start);
@@ -1955,6 +2151,12 @@ impl<B: Backend + Send> Surface for TuiSurface<B> {
         self.draw()
     }
 
+    async fn write_thinking(&mut self, event: &LlmThinkingChunkEvent) -> CoreResult<()> {
+        self.model
+            .push_thinking_for_session(&event.session_id, &event.turn_id, &event.delta);
+        self.draw()
+    }
+
     async fn seed_session_history(
         &mut self,
         session_id: &SessionId,
@@ -2219,6 +2421,33 @@ mod tests {
             busy: &busy,
             prompt_explicit,
             status_items,
+            show_thinking: false,
+        };
+        model.apply_view(&view);
+    }
+
+    fn apply_thinking_view(
+        model: &mut TuiModel,
+        config: &CliConfig,
+        sessions: &[SessionMeta],
+        focused: Option<&SessionId>,
+        show_thinking: bool,
+    ) {
+        let active_turns = HashMap::new();
+        let busy = HashSet::new();
+        let status_items = BTreeMap::new();
+        let command_specs = shared_test_command_specs();
+        let view = UiView {
+            config,
+            command_specs: &command_specs,
+            sessions,
+            focused,
+            history: &[],
+            active_turns: &active_turns,
+            busy: &busy,
+            prompt_explicit: false,
+            status_items: &status_items,
+            show_thinking,
         };
         model.apply_view(&view);
     }
@@ -2830,6 +3059,7 @@ mod tests {
             busy: &busy,
             prompt_explicit: false,
             status_items: &status_items,
+            show_thinking: false,
         };
         model.apply_view(&view);
         model.push(OutputKind::Content, "hello world", false);
@@ -2887,6 +3117,7 @@ mod tests {
             busy: &busy,
             prompt_explicit: true,
             status_items: &status_items,
+            show_thinking: false,
         };
         model.apply_view(&view);
 
@@ -3112,6 +3343,7 @@ mod tests {
             busy: &busy,
             prompt_explicit: false,
             status_items: &status_items,
+            show_thinking: false,
         };
         model.apply_view(&view);
 
@@ -3214,6 +3446,242 @@ mod tests {
             model.lines.iter().map(|line| line.text.as_str()).collect::<Vec<_>>(),
             vec!["focused", "later"]
         );
+    }
+
+    #[test]
+    fn thinking_collapses_per_turn_and_expands_retained_text() {
+        let config = CliConfig::default();
+        let mut model = TuiModel::new(&config);
+        let focused_id = SessionId::new("session-1");
+        let background_id = SessionId::new("session-2");
+        model.focus_session(Some(&focused_id));
+        let first_turn = TurnId::new("turn-1");
+        let second_turn = TurnId::new("turn-2");
+
+        // Two model-call iterations in one turn still collapse to one hint.
+        model.push_thinking_for_session(&focused_id, &first_turn, "first 界");
+        model.push_for_session(Some(&focused_id), OutputKind::Content, "answer one", false);
+        model.push_thinking_for_session(&focused_id, &first_turn, "\nsecond fragment");
+        model.push_for_session(Some(&focused_id), OutputKind::Content, "answer two", false);
+        model.push_thinking_for_session(&focused_id, &second_turn, "third idea");
+        model.push_thinking_for_session(&background_id, &second_turn, "background idea");
+
+        let thinking_texts = model
+            .lines
+            .iter()
+            .filter(|line| line.kind == LineKind::Thinking)
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(thinking_texts, vec!["first 界", "second fragment", "third idea"]);
+
+        let collapsed = render_text(&mut model);
+        assert_eq!(collapsed.matches("thinking").count(), 2);
+        assert!(!collapsed.contains("first 界"));
+        assert!(!collapsed.contains("second fragment"));
+        assert!(!collapsed.contains("third idea"));
+        assert!(!collapsed.contains("background idea"));
+        assert!(collapsed.contains("answer one"));
+        assert!(collapsed.contains("answer two"));
+
+        let sessions = vec![session("session-1", Some("one")), session("session-2", None)];
+        apply_thinking_view(&mut model, &config, &sessions, Some(&focused_id), true);
+        let expanded = render_text(&mut model);
+        assert!(!expanded.contains("thinking"));
+        assert!(expanded.contains("first 界"));
+        assert!(expanded.contains("second fragment"));
+        assert!(expanded.contains("third idea"));
+        assert!(!expanded.contains("background idea"));
+
+        model.focus_session(Some(&background_id));
+        let background_expanded = render_text(&mut model);
+        assert!(background_expanded.contains("background idea"));
+        assert!(!background_expanded.contains("first 界"));
+
+        apply_thinking_view(&mut model, &config, &sessions, Some(&background_id), false);
+        let background_collapsed = render_text(&mut model);
+        assert_eq!(background_collapsed.matches("thinking").count(), 1);
+        assert!(!background_collapsed.contains("background idea"));
+
+        model.focus_session(Some(&focused_id));
+        apply_thinking_view(&mut model, &config, &sessions, Some(&focused_id), true);
+        let expanded_rows = model.transcript_visual_lines(12).len();
+        apply_thinking_view(&mut model, &config, &sessions, Some(&focused_id), false);
+        let folded_rows = model.transcript_visual_lines(12).len();
+        assert!(folded_rows < expanded_rows);
+    }
+
+    #[test]
+    fn thinking_leaves_answer_stream_and_code_fence_state_alone() {
+        let config = CliConfig::default();
+        let mut model = TuiModel::new(&config);
+        let session_id = SessionId::new("session-1");
+        let turn_id = TurnId::new("turn-1");
+        model.focus_session(Some(&session_id));
+
+        model.push_for_session(Some(&session_id), OutputKind::Content, "```", false);
+        model.push_for_session(Some(&session_id), OutputKind::Content, "code", true);
+        assert!(model.stream_open);
+        assert!(model.in_code_block);
+
+        model.push_thinking_for_session(&session_id, &turn_id, "mid");
+        model.push_thinking_for_session(&session_id, &turn_id, " more");
+        assert!(model.stream_open, "thinking does not close the answer stream");
+        assert!(model.in_code_block, "thinking does not disturb fence state");
+        let retained = model.lines.last().unwrap();
+        assert_eq!(retained.kind, LineKind::Thinking);
+        assert_eq!(retained.text, "mid more");
+
+        model.push_for_session(Some(&session_id), OutputKind::Content, "tail", true);
+        assert!(model.stream_open);
+        let answer = model
+            .lines
+            .iter()
+            .rev()
+            .find(|line| line.kind != LineKind::Thinking)
+            .expect("answer line");
+        assert_eq!(
+            answer.text, "codetail",
+            "the answer stream continues its open line across thinking rows"
+        );
+        assert_eq!(answer.kind, LineKind::Code);
+        assert_eq!(model.lines.last().unwrap().text, "mid more");
+        assert_eq!(
+            model
+                .lines
+                .iter()
+                .filter(|line| line.kind == LineKind::Thinking)
+                .count(),
+            1
+        );
+
+        model.push_thinking_for_session(&session_id, &turn_id, "again");
+        assert_eq!(model.lines.last().unwrap().text, "again");
+
+        // A chunk-leading newline after non-thinking output starts a fresh line without
+        // synthesizing a blank row.
+        model.push_for_session(Some(&session_id), OutputKind::Content, "gap", false);
+        model.push_thinking_for_session(&session_id, &turn_id, "\nboundary");
+        assert_eq!(model.lines.last().unwrap().text, "boundary");
+        assert!(model
+            .lines
+            .iter()
+            .all(|line| line.kind != LineKind::Thinking || !line.text.is_empty()));
+
+        // Adjacent newlines still retain one genuine blank thinking line.
+        model.push_thinking_for_session(&session_id, &turn_id, "\n\nafter blank");
+        assert_eq!(model.lines.last().unwrap().text, "after blank");
+        assert_eq!(
+            model
+                .lines
+                .iter()
+                .filter(|line| line.kind == LineKind::Thinking && line.text.is_empty())
+                .count(),
+            1,
+            "adjacent newlines preserve a genuine blank thinking line"
+        );
+
+        // A genuine blank thinking line does not depend on how the stream is partitioned.
+        let mut chunked = TuiModel::new(&config);
+        chunked.focus_session(Some(&session_id));
+        chunked.push_thinking_for_session(&session_id, &turn_id, "alpha\n");
+        chunked.push_thinking_for_session(&session_id, &turn_id, "\nbeta");
+        let mut whole = TuiModel::new(&config);
+        whole.focus_session(Some(&session_id));
+        whole.push_thinking_for_session(&session_id, &turn_id, "alpha\n\nbeta");
+        let thinking_texts = |model: &TuiModel| {
+            model
+                .lines
+                .iter()
+                .filter(|line| line.kind == LineKind::Thinking)
+                .map(|line| line.text.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(thinking_texts(&chunked), thinking_texts(&whole));
+        assert_eq!(
+            thinking_texts(&whole),
+            vec!["alpha".to_string(), String::new(), "beta".to_string()]
+        );
+
+        // Answer deltas split by thinking extend one answer line, including after the
+        // transcript was retained for an unfocused session.
+        let other_id = SessionId::new("session-2");
+        let mut interleaved = TuiModel::new(&config);
+        interleaved.focus_session(Some(&other_id));
+        interleaved.push_for_session(Some(&session_id), OutputKind::Content, "hel", true);
+        interleaved.push_thinking_for_session(&session_id, &turn_id, "deliberating");
+        interleaved.push_for_session(Some(&session_id), OutputKind::Content, "lo", true);
+        let background = &interleaved
+            .session_transcripts
+            .get(&session_id.0)
+            .expect("unfocused transcript")
+            .lines;
+        assert_eq!(background[0].text, "hello");
+        assert_eq!(background[0].kind, LineKind::Text);
+        assert_eq!(background[1].text, "deliberating");
+        assert_eq!(background[1].kind, LineKind::Thinking);
+        interleaved.focus_session(Some(&session_id));
+        interleaved.push_for_session(Some(&session_id), OutputKind::Content, "!", true);
+        assert_eq!(interleaved.lines[0].text, "hello!");
+
+        // Once trimming evicts the open answer line, later deltas start a fresh line
+        // instead of extending unrelated retained lines.
+        let mut trimmed = TuiModel::new(&config);
+        trimmed.focus_session(Some(&session_id));
+        trimmed.push_for_session(Some(&session_id), OutputKind::Content, "open", true);
+        trimmed.push_thinking_for_session(
+            &session_id,
+            &turn_id,
+            &"line\n".repeat(MAX_TRANSCRIPT_LINES + 5),
+        );
+        assert!(trimmed.lines.iter().all(|line| line.kind == LineKind::Thinking));
+        trimmed.push_for_session(Some(&session_id), OutputKind::Content, "tail", true);
+        assert!(trimmed.lines.iter().all(|line| line.text != "opentail"));
+        assert_eq!(
+            trimmed.lines.last().unwrap().text, "tail",
+            "a delta after the open line was trimmed starts a new line"
+        );
+        assert_eq!(
+            trimmed
+                .lines
+                .iter()
+                .filter(|line| line.kind != LineKind::Thinking)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn hidden_thinking_shares_transcript_bound_and_keeps_one_surviving_hint() {
+        let config = CliConfig::default();
+        let mut model = TuiModel::new(&config);
+        let session_id = SessionId::new("session-1");
+        model.focus_session(Some(&session_id));
+        let evicted_turn = TurnId::new("turn-old");
+        let retained_turn = TurnId::new("turn-new");
+
+        model.push_thinking_for_session(&session_id, &evicted_turn, "evicted");
+        let blob = "line\n".repeat(MAX_TRANSCRIPT_LINES + 10);
+        model.push_thinking_for_session(&session_id, &retained_turn, &blob);
+
+        assert_eq!(model.lines.len(), MAX_TRANSCRIPT_LINES);
+        assert!(model
+            .lines
+            .iter()
+            .all(|line| line.turn.as_deref() != Some(&evicted_turn)));
+        let surviving_turns = model
+            .lines
+            .iter()
+            .filter_map(|line| line.turn.as_deref())
+            .collect::<HashSet<_>>();
+        assert_eq!(surviving_turns.len(), 1);
+        assert_eq!(
+            model.transcript_visual_lines(80).len(),
+            1,
+            "one folded hint covers the surviving turn"
+        );
+
+        apply_thinking_view(&mut model, &config, &[], Some(&session_id), true);
+        assert_eq!(model.transcript_visual_lines(80).len(), MAX_TRANSCRIPT_LINES);
     }
 
     #[test]
@@ -3342,6 +3810,172 @@ mod tests {
 
         model.seed_session_history(&session_id, &messages);
         assert_eq!(model.lines.len(), 10, "seeding the same history twice is idempotent");
+    }
+
+    #[test]
+    fn session_history_replays_thinking_display_by_turn_and_skips_invalid_metadata() {
+        let config = CliConfig::default();
+        let mut model = TuiModel::new(&config);
+        let session_id = SessionId::new("thinking-history");
+        model.focus_session(Some(&session_id));
+
+        let with_thinking = |mut message: rcode_protocol::DialogMessage,
+                             turn: &str,
+                             text: &str| {
+            message.extra.insert(
+                THINKING_DISPLAY_KEY.to_string(),
+                serde_json::to_value(ThinkingDisplay {
+                    turn_id: TurnId::new(turn),
+                    text: text.to_string(),
+                })
+                .expect("thinking display serializes"),
+            );
+            message
+        };
+        let mut malformed =
+            rcode_protocol::DialogMessage::assistant("malformed answer", Vec::new(), 7);
+        malformed.extra.insert(
+            THINKING_DISPLAY_KEY.to_string(),
+            serde_json::json!("not a display"),
+        );
+        let mut empty =
+            rcode_protocol::DialogMessage::assistant("empty answer", Vec::new(), 8);
+        empty.extra.insert(
+            THINKING_DISPLAY_KEY.to_string(),
+            serde_json::to_value(ThinkingDisplay {
+                turn_id: TurnId::new("turn-empty"),
+                text: String::new(),
+            })
+            .expect("thinking display serializes"),
+        );
+
+        let messages = vec![
+            rcode_protocol::DialogMessage::user("question", 1),
+            with_thinking(
+                rcode_protocol::DialogMessage::assistant(
+                    "answer one",
+                    vec![rcode_protocol::ToolCallRequest {
+                        id: "call-1".to_string(),
+                        name: "lookup".to_string(),
+                        arguments: serde_json::Map::new(),
+                    }],
+                    2,
+                ),
+                "turn-1",
+                "first idea",
+            ),
+            rcode_protocol::DialogMessage {
+                role: rcode_protocol::Role::Tool,
+                content: "lookup output".to_string(),
+                tool_calls: Vec::new(),
+                tool_call_id: Some("call-1".to_string()),
+                timestamp_ms: 3,
+                extra: serde_json::Map::new(),
+            },
+            with_thinking(
+                rcode_protocol::DialogMessage::assistant("answer two", Vec::new(), 4),
+                "turn-1",
+                "second idea",
+            ),
+            // Separate completed responses with no intervening text still start distinct runs.
+            with_thinking(
+                rcode_protocol::DialogMessage::assistant(String::new(), Vec::new(), 5),
+                "turn-2",
+                "third idea",
+            ),
+            with_thinking(
+                rcode_protocol::DialogMessage::assistant(String::new(), Vec::new(), 6),
+                "turn-2",
+                "fourth idea",
+            ),
+            malformed,
+            empty,
+            rcode_protocol::DialogMessage::assistant("plain answer", Vec::new(), 9),
+        ];
+
+        model.seed_session_history(&session_id, &messages);
+        let thinking = model
+            .lines
+            .iter()
+            .filter(|line| line.kind == LineKind::Thinking)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            thinking.iter().map(|line| line.text.as_str()).collect::<Vec<_>>(),
+            vec!["first idea", "second idea", "third idea", "fourth idea"]
+        );
+        assert_eq!(
+            thinking
+                .iter()
+                .map(|line| line.turn.as_deref().map(|turn| turn.0.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                Some("turn-1"),
+                Some("turn-1"),
+                Some("turn-2"),
+                Some("turn-2"),
+            ]
+        );
+        assert!(
+            thinking.iter().all(|line| !line.text.is_empty()),
+            "empty thinking display metadata is skipped"
+        );
+        assert!(model
+            .lines
+            .iter()
+            .all(|line| line.turn.as_deref().map(|turn| turn.0.as_str()) != Some("turn-empty")));
+
+        let visible_text = |model: &TuiModel| {
+            model
+                .transcript_visual_lines(80)
+                .into_iter()
+                .map(|line| {
+                    line.spans
+                        .iter()
+                        .map(|span| span.content.as_ref())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let collapsed = visible_text(&model);
+        assert_eq!(
+            collapsed.iter().filter(|line| line.as_str() == "thinking").count(),
+            2,
+            "multiple model calls in one turn collapse to one hint"
+        );
+        assert!(collapsed.iter().all(|line| !line.contains("idea")));
+        assert!(collapsed.iter().any(|line| line.contains("answer one")));
+        assert!(collapsed.iter().any(|line| line.contains("answer two")));
+
+        apply_thinking_view(&mut model, &config, &[], Some(&session_id), true);
+        let expanded = visible_text(&model);
+        assert!(expanded.iter().all(|line| line.as_str() != "thinking"));
+        for text in ["first idea", "second idea", "third idea", "fourth idea"] {
+            assert!(
+                expanded.iter().any(|line| line.contains(text)),
+                "{text} is visible after expanding"
+            );
+        }
+
+        apply_thinking_view(&mut model, &config, &[], Some(&session_id), false);
+        assert_eq!(
+            visible_text(&model)
+                .iter()
+                .filter(|line| line.as_str() == "thinking")
+                .count(),
+            2
+        );
+
+        let line_count = model.lines.len();
+        model.seed_session_history(&session_id, &messages);
+        assert_eq!(model.lines.len(), line_count, "replayed thinking is idempotent");
+
+        // A session with live thinking is not re-seeded, so completion cannot duplicate it.
+        let mut live = TuiModel::new(&config);
+        live.focus_session(Some(&session_id));
+        live.push_thinking_for_session(&session_id, &TurnId::new("turn-1"), "first idea");
+        live.seed_session_history(&session_id, &messages);
+        assert_eq!(live.lines.len(), 1, "live transcript is not re-seeded");
     }
 
     #[test]

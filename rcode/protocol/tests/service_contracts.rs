@@ -224,7 +224,9 @@ impl LlmProvider for StubProvider {
         };
         let events = vec![
             Ok(LlmStreamEvent::TextDelta("hel".to_string())),
+            Ok(LlmStreamEvent::ThinkingDelta("weigh".to_string())),
             Ok(LlmStreamEvent::TextDelta("lo".to_string())),
+            Ok(LlmStreamEvent::ThinkingDelta("ing".to_string())),
             Ok(LlmStreamEvent::Completed(completed)),
         ];
         Ok(Box::pin(VecStream {
@@ -268,7 +270,7 @@ fn llm_provider_complete_returns_an_assembled_response() {
 }
 
 #[test]
-fn llm_provider_stream_yields_deltas_then_completion() {
+fn llm_provider_stream_yields_answer_and_thinking_deltas_then_completion() {
     let scope = new_scope();
     let provider: Arc<dyn LlmProvider> = Arc::new(StubProvider);
     let mut stream =
@@ -276,11 +278,15 @@ fn llm_provider_stream_yields_deltas_then_completion() {
 
     let waker = Waker::from(Arc::new(NoopWake));
     let mut context = Context::from_waker(&waker);
-    let mut deltas = String::new();
+    let mut answer = String::new();
+    let mut thinking = String::new();
 
     loop {
         match stream.as_mut().poll_next(&mut context) {
-            Poll::Ready(Some(Ok(LlmStreamEvent::TextDelta(delta)))) => deltas.push_str(&delta),
+            Poll::Ready(Some(Ok(LlmStreamEvent::TextDelta(delta)))) => answer.push_str(&delta),
+            Poll::Ready(Some(Ok(LlmStreamEvent::ThinkingDelta(delta)))) => {
+                thinking.push_str(&delta)
+            }
             Poll::Ready(Some(Ok(LlmStreamEvent::Completed(response)))) => {
                 assert_eq!(response.message.content, "stub-1");
                 break;
@@ -289,7 +295,8 @@ fn llm_provider_stream_yields_deltas_then_completion() {
         }
     }
 
-    assert_eq!(deltas, "hello");
+    assert_eq!(answer, "hello");
+    assert_eq!(thinking, "weighing");
 }
 
 // --- PROTO-API-06: SessionStore ---

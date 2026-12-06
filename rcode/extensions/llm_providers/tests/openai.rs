@@ -433,6 +433,113 @@ async fn streams_text_then_completed_with_tool_calls_and_usage() {
 }
 
 #[tokio::test]
+async fn complete_decodes_reasoning_content_into_extra_without_answer_text() {
+    let server = MockServer::start(vec![
+        Reply::json(json!({
+            "id": "chatcmpl-reasoning",
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": "answer",
+                    "reasoning_content": "deliberation",
+                    "tool_calls": [],
+                },
+                "finish_reason": "stop",
+            }],
+            "usage": {"prompt_tokens": 2, "completion_tokens": 3},
+        })),
+        Reply::json(json!({
+            "choices": [{
+                "message": {"role": "assistant", "content": "plain", "tool_calls": []},
+                "finish_reason": "stop",
+            }],
+        })),
+        Reply::json(json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": "empty",
+                    "reasoning_content": "",
+                    "tool_calls": [],
+                },
+                "finish_reason": "stop",
+            }],
+        })),
+    ])
+    .await;
+    let env = env();
+    let provider = provider(&server, &env);
+    let scope = Scope::new_root(ConfigDocument::new());
+
+    let response = provider
+        .complete(&scope, &request(0))
+        .await
+        .expect("complete with reasoning_content");
+    assert_eq!(response.message.content, "answer");
+    assert_eq!(response.extra["thinking"], json!("deliberation"));
+
+    let response = provider
+        .complete(&scope, &request(0))
+        .await
+        .expect("complete without reasoning_content");
+    assert_eq!(response.message.content, "plain");
+    assert!(response.extra.get("thinking").is_none());
+
+    let response = provider
+        .complete(&scope, &request(0))
+        .await
+        .expect("complete with empty reasoning_content");
+    assert_eq!(response.message.content, "empty");
+    assert!(response.extra.get("thinking").is_none());
+    assert_eq!(server.request_count(), 3);
+}
+
+#[tokio::test]
+async fn streams_reasoning_and_answer_deltas_in_provider_order() {
+    let frames = vec![
+        frame(json!({"choices": [{"index": 0, "delta": {"reasoning_content": "think "}}]})),
+        frame(json!({"choices": [{"index": 0, "delta": {"content": "Hel"}}]})),
+        frame(json!({"choices": [{"index": 0, "delta": {"reasoning_content": "more"}}]})),
+        frame(json!({
+            "id": "chatcmpl-stream-thinking",
+            "model": "gpt-test",
+            "choices": [{
+                "index": 0,
+                "delta": {"content": "lo"},
+                "finish_reason": "stop",
+            }],
+        })),
+        "data: [DONE]\n\n".to_string(),
+    ];
+    let server = MockServer::start(vec![Reply::sse(frames)]).await;
+    let env = env();
+    let provider = provider(&server, &env);
+    let scope = Scope::new_root(ConfigDocument::new());
+
+    let mut stream = provider
+        .stream(&scope, &request(0))
+        .await
+        .expect("start OpenAI stream");
+    let mut events = Vec::new();
+    while let Some(event) = stream.next().await {
+        events.push(event.expect("stream event"));
+    }
+    assert_eq!(events.len(), 5);
+    assert_eq!(events[0], LlmStreamEvent::ThinkingDelta("think ".to_string()));
+    assert_eq!(events[1], LlmStreamEvent::TextDelta("Hel".to_string()));
+    assert_eq!(events[2], LlmStreamEvent::ThinkingDelta("more".to_string()));
+    assert_eq!(events[3], LlmStreamEvent::TextDelta("lo".to_string()));
+    let LlmStreamEvent::Completed(response) = &events[4] else {
+        panic!("expected terminal Completed event, got {:?}", events[4]);
+    };
+    assert_eq!(response.message.content, "Hello");
+    assert_eq!(response.extra["thinking"], json!("think more"));
+    assert_eq!(response.extra["id"], json!("chatcmpl-stream-thinking"));
+    assert_eq!(response.finish_reason, FinishReason::Stop);
+    assert_eq!(server.request_count(), 1);
+}
+
+#[tokio::test]
 async fn complete_parses_non_streaming_tool_calls() {
     let server = MockServer::start(vec![Reply::json(json!({
         "id": "chatcmpl-2",
@@ -549,6 +656,9 @@ async fn transient_failures_retry_until_success() {
     while let Some(event) = stream.next().await {
         match event.expect("stream event") {
             LlmStreamEvent::TextDelta(delta) => text.push_str(&delta),
+            LlmStreamEvent::ThinkingDelta(delta) => {
+                panic!("unexpected thinking delta: {delta}")
+            }
             LlmStreamEvent::Completed(response) => {
                 assert_eq!(response.finish_reason, FinishReason::Stop);
             }

@@ -70,6 +70,8 @@ pub struct CliConfig {
     pub divider_color: String,
     /// Default `true`.
     pub show_tool_output: bool,
+    /// Default `false`. Expands retained provider thinking in TUI mode (`CLI-API-07`).
+    pub show_thinking: bool,
     #[cfg(feature = "tui")]
     pub keybindings: TuiKeybindings,
 }
@@ -92,6 +94,8 @@ pub struct TuiKeybindings {
 Defaults (`CLI-API-02`): when the `"frontend_cli"` section is present but omits fields, `prompt` defaults to `"rcode> "`, `history_file` to `None` (no history file configured), `enable_syntax_highlighting` to `false`, `enable_mouse_scroll` to `false`, `show_subagent_tree` to `true`, and `show_tool_output` to `true`. When `feature = "tui"` is compiled, `TuiKeybindings::default()` supplies `submit = "enter"`, `newline = "shift+enter"`, `clear_input = "ctrl+c"`, `cancel_turn = "ctrl+c"`, `next_session = "ctrl+n"`, `scroll_up = "pageup"`, `scroll_down = "pagedown"`, and `quit = "ctrl+q"`. When deserializing a partial `[frontend_cli.keybindings]` table that overrides `submit` while omitting `newline`, `newline` defaults dynamically to `"shift+enter"` if `submit` parses as `Enter` (no modifiers), otherwise `"enter"`.
 
 Additional defaults (`CLI-API-02`): `status_bar` defaults to `["{turn_status}", "{background_busy}", "{model}", "config v{config_version}"]`, and `divider_color` defaults to `"dark_gray"`.
+
+`show_thinking` defaults to `false` and is hot-reloadable. Each newer effective configuration version replaces any temporary `/thinking` choice with the effective configured value, even if the commit leaves that field unchanged or reports an effective `Partial`. Repeated observations of the same version, rejected reloads, `Unchanged` and pending-only `Partial` do not reset the temporary choice.
 
 Key chord priorities & validation (`CLI-API-02`):
 TUI keybindings are evaluated in explicit descending priority tiers when a key event matches configured actions:
@@ -118,6 +122,7 @@ Reload classification (`CLI-API-04`): `frontend_cli` declares no restart-require
   - Pressing the configured `newline` action inserts `'\n'` at the cursor in the TUI input buffer; the prompt area grows dynamically up to 6 lines, anchors the floating popup above the expanded prompt box, and `History` preserves multi-line entries across file save/load round-trips (`CLI-API-04`). On TUI entry, `TerminalGuard` enables progressive keyboard enhancement (`DISAMBIGUATE_ESCAPE_CODES`) so compatible terminals report modified keys such as `Shift+Enter` distinctly, ignoring unsupported legacy consoles gracefully and popping the keyboard enhancement flags on exit (`CLI-EXC-04`).
   - Explicitly configured `TuiKeybindings` actions continue to take precedence over default editing/completion/history keys (so custom bindings remain honored).
 - **Optional Mouse-Wheel Transcript Scrolling**: Mouse capture is disabled by default (`enable_mouse_scroll = false`). When `enable_mouse_scroll = true` in TUI mode, mouse-wheel up/down events scroll the transcript (`scroll_up` / `scroll_down`); hot-reloading `enable_mouse_scroll` enables/disables terminal mouse capture dynamically, and `TerminalGuard` guarantees disabling mouse capture alongside raw mode and alternate screen on every exit path (`CLI-EXC-04`).
+- **Local `/thinking [on|off]`**: In TUI mode, `on` expands and `off` collapses thinking; no argument toggles the current display preference. Invalid arguments report usage without changing it. The command is available in TUI help and completion, including while a turn is active. It changes only this frontend instance, never writes configuration, and is not a shared or plain-mode command. The command text remains subject to normal input history rules.
 
 ### `CLI-API-07`: TUI Prompt Formatting, Layout, & Status Bar (`feature = "tui"`)
 
@@ -127,6 +132,7 @@ Reload classification (`CLI-API-04`): `frontend_cli` declares no restart-require
 - **Status Bar**: The TUI evaluates each configured `status_bar` template using format tags and `{key}` substitutions from the root `StatusBarRegistry` (`PROTO-API-09`), passing the focused `SessionId` to each provider. A missing provider or `None` value substitutes as empty; empty rendered items are filtered out and the remaining items are joined with ` · `. The default template is `["{turn_status}", "{background_busy}", "{model}", "config v{config_version}"]`. If the registry is absent, key substitutions are empty.
 - **Turn Indicator**: Turn status is available via the status bar; the input bar does not prepend a running-turn badge to the prompt. The focused session's busy state still prevents normal turn submission (`CLI-API-03`).
 - **Refresh**: The TUI re-evaluates the status bar after `status_bar.updated` and relevant session, turn, metadata, or configuration changes; a status refresh does not append transcript content.
+- **Thinking display**: The TUI consumes `topics::LLM_THINKING_CHUNK` separately from answer output, retaining provider-supplied text in session-isolated transcript buffers, including background sessions and active turns. When seeding history it inserts valid assistant-message `ThinkingDisplay` metadata (`PROTO-API-01`) before the associated answer and tool notices. It uses the stored turn ID to group replayed thinking, without reconstructing the exact original ordering of stream fragments. Missing, malformed, or empty metadata produces no thinking. Only completed, stored responses can restore thinking; earlier completed calls in a turn can replay even if a later call failed. With `show_thinking` off, each turn with retained thinking displays one `thinking` hint regardless of chunk or model-call count; with it on, the TUI renders the retained thinking literally, without changing answer stream bookkeeping or syntax state. Changes apply immediately to retained live and replayed content. Hidden thinking shares the transcript retention bound. Neither the hint nor the text enters the generic output hook or relay, and the completed-response event does not add a second copy to the live transcript. Plain-mode output is unchanged.
 
 ### `CLI-API-03`: Turn Synchronization & Multi-Session Isolation
 
@@ -196,6 +202,7 @@ Reload classification (`CLI-API-04`): `frontend_cli` declares no restart-require
 - **Restart-Required Declarations**: none (`CLI-API-04`, `CLI-API-05`).
 - **Events Published**: `session.turn.submitted`, `frontend.output.display`.
 - **Events Consumed**: `session.created`, `session.closed`, `session.turn.started`, `session.turn.completed`, `session.metadata.updated`, `status_bar.updated`, `llm.response.chunk`, `llm.response.completed`, `llm.error`, `tool.call.started`, `tool.call.output_chunk`, `tool.call.completed`, `agent.subagent.spawned`, `agent.subagent.completed`, `frontend.output.display`, `config.reloaded`, `config.reload.failed`.
+- **TUI-only event consumed**: `llm.thinking.chunk` (`CLI-API-07`).
 
 ## Dependencies & Configuration
 
@@ -226,6 +233,7 @@ Reload classification (`CLI-API-04`): `frontend_cli` declares no restart-require
 - **`CLI-ACC-14`**: Multi-session TUI transcript isolation and persisted session history browsing (`CLI-API-03`, `PROTO-API-06`): switching sessions via `/switch <id>` or `NextSession` keeps each session's transcript isolated (background deltas/completions accumulate in that session's transcript without appearing in the focused view until focused), discovers persisted sessions via `SessionStore::list_sessions` and `/sessions`, attaches stored-only sessions via `SessionController::attach_session`, and displays historical `DialogMessage`s fetched via `SessionController::load_session_messages` upon switching/focusing.
 
 - **`CLI-ACC-15`**: TUI `TestBackend` coverage verifies `CLI-API-07`: the default template and `divider_color = "dark_gray"` are used when omitted; the default prompt is rendered with implicit `{rust}` (`#CE412B`) while an explicitly configured prompt is not prefixed; all format tags and literal-brace escapes render correctly; styled prompt prefixes appear in live echoes and replay without styling message text; the one-row divider is `above_status` and accepts every supported named/hex color; `turn_blocks` leaves one trailing blank line after user-input echoes and completed turn/notice blocks in live output and replay; status templates substitute registry values, filter empty items, and join remaining items with ` · `; and an active turn remains visible in the default status bar without a duplicate input-bar badge or a change to the busy submission guard.
+- **`CLI-ACC-16`**: Typed thinking remains separate from completed-answer fallback and plain output. In TUI mode, several fragments in one turn show a single hint when folded and their retained text when expanded; background sessions remain isolated, and toggling during a turn redraws retained content. When reopening a history, completed thinking appears before its associated output and uses the same folding and toggling, without duplicating live chunks or adding thinking for legacy or invalid records. `/thinking on`, `/thinking off`, and bare `/thinking` work while busy, leave configuration unchanged, and are superseded by the next effective configuration version, not by a repeated or ineffective reload.
 
 ## Decisions
 

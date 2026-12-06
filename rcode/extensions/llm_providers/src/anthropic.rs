@@ -7,7 +7,7 @@ use crate::schema::{
     arguments_from_value, json_kind, map_finish_reason, parse_arguments_json, tool_json_schema,
     validate_tool_call_ids,
 };
-use crate::sse::{stream_response, Assembled, SseAssembler, SseEvent};
+use crate::sse::{stream_response, Assembled, AssembledDelta, SseAssembler, SseEvent};
 use crate::transport::{AuthStyle, WireClient};
 use crate::{external, now_ms};
 use reqwest::Client;
@@ -270,6 +270,7 @@ fn parse_message(provider_id: &str, value: Value) -> CoreResult<LlmResponse> {
         external(format!("{provider_id} returned an invalid message payload: {error}"))
     })?;
     let mut text = String::new();
+    let mut thinking = String::new();
     let mut tool_calls = Vec::new();
     for (index, block) in message.content.into_iter().enumerate() {
         let kind = block.get("type").and_then(Value::as_str).unwrap_or("");
@@ -277,6 +278,11 @@ fn parse_message(provider_id: &str, value: Value) -> CoreResult<LlmResponse> {
             "text" => {
                 if let Some(chunk) = block.get("text").and_then(Value::as_str) {
                     text.push_str(chunk);
+                }
+            }
+            "thinking" => {
+                if let Some(chunk) = block.get("thinking").and_then(Value::as_str) {
+                    thinking.push_str(chunk);
                 }
             }
             "tool_use" => {
@@ -323,6 +329,9 @@ fn parse_message(provider_id: &str, value: Value) -> CoreResult<LlmResponse> {
     if let Some(model) = message.model {
         extra.insert("model".to_string(), Value::String(model));
     }
+    if !thinking.is_empty() {
+        extra.insert("thinking".to_string(), Value::String(thinking));
+    }
     Ok(LlmResponse {
         message: DialogMessage::assistant(text, tool_calls, now_ms()),
         finish_reason,
@@ -344,6 +353,7 @@ struct ToolBlock {
 struct AnthropicAssembler {
     provider_id: String,
     text: String,
+    thinking: String,
     blocks: BTreeMap<u32, ToolBlock>,
     stop_reason: Option<String>,
     usage: TokenUsage,
@@ -356,6 +366,7 @@ impl AnthropicAssembler {
         Self {
             provider_id,
             text: String::new(),
+            thinking: String::new(),
             blocks: BTreeMap::new(),
             stop_reason: None,
             usage: TokenUsage::default(),
@@ -430,6 +441,13 @@ impl AnthropicAssembler {
         }
         validate_tool_call_ids(&self.provider_id, &tool_calls)?;
         let finish_reason = map_finish_reason(self.stop_reason.as_deref(), !tool_calls.is_empty());
+        let mut extra = std::mem::take(&mut self.extra);
+        if !self.thinking.is_empty() {
+            extra.insert(
+                "thinking".to_string(),
+                Value::String(std::mem::take(&mut self.thinking)),
+            );
+        }
         Ok(LlmResponse {
             message: DialogMessage::assistant(
                 std::mem::take(&mut self.text),
@@ -438,7 +456,7 @@ impl AnthropicAssembler {
             ),
             finish_reason,
             usage: self.usage,
-            extra: std::mem::take(&mut self.extra),
+            extra,
         })
     }
 }
@@ -471,29 +489,40 @@ impl SseAssembler for AnthropicAssembler {
             "content_block_start" => {
                 let index = value.get("index").and_then(Value::as_u64).unwrap_or(0) as u32;
                 if let Some(block) = value.get("content_block") {
-                    if block.get("type").and_then(Value::as_str) == Some("tool_use") {
-                        let entry = self.blocks.entry(index).or_default();
-                        if let Some(id) = block.get("id").and_then(Value::as_str) {
-                            if !id.is_empty() {
-                                entry.id = Some(id.to_string());
+                    match block.get("type").and_then(Value::as_str) {
+                        Some("thinking") => {
+                            if let Some(text) = block.get("thinking").and_then(Value::as_str) {
+                                if !text.is_empty() {
+                                    self.thinking.push_str(text);
+                                    deltas.push(AssembledDelta::Thinking(text.to_string()));
+                                }
                             }
                         }
-                        if let Some(name) = block.get("name").and_then(Value::as_str) {
-                            entry.name.push_str(name);
-                        }
-                        if let Some(input) = block.get("input") {
-                            match input {
-                                Value::Null => entry.explicit_null_input = true,
-                                Value::Object(arguments) => {
-                                    if !arguments.is_empty() {
-                                        entry.initial_input = Some(arguments.clone());
+                        Some("tool_use") => {
+                            let entry = self.blocks.entry(index).or_default();
+                            if let Some(id) = block.get("id").and_then(Value::as_str) {
+                                if !id.is_empty() {
+                                    entry.id = Some(id.to_string());
+                                }
+                            }
+                            if let Some(name) = block.get("name").and_then(Value::as_str) {
+                                entry.name.push_str(name);
+                            }
+                            if let Some(input) = block.get("input") {
+                                match input {
+                                    Value::Null => entry.explicit_null_input = true,
+                                    Value::Object(arguments) => {
+                                        if !arguments.is_empty() {
+                                            entry.initial_input = Some(arguments.clone());
+                                        }
+                                    }
+                                    other => {
+                                        entry.initial_input_kind = Some(json_kind(other));
                                     }
                                 }
-                                other => {
-                                    entry.initial_input_kind = Some(json_kind(other));
-                                }
                             }
                         }
+                        _ => {}
                     }
                 }
             }
@@ -505,7 +534,15 @@ impl SseAssembler for AnthropicAssembler {
                             if let Some(text) = delta.get("text").and_then(Value::as_str) {
                                 if !text.is_empty() {
                                     self.text.push_str(text);
-                                    deltas.push(text.to_string());
+                                    deltas.push(AssembledDelta::Text(text.to_string()));
+                                }
+                            }
+                        }
+                        "thinking_delta" => {
+                            if let Some(chunk) = delta.get("thinking").and_then(Value::as_str) {
+                                if !chunk.is_empty() {
+                                    self.thinking.push_str(chunk);
+                                    deltas.push(AssembledDelta::Thinking(chunk.to_string()));
                                 }
                             }
                         }

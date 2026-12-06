@@ -57,8 +57,10 @@ pub struct LlmResponse {
 /// Spec: PROTO-API-05, PROTO-DEC-02
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LlmStreamEvent {
-    /// A streamed text/reasoning delta.
+    /// Incremental answer text only.
     TextDelta(String),
+    /// Explicitly identified readable provider thinking, not answer text.
+    ThinkingDelta(String),
     /// The final assembled response; the stream ends after this event.
     Completed(LlmResponse),
 }

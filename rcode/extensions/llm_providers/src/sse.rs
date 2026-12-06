@@ -106,11 +106,19 @@ impl SseDecoder {
     }
 }
 
+/// One readable stream fragment in provider order.
+pub(crate) enum AssembledDelta {
+    /// Answer text, forwarded as `LlmStreamEvent::TextDelta`.
+    Text(String),
+    /// Explicitly identified readable thinking, forwarded as `LlmStreamEvent::ThinkingDelta`.
+    Thinking(String),
+}
+
 /// Result of feeding one SSE frame into a provider-specific assembler.
 #[derive(Default)]
 pub(crate) struct Assembled {
-    /// Ordered text deltas to forward as `LlmStreamEvent::TextDelta`.
-    pub deltas: Vec<String>,
+    /// Ordered text and thinking deltas to forward in arrival order.
+    pub deltas: Vec<AssembledDelta>,
     /// Terminal assembled response, emitted as `LlmStreamEvent::Completed`.
     pub completed: Option<LlmResponse>,
 }
@@ -164,7 +172,7 @@ struct StreamDriver<A: SseAssembler> {
     scope: Scope,
     decoder: SseDecoder,
     assembler: A,
-    pending: VecDeque<String>,
+    pending: VecDeque<AssembledDelta>,
     terminal: Option<LlmResponse>,
     pending_error: Option<CoreError>,
     finished: bool,
@@ -175,8 +183,14 @@ impl<A: SseAssembler> StreamDriver<A> {
     async fn next_event(&mut self) -> Option<CoreResult<LlmStreamEvent>> {
         loop {
             while let Some(delta) = self.pending.pop_front() {
-                if !delta.is_empty() {
-                    return Some(Ok(LlmStreamEvent::TextDelta(delta)));
+                match delta {
+                    AssembledDelta::Text(text) if !text.is_empty() => {
+                        return Some(Ok(LlmStreamEvent::TextDelta(text)));
+                    }
+                    AssembledDelta::Thinking(text) if !text.is_empty() => {
+                        return Some(Ok(LlmStreamEvent::ThinkingDelta(text)));
+                    }
+                    AssembledDelta::Text(_) | AssembledDelta::Thinking(_) => {}
                 }
             }
             if let Some(response) = self.terminal.take() {

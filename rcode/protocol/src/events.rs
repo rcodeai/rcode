@@ -137,11 +137,22 @@ pub struct LlmRequestSentEvent {
     pub tool_count: usize,
 }
 
-/// Published for each incremental streamed text delta from a provider.
+/// Published for each incremental streamed answer-text delta from a provider.
 ///
 /// Spec: PROTO-API-03
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LlmResponseChunkEvent {
+    pub session_id: SessionId,
+    pub agent_id: AgentId,
+    pub turn_id: TurnId,
+    pub delta: String,
+}
+
+/// Published for each incremental streamed provider-thinking delta, separate from answer text.
+///
+/// Spec: PROTO-API-03
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LlmThinkingChunkEvent {
     pub session_id: SessionId,
     pub agent_id: AgentId,
     pub turn_id: TurnId,
@@ -400,6 +411,8 @@ pub mod topics {
         EventTopic::new("llm.request.sent", DeliveryMode::Broadcast);
     pub const LLM_RESPONSE_CHUNK: EventTopic<LlmResponseChunkEvent> =
         EventTopic::new("llm.response.chunk", DeliveryMode::Broadcast);
+    pub const LLM_THINKING_CHUNK: EventTopic<LlmThinkingChunkEvent> =
+        EventTopic::new("llm.thinking.chunk", DeliveryMode::Broadcast);
     pub const LLM_RESPONSE_COMPLETED: EventTopic<LlmResponseCompletedEvent> =
         EventTopic::new("llm.response.completed", DeliveryMode::Broadcast);
     pub const LLM_ERROR: EventTopic<LlmErrorEvent> =

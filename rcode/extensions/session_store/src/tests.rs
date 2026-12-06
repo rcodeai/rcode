@@ -21,8 +21,8 @@ use rcode_core::{
     TOPIC_CONFIG_RESTART_REQUIRED,
 };
 use rcode_protocol::{
-    AgentId, DialogMessage, Role, SessionId, SessionMeta, SessionStore, ToolCallRequest,
-    ToolCallResult,
+    AgentId, DialogMessage, Role, SessionId, SessionMeta, SessionStore, ThinkingDisplay,
+    ToolCallRequest, ToolCallResult, TurnId, THINKING_DISPLAY_KEY,
 };
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
@@ -197,6 +197,16 @@ fn rich_messages() -> Vec<DialogMessage> {
     assistant
         .extra
         .insert("provider".to_string(), json!({"name": "mock", "latency_ms": 7}));
+    // Display-only thinking shares the persisted open metadata slot with unrelated extras
+    // (`PROTO-API-01`, `PROTO-API-03`).
+    assistant.extra.insert(
+        THINKING_DISPLAY_KEY.to_string(),
+        serde_json::to_value(ThinkingDisplay {
+            turn_id: TurnId::new("turn-1"),
+            text: "reviewed the request before answering".to_string(),
+        })
+        .expect("serialize thinking display"),
+    );
 
     let result = ToolCallResult {
         call_id: "call-1".to_string(),

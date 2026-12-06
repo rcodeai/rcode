@@ -7,7 +7,7 @@ use crate::schema::{
     arguments_from_value, map_finish_reason, parse_arguments_json, tool_json_schema,
     validate_tool_call_ids,
 };
-use crate::sse::{stream_response, Assembled, SseAssembler, SseEvent};
+use crate::sse::{stream_response, Assembled, AssembledDelta, SseAssembler, SseEvent};
 use crate::transport::{AuthStyle, WireClient};
 use crate::{external, now_ms};
 use reqwest::Client;
@@ -243,10 +243,12 @@ struct CompletionChoice {
     finish_reason: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 struct CompletionMessage {
     #[serde(default)]
     content: Option<String>,
+    #[serde(default)]
+    reasoning_content: Option<String>,
     #[serde(default)]
     tool_calls: Vec<CompletionToolCall>,
 }
@@ -300,10 +302,7 @@ fn parse_completion(provider_id: &str, value: Value) -> CoreResult<LlmResponse> 
     let choice = completion.choices.into_iter().next().ok_or_else(|| {
         external(format!("{provider_id} returned no completion choices"))
     })?;
-    let message = choice.message.unwrap_or(CompletionMessage {
-        content: None,
-        tool_calls: Vec::new(),
-    });
+    let message = choice.message.unwrap_or_default();
     let mut tool_calls = Vec::with_capacity(message.tool_calls.len());
     for (index, call) in message.tool_calls.into_iter().enumerate() {
         tool_calls.push(parse_tool_call(provider_id, index, call)?);
@@ -316,6 +315,11 @@ fn parse_completion(provider_id: &str, value: Value) -> CoreResult<LlmResponse> 
     }
     if let Some(model) = completion.model {
         extra.insert("model".to_string(), Value::String(model));
+    }
+    if let Some(thinking) = message.reasoning_content {
+        if !thinking.is_empty() {
+            extra.insert("thinking".to_string(), Value::String(thinking));
+        }
     }
     let usage = completion.usage.unwrap_or_default().to_usage();
     Ok(LlmResponse {
@@ -382,6 +386,8 @@ struct ChunkDelta {
     #[serde(default)]
     content: Option<String>,
     #[serde(default)]
+    reasoning_content: Option<String>,
+    #[serde(default)]
     tool_calls: Vec<ChunkToolCall>,
 }
 
@@ -414,6 +420,7 @@ struct ToolCallAccumulator {
 struct OpenAiAssembler {
     provider_id: String,
     text: String,
+    thinking: String,
     calls: BTreeMap<u32, ToolCallAccumulator>,
     finish_reason: Option<String>,
     usage: TokenUsage,
@@ -426,6 +433,7 @@ impl OpenAiAssembler {
         Self {
             provider_id,
             text: String::new(),
+            thinking: String::new(),
             calls: BTreeMap::new(),
             finish_reason: None,
             usage: TokenUsage::default(),
@@ -464,6 +472,13 @@ impl OpenAiAssembler {
         }
         validate_tool_call_ids(&self.provider_id, &tool_calls)?;
         let finish_reason = map_finish_reason(self.finish_reason.as_deref(), !tool_calls.is_empty());
+        let mut extra = std::mem::take(&mut self.extra);
+        if !self.thinking.is_empty() {
+            extra.insert(
+                "thinking".to_string(),
+                Value::String(std::mem::take(&mut self.thinking)),
+            );
+        }
         Ok(LlmResponse {
             message: DialogMessage::assistant(
                 std::mem::take(&mut self.text),
@@ -472,7 +487,7 @@ impl OpenAiAssembler {
             ),
             finish_reason,
             usage: self.usage,
-            extra: std::mem::take(&mut self.extra),
+            extra,
         })
     }
 }
@@ -525,10 +540,16 @@ impl SseAssembler for OpenAiAssembler {
 
         let mut deltas = Vec::new();
         if let Some(choice) = chunk.choices.into_iter().next() {
+            if let Some(reasoning) = choice.delta.reasoning_content {
+                if !reasoning.is_empty() {
+                    self.thinking.push_str(&reasoning);
+                    deltas.push(AssembledDelta::Thinking(reasoning));
+                }
+            }
             if let Some(content) = choice.delta.content {
                 if !content.is_empty() {
                     self.text.push_str(&content);
-                    deltas.push(content);
+                    deltas.push(AssembledDelta::Text(content));
                 }
             }
             let provider_id = self.provider_id.as_str();

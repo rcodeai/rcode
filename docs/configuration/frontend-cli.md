@@ -15,6 +15,7 @@ Use `[frontend_cli]` to adjust the interactive chatbot prompt, local history, an
 | `show_subagent_tree` | Boolean; `true` | Shows subagent spawn and completion notices for the focused session. |
 | `show_tool_output` | Boolean; `true` | Shows tool start/completion notices and raw tool output chunks. Set it to `false` to reduce terminal noise. |
 | `enable_mouse_scroll` | Boolean; `false` | Enables mouse-wheel transcript scrolling in the TUI when true. Hot-reloadable. |
+| `show_thinking` | Boolean; `false` | TUI-only display preference. When true, expands provider-supplied thinking text in the live and replayed transcript instead of one `thinking` hint per turn. Display-only and hot-reloadable; see [Thinking display](#thinking-display). |
 | `status_bar` | Array of strings; `["{turn_status}", "{background_busy}", "{model}", "config v{config_version}"]` | TUI status-bar templates. Each string supports `{key}` substitutions and formatting tags; see [TUI formatting and status bar](#tui-formatting-and-status-bar). |
 | `divider_color` | String; `"dark_gray"` | TUI divider color, drawn immediately above the status bar. |
 
@@ -53,6 +54,7 @@ enable_syntax_highlighting = true
 show_subagent_tree = true
 show_tool_output = true
 enable_mouse_scroll = false
+show_thinking = false
 
 [frontend_cli.keybindings]
 submit = "enter"
@@ -64,6 +66,24 @@ scroll_up = "pageup"
 scroll_down = "pagedown"
 quit = "ctrl+q"
 ```
+
+## Thinking display
+
+Some providers can return readable reasoning text (thinking) separately from answer text. TUI builds retain that text in the per-session transcript, including for background sessions and turns that are still running, and they restore completed thinking when a stored session is reopened. The plain line-oriented CLI does not display thinking.
+
+With `show_thinking = false` (the default), each turn that produced thinking shows one `thinking` hint, no matter how many streamed fragments or model calls contributed. With `show_thinking = true`, the TUI renders the retained text literally as it arrives. Changing the setting applies immediately to retained live and replayed content.
+
+When a successful response includes completed readable thinking, rcode saves it with the assistant message as display-only history metadata: the reserved `thinking_display` field records the generating turn ID and the thinking text. Because it belongs to the message, it is preserved by stored conversation history and by checkpoints that capture that history, and it is visible to history readers and to subscribers of the completed-response event. It is not a separate output or transcript record, and the completed-response event does not add a second copy to the live transcript.
+
+When the TUI reopens a stored session, it seeds replayed thinking from valid `thinking_display` metadata before the associated answer and applies the current `show_thinking` value and any temporary `/thinking` choice. Only completed responses that were stored can be restored; streamed fragments from unfinished, failed, or otherwise uncompleted attempts are not recoverable, and messages with missing, malformed, or empty metadata show nothing. Replay uses the stored turn ID to group thinking and does not reconstruct the original order of stream fragments.
+
+Thinking is display-only. The runtime strips the metadata from request-message copies before the before-request hook and the provider request, so thinking never appears in a future model request, is never sent back to the provider, and never becomes provider-native reasoning continuation state; provider-native signatures and `redacted_thinking` content are not displayed or stored. The setting does not change the model, the requested reasoning effort, request encoding, or conversation context. Neither the hint nor the thinking text enters the generic output hook or the daemon output relay. Live thinking retention remains subject to the normal transcript retention limit.
+
+### `/thinking` command
+
+In TUI builds, `/thinking on` expands retained thinking and `/thinking off` collapses it back to the hint. Bare `/thinking` toggles the current display preference. An invalid argument prints usage without changing the preference. The command works while a turn is active, affects only the current frontend instance, and never writes configuration; it is not available in the plain CLI.
+
+The `/thinking` choice is temporary. Whenever rcode applies a newer effective configuration version, the configured `show_thinking` value replaces the temporary choice, even if `show_thinking` itself did not change. Rejected reloads and reloads that apply no new effective version (an `Unchanged` result, or a pending-only `Partial` with no effective change) leave the temporary choice in place. Set `show_thinking` in configuration to persist a preference across such reloads and restarts.
 
 ## TUI formatting and status bar
 

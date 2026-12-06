@@ -38,6 +38,17 @@ For security, prefer `api_key_env` or a command that retrieves a key from a secr
 
 The provider timeout and retry fields are fallbacks. During normal agent turns, `agent_runtime` sends `request_timeout_ms` and `max_retries` as explicit per-request values, so those settings normally take precedence over `default_timeout_ms` and `default_max_retries`. Provider defaults remain useful to other callers that leave the corresponding request field unset. See [Agent runtime](/configuration/agent-runtime) for the turn-level settings.
 
+## Readable thinking output
+
+Some endpoints return readable reasoning or thinking text separately from the answer. The adapters pass that text through for display when the provider supplies it:
+
+- **OpenAI and `openai_compat`**: the adapter reads the selected choice's optional `delta.reasoning_content` while streaming and `message.reasoning_content` on a complete response.
+- **Anthropic**: the adapter reads readable `thinking` blocks and streamed `thinking_delta` fragments, including non-empty initial block text.
+
+The adapters do not infer thinking from ordinary answer text or synthesize it when it is absent. Availability is provider-, endpoint-, and model-specific: an OpenAI-compatible gateway may omit `reasoning_content` even when its model reasons internally. Only readable thinking text is carried; provider-native signatures and `redacted_thinking` content are not displayed or stored. When present, non-empty thinking is forwarded separately from answer text during streaming, and the assembled text is available in the completed response data. When a response completes successfully, the agent runtime saves that thinking as display-only metadata on the appended assistant message with the generating turn ID. The metadata is stored with conversation history, preserved by checkpoints that capture that history, visible to history readers and to subscribers of the completed-response event, and stripped from request-message copies before the before-request hook and the provider request. Unfinished streamed fragments and failed or incomplete attempts are not stored.
+
+This pass-through does not change request encoding or add provider-specific reasoning continuation. Thinking is never sent back to the provider and is not part of a future model request. Whether reasoning is requested and how much effort it uses are governed separately by the model specification's optional `thinking_level` and the provider request settings, not by whether a frontend displays the thinking. For the TUI display setting, `/thinking`, and replay behavior, see [CLI frontend configuration](/configuration/frontend-cli#thinking-display).
+
 ## Examples
 
 ### OpenAI

@@ -82,6 +82,15 @@ pub struct DialogMessage {
     pub extra: serde_json::Map<String, Value>,
 }
 
+/// Reserved `DialogMessage.extra` key for persisted display-only thinking.
+pub const THINKING_DISPLAY_KEY: &str = "thinking_display";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThinkingDisplay {
+    pub turn_id: TurnId,
+    pub text: String,
+}
+
 impl DialogMessage {
     pub fn system(content: impl Into<String>, timestamp_ms: u64) -> Self;
     pub fn user(content: impl Into<String>, timestamp_ms: u64) -> Self;
@@ -373,10 +382,19 @@ pub struct LlmResponseChunkEvent {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LlmThinkingChunkEvent {
+    pub session_id: SessionId,
+    pub agent_id: AgentId,
+    pub turn_id: TurnId,
+    pub delta: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LlmResponseCompletedEvent {
     pub session_id: SessionId,
     pub agent_id: AgentId,
     pub turn_id: TurnId,
+    /// Completed assistant message, including any persisted display-only thinking (`PROTO-API-01`).
     pub message: DialogMessage,
     pub finish_reason: FinishReason,
     pub usage: TokenUsage,
@@ -545,6 +563,7 @@ pub mod topics {
     pub const AGENT_MAILBOX_MESSAGE: EventTopic<AgentMailboxMessage> = EventTopic::new("agent.mailbox.message", DeliveryMode::Reliable);
     pub const LLM_REQUEST_SENT: EventTopic<LlmRequestSentEvent> = EventTopic::new("llm.request.sent", DeliveryMode::Broadcast);
     pub const LLM_RESPONSE_CHUNK: EventTopic<LlmResponseChunkEvent> = EventTopic::new("llm.response.chunk", DeliveryMode::Broadcast);
+    pub const LLM_THINKING_CHUNK: EventTopic<LlmThinkingChunkEvent> = EventTopic::new("llm.thinking.chunk", DeliveryMode::Broadcast);
     pub const LLM_RESPONSE_COMPLETED: EventTopic<LlmResponseCompletedEvent> = EventTopic::new("llm.response.completed", DeliveryMode::Broadcast);
     pub const LLM_ERROR: EventTopic<LlmErrorEvent> = EventTopic::new("llm.error", DeliveryMode::Broadcast);
     pub const TOOL_BATCH_REQUESTED: EventTopic<ToolBatchRequestedEvent> = EventTopic::new("tool.batch.requested", DeliveryMode::Broadcast);
@@ -742,7 +761,10 @@ pub struct LlmResponse {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LlmStreamEvent {
+    /// Incremental answer text only.
     TextDelta(String),
+    /// Explicitly identified readable provider thinking, not answer text.
+    ThinkingDelta(String),
     Completed(LlmResponse),
 }
 
@@ -772,6 +794,10 @@ impl ProviderRegistry {
     pub fn list(&self) -> Vec<String>;
 }
 ```
+
+`LlmResponse.extra["thinking"]` optionally carries completed readable provider thinking as a JSON string, including assembled streamed thinking. An absent, empty, or non-string field supplies no completed thinking. `ThinkingDelta` is distinct from answer text; exhaustive consumers of `LlmStreamEvent` must handle both variants.
+
+At successful response append, the runtime may store completed readable thinking in the assistant message as `ThinkingDisplay` under `THINKING_DISPLAY_KEY` (`PROTO-API-01`). `turn_id` identifies the generating turn and `text` is nonempty. Old records or malformed or empty display metadata supply no replayable thinking. The stored key is visible to history readers and in the completed-message event; the runtime removes it from request-message copies before `LLM_BEFORE_REQUEST`. Neither representation is provider-native continuation state.
 
 - **`PROTO-API-06` (`SessionStore`, `SessionLease`, `SessionController`, & `SubagentSpawner` Service Traits)**:
 
@@ -1178,6 +1204,7 @@ impl StatusBarRegistry {
 ## Acceptance / Verification
 
 - **`PROTO-ACC-01`**: Unit tests verify `Serialize`/`Deserialize` round-trips for all `PROTO-API-01` DTOs and all `PROTO-API-03` serializable event payloads, including a required root-first JSON-array round-trip of `WorkspacePolicy::ancestor_roots` and a deserialization failure when that field is absent (no silent empty default).
+  - Persisted `ThinkingDisplay` round-trips as assistant message metadata without changing answer content or unrelated metadata; older messages without the key remain readable.
 - **`PROTO-ACC-02`**: `cargo check -p rcode-protocol` succeeds with zero direct dependencies on `tokio`, HTTP/TLS, I/O, or extension crates.
 - **`PROTO-ACC-03`**: Unit tests verify all `keys::*`, `topics::*`, and `hooks::*` constant names, delivery modes, and error policies match `contracts.spec.md` (`CTR-API-03`, `CTR-EVT-02`, `CTR-HOOK-02`).
 - **`PROTO-ACC-04`**: Unit tests verify `ToolRegistry` (including duplicate rejection and allowlist filtering), `ProviderRegistry` (including duplicate rejection, `upsert`, and `remove`), `ArtifactStore`, `AgentMailbox` bounded FIFO overflow/drain (including the `AgentMailbox::new(0)` edge: zero capacity stays bounded, drops every incoming message, and `push` returns `true` for overflow), and `WorkspacePolicy::narrow` monotonic narrowing guarantees, including ordered multi-level ancestor-chain derivation (parent chain followed by the parent's root), isolation from `requested.ancestor_roots`, and explicit `.` preservation when the parent root is empty or `.`.

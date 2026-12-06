@@ -20,9 +20,9 @@ use rcode_protocol::hooks;
 use rcode_protocol::StatusBarRegistry;
 use rcode_protocol::topics;
 use rcode_protocol::{
-    session_metadata_keys, CommandContext, CommandRegistry, CommandSpec, FrontendOutputDisplayEvent,
-    FrontendOutputHookPayload, ModelSpec, SessionController, SessionId, SessionStore,
-    TurnCompletionStatus, TurnSubmittedEvent,
+    session_metadata_keys, AgentId, CommandContext, CommandRegistry, CommandSpec,
+    FrontendOutputDisplayEvent, FrontendOutputHookPayload, ModelSpec, SessionController, SessionId,
+    SessionStore, TurnCompletionStatus, TurnId, TurnSubmittedEvent,
 };
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -31,6 +31,18 @@ use tokio::sync::watch;
 
 const MODEL_USAGE: &str =
     "usage: /model [<provider/model[:level]> [fallback1 ...] | fallbacks <spec1,spec2,...|clear> | reset]";
+
+#[cfg(feature = "tui")]
+const THINKING_USAGE: &str = "usage: /thinking [on|off]";
+
+/// Identity of answer bookkeeping: session, agent, and turn. A turn may issue several provider
+/// calls (the tool loop), which are separated at completion boundaries; subagents run under
+/// their own agent and turn IDs.
+type AnswerKey = (SessionId, AgentId, TurnId);
+
+fn answer_key(session_id: &SessionId, agent_id: &AgentId, turn_id: &TurnId) -> AnswerKey {
+    (session_id.clone(), agent_id.clone(), turn_id.clone())
+}
 
 enum LineOutcome {
     Continue,
@@ -67,8 +79,15 @@ pub(crate) struct Ui {
     open_streams: HashSet<Option<SessionId>>,
     stored_only_sessions: HashSet<SessionId>,
     seeded_history: HashSet<SessionId>,
-    /// Sessions whose active turn produced assistant text (prevents duplicate fallback text).
-    turn_text: HashSet<SessionId>,
+    /// Calls whose answer text was already rendered as stream chunks; cleared when that call's
+    /// completion is handled so only the same call is deduplicated.
+    streamed_answers: HashSet<AnswerKey>,
+    /// Turns whose latest completed model response text was rendered; drives the turn-level
+    /// `final_content` fallback only when no final response text reached the transcript.
+    rendered_answers: HashSet<AnswerKey>,
+    /// Temporary TUI-local `/thinking` choice; `None` follows the effective configuration.
+    #[cfg(feature = "tui")]
+    thinking_override: Option<bool>,
     interrupt_count: u64,
 }
 
@@ -102,7 +121,10 @@ impl Ui {
             open_streams: HashSet::new(),
             stored_only_sessions: HashSet::new(),
             seeded_history: HashSet::new(),
-            turn_text: HashSet::new(),
+            streamed_answers: HashSet::new(),
+            rendered_answers: HashSet::new(),
+            #[cfg(feature = "tui")]
+            thinking_override: None,
             interrupt_count: 0,
         }
     }
@@ -260,6 +282,8 @@ impl Ui {
     /// Applies the latest committed `"frontend_cli"` snapshot without restarting (`CLI-ACC-03`).
     fn apply_config(&mut self) -> CoreResult<()> {
         let snapshot = self.scope.config();
+        #[cfg(feature = "tui")]
+        let previous_version = self.config_version;
         let config = match snapshot.section::<CliConfig>(CONFIG_NAMESPACE) {
             Ok(Some(config)) => config,
             Ok(None) => CliConfig::default(),
@@ -274,6 +298,13 @@ impl Ui {
         #[cfg(feature = "tui")]
         {
             self.parsed_config_snapshot = Arc::clone(&snapshot);
+            if self.config_version != previous_version {
+                // Each newer effective version, including an effective `Partial`, replaces the
+                // temporary `/thinking` choice; repeated observations of the same version,
+                // rejected reloads, `Unchanged`, and pending-only `Partial` do not
+                // (`CLI-API-02`, `CLI-ACC-16`).
+                self.thinking_override = None;
+            }
         }
         lock(&self.state).config = config;
         Ok(())
@@ -470,6 +501,8 @@ impl Ui {
             history: state.history.entries(),
             focused: state.focused.as_ref(),
             #[cfg(feature = "tui")]
+            show_thinking: self.thinking_override.unwrap_or(state.config.show_thinking),
+            #[cfg(feature = "tui")]
             prompt_explicit: self
                 .parsed_config_snapshot
                 .raw_section(CONFIG_NAMESPACE)
@@ -556,6 +589,12 @@ impl Ui {
         self.open_streams.clear();
         self.surface.finish_stream().await?;
         Ok(true)
+    }
+
+    /// Drops answer bookkeeping for a session that no longer exists.
+    fn forget_session_answers(&mut self, session_id: &SessionId) {
+        self.streamed_answers.retain(|key| &key.0 != session_id);
+        self.rendered_answers.retain(|key| &key.0 != session_id);
     }
 
     async fn write_line(&mut self, kind: OutputKind, text: &str) -> CoreResult<()> {
@@ -673,7 +712,7 @@ impl Ui {
                 self.seeded_history.remove(&session_id);
                 self.open_streams
                     .retain(|open| open.as_ref() != Some(&session_id));
-                self.turn_text.remove(&session_id);
+                self.forget_session_answers(&session_id);
                 if focused_before != focused_after {
                     if let Some(focused) = focused_after.as_ref() {
                         self.seed_and_focus_session(focused).await?;
@@ -698,14 +737,17 @@ impl Ui {
                     }
                     state.focused.as_ref() == Some(&session_id)
                 };
-                let had_text = self.turn_text.remove(&session_id);
+                let key = answer_key(&session_id, &payload.agent_id, &payload.turn_id);
+                let rendered = self.rendered_answers.remove(&key);
+                let streamed = self.streamed_answers.remove(&key);
+                let had_final_text = rendered || streamed;
                 if !focused && !self.surface.isolates_session_transcripts() {
                     return Ok(false);
                 }
                 self.finish_stream_for(Some(&session_id)).await?;
                 match payload.status {
                     TurnCompletionStatus::Completed => {
-                        if !had_text {
+                        if !had_final_text {
                             if let Some(content) = payload
                                 .final_content
                                 .as_ref()
@@ -777,6 +819,9 @@ impl Ui {
                 Ok(false)
             }
             BusEvent::TurnStarted(payload) => {
+                let key = answer_key(&payload.session_id, &payload.agent_id, &payload.turn_id);
+                self.streamed_answers.remove(&key);
+                self.rendered_answers.remove(&key);
                 lock(&self.state).busy.insert(payload.session_id.clone());
                 Ok(false)
             }
@@ -796,22 +841,39 @@ impl Ui {
                     )
                     .await?;
                 if wrote {
-                    self.turn_text.insert(payload.session_id.clone());
+                    self.streamed_answers.insert(answer_key(
+                        &payload.session_id,
+                        &payload.agent_id,
+                        &payload.turn_id,
+                    ));
                 }
                 Ok(focused && wrote)
+            }
+            #[cfg(feature = "tui")]
+            BusEvent::LlmThinking(payload) => {
+                // Thinking never enters generic output, answer fallback bookkeeping, or the
+                // output relay; the TUI surface retains it in its session transcript
+                // (`CLI-API-07`, `CLI-ACC-16`).
+                if self.surface.supports_status_bar() {
+                    self.surface.write_thinking(&payload).await?;
+                }
+                Ok(false)
             }
             BusEvent::LlmCompleted(payload) => {
                 let focused = self.is_focused(&payload.session_id);
                 if !focused && !self.surface.isolates_session_transcripts() {
                     return Ok(false);
                 }
+                let key = answer_key(&payload.session_id, &payload.agent_id, &payload.turn_id);
+                // Only this call's own stream chunks suppress its completion text; a later
+                // call in the same turn (for example after a tool result) still renders.
+                let streamed = self.streamed_answers.remove(&key);
+                let mut rendered = streamed;
                 let mut wrote = self
                     .finish_stream_for(Some(&payload.session_id))
                     .await?;
-                if !self.turn_text.contains(&payload.session_id)
-                    && !payload.message.content.is_empty()
-                {
-                    wrote |= self
+                if !streamed && !payload.message.content.is_empty() {
+                    let content_wrote = self
                         .render_content(
                             OutputKind::Content,
                             Some(payload.session_id.clone()),
@@ -820,9 +882,15 @@ impl Ui {
                             focused,
                         )
                         .await?;
-                    if wrote {
-                        self.turn_text.insert(payload.session_id.clone());
-                    }
+                    rendered = content_wrote;
+                    wrote |= content_wrote;
+                }
+                // The latest completed call decides whether the turn-level `final_content`
+                // fallback would duplicate already-rendered response text.
+                if rendered {
+                    self.rendered_answers.insert(key);
+                } else {
+                    self.rendered_answers.remove(&key);
                 }
                 Ok(focused && wrote)
             }
@@ -942,6 +1010,14 @@ impl Ui {
                 Ok(focused && wrote)
             }
             BusEvent::SubagentCompleted(payload) => {
+                // Subagent turns never publish `TurnCompleted`, so their answer bookkeeping
+                // would otherwise outlive the child scope.
+                self.streamed_answers.retain(|key| {
+                    !(&key.0 == &payload.session_id && &key.1 == &payload.child_agent_id)
+                });
+                self.rendered_answers.retain(|key| {
+                    !(&key.0 == &payload.session_id && &key.1 == &payload.child_agent_id)
+                });
                 let focused = self.is_focused(&payload.session_id);
                 if (!focused && !self.surface.isolates_session_transcripts())
                     || !self.show_subagent_tree()
@@ -1121,20 +1197,27 @@ impl Ui {
             return Ok(LineOutcome::Continue);
         }
 
+        // Catch up already-committed effective versions before acting on this command so a
+        // temporary `/thinking` choice recorded now is logically newer than an earlier commit
+        // whose watch notification has not been processed yet (`CLI-API-02`, `CLI-ACC-16`).
+        self.apply_config()?;
         let command = parse(trimmed);
         if !self.focused_is_idle() && matches!(&command, Command::Prompt(_)) {
             self.notice("a turn is already running; wait for it to finish")
                 .await?;
             return Ok(LineOutcome::Continue);
         }
-        if !matches!(
+        let locally_handled = matches!(
             &command,
             Command::Config
                 | Command::Switch(_)
                 | Command::Exit
                 | Command::Prompt(_)
                 | Command::Empty
-        ) {
+        );
+        #[cfg(feature = "tui")]
+        let locally_handled = locally_handled || matches!(&command, Command::Thinking(_));
+        if !locally_handled {
             if let Some(registry) = self.scope.service::<CommandRegistry>() {
                 if matches!(&command, Command::Sessions) {
                     if let Err(error) = self.refresh_sessions(true, false).await {
@@ -1149,6 +1232,23 @@ impl Ui {
                 };
                 match registry.execute(&self.scope, &context, trimmed).await {
                     Ok(output) => {
+                        // `/help` delegates to the registry, which only knows shared commands.
+                        // Advertise the TUI-local `/thinking` command on that surface without
+                        // registering it or duplicating text a shared command already lists.
+                        #[cfg(feature = "tui")]
+                        let output = if matches!(&command, Command::Help)
+                            && self.surface.supports_status_bar()
+                            && !output.content.contains("/thinking")
+                        {
+                            let mut output = output;
+                            if let Some(entry) = crate::commands::registry_help_entry("/thinking") {
+                                output.content.push('\n');
+                                output.content.push_str(&entry);
+                            }
+                            output
+                        } else {
+                            output
+                        };
                         self.notice(&output.content).await?;
                     }
                     Err(error) => {
@@ -1172,6 +1272,8 @@ impl Ui {
             Command::Switch(session_id) => self.switch_session(session_id).await?,
             Command::Close(session_id) => self.close_session(session_id).await?,
             Command::Model(arguments) => self.update_model(arguments).await?,
+            #[cfg(feature = "tui")]
+            Command::Thinking(argument) => self.set_thinking(argument).await?,
             Command::Exit => {
                 self.scope.request_shutdown();
                 return Ok(LineOutcome::Exit);
@@ -1597,6 +1699,42 @@ impl Ui {
         self.finish_command().await
     }
 
+    /// TUI-local `/thinking [on|off]` preference; never mutates configuration (`CLI-API-06`,
+    /// `CLI-ACC-16`).
+    #[cfg(feature = "tui")]
+    async fn set_thinking(&mut self, argument: Option<String>) -> CoreResult<()> {
+        // Apply an already committed effective version first: the temporary choice must be
+        // logically newer than that commit even if its watch notification is still pending.
+        self.apply_config()?;
+        if !self.surface.supports_status_bar() {
+            // `/thinking` is a TUI-only local command, never a plain-mode command.
+            self.notice("unknown command: /thinking (try /help)").await?;
+            self.finish_command().await?;
+            return Ok(());
+        }
+        let current = self
+            .thinking_override
+            .unwrap_or_else(|| lock(&self.state).config.show_thinking);
+        let enabled = match argument.as_deref() {
+            None => !current,
+            Some("on") => true,
+            Some("off") => false,
+            Some(_) => {
+                self.notice(THINKING_USAGE).await?;
+                self.finish_command().await?;
+                return Ok(());
+            }
+        };
+        self.thinking_override = Some(enabled);
+        self.notice(if enabled {
+            "thinking display enabled"
+        } else {
+            "thinking display disabled"
+        })
+        .await?;
+        self.finish_command().await
+    }
+
     async fn close_session(&mut self, session_id: Option<String>) -> CoreResult<()> {
         let focused = { lock(&self.state).focused.clone() };
         let target = match session_id {
@@ -1635,7 +1773,7 @@ impl Ui {
                 self.seeded_history.remove(&target);
                 self.open_streams
                     .retain(|open| open.as_ref() != Some(&target));
-                self.turn_text.remove(&target);
+                self.forget_session_answers(&target);
                 if focused_before != focused_after {
                     if let Some(focused) = focused_after.as_ref() {
                         self.seed_and_focus_session(focused).await?;
@@ -2142,5 +2280,480 @@ mod transcript_isolation_tests {
             log.focused,
             vec![Some(background), Some(first)]
         );
+    }
+}
+
+#[cfg(all(test, feature = "tui"))]
+mod thinking_tests {
+    use super::*;
+    use rcode_core::{ConfigDocument, ScopeFilter};
+    use rcode_protocol::{
+        AgentId, DialogMessage, FinishReason, LlmResponseChunkEvent, LlmResponseCompletedEvent,
+        LlmThinkingChunkEvent, TokenUsage, ToolCallRequest, TurnCompletedEvent, TurnId,
+    };
+    use std::time::Duration;
+
+    #[derive(Default)]
+    struct ThinkingLog {
+        thinking: Vec<(SessionId, String)>,
+        writes: Vec<(Option<SessionId>, String, bool)>,
+        views: Vec<bool>,
+    }
+
+    struct ThinkingSurface {
+        log: Arc<Mutex<ThinkingLog>>,
+        tui: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl Surface for ThinkingSurface {
+        fn accepts_input_while_busy(&self) -> bool {
+            true
+        }
+
+        fn isolates_session_transcripts(&self) -> bool {
+            true
+        }
+
+        fn supports_status_bar(&self) -> bool {
+            self.tui
+        }
+
+        async fn write(
+            &mut self,
+            kind: OutputKind,
+            content: &str,
+            stream_chunk: bool,
+        ) -> CoreResult<()> {
+            self.write_session(None, kind, content, stream_chunk).await
+        }
+
+        async fn write_session(
+            &mut self,
+            session_id: Option<&SessionId>,
+            _kind: OutputKind,
+            content: &str,
+            stream_chunk: bool,
+        ) -> CoreResult<()> {
+            self.log
+                .lock()
+                .expect("thinking log lock")
+                .writes
+                .push((session_id.cloned(), content.to_string(), stream_chunk));
+            Ok(())
+        }
+
+        async fn write_thinking(
+            &mut self,
+            event: &LlmThinkingChunkEvent,
+        ) -> CoreResult<()> {
+            self.log
+                .lock()
+                .expect("thinking log lock")
+                .thinking
+                .push((event.session_id.clone(), event.delta.clone()));
+            Ok(())
+        }
+
+        async fn finish_stream(&mut self) -> CoreResult<()> {
+            Ok(())
+        }
+
+        async fn show_prompt(&mut self, _prompt: &str) -> CoreResult<()> {
+            Ok(())
+        }
+
+        async fn next_input(&mut self) -> CoreResult<Option<InputEvent>> {
+            std::future::pending().await
+        }
+
+        fn sync(&mut self, view: &UiView<'_>) -> CoreResult<()> {
+            self.log
+                .lock()
+                .expect("thinking log lock")
+                .views
+                .push(view.show_thinking);
+            Ok(())
+        }
+    }
+
+    fn scope_with(show_thinking: bool) -> Scope {
+        let config = CliConfig {
+            show_thinking,
+            ..CliConfig::default()
+        };
+        let mut document = ConfigDocument::new();
+        document.insert(
+            "frontend_cli".to_string(),
+            serde_json::to_value(&config).expect("CLI config serializes"),
+        );
+        Scope::new_root(document)
+    }
+
+    fn ui(
+        scope: &Scope,
+        state: Arc<Mutex<CliState>>,
+        log: Arc<Mutex<ThinkingLog>>,
+        tui: bool,
+    ) -> Ui {
+        let events = EventStreams::subscribe(scope).expect("event subscriptions");
+        Ui::new(
+            scope.clone(),
+            state,
+            Arc::new(DrainControl::new()),
+            Box::new(ThinkingSurface { log, tui }),
+            events,
+        )
+    }
+
+    fn display_show_thinking(ui: &Ui) -> bool {
+        ui.thinking_override
+            .unwrap_or_else(|| lock(&ui.state).config.show_thinking)
+    }
+
+    #[tokio::test]
+    async fn override_survives_same_version_and_resets_on_the_next_effective_version() {
+        let scope = scope_with(true);
+        let state = Arc::new(Mutex::new(CliState::default()));
+        let log = Arc::new(Mutex::new(ThinkingLog::default()));
+        let mut ui = ui(&scope, Arc::clone(&state), Arc::clone(&log), true);
+        ui.apply_config().expect("initial config applies");
+        assert!(display_show_thinking(&ui));
+
+        ui.handle_line("/thinking off")
+            .await
+            .expect("thinking off applies");
+        assert_eq!(ui.thinking_override, Some(false));
+        assert!(
+            lock(&ui.state).config.show_thinking,
+            "a local command must never mutate configuration"
+        );
+        assert!(!display_show_thinking(&ui));
+
+        // Repeated observations of the same version never reset the temporary choice.
+        ui.apply_config().expect("same version applies");
+        ui.apply_config().expect("same version applies again");
+        assert_eq!(ui.thinking_override, Some(false));
+
+        // A real committed version replaces the choice with the effective configured value,
+        // even though the commit leaves `show_thinking` unchanged.
+        scope
+            .config_store()
+            .freeze_startup()
+            .expect("config store freezes");
+        let reloaded = CliConfig {
+            prompt: "reloaded> ".to_string(),
+            show_thinking: true,
+            ..CliConfig::default()
+        };
+        let mut document = ConfigDocument::new();
+        document.insert(
+            "frontend_cli".to_string(),
+            serde_json::to_value(&reloaded).expect("CLI config serializes"),
+        );
+        scope
+            .config_store()
+            .propose_reload(&scope, document)
+            .await
+            .expect("reload commits a new effective version");
+        ui.apply_config().expect("newer version applies");
+        assert_eq!(ui.thinking_override, None);
+        assert!(display_show_thinking(&ui));
+        ui.sync().expect("sync observes the restored preference");
+        assert_eq!(
+            log.lock().expect("thinking log lock").views.last(),
+            Some(&true)
+        );
+
+        // A bare toggle operates on the restored effective value.
+        ui.handle_line("/thinking")
+            .await
+            .expect("bare thinking toggles");
+        assert_eq!(ui.thinking_override, Some(false));
+
+        // Invalid usage reports usage without changing the preference.
+        ui.handle_line("/thinking sideways")
+            .await
+            .expect("invalid usage is handled");
+        assert_eq!(ui.thinking_override, Some(false));
+        assert!(!display_show_thinking(&ui));
+    }
+
+    #[tokio::test]
+    async fn thinking_is_not_answer_text_and_keeps_completion_fallback() {
+        let scope = scope_with(false);
+        let session = SessionId::new("s-1");
+        let background = SessionId::new("s-2");
+        let state = Arc::new(Mutex::new(CliState::default()));
+        lock(&state).focused = Some(session.clone());
+        let log = Arc::new(Mutex::new(ThinkingLog::default()));
+        let mut ui = ui(&scope, Arc::clone(&state), Arc::clone(&log), true);
+        ui.apply_config().expect("initial config applies");
+        let mut output = scope
+            .event_bus()
+            .subscribe(&topics::FRONTEND_OUTPUT_DISPLAY, ScopeFilter::All)
+            .expect("output subscription");
+
+        for (session_id, delta) in [
+            (session.clone(), "reasoning"),
+            (background.clone(), "background reasoning"),
+        ] {
+            let wrote = ui
+                .handle_event(BusEvent::LlmThinking(Arc::new(LlmThinkingChunkEvent {
+                    session_id: session_id.clone(),
+                    agent_id: AgentId::new("agent-0"),
+                    turn_id: TurnId::new("turn-1"),
+                    delta: delta.to_string(),
+                })))
+                .await
+                .expect("thinking handles");
+            assert!(!wrote);
+        }
+
+        {
+            let log = log.lock().expect("thinking log lock");
+            assert_eq!(
+                log.thinking,
+                vec![
+                    (session.clone(), "reasoning".to_string()),
+                    (background, "background reasoning".to_string()),
+                ]
+            );
+            assert!(
+                log.writes.is_empty(),
+                "thinking must not use generic output"
+            );
+        }
+        assert!(
+            ui.streamed_answers.is_empty() && ui.rendered_answers.is_empty(),
+            "thinking is not answer bookkeeping"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), output.recv())
+                .await
+                .is_err(),
+            "thinking must not relay through frontend.output.display"
+        );
+
+        let wrote = ui
+            .handle_event(BusEvent::TurnCompleted(Arc::new(TurnCompletedEvent {
+                session_id: session.clone(),
+                agent_id: AgentId::new("agent-0"),
+                turn_id: TurnId::new("turn-1"),
+                status: TurnCompletionStatus::Completed,
+                final_content: Some("answer".to_string()),
+                error: None,
+                total_usage: TokenUsage::default(),
+            })))
+            .await
+            .expect("turn completion handles");
+        assert!(wrote);
+        let log = log.lock().expect("thinking log lock");
+        assert!(
+            log.writes.iter().any(|(session_id, content, stream_chunk)| {
+                session_id.as_ref() == Some(&session)
+                    && content == "answer"
+                    && !stream_chunk
+            }),
+            "completed-answer fallback must still render"
+        );
+    }
+
+    fn completed_response(
+        session: &SessionId,
+        agent: &str,
+        turn: &str,
+        content: &str,
+        finish_reason: FinishReason,
+        tool_calls: Vec<ToolCallRequest>,
+        timestamp_ms: u64,
+    ) -> BusEvent {
+        BusEvent::LlmCompleted(Arc::new(LlmResponseCompletedEvent {
+            session_id: session.clone(),
+            agent_id: AgentId::new(agent),
+            turn_id: TurnId::new(turn),
+            message: DialogMessage::assistant(content, tool_calls, timestamp_ms),
+            finish_reason,
+            usage: TokenUsage::default(),
+        }))
+    }
+
+    fn completion(session: &SessionId, agent: &str, turn: &str, content: &str) -> BusEvent {
+        BusEvent::TurnCompleted(Arc::new(TurnCompletedEvent {
+            session_id: session.clone(),
+            agent_id: AgentId::new(agent),
+            turn_id: TurnId::new(turn),
+            status: TurnCompletionStatus::Completed,
+            final_content: Some(content.to_string()),
+            error: None,
+            total_usage: TokenUsage::default(),
+        }))
+    }
+
+    #[tokio::test]
+    async fn non_stream_tool_call_does_not_suppress_the_next_calls_answer() {
+        let scope = scope_with(false);
+        let session = SessionId::new("s-1");
+        let state = Arc::new(Mutex::new(CliState::default()));
+        lock(&state).focused = Some(session.clone());
+        let log = Arc::new(Mutex::new(ThinkingLog::default()));
+        let mut ui = ui(&scope, Arc::clone(&state), Arc::clone(&log), true);
+        ui.apply_config().expect("initial config applies");
+
+        let tool_call = ToolCallRequest {
+            id: "call-1".to_string(),
+            name: "grep".to_string(),
+            arguments: serde_json::Map::new(),
+        };
+        assert!(
+            ui.handle_event(completed_response(
+                &session,
+                "agent-0",
+                "turn-1",
+                "I'll check",
+                FinishReason::ToolCalls,
+                vec![tool_call],
+                1,
+            ))
+            .await
+            .expect("first call handles")
+        );
+        assert!(
+            !ui.handle_event(BusEvent::LlmThinking(Arc::new(LlmThinkingChunkEvent {
+                session_id: session.clone(),
+                agent_id: AgentId::new("agent-0"),
+                turn_id: TurnId::new("turn-1"),
+                delta: "reasoning".to_string(),
+            })))
+            .await
+            .expect("thinking handles")
+        );
+        assert!(
+            ui.handle_event(completed_response(
+                &session,
+                "agent-0",
+                "turn-1",
+                "Here's the result",
+                FinishReason::Stop,
+                Vec::new(),
+                2,
+            ))
+            .await
+            .expect("second call handles")
+        );
+        assert!(
+            ui.handle_event(completion(&session, "agent-0", "turn-1", "Here's the result"))
+                .await
+                .expect("turn completion handles")
+        );
+
+        let log = log.lock().expect("thinking log lock");
+        let answers: Vec<&str> = log
+            .writes
+            .iter()
+            .filter(|(_, _, stream_chunk)| !stream_chunk)
+            .map(|(_, content, _)| content.as_str())
+            .collect();
+        assert_eq!(answers, vec!["I'll check", "Here's the result"]);
+        assert_eq!(
+            log.thinking,
+            vec![(session, "reasoning".to_string())],
+            "thinking stays out of answer output"
+        );
+        assert!(ui.streamed_answers.is_empty() && ui.rendered_answers.is_empty());
+    }
+
+    #[tokio::test]
+    async fn stream_dedup_is_scoped_to_the_calling_agent_and_turn() {
+        let scope = scope_with(false);
+        let session = SessionId::new("s-1");
+        let state = Arc::new(Mutex::new(CliState::default()));
+        lock(&state).focused = Some(session.clone());
+        let log = Arc::new(Mutex::new(ThinkingLog::default()));
+        let mut ui = ui(&scope, Arc::clone(&state), Arc::clone(&log), true);
+        ui.apply_config().expect("initial config applies");
+
+        assert!(
+            ui.handle_event(BusEvent::LlmChunk(Arc::new(LlmResponseChunkEvent {
+                session_id: session.clone(),
+                agent_id: AgentId::new("agent-0"),
+                turn_id: TurnId::new("turn-1"),
+                delta: "streamed".to_string(),
+            })))
+            .await
+            .expect("chunk handles")
+        );
+        // A different call identity in the same session must not inherit the stream marker.
+        assert!(
+            ui.handle_event(completed_response(
+                &session,
+                "agent-1",
+                "turn-2",
+                "other",
+                FinishReason::Stop,
+                Vec::new(),
+                2,
+            ))
+            .await
+            .expect("other call handles")
+        );
+        // The streamed call's own completion stays deduplicated. The sibling call above
+        // already closed this session's shared answer stream, so this completion writes
+        // nothing and reports no transcript output.
+        assert!(
+            !ui.handle_event(completed_response(
+                &session,
+                "agent-0",
+                "turn-1",
+                "streamed",
+                FinishReason::Stop,
+                Vec::new(),
+                3,
+            ))
+            .await
+            .expect("streamed completion handles")
+        );
+        assert!(
+            ui.handle_event(completion(&session, "agent-0", "turn-1", "streamed"))
+                .await
+                .expect("turn completion handles")
+        );
+
+        let log = log.lock().expect("thinking log lock");
+        let writes: Vec<&str> = log
+            .writes
+            .iter()
+            .map(|(_, content, _)| content.as_str())
+            .collect();
+        assert_eq!(writes, vec!["streamed", "other"]);
+    }
+
+    #[tokio::test]
+    async fn registry_help_advertises_local_thinking_only_in_tui() {
+        for tui in [true, false] {
+            let scope = scope_with(false);
+            scope
+                .register_service::<CommandRegistry>(Arc::new(CommandRegistry::new()))
+                .expect("command registry registers");
+            let state = Arc::new(Mutex::new(CliState::default()));
+            let log = Arc::new(Mutex::new(ThinkingLog::default()));
+            let mut ui = ui(&scope, state, Arc::clone(&log), tui);
+            ui.apply_config().expect("initial config applies");
+            ui.handle_line("/help").await.expect("help executes");
+
+            let log = log.lock().expect("thinking log lock");
+            let help = log
+                .writes
+                .iter()
+                .find(|(_, content, _)| content.contains("commands:"))
+                .map(|(_, content, _)| content.as_str())
+                .expect("delegated help output");
+            assert!(help.contains("/help"), "{help}");
+            assert_eq!(
+                help.matches("/thinking").count(),
+                if tui { 1 } else { 0 },
+                "local /thinking appears exactly once only on the TUI surface: {help}"
+            );
+        }
     }
 }
