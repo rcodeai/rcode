@@ -42,4 +42,8 @@ The tools and adapters column lists the named built-ins and provider adapters fr
 
 4. From `rcode/`, copy a standalone preset, such as `presets/minimal/` (see the [minimal template guide](/presets/minimal)) or `presets/chatbot/`, to `presets/my_preset/`. Add the extension crate under `[dependencies]` in `presets/my_preset/Cargo.toml`. `rcode-build` discovers and links it automatically.
 
+## Status bar providers
+
+In `init`, a custom extension can obtain the shared root `StatusBarRegistry` through `scope.get_or_init_service` and register a `StatusBarItemProvider` under a unique key. The synchronous `value` callback receives the current `Scope` and optional `SessionId`; it must not perform I/O. Publish `topics::STATUS_BAR_UPDATED` when a value changes: set `session_id` and `key` for a session/item update, or leave them `None` for a global/all-item refresh. See [CLI status-bar settings](/configuration/frontend-cli#tui-formatting-and-status-bar) and [daemon status RPC](/presets/daemon#methods).
+
 See the [architecture guide](/developer/architecture) for extension and protocol boundaries and the [configuration overview](/configuration/) for user-editable settings and reload behavior.

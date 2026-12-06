@@ -586,7 +586,7 @@ impl Extension for FrontendDaemonExtension {
     // Spec: DMN-API-05, CORE-API-09, EXT-INV-07. Every daemon-owned resource is live OS/RPC
     // state or configuration-derived wiring: accepted stream handles, connection permits and
     // counts, partial frames, request handlers and response writers, token buckets and session
-    // subscriptions, lifecycle notification buffers, scheduler generations/timers, the bound
+    // subscriptions, lifecycle/status notification buffers, scheduler generations/timers, the bound
     // listener, `bound_endpoint()`, and the observer-refreshed config cache. A committed
     // generation therefore carries no `frontend_daemon` payload.
     fn checkpoint_participation(&self) -> CheckpointParticipation {
@@ -703,10 +703,9 @@ impl Extension for FrontendDaemonExtension {
                 rpc::flush_connections(self.inner.connections()).await;
             }
             QuiescePhase::DrainObservers => {
-                // Drain already-queued `session.created`/`session.closed` notifications through
-                // the existing bounded forwarders under the slow-client loss rule. Nothing is
-                // fabricated or replayed, no write barrier is awaited, and no connection is
-                // closed here.
+                // Drain queued lifecycle and status notifications through existing bounded
+                // forwarders under the slow-client loss rule. Nothing is fabricated or replayed,
+                // no write barrier is awaited, and no connection is closed here.
                 rpc::drain_observers(self.inner.connections()).await;
             }
         }

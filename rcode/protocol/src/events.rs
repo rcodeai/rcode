@@ -246,6 +246,17 @@ pub struct FrontendOutputDisplayEvent {
     pub is_stream_chunk: bool,
 }
 
+/// Status bar item refresh notification (`PROTO-API-09`).
+///
+/// Spec: PROTO-API-03, PROTO-API-09
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatusBarUpdatedEvent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<SessionId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+}
+
 // --- Hook Payloads ---
 
 /// `session.before_turn` payload; may normalize, enrich, or short-circuit the input.
@@ -405,6 +416,8 @@ pub mod topics {
         EventTopic::new("tool.batch.completed", DeliveryMode::Broadcast);
     pub const FRONTEND_OUTPUT_DISPLAY: EventTopic<FrontendOutputDisplayEvent> =
         EventTopic::new("frontend.output.display", DeliveryMode::Broadcast);
+    pub const STATUS_BAR_UPDATED: EventTopic<StatusBarUpdatedEvent> =
+        EventTopic::new("status_bar.updated", DeliveryMode::Broadcast);
 }
 
 /// Canonical typed hooks (`CTR-HOOK-02`).

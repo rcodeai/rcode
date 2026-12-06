@@ -14,13 +14,14 @@ use crate::util::{lock_or_recover, now_ms};
 use crate::SOURCE;
 use async_trait::async_trait;
 use rcode_core::{CoreError, CoreResult, EventEnvelope, EventReceiver, EventTopic, Scope};
-use rcode_protocol::keys;
+use rcode_protocol::{keys, session_metadata_keys};
 use rcode_protocol::topics;
 use rcode_protocol::{
     AgentContextState, AgentId, AgentMailbox, AgentMailboxMessage, ArtifactStore, ContextMode,
-    DialogMessage, SessionClosedEvent, SessionController, SessionCreatedEvent, SessionId,
-    SessionMeta, SessionMetadataUpdatedEvent, SessionModelConfig, SessionStore, SubagentSpawner,
-    TokenUsage, TurnCompletedEvent, TurnCompletionStatus, TurnId, TurnSubmittedEvent,
+    DialogMessage, ModelSpec, SessionClosedEvent, SessionController, SessionCreatedEvent,
+    SessionId, SessionMeta, SessionMetadataUpdatedEvent, SessionModelConfig, SessionStore,
+    StatusBarItemProvider, StatusBarRegistry, SubagentSpawner, TokenUsage, TurnCompletedEvent,
+    TurnCompletionStatus, TurnId, TurnSubmittedEvent,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::future::{poll_fn, Future};
@@ -349,6 +350,133 @@ pub(crate) fn root_agent_id(session_id: &SessionId) -> AgentId {
 pub(crate) struct ActiveTurn {
     pub(crate) turn_id: TurnId,
     pub(crate) scope: Scope,
+}
+
+#[derive(Clone, Copy)]
+enum RuntimeStatusKind {
+    TurnStatus,
+    Model,
+    Session,
+    BackgroundBusy,
+}
+
+impl RuntimeStatusKind {
+    fn key(self) -> &'static str {
+        match self {
+            Self::TurnStatus => "turn_status",
+            Self::Model => "model",
+            Self::Session => "session",
+            Self::BackgroundBusy => "background_busy",
+        }
+    }
+}
+
+struct RuntimeStatusProvider {
+    kind: RuntimeStatusKind,
+    runtime: Weak<RuntimeCore>,
+}
+
+pub(crate) fn register_status_providers(
+    registry: &StatusBarRegistry,
+    runtime: &Arc<RuntimeCore>,
+) -> CoreResult<()> {
+    let runtime = Arc::downgrade(runtime);
+    for kind in [
+        RuntimeStatusKind::TurnStatus,
+        RuntimeStatusKind::Model,
+        RuntimeStatusKind::Session,
+        RuntimeStatusKind::BackgroundBusy,
+    ] {
+        registry.register(Arc::new(RuntimeStatusProvider {
+            kind,
+            runtime: runtime.clone(),
+        }))?;
+    }
+    Ok(())
+}
+
+impl StatusBarItemProvider for RuntimeStatusProvider {
+    fn key(&self) -> &'static str {
+        self.kind.key()
+    }
+
+    fn value(&self, scope: &Scope, session_id: Option<&SessionId>) -> Option<String> {
+        let Some(runtime) = self.runtime.upgrade() else {
+            return Some(String::new());
+        };
+        let value = match self.kind {
+            RuntimeStatusKind::TurnStatus => session_id
+                .and_then(|id| live_session(&runtime, id))
+                .filter(|session| lock_or_recover(&session.active_turn).is_some())
+                .map_or_else(String::new, |session| {
+                    format!("turn running in {}", status_session_label(&session))
+                }),
+            RuntimeStatusKind::Model => session_id
+                .and_then(|id| live_session(&runtime, id))
+                .map_or_else(String::new, |session| model_status(scope, &session)),
+            RuntimeStatusKind::Session => session_id
+                .and_then(|id| live_session(&runtime, id))
+                .map_or_else(String::new, |session| status_session_label(&session)),
+            RuntimeStatusKind::BackgroundBusy => {
+                background_busy_status(&runtime, session_id)
+            }
+        };
+        Some(value)
+    }
+}
+
+fn live_session(runtime: &RuntimeCore, session_id: &SessionId) -> Option<Arc<SessionHandle>> {
+    lock_or_recover(&runtime.sessions).get(session_id).cloned()
+}
+
+fn status_session_label(session: &SessionHandle) -> String {
+    let meta = lock_or_recover(&session.meta);
+    match meta.title.as_deref().filter(|title| !title.is_empty()) {
+        Some(title) => title.to_string(),
+        None => session.session_id.0.clone(),
+    }
+}
+
+fn model_status(scope: &Scope, session: &SessionHandle) -> String {
+    {
+        let meta = lock_or_recover(&session.meta);
+        if let Some(raw) = meta.metadata.get(session_metadata_keys::MODEL) {
+            return ModelSpec::parse(raw)
+                .map(|model| model.to_string())
+                .unwrap_or_default();
+        }
+    }
+
+    read_config(scope)
+        .map(|config| ModelSpec {
+            provider: config.default_provider,
+            model: config.default_model,
+            thinking_level: None,
+        })
+        .map(|model| model.to_string())
+        .unwrap_or_default()
+}
+
+/// Counts active or queued turns, but not `WorkerActivity::running`, which remains set until
+/// after `session.turn.completed` is published.
+fn background_busy_status(runtime: &RuntimeCore, focused: Option<&SessionId>) -> String {
+    let sessions = lock_or_recover(&runtime.sessions);
+    let mut busy_count = 0;
+    for (session_id, session) in sessions.iter() {
+        if focused == Some(session_id) {
+            continue;
+        }
+        let active = lock_or_recover(&session.active_turn).is_some();
+        let queued = lock_or_recover(&session.activity).queued > 0;
+        if active || queued {
+            busy_count += 1;
+        }
+    }
+    if busy_count == 0 {
+        String::new()
+    } else {
+        format!("{busy_count} background session(s) busy")
+    }
 }
 
 /// Shared runtime state registered as `SessionController` and `SubagentSpawner` services.

@@ -9,6 +9,64 @@ use std::path::PathBuf;
 /// Configuration namespace owned by this extension (`CLI-API-02`).
 pub(crate) const CONFIG_NAMESPACE: &str = "frontend_cli";
 
+pub(crate) const DEFAULT_PROMPT: &str = "rcode> ";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TuiColor {
+    DarkGray,
+    Gray,
+    Black,
+    White,
+    Red,
+    Green,
+    Yellow,
+    Blue,
+    Magenta,
+    Cyan,
+    Rust,
+    Rgb(u8, u8, u8),
+}
+
+pub(crate) fn parse_tui_color(value: &str) -> Option<TuiColor> {
+    match value {
+        "dark_gray" => Some(TuiColor::DarkGray),
+        "gray" => Some(TuiColor::Gray),
+        "black" => Some(TuiColor::Black),
+        "white" => Some(TuiColor::White),
+        "red" => Some(TuiColor::Red),
+        "green" => Some(TuiColor::Green),
+        "yellow" => Some(TuiColor::Yellow),
+        "blue" => Some(TuiColor::Blue),
+        "magenta" => Some(TuiColor::Magenta),
+        "cyan" => Some(TuiColor::Cyan),
+        "rust" => Some(TuiColor::Rust),
+        _ => {
+            let bytes = value.as_bytes();
+            if bytes.len() != 7 || bytes[0] != b'#' {
+                return None;
+            }
+            Some(TuiColor::Rgb(
+                hex_pair(bytes[1], bytes[2])?,
+                hex_pair(bytes[3], bytes[4])?,
+                hex_pair(bytes[5], bytes[6])?,
+            ))
+        }
+    }
+}
+
+fn hex_pair(high: u8, low: u8) -> Option<u8> {
+    Some((hex_nibble(high)? << 4) | hex_nibble(low)?)
+}
+
+fn hex_nibble(value: u8) -> Option<u8> {
+    match value {
+        b'0'..=b'9' => Some(value - b'0'),
+        b'a'..=b'f' => Some(value - b'a' + 10),
+        b'A'..=b'F' => Some(value - b'A' + 10),
+        _ => None,
+    }
+}
+
 /// User-facing terminal frontend settings (`CLI-API-02`).
 ///
 /// Spec: CLI-API-02
@@ -28,6 +86,10 @@ pub struct CliConfig {
     pub show_subagent_tree: bool,
     /// Renders tool start/completion notices and raw tool output chunks.
     pub show_tool_output: bool,
+    /// Status-bar templates resolved by the TUI (`CLI-API-07`).
+    pub status_bar: Vec<String>,
+    /// Named or hexadecimal divider color (`CLI-API-07`).
+    pub divider_color: String,
     /// TUI key chords; compiled only with the opt-in `tui` feature (`CLI-EXC-03`).
     #[cfg(feature = "tui")]
     pub keybindings: TuiKeybindings,
@@ -36,12 +98,19 @@ pub struct CliConfig {
 impl Default for CliConfig {
     fn default() -> Self {
         Self {
-            prompt: "rcode> ".to_string(),
+            prompt: DEFAULT_PROMPT.to_string(),
             history_file: None,
             enable_syntax_highlighting: false,
             enable_mouse_scroll: false,
             show_subagent_tree: true,
             show_tool_output: true,
+            status_bar: vec![
+                "{turn_status}".to_string(),
+                "{background_busy}".to_string(),
+                "{model}".to_string(),
+                "config v{config_version}".to_string(),
+            ],
+            divider_color: "dark_gray".to_string(),
             #[cfg(feature = "tui")]
             keybindings: TuiKeybindings::default(),
         }
@@ -55,6 +124,12 @@ impl CliConfig {
             if path.as_os_str().is_empty() {
                 return Err("frontend_cli.history_file must not be empty".to_string());
             }
+        }
+        if parse_tui_color(&self.divider_color).is_none() {
+            return Err(
+                "frontend_cli.divider_color must be a supported named color or #RRGGBB"
+                    .to_string(),
+            );
         }
         #[cfg(feature = "tui")]
         self.keybindings.validate()?;

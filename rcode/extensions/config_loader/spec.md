@@ -36,6 +36,7 @@ pub fn create_extension() -> rcode_core::CoreResult<std::sync::Arc<dyn rcode_cor
   - Installs the merged initial `ConfigDocument` via `scope.config_store().replace_initial(merged)?` (`CORE-API-07`) without emitting `config.reloaded` or changing the startup version. `replace_initial` is startup-only and returns `CoreResult<()>`; post-freeze calls fail with `CoreError::ConfigStoreStartupClosed`. This startup install is the only `replace_initial` call; reloads use `propose_reload`. Startup validation is then executed uniformly by `Engine::init` after all extensions register their `HOOK_CONFIG_VALIDATE` handlers (`CTR-INV-02`).
   - Registers `HOOK_CONFIG_VALIDATE` for `"config_loader"`, registers `Arc<dyn rcode_core::ConfigReloader>` in root `Services` (`CTR-API-02`), and declares the single restart-required path `["config_loader", "path"]` through `ConfigStore::declare_restart_required_with_comparator` with the stable comparator ID `"config_loader.path"` (`CORE-API-07`, `CFG-API-05`) before the startup registry freeze.
   - Obtains or initializes `CommandRegistry` (`PROTO-API-08`) on root `Services` via `scope.get_or_init_service(CommandRegistry::default)` and registers the `/reload` `SharedCommand` (`CommandArgKind::None`), delegating to its `ConfigReloader::reload_now()` implementation.
+  - Obtains or initializes the shared root `StatusBarRegistry` with `scope.get_or_init_service(StatusBarRegistry::default)` and registers the `config_version` status provider (`CFG-API-08`, `PROTO-API-09`).
 - `run(&self, scope: Scope)`: Runs debounced file watcher + manual reload channel + Unix `SIGHUP` listener until root cancellation.
 - `checkpoint_participation() -> rcode_core::CheckpointParticipation::Stateless` (`CFG-API-07`): current configuration is startup input, never checkpoint payload.
 - `quiesce(&self, scope: &Scope, phase: QuiescePhase)`: seals watcher/SIGHUP/debounce ingress in `StopIngress` and the programmatic reload gate in `DrainObservers` after the trusted-producer drain window (`CFG-API-07`, `CORE-API-09`).
@@ -146,6 +147,10 @@ impl PresetDefaults {
 - No phase itself may mutate the effective snapshot, version, pending set, active reader, or watcher target; create or stage a checkpoint; or emit an event. An admitted reload during the window mutates only through `ConfigStore::propose_reload`, exactly like any other reload. The `DrainObservers` wait is bounded only by core's preparation deadline (30,000 ms in the shipped presets) with no shorter private timeout; deadline expiry drops the phase future and fails the generation without cancelling an admitted reload. `shutdown` still drops watcher/signal handles as `CFG-API-01` specifies, and after the seal is installed `reload_now()` keeps returning `CoreError::Cancelled` (including after shutdown).
 - **Isolated tests**: `CFG-ACC-15`.
 
+### `CFG-API-08`: Status Bar Config-Version Provider
+
+During `init`, `config_loader` obtains or initializes the shared root `StatusBarRegistry` through `scope.get_or_init_service(StatusBarRegistry::default)` and registers a `StatusBarItemProvider` with key `config_version` (`PROTO-API-09`). Its synchronous, zero-I/O `value` returns the effective `ConfigSnapshot` version as a decimal string (for example, `"1"`), so status queries reflect each committed configuration version.
+
 ## What It MUST NOT Do
 
 - **`CFG-EXC-01`**: MUST NOT know about or hardcode domain schemas for `agent_runtime`, `llm_providers`, `tool_runtime`, or any user extension (`DIR-INV-04`).
@@ -156,7 +161,7 @@ impl PresetDefaults {
 ## Extension Points
 
 - **Services Consumed (Optional)**: `PresetDefaults` (`CFG-API-06`) on the root scope, registered by a preset before `Engine` initialization; absence is an empty lower-priority defaults layer.
-- **Services Registered**: `dyn rcode_core::ConfigReloader` (allows frontends or user extensions to invoke `/reload` on demand).
+- **Services Registered**: `dyn rcode_core::ConfigReloader` (allows frontends or user extensions to invoke `/reload` on demand) and the `config_version` `StatusBarItemProvider` through the shared `StatusBarRegistry` (`CFG-API-08`).
 - **Commands Registered (`CommandRegistry`)**: `/reload` (`CommandArgKind::None`, invokes `ConfigReloader::reload_now()`).
 - **Hooks Registered**: `config.validate` (`"config_loader"` section schema and `debounce_ms >= 20`; side-effect-free and safe for both the desired and effective candidates of one reload transaction).
 - **Restart-Required Declarations**: exactly `["config_loader", "path"]` (`CFG-API-05`).

@@ -26,7 +26,8 @@ use rcode_core::{
     HookOutcome, QuiescePhase, Scope, HOOK_CONFIG_VALIDATE, TOPIC_CONFIG_RELOAD_FAILED,
 };
 use rcode_protocol::{
-    CommandArgKind, CommandContext, CommandOutput, CommandRegistry, CommandSpec, SharedCommand,
+    CommandArgKind, CommandContext, CommandOutput, CommandRegistry, CommandSpec, SessionId,
+    SharedCommand, StatusBarItemProvider, StatusBarRegistry,
 };
 use serde::{Deserialize, Serialize};
 use std::io::Write;
@@ -894,6 +895,18 @@ fn format_reload_outcome(outcome: &ConfigReloadOutcome) -> String {
     text
 }
 
+struct ConfigVersionProvider;
+
+impl StatusBarItemProvider for ConfigVersionProvider {
+    fn key(&self) -> &'static str {
+        "config_version"
+    }
+
+    fn value(&self, scope: &Scope, _session_id: Option<&SessionId>) -> Option<String> {
+        Some(scope.config().version().to_string())
+    }
+}
+
 struct ConfigLoaderExtension {
     core: Arc<LoaderCore>,
 }
@@ -947,6 +960,12 @@ impl Extension for ConfigLoaderExtension {
             Arc::new(CommandRegistry::default())
         });
         if let Err(error) = registry.register(Arc::new(ReloadCommand::new())) {
+            self.core.shutdown_cleanup();
+            return Err(error);
+        }
+
+        let status_registry = scope.get_or_init_service(|| Arc::new(StatusBarRegistry::default()));
+        if let Err(error) = status_registry.register(Arc::new(ConfigVersionProvider)) {
             self.core.shutdown_cleanup();
             return Err(error);
         }

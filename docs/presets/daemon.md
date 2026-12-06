@@ -75,6 +75,7 @@ A server notification has a `method` and `params` but no `id`. With `stdio_ndjso
 | Method | Parameters | Result |
 | --- | --- | --- |
 | `health` | None; use `{}` or omit `params`. | Object with `status: "ok"`, `config_version` (integer), and `metrics` (`AgentMetrics` object or `null`). When present, metrics contain `total_turns`, `total_input_tokens`, `total_output_tokens`, `total_tool_calls`, `failed_tool_calls`, `total_subagents_spawned`, `config_reloads_succeeded`, and `config_reloads_failed`. |
+| `status.get` | Optional `session_id` (string); omitted means providers receive `None`. | Object `{ items: map, rendered: string[] }`: `items` maps each provider that returns a value, including `""`, by key; `rendered` contains only non-empty values in key order. If no registry is registered, both are empty. See [TUI status-bar keys](/configuration/frontend-cli#tui-formatting-and-status-bar). |
 | `session.create` | Optional `title` (string) and `metadata` (string-to-string object). | The created session metadata: `session_id`, `title`, and `created_at_ms`; empty `tags`, `metadata`, or `extra` fields may be omitted. The connection is subscribed to the new session. |
 | `session.list` | None; use `{}` or omit `params`. | Array of session metadata objects. |
 | `session.close` | Required `session_id` (string); optional `reason` (string). | `{ "closed": true }`. |
@@ -120,6 +121,21 @@ Response:
 {"jsonrpc":"2.0","id":2,"result":{"session_id":"sess-1","title":"Notes","created_at_ms":1764806400000,"metadata":{"client":"example","model":"openai/gpt-4o","model_fallbacks":"openai/gpt-4o-mini"}}}
 ```
 
+**Get status for a session**
+
+Request:
+
+```json
+{"jsonrpc":"2.0","id":4,"method":"status.get","params":{"session_id":"sess-1"}}
+```
+
+The sample provider values are illustrative; `items` includes empty values while `rendered` omits them:
+
+```json
+{"jsonrpc":"2.0","id":4,"result":{"items":{"background_busy":"1 background session(s) busy","config_version":"7","model":"openai/gpt-4o","session":"Notes","turn_status":""},"rendered":["1 background session(s) busy","7","openai/gpt-4o","Notes"]}}
+```
+
+
 **Submit a turn**
 
 Request:
@@ -145,6 +161,16 @@ The daemon forwards live events only for sessions to which that client connectio
 | `subagent.event` | Object containing the event `topic` and `payload`. |
 | `session.created` | `{ "session_id": "..." }`. |
 | `session.closed` | `{ "session_id": "..." }`. |
+| `status.updated` | Optional `session_id` and `key`; no `session_id` value means a global update, and no `key` value means all items. |
+
+These notifications carry no item values; clients refresh through `status.get`. The daemon forwards `status_bar.updated` events with their optional `session_id` and `key`. It also emits refresh notifications after `session.created`, `session.closed`, `session.metadata.updated`, `session.turn.started`, and `session.turn.completed` with the affected session ID and no key, and after `config.reloaded` with neither field. Session-scoped notifications go only to connections subscribed to that session by `session.create` or `turn.submit`; global notifications go to every connected client. Notifications are not replayed. Re-query `status.get` with the affected session ID after a session-scoped update; after a global update, re-query each status view your client displays.
+
+For example, a provider update for a session-specific model item is:
+
+```json
+{"jsonrpc":"2.0","method":"status.updated","params":{"session_id":"sess-1","key":"model"}}
+```
+
 
 ### JSON-RPC error codes
 

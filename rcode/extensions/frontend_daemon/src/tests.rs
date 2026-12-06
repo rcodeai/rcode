@@ -10,20 +10,21 @@ use crate::{
     FrontendDaemonExtension, MonotonicClock, ScheduledTrigger, TestDispatchGate, CONFIG_NAMESPACE,
 };
 use rcode_core::{
-    CheckpointBackend, CheckpointData, CheckpointParticipation, CheckpointStaging, ConfigDocument,
-    ConfigPath, ConfigReloadOutcome, ConfigReloadStatus, ConfigReloader, CoreError, CoreResult,
-    EngineBuilder, Extension, HookOutcome, InMemoryCheckpointBackend, QuiescePhase, Scope,
-    ScopeFilter, HOOK_CONFIG_VALIDATE, TOPIC_CONFIG_RELOAD_FAILED, TOPIC_CONFIG_RELOADED,
-    TOPIC_CONFIG_RESTART_REQUIRED,
+    CheckpointBackend, CheckpointData, CheckpointParticipation, CheckpointStaging,
+    ConfigDocument, ConfigPath, ConfigReloadOutcome, ConfigReloadStatus, ConfigReloadedEvent,
+    ConfigReloader, CoreError, CoreResult, EngineBuilder, Extension, HookOutcome,
+    InMemoryCheckpointBackend, QuiescePhase, Scope, ScopeFilter, HOOK_CONFIG_VALIDATE,
+    TOPIC_CONFIG_RELOAD_FAILED, TOPIC_CONFIG_RELOADED, TOPIC_CONFIG_RESTART_REQUIRED,
 };
 use rcode_protocol::{
     topics, AgentId, AgentMetrics, CommandArgKind, CommandContext, CommandOutput, CommandRegistry,
     CommandSpec, ContextMode, DialogMessage, FinishReason, LlmEventStream, LlmProvider, LlmRequest,
     LlmResponse, LlmResponseChunkEvent, MetricsReader, ProviderRegistry, SessionClosedEvent,
-    SessionController, SessionCreatedEvent, SessionId, SessionMeta, SharedCommand,
+    SessionController, SessionCreatedEvent, SessionId, SessionMeta, SessionMetadataUpdatedEvent,
+    SharedCommand, StatusBarItemProvider, StatusBarRegistry, StatusBarUpdatedEvent,
     SubagentCompletedEvent, SubagentSpawnedEvent, TokenUsage, ToolCallCompletedEvent,
     ToolCallRequest, ToolCallResult, ToolCallStartedEvent, ToolOutputChunkEvent, TurnCompletedEvent,
-    TurnCompletionStatus, TurnId,
+    TurnCompletionStatus, TurnId, TurnStartedEvent,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -523,6 +524,25 @@ impl MetricsReader for MockMetrics {
     }
 }
 
+struct FixedStatusProvider {
+    key: &'static str,
+    value: Option<&'static str>,
+    requested_sessions: Arc<Mutex<Vec<Option<String>>>>,
+}
+
+impl StatusBarItemProvider for FixedStatusProvider {
+    fn key(&self) -> &'static str {
+        self.key
+    }
+
+    fn value(&self, _scope: &Scope, session_id: Option<&SessionId>) -> Option<String> {
+        lock_or_recover(&self.requested_sessions)
+            .push(session_id.map(|session_id| session_id.0.clone()));
+        self.value.map(|value| value.to_string())
+    }
+}
+
+
 #[derive(Default)]
 struct MockReloader {
     calls: AtomicU64,
@@ -835,6 +855,20 @@ where
             .expect("daemon closed before emitting a frame")
     }
 
+    async fn read_until_status_key(&mut self, key: &str) -> (Value, Vec<Value>) {
+        let mut preceding = Vec::new();
+        loop {
+            let frame = self.read_next_frame().await;
+            if frame["method"].as_str() == Some("status.updated")
+                && frame["params"]["key"].as_str() == Some(key)
+            {
+                return (frame, preceding);
+            }
+            preceding.push(frame);
+        }
+    }
+
+
     async fn assert_no_frame_for(&mut self, duration: Duration) {
         match tokio::time::timeout(duration, self.read_frame()).await {
             Err(_) => {}
@@ -981,6 +1015,42 @@ fn assert_session_notification(
     );
     assert_eq!(params["session_id"].as_str(), Some(session_id));
 }
+
+fn find_status_notification<'a>(
+    notifications: &'a [Value],
+    session_id: Option<&str>,
+    key: Option<&str>,
+) -> Option<&'a Value> {
+    notifications.iter().find(|notification| {
+        notification["method"].as_str() == Some("status.updated")
+            && notification["params"]["session_id"].as_str() == session_id
+            && notification["params"]["key"].as_str() == key
+    })
+}
+
+fn assert_status_notification(
+    notification: &Value,
+    session_id: Option<&str>,
+    key: Option<&str>,
+) {
+    assert_eq!(notification["jsonrpc"].as_str(), Some("2.0"));
+    assert_eq!(notification["method"].as_str(), Some("status.updated"));
+    assert!(
+        notification.get("id").is_none(),
+        "status update must be a notification: {notification}"
+    );
+    let expected_params = match (session_id, key) {
+        (Some(session_id), Some(key)) => json!({ "session_id": session_id, "key": key }),
+        (Some(session_id), None) => json!({ "session_id": session_id }),
+        (None, Some(key)) => json!({ "key": key }),
+        (None, None) => json!({}),
+    };
+    assert_eq!(
+        notification["params"], expected_params,
+        "status update must contain only its optional scope and key: {notification}"
+    );
+}
+
 
 // --- DMN-ACC-01 / DMN-EXC-04: two concurrent clients, ephemeral TCP endpoint ---
 
@@ -1168,6 +1238,65 @@ async fn stdio_ndjson_rpc_methods_generate_and_preserve_turn_ids() {
         .await
         .expect("stdio connection shutdown");
     runtime.abort();
+}
+
+#[tokio::test]
+async fn status_get_returns_key_order_and_filters_empty_rendered_values() {
+    let scope = Scope::new_root(document(&creator_config()));
+    let registry = Arc::new(StatusBarRegistry::new());
+    let requested_sessions = Arc::new(Mutex::new(Vec::new()));
+    for (key, value) in [
+        ("zeta", Some("last")),
+        ("middle", Some("")),
+        ("alpha", Some("first")),
+        ("omitted", None),
+    ] {
+        registry
+            .register(Arc::new(FixedStatusProvider {
+                key,
+                value,
+                requested_sessions: Arc::clone(&requested_sessions),
+            }))
+            .expect("register status provider");
+    }
+    scope
+        .register_service::<StatusBarRegistry>(registry)
+        .expect("register status registry");
+    let (mut client, run_task) = creator_client(&scope).await;
+
+    let id = client
+        .send_request("status.get", json!({ "session_id": "session-status" }))
+        .await;
+    let (response, notifications) = client.read_until_response(id).await;
+
+    assert_eq!(
+        response["result"]["items"],
+        json!({ "alpha": "first", "middle": "", "zeta": "last" })
+    );
+    assert_eq!(response["result"]["rendered"], json!(["first", "last"]));
+    assert_eq!(
+        *lock_or_recover(&requested_sessions),
+        vec![Some("session-status".to_string()); 4]
+    );
+    assert!(notifications.is_empty());
+
+    scope.request_shutdown();
+    finish_run(run_task).await.expect("status daemon shutdown");
+}
+
+#[tokio::test]
+async fn status_get_returns_empty_without_a_registry() {
+    let scope = Scope::new_root(document(&creator_config()));
+    let (mut client, run_task) = creator_client(&scope).await;
+
+    let id = client.send_request("status.get", json!({})).await;
+    let (response, notifications) = client.read_until_response(id).await;
+
+    assert_eq!(response["result"], json!({ "items": {}, "rendered": [] }));
+    assert!(notifications.is_empty());
+
+    scope.request_shutdown();
+    finish_run(run_task).await.expect("status daemon shutdown");
 }
 
 // Spec: DMN-ACC-14.
@@ -2393,9 +2522,19 @@ async fn session_lifecycle_notifications_are_scoped_and_not_replayed() {
 
     let (alpha_turn, alpha_notes) = alpha.submit_turn(&alpha_session, "alpha after created").await;
     assert_eq!(alpha_turn["result"]["status"].as_str(), Some("completed"));
-    let created = find_session_notification(&alpha_notes, "session.created", &alpha_session)
+    let created_index = alpha_notes
+        .iter()
+        .position(|notification| {
+            notification["method"].as_str() == Some("session.created")
+                && notification["params"]["session_id"].as_str()
+                    == Some(alpha_session.as_str())
+        })
         .expect("alpha must receive its session.created");
-    assert_session_notification(created, "session.created", &alpha_session);
+    assert_session_notification(&alpha_notes[created_index], "session.created", &alpha_session);
+    let created_status = alpha_notes
+        .get(created_index + 1)
+        .expect("session.created must be followed by a status refresh");
+    assert_status_notification(created_status, Some(&alpha_session), None);
     assert!(
         !alpha_notes
             .iter()
@@ -2412,6 +2551,10 @@ async fn session_lifecycle_notifications_are_scoped_and_not_replayed() {
                 && notification["params"]["session_id"].as_str() == Some(alpha_session.as_str())
         }),
         "cross-session session.created leaked: {beta_notes:?}"
+    );
+    assert!(
+        find_status_notification(&beta_notes, Some(&alpha_session), None).is_none(),
+        "cross-session status.updated leaked: {beta_notes:?}"
     );
 
     // A successful turn.submit also establishes a subscription.
@@ -2434,6 +2577,9 @@ async fn session_lifecycle_notifications_are_scoped_and_not_replayed() {
     let beta_created = find_session_notification(&beta_notes, "session.created", &beta_session)
         .expect("turn.submit must subscribe beta to session.created");
     assert_session_notification(beta_created, "session.created", &beta_session);
+    let beta_status = find_status_notification(&beta_notes, Some(&beta_session), None)
+        .expect("beta must receive a status refresh for session.created");
+    assert_status_notification(beta_status, Some(&beta_session), None);
 
     scope
         .event_bus()
@@ -2455,9 +2601,19 @@ async fn session_lifecycle_notifications_are_scoped_and_not_replayed() {
         alpha_closed_turn["result"]["status"].as_str(),
         Some("completed")
     );
-    let closed = find_session_notification(&alpha_notes, "session.closed", &alpha_session)
+    let closed_index = alpha_notes
+        .iter()
+        .position(|notification| {
+            notification["method"].as_str() == Some("session.closed")
+                && notification["params"]["session_id"].as_str()
+                    == Some(alpha_session.as_str())
+        })
         .expect("alpha must receive its session.closed");
-    assert_session_notification(closed, "session.closed", &alpha_session);
+    assert_session_notification(&alpha_notes[closed_index], "session.closed", &alpha_session);
+    let closed_status = alpha_notes
+        .get(closed_index + 1)
+        .expect("session.closed must be followed by a status refresh");
+    assert_status_notification(closed_status, Some(&alpha_session), None);
 
     let (beta_final, beta_notes) = beta.submit_turn(&beta_session, "beta after alpha closed").await;
     assert_eq!(beta_final["result"]["status"].as_str(), Some("completed"));
@@ -2467,10 +2623,278 @@ async fn session_lifecycle_notifications_are_scoped_and_not_replayed() {
             .any(|notification| notification["method"].as_str() == Some("session.closed")),
         "cross-session session.closed leaked: {beta_notes:?}"
     );
+    assert!(
+        find_status_notification(&beta_notes, Some(&alpha_session), None).is_none(),
+        "cross-session status.updated leaked: {beta_notes:?}"
+    );
 
     scope.request_shutdown();
     finish_run(run_task).await.expect("graceful daemon shutdown");
     runtime.abort();
+}
+
+// --- DMN-ACC-15: status update scope and subscription fence ---
+
+#[tokio::test]
+async fn status_updates_are_scoped_and_not_replayed() {
+    let config = DaemonConfig {
+        transport: DaemonTransport::TcpLoopback { port: 0 },
+        ..DaemonConfig::default()
+    };
+    let scope = Scope::new_root(document(&config));
+    scope
+        .register_service::<dyn SessionController>(Arc::new(MockController::default()))
+        .expect("register session controller");
+    let extension = Arc::new(FrontendDaemonExtension::new());
+    extension.init(&scope).await.expect("init daemon");
+    let addr = tcp_endpoint(extension.as_ref());
+    let run_task = spawn_run(&extension, &scope);
+
+    let mut alpha = tcp_client(addr).await;
+    let mut beta = tcp_client(addr).await;
+    assert_eq!(beta.health().await["result"]["status"].as_str(), Some("ok"));
+    let mut gamma = tcp_client(addr).await;
+    assert_eq!(gamma.health().await["result"]["status"].as_str(), Some("ok"));
+    let alpha_session = alpha.create_session("alpha").await;
+    let beta_session_id = SessionId::new("session-2");
+    assert_eq!(alpha_session, "session-1");
+
+    scope
+        .event_bus()
+        .publish(
+            &topics::STATUS_BAR_UPDATED,
+            &scope,
+            "status_test",
+            None,
+            StatusBarUpdatedEvent {
+                session_id: Some(beta_session_id.clone()),
+                key: Some("stale".to_string()),
+            },
+        )
+        .await
+        .expect("publish pre-subscription status update");
+
+    scope
+        .event_bus()
+        .publish(
+            &topics::SESSION_METADATA_UPDATED,
+            &scope,
+            "status_test",
+            None,
+            SessionMetadataUpdatedEvent {
+                meta: session_meta(&beta_session_id.0),
+            },
+        )
+        .await
+        .expect("publish pre-subscription metadata update");
+    scope
+        .event_bus()
+        .publish(
+            &topics::SESSION_TURN_STARTED,
+            &scope,
+            "status_test",
+            None,
+            TurnStartedEvent {
+                session_id: beta_session_id.clone(),
+                agent_id: AgentId::new("agent-status"),
+                turn_id: TurnId::new("turn-stale"),
+                config_version: 1,
+            },
+        )
+        .await
+        .expect("publish pre-subscription turn start");
+    scope
+        .event_bus()
+        .publish(
+            &topics::SESSION_TURN_COMPLETED,
+            &scope,
+            "status_test",
+            None,
+            TurnCompletedEvent {
+                session_id: beta_session_id.clone(),
+                agent_id: AgentId::new("agent-status"),
+                turn_id: TurnId::new("turn-stale"),
+                status: TurnCompletionStatus::Completed,
+                final_content: None,
+                error: None,
+                total_usage: TokenUsage::default(),
+            },
+        )
+        .await
+        .expect("publish pre-subscription turn completion");
+    let beta_session = beta.create_session("beta").await;
+    assert_eq!(beta_session, beta_session_id.0);
+
+    scope
+        .event_bus()
+        .publish(
+            &topics::STATUS_BAR_UPDATED,
+            &scope,
+            "status_test",
+            None,
+            StatusBarUpdatedEvent {
+                session_id: Some(beta_session_id),
+                key: Some("live".to_string()),
+            },
+        )
+        .await
+        .expect("publish live scoped status update");
+    scope
+        .event_bus()
+        .publish(
+            &topics::STATUS_BAR_UPDATED,
+            &scope,
+            "status_test",
+            None,
+            StatusBarUpdatedEvent {
+                session_id: None,
+                key: Some("barrier".to_string()),
+            },
+        )
+        .await
+        .expect("publish global status update");
+
+    let (alpha_barrier, alpha_preceding) = alpha.read_until_status_key("barrier").await;
+    let (beta_barrier, beta_preceding) = beta.read_until_status_key("barrier").await;
+    let (gamma_barrier, gamma_preceding) = gamma.read_until_status_key("barrier").await;
+    assert_status_notification(&alpha_barrier, None, Some("barrier"));
+    assert_status_notification(&beta_barrier, None, Some("barrier"));
+    assert_status_notification(&gamma_barrier, None, Some("barrier"));
+    assert!(find_status_notification(&beta_preceding, Some("session-2"), Some("live")).is_some());
+    assert!(find_status_notification(&beta_preceding, Some("session-2"), Some("stale")).is_none());
+    assert!(find_status_notification(&alpha_preceding, Some("session-2"), Some("live")).is_none());
+    assert!(find_status_notification(&alpha_preceding, Some("session-2"), Some("stale")).is_none());
+    assert!(find_status_notification(&beta_preceding, Some("session-2"), None).is_none());
+    assert!(find_status_notification(&gamma_preceding, Some("session-2"), Some("live")).is_none());
+    assert!(find_status_notification(&gamma_preceding, Some("session-2"), Some("stale")).is_none());
+    assert!(find_status_notification(&gamma_preceding, Some("session-2"), None).is_none());
+
+    scope.request_shutdown();
+    finish_run(run_task).await.expect("graceful daemon shutdown");
+}
+
+#[tokio::test]
+async fn status_refreshes_follow_metadata_turn_and_config_events() {
+    let config = DaemonConfig {
+        transport: DaemonTransport::TcpLoopback { port: 0 },
+        ..DaemonConfig::default()
+    };
+    let scope = Scope::new_root(document(&config));
+    scope
+        .register_service::<dyn SessionController>(Arc::new(MockController::default()))
+        .expect("register session controller");
+    let extension = Arc::new(FrontendDaemonExtension::new());
+    extension.init(&scope).await.expect("init daemon");
+    let addr = tcp_endpoint(extension.as_ref());
+    let run_task = spawn_run(&extension, &scope);
+    let mut client = tcp_client(addr).await;
+    let session_id = client.create_session("status-refresh").await;
+
+    scope
+        .event_bus()
+        .publish(
+            &topics::SESSION_METADATA_UPDATED,
+            &scope,
+            "status_test",
+            None,
+            SessionMetadataUpdatedEvent {
+                meta: session_meta(&session_id),
+            },
+        )
+        .await
+        .expect("publish metadata update");
+    assert_status_notification(
+        &client.read_next_frame().await,
+        Some(&session_id),
+        None,
+    );
+
+    scope
+        .event_bus()
+        .publish(
+            &topics::SESSION_TURN_STARTED,
+            &scope,
+            "status_test",
+            None,
+            TurnStartedEvent {
+                session_id: SessionId::new(session_id.clone()),
+                agent_id: AgentId::new("agent-status"),
+                turn_id: TurnId::new("turn-status"),
+                config_version: 1,
+            },
+        )
+        .await
+        .expect("publish turn start");
+    assert_status_notification(
+        &client.read_next_frame().await,
+        Some(&session_id),
+        None,
+    );
+    let mut turn_submitted = scope
+        .event_bus()
+        .subscribe(&topics::SESSION_TURN_SUBMITTED, ScopeFilter::All)
+        .expect("subscribe to turn submissions");
+    let turn_request = client
+        .send_request(
+            "turn.submit",
+            json!({ "session_id": session_id.clone(), "input": "completion-order" }),
+        )
+        .await;
+    let submitted = tokio::time::timeout(Duration::from_secs(5), turn_submitted.recv())
+        .await
+        .expect("turn submission event timed out")
+        .expect("turn submission event stream closed");
+    let turn_id = submitted.payload.turn_id.clone();
+
+    scope
+        .event_bus()
+        .publish(
+            &topics::SESSION_TURN_COMPLETED,
+            &scope,
+            "status_test",
+            None,
+            TurnCompletedEvent {
+                session_id: SessionId::new(session_id.clone()),
+                agent_id: AgentId::new("agent-status"),
+                turn_id,
+                status: TurnCompletionStatus::Completed,
+                final_content: None,
+                error: None,
+                total_usage: TokenUsage::default(),
+            },
+        )
+        .await
+        .expect("publish turn completion");
+    let (response, notifications) = client.read_until_response(turn_request).await;
+    assert_eq!(response["result"]["status"].as_str(), Some("completed"));
+    assert!(notifications
+        .iter()
+        .all(|frame| frame["method"].as_str() != Some("status.updated")));
+    assert_status_notification(
+        &client.read_next_frame().await,
+        Some(&session_id),
+        None,
+    );
+
+    scope
+        .event_bus()
+        .publish(
+            &TOPIC_CONFIG_RELOADED,
+            &scope,
+            "status_test",
+            None,
+            ConfigReloadedEvent {
+                previous_version: 1,
+                new_version: 2,
+                changed_sections: Vec::new(),
+            },
+        )
+        .await
+        .expect("publish config reload");
+    assert_status_notification(&client.read_next_frame().await, None, None);
+
+    scope.request_shutdown();
+    finish_run(run_task).await.expect("graceful daemon shutdown");
 }
 
 // --- DMN-ACC-06: bounded slow-client lifecycle loss + session.list resync ---
@@ -2583,6 +3007,8 @@ async fn creator_notification_follows_the_success_response_and_matches_the_recei
         .to_string();
     let notification = client.read_next_frame().await;
     assert_session_notification(&notification, "session.created", &session_id);
+    let status = client.read_next_frame().await;
+    assert_status_notification(&status, Some(&session_id), None);
     client.assert_no_frame_for(Duration::from_millis(100)).await;
 
     scope.request_shutdown();
@@ -2683,7 +3109,8 @@ async fn creator_notification_never_replays_a_pre_window_event() {
 async fn creator_notification_is_suppressed_for_an_event_published_after_close() {
     let scope = Scope::new_root(document(&creator_config()));
     let (mut client, run_task) = creator_client(&scope).await;
-    // Learn the next bus-local event id without touching the creator topic.
+    // Learn the next bus-local ID; the session subscription consumes one private marker ID
+    // before the controller-named event is published.
     let warmup = scope
         .event_bus()
         .publish(
@@ -2698,7 +3125,7 @@ async fn creator_notification_is_suppressed_for_an_event_published_after_close()
         )
         .await
         .expect("publish warmup event");
-    let expected_id = warmup + 1;
+    let expected_id = warmup + 2;
     scope
         .register_service::<dyn SessionController>(ReceiptController::future_receipt(
             &scope,
@@ -2731,6 +3158,8 @@ async fn creator_notification_is_suppressed_for_an_event_published_after_close()
         .await
         .expect("publish late session.created");
     assert_eq!(published, expected_id);
+    let status = client.read_next_frame().await;
+    assert_status_notification(&status, Some(&session_id), None);
     client.assert_no_frame_for(Duration::from_millis(100)).await;
 
     scope.request_shutdown();
@@ -2776,12 +3205,13 @@ async fn overlapping_create_windows_attribute_each_notification_by_receipt() {
         .await;
 
     let mut frames = Vec::new();
-    for _ in 0..4 {
+    for _ in 0..6 {
         frames.push(client.read_next_frame().await);
     }
 
     let mut responses = Vec::new();
     let mut notifications = Vec::new();
+    let mut status_notifications = Vec::new();
     for (index, frame) in frames.iter().enumerate() {
         if let Some(request_id) = frame["id"].as_u64() {
             let session_id = frame["result"]["session_id"]
@@ -2794,8 +3224,17 @@ async fn overlapping_create_windows_attribute_each_notification_by_receipt() {
                 .as_str()
                 .unwrap_or_else(|| panic!("creator notification missing session id: {frame}"))
                 .to_string();
-            assert_session_notification(frame, "session.created", &session_id);
-            notifications.push((index, session_id));
+            match frame["method"].as_str() {
+                Some("session.created") => {
+                    assert_session_notification(frame, "session.created", &session_id);
+                    notifications.push((index, session_id));
+                }
+                Some("status.updated") => {
+                    assert_status_notification(frame, Some(&session_id), None);
+                    status_notifications.push((index, session_id));
+                }
+                _ => panic!("unexpected notification: {frame}"),
+            }
         }
     }
     assert_eq!(responses.len(), 2, "both creates must respond: {frames:?}");
@@ -2803,6 +3242,11 @@ async fn overlapping_create_windows_attribute_each_notification_by_receipt() {
         notifications.len(),
         2,
         "each create must yield one own notification: {frames:?}"
+    );
+    assert_eq!(
+        status_notifications.len(),
+        2,
+        "each attributed creator notification must be followed by one status refresh: {frames:?}"
     );
     let response_ids: Vec<u64> = responses.iter().map(|(_, id, _)| *id).collect();
     assert!(response_ids.contains(&first_id));
@@ -2821,6 +3265,20 @@ async fn overlapping_create_windows_attribute_each_notification_by_receipt() {
         assert!(
             notification_index > response_index,
             "creator notification for {session_id} must follow its response: {frames:?}"
+        );
+        let mut matching_status = status_notifications
+            .iter()
+            .filter(|(_, status_session)| status_session == session_id);
+        let (status_index, _) = matching_status
+            .next()
+            .unwrap_or_else(|| panic!("missing creator status update for {session_id}"));
+        assert!(
+            matching_status.next().is_none(),
+            "duplicate creator status update for {session_id}: {frames:?}"
+        );
+        assert!(
+            status_index > notification_index,
+            "creator status update for {session_id} must follow session.created: {frames:?}"
         );
     }
     client.assert_no_frame_for(Duration::from_millis(100)).await;
@@ -3715,12 +4173,12 @@ async fn stop_ingress_refuses_post_seal_unix_connection() {
     late.assert_closed_without_frame().await;
 }
 
-/// `DrainObservers` forwards lifecycle events that were still queued when it ran.
+/// `DrainObservers` forwards queued lifecycle and status observer events.
 ///
 /// `#[tokio::test]` uses the current-thread runtime, and publishing these observer events does
 /// not yield; both envelopes are therefore queued when `DrainObservers` sends its control
 /// message. The forwarder is biased to the control branch, so its `DrainObservers` handler
-/// performs the actual `drain_session_events` pass.
+/// performs the actual observer-drain pass.
 #[tokio::test]
 async fn drain_observers_drains_queued_session_lifecycle_notifications() {
     let config = DaemonConfig {
@@ -3794,8 +4252,12 @@ async fn drain_observers_drains_queued_session_lifecycle_notifications() {
 
     let created = client.read_next_frame().await;
     assert_session_notification(&created, "session.created", &session_id);
+    let created_status = client.read_next_frame().await;
+    assert_status_notification(&created_status, Some(&session_id), None);
     let closed = client.read_next_frame().await;
     assert_session_notification(&closed, "session.closed", &session_id);
+    let closed_status = client.read_next_frame().await;
+    assert_status_notification(&closed_status, Some(&session_id), None);
 
     // Teardown closes the connection; no notification is replayed or fabricated afterwards.
     scope.request_shutdown();

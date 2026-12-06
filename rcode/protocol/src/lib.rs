@@ -8,7 +8,7 @@
 //! It deliberately contains no I/O, no runtime, and no orchestration logic (`PROTO-INV-01`,
 //! `PROTO-EXC-01..04`): only plain data, pure narrowing helpers, and thin thread-safe registries.
 //!
-//! Spec: PROTO-API-01..08
+//! Spec: PROTO-API-01..09
 
 mod artifact;
 mod commands;
@@ -18,6 +18,7 @@ mod llm;
 mod mailbox;
 mod metrics;
 mod session;
+mod status;
 mod tools;
 
 pub mod keys;
@@ -30,4 +31,5 @@ pub use llm::*;
 pub use mailbox::*;
 pub use metrics::*;
 pub use session::*;
+pub use status::*;
 pub use tools::*;

@@ -5,6 +5,8 @@ use async_trait::async_trait;
 use rcode_core::CoreResult;
 use rcode_protocol::{CommandSpec, SessionId, SessionMeta, TurnId};
 use std::collections::{HashMap, HashSet};
+#[cfg(feature = "tui")]
+use std::collections::BTreeMap;
 
 /// Visual classification of one output write.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,11 +34,14 @@ pub(crate) enum InputEvent {
 #[cfg_attr(not(feature = "tui"), allow(dead_code))]
 pub(crate) struct UiView<'a> {
     pub(crate) config: &'a CliConfig,
-    pub(crate) config_version: u64,
     pub(crate) command_specs: &'a [CommandSpec],
     pub(crate) sessions: &'a [SessionMeta],
     pub(crate) history: &'a [String],
     pub(crate) focused: Option<&'a SessionId>,
+    #[cfg(feature = "tui")]
+    pub(crate) prompt_explicit: bool,
+    #[cfg(feature = "tui")]
+    pub(crate) status_items: &'a BTreeMap<String, String>,
     pub(crate) active_turns: &'a HashMap<SessionId, TurnId>,
     pub(crate) busy: &'a HashSet<SessionId>,
 }
@@ -50,6 +55,12 @@ pub(crate) trait Surface: Send {
     fn isolates_session_transcripts(&self) -> bool {
         false
     }
+    /// Whether the active surface presents a status bar (`feature = "tui"`).
+    #[cfg(feature = "tui")]
+    fn supports_status_bar(&self) -> bool {
+        false
+    }
+
 
 
     /// Writes user-visible content for the focused session; `stream_chunk` content is appended without a newline.
@@ -86,6 +97,10 @@ pub(crate) trait Surface: Send {
     /// Terminates an open streaming line for a specific session.
     async fn finish_session_stream(&mut self, _session_id: Option<&SessionId>) -> CoreResult<()> {
         self.finish_stream().await
+    }
+    /// Finishes a completed turn block in the session transcript, when the surface uses blocks.
+    async fn finish_session_block(&mut self, _session_id: Option<&SessionId>) -> CoreResult<()> {
+        Ok(())
     }
 
     /// Displays the interactive prompt so the next input is visibly expected.

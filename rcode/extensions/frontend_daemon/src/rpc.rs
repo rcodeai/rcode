@@ -12,14 +12,16 @@ use crate::{
     SOURCE_FRONTEND,
 };
 use rcode_core::{
-    ConfigReloader, CoreError, CoreResult, EventBus, EventReceiver, Scope, ScopeFilter,
+    ConfigReloadedEvent, ConfigReloader, CoreError, CoreResult, DeliveryMode, EventBus, EventReceiver,
+    EventTopic, Scope, ScopeFilter, TOPIC_CONFIG_RELOADED,
 };
 use rcode_protocol::{
     complete_input, topics, AgentMetrics, CommandContext, CommandRegistry, CommandSpec,
     CompletionSession, LlmResponseChunkEvent, MetricsReader, ModelSpec, SessionClosedEvent,
-    SessionController, SessionCreatedEvent, SessionId, SessionStore, SubagentCompletedEvent,
-    SubagentSpawnedEvent, ToolCallCompletedEvent, ToolCallStartedEvent, ToolOutputChunkEvent,
-    TurnCompletedEvent, TurnId, TurnSubmittedEvent,
+    SessionController, SessionCreatedEvent, SessionId, SessionMetadataUpdatedEvent, SessionStore,
+    StatusBarRegistry, StatusBarUpdatedEvent, SubagentCompletedEvent, SubagentSpawnedEvent,
+    ToolCallCompletedEvent, ToolCallStartedEvent, ToolOutputChunkEvent, TurnCompletedEvent, TurnId,
+    TurnStartedEvent, TurnSubmittedEvent,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -37,6 +39,13 @@ const WRITE_QUEUE_CAPACITY: usize = 256;
 const SESSION_CONTROL_CAPACITY: usize = 16;
 const CREATE_WINDOW_CAPACITY: usize = 16;
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+struct SessionSubscriptionFence;
+
+const SESSION_SUBSCRIPTION_FENCE: EventTopic<SessionSubscriptionFence> = EventTopic::new(
+    "rcode.frontend_daemon.internal.session_subscription_fence",
+    DeliveryMode::Broadcast,
+);
 
 const PARSE_ERROR: i64 = -32700;
 const INVALID_REQUEST: i64 = -32600;
@@ -99,7 +108,7 @@ where
     let mut writer_task = tokio::spawn(write_loop(writer, rx));
     let state = Arc::new(ConnectionState::new(tx.clone(), session_control_tx));
     // Register before reading any frame so the graceful drain phases can reach this
-    // connection's writer and lifecycle forwarder (`DMN-API-05`).
+    // connection's writer and event forwarder (`DMN-API-05`).
     inner.register_connection(&state);
     let mut forwarder = tokio::spawn(forward_events(
         Arc::clone(&state),
@@ -337,25 +346,25 @@ async fn drain_handlers(handlers: &mut JoinSet<()>) {
 
 /// Commands that must be ordered against the connection's live event stream.
 enum SessionControl {
-    /// Drain already-queued lifecycle events, then subscribe to `session_id` and acknowledge.
+    /// Drain queued lifecycle/status events, then establish an event-ID cutoff and subscribe.
     Subscribe {
         session_id: SessionId,
-        ack: oneshot::Sender<()>,
+        ack: oneshot::Sender<CoreResult<()>>,
     },
-    /// Drain already-queued lifecycle events, then enroll a bounded per-call observer for
+    /// Drain queued lifecycle/status events, then enroll a bounded per-call observer for
     /// `SESSION_CREATED` envelopes published while the controller create call is in flight.
     OpenCreateWindow {
         observed: mpsc::Sender<ObservedSessionCreated>,
         ack: oneshot::Sender<u64>,
     },
-    /// Flush currently queued lifecycle events into the still-enrolled windows, then drop the
-    /// named window and acknowledge. Events observed later are never eligible.
+    /// Flush queued lifecycle/status events while windows remain enrolled, then drop the named
+    /// window and acknowledge. Later lifecycle publications are never eligible.
     CloseCreateWindow {
         window_id: u64,
         ack: oneshot::Sender<()>,
     },
-    /// Drain already-queued `session.created`/`session.closed` events through the existing
-    /// bounded forwarders, then acknowledge (`DMN-API-05` `DrainObservers`).
+    /// Drain queued lifecycle/status observer notifications through bounded forwarders, then
+    /// acknowledge (`DMN-API-05` `DrainObservers`).
     DrainObservers { ack: oneshot::Sender<()> },
 }
 
@@ -375,7 +384,7 @@ struct CreateWindow {
 pub(crate) struct ConnectionState {
     tx: mpsc::Sender<Outbound>,
     session_control: mpsc::Sender<SessionControl>,
-    sessions: Mutex<HashSet<SessionId>>,
+    sessions: Mutex<HashMap<SessionId, u64>>,
     pending: Mutex<HashMap<(SessionId, TurnId), PendingTurn>>,
     /// Receipt-named creator events not observed inside their create window. If one is ever
     /// delivered later, it must not leak as an ordinary live notification (`DMN-ACC-06`).
@@ -387,15 +396,15 @@ impl ConnectionState {
         Self {
             tx,
             session_control,
-            sessions: Mutex::new(HashSet::new()),
+            sessions: Mutex::new(HashMap::new()),
             pending: Mutex::new(HashMap::new()),
             late_creator_receipts: Mutex::new(HashSet::new()),
         }
     }
 
     /// Subscribes to a session after a successful `session.create` or `turn.submit`
-    /// (`DMN-API-03`). The forwarder drains lifecycle events published before the
-    /// subscription so none are replayed (`DMN-ACC-06`).
+    /// (`DMN-API-03`). The forwarder drains observer queues, publishes a typed marker, and
+    /// installs its event-ID cutoff so delayed pre-subscription events cannot be replayed.
     async fn subscribe_session(&self, session_id: SessionId) -> CoreResult<()> {
         if self.is_subscribed(&session_id) {
             return Ok(());
@@ -412,17 +421,18 @@ impl ConnectionState {
             extension: EXTENSION_NAME.to_string(),
             message: "daemon event forwarder stopped before acknowledging session subscription"
                 .to_string(),
-        })?;
-        Ok(())
+        })?
     }
 
-    /// Adds a subscription after the forwarder has drained earlier lifecycle events.
-    fn insert_session(&self, session_id: SessionId) {
-        lock_or_recover(&self.sessions).insert(session_id);
+    /// Adds a subscription after draining, retaining its first cutoff for concurrent callers.
+    fn insert_session(&self, session_id: SessionId, cutoff: u64) {
+        lock_or_recover(&self.sessions)
+            .entry(session_id)
+            .or_insert(cutoff);
     }
 
     /// Opens the bounded creator window on the connection's lifecycle observer. The forwarder
-    /// first drains already-queued events, so none of them can be attributed to this create.
+    /// first drains all already-queued observer events, so none can be attributed to this create.
     async fn open_create_window(
         &self,
         observed: mpsc::Sender<ObservedSessionCreated>,
@@ -459,7 +469,13 @@ impl ConnectionState {
     }
 
     fn is_subscribed(&self, session_id: &SessionId) -> bool {
-        lock_or_recover(&self.sessions).contains(session_id)
+        lock_or_recover(&self.sessions).contains_key(session_id)
+    }
+
+    fn is_subscribed_after(&self, session_id: &SessionId, event_id: u64) -> bool {
+        lock_or_recover(&self.sessions)
+            .get(session_id)
+            .is_some_and(|cutoff| event_id > *cutoff)
     }
 
     /// Remembers a receipt-named event that never appeared inside its window, so a later
@@ -503,9 +519,9 @@ impl ConnectionState {
         pending.drain().map(|(_, turn)| turn).collect()
     }
 
-    /// Asks the forwarder to drain already-queued lifecycle notifications and awaits the
+    /// Asks the forwarder to drain queued lifecycle/status observer notifications and awaits the
     /// acknowledgement (`DMN-API-05` `DrainObservers`). A dead forwarder is already drained.
-    async fn drain_lifecycle_notifications(&self) {
+    async fn drain_observer_notifications(&self) {
         let (ack, ack_rx) = oneshot::channel();
         if self
             .session_control
@@ -540,6 +556,10 @@ struct ConnectionSubscriptions {
     subagent_spawned: EventReceiver<SubagentSpawnedEvent>,
     subagent_completed: EventReceiver<SubagentCompletedEvent>,
     turn_completed: EventReceiver<TurnCompletedEvent>,
+    session_metadata_updated: EventReceiver<SessionMetadataUpdatedEvent>,
+    turn_started: EventReceiver<TurnStartedEvent>,
+    status_bar_updated: EventReceiver<StatusBarUpdatedEvent>,
+    config_reloaded: EventReceiver<ConfigReloadedEvent>,
 }
 
 impl ConnectionSubscriptions {
@@ -561,6 +581,13 @@ impl ConnectionSubscriptions {
                 .subscribe_observer(&topics::AGENT_SUBAGENT_COMPLETED, ScopeFilter::All)?,
             // The terminal outcome is a Reliable control event and must not be dropped.
             turn_completed: bus.subscribe(&topics::SESSION_TURN_COMPLETED, ScopeFilter::All)?,
+            session_metadata_updated: bus
+                .subscribe_observer(&topics::SESSION_METADATA_UPDATED, ScopeFilter::All)?,
+            turn_started: bus
+                .subscribe_observer(&topics::SESSION_TURN_STARTED, ScopeFilter::All)?,
+            status_bar_updated: bus
+                .subscribe_observer(&topics::STATUS_BAR_UPDATED, ScopeFilter::All)?,
+            config_reloaded: bus.subscribe_observer(&TOPIC_CONFIG_RELOADED, ScopeFilter::All)?,
         })
     }
 }
@@ -578,8 +605,8 @@ async fn forward_events(
     let mut create_windows: Vec<CreateWindow> = Vec::new();
     let mut next_create_window_id = 1u64;
     loop {
-        // The control message is returned out of `select!` so the lifecycle receivers can be
-        // drained after their branch futures are dropped (no replay, no borrow overlap).
+        // The control message is returned out of `select!` so observer receivers can be drained
+        // after their branch futures are dropped (no replay, no borrow overlap).
         let control = tokio::select! {
             biased;
             _ = scope.cancellation().cancelled() => break,
@@ -597,11 +624,22 @@ async fn forward_events(
                 if !forward_session_created(&state, event.id, event.payload.as_ref()) {
                     break;
                 }
+                if !forward_status_updated(
+                    &state,
+                    event.id,
+                    Some(&event.payload.meta.session_id),
+                    None,
+                ) {
+                    break;
+                }
                 None
             },
             event = subscriptions.session_closed.recv() => {
                 let Some(event) = event else { break; };
-                if !forward_session_closed(&state, event.payload.as_ref()) {
+                if !forward_session_closed(&state, event.id, event.payload.as_ref()) {
+                    break;
+                }
+                if !forward_status_updated(&state, event.id, Some(&event.payload.session_id), None) {
                     break;
                 }
                 None
@@ -653,7 +691,49 @@ async fn forward_events(
             },
             event = subscriptions.turn_completed.recv() => {
                 let Some(event) = event else { break; };
-                if !send_completion(&state, &scope, event.payload.as_ref()).await {
+                let payload = event.payload.as_ref();
+                if !send_completion(&state, &scope, payload).await {
+                    break;
+                }
+                if !forward_status_updated(&state, event.id, Some(&payload.session_id), None) {
+                    break;
+                }
+                None
+            },
+            event = subscriptions.session_metadata_updated.recv() => {
+                let Some(event) = event else { break; };
+                if !forward_status_updated(
+                    &state,
+                    event.id,
+                    Some(&event.payload.meta.session_id),
+                    None,
+                ) {
+                    break;
+                }
+                None
+            },
+            event = subscriptions.turn_started.recv() => {
+                let Some(event) = event else { break; };
+                if !forward_status_updated(&state, event.id, Some(&event.payload.session_id), None) {
+                    break;
+                }
+                None
+            },
+            event = subscriptions.status_bar_updated.recv() => {
+                let Some(event) = event else { break; };
+                if !forward_status_updated(
+                    &state,
+                    event.id,
+                    event.payload.session_id.as_ref(),
+                    event.payload.key.as_deref(),
+                ) {
+                    break;
+                }
+                None
+            },
+            event = subscriptions.config_reloaded.recv() => {
+                let Some(event) = event else { break; };
+                if !forward_status_updated(&state, event.id, None, None) {
                     break;
                 }
                 None
@@ -663,11 +743,21 @@ async fn forward_events(
         if let Some(control) = control {
             match control {
                 SessionControl::Subscribe { session_id, ack } => {
-                    // Consume events that predate the subscription before installing it, so a
-                    // successful create/submit never replays earlier lifecycle events.
+                    // Drain queued lifecycle/status observers, then publish a monotonic marker.
+                    // Its ID excludes publications racing between the drain and map insertion.
                     drain_session_events(&mut subscriptions, &state, &mut create_windows).await;
-                    state.insert_session(session_id);
-                    let _ = ack.send(());
+                    let result = scope
+                        .event_bus()
+                        .publish(
+                            &SESSION_SUBSCRIPTION_FENCE,
+                            &scope,
+                            SOURCE_FRONTEND,
+                            None,
+                            SessionSubscriptionFence,
+                        )
+                        .await
+                        .map(|cutoff| state.insert_session(session_id, cutoff));
+                    let _ = ack.send(result);
                 }
                 SessionControl::OpenCreateWindow { observed, ack } => {
                     // The window is enrolled only after the pre-window drain, so drained
@@ -689,9 +779,8 @@ async fn forward_events(
                     let _ = ack.send(());
                 }
                 SessionControl::DrainObservers { ack } => {
-                    // Spec: DMN-API-05 DrainObservers. Drain only already-queued lifecycle
-                    // envelopes through the same bounded forwarder; never fabricate, replay, or
-                    // close. The caller flushes the outbound queue afterwards.
+                    // Spec: DMN-API-05 DrainObservers. Drain queued lifecycle and status observer
+                    // envelopes through bounded forwarders; never fabricate, replay, or close.
                     drain_session_events(&mut subscriptions, &state, &mut create_windows).await;
                     let _ = ack.send(());
                 }
@@ -712,16 +801,20 @@ fn forward_session_created(
     if state.take_late_creator_receipt(session_id, event_id) {
         return true;
     }
-    if !state.is_subscribed(session_id) {
+    if !state.is_subscribed_after(session_id, event_id) {
         return true;
     }
     try_send_session_notification(&state.tx, "session.created", session_id)
 }
 
-/// Forwards a live `session.closed` only to connections subscribed to its session.
-fn forward_session_closed(state: &ConnectionState, event: &SessionClosedEvent) -> bool {
+/// Forwards a live `session.closed` only to connections subscribed after its event ID.
+fn forward_session_closed(
+    state: &ConnectionState,
+    event_id: u64,
+    event: &SessionClosedEvent,
+) -> bool {
     let session_id = &event.session_id;
-    if !state.is_subscribed(session_id) {
+    if !state.is_subscribed_after(session_id, event_id) {
         return true;
     }
     try_send_session_notification(&state.tx, "session.closed", session_id)
@@ -748,10 +841,10 @@ fn capture_session_created(
     });
 }
 
-/// Drains already-published lifecycle events before a new subscription becomes visible.
+/// Drains pre-subscription lifecycle/status observers before taking the subscription cutoff.
 ///
-/// Events for sessions already subscribed are forwarded; the newly requested session is not
-/// in the set yet, so its earlier events are discarded rather than replayed (`DMN-ACC-06`).
+/// Events for existing subscriptions and global status refreshes are forwarded; scoped updates
+/// for the requested session are dropped here or by the cutoff if their observer delivery lags.
 /// Open creator windows still capture every drained `SESSION_CREATED` envelope.
 async fn drain_session_events(
     subscriptions: &mut ConnectionSubscriptions,
@@ -765,11 +858,67 @@ async fn drain_session_events(
         if !forward_session_created(state, event.id, event.payload.as_ref()) {
             return;
         }
+        if !forward_status_updated(
+            state,
+            event.id,
+            Some(&event.payload.meta.session_id),
+            None,
+        ) {
+            return;
+        }
     }
     while let Ok(Some(event)) =
         timeout(Duration::ZERO, subscriptions.session_closed.recv()).await
     {
-        if !forward_session_closed(state, event.payload.as_ref()) {
+        if !forward_session_closed(state, event.id, event.payload.as_ref()) {
+            return;
+        }
+        if !forward_status_updated(state, event.id, Some(&event.payload.session_id), None) {
+            return;
+        }
+    }
+    drain_status_events(subscriptions, state).await;
+}
+
+async fn drain_status_events(
+    subscriptions: &mut ConnectionSubscriptions,
+    state: &ConnectionState,
+) {
+    while let Ok(Some(event)) =
+        timeout(Duration::ZERO, subscriptions.session_metadata_updated.recv()).await
+    {
+        if !forward_status_updated(
+            state,
+            event.id,
+            Some(&event.payload.meta.session_id),
+            None,
+        ) {
+            return;
+        }
+    }
+    while let Ok(Some(event)) =
+        timeout(Duration::ZERO, subscriptions.turn_started.recv()).await
+    {
+        if !forward_status_updated(state, event.id, Some(&event.payload.session_id), None) {
+            return;
+        }
+    }
+    while let Ok(Some(event)) =
+        timeout(Duration::ZERO, subscriptions.status_bar_updated.recv()).await
+    {
+        if !forward_status_updated(
+            state,
+            event.id,
+            event.payload.session_id.as_ref(),
+            event.payload.key.as_deref(),
+        ) {
+            return;
+        }
+    }
+    while let Ok(Some(event)) =
+        timeout(Duration::ZERO, subscriptions.config_reloaded.recv()).await
+    {
+        if !forward_status_updated(state, event.id, None, None) {
             return;
         }
     }
@@ -796,6 +945,44 @@ fn try_send_session_notification(
         },
         Err(error) => {
             tracing::error!(%error, "failed to serialize daemon session notification");
+            true
+        }
+    }
+}
+
+/// Forwards a status refresh without blocking the event producer or a slow client.
+fn forward_status_updated(
+    state: &ConnectionState,
+    event_id: u64,
+    session_id: Option<&SessionId>,
+    key: Option<&str>,
+) -> bool {
+    if session_id.is_some_and(|session_id| !state.is_subscribed_after(session_id, event_id)) {
+        return true;
+    }
+    try_send_status_notification(&state.tx, session_id, key)
+}
+
+fn try_send_status_notification(
+    tx: &mpsc::Sender<Outbound>,
+    session_id: Option<&SessionId>,
+    key: Option<&str>,
+) -> bool {
+    let params = StatusNotificationParams { session_id, key };
+    let frame = NotificationFrame {
+        jsonrpc: JSONRPC_VERSION,
+        method: "status.updated",
+        params: &params,
+    };
+    match serde_json::to_vec(&frame) {
+        Ok(bytes) => match tx.try_send(Outbound::Frame(bytes)) {
+            Ok(()) => true,
+            // Observer notifications are lossy under write-queue saturation.
+            Err(TrySendError::Full(_)) => true,
+            Err(TrySendError::Closed(_)) => false,
+        },
+        Err(error) => {
+            tracing::error!(%error, "failed to serialize daemon status notification");
             true
         }
     }
@@ -934,6 +1121,7 @@ async fn handle_request(
                 if send_result_frame(&state.tx, id, result, &scope).await {
                     if let Some(session_id) = creator {
                         try_send_session_notification(&state.tx, "session.created", &session_id);
+                        try_send_status_notification(&state.tx, Some(&session_id), None);
                     }
                 }
             }
@@ -981,6 +1169,7 @@ async fn dispatch(
 ) -> Result<Dispatch, RpcError> {
     match method {
         "health" => health(scope).map(Dispatch::Value),
+        "status.get" => status_get(scope, params).map(Dispatch::Value),
         "session.create" => session_create(state, scope, params).await,
         "session.list" => session_list(scope).await.map(Dispatch::Value),
         // Spec: DMN-ACC-13.
@@ -1088,6 +1277,33 @@ fn health(scope: &Scope) -> Result<Value, RpcError> {
     .map_err(RpcError::from)
 }
 
+fn status_get(scope: &Scope, params: Value) -> Result<Value, RpcError> {
+    #[derive(Deserialize)]
+    struct StatusGetParams {
+        #[serde(default)]
+        session_id: Option<SessionId>,
+    }
+
+    #[derive(Serialize)]
+    struct StatusResult {
+        items: BTreeMap<String, String>,
+        rendered: Vec<String>,
+    }
+
+    let StatusGetParams { session_id } = parse_params(params)?;
+    let items = scope
+        .service::<StatusBarRegistry>()
+        .map_or_else(BTreeMap::new, |registry| {
+            registry.items(scope, session_id.as_ref())
+        });
+    let rendered = items
+        .values()
+        .filter(|value| !value.is_empty())
+        .cloned()
+        .collect();
+    serde_json::to_value(StatusResult { items, rendered }).map_err(RpcError::from)
+}
+
 async fn session_create(
     state: &ConnectionState,
     scope: &Scope,
@@ -1144,8 +1360,8 @@ async fn session_create(
             }
         }
     };
-    // A successful create subscribes this connection (`DMN-API-03`); earlier lifecycle events
-    // are not replayed (`DMN-ACC-06`).
+    // A successful create subscribes this connection (`DMN-API-03`); earlier scoped
+    // lifecycle/status events are not replayed (`DMN-ACC-06`, `DMN-ACC-15`).
     state
         .subscribe_session(meta.session_id.clone())
         .await
@@ -1481,7 +1697,7 @@ pub(crate) async fn flush_connections(connections: Vec<Arc<ConnectionState>>) {
     while flushes.join_next().await.is_some() {}
 }
 
-/// Drains already-queued lifecycle notifications through each live forwarder
+/// Drains queued lifecycle and status notifications through each live connection forwarder
 /// (`DMN-API-05` `DrainObservers`). Nothing is replayed, fabricated, or closed, and no write
 /// barrier is awaited here: queued notifications follow the normal bounded slow-client loss
 /// rule instead of holding checkpoint preparation on a stalled socket.
@@ -1489,7 +1705,7 @@ pub(crate) async fn drain_observers(connections: Vec<Arc<ConnectionState>>) {
     let mut drains = JoinSet::new();
     for state in connections {
         drains.spawn(async move {
-            state.drain_lifecycle_notifications().await;
+            state.drain_observer_notifications().await;
         });
     }
     while drains.join_next().await.is_some() {}
@@ -1526,6 +1742,15 @@ struct EventNotificationParams<'a, P: Serialize> {
 #[derive(Serialize)]
 struct SessionNotificationParams<'a> {
     session_id: &'a SessionId,
+}
+
+/// `params` for `status.updated`; absent scope/key fields are omitted and no item snapshot leaks.
+#[derive(Serialize)]
+struct StatusNotificationParams<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    session_id: Option<&'a SessionId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    key: Option<&'a str>,
 }
 
 /// JSON-RPC 2.0 error payload with implementation-defined codes for daemon failures.

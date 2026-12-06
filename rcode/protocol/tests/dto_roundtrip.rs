@@ -506,7 +506,7 @@ fn all_event_payloads_roundtrip() {
         results: vec![sample_result()],
     });
     assert_roundtrip(FrontendOutputDisplayEvent {
-        session_id: Some(session_id),
+        session_id: Some(session_id.clone()),
         content: "hello".to_string(),
         is_stream_chunk: false,
     });
@@ -515,6 +515,11 @@ fn all_event_payloads_roundtrip() {
         content: "startup notice".to_string(),
         is_stream_chunk: true,
     });
+    assert_roundtrip(StatusBarUpdatedEvent {
+        session_id: Some(session_id),
+        key: Some("branch".to_string()),
+    });
+    assert_roundtrip(StatusBarUpdatedEvent { session_id: None, key: None });
 }
 
 #[test]

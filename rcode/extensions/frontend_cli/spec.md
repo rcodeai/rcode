@@ -13,7 +13,7 @@ Provides the interactive terminal user interface (`rcode-frontend-cli`) supporti
 - Provide an interactive prompt loop reading user input from stdin (or TUI input handler under `feature = "tui"`) and persisting command history to a configured file; `history_file` is hot-reloadable with per-path isolated, atomic switches and never a restart requirement (`CLI-API-04`).
 - Support switching between multiple concurrent sessions (`/new [title]`, `/sessions`, `/switch <id>`, `/close [id]`), submitting normal prompts as `topics::SESSION_TURN_SUBMITTED` (`PROTO-API-03`), and awaiting `topics::SESSION_TURN_COMPLETED` before re-displaying the active prompt (preventing prompt/stream interleaving).
 - Handle local frontend commands (`/config`, `/switch <id>`, `/exit` (alias `/q`)) locally and delegate shared slash commands (`/help`, `/reload`, `/new`, `/sessions`, `/close`, `/model`, plus any extension-registered shared commands) through `CommandRegistry` (`PROTO-API-08`) when registered on `Services` (falling back cleanly to local `SessionController`/`ConfigReloader` helpers when minimal test compositions omit `CommandRegistry`).
-- Subscribe to scoped events (`llm.response.chunk`, `llm.response.completed`, `llm.error`, `tool.call.started`, `tool.call.output_chunk`, `tool.call.completed`, `agent.subagent.spawned`, `agent.subagent.completed`, `session.turn.completed`, `frontend.output.display`, `config.reloaded`, `config.reload.failed`) and render only events matching the currently focused `SessionId` (plus global notices), invoking `hooks::FRONTEND_ON_OUTPUT_DISPLAY` before output.
+- Subscribe to scoped events (`session.created`, `session.closed`, `session.turn.started`, `session.turn.completed`, `session.metadata.updated`, `status_bar.updated`, `llm.response.chunk`, `llm.response.completed`, `llm.error`, `tool.call.started`, `tool.call.output_chunk`, `tool.call.completed`, `agent.subagent.spawned`, `agent.subagent.completed`, `frontend.output.display`, `config.reloaded`, `config.reload.failed`); render transcript content only for the focused `SessionId` (plus global notices), while relevant session/status events refresh background badges and the status bar without inserting transcript output, and invoke `hooks::FRONTEND_ON_OUTPUT_DISPLAY` before output.
 - Implement cooperative two-tier `Ctrl+C` behavior via `rcode_core::HOOK_SIGNAL_INTERRUPT` (`CORE-API-08`, `PRE-INV-03`): during `init`, registers a `FailFast` handler on `HOOK_SIGNAL_INTERRUPT` that cancels the currently active turn on the focused session and returns `HookOutcome::ShortCircuit` when a turn is in flight, or returns `HookOutcome::Continue` at an idle prompt so the preset's central signal handler initiates graceful root shutdown (and `/exit` / EOF directly invoke `scope.request_shutdown()`). MUST NOT install its own competing `tokio::signal::ctrl_c()` handler.
 - Declare `Participant` checkpoint participation (`CLI-API-05`): latch external terminal input ingress promptly during checkpoint preparation without waiting for admitted work, capture only an enabled and successfully loaded file-backed history sink with its backing-file fingerprint, and on same-path restore verify that the backing file matches either the exact capture-time baseline or the exact canonical post-capture persisted form of the captured entries before seeding the in-memory history. Captured history is never migrated to a different or disabled sink, `history_file = None` input is never captured, and restore never writes the backing file.
 - Keep all TUI crates strictly opt-in behind `feature = "tui"` (`default = []`).
@@ -54,7 +54,7 @@ impl FrontendCliExtension {
 // Spec: CLI-API-02
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct CliConfig {
-    /// Default `"rcode> "`.
+    /// Default `"rcode> "`; when not user-configured, the TUI prepends implicit `{rust}` formatting at render time (`CLI-API-07`).
     pub prompt: String,
     /// Default `None` (no history file configured). Hot-reloadable with per-path isolation and atomic switches (`CLI-API-04`).
     pub history_file: Option<std::path::PathBuf>,
@@ -64,6 +64,10 @@ pub struct CliConfig {
     pub enable_mouse_scroll: bool,
     /// Default `true`.
     pub show_subagent_tree: bool,
+    /// Default `["{turn_status}", "{background_busy}", "{model}", "config v{config_version}"]`; see `CLI-API-07`.
+    pub status_bar: Vec<String>,
+    /// Default `"dark_gray"`; see `CLI-API-07`.
+    pub divider_color: String,
     /// Default `true`.
     pub show_tool_output: bool,
     #[cfg(feature = "tui")]
@@ -87,13 +91,15 @@ pub struct TuiKeybindings {
 
 Defaults (`CLI-API-02`): when the `"frontend_cli"` section is present but omits fields, `prompt` defaults to `"rcode> "`, `history_file` to `None` (no history file configured), `enable_syntax_highlighting` to `false`, `enable_mouse_scroll` to `false`, `show_subagent_tree` to `true`, and `show_tool_output` to `true`. When `feature = "tui"` is compiled, `TuiKeybindings::default()` supplies `submit = "enter"`, `newline = "shift+enter"`, `clear_input = "ctrl+c"`, `cancel_turn = "ctrl+c"`, `next_session = "ctrl+n"`, `scroll_up = "pageup"`, `scroll_down = "pagedown"`, and `quit = "ctrl+q"`. When deserializing a partial `[frontend_cli.keybindings]` table that overrides `submit` while omitting `newline`, `newline` defaults dynamically to `"shift+enter"` if `submit` parses as `Enter` (no modifiers), otherwise `"enter"`.
 
+Additional defaults (`CLI-API-02`): `status_bar` defaults to `["{turn_status}", "{background_busy}", "{model}", "config v{config_version}"]`, and `divider_color` defaults to `"dark_gray"`.
+
 Key chord priorities & validation (`CLI-API-02`):
 TUI keybindings are evaluated in explicit descending priority tiers when a key event matches configured actions:
 1. Priority 1 (highest): `clear_input` (clears the draft input buffer; succeeds if `!input.is_empty()`).
 2. Priority 2: `cancel_turn` (emits `InputEvent::Interrupt`), `quit` (emits `InputEvent::Quit`), `submit` (submits draft input), `newline` (inserts newline into draft), `next_session` (cycles focus), `scroll_up`, `scroll_down`.
 
 When a key event matches configured actions, actions in higher-priority tiers execute first. If any action in a higher-priority tier succeeds (e.g. `clear_input` when input is non-empty), all lower-priority actions matching the same chord are skipped. Actions sharing the same priority tier execute together; if any succeeds, remaining lower-priority actions are skipped. `HOOK_CONFIG_VALIDATE` rejects any empty or unsupported chord. Actions sharing the same priority tier MUST NOT bind duplicate chords, but actions in distinct priority tiers (such as `clear_input` at priority 1 and `cancel_turn` at priority 2) MAY bind the same key chord (defaulting both to `"ctrl+c"`). A rejected candidate leaves the active keybindings unchanged.
-Reload classification (`CLI-API-04`): `frontend_cli` declares no restart-required paths. `history_file` and `enable_mouse_scroll` are unmarked and hot: valid changes become part of the effective snapshot without restart (the TUI surface toggles terminal mouse capture live when `enable_mouse_scroll` changes, and `TerminalGuard` always disables mouse capture on restore/panic/exit) and MUST NOT produce a pending restart-required path. The switch policy is specified in `CLI-API-04`.
+Reload classification (`CLI-API-04`): `frontend_cli` declares no restart-required paths. `history_file`, `enable_mouse_scroll`, `status_bar`, and `divider_color` are unmarked and hot: valid changes become part of the effective snapshot without restart (the TUI surface toggles terminal mouse capture live when `enable_mouse_scroll` changes, and `TerminalGuard` always disables mouse capture on restore/panic/exit) and MUST NOT produce a pending restart-required path. Changes to `status_bar` and `divider_color` take effect on subsequent TUI renders. The switch policy is specified in `CLI-API-04`.
 
 ### `CLI-API-06`: TUI Prompt Autocompletion, Floating Hints, & History Navigation (`feature = "tui"`)
 
@@ -112,6 +118,15 @@ Reload classification (`CLI-API-04`): `frontend_cli` declares no restart-require
   - Pressing the configured `newline` action inserts `'\n'` at the cursor in the TUI input buffer; the prompt area grows dynamically up to 6 lines, anchors the floating popup above the expanded prompt box, and `History` preserves multi-line entries across file save/load round-trips (`CLI-API-04`). On TUI entry, `TerminalGuard` enables progressive keyboard enhancement (`DISAMBIGUATE_ESCAPE_CODES`) so compatible terminals report modified keys such as `Shift+Enter` distinctly, ignoring unsupported legacy consoles gracefully and popping the keyboard enhancement flags on exit (`CLI-EXC-04`).
   - Explicitly configured `TuiKeybindings` actions continue to take precedence over default editing/completion/history keys (so custom bindings remain honored).
 - **Optional Mouse-Wheel Transcript Scrolling**: Mouse capture is disabled by default (`enable_mouse_scroll = false`). When `enable_mouse_scroll = true` in TUI mode, mouse-wheel up/down events scroll the transcript (`scroll_up` / `scroll_down`); hot-reloading `enable_mouse_scroll` enables/disables terminal mouse capture dynamically, and `TerminalGuard` guarantees disabling mouse capture alongside raw mode and alternate screen on every exit path (`CLI-EXC-04`).
+
+### `CLI-API-07`: TUI Prompt Formatting, Layout, & Status Bar (`feature = "tui"`)
+
+- **Prompt and Template Formatting**: The TUI applies the same `prompt` formatting in the input bar, submitted-input echoes, and replayed user messages. The prompt prefix and each `status_bar` template support `{bold}`, `{italic}`, `{dim}`, `{underline}`, `{rust}` (foreground `#CE412B`), `{#RRGGBB}` (foreground), `{bg:#RRGGBB}` (background), and `{reset}`; `{{` and `}}` render literal braces. When `prompt` is not explicitly configured by the user, the TUI prepends an implicit `{rust}` tag to the default `"rcode> "` before formatting. An explicitly configured prompt receives no implicit tag. Prompt styling does not extend into user message text, and continuation lines align using the visible width of the prefix.
+- **Divider**: The TUI draws a one-row separator at `above_status`, immediately above the status bar, using `divider_color`. Supported values are `dark_gray`, `gray`, `black`, `white`, `red`, `green`, `yellow`, `blue`, `magenta`, `cyan`, `rust` (`#CE412B`), and hex `#RRGGBB`.
+- **Blank Lines**: `turn_blocks` spacing adds one trailing blank line after the submitted user-input echo and after each completed turn or notice output block. Replay applies the same spacing to the stored messages: each user-input echo ends its own block, and the next user message or end of history closes any preceding turn output. Rendered notice blocks also get a trailing blank line; adjacent block boundaries do not add a second blank line. Replay does not synthesize notices absent from the stored messages or change their contents.
+- **Status Bar**: The TUI evaluates each configured `status_bar` template using format tags and `{key}` substitutions from the root `StatusBarRegistry` (`PROTO-API-09`), passing the focused `SessionId` to each provider. A missing provider or `None` value substitutes as empty; empty rendered items are filtered out and the remaining items are joined with ` · `. The default template is `["{turn_status}", "{background_busy}", "{model}", "config v{config_version}"]`. If the registry is absent, key substitutions are empty.
+- **Turn Indicator**: Turn status is available via the status bar; the input bar does not prepend a running-turn badge to the prompt. The focused session's busy state still prevents normal turn submission (`CLI-API-03`).
+- **Refresh**: The TUI re-evaluates the status bar after `status_bar.updated` and relevant session, turn, metadata, or configuration changes; a status refresh does not append transcript content.
 
 ### `CLI-API-03`: Turn Synchronization & Multi-Session Isolation
 
@@ -180,7 +195,7 @@ Reload classification (`CLI-API-04`): `frontend_cli` declares no restart-require
 - **Checkpoint Participation**: `Participant` (`CLI-API-05`) — exactly one snapshot per generation; captures only an enabled, successfully loaded file-backed history sink with its backing-file fingerprint, seeds restored memory only when the same-path backing file matches either the exact capture-time baseline or the exact canonical post-capture persisted form of the captured entries, and never stores `history_file = None`/disabled input.
 - **Restart-Required Declarations**: none (`CLI-API-04`, `CLI-API-05`).
 - **Events Published**: `session.turn.submitted`, `frontend.output.display`.
-- **Events Consumed**: `session.created`, `session.closed`, `session.turn.started`, `session.turn.completed`, `llm.response.chunk`, `llm.response.completed`, `llm.error`, `tool.call.started`, `tool.call.output_chunk`, `tool.call.completed`, `agent.subagent.spawned`, `agent.subagent.completed`, `frontend.output.display`, `config.reloaded`, `config.reload.failed`.
+- **Events Consumed**: `session.created`, `session.closed`, `session.turn.started`, `session.turn.completed`, `session.metadata.updated`, `status_bar.updated`, `llm.response.chunk`, `llm.response.completed`, `llm.error`, `tool.call.started`, `tool.call.output_chunk`, `tool.call.completed`, `agent.subagent.spawned`, `agent.subagent.completed`, `frontend.output.display`, `config.reloaded`, `config.reload.failed`.
 
 ## Dependencies & Configuration
 
@@ -209,6 +224,8 @@ Reload classification (`CLI-API-04`): `frontend_cli` declares no restart-require
 - **`CLI-ACC-13`**: TUI unit tests (`ratatui::TestBackend`, `--features tui`) verify `CLI-API-06`: typing `/` or `/switch ` renders the floating completion & hint overlay directly above the prompt row; `Up`/`Down` selects candidates while the popup is open and `Tab` completes into the input buffer (including known session IDs for `/switch` and `/close`); `Esc` dismisses the popup; when closed, `Up`/`Down` navigates input history and restores the unsent draft when returning past the newest entry; pressing `newline` inserts `'\n'` with multi-line prompt rendering, vertical cursor movement, and `History` round-trip persistence; and `enable_mouse_scroll` defaults to `false`, handles mouse wheel events only when `true`, and hot-reloads without restarting.
 
 - **`CLI-ACC-14`**: Multi-session TUI transcript isolation and persisted session history browsing (`CLI-API-03`, `PROTO-API-06`): switching sessions via `/switch <id>` or `NextSession` keeps each session's transcript isolated (background deltas/completions accumulate in that session's transcript without appearing in the focused view until focused), discovers persisted sessions via `SessionStore::list_sessions` and `/sessions`, attaches stored-only sessions via `SessionController::attach_session`, and displays historical `DialogMessage`s fetched via `SessionController::load_session_messages` upon switching/focusing.
+
+- **`CLI-ACC-15`**: TUI `TestBackend` coverage verifies `CLI-API-07`: the default template and `divider_color = "dark_gray"` are used when omitted; the default prompt is rendered with implicit `{rust}` (`#CE412B`) while an explicitly configured prompt is not prefixed; all format tags and literal-brace escapes render correctly; styled prompt prefixes appear in live echoes and replay without styling message text; the one-row divider is `above_status` and accepts every supported named/hex color; `turn_blocks` leaves one trailing blank line after user-input echoes and completed turn/notice blocks in live output and replay; status templates substitute registry values, filter empty items, and join remaining items with ` · `; and an active turn remains visible in the default status bar without a duplicate input-bar badge or a change to the busy submission guard.
 
 ## Decisions
 

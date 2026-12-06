@@ -20,6 +20,7 @@ pub(crate) enum BusEvent {
     SessionMetadataUpdated(SessionMeta),
     TurnStarted(Arc<TurnStartedEvent>),
     TurnCompleted(Arc<TurnCompletedEvent>),
+    StatusBarUpdated,
     LlmChunk(Arc<LlmResponseChunkEvent>),
     LlmCompleted(Arc<LlmResponseCompletedEvent>),
     LlmError(Arc<LlmErrorEvent>),
@@ -40,6 +41,7 @@ pub(crate) struct EventStreams {
     session_metadata_updated: EventReceiver<SessionMetadataUpdatedEvent>,
     turn_started: EventReceiver<TurnStartedEvent>,
     turn_completed: EventReceiver<TurnCompletedEvent>,
+    status_bar_updated: EventReceiver<rcode_protocol::StatusBarUpdatedEvent>,
     llm_chunk: EventReceiver<LlmResponseChunkEvent>,
     llm_completed: EventReceiver<LlmResponseCompletedEvent>,
     llm_error: EventReceiver<LlmErrorEvent>,
@@ -66,6 +68,7 @@ impl EventStreams {
                 ScopeFilter::All,
             )?,
             turn_completed: bus.subscribe(&topics::SESSION_TURN_COMPLETED, ScopeFilter::All)?,
+            status_bar_updated: bus.subscribe(&topics::STATUS_BAR_UPDATED, ScopeFilter::All)?,
             llm_chunk: bus.subscribe(&topics::LLM_RESPONSE_CHUNK, ScopeFilter::All)?,
             llm_completed: bus.subscribe(&topics::LLM_RESPONSE_COMPLETED, ScopeFilter::All)?,
             llm_error: bus.subscribe(&topics::LLM_ERROR, ScopeFilter::All)?,
@@ -140,6 +143,10 @@ impl EventStreams {
             envelope = self.turn_completed.recv() => envelope
                 .map(|envelope| BusEvent::TurnCompleted(envelope.payload))
                 .ok_or_else(|| closed("session.turn.completed"))
+                .map(Some),
+            envelope = self.status_bar_updated.recv() => envelope
+                .map(|_| BusEvent::StatusBarUpdated)
+                .ok_or_else(|| closed("status_bar.updated"))
                 .map(Some),
             envelope = self.output_display.recv() => envelope
                 .map(|envelope| BusEvent::OutputDisplay(envelope.payload, envelope.source))

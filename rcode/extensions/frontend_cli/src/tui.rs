@@ -5,7 +5,9 @@
 //! (`CLI-EXC-04`).
 
 use crate::commands::LOCAL_COMMAND_SPECS;
-use crate::config::{CliConfig, TuiKeybindings};
+use crate::config::{
+    parse_tui_color, CliConfig, TuiColor, TuiKeybindings, DEFAULT_PROMPT,
+};
 use crate::keys::{KeyAction, ParsedKeybindings};
 use crate::surface::{InputEvent, OutputKind, Surface, UiView};
 use async_trait::async_trait;
@@ -24,7 +26,7 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use ratatui::{Frame, Terminal};
 use rcode_core::{CoreError, CoreResult};
 use rcode_protocol::{CompletionSession, SessionId};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::IsTerminal;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -46,12 +48,166 @@ fn str_display_width(text: &str) -> usize {
     Span::raw(text).width()
 }
 
+#[derive(Default)]
+struct StyledText {
+    text: String,
+    spans: Vec<StyledSpan>,
+    width: usize,
+}
+
+struct StyledSpan {
+    start: usize,
+    end: usize,
+    style: Style,
+}
+
+impl StyledText {
+    fn push(&mut self, text: &str, style: Style) {
+        if text.is_empty() {
+            return;
+        }
+        let start = self.text.len();
+        self.text.push_str(text);
+        let end = self.text.len();
+        if let Some(span) = self.spans.last_mut() {
+            if span.end == start && span.style == style {
+                span.end = end;
+                return;
+            }
+        }
+        self.spans.push(StyledSpan { start, end, style });
+    }
+
+    fn display_width(&self) -> usize {
+        self.width
+    }
+
+    fn spans(&self) -> impl Iterator<Item = Span<'_>> + '_ {
+        self.spans.iter().map(|span| {
+            Span::styled(&self.text[span.start..span.end], span.style)
+        })
+    }
+}
+
+fn ratatui_color(color: TuiColor) -> Color {
+    match color {
+        TuiColor::DarkGray => Color::DarkGray,
+        TuiColor::Gray => Color::Gray,
+        TuiColor::Black => Color::Black,
+        TuiColor::White => Color::White,
+        TuiColor::Red => Color::Red,
+        TuiColor::Green => Color::Green,
+        TuiColor::Yellow => Color::Yellow,
+        TuiColor::Blue => Color::Blue,
+        TuiColor::Magenta => Color::Magenta,
+        TuiColor::Cyan => Color::Cyan,
+        TuiColor::Rust => Color::Rgb(206, 65, 43),
+        TuiColor::Rgb(red, green, blue) => Color::Rgb(red, green, blue),
+    }
+}
+
+fn apply_format_tag(tag: &str, style: &mut Style) -> bool {
+    match tag {
+        "bold" => *style = style.add_modifier(Modifier::BOLD),
+        "italic" => *style = style.add_modifier(Modifier::ITALIC),
+        "dim" => *style = style.add_modifier(Modifier::DIM),
+        "underline" => *style = style.add_modifier(Modifier::UNDERLINED),
+        "rust" => *style = style.fg(ratatui_color(TuiColor::Rust)),
+        "reset" => *style = Style::default(),
+        _ => {
+            if let Some(hex) = tag.strip_prefix("bg:").filter(|hex| hex.starts_with('#')) {
+                if let Some(color) = parse_tui_color(hex) {
+                    *style = style.bg(ratatui_color(color));
+                    return true;
+                }
+            }
+            if tag.starts_with('#') {
+                if let Some(color) = parse_tui_color(tag) {
+                    *style = style.fg(ratatui_color(color));
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+    true
+}
+
+fn parse_styled_text(
+    template: &str,
+    substitutions: Option<&BTreeMap<String, String>>,
+    initial_style: Style,
+) -> StyledText {
+    let mut rendered = StyledText::default();
+    let mut style = initial_style;
+    let mut cursor = 0;
+    while cursor < template.len() {
+        let remaining = &template[cursor..];
+        if remaining.starts_with("{{") {
+            rendered.push("{", style);
+            cursor += 2;
+            continue;
+        }
+        if remaining.starts_with("}}") {
+            rendered.push("}", style);
+            cursor += 2;
+            continue;
+        }
+        if remaining.starts_with('{') {
+            if let Some(close) = remaining[1..].find('}') {
+                let end = cursor + 1 + close;
+                let tag = &template[cursor + 1..end];
+                if apply_format_tag(tag, &mut style) {
+                    cursor = end + 1;
+                    continue;
+                }
+                if let Some(items) = substitutions {
+                    if let Some(value) = items.get(tag) {
+                        rendered.push(value, style);
+                    }
+                } else {
+                    rendered.push(&template[cursor..=end], style);
+                }
+                cursor = end + 1;
+                continue;
+            }
+        }
+
+        let next_special = remaining.find(|ch| ch == '{' || ch == '}');
+        let text_end = next_special.unwrap_or(remaining.len());
+        if text_end > 0 {
+            rendered.push(&remaining[..text_end], style);
+            cursor += text_end;
+        } else {
+            rendered.push(&remaining[..1], style);
+            cursor += 1;
+        }
+    }
+    rendered.width = str_display_width(&rendered.text);
+    rendered
+}
+
+fn parse_prompt(prompt: &str, prompt_explicit: bool) -> StyledText {
+    let mut style = Style::default().add_modifier(Modifier::BOLD);
+    if !prompt_explicit && prompt == DEFAULT_PROMPT {
+        style = style.fg(ratatui_color(TuiColor::Rust));
+    }
+    parse_styled_text(prompt, None, style)
+}
+
+fn validated_divider_color(config: &CliConfig) -> Color {
+    ratatui_color(
+        parse_tui_color(&config.divider_color)
+            .expect("divider color must pass CliConfig::validate before TUI rendering"),
+    )
+}
+
 fn wrap_str_words(text: &str, max_width: usize) -> Vec<&str> {
     if max_width == 0 {
         return Vec::new();
     }
     if text.is_empty() {
-        return vec![""];
+        return vec![text];
     }
 
     let mut lines = Vec::new();
@@ -134,6 +290,7 @@ enum LineKind {
 struct TuiLine {
     text: String,
     kind: LineKind,
+    prompt: Option<Arc<StyledText>>,
 }
 
 impl TuiLine {
@@ -144,7 +301,40 @@ impl TuiLine {
             LineKind::Error => Style::default().fg(Color::Red),
             LineKind::Text | LineKind::Code => Style::default(),
         };
-        Line::from(Span::styled(text, style))
+        let Some(prompt) = self.prompt.as_ref() else {
+            return Line::from(Span::styled(text, style));
+        };
+        if text.is_empty() {
+            return Line::from(Span::styled(text, style));
+        }
+        // `text` is one of `wrap_str_words`'s slices of `self.text`, so this is its byte offset.
+        let text_start = text.as_ptr() as usize - self.text.as_ptr() as usize;
+        let text_end = text_start + text.len();
+        let styled_end = prompt.text.len().min(text_end);
+        if text_start >= styled_end {
+            return Line::from(Span::styled(text, style));
+        }
+        let mut spans = Vec::with_capacity(prompt.spans.len() + 1);
+        for span in &prompt.spans {
+            if span.start >= styled_end {
+                break;
+            }
+            let start = span.start.max(text_start);
+            let end = span.end.min(styled_end);
+            if start < end {
+                spans.push(Span::styled(
+                    &text[start - text_start..end - text_start],
+                    span.style,
+                ));
+            }
+        }
+        if styled_end < text_end {
+            spans.push(Span::styled(
+                &text[styled_end - text_start..],
+                style,
+            ));
+        }
+        Line::from(spans)
     }
 }
 
@@ -173,7 +363,11 @@ fn push_transcript_line(
         OutputKind::Content if *in_code_block => LineKind::Code,
         OutputKind::Content => LineKind::Text,
     };
-    lines.push(TuiLine { text: text.to_string(), kind });
+    lines.push(TuiLine {
+        text: text.to_string(),
+        kind,
+        prompt: None,
+    });
 }
 
 fn trim_transcript_lines(lines: &mut Vec<TuiLine>) {
@@ -181,6 +375,21 @@ fn trim_transcript_lines(lines: &mut Vec<TuiLine>) {
         let excess = lines.len() - MAX_TRANSCRIPT_LINES;
         lines.drain(0..excess);
     }
+}
+
+fn finish_transcript_block(lines: &mut Vec<TuiLine>) {
+    if lines.is_empty() {
+        return;
+    }
+    while lines.last().is_some_and(|line| line.text.is_empty()) {
+        lines.pop();
+    }
+    lines.push(TuiLine {
+        text: String::new(),
+        kind: LineKind::Text,
+        prompt: None,
+    });
+    trim_transcript_lines(lines);
 }
 
 fn push_transcript(
@@ -228,7 +437,7 @@ fn seed_transcript_history(
     in_code_block: &mut bool,
     scroll: &mut u16,
     history_seeded: &mut bool,
-    prompt: &str,
+    prompt: &Arc<StyledText>,
     messages: &[rcode_protocol::DialogMessage],
 ) {
     if *history_seeded {
@@ -236,17 +445,24 @@ fn seed_transcript_history(
     }
     *history_seeded = true;
     if lines.is_empty() {
-        let continuation_prefix = " ".repeat(Span::raw(prompt).width());
+        let continuation_prefix = " ".repeat(prompt.display_width());
         for message in messages {
             match message.role {
                 rcode_protocol::Role::User => {
+                    finish_transcript_block(lines);
                     for (index, text) in message.content.split('\n').enumerate() {
-                        let prefix = if index == 0 { prompt } else { continuation_prefix.as_str() };
+                        let prefix = if index == 0 {
+                            prompt.text.as_str()
+                        } else {
+                            continuation_prefix.as_str()
+                        };
                         lines.push(TuiLine {
                             text: format!("{prefix}{text}"),
                             kind: LineKind::Text,
+                            prompt: (index == 0).then(|| Arc::clone(prompt)),
                         });
                     }
+                    finish_transcript_block(lines);
                 }
                 rcode_protocol::Role::Assistant => {
                     push_transcript(
@@ -269,6 +485,7 @@ fn seed_transcript_history(
                             &notice,
                             false,
                         );
+                        finish_transcript_block(lines);
                     }
                 }
                 rcode_protocol::Role::Tool if !message.content.is_empty() => {
@@ -282,6 +499,7 @@ fn seed_transcript_history(
                         &notice,
                         false,
                     );
+                    finish_transcript_block(lines);
                 }
                 rcode_protocol::Role::System if !message.content.is_empty() => {
                     let notice = format!("[system] {}", message.content);
@@ -294,10 +512,12 @@ fn seed_transcript_history(
                         &notice,
                         false,
                     );
+                    finish_transcript_block(lines);
                 }
                 rcode_protocol::Role::Tool | rcode_protocol::Role::System => {}
             }
         }
+        finish_transcript_block(lines);
     }
     *scroll = 0;
     trim_transcript_lines(lines);
@@ -361,6 +581,8 @@ struct TuiModel {
     viewport_height: usize,
     viewport_width: usize,
     prompt: String,
+    prompt_text: Arc<StyledText>,
+    prompt_explicit: bool,
     highlight: bool,
     bindings: ParsedKeybindings,
     bindings_source: Option<TuiKeybindings>,
@@ -370,11 +592,12 @@ struct TuiModel {
     history_index: Option<usize>,
     history_draft: Option<String>,
     history_file: Option<PathBuf>,
-    active_session: Option<String>,
-    background_busy: usize,
+    status_bar: Vec<String>,
+    status_items: BTreeMap<String, String>,
+    rendered_status: Vec<StyledText>,
+    divider_color: Color,
     input_blocked: bool,
     mouse_scroll_enabled: bool,
-    config_version: u64,
     selected_index: usize,
     popup_dismissed: bool,
 }
@@ -395,6 +618,8 @@ impl TuiModel {
             viewport_height: 0,
             viewport_width: 0,
             prompt: String::new(),
+            prompt_text: Arc::default(),
+            prompt_explicit: false,
             highlight: false,
             bindings: ParsedKeybindings::default(),
             bindings_source: None,
@@ -404,26 +629,53 @@ impl TuiModel {
             history_index: None,
             history_draft: None,
             history_file: config.history_file.clone(),
-            active_session: None,
-            background_busy: 0,
+            status_bar: Vec::new(),
+            status_items: BTreeMap::new(),
+            rendered_status: Vec::new(),
+            divider_color: validated_divider_color(config),
             input_blocked: false,
             mouse_scroll_enabled: config.enable_mouse_scroll,
-            config_version: 0,
             selected_index: 0,
             popup_dismissed: false,
         };
-        model.set_config(config);
+        model.set_config(config, false);
+        model.refresh_status_bar();
         model
     }
 
-    fn set_config(&mut self, config: &CliConfig) {
-        self.prompt = config.prompt.clone();
+    fn set_config(&mut self, config: &CliConfig, prompt_explicit: bool) -> bool {
+        self.set_prompt(&config.prompt, prompt_explicit);
         self.highlight = config.enable_syntax_highlighting;
         self.mouse_scroll_enabled = config.enable_mouse_scroll;
+        let status_bar_changed = self.status_bar != config.status_bar;
+        if status_bar_changed {
+            self.status_bar.clone_from(&config.status_bar);
+        }
+        self.divider_color = validated_divider_color(config);
         if self.bindings_source.as_ref() != Some(&config.keybindings) {
             self.bindings_source = Some(config.keybindings.clone());
-            self.bindings =
-                ParsedKeybindings::parse(&config.keybindings).unwrap_or_default();
+            self.bindings = ParsedKeybindings::parse(&config.keybindings).unwrap_or_default();
+        }
+        status_bar_changed
+    }
+
+    fn refresh_status_bar(&mut self) {
+        let base_style = Style::default().fg(Color::DarkGray);
+        self.rendered_status.clear();
+        for template in &self.status_bar {
+            let item = parse_styled_text(template, Some(&self.status_items), base_style);
+            if !item.text.is_empty() {
+                self.rendered_status.push(item);
+            }
+        }
+    }
+
+    fn set_prompt(&mut self, prompt: &str, prompt_explicit: bool) {
+        if self.prompt != prompt || self.prompt_explicit != prompt_explicit {
+            self.prompt.clear();
+            self.prompt.push_str(prompt);
+            self.prompt_explicit = prompt_explicit;
+            self.prompt_text = Arc::new(parse_prompt(prompt, prompt_explicit));
         }
     }
 
@@ -464,21 +716,17 @@ impl TuiModel {
                 busy,
             });
         }
-        self.active_session = view.focused.and_then(|session_id| {
-            let busy = view.active_turns.contains_key(session_id)
-                || view.busy.contains(session_id);
-            busy.then(|| session_id.0.clone())
-        });
-        self.background_busy = view
-            .busy
-            .iter()
-            .filter(|session_id| Some(*session_id) != view.focused)
-            .count();
+        let status_items_changed = self.status_items != *view.status_items;
+        if status_items_changed {
+            self.status_items.clone_from(view.status_items);
+        }
         self.input_blocked = view.focused.map_or(false, |session_id| {
             view.active_turns.contains_key(session_id) || view.busy.contains(session_id)
         });
-        self.config_version = view.config_version;
-        self.set_config(view.config);
+        let status_bar_changed = self.set_config(view.config, view.prompt_explicit);
+        if status_items_changed || status_bar_changed {
+            self.refresh_status_bar();
+        }
         if self.focused_session_id.as_deref()
             != view.focused.map(|session_id| session_id.0.as_str())
         {
@@ -496,10 +744,18 @@ impl TuiModel {
             content,
             stream_chunk,
         );
+        if kind == OutputKind::Notice && !stream_chunk && !content.is_empty() {
+            finish_transcript_block(&mut self.lines);
+            self.scroll = 0;
+        }
     }
 
-    fn push_echo(&mut self, text: String) {
-        self.lines.push(TuiLine { text, kind: LineKind::Text });
+    fn push_echo(&mut self, text: String, prompt: Option<Arc<StyledText>>) {
+        self.lines.push(TuiLine {
+            text,
+            kind: LineKind::Text,
+            prompt,
+        });
         self.scroll = 0;
         self.trim_transcript();
     }
@@ -537,6 +793,10 @@ impl TuiModel {
                 content,
                 stream_chunk,
             );
+            if kind == OutputKind::Notice && !stream_chunk && !content.is_empty() {
+                finish_transcript_block(&mut transcript.lines);
+                transcript.scroll = 0;
+            }
         }
     }
 
@@ -548,6 +808,22 @@ impl TuiModel {
         } else if let Some(session_id) = session_id {
             if let Some(transcript) = self.session_transcripts.get_mut(&session_id.0) {
                 transcript.stream_open = false;
+            }
+        }
+    }
+
+    fn finish_session_block(&mut self, session_id: Option<&SessionId>) {
+        if session_id.is_none()
+            || session_id.map(|id| id.0.as_str()) == self.focused_session_id.as_deref()
+        {
+            self.finish_stream();
+            finish_transcript_block(&mut self.lines);
+            self.scroll = 0;
+        } else if let Some(session_id) = session_id {
+            if let Some(transcript) = self.session_transcripts.get_mut(&session_id.0) {
+                transcript.stream_open = false;
+                finish_transcript_block(&mut transcript.lines);
+                transcript.scroll = 0;
             }
         }
     }
@@ -590,7 +866,7 @@ impl TuiModel {
         session_id: &SessionId,
         messages: &[rcode_protocol::DialogMessage],
     ) {
-        let prompt = self.prompt.as_str();
+        let prompt = Arc::clone(&self.prompt_text);
         if self.focused_session_id.as_deref() == Some(session_id.0.as_str()) {
             seed_transcript_history(
                 &mut self.lines,
@@ -598,7 +874,7 @@ impl TuiModel {
                 &mut self.in_code_block,
                 &mut self.scroll,
                 &mut self.current_history_seeded,
-                prompt,
+                &prompt,
                 messages,
             );
         } else {
@@ -612,7 +888,7 @@ impl TuiModel {
                 &mut transcript.in_code_block,
                 &mut transcript.scroll,
                 &mut transcript.history_seeded,
-                prompt,
+                &prompt,
                 messages,
             );
         }
@@ -1058,19 +1334,21 @@ impl TuiModel {
         if trimmed.is_empty() {
             return;
         }
+        let prompt = Arc::clone(&self.prompt_text);
         let continuation_prefix = if trimmed.contains('\n') {
-            " ".repeat(str_display_width(&self.prompt))
+            " ".repeat(prompt.display_width())
         } else {
             String::new()
         };
         for (index, submitted_line) in trimmed.split('\n').enumerate() {
             let text = if index == 0 {
-                format!("{}{submitted_line}", self.prompt)
+                format!("{}{submitted_line}", prompt.text)
             } else {
                 format!("{continuation_prefix}{submitted_line}")
             };
-            self.push_echo(text);
+            self.push_echo(text, (index == 0).then(|| Arc::clone(&prompt)));
         }
+        finish_transcript_block(&mut self.lines);
     }
 
     fn insert_char(&mut self, character: char) {
@@ -1161,32 +1439,37 @@ impl TuiModel {
             .len()
             .clamp(1, MAX_INPUT_LINES) as u16;
         // CLI-API-06: retain the prompt while giving compact terminals a safe layout.
-        let (header_height, body_height, status_height, input_height) = if area.height >= 4 {
-            let input_height = desired_input_height
-                .min(area.height.saturating_sub(3))
-                .max(1);
-            (1, area.height - 2 - input_height, 1, input_height)
-        } else {
-            match area.height {
-                3 => (1, 1, 0, 1),
-                2 => (1, 0, 0, 1),
-                _ => (0, 0, 0, 1),
-            }
-        };
+        let (header_height, body_height, divider_height, status_height, input_height) =
+            if area.height >= 5 {
+                let input_height = desired_input_height
+                    .min(area.height.saturating_sub(4))
+                    .max(1);
+                let body_height = area.height.saturating_sub(3).saturating_sub(input_height);
+                (1, body_height, 1, 1, input_height)
+            } else {
+                match area.height {
+                    4 => (1, 2, 0, 0, 1),
+                    3 => (1, 1, 0, 0, 1),
+                    2 => (1, 0, 0, 0, 1),
+                    _ => (0, 0, 0, 0, 1),
+                }
+            };
         let chunks = Layout::vertical([
             Constraint::Length(header_height),
             Constraint::Length(body_height),
+            Constraint::Length(divider_height),
             Constraint::Length(status_height),
             Constraint::Length(input_height),
         ])
         .split(area);
         let header_area = chunks[0];
         let body_area = chunks[1];
-        let status_area = chunks[2];
-        let input_area = chunks[3];
-
+        let divider_area = chunks[2];
+        let status_area = chunks[3];
+        let input_area = chunks[4];
         self.render_header(frame, header_area);
         self.render_transcript(frame, body_area);
+        self.render_divider(frame, divider_area);
         self.render_status(frame, status_area);
         self.render_input(frame, input_area);
         self.render_popup(frame, area, input_area);
@@ -1247,31 +1530,41 @@ impl TuiModel {
         frame.render_widget(Paragraph::new(visual_lines[start..end].to_vec()), area);
     }
 
-    fn render_status(&self, frame: &mut Frame, area: ratatui::layout::Rect) {
-        let status = if let Some(active) = &self.active_session {
-            format!("turn running in {active} | config v{}", self.config_version)
-        } else if self.background_busy > 0 {
-            format!(
-                "{} background session(s) busy | config v{}",
-                self.background_busy, self.config_version
-            )
-        } else {
-            format!("config v{}", self.config_version)
-        };
+    fn render_divider(&self, frame: &mut Frame, area: ratatui::layout::Rect) {
+        if area.width == 0 || area.height == 0 {
+            return;
+        }
         frame.render_widget(
-            Paragraph::new(Line::styled(status, Style::default().fg(Color::DarkGray))),
+            Block::new()
+                .borders(Borders::TOP)
+                .border_style(Style::default().fg(self.divider_color)),
             area,
         );
     }
 
+    fn render_status(&self, frame: &mut Frame, area: ratatui::layout::Rect) {
+        if area.width == 0 || area.height == 0 {
+            return;
+        }
+        let base_style = Style::default().fg(Color::DarkGray);
+        let span_count = self
+            .rendered_status
+            .iter()
+            .map(|item| item.spans.len())
+            .sum::<usize>()
+            + self.rendered_status.len().saturating_sub(1);
+        let mut spans = Vec::with_capacity(span_count);
+        for (index, item) in self.rendered_status.iter().enumerate() {
+            if index > 0 {
+                spans.push(Span::styled(" · ", base_style));
+            }
+            spans.extend(item.spans());
+        }
+        frame.render_widget(Paragraph::new(Line::from(spans)), area);
+    }
+
     fn input_prefix_width(&self) -> usize {
-        let prompt_width = str_display_width(&self.prompt);
-        let badge_width = if self.input_blocked {
-            str_display_width("[turn running] ")
-        } else {
-            0
-        };
-        badge_width + prompt_width
+        self.prompt_text.display_width()
     }
 
     fn layout_input(&self, width: usize) -> Vec<VisualInputRow<'_>> {
@@ -1379,18 +1672,9 @@ impl TuiModel {
             .skip(first_visible_line)
             .take(visible_lines)
         {
-            let mut spans = Vec::with_capacity(5);
+            let mut spans = Vec::with_capacity(5 + self.prompt_text.spans.len());
             if row_index == 0 {
-                if self.input_blocked {
-                    spans.push(Span::styled(
-                        "[turn running] ",
-                        Style::default().fg(Color::Yellow),
-                    ));
-                }
-                spans.push(Span::styled(
-                    self.prompt.as_str(),
-                    Style::default().add_modifier(Modifier::BOLD),
-                ));
+                spans.extend(self.prompt_text.spans());
             } else {
                 let continuation_prefix = " ".repeat(row.indent_width);
                 spans.push(Span::raw(continuation_prefix));
@@ -1641,6 +1925,10 @@ impl<B: Backend + Send> Surface for TuiSurface<B> {
         true
     }
 
+    fn supports_status_bar(&self) -> bool {
+        true
+    }
+
     fn isolates_session_transcripts(&self) -> bool {
         true
     }
@@ -1694,8 +1982,17 @@ impl<B: Backend + Send> Surface for TuiSurface<B> {
         Ok(())
     }
 
+    async fn finish_session_block(
+        &mut self,
+        session_id: Option<&SessionId>,
+    ) -> CoreResult<()> {
+        self.model.finish_session_block(session_id);
+        self.draw()
+    }
+
     async fn show_prompt(&mut self, prompt: &str) -> CoreResult<()> {
-        self.model.prompt = prompt.to_string();
+        let prompt_explicit = self.model.prompt_explicit;
+        self.model.set_prompt(prompt, prompt_explicit);
         self.draw()
     }
 
@@ -1890,18 +2187,38 @@ mod tests {
         sessions: &[SessionMeta],
         history: &[String],
     ) {
+        let status_items = BTreeMap::new();
+        apply_test_view_with_status(
+            model,
+            config,
+            sessions,
+            history,
+            false,
+            &status_items,
+        );
+    }
+
+    fn apply_test_view_with_status(
+        model: &mut TuiModel,
+        config: &CliConfig,
+        sessions: &[SessionMeta],
+        history: &[String],
+        prompt_explicit: bool,
+        status_items: &BTreeMap<String, String>,
+    ) {
         let active_turns = HashMap::new();
         let busy = HashSet::new();
         let command_specs = shared_test_command_specs();
         let view = UiView {
             config,
-            config_version: 0,
             command_specs: &command_specs,
             sessions,
             focused: None,
             history,
             active_turns: &active_turns,
             busy: &busy,
+            prompt_explicit,
+            status_items,
         };
         model.apply_view(&view);
     }
@@ -1961,6 +2278,324 @@ mod tests {
         text
     }
 
+    fn buffer_row_has_color(buffer: &Buffer, y: u16, color: Color) -> bool {
+        (0..buffer.area.width)
+            .any(|x| buffer.cell((x, y)).is_some_and(|cell| cell.fg == color))
+    }
+
+    #[test]
+    fn prompt_origin_controls_implicit_rust_style() {
+        let config = CliConfig::default();
+        let mut default_model = TuiModel::new(&config);
+        let default_buffer = render_buffer_at(&mut default_model, 40, 8);
+        let default_prompt_row = (0..default_buffer.area.height)
+            .find(|&y| buffer_row_text(&default_buffer, y).contains("rcode> "))
+            .expect("default prompt is rendered");
+        assert_eq!(default_model.prompt_text.text, "rcode> ");
+        assert_eq!(default_model.prompt_text.display_width(), 7);
+        assert_eq!(
+            default_buffer.cell((0, default_prompt_row)).unwrap().fg,
+            Color::Rgb(206, 65, 43)
+        );
+
+        let status_items = BTreeMap::new();
+        let mut explicit_model = TuiModel::new(&config);
+        apply_test_view_with_status(
+            &mut explicit_model,
+            &config,
+            &[],
+            &[],
+            true,
+            &status_items,
+        );
+        let explicit_buffer = render_buffer_at(&mut explicit_model, 40, 8);
+        let explicit_prompt_row = (0..explicit_buffer.area.height)
+            .find(|&y| buffer_row_text(&explicit_buffer, y).contains("rcode> "))
+            .expect("explicit default prompt is rendered");
+        let explicit_prompt_style = explicit_buffer.cell((0, explicit_prompt_row)).unwrap();
+        assert_ne!(explicit_prompt_style.fg, Color::Rgb(206, 65, 43));
+        assert!(explicit_prompt_style.modifier.contains(Modifier::BOLD));
+
+        let mut custom_config = CliConfig::default();
+        custom_config.prompt = "custom> ".to_string();
+        let mut custom_model = TuiModel::new(&custom_config);
+        let custom_buffer = render_buffer_at(&mut custom_model, 40, 8);
+        let custom_prompt_row = (0..custom_buffer.area.height)
+            .find(|&y| buffer_row_text(&custom_buffer, y).contains("custom> "))
+            .expect("programmatic custom prompt is rendered");
+        assert_ne!(
+            custom_buffer.cell((0, custom_prompt_row)).unwrap().fg,
+            Color::Rgb(206, 65, 43)
+        );
+    }
+
+    #[test]
+    fn prompt_formatting_supports_tags_and_literal_braces() {
+        let mut config = CliConfig::default();
+        config.prompt =
+            "{{{bold}B{italic}I{dim}D{underline}U{#12aBcD}F{bg:#010203}G{reset}{rust}R}}"
+                .to_string();
+        let status_items = BTreeMap::new();
+        let mut model = TuiModel::new(&config);
+        apply_test_view_with_status(
+            &mut model,
+            &config,
+            &[],
+            &[],
+            true,
+            &status_items,
+        );
+
+        let buffer = render_buffer_at(&mut model, 40, 8);
+        let visible_prompt = "{BIDUFGR}";
+        let prompt_row = (0..buffer.area.height)
+            .find(|&y| buffer_row_text(&buffer, y).contains(visible_prompt))
+            .expect("formatted prompt omits tags and expands escaped braces");
+        assert_eq!(model.prompt_text.text, visible_prompt);
+        assert_eq!(model.prompt_text.display_width(), visible_prompt.len());
+        assert!(buffer
+            .cell((1, prompt_row))
+            .unwrap()
+            .modifier
+            .contains(Modifier::BOLD));
+        assert!(buffer
+            .cell((2, prompt_row))
+            .unwrap()
+            .modifier
+            .contains(Modifier::ITALIC));
+        assert!(buffer
+            .cell((3, prompt_row))
+            .unwrap()
+            .modifier
+            .contains(Modifier::DIM));
+        assert!(buffer
+            .cell((4, prompt_row))
+            .unwrap()
+            .modifier
+            .contains(Modifier::UNDERLINED));
+        assert_eq!(
+            buffer.cell((5, prompt_row)).unwrap().fg,
+            Color::Rgb(18, 171, 205)
+        );
+        assert_eq!(
+            buffer.cell((6, prompt_row)).unwrap().bg,
+            Color::Rgb(1, 2, 3)
+        );
+        assert_eq!(
+            buffer.cell((7, prompt_row)).unwrap().fg,
+            Color::Rgb(206, 65, 43)
+        );
+    }
+
+    #[test]
+    fn divider_uses_default_named_and_hex_colors() {
+        let defaults: CliConfig = serde_json::from_value(serde_json::json!({}))
+            .expect("omitted TUI settings use their defaults");
+        assert_eq!(defaults.divider_color, "dark_gray");
+
+        let mut default_model = TuiModel::new(&defaults);
+        let default_buffer = render_buffer_at(&mut default_model, 40, 8);
+        assert!(buffer_row_has_color(&default_buffer, 5, Color::DarkGray));
+        assert_eq!(
+            defaults.status_bar,
+            vec![
+                "{turn_status}".to_string(),
+                "{background_busy}".to_string(),
+                "{model}".to_string(),
+                "config v{config_version}".to_string(),
+            ]
+        );
+
+        let colors = [
+            ("dark_gray", Color::DarkGray),
+            ("gray", Color::Gray),
+            ("black", Color::Black),
+            ("white", Color::White),
+            ("red", Color::Red),
+            ("green", Color::Green),
+            ("yellow", Color::Yellow),
+            ("blue", Color::Blue),
+            ("magenta", Color::Magenta),
+            ("cyan", Color::Cyan),
+            ("rust", Color::Rgb(206, 65, 43)),
+            ("#CE412B", Color::Rgb(206, 65, 43)),
+            ("#01aBcD", Color::Rgb(1, 171, 205)),
+        ];
+        for (name, color) in colors {
+            let mut config = CliConfig::default();
+            config.divider_color = name.to_string();
+            assert!(config.validate().is_ok(), "{name} is accepted");
+            let mut model = TuiModel::new(&config);
+            let buffer = render_buffer_at(&mut model, 40, 8);
+            assert!(
+                buffer_row_has_color(&buffer, 5, color),
+                "divider uses configured color {name}"
+            );
+        }
+
+        let mut invalid = CliConfig::default();
+        invalid.divider_color = "orange".to_string();
+        assert!(invalid.validate().is_err());
+    }
+
+    #[test]
+    fn status_templates_filter_empty_values_and_keep_provider_text_literal() {
+        let mut config = CliConfig::default();
+        config.status_bar = vec![
+            "{missing}".to_string(),
+            "config v{config_version}".to_string(),
+            "{model}".to_string(),
+            "{{literal}}".to_string(),
+            "{bold}styled{reset}".to_string(),
+            "{empty}".to_string(),
+        ];
+        let status_items = BTreeMap::from([
+            ("config_version".to_string(), "42".to_string()),
+            ("model".to_string(), "{rust}{bold} literal".to_string()),
+            ("empty".to_string(), String::new()),
+        ]);
+        let mut model = TuiModel::new(&config);
+        apply_test_view_with_status(
+            &mut model,
+            &config,
+            &[],
+            &[],
+            false,
+            &status_items,
+        );
+
+        let buffer = render_buffer_at(&mut model, 80, 8);
+        let status_row = 6;
+        let status = buffer_row_text(&buffer, status_row);
+        assert_eq!(
+            status.trim_end(),
+            "config v42 · {rust}{bold} literal · {literal} · styled"
+        );
+        let provider_start = status.find("{rust}").expect("provider value is literal") as u16;
+        let provider_cell = buffer.cell((provider_start, status_row)).unwrap();
+        assert_eq!(provider_cell.fg, Color::DarkGray);
+        assert!(!provider_cell.modifier.contains(Modifier::BOLD));
+        let styled_start = status.find("styled").expect("format tags style template text") as u16;
+        assert!(buffer
+            .cell((styled_start, status_row))
+            .unwrap()
+            .modifier
+            .contains(Modifier::BOLD));
+
+        let mut updated_config = config.clone();
+        updated_config.status_bar = vec!["{model}".to_string()];
+        let updated_items = BTreeMap::from([("model".to_string(), "updated".to_string())]);
+        apply_test_view_with_status(
+            &mut model,
+            &updated_config,
+            &[],
+            &[],
+            false,
+            &updated_items,
+        );
+        let updated_buffer = render_buffer_at(&mut model, 80, 8);
+        assert_eq!(buffer_row_text(&updated_buffer, 6).trim_end(), "updated");
+    }
+
+    #[test]
+    fn echo_notice_and_completed_blocks_keep_one_trailing_blank() {
+        let config = CliConfig::default();
+        let mut model = TuiModel::new(&config);
+        model.echo_submitted("first\nsecond");
+        model.push(OutputKind::Notice, "notice", false);
+        model.finish_session_block(None);
+        model.finish_session_block(None);
+        model.push(OutputKind::Content, "completed response", true);
+        model.finish_session_block(None);
+
+        assert_eq!(
+            model.lines.iter().map(|line| line.text.as_str()).collect::<Vec<_>>(),
+            vec![
+                "rcode> first",
+                "       second",
+                "",
+                "notice",
+                "",
+                "completed response",
+                "",
+            ]
+        );
+        assert!(!model.stream_open);
+
+        let buffer = render_buffer_at(&mut model, 40, 12);
+        assert_eq!(buffer.cell((0, 1)).unwrap().fg, Color::Rgb(206, 65, 43));
+        assert!(buffer
+            .cell((0, 1))
+            .unwrap()
+            .modifier
+            .contains(Modifier::BOLD));
+        assert_eq!(buffer.cell((7, 1)).unwrap().symbol(), "f");
+        assert_ne!(buffer.cell((7, 1)).unwrap().fg, Color::Rgb(206, 65, 43));
+        assert!(!buffer
+            .cell((7, 1))
+            .unwrap()
+            .modifier
+            .contains(Modifier::BOLD));
+        assert!(!buffer
+            .cell((7, 2))
+            .unwrap()
+            .modifier
+            .contains(Modifier::BOLD));
+        assert!(buffer_row_text(&buffer, 3).trim().is_empty());
+        assert!(buffer_row_text(&buffer, 5).trim().is_empty());
+        assert!(buffer_row_text(&buffer, 7).trim().is_empty());
+
+        model.set_prompt("next> ", true);
+        let retained = render_buffer_at(&mut model, 40, 12);
+        assert_eq!(retained.cell((0, 1)).unwrap().fg, Color::Rgb(206, 65, 43));
+        assert!(buffer_row_text(&retained, 1).contains("rcode> first"));
+
+        let mut wrapped_config = CliConfig::default();
+        wrapped_config.prompt = "{bold}AB界CD界> {reset}".to_string();
+        let mut wrapped = TuiModel::new(&wrapped_config);
+        wrapped.echo_submitted("message");
+        let wrapped_buffer = render_buffer_at(&mut wrapped, 5, 20);
+        let first_prompt_row = (0..wrapped_buffer.area.height)
+            .find(|&y| buffer_row_text(&wrapped_buffer, y).contains("AB界"))
+            .expect("first wrapped prompt row is visible");
+        let later_prompt_row = (0..wrapped_buffer.area.height)
+            .find(|&y| buffer_row_text(&wrapped_buffer, y).contains("D界"))
+            .expect("prompt style survives a later wrap row");
+        assert!(later_prompt_row > first_prompt_row);
+        assert!(wrapped_buffer
+            .cell((0, later_prompt_row))
+            .unwrap()
+            .modifier
+            .contains(Modifier::BOLD));
+        let message_row = (0..wrapped_buffer.area.height)
+            .find(|&y| buffer_row_text(&wrapped_buffer, y).contains("messa"))
+            .expect("wrapped message row is visible");
+        assert_eq!(wrapped_buffer.cell((0, message_row)).unwrap().symbol(), "m");
+        assert!(!wrapped_buffer
+            .cell((0, message_row))
+            .unwrap()
+            .modifier
+            .contains(Modifier::BOLD));
+    }
+
+    #[test]
+    fn finishing_a_stream_does_not_add_block_spacing() {
+        let config = CliConfig::default();
+        let mut model = TuiModel::new(&config);
+        model.push(OutputKind::Content, "stream", true);
+        model.finish_stream();
+        assert_eq!(
+            model.lines.iter().map(|line| line.text.as_str()).collect::<Vec<_>>(),
+            vec!["stream"]
+        );
+
+        model.finish_session_block(None);
+        assert_eq!(
+            model.lines.iter().map(|line| line.text.as_str()).collect::<Vec<_>>(),
+            vec!["stream", ""]
+        );
+    }
+
     #[test]
     fn display_width_wrapping_handles_words_tokens_and_unicode() {
         assert_eq!(char_display_width('a'), 1);
@@ -1987,7 +2622,7 @@ mod tests {
 
         let buffer = render_buffer_at(&mut model, 12, 16);
         let mut rendered = String::new();
-        for y in 1..buffer.area.height - 2 {
+        for y in 1..buffer.area.height - 3 {
             for x in 0..buffer.area.width {
                 if let Some(cell) = buffer.cell((x, y)) {
                     rendered.push_str(cell.symbol());
@@ -2014,13 +2649,13 @@ mod tests {
 
         let visual_total = wrap_str_words(&model.lines[0].text, model.viewport_width).len();
         assert_eq!(visual_total, 10);
-        assert_eq!(model.viewport_height, 5);
+        assert_eq!(model.viewport_height, 4);
         model.scroll_up();
         assert_eq!(model.scroll, SCROLL_STEP);
         model.scroll_up();
-        assert_eq!(model.scroll, 5, "scrolling is capped by wrapped rows");
+        assert_eq!(model.scroll, 6, "scrolling is capped by wrapped rows");
         model.scroll_down();
-        assert_eq!(model.scroll, 2);
+        assert_eq!(model.scroll, 3);
     }
 
     #[test]
@@ -2040,7 +2675,7 @@ mod tests {
 
         let buffer = render_buffer_at(&mut model, 12, 16);
         assert_eq!(model.viewport_width, 12);
-        assert!(buffer_row_text(&buffer, 9).contains("config v0"));
+        assert!(buffer_row_text(&buffer, 9).contains("config v"));
         assert!(buffer_row_text(&buffer, 10).starts_with("       "));
         assert!(buffer
             .cell((7, 15))
@@ -2167,14 +2802,13 @@ mod tests {
             .is_none());
 
         assert_eq!(surface.model.viewport_width, 8);
-        assert_eq!(surface.model.viewport_height, 3);
+        assert_eq!(surface.model.viewport_height, 2);
         assert!(wrap_str_words(&surface.model.lines[0].text, surface.model.viewport_width).len()
             > old_visual_lines);
         let buffer = surface.terminal.backend().buffer();
         assert_eq!((buffer.area.width, buffer.area.height), (8, 6));
-        assert!(buffer_row_text(buffer, 1).contains("67890123"));
-        assert!(buffer_row_text(buffer, 2).contains("45678901"));
-        assert!(buffer_row_text(buffer, 3).contains("23456789"));
+        assert!(buffer_row_text(buffer, 1).contains("45678901"));
+        assert!(buffer_row_text(buffer, 2).contains("23456789"));
     }
 
     #[test]
@@ -2185,15 +2819,17 @@ mod tests {
         let focused = Some(&sessions[0].session_id);
         let active_turns = HashMap::new();
         let busy = HashSet::new();
+        let status_items = BTreeMap::from([("config_version".to_string(), "4".to_string())]);
         let view = UiView {
             config: &config,
-            config_version: 4,
             command_specs: &[],
             sessions: &sessions,
             focused,
             history: &[],
             active_turns: &active_turns,
             busy: &busy,
+            prompt_explicit: false,
+            status_items: &status_items,
         };
         model.apply_view(&view);
         model.push(OutputKind::Content, "hello world", false);
@@ -2240,15 +2876,17 @@ mod tests {
         let sessions = Vec::new();
         let active_turns = HashMap::new();
         let busy = HashSet::new();
+        let status_items = BTreeMap::from([("config_version".to_string(), "7".to_string())]);
         let view = UiView {
             config: &config,
-            config_version: 7,
             command_specs: &[],
             sessions: &sessions,
             focused: None,
             history: &[],
             active_turns: &active_turns,
             busy: &busy,
+            prompt_explicit: true,
+            status_items: &status_items,
         };
         model.apply_view(&view);
 
@@ -2316,7 +2954,7 @@ mod tests {
         assert_eq!(prompt_row_before, prompt_row_after + 1);
         assert_eq!(prompt_row_after + 1, after.area.height - 1);
 
-        let cursor_x = Span::raw(model.prompt.as_str()).width() as u16;
+        let cursor_x = model.prompt_text.display_width() as u16;
         assert!(after
             .cell((cursor_x, prompt_row_after + 1))
             .is_some_and(|cell| cell.modifier.contains(Modifier::REVERSED)));
@@ -2434,9 +3072,10 @@ mod tests {
             model.handle_key(&ctrl_s),
             ModelKeyOutcome::Input(InputEvent::Line("first\nsecond".to_string()))
         );
-        assert_eq!(model.lines.len(), 2);
+        assert_eq!(model.lines.len(), 3);
+        assert!(model.lines[2].text.is_empty(), "echo ends with one blank line");
         assert_eq!(model.lines[0].text, format!("{}first", model.prompt));
-        let continuation_prefix = " ".repeat(Span::raw(model.prompt.as_str()).width());
+        let continuation_prefix = " ".repeat(model.prompt_text.display_width());
         assert_eq!(
             model.lines[1].text,
             format!("{continuation_prefix}second")
@@ -2459,15 +3098,20 @@ mod tests {
             rcode_protocol::TurnId::new("turn-1"),
         );
         let busy = HashSet::new();
+        let status_items = BTreeMap::from([
+            ("turn_status".to_string(), "running".to_string()),
+            ("config_version".to_string(), "1".to_string()),
+        ]);
         let view = UiView {
             config: &config,
-            config_version: 1,
             command_specs: &[],
             sessions: &sessions,
             history: &[],
             focused,
             active_turns: &active_turns,
             busy: &busy,
+            prompt_explicit: false,
+            status_items: &status_items,
         };
         model.apply_view(&view);
 
@@ -2484,8 +3128,34 @@ mod tests {
             model.handle_key(&ctrl_c),
             ModelKeyOutcome::Input(InputEvent::Interrupt)
         );
+        let buffer = render_buffer_at(&mut model, 80, 16);
+        let input_row = 15;
+        let status_row = 14;
+        assert!(buffer_row_text(&buffer, input_row).starts_with("rcode> "));
+        assert_eq!(
+            buffer.cell((0, input_row)).unwrap().fg,
+            Color::Rgb(206, 65, 43)
+        );
+        assert!(buffer_row_text(&buffer, status_row).contains("running"));
         let rendered = render_text(&mut model);
-        assert!(rendered.contains("turn running"), "busy hint is visible");
+        assert!(!rendered.contains("[turn running]"));
+
+        type_input(&mut model, "/help");
+        assert_eq!(
+            model.handle_key(&KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            ModelKeyOutcome::Input(InputEvent::Line("/help".to_string()))
+        );
+        type_input(&mut model, "blocked");
+        assert_eq!(
+            model.handle_key(&KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            ModelKeyOutcome::Consumed
+        );
+        assert_eq!(model.input, "blocked", "busy guard keeps the draft unsubmitted");
+        let guarded = render_buffer_at(&mut model, 80, 16);
+        assert_eq!(
+            buffer_row_text(&guarded, input_row).trim_end(),
+            "rcode> blocked"
+        );
     }
 
     #[test]
@@ -2563,7 +3233,7 @@ mod tests {
     #[test]
     fn session_history_seeds_all_dialog_roles_idempotently() {
         let mut config = CliConfig::default();
-        config.prompt = "test> ".to_string();
+        config.prompt = "{bold}界> {reset}".to_string();
         let mut model = TuiModel::new(&config);
         let session_id = SessionId::new("history-session");
         model.focus_session(Some(&session_id));
@@ -2594,12 +3264,16 @@ mod tests {
         assert_eq!(
             model.lines.iter().map(|line| line.text.as_str()).collect::<Vec<_>>(),
             vec![
-                "test> user one",
-                "      user two",
+                "界> user one",
+                "    user two",
+                "",
                 "assistant reply",
                 "[tool call] lookup",
+                "",
                 "[tool] tool output",
+                "",
                 "[system] system notice",
+                "",
             ]
         );
         assert_eq!(
@@ -2608,16 +3282,66 @@ mod tests {
                 LineKind::Text,
                 LineKind::Text,
                 LineKind::Text,
+                LineKind::Text,
                 LineKind::Notice,
+                LineKind::Text,
                 LineKind::Notice,
+                LineKind::Text,
                 LineKind::Notice,
+                LineKind::Text,
             ]
         );
+        assert!(model
+            .lines
+            .windows(2)
+            .all(|pair| !(pair[0].text.is_empty() && pair[1].text.is_empty())));
         assert!(model.current_history_seeded);
         assert_eq!(model.scroll, 0);
 
+        let buffer = render_buffer_at(&mut model, 40, 16);
+        let user_row = (0..buffer.area.height)
+            .find(|&y| buffer_row_text(&buffer, y).contains("user one"))
+            .expect("replayed user prompt is visible");
+        assert_eq!(buffer.cell((0, user_row)).unwrap().symbol(), "界");
+        assert!(buffer
+            .cell((0, user_row))
+            .unwrap()
+            .modifier
+            .contains(Modifier::BOLD));
+        assert_eq!(buffer.cell((4, user_row)).unwrap().symbol(), "u");
+        assert!(!buffer
+            .cell((4, user_row))
+            .unwrap()
+            .modifier
+            .contains(Modifier::BOLD));
+        let tool_row = (0..buffer.area.height)
+            .find(|&y| buffer_row_text(&buffer, y).contains("[tool] tool output"))
+            .expect("replayed tool notice is visible");
+        assert_eq!(buffer.cell((0, tool_row)).unwrap().fg, Color::Yellow);
+
+        let narrow = render_buffer_at(&mut model, 8, 40);
+        let narrow_user_row = (0..narrow.area.height)
+            .find(|&y| {
+                narrow
+                    .cell((0, y))
+                    .is_some_and(|cell| cell.symbol() == "界")
+            })
+            .expect("narrow replayed prompt fits");
+        assert!(buffer_row_text(&narrow, narrow_user_row).contains("user"));
+        assert!(narrow
+            .cell((0, narrow_user_row))
+            .unwrap()
+            .modifier
+            .contains(Modifier::BOLD));
+        assert_eq!(narrow.cell((4, narrow_user_row)).unwrap().symbol(), "u");
+        assert!(!narrow
+            .cell((4, narrow_user_row))
+            .unwrap()
+            .modifier
+            .contains(Modifier::BOLD));
+
         model.seed_session_history(&session_id, &messages);
-        assert_eq!(model.lines.len(), 6, "seeding the same history twice is idempotent");
+        assert_eq!(model.lines.len(), 10, "seeding the same history twice is idempotent");
     }
 
     #[test]

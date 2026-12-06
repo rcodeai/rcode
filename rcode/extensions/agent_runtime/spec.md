@@ -37,6 +37,7 @@ pub fn create_extension() -> rcode_core::CoreResult<std::sync::Arc<dyn rcode_cor
   - Registers `HOOK_CONFIG_VALIDATE` validator for `"agent_runtime"`.
   - Registers `Arc<dyn SessionController>` and `Arc<dyn SubagentSpawner>` in root `Services` (`CTR-API-02`, `PROTO-API-06`).
   - Obtains or initializes `CommandRegistry` on root `Services` via `scope.get_or_init_service(CommandRegistry::default)` and registers the shared session/model commands: `/new`, `/sessions`, `/close`, and `/model` (`AGT-API-09`).
+  - Obtains or initializes the shared root `StatusBarRegistry` with `scope.get_or_init_service(StatusBarRegistry::default)` and registers the runtime status providers (`AGT-API-10`, `PROTO-API-09`).
   - Subscribes to `topics::SESSION_TURN_SUBMITTED` and `topics::AGENT_MAILBOX_MESSAGE` before `run` starts.
 - `checkpoint_participation() -> CheckpointParticipation::Participant(...)`: Declares the structural participant (sampled once by `EngineBuilder::build()` and fixed for the engine lifetime) with payload schema version `1` (`AGT-API-08`). The participant is constructed at build time from the extension's shared runtime handle and resolves the `RuntimeCore` initialized by `init`; capture/restore fail if the runtime is not initialized.
 - `quiesce(&self, scope: &Scope, phase: QuiescePhase)` (`AGT-API-08`): `StopIngress` changes no admission and only records that graceful preparation has begun (frontends have already latched their own external ingress in the same reverse-topological pass); controller, turn, and mailbox ingress stay open through `DrainProducers`, which drains admitted work without sealing anything; `DrainObservers` installs the durable turn/controller/mailbox admission seal at its start and its final fence drains work and events already queued when it runs without discarding those observed items; a non-compliant publication racing the seal-to-fence window may be routed/captured or lost, and once the fence completes with the run loop frozen, later publications are not routed. It then moves unread root-mailbox contents into a runtime-owned capture buffer after turn leases have been released, and verifies no active work remains. No phase emits `session.closed` or cancels in-flight work.
@@ -149,6 +150,16 @@ During `init`, `agent_runtime` registers four `SharedCommand` implementations in
 - `/sessions` (`CommandArgKind::None`): lists active sessions via `SessionController::list_active_sessions`, merged with any persisted stored-only sessions returned by `SessionStore::list_sessions` when a store is registered.
 - `/close [id]` (`CommandArgKind::SessionId`): closes the explicit session ID or falls back to `ctx.session_id` via `SessionController::close_session`.
 - `/model [spec|fallbacks|reset]` (`CommandArgKind::FreeText`): inspects or updates `ctx.session_id`'s `model` / `model_fallbacks` metadata via `SessionController::update_session_metadata` and `ModelSpec` validation.
+
+### `AGT-API-10`: Status Bar Providers
+
+During `init`, `agent_runtime` obtains or initializes the shared root `StatusBarRegistry` through `scope.get_or_init_service(StatusBarRegistry::default)` and registers these `StatusBarItemProvider`s (`PROTO-API-09`):
+- `turn_status`: returns a status such as `"turn running in <session>"` while the requested session has an active turn, or `""` when no applicable turn is active.
+- `model`: returns the requested session's active model specification, or `""` when none is available.
+- `session`: returns the requested session's title when available, otherwise its `SessionId`, or `""` when there is no applicable session.
+- `background_busy`: returns a status such as `"<n> background session(s) busy"` when background sessions are busy, or `""` when none are.
+
+Each provider is synchronous and derives values from the runtime's in-memory session/turn state; it performs no I/O.
 
 ### `AGT-API-06`: Mailbox Capacity Creation-Time Semantics
 

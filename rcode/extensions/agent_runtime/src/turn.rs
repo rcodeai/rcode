@@ -86,14 +86,14 @@ enum LeaseAcquisition {
     Failed(String),
 }
 
-/// Clears the session's active-turn pointer on every exit path, including early failures.
+/// Clears the active-turn pointer before its completion event and on every early exit.
 struct ActiveTurnGuard<'a> {
     session: &'a SessionHandle,
     turn_id: &'a TurnId,
 }
 
-impl Drop for ActiveTurnGuard<'_> {
-    fn drop(&mut self) {
+impl ActiveTurnGuard<'_> {
+    fn clear(&self) {
         let mut active = lock_or_recover(&self.session.active_turn);
         if active
             .as_ref()
@@ -101,6 +101,12 @@ impl Drop for ActiveTurnGuard<'_> {
         {
             *active = None;
         }
+    }
+}
+
+impl Drop for ActiveTurnGuard<'_> {
+    fn drop(&mut self) {
+        self.clear();
     }
 }
 
@@ -117,7 +123,7 @@ impl RuntimeCore {
             turn_id: job.turn_id.clone(),
             scope: turn_scope.clone(),
         });
-        let _active_turn = ActiveTurnGuard {
+        let active_turn_guard = ActiveTurnGuard {
             session: session.as_ref(),
             turn_id: &job.turn_id,
         };
@@ -125,11 +131,13 @@ impl RuntimeCore {
         let agent = match session.agent_scope.get_local(&keys::AGENT_CONTEXT) {
             Ok(Some(agent)) => agent,
             Ok(None) => {
+                active_turn_guard.clear();
                 self.fail_session_turn(session, job, "agent context state is missing".to_string())
                     .await;
                 return;
             }
             Err(error) => {
+                active_turn_guard.clear();
                 self.fail_session_turn(session, job, error.to_string()).await;
                 return;
             }
@@ -138,6 +146,7 @@ impl RuntimeCore {
         let config = match read_config_snapshot(&turn_scope.config()) {
             Ok(config) => config,
             Err(error) => {
+                active_turn_guard.clear();
                 self.fail_session_turn(session, job, error.to_string()).await;
                 return;
             }
@@ -193,6 +202,8 @@ impl RuntimeCore {
         {
             tracing::warn!(%error, "session.after_turn hook chain failed");
         }
+        // Let the existing completion event refresh status after the active-turn pointer clears.
+        active_turn_guard.clear();
         self.publish_logged(
             &turn_scope,
             &topics::SESSION_TURN_COMPLETED,

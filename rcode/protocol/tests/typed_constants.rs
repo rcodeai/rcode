@@ -133,6 +133,11 @@ fn event_topics_match_ctr_evt_02() {
         "frontend.output.display",
         DeliveryMode::Broadcast,
     );
+    assert_topic(
+        &topics::STATUS_BAR_UPDATED,
+        "status_bar.updated",
+        DeliveryMode::Broadcast,
+    );
 
     let names = [
         topics::SESSION_CREATED.name(),
@@ -153,6 +158,7 @@ fn event_topics_match_ctr_evt_02() {
         topics::TOOL_CALL_COMPLETED.name(),
         topics::TOOL_BATCH_COMPLETED.name(),
         topics::FRONTEND_OUTPUT_DISPLAY.name(),
+        topics::STATUS_BAR_UPDATED.name(),
     ];
     let unique: BTreeSet<&str> = names.iter().copied().collect();
     assert_eq!(unique.len(), names.len(), "topic names must be unique");

@@ -876,3 +876,123 @@ fn metrics_reader_exposes_global_and_per_session_snapshots() {
             .is_none()
     );
 }
+
+// --- PROTO-API-09: StatusBarRegistry ---
+
+struct StubStatusBarItemProvider {
+    key: &'static str,
+    value: Option<&'static str>,
+}
+
+impl StatusBarItemProvider for StubStatusBarItemProvider {
+    fn key(&self) -> &'static str {
+        self.key
+    }
+
+    fn value(&self, _scope: &Scope, session_id: Option<&SessionId>) -> Option<String> {
+        assert_eq!(session_id.map(|id| id.0.as_str()), Some("session-1"));
+        self.value.map(|value| value.to_string())
+    }
+}
+
+struct RegisterDuringValueStatusBarItemProvider {
+    registered: AtomicBool,
+}
+
+impl StatusBarItemProvider for RegisterDuringValueStatusBarItemProvider {
+    fn key(&self) -> &'static str {
+        "registrar"
+    }
+
+    fn value(&self, scope: &Scope, _session_id: Option<&SessionId>) -> Option<String> {
+        if !self.registered.swap(true, Ordering::SeqCst) {
+            scope
+                .require_service::<StatusBarRegistry>()
+                .expect("status registry is registered in the scope")
+                .register(Arc::new(StubStatusBarItemProvider {
+                    key: "added",
+                    value: Some("visible"),
+                }))
+                .expect("provider can register during value lookup");
+        }
+        Some("registered".to_string())
+    }
+}
+
+#[test]
+fn status_bar_registry_registers_and_resolves_items() {
+    let scope = new_scope();
+    let session_id = SessionId::new("session-1");
+    let registry = StatusBarRegistry::new();
+    let default_registry = StatusBarRegistry::default();
+
+    assert!(registry.items(&scope, Some(&session_id)).is_empty());
+    assert!(default_registry.items(&scope, None).is_empty());
+
+    for (key, value) in [
+        ("zeta", Some("")),
+        ("middle", None),
+        ("alpha", Some("ready")),
+    ] {
+        registry
+            .register(Arc::new(StubStatusBarItemProvider { key, value }))
+            .expect("unique status bar item key must register");
+    }
+
+    assert!(matches!(
+        registry.register(Arc::new(StubStatusBarItemProvider {
+            key: "alpha",
+            value: Some("duplicate"),
+        })),
+        Err(CoreError::External { extension, .. }) if extension == "rcode-protocol"
+    ));
+
+    let items = registry.items(&scope, Some(&session_id));
+    assert_eq!(
+        items.keys().map(|key| key.as_str()).collect::<Vec<_>>(),
+        vec!["alpha", "zeta"]
+    );
+    assert_eq!(items.get("alpha").map(String::as_str), Some("ready"));
+    assert_eq!(items.get("zeta").map(String::as_str), Some(""));
+    assert!(!items.contains_key("middle"));
+}
+
+#[test]
+fn status_bar_registry_provider_can_register_another_item_during_lookup() {
+    let scope = new_scope();
+    let session_id = SessionId::new("session-1");
+    let registry = Arc::new(StatusBarRegistry::new());
+    scope
+        .register_service::<StatusBarRegistry>(Arc::clone(&registry))
+        .expect("status registry registers as a scope service");
+    registry
+        .register(Arc::new(RegisterDuringValueStatusBarItemProvider {
+            registered: AtomicBool::new(false),
+        }))
+        .expect("unique registration provider key");
+
+    let query_scope = scope.clone();
+    let query_registry = Arc::clone(&registry);
+    let query_session_id = session_id.clone();
+    let (send, receive) = std::sync::mpsc::sync_channel(1);
+    let query = std::thread::spawn(move || {
+        let items = query_registry.items(&query_scope, Some(&query_session_id));
+        send.send(items).expect("test receiver remains connected");
+    });
+
+    let first_items = receive
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("provider registration during lookup completes");
+    query.join().expect("status query thread completes");
+    assert_eq!(
+        first_items.get("registrar").map(String::as_str),
+        Some("registered")
+    );
+    assert!(!first_items.contains_key("added"));
+
+    let subsequent_items = registry.items(&scope, Some(&session_id));
+    assert_eq!(
+        subsequent_items.get("added").map(String::as_str),
+        Some("visible")
+    );
+}

@@ -9,12 +9,14 @@ Use `[frontend_cli]` to adjust the interactive chatbot prompt, local history, an
 
 | Setting | Type and default | Behavior |
 | --- | --- | --- |
-| `prompt` | String; `"rcode> "` | Text displayed at the input prompt. |
+| `prompt` | String; `"rcode> "` | Text displayed at the input prompt; its formatted prefix also appears on submitted echoes and replayed user messages. |
 | `history_file` | Optional path; unset | File used to persist CLI input history. If set, it must be non-empty. Changing the path keeps histories separate: rcode uses the newly selected file rather than merging it with the previous file. |
 | `enable_syntax_highlighting` | Boolean; `false` | Enables syntax highlighting in the transcript. It is relevant to builds compiled with `--features tui`; it has no visible effect in the plain line-oriented CLI. |
 | `show_subagent_tree` | Boolean; `true` | Shows subagent spawn and completion notices for the focused session. |
 | `show_tool_output` | Boolean; `true` | Shows tool start/completion notices and raw tool output chunks. Set it to `false` to reduce terminal noise. |
 | `enable_mouse_scroll` | Boolean; `false` | Enables mouse-wheel transcript scrolling in the TUI when true. Hot-reloadable. |
+| `status_bar` | Array of strings; `["{turn_status}", "{background_busy}", "{model}", "config v{config_version}"]` | TUI status-bar templates. Each string supports `{key}` substitutions and formatting tags; see [TUI formatting and status bar](#tui-formatting-and-status-bar). |
+| `divider_color` | String; `"dark_gray"` | TUI divider color, drawn immediately above the status bar. |
 
 ## TUI keybindings
 
@@ -62,6 +64,38 @@ scroll_up = "pageup"
 scroll_down = "pagedown"
 quit = "ctrl+q"
 ```
+
+## TUI formatting and status bar
+
+These settings apply to builds compiled with `--features tui`. The TUI prompt and each `status_bar` template accept `{bold}`, `{italic}`, `{dim}`, `{underline}`, `{rust}` (foreground `#CE412B`), `{#RRGGBB}` (foreground), `{bg:#RRGGBB}` (background), and `{reset}`. Use `{{` and `}}` for literal braces: `{{ready}}` renders as `{ready}`. When `prompt` is omitted, the default `"rcode> "` receives an implicit `{rust}` tag; an explicitly configured prompt does not. The formatted prompt appears in the input bar, the submitted-input echo, and replayed user messages, but styling applies only to the prompt prefix, never to the message text; continuation lines align with the prefix's visible width. Rendered output keeps the same spacing live and in replay: a submitted-input echo, each completed turn output block, and each notice end with one trailing blank line, and adjacent block boundaries do not add a second. Replay does not add notices absent from the stored messages.
+
+```toml
+[frontend_cli]
+prompt = "{bold}{rust}rcode> {reset}"
+status_bar = [
+  "{bold}{model}{reset}",
+  "{#CE412B}{turn_status}{reset}",
+  "{bg:#202020}config v{config_version}{reset}",
+  "{{ready}}",
+]
+divider_color = "rust"
+```
+
+`divider_color` sets the one-row separator directly above the status bar. Accepted values are `dark_gray` (default), `gray`, `black`, `white`, `red`, `green`, `yellow`, `blue`, `magenta`, `cyan`, `rust` (`#CE412B`), and `#RRGGBB`.
+
+Each status-bar template uses `{key}` substitutions from the shared root `StatusBarRegistry`; the TUI passes the focused session ID to every provider. Built-in keys are:
+
+| Key | Owner | Value |
+| --- | --- | --- |
+| `turn_status` | `rcode-agent-runtime` | Active-turn status for the focused session; empty when no turn is active. |
+| `model` | `rcode-agent-runtime` | Active model specification for the focused session; empty when unavailable. |
+| `session` | `rcode-agent-runtime` | Session title, or its ID when untitled; empty when no session applies. |
+| `background_busy` | `rcode-agent-runtime` | Busy background-session count; empty when none are busy. |
+| `config_version` | `rcode-config-loader` | Effective configuration version as a decimal string. |
+
+User extensions can register additional keys. A missing registry, missing provider, or provider result of `None` substitutes as empty; empty rendered items are filtered out, and the remaining items are joined with ` · `. The TUI refreshes the status bar after `status_bar.updated` and relevant session, turn, metadata, or configuration changes without appending transcript content. Turn status is available in the status bar (`turn_status`), with no duplicate badge in the input bar. A busy focused session still blocks normal turn submission until its active turn completes.
+
+
 
 ## TUI prompt completion and history
 

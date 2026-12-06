@@ -16,6 +16,8 @@ use rcode_core::{
     CoreResult, HookOutcome, InterruptSignalPayload, Scope, HOOK_SIGNAL_INTERRUPT,
 };
 use rcode_protocol::hooks;
+#[cfg(feature = "tui")]
+use rcode_protocol::StatusBarRegistry;
 use rcode_protocol::topics;
 use rcode_protocol::{
     session_metadata_keys, CommandContext, CommandRegistry, CommandSpec, FrontendOutputDisplayEvent,
@@ -59,6 +61,8 @@ pub(crate) struct Ui {
     config_rx: watch::Receiver<Arc<ConfigSnapshot>>,
     config_watch_open: bool,
     config_version: u64,
+    #[cfg(feature = "tui")]
+    parsed_config_snapshot: Arc<ConfigSnapshot>,
     command_specs: Vec<CommandSpec>,
     open_streams: HashSet<Option<SessionId>>,
     stored_only_sessions: HashSet<SessionId>,
@@ -77,7 +81,8 @@ impl Ui {
         events: EventStreams,
     ) -> Self {
         let config_rx = scope.config_store().subscribe();
-        let config_version = scope.config().version();
+        let config_snapshot = scope.config();
+        let config_version = config_snapshot.version();
         let command_specs = scope
             .service::<CommandRegistry>()
             .map(|registry| registry.specs())
@@ -91,6 +96,8 @@ impl Ui {
             config_rx,
             config_watch_open: true,
             config_version,
+            #[cfg(feature = "tui")]
+            parsed_config_snapshot: config_snapshot,
             command_specs,
             open_streams: HashSet::new(),
             stored_only_sessions: HashSet::new(),
@@ -264,6 +271,10 @@ impl Ui {
             }
         };
         self.config_version = snapshot.version();
+        #[cfg(feature = "tui")]
+        {
+            self.parsed_config_snapshot = Arc::clone(&snapshot);
+        }
         lock(&self.state).config = config;
         Ok(())
     }
@@ -436,14 +447,36 @@ impl Ui {
     }
 
     fn sync(&mut self) -> CoreResult<()> {
+        #[cfg(feature = "tui")]
+        let status_items = if self.surface.supports_status_bar() {
+            let focused = {
+                let state = lock(&self.state);
+                state.focused.clone()
+            };
+            self.scope
+                .service::<StatusBarRegistry>()
+                .map_or_else(BTreeMap::new, |registry| {
+                    registry.items(&self.scope, focused.as_ref())
+                })
+        } else {
+            BTreeMap::new()
+        };
+
         let state = lock(&self.state);
         let view = UiView {
             config: &state.config,
-            config_version: self.config_version,
             command_specs: &self.command_specs,
             sessions: &state.sessions,
             history: state.history.entries(),
             focused: state.focused.as_ref(),
+            #[cfg(feature = "tui")]
+            prompt_explicit: self
+                .parsed_config_snapshot
+                .raw_section(CONFIG_NAMESPACE)
+                .and_then(|section| section.as_object())
+                .is_some_and(|section| section.contains_key("prompt")),
+            #[cfg(feature = "tui")]
+            status_items: &status_items,
             active_turns: &state.active_turns,
             busy: &state.busy,
         };
@@ -723,7 +756,7 @@ impl Ui {
                     TurnCompletionStatus::ShortCircuited => {
                         self.render_content(
                             OutputKind::Notice,
-                            Some(session_id),
+                            Some(session_id.clone()),
                             "turn short-circuited.".to_string(),
                             false,
                             focused,
@@ -731,6 +764,9 @@ impl Ui {
                         .await?;
                     }
                 }
+                self.surface
+                    .finish_session_block(Some(&session_id))
+                    .await?;
                 // Signal the run loop to restore the prompt once the focused session is idle
                 // (CLI-ACC-02).
                 Ok(focused)
@@ -744,6 +780,7 @@ impl Ui {
                 lock(&self.state).busy.insert(payload.session_id.clone());
                 Ok(false)
             }
+            BusEvent::StatusBarUpdated => Ok(false),
             BusEvent::LlmChunk(payload) => {
                 let focused = self.is_focused(&payload.session_id);
                 if !focused && !self.surface.isolates_session_transcripts() {
@@ -1815,6 +1852,7 @@ mod transcript_isolation_tests {
     struct SurfaceLog {
         writes: Vec<(Option<SessionId>, OutputKind, String, bool)>,
         finished: Vec<Option<SessionId>>,
+        finished_blocks: Vec<Option<SessionId>>,
         seeded: Vec<(SessionId, Vec<DialogMessage>)>,
         focused: Vec<Option<SessionId>>,
         prompts: Vec<String>,
@@ -1902,6 +1940,17 @@ mod transcript_isolation_tests {
                 .lock()
                 .expect("surface log lock")
                 .finished
+                .push(session_id.cloned());
+            Ok(())
+        }
+        async fn finish_session_block(
+            &mut self,
+            session_id: Option<&SessionId>,
+        ) -> CoreResult<()> {
+            self.log
+                .lock()
+                .expect("surface log lock")
+                .finished_blocks
                 .push(session_id.cloned());
             Ok(())
         }
@@ -2018,6 +2067,12 @@ mod transcript_isolation_tests {
             Box::new(IsolatingSurface { log: Arc::clone(&log) }),
             events,
         );
+        let wrote = ui
+            .handle_event(BusEvent::StatusBarUpdated)
+            .await
+            .expect("status update handles");
+        assert!(!wrote);
+        assert!(log.lock().expect("surface log lock").writes.is_empty());
 
         let wrote = ui
             .handle_event(BusEvent::LlmChunk(Arc::new(LlmResponseChunkEvent {
@@ -2058,6 +2113,7 @@ mod transcript_isolation_tests {
                 )]
             );
             assert_eq!(log.finished, vec![Some(background.clone())]);
+            assert_eq!(log.finished_blocks, vec![Some(background.clone())]);
             assert!(log.prompts.is_empty());
         }
 

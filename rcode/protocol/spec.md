@@ -18,6 +18,7 @@
 - **Session Store, Session Lease, Session Controller, & Subagent Spawner Traits (`PROTO-API-06`)**: Async `SessionStore`, `SessionLease`, `SessionController`, and `SubagentSpawner` traits so storage backends, frontends, and tools/user extensions never couple to `rcode-agent-runtime` or `rcode-session-store`. A shared multiwriter backend exposes per-session exclusive leases through a session-bound `SessionLease` handle, distinguishes passive stored-session listings from process-local active listings, admits already-stored sessions through explicit attach, and lets spawn methods accept an optional caller-captured `WorkspacePolicy` snapshot that only ever narrows children.
 - **Read-Only Metrics Contract (`PROTO-API-07`)**: `AgentMetrics` DTO and read-only `MetricsReader` service trait so frontends and user extensions can query live observability metrics without depending on `rcode-observability`.
 - **Shared Command Registry & Completion (`PROTO-API-08`)**: Serializable `CommandSpec` / `CommandArgKind`, `CommandContext`, `CommandOutput`, `SharedCommand` trait, thread-safe `CommandRegistry` (pre-registering only `/help`), and pure `complete_input` helper with `CompletionSession` / `CompletionCandidate` / `CompletionResult` so extensions register shared commands and both CLI/TUI and daemon frontends share one command/completion engine.
+- **Shared Status Bar Provider Registry & Updates (`PROTO-API-09`)**: A shared zero-I/O registry of synchronous `StatusBarItemProvider`s and a typed `status_bar.updated` broadcast event for status changes.
 
 ## Public Contract
 
@@ -525,6 +526,12 @@ pub struct FrontendOutputHookPayload {
     pub is_stream_chunk: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatusBarUpdatedEvent {
+    pub session_id: Option<SessionId>,
+    pub key: Option<String>,
+}
+
 pub mod topics {
     use super::*;
     pub const SESSION_CREATED: EventTopic<SessionCreatedEvent> = EventTopic::new("session.created", DeliveryMode::Reliable);
@@ -546,6 +553,7 @@ pub mod topics {
     pub const TOOL_CALL_COMPLETED: EventTopic<ToolCallCompletedEvent> = EventTopic::new("tool.call.completed", DeliveryMode::Broadcast);
     pub const TOOL_BATCH_COMPLETED: EventTopic<ToolBatchCompletedEvent> = EventTopic::new("tool.batch.completed", DeliveryMode::Broadcast);
     pub const FRONTEND_OUTPUT_DISPLAY: EventTopic<FrontendOutputDisplayEvent> = EventTopic::new("frontend.output.display", DeliveryMode::Broadcast);
+    pub const STATUS_BAR_UPDATED: EventTopic<StatusBarUpdatedEvent> = EventTopic::new("status_bar.updated", DeliveryMode::Broadcast);
 }
 
 pub mod hooks {
@@ -1112,6 +1120,33 @@ pub fn complete_input(
 ```
 
 Command registry semantics (`PROTO-API-08`): `CommandRegistry::default()` (and `new()`) pre-registers only `/help`, which reads `specs()` from the registry itself without referencing any extension or domain command. `register` validates that `spec.name` starts with `/` (and every alias starts with `/`) and rejects duplicate command names or colliding aliases with `CoreError::External`. `specs()` returns deterministic sorted `CommandSpec` entries. `execute` parses `/<cmd> [args]`, resolves by name or alias, and invokes `SharedCommand::execute`. `complete_input` is pure and zero-I/O: it matches command names/aliases by prefix when completing the command token, and matches `SessionId` / title (case-insensitive prefix) for `CommandArgKind::SessionId` arguments, returning `replace_range` in byte offsets.
+
+- **`PROTO-API-09` (Status Bar Provider Registry & Updates)**: Provides an extension-neutral, synchronous status-item registry for CLI/TUI and daemon frontends (`DIR-INV-02`, `ARCH-INV-02`).
+
+```rust
+// Spec: PROTO-API-09
+use rcode_core::Scope;
+use std::collections::BTreeMap;
+use std::sync::{Arc, RwLock};
+
+pub trait StatusBarItemProvider: Send + Sync {
+    fn key(&self) -> &'static str;
+    fn value(&self, scope: &Scope, session_id: Option<&SessionId>) -> Option<String>;
+}
+
+#[derive(Default)]
+pub struct StatusBarRegistry {
+    providers: RwLock<BTreeMap<&'static str, Arc<dyn StatusBarItemProvider>>>,
+}
+
+impl StatusBarRegistry {
+    pub fn new() -> Self;
+    pub fn register(&self, provider: Arc<dyn StatusBarItemProvider>) -> rcode_core::CoreResult<()>;
+    pub fn items(&self, scope: &Scope, session_id: Option<&SessionId>) -> BTreeMap<String, String>;
+}
+```
+
+`StatusBarRegistry::default()` creates an empty registry, and provider-owning extensions share it through root `Services` using `scope.get_or_init_service(StatusBarRegistry::default)`. `register` rejects duplicate keys with `CoreError::External`. `items` evaluates providers synchronously and returns every `Some(value)` in deterministic key order (including empty strings), omitting `None`; registry access and provider callbacks perform no I/O or asynchronous work. `StatusBarUpdatedEvent` is declared in `PROTO-API-03`; `topics::STATUS_BAR_UPDATED` is the `Broadcast` topic `"status_bar.updated"`. `session_id: None` denotes a global update and `key: None` denotes all items.
 
 ### Invariants
 

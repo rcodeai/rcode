@@ -5,8 +5,8 @@
 mod common;
 
 use common::{
-    as_store, config_document, within, FakeProvider, Gate, Harness, MemoryStore, Respond,
-    STORE_IDENTITY,
+    as_provider, as_store, config_document, text_response, within, FakeProvider, Gate, Harness,
+    MemoryStore, Respond, STORE_IDENTITY,
 };
 use rcode_agent_runtime::{create_extension, AgentRuntimeConfig};
 use rcode_core::{
@@ -14,9 +14,9 @@ use rcode_core::{
     InMemoryCheckpointBackend, Scope, ScopeFilter,
 };
 use rcode_protocol::{
-    keys, topics, AgentId, DialogMessage, ProviderRegistry, Role, SessionController, SessionId,
-    SessionMeta, SessionStore, SubagentSpawner, ToolRegistry, TurnCompletionStatus, TurnId,
-    TurnSubmittedEvent,
+    keys, session_metadata_keys, topics, AgentId, DialogMessage, ProviderRegistry, Role,
+    SessionController, SessionId, SessionMeta, SessionStore, StatusBarRegistry, SubagentSpawner,
+    ToolRegistry, TurnCompletionStatus, TurnId, TurnSubmittedEvent,
 };
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -807,6 +807,156 @@ async fn agent_context_state_is_published_on_the_main_agent_scope() {
                 .session_id,
             meta.session_id
         );
+        harness.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn status_providers_reflect_live_session_context_and_completion() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "fake".to_string(),
+            default_model: "default-model".to_string(),
+            stream_responses: false,
+            ..AgentRuntimeConfig::default()
+        };
+        let request_started = Gate::new();
+        let request_gate = Gate::new();
+        let responder: Respond = Arc::new({
+            let request_started = request_started.clone();
+            let request_gate = request_gate.clone();
+            move |_scope: Scope,
+                  _request: rcode_protocol::LlmRequest,
+                  _index: usize|
+                  -> rcode_core::BoxFuture<
+                'static,
+                rcode_core::CoreResult<rcode_protocol::LlmResponse>,
+            > {
+                let request_started = request_started.clone();
+                let request_gate = request_gate.clone();
+                Box::pin(async move {
+                    request_started.open();
+                    request_gate.wait().await;
+                    Ok(text_response("response"))
+                })
+            }
+        });
+        let provider = FakeProvider::new("fake", responder);
+        let setup_provider = Arc::clone(&provider);
+        let harness = Harness::start(&config, move |_root, providers, _tools| {
+            providers
+                .register(as_provider(setup_provider))
+                .expect("register fake provider");
+        })
+        .await;
+        let statuses = harness
+            .root
+            .require_service::<StatusBarRegistry>()
+            .expect("shared status registry");
+
+        let no_session = statuses.items(&harness.root, None);
+        for key in ["turn_status", "model", "session", "background_busy"] {
+            assert_eq!(no_session.get(key).map(String::as_str), Some(""));
+        }
+
+        let focused = harness
+            .controller
+            .create_session(Some("Focused session".to_string()), Vec::new(), BTreeMap::new())
+            .await
+            .expect("create focused session");
+        let background = harness
+            .controller
+            .create_session(None, Vec::new(), BTreeMap::new())
+            .await
+            .expect("create background session");
+        let mut metadata = focused.metadata.clone();
+        metadata.insert(
+            session_metadata_keys::MODEL.to_string(),
+            "selected/selected-model:high".to_string(),
+        );
+        harness
+            .controller
+            .update_session_metadata(&focused.session_id, metadata)
+            .await
+            .expect("update session model");
+
+        let focused_items = statuses.items(&harness.root, Some(&focused.session_id));
+        assert_eq!(
+            focused_items.get("session").map(String::as_str),
+            Some("Focused session")
+        );
+        assert_eq!(
+            focused_items.get("model").map(String::as_str),
+            Some("selected/selected-model:high")
+        );
+        assert_eq!(
+            focused_items.get("turn_status").map(String::as_str),
+            Some("")
+        );
+        assert_eq!(
+            focused_items.get("background_busy").map(String::as_str),
+            Some("")
+        );
+
+        let background_items = statuses.items(&harness.root, Some(&background.session_id));
+        assert_eq!(
+            background_items.get("session").map(String::as_str),
+            Some(background.session_id.0.as_str())
+        );
+        assert_eq!(
+            background_items.get("model").map(String::as_str),
+            Some("fake/default-model")
+        );
+
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        harness
+            .submit(&background.session_id, "status-turn", "hello")
+            .await;
+        request_started.wait().await;
+
+        let focused_during_turn = statuses.items(&harness.root, Some(&focused.session_id));
+        assert_eq!(
+            focused_during_turn.get("turn_status").map(String::as_str),
+            Some("")
+        );
+        assert_eq!(
+            focused_during_turn
+                .get("background_busy")
+                .map(String::as_str),
+            Some("1 background session(s) busy")
+        );
+        let background_during_turn = statuses.items(&harness.root, Some(&background.session_id));
+        let expected_turn_status = format!("turn running in {}", background.session_id.0);
+        assert_eq!(
+            background_during_turn
+                .get("turn_status")
+                .map(String::as_str),
+            Some(expected_turn_status.as_str())
+        );
+        assert_eq!(
+            background_during_turn
+                .get("background_busy")
+                .map(String::as_str),
+            Some("")
+        );
+
+        request_gate.open();
+        let completion =
+            Harness::next_completion(&mut completed, &TurnId::new("status-turn")).await;
+        assert_eq!(completion.status, TurnCompletionStatus::Completed);
+        let after_completion = statuses.items(&harness.root, Some(&focused.session_id));
+        assert_eq!(
+            after_completion
+                .get("background_busy")
+                .map(String::as_str),
+            Some("")
+        );
+        assert_eq!(
+            after_completion.get("turn_status").map(String::as_str),
+            Some("")
+        );
+
         harness.stop().await;
     })
     .await;
