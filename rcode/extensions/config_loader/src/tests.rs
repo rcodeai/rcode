@@ -13,10 +13,11 @@ use super::{
 };
 use rcode_core::{
     BoxFuture, CheckpointBackend, CheckpointParticipation, ConfigDocument, ConfigPath,
-    ConfigReloadStatus, ConfigReloadedEvent, ConfigReloader, ConfigValidationPayload, CoreError,
-    CoreResult, Engine, EngineBuilder, EventEnvelope, EventReceiver, Extension, HookOutcome,
-    InMemoryCheckpointBackend, QuiescePhase, Scope, ScopeFilter, HOOK_CONFIG_VALIDATE,
-    TOPIC_CONFIG_RELOADED, TOPIC_CONFIG_RELOAD_FAILED, TOPIC_CONFIG_RESTART_REQUIRED,
+    ConfigReloadStatus, ConfigReloadedEvent, ConfigReloader, ConfigResolutionContext,
+    ConfigValidationPayload, CoreError, CoreResult, Engine, EngineBuilder, EventEnvelope,
+    EventReceiver, Extension, HookOutcome, InMemoryCheckpointBackend, QuiescePhase, Scope,
+    ScopeFilter, HOOK_CONFIG_VALIDATE, TOPIC_CONFIG_RELOADED, TOPIC_CONFIG_RELOAD_FAILED,
+    TOPIC_CONFIG_RESTART_REQUIRED,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -2550,9 +2551,10 @@ fn config_section_defaults_and_partial_overrides_deserialize() {
     assert_eq!(partial.debounce_ms, 50);
     assert_eq!(partial.env_prefix, "RCODE__");
 
-    let error = merge::loader_config_from(&document(
-        json!({ "config_loader": "not-a-table" }),
-    ))
+    let error = merge::loader_config_from(
+        &document(json!({ "config_loader": "not-a-table" })),
+        &ConfigResolutionContext::new(None),
+    )
     .expect_err("malformed loader section is rejected");
     assert!(matches!(error, CoreError::Config(_)));
 }
@@ -2582,23 +2584,169 @@ fn env_prefix_extraction_uses_only_the_prefix_field() {
 }
 
 #[test]
+fn loader_settings_apply_strict_duration_forms() {
+    let context = ConfigResolutionContext::new(None);
+    for (raw, expected) in [
+        (json!(20), 20u64),
+        (json!("20ms"), 20u64),
+        (json!("1s"), 1_000u64),
+        (json!("2m"), 120_000u64),
+        (json!("1h"), 3_600_000u64),
+        (json!("1d"), 86_400_000u64),
+    ] {
+        let config = merge::loader_config_from(
+            &document(json!({ "config_loader": { "debounce_ms": raw } })),
+            &context,
+        )
+        .expect("strict duration form resolves");
+        assert_eq!(config.debounce_ms, expected);
+    }
+
+    for raw in [
+        json!("1.5s"),
+        json!("1 s"),
+        json!("+1s"),
+        json!("1S"),
+        json!("1x"),
+        json!("20"),
+        json!("1d2h"),
+        json!(-1),
+    ] {
+        assert!(
+            merge::loader_config_from(
+                &document(json!({ "config_loader": { "debounce_ms": raw } })),
+                &context,
+            )
+            .is_err(),
+            "a malformed or unsupported duration was accepted"
+        );
+    }
+}
+
+#[tokio::test]
+async fn duration_strings_are_validated_before_commit() {
+    let harness = init_harness(
+        MapEnvironment::new(),
+        json!({ "config_loader": { "watch_enabled": false, "debounce_ms": 20 } }),
+        false,
+    )
+    .await;
+    let mut candidate = harness.scope.config().document().clone();
+    candidate
+        .get_mut("config_loader")
+        .and_then(Value::as_object_mut)
+        .expect("config_loader section")
+        .insert("debounce_ms".to_string(), json!("19ms"));
+    let error = harness
+        .scope
+        .config_store()
+        .propose_reload(&harness.scope, candidate)
+        .await
+        .expect_err("a duration below the floor is rejected");
+    match error {
+        CoreError::ConfigReloadRejected { reason } => assert!(reason.contains("debounce_ms")),
+        other => panic!("expected ConfigReloadRejected, got {other:?}"),
+    }
+
+    let harness = init_harness(
+        MapEnvironment::new(),
+        json!({ "config_loader": { "watch_enabled": false, "debounce_ms": "50ms" } }),
+        false,
+    )
+    .await;
+    let resolved = merge::loader_config_from(
+        harness.scope.config().document(),
+        &ConfigResolutionContext::new(None),
+    )
+    .expect("committed duration string resolves");
+    assert_eq!(resolved.debounce_ms, 50);
+}
+
+#[tokio::test]
+async fn preset_tilde_selector_expands_for_reading_but_stays_raw_in_snapshot() {
+    let directory = TempDir::new().expect("unique temporary directory");
+    let home = directory.path().join("home");
+    std::fs::create_dir_all(&home).expect("create injected home");
+    let config_path = home.join("selected.toml");
+    write_file(&config_path, "[demo]\nvalue = \"tilde\"\n");
+    let environment = MapEnvironment::new().with(super::HOME_ENV, path_string(&home));
+    let preset = json!({
+        "config_loader": {
+            "path": "~/selected.toml",
+            "watch_enabled": false,
+            "debounce_ms": "1s"
+        }
+    });
+
+    let harness = init_harness(environment, preset, false).await;
+    assert_eq!(demo_value(&harness).as_deref(), Some("tilde"));
+    assert_eq!(active_path(&harness).as_deref(), Some(config_path.as_path()));
+    let snapshot = harness.scope.config();
+    let raw_path = snapshot
+        .raw_section("config_loader")
+        .and_then(|section| section.get("path"))
+        .and_then(Value::as_str);
+    assert_eq!(raw_path, Some("~/selected.toml"));
+    let raw_debounce = snapshot
+        .raw_section("config_loader")
+        .and_then(|section| section.get("debounce_ms"))
+        .and_then(Value::as_str);
+    assert_eq!(raw_debounce, Some("1s"), "raw duration representation is preserved");
+    let resolved = merge::loader_config_from(
+        snapshot.document(),
+        &ConfigResolutionContext::new(Some(home)),
+    )
+    .expect("resolved loader settings");
+    assert_eq!(resolved.path.as_deref(), Some(config_path.as_path()));
+    assert_eq!(resolved.debounce_ms, 1_000);
+}
+
+#[tokio::test]
+async fn tilde_selector_requires_home_before_startup_commit() {
+    let error = try_init(
+        MapEnvironment::new(),
+        json!({
+            "config_loader": {
+                "path": "~/selected.toml",
+                "watch_enabled": false,
+                "debounce_ms": 20
+            }
+        }),
+    )
+    .await
+    .expect_err("a tilde selector requires the injected home");
+    match error {
+        CoreError::Config(reason) => {
+            assert!(reason.contains("config_loader.path"));
+            assert!(!reason.contains("selected.toml"));
+        }
+        other => panic!("expected CoreError::Config, got {other:?}"),
+    }
+}
+
+#[test]
 fn configured_path_extraction_uses_only_the_path_field() {
+    let context = ConfigResolutionContext::new(None);
     let mixed = document(json!({
         "config_loader": { "path": "/tmp/rcode.toml", "debounce_ms": "invalid" }
     }));
-    assert_eq!(
-        merge::configured_path_from(&mixed)
-            .expect("path is readable")
-            .as_deref(),
-        Some(Path::new("/tmp/rcode.toml"))
-    );
-    assert_eq!(
-        merge::configured_path_from(&document(json!({ "config_loader": "not-a-table" })))
-            .expect("non-object section has no configured path"),
-        None
-    );
+    let selected = merge::configured_path_from(&mixed, &context)
+        .expect("path is readable")
+        .expect("configured path present");
+    assert_eq!(selected.raw, PathBuf::from("/tmp/rcode.toml"));
+    assert_eq!(selected.resolved, PathBuf::from("/tmp/rcode.toml"));
+    assert!(merge::configured_path_from(
+        &document(json!({ "config_loader": "not-a-table" })),
+        &context,
+    )
+    .expect("non-object section has no configured path")
+    .is_none());
     assert!(
-        merge::configured_path_from(&document(json!({ "config_loader": { "path": 5 } }))).is_err(),
+        merge::configured_path_from(
+            &document(json!({ "config_loader": { "path": 5 } })),
+            &context,
+        )
+        .is_err(),
         "a non-string path is rejected before env merging"
     );
 }

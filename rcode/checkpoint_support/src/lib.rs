@@ -19,8 +19,9 @@ pub use config::{default_retention, CheckpointConfig};
 
 use async_trait::async_trait;
 use rcode_core::{
-    BoxFuture, CheckpointBackend, CheckpointParticipation, ConfigPath, ConfigValidationPayload,
-    CoreError, CoreResult, Extension, HookOutcome, Scope, HOOK_CONFIG_VALIDATE,
+    CheckpointBackend, CheckpointParticipation, ConfigPath, ConfigResolutionContext,
+    ConfigValidationPayload, CoreError, CoreResult, Extension, HookOutcome, Scope,
+    HOOK_CONFIG_VALIDATE,
 };
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -75,9 +76,16 @@ impl Extension for CheckpointSupport {
     /// a cloned `ConfigStore` for hot retention sampling; the extension never clones a
     /// `Scope`, which would create a `Scope -> Services -> backend -> Scope` cycle.
     async fn init(&self, scope: &Scope) -> CoreResult<()> {
+        let context = Arc::new(ConfigResolutionContext::new(ProcessHomeDir.home()));
+        let hook_context = Arc::clone(&context);
         scope
             .hooks()
-            .register(&HOOK_CONFIG_VALIDATE, 0, validate_checkpoint_config)?;
+            .register(&HOOK_CONFIG_VALIDATE, 0, move |_scope, payload| {
+                let context = Arc::clone(&hook_context);
+                Box::pin(async move {
+                    Ok::<HookOutcome, CoreError>(validate_checkpoint_config(&context, payload))
+                })
+            })?;
         scope.config_store().declare_restart_required_with_comparator(
             ConfigPath::new([config::CONFIG_NAMESPACE, config::DIRECTORY_FIELD])?,
             config::DIRECTORY_COMPARATOR_ID,
@@ -95,7 +103,7 @@ impl Extension for CheckpointSupport {
                     ))
                 }
             };
-        config::validate(&config)?;
+        config::validate(&config, &context)?;
 
         let backend = Arc::new(
             FileCheckpointBackend::open_default(
@@ -143,24 +151,25 @@ impl Extension for CheckpointSupport {
 
 /// Startup and reload validator for the optional `"checkpoint"` section (`CSP-API-02`).
 ///
-/// Side-effect-free and idempotent: it never resolves home, creates directories, opens
-/// locks, or touches checkpoint files. Rejection reasons name fields only, never configured
-/// values.
-fn validate_checkpoint_config<'a>(
-    _scope: &'a Scope,
-    payload: &'a mut ConfigValidationPayload,
-) -> BoxFuture<'a, CoreResult<HookOutcome>> {
-    Box::pin(async move {
-        let valid = match payload.candidate.section::<CheckpointConfig>(config::CONFIG_NAMESPACE) {
-            Ok(Some(config)) => config::validate(&config).is_ok(),
-            Ok(None) => true,
-            Err(_) => false,
-        };
-        if valid {
-            Ok(HookOutcome::Continue)
-        } else {
-            payload.rejection_reason = Some("invalid 'checkpoint' configuration".to_string());
-            Ok(HookOutcome::ShortCircuit)
+/// Side-effect-free and idempotent: it resolves only through the immutable injected context,
+/// never reads home again, creates directories, opens locks, or touches checkpoint files.
+/// Rejection reasons are value-free resolver or field diagnostics.
+fn validate_checkpoint_config(
+    context: &ConfigResolutionContext,
+    payload: &mut ConfigValidationPayload,
+) -> HookOutcome {
+    let validated = match payload.candidate.section::<CheckpointConfig>(config::CONFIG_NAMESPACE) {
+        Ok(Some(config)) => config::validate(&config, context),
+        Ok(None) => config::validate(&CheckpointConfig::default(), context),
+        Err(_) => Err(CoreError::Config(
+            "invalid 'checkpoint' configuration".to_string(),
+        )),
+    };
+    match validated {
+        Ok(()) => HookOutcome::Continue,
+        Err(error) => {
+            payload.rejection_reason = Some(error.to_string());
+            HookOutcome::ShortCircuit
         }
-    })
+    }
 }

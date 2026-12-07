@@ -39,8 +39,9 @@ use crate::runtime::{validate_config, StoreRuntime};
 use async_trait::async_trait;
 use rcode_core::{
     CheckpointParticipation, ConfigDocument, ConfigPath, ConfigReloadedEvent,
-    ConfigValidationPayload, CoreError, CoreResult, EventEnvelope, Extension, HookOutcome,
-    QuiescePhase, Scope, ScopeFilter, HOOK_CONFIG_VALIDATE, TOPIC_CONFIG_RELOADED,
+    ConfigResolutionContext, ConfigValidationPayload, CoreError, CoreResult, EventEnvelope,
+    Extension, HookOutcome, QuiescePhase, Scope, ScopeFilter, HOOK_CONFIG_VALIDATE,
+    TOPIC_CONFIG_RELOADED,
 };
 use rcode_protocol::{SessionId, SessionLease, SessionMeta, SessionStore};
 use serde::{Deserialize, Serialize};
@@ -183,11 +184,14 @@ impl Extension for SessionStoreExtension {
             .config()
             .section::<SessionStoreConfig>(CONFIG_NAMESPACE)?
             .ok_or_else(missing_section_error)?;
-        validate_config(&config)?;
+        let context = Arc::new(ConfigResolutionContext::new((self.inner.home)()));
+        validate_config(&config, &context)?;
 
+        let hook_context = Arc::clone(&context);
         scope.hooks().register(&HOOK_CONFIG_VALIDATE, 0, move |_scope, payload| {
+            let context = Arc::clone(&hook_context);
             Box::pin(async move {
-                Ok::<HookOutcome, CoreError>(validate_candidate(payload))
+                Ok::<HookOutcome, CoreError>(validate_candidate(payload, &context))
             })
         })?;
         // Declared while startup is still open, before the Engine freezes the registry
@@ -205,7 +209,11 @@ impl Extension for SessionStoreExtension {
             data_dir_comparator,
         )?;
 
-        let runtime = Arc::new(StoreRuntime::new(&config, &self.inner.home)?);
+        let runtime = Arc::new(StoreRuntime::new(
+            &config,
+            &self.inner.home,
+            context,
+        )?);
         let backend = Arc::new(BackendStore::open(Arc::clone(&runtime)).await?);
 
         let service: Arc<BackendStore> = Arc::clone(&backend);
@@ -235,7 +243,7 @@ impl Extension for SessionStoreExtension {
         let mut events = scope
             .event_bus()
             .subscribe_observer(&TOPIC_CONFIG_RELOADED, ScopeFilter::All)?;
-        refresh_hot_settings(&runtime, &scope);
+        refresh_hot_settings(&runtime, &scope, runtime.context());
 
         let cancellation = scope.cancellation().cancelled();
         let mut cancellation = Box::pin(cancellation);
@@ -258,7 +266,7 @@ impl Extension for SessionStoreExtension {
             };
             match wake {
                 Wake::Cancelled => break,
-                Wake::Event(Some(_)) => refresh_hot_settings(&runtime, &scope),
+                Wake::Event(Some(_)) => refresh_hot_settings(&runtime, &scope, runtime.context()),
                 Wake::Event(None) => break,
             }
         }
@@ -297,7 +305,11 @@ enum Wake {
     Event(Option<EventEnvelope<ConfigReloadedEvent>>),
 }
 
-fn refresh_hot_settings(runtime: &StoreRuntime, scope: &Scope) {
+fn refresh_hot_settings(
+    runtime: &StoreRuntime,
+    scope: &Scope,
+    context: &ConfigResolutionContext,
+) {
     let config = match scope.config().section::<SessionStoreConfig>(CONFIG_NAMESPACE) {
         Ok(Some(config)) => config,
         Ok(None) => {
@@ -311,7 +323,7 @@ fn refresh_hot_settings(runtime: &StoreRuntime, scope: &Scope) {
             return;
         }
     };
-    if let Err(error) = validate_config(&config) {
+    if let Err(error) = validate_config(&config, context) {
         tracing::warn!(%error, "ignoring invalid session_store configuration snapshot");
         return;
     }
@@ -323,7 +335,10 @@ fn refresh_hot_settings(runtime: &StoreRuntime, scope: &Scope) {
 /// type). It never compares against the active backend/data-dir, so valid topology changes are
 /// accepted and left to core to report as pending restart-required paths (`STR-API-04`,
 /// `STR-ACC-05`, `STR-ACC-06`). It performs no filesystem or backend side effects.
-fn validate_candidate(payload: &mut ConfigValidationPayload) -> HookOutcome {
+fn validate_candidate(
+    payload: &mut ConfigValidationPayload,
+    context: &ConfigResolutionContext,
+) -> HookOutcome {
     let candidate = match payload.candidate.section::<SessionStoreConfig>(CONFIG_NAMESPACE) {
         Ok(Some(config)) => config,
         Ok(None) => {
@@ -335,7 +350,7 @@ fn validate_candidate(payload: &mut ConfigValidationPayload) -> HookOutcome {
             return HookOutcome::ShortCircuit;
         }
     };
-    if let Err(error) = validate_config(&candidate) {
+    if let Err(error) = validate_config(&candidate, context) {
         payload.rejection_reason = Some(error.to_string());
         return HookOutcome::ShortCircuit;
     }

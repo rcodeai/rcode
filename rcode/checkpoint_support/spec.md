@@ -178,7 +178,10 @@ backend never silently disables restore.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CheckpointConfig {
     /// Checkpoint root directory. Defaults to `~/.rcode/local/checkpoints` when omitted.
-    /// Must be absolute or start with `~`; relative paths are rejected.
+    /// Must be absolute or start with `~`; relative paths are rejected. Opts into the
+    /// core-owned `Path` config type with the `ExpandHome` policy (`CTR-API-05`): the raw
+    /// JSON string stays raw for snapshots/comparators, and typed resolution expands a
+    /// leading `~` with the injected immutable context (`CTR-INV-09`).
     #[serde(default)]
     pub directory: Option<std::path::PathBuf>,
     /// Number of complete generations retained after each commit. Defaults to 3.
@@ -199,13 +202,30 @@ impl Default for CheckpointConfig {
 - The `"checkpoint"` section is optional. An absent section or an absent field uses the
   built-in default above; partial sections inherit per-field defaults. Unknown fields are
   ignored using the workspace configuration convention.
-- `directory` defaults to `~/.rcode/local/checkpoints`. `~` expansion applies only to exactly
-  `~` or a path starting with `~/` (or `~\` on Windows); `~user` is rejected. It uses
-  `HOME` on Unix and `USERPROFILE` on Windows through an injectable home-directory reader
-  (`CTR-INV-07`). A missing home variable is `CoreError::Config`. An explicitly supplied
-  absolute path does not require home resolution. Relative paths and paths containing a
-  parent-directory (`..`) component are rejected with `CoreError::Config`; a retention
-  value below 1 is likewise rejected with `CoreError::Config`.
+- `directory` semantically defaults to the raw JSON template
+  `~/.rcode/local/checkpoints` when absent. It is statically declared with the core-owned
+  `Path` config type and the `ExpandHome` policy
+  (`CTR-API-05`, `CTR-INV-09`); there is no automatic type detection and no global
+  raw-document normalization. Expansion applies only to exactly `~` or a path starting
+  with `~/` (or `~\` on Windows); `~user`, relative paths, paths containing a
+  parent-directory (`..`) component, and empty values are rejected with
+  `CoreError::Config`. Typed resolution is synchronous, pure, and performs no filesystem
+  I/O, shell, or network access; error values are value-free (`ConfigValueError`
+  identifying only the field and failure kind). An explicitly supplied absolute path
+  requires no home lookup.
+  Deserialization stays raw; the owner explicitly applies its static `ExpandHome` resolver during `init` and for each desired/effective validation candidate to derive owner-local typed runtime configuration.
+  `ConfigSnapshot::section<T>` performs ordinary deserialization only; resolved paths never replace or write back to raw snapshots, comparator inputs, or event payloads.
+- The immutable `ConfigResolutionContext` (`CTR-INV-09`) is constructed once during `init`
+  from the injectable home seam (`HomeDir`, `CTR-INV-07`: `HOME` on Unix, `USERPROFILE` on
+  Windows) and captured by `HOOK_CONFIG_VALIDATE`; it is never re-read per candidate and
+  never persisted. `HomeDir` remains the only environment-reading seam. A missing home
+  makes a `~`-bearing directory unresolvable and rejects the candidate before commit:
+  startup fails with `CoreError::Config`, and a reload fails with
+  `config.reload.failed` while the active snapshot, lock, and generation store remain
+  unchanged. This strict pre-commit rejection applies to a restart-required desired value
+  as well and replaces any prior accept-as-pending behavior for an unresolvable path. The
+  backend creates the resolved directory only when it opens; validation never does.
+- A retention value below 1 is rejected with `CoreError::Config`.
 - The effective namespace directory is `<resolved directory>/<namespace>`. The namespace
   is supplied to `CheckpointSupport::new` and is never read from TOML or the environment,
   so presets and custom programs cannot silently share a namespace by configuration
@@ -232,14 +252,20 @@ impl Default for CheckpointConfig {
   Registration follows the core rule: re-registering the same `(path, comparator ID)` is
   idempotent; a different ID for the same path is `CoreError::Config`. Matching IDs
   contractually assert identical comparator semantics. No core amendment is required for
-  this comparator contract.
+  this comparator contract. The typed `ExpandHome` conversion above is a separate
+  validation/runtime step and never feeds this comparator.
 - `retention` is hot: the next `stage` samples the latest committed effective value; a
   reload does not immediately prune existing generations. `retention < 1` is rejected by
   `HOOK_CONFIG_VALIDATE`.
 - `HOOK_CONFIG_VALIDATE` validates the section side-effect-free and idempotently for every
   candidate supplied by `ConfigStore`: object shape, non-empty/absolute-or-`~` directory,
-  retention range. It MUST NOT resolve home, create directories, open locks, or touch
-  checkpoint files. A valid directory change is pending, not a rejection.
+  retention range. It typed-resolves the effective directory — the configured value or the
+  implicit default template `~/.rcode/local/checkpoints` when the field is absent — through
+  the statically declared `ExpandHome` policy with the captured immutable context and
+  rejects an unresolvable `~` path (missing home, `~user`) before commit with a value-free
+  error; an explicit absolute path performs no home lookup. It MUST NOT create directories,
+  open locks, or touch checkpoint files, and typed resolution performs no filesystem I/O. A
+  resolvable directory change is pending, not a rejection.
 
 ### `CSP-API-03`: Namespace Identity and Lifetime OS File Lock
 
@@ -655,9 +681,10 @@ impl rcode_core::CheckpointBackend for FileCheckpointBackend {
   }
   ```
   - `HomeDir` returns the home directory. Production reads only `HOME` (Unix) or
-    `USERPROFILE` (Windows), solely to resolve a leading `~`; tests inject a fixed value.
-    The component reads no other process-environment value. The resolved home value is
-    never persisted, logged, or included in manifests, payloads, or errors.
+    `USERPROFILE` (Windows), solely to construct the immutable `ConfigResolutionContext`
+    and resolve a leading `~`; tests inject a fixed value. The component reads no other
+    process-environment value. The resolved home value is never persisted, logged, or
+    included in manifests, payloads, or errors.
   - `CheckpointFs` is a doc-hidden test seam over directory creation, file
     open/write/sync, rename, read, metadata, directory sync, and removal. Its method set is
     exactly the operations exercised by the fault-injection list below. Its methods are
@@ -1103,6 +1130,21 @@ contract rather than a mechanically enforced capability model:
   where release waits and the commit publishes before unlock; post-seal `abort` returning
   `Ok(())` with zero `CheckpointFs` calls and safely releasing its handle/slot; and a
   dropped staging handle spawning no untracked I/O.
+- **`CSP-ACC-16`**: Config-value lifecycle tests verify the statically declared
+  `ExpandHome` conversion for `checkpoint.directory` (`CTR-API-05`, `CTR-INV-09`) with an
+  injected immutable context and an injected home seam, never the real home directory
+  (`CTR-INV-07`). `~` and `~/...` resolve under the injected home (and `~\...` on
+  Windows); an absolute path resolves without consulting home; `~user`, relative, `..`,
+  and empty values fail with value-free `CoreError::Config`. Validation resolves both the
+  desired and effective candidates before commit: with the home seam unavailable, a
+  `~`-bearing desired directory (including a restart-required pending change) aborts the
+  reload with `config.reload.failed`, leaves the pending restart-required set, active
+  snapshot/lock/generation store unchanged, and publishes no `config.reloaded`; startup
+  fails the same way. Validation performs no `CheckpointFs` operation, creates no directory,
+  and opens no lock. The comparator remains raw and I/O-free: it never expands `~`,
+  consults home, or observes the typed resolution, and a raw representation-only change
+  still applies with no pending path. Resolution errors and logs never contain the
+  directory value, the home value, or other configuration/env contents (`CSP-INV-06`).
 
 ## Core Interface Contract (`CORE-API-09`/`CORE-API-10`)
 
@@ -1298,3 +1340,4 @@ Semantics this component relies on:
 | `CSP-DEC-11` | Pure, non-capturing, schema/default-normalized comparator for `checkpoint.directory` declared through `declare_restart_required_with_comparator` with stable ID `"checkpoint_support.directory"`; absent means the default template and no filesystem/home/symlink access | Raw JSON comparison; filesystem canonicalization; home expansion inside the comparator | Implements the user-selected restart-required comparison semantics consistently and keeps validation/comparison deterministic and side-effect-free. |
 | `CSP-DEC-12` | Self-contained participant payloads: JSONL captures only process-local live sessions with leases held through capture, full metadata/history (user-authored content verbatim, including secret-shaped text), and per-file fingerprints; JSONL restore validation is point-in-time at participant preflight, with drift observed there failing closed, later changes accepted and not revalidated, and newer JSONL never overwritten; CLI captures only enabled, successfully loaded input history (entries verbatim) and accepts exactly the capture-time baseline or the same CLI's canonical post-capture bytes on same-path restore, with any other CLI drift failing closed; metrics are preserved in full; newer external data is never overwritten | Reference-only/watermark payloads; resolving external paths during restore; overwriting newer JSONL; scanning or redacting user-authored payload text; capturing `history_file = None`/disabled input or rendered output/transcript history | Keeps every restorable state self-contained while preserving the owning component's exact external-state verification and no-migration rules; application-managed credentials stay out by provenance, while user-authored content is preserved faithfully. |
 | `CSP-DEC-13` | Production `Engine`s must register a real backend explicitly; isolated tests explicitly register the core-owned in-memory backend; `EngineBuilder` never auto-installs one | Auto-install an in-memory default; weaken the backend check under `cfg(test)`; make `rcode-core` depend on this crate | Preserves "missing backend is a startup error" in production and tests, keeps `rcode-core` I/O-free, and gives tests a pure-RAM backend without a filesystem dependency. |
+| `CSP-DEC-14` | Statically opt `checkpoint.directory` into the core-owned `Path` config type with `ExpandHome` and resolve it through the immutable injected context during desired/effective validation before commit; a missing home rejects the candidate instead of accepting it as restart-pending | Ad-hoc `~` parsing in this crate; automatic type detection or loader normalization; expanding only at backend open; silently treating an unresolvable path as pending | Uses one shared pure resolution lifecycle (`CTR-API-05`, `CTR-INV-09`), rejects environment-dependent configuration before it can commit, and keeps the raw snapshot/comparator unchanged and I/O-free (`CSP-DEC-11`). |

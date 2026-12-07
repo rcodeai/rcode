@@ -3,13 +3,100 @@
 //! Every field is optional on disk: a partial `[frontend_cli]` table merges onto
 //! [`CliConfig::default`] instead of failing deserialization.
 
+use rcode_core::{
+    ConfigResolutionContext, ConfigValueError, PathExpansion, PathResolver,
+};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::fmt;
 use std::path::PathBuf;
 
 /// Configuration namespace owned by this extension (`CLI-API-02`).
 pub(crate) const CONFIG_NAMESPACE: &str = "frontend_cli";
 
 pub(crate) const DEFAULT_PROMPT: &str = "rcode> ";
+
+/// Static raw-field label used by value-free resolution failures.
+const HISTORY_FILE_FIELD: &str = "history_file";
+
+/// The declared `ExpandHome` resolution policy for `history_file`.
+const HISTORY_FILE_RESOLVER: PathResolver = PathResolver::new(PathExpansion::ExpandHome);
+
+/// Samples the process home directory once for the owner's resolution lifetime.
+///
+/// The value is captured as a native [`PathBuf`] by the extension constructor and reused for
+/// startup loading, every desired/effective validation pass, live reload, and checkpoint
+/// restore comparisons.
+pub(crate) fn system_home() -> Option<PathBuf> {
+    #[cfg(windows)]
+    const VARIABLE: &str = "USERPROFILE";
+    #[cfg(not(windows))]
+    const VARIABLE: &str = "HOME";
+    std::env::var_os(VARIABLE)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Resolves a present, non-null raw `history_file` through the declared `ExpandHome` policy.
+pub(crate) fn resolve_history_file(
+    section: &Value,
+    context: &ConfigResolutionContext,
+) -> Result<Option<PathBuf>, ConfigValueError> {
+    let field = section
+        .as_object()
+        .and_then(|section| section.get(HISTORY_FILE_FIELD));
+    match field {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => HISTORY_FILE_RESOLVER
+            .resolve(value, HISTORY_FILE_FIELD, context)
+            .map(Some),
+    }
+}
+
+/// Owner-local raw-read failure: a malformed section, failed typed resolution, or rejected
+/// merged configuration.
+#[derive(Debug)]
+pub(crate) enum ConfigReadError {
+    /// The raw section could not be deserialized as [`CliConfig`].
+    Section,
+    /// A present raw field failed the declared resolver.
+    Value(ConfigValueError),
+    /// The resolved merged configuration failed owner validation.
+    Validation(String),
+}
+
+impl fmt::Display for ConfigReadError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Section => {
+                write!(formatter, "invalid '{CONFIG_NAMESPACE}' configuration section")
+            }
+            Self::Value(error) => write!(formatter, "{error}"),
+            Self::Validation(reason) => write!(formatter, "{reason}"),
+        }
+    }
+}
+
+/// Reads and resolves one raw `"frontend_cli"` section.
+///
+/// Ordinary serde deserialization remains the shape gate and merges partial sections onto the
+/// defaults. Only a present non-null `history_file` is typed-resolved, then the complete merged
+/// configuration is validated. Raw documents are never mutated.
+pub(crate) fn read_section(
+    section: Option<&Value>,
+    context: &ConfigResolutionContext,
+) -> Result<Option<CliConfig>, ConfigReadError> {
+    let Some(section) = section else {
+        return Ok(None);
+    };
+    let mut config = CliConfig::deserialize(section.clone()).map_err(|_| ConfigReadError::Section)?;
+    config.history_file =
+        resolve_history_file(section, context).map_err(ConfigReadError::Value)?;
+    config
+        .validate()
+        .map_err(ConfigReadError::Validation)?;
+    Ok(Some(config))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TuiColor {
@@ -216,5 +303,82 @@ impl Default for TuiKeybindings {
 impl TuiKeybindings {
     pub(crate) fn validate(&self) -> Result<(), String> {
         crate::keys::validate(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn context(home: Option<&str>) -> ConfigResolutionContext {
+        ConfigResolutionContext::new(home.map(PathBuf::from))
+    }
+
+    fn read(raw: Value, home: Option<&str>) -> Result<Option<CliConfig>, ConfigReadError> {
+        read_section(Some(&raw), &context(home))
+    }
+
+    #[test]
+    fn history_file_expands_a_leading_home_reference() {
+        let config = read(json!({ "history_file": "~/state/cli-history" }), Some("/home/user"))
+            .expect("resolution succeeds")
+            .expect("section present");
+        assert_eq!(
+            config.history_file,
+            Some(PathBuf::from("/home/user/state/cli-history"))
+        );
+    }
+
+    #[test]
+    fn literal_absolute_and_null_history_paths_keep_their_meaning() {
+        let literal = read(json!({ "history_file": "~user/state/cli-history" }), Some("/home"))
+            .expect("literal resolution succeeds")
+            .expect("section present");
+        assert_eq!(
+            literal.history_file,
+            Some(PathBuf::from("~user/state/cli-history"))
+        );
+
+        let relative = read(json!({ "history_file": "state/cli-history" }), Some("/home"))
+            .expect("relative resolution succeeds")
+            .expect("section present");
+        assert_eq!(relative.history_file, Some(PathBuf::from("state/cli-history")));
+
+        let disabled = read(json!({ "history_file": null }), None)
+            .expect("null disables persistence")
+            .expect("section present");
+        assert_eq!(disabled.history_file, None);
+    }
+
+    #[test]
+    fn missing_home_rejects_only_a_home_reference() {
+        let error = read(json!({ "history_file": "~/state/cli-history" }), None)
+            .expect_err("missing home rejects");
+        assert!(matches!(
+            error,
+            ConfigReadError::Value(error)
+                if error.kind() == rcode_core::ConfigValueErrorKind::MissingHome
+        ));
+
+        assert!(read(json!({ "history_file": "/abs/history" }), None).is_ok());
+    }
+
+    #[test]
+    fn empty_resolved_history_path_is_still_rejected() {
+        let error = read(json!({ "history_file": "" }), Some("/home"))
+            .expect_err("empty path rejects");
+        assert!(matches!(error, ConfigReadError::Validation(_)));
+    }
+
+    #[test]
+    fn malformed_sections_are_value_free() {
+        let error = read(json!({ "history_file": 7 }), Some("/home"))
+            .expect_err("wrong type rejects");
+        assert!(matches!(error, ConfigReadError::Section));
+        assert_eq!(
+            error.to_string(),
+            "invalid 'frontend_cli' configuration section"
+        );
     }
 }

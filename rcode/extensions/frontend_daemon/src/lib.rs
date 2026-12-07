@@ -18,13 +18,16 @@ mod transport;
 mod tests;
 
 use rcode_core::{
-    BoxFuture, CheckpointParticipation, ConfigDocument, ConfigPath, ConfigReloadedEvent,
-    ConfigSnapshot, ConfigValidationPayload, CoreError, CoreResult, EventReceiver, Extension,
-    HookOutcome, QuiescePhase, Scope, ScopeFilter, HOOK_CONFIG_VALIDATE, TOPIC_CONFIG_RELOADED,
+    BoxFuture, ByteSizeResolver, CheckpointParticipation, ConfigDocument, ConfigPath,
+    ConfigReloadedEvent, ConfigResolutionContext, ConfigSnapshot, ConfigValidationPayload,
+    CoreError, CoreResult, DurationResolver, DurationUnit, EventReceiver, Extension, HookOutcome,
+    QuiescePhase, Scope, ScopeFilter, HOOK_CONFIG_VALIDATE, TOPIC_CONFIG_RELOADED,
 };
+#[cfg(unix)]
+use rcode_core::{PathExpansion, PathResolver};
 use rcode_protocol::TurnId;
 use serde::{Deserialize, Serialize};
-#[cfg(unix)]
+use serde_json::Value;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
@@ -50,6 +53,26 @@ const DEFAULT_MAX_REQUEST_BURST: u32 = 40;
 const TRANSPORT_COMPARATOR_ID: &str = "frontend_daemon.transport";
 /// Stable synchronous commit-observer ID for daemon derived state (`DMN-API-04`, `CORE-INV-08`).
 const CONFIG_OBSERVER_ID: &str = "frontend_daemon.config";
+
+/// Native home reader for the immutable resolution context (`HOME` / `USERPROFILE` only).
+fn process_home_dir() -> Option<PathBuf> {
+    #[cfg(unix)]
+    {
+        std::env::var_os("HOME")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    }
+    #[cfg(windows)]
+    {
+        std::env::var_os("USERPROFILE")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        None
+    }
+}
 
 /// Monotonic time source for per-connection token buckets (`DMN-API-03`, `CTR-INV-07`).
 ///
@@ -226,10 +249,7 @@ impl DaemonConfig {
             ));
         }
         if self.max_frame_bytes < 1024 {
-            return Err(format!(
-                "{CONFIG_NAMESPACE}.max_frame_bytes must be >= 1024 (got {})",
-                self.max_frame_bytes
-            ));
+            return Err(format!("{CONFIG_NAMESPACE}.max_frame_bytes must be >= 1024"));
         }
         if self.max_requests_per_second < 1 {
             return Err(format!(
@@ -243,13 +263,10 @@ impl DaemonConfig {
                 self.max_request_burst
             ));
         }
-        for trigger in &self.schedules {
-            if trigger.interval_secs < 1 {
-                return Err(format!(
-                    "{CONFIG_NAMESPACE}.schedules '{}' interval_secs must be >= 1 (got {})",
-                    trigger.id, trigger.interval_secs
-                ));
-            }
+        if self.schedules.iter().any(|trigger| trigger.interval_secs < 1) {
+            return Err(format!(
+                "{CONFIG_NAMESPACE}.schedules[*].interval_secs must be >= 1"
+            ));
         }
         Ok(())
     }
@@ -257,11 +274,10 @@ impl DaemonConfig {
 
 /// Restart equivalence for `["frontend_daemon", "transport"]` (`DMN-API-04`, `DMN-DEC-06`).
 ///
-/// An absent `"frontend_daemon"` section normalizes to `DaemonConfig::default()`, while a
-/// present section must deserialize as a complete `DaemonConfig` (only `schedules` has a serde
-/// default, so `transport` is required). The typed `DaemonTransport` is then compared: serde
-/// ignores unknown fields and tag/field order, and Unix socket paths compare lexically through
-/// `Path` equality without canonicalization or any filesystem/socket I/O (`CORE-API-07`).
+/// An absent `"frontend_daemon"` section uses the default transport. A present section must
+/// declare a valid transport. Serde ignores unknown transport fields and tag/field order;
+/// Unix socket paths compare lexically through `Path` equality without canonicalization or
+/// any filesystem/socket I/O (`CORE-API-07`).
 fn transport_comparator(
     active: &ConfigDocument,
     desired: &ConfigDocument,
@@ -270,7 +286,28 @@ fn transport_comparator(
     Ok(normalized_transport(active, path)? == normalized_transport(desired, path)?)
 }
 
+/// Resolves the hot numeric unit fields in a local copy of the owner's section.
+fn resolve_numeric_fields(resolved: &mut ConfigDocument) -> CoreResult<()> {
+    if let Some(value) = resolved.get_mut("max_frame_bytes") {
+        let bytes = ByteSizeResolver::new().resolve_usize(value, "max_frame_bytes")?;
+        *value = Value::from(bytes as u64);
+    }
+    if let Some(schedules) = resolved.get_mut("schedules").and_then(Value::as_array_mut) {
+        let resolver = DurationResolver::new(DurationUnit::Seconds);
+        for trigger in schedules {
+            if let Some(value) = trigger.get_mut("interval_secs") {
+                let seconds = resolver.resolve(value, "interval_secs")?;
+                *value = Value::from(seconds);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Normalizes one document's `"frontend_daemon".transport` under the declared serde schema.
+///
+/// The owner validates hot fields separately. Only the raw transport is deserialized here;
+/// no field resolvers run in the comparator (`DMN-DEC-08`).
 fn normalized_transport(
     document: &ConfigDocument,
     path: &ConfigPath,
@@ -284,17 +321,54 @@ fn normalized_transport(
             "frontend_daemon transport comparator received an unexpected path".to_string(),
         ));
     }
-    let namespace = &segments[0];
-    match document.get(namespace) {
-        None => Ok(DaemonConfig::default().transport),
-        Some(section) => serde_json::from_value::<DaemonConfig>(section.clone())
-            .map(|config| config.transport)
-            .map_err(|_| {
-                CoreError::Config(format!(
-                    "configuration section '{namespace}' is not a valid daemon configuration"
-                ))
-            }),
-    }
+    let Some(section) = document.get(CONFIG_NAMESPACE) else {
+        return Ok(DaemonConfig::default().transport);
+    };
+    section
+        .get("transport")
+        .and_then(|transport| DaemonTransport::deserialize(transport).ok())
+        .ok_or_else(|| {
+            CoreError::Config(format!("{CONFIG_NAMESPACE}.transport is not a valid daemon transport"))
+        })
+}
+
+/// Resolves one raw `"frontend_daemon"` section through the owner-static field resolvers before
+/// ordinary numeric deserialization. Raw snapshots and comparator inputs are never mutated.
+pub(crate) fn resolve_config(
+    section: &Value,
+    context: &ConfigResolutionContext,
+) -> CoreResult<DaemonConfig> {
+    let mut resolved = section.as_object().cloned().ok_or_else(|| {
+        CoreError::Config(format!("configuration section '{CONFIG_NAMESPACE}' must be an object"))
+    })?;
+    resolve_numeric_fields(&mut resolved)?;
+
+    #[cfg(not(unix))]
+    let _ = context;
+    // Let the path resolver diagnose invalid raw values, and keep the result as a native path.
+    #[cfg(unix)]
+    let unix_transport = resolved
+        .get("transport")
+        .filter(|transport| transport.get("type").and_then(Value::as_str) == Some("unix_socket"))
+        .and_then(|transport| transport.get("path"))
+        .map(|path| {
+            PathResolver::new(PathExpansion::ExpandHome)
+                .resolve(path, "transport.path", context)
+                .map(|path| DaemonTransport::UnixSocket { path })
+        })
+        .transpose()?;
+
+    let config = serde_json::from_value(Value::Object(resolved)).map_err(|error| {
+        CoreError::Config(format!(
+            "invalid configuration section '{CONFIG_NAMESPACE}': {error}"
+        ))
+    })?;
+    #[cfg(unix)]
+    let config = match unix_transport {
+        Some(transport) => DaemonConfig { transport, ..config },
+        None => config,
+    };
+    Ok(config)
 }
 
 /// Parses the daemon's configuration from one commit-linearized snapshot (`DMN-API-04`).
@@ -302,8 +376,15 @@ fn normalized_transport(
 /// An absent `"frontend_daemon"` section normalizes to [`DaemonConfig::default`]; a present
 /// malformed section is an error. Admission and the commit observer use this over the effective
 /// snapshot, never over the raw desired or pending values (`CORE-API-07`).
-pub(crate) fn config_from_snapshot(snapshot: &ConfigSnapshot) -> CoreResult<Arc<DaemonConfig>> {
-    Ok(Arc::new(snapshot.section_or_default(CONFIG_NAMESPACE)?))
+pub(crate) fn config_from_snapshot(
+    snapshot: &ConfigSnapshot,
+    context: &ConfigResolutionContext,
+) -> CoreResult<Arc<DaemonConfig>> {
+    let config = match snapshot.raw_section(CONFIG_NAMESPACE) {
+        None => DaemonConfig::default(),
+        Some(section) => resolve_config(section, context)?,
+    };
+    Ok(Arc::new(config))
 }
 
 /// Durable graceful-ingress latch and admitted-work accounting for checkpoint preparation
@@ -513,6 +594,12 @@ impl FrontendDaemonExtension {
         self.inner.set_clock_for_test(clock);
     }
 
+    /// Replaces the injected home used by `ExpandHome` path resolution (`DMN-ACC-16`).
+    #[cfg(test)]
+    pub(crate) fn set_home_dir_for_test(&self, home_dir: Option<PathBuf>) {
+        self.inner.set_home_dir_for_test(home_dir);
+    }
+
     /// Snapshot of the config currently used for admission/accept decisions.
     #[cfg(test)]
     pub(crate) fn active_config_for_test(&self) -> Arc<DaemonConfig> {
@@ -603,12 +690,16 @@ impl Extension for FrontendDaemonExtension {
         // Spec: DMN-API-05. `init` starts a new daemon lifetime; a latch sealed by a previous
         // lifetime's quiescence must not leak into this one. Hot reloads never reopen it.
         self.inner.ingress().reopen();
-        let config: DaemonConfig = scope.config().section_or_default(CONFIG_NAMESPACE)?;
+        let context = self.inner.config_context();
+        let config = config_from_snapshot(&scope.config(), context.as_ref())?;
         config.validate().map_err(CoreError::Config)?;
         let reload_rx = scope.event_bus().subscribe(&TOPIC_CONFIG_RELOADED, ScopeFilter::All)?;
+        let hook_context = Arc::clone(&context);
         scope
             .hooks()
-            .register(&HOOK_CONFIG_VALIDATE, 0, validate_daemon_reload)?;
+            .register(&HOOK_CONFIG_VALIDATE, 0, move |scope, payload| {
+                validate_daemon_reload(Arc::clone(&hook_context), scope, payload)
+            })?;
         scope.config_store().declare_restart_required_with_comparator(
             ConfigPath::new([CONFIG_NAMESPACE, "transport"])?,
             TRANSPORT_COMPARATOR_ID,
@@ -625,7 +716,7 @@ impl Extension for FrontendDaemonExtension {
                 }
             })?;
         let (prepared, endpoint) = transport::PreparedListener::bind(&config.transport)?;
-        self.inner.set_config(Arc::new(config));
+        self.inner.set_config(config);
         *lock_or_recover(&self.inner.bound) = Some(endpoint);
         *lock_or_recover(&self.inner.prepared) = Some(prepared);
         *lock_or_recover(&self.inner.reload_rx) = Some(reload_rx);
@@ -735,11 +826,18 @@ pub fn create_extension() -> CoreResult<Arc<dyn Extension>> {
 
 /// `config.validate` gatekeeper for the `"frontend_daemon"` namespace (`DMN-API-02`).
 fn validate_daemon_reload<'a>(
+    context: Arc<ConfigResolutionContext>,
     _scope: &'a Scope,
     payload: &'a mut ConfigValidationPayload,
 ) -> BoxFuture<'a, CoreResult<HookOutcome>> {
     Box::pin(async move {
-        let candidate: DaemonConfig = payload.candidate.section_or_default(CONFIG_NAMESPACE)?;
+        let candidate = match config_from_snapshot(&payload.candidate, context.as_ref()) {
+            Ok(candidate) => candidate,
+            Err(error) => {
+                payload.rejection_reason = Some(format!("{CONFIG_NAMESPACE}: {error}"));
+                return Ok(HookOutcome::ShortCircuit);
+            }
+        };
         match candidate.validate() {
             Ok(()) => Ok(HookOutcome::Continue),
             Err(reason) => {
@@ -753,6 +851,8 @@ fn validate_daemon_reload<'a>(
 /// Shared daemon state. One `Arc` is held by the extension and every serve/schedule task.
 pub(crate) struct DaemonInner {
     config: RwLock<Arc<DaemonConfig>>,
+    /// Immutable owner context used to resolve raw path/timeout/byte-size fields.
+    config_context: RwLock<Arc<ConfigResolutionContext>>,
     clock: RwLock<Arc<dyn MonotonicClock>>,
     prepared: Mutex<Option<transport::PreparedListener>>,
     bound: Mutex<Option<BoundEndpoint>>,
@@ -783,6 +883,9 @@ impl DaemonInner {
     fn new() -> Self {
         Self {
             config: RwLock::new(Arc::new(DaemonConfig::default())),
+            config_context: RwLock::new(Arc::new(ConfigResolutionContext::new(
+                process_home_dir(),
+            ))),
             clock: RwLock::new(Arc::new(SystemClock::new())),
             prepared: Mutex::new(None),
             bound: Mutex::new(None),
@@ -804,6 +907,18 @@ impl DaemonInner {
     pub(crate) fn config(&self) -> Arc<DaemonConfig> {
         let config = read_lock_or_recover(&self.config);
         Arc::clone(&config)
+    }
+
+    pub(crate) fn config_context(&self) -> Arc<ConfigResolutionContext> {
+        let context = read_lock_or_recover(&self.config_context);
+        Arc::clone(&context)
+    }
+
+    /// Test-only replacement of the injected home used by `ExpandHome` resolution.
+    #[cfg(test)]
+    pub(crate) fn set_home_dir_for_test(&self, home_dir: Option<PathBuf>) {
+        *write_lock_or_recover(&self.config_context) =
+            Arc::new(ConfigResolutionContext::new(home_dir));
     }
 
     pub(crate) fn clock(&self) -> Arc<dyn MonotonicClock> {
@@ -925,9 +1040,11 @@ impl DaemonInner {
     fn apply_commit(&self, previous: &ConfigSnapshot, effective: &ConfigSnapshot) {
         // Validated commits always parse; an unexpected failure leaves derived state untouched
         // rather than panicking or logging I/O from inside the commit gate.
-        let (Ok(previous_config), Ok(effective_config)) =
-            (config_from_snapshot(previous), config_from_snapshot(effective))
-        else {
+        let context = self.config_context();
+        let (Ok(previous_config), Ok(effective_config)) = (
+            config_from_snapshot(previous, context.as_ref()),
+            config_from_snapshot(effective, context.as_ref()),
+        ) else {
             return;
         };
         let boundary = self.clock().now();

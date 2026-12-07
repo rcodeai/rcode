@@ -1,7 +1,6 @@
 //! Domain-free checkpoint contract and the zero-I/O in-memory test backend.
 //!
 //! Spec: CORE-API-09, CORE-API-10, CORE-INV-09
-
 use crate::error::{CoreError, CoreResult};
 use crate::scope::Scope;
 use crate::util::lock_or_recover;
@@ -10,13 +9,10 @@ use std::any::Any;
 use std::fmt;
 use std::sync::{Arc, Mutex};
 use tokio::time::Instant;
-
 /// Format version of [`CheckpointData`] exchanged with every backend.
 pub const CHECKPOINT_FORMAT_VERSION: u32 = 1;
-
 /// Reserved participant ID for the composition root; rejected as an `Extension::name()`.
 pub const ROOT_PARTICIPANT_ID: &str = "__root__";
-
 /// Opaque, already-redacted snapshot owned by one participant.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ParticipantSnapshot {
@@ -24,7 +20,6 @@ pub struct ParticipantSnapshot {
     pub schema_version: u32,
     pub payload: Vec<u8>,
 }
-
 impl fmt::Debug for ParticipantSnapshot {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ParticipantSnapshot")
@@ -34,7 +29,6 @@ impl fmt::Debug for ParticipantSnapshot {
             .finish()
     }
 }
-
 /// One complete generation passed between core and a backend.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CheckpointData {
@@ -44,10 +38,8 @@ pub struct CheckpointData {
     /// Sorted by `participant_id` and unique.
     pub participants: Vec<ParticipantSnapshot>,
 }
-
 /// Opaque type-erased restore state produced by `prepare_restore`, consumed by `apply_restore`.
 pub type PreparedRestore = Box<dyn Any + Send>;
-
 #[async_trait]
 pub trait CheckpointParticipant: Send + Sync {
     fn schema_version(&self) -> u32;
@@ -60,14 +52,12 @@ pub trait CheckpointParticipant: Send + Sync {
     ) -> CoreResult<PreparedRestore>;
     async fn apply_restore(&self, scope: &Scope, prepared: PreparedRestore) -> CoreResult<()>;
 }
-
 /// Declared once per extension and once for the root; fixed for the engine lifetime.
 #[derive(Clone)]
 pub enum CheckpointParticipation {
     Stateless,
     Participant(Arc<dyn CheckpointParticipant>),
 }
-
 /// Graceful-preparation fence phases, driven by `Engine` in this order: `StopIngress` seals
 /// external ingress, `DrainProducers` drains admitted producers while trusted internal admission
 /// stays open, and `DrainObservers` starts the final internal admission seal/queue fence and
@@ -78,7 +68,6 @@ pub enum QuiescePhase {
     DrainProducers,
     DrainObservers,
 }
-
 /// A complete, unpublished generation returned by [`CheckpointBackend::stage`].
 #[async_trait]
 pub trait CheckpointStaging: Send + Sync {
@@ -86,7 +75,6 @@ pub trait CheckpointStaging: Send + Sync {
     async fn commit(self: Box<Self>) -> CoreResult<u64>;
     async fn abort(self: Box<Self>) -> CoreResult<()>;
 }
-
 /// Durable generation storage owned by an explicitly registered composition service.
 #[async_trait]
 pub trait CheckpointBackend: Send + Sync {
@@ -98,7 +86,6 @@ pub trait CheckpointBackend: Send + Sync {
         deadline: Option<Instant>,
     ) -> CoreResult<Box<dyn CheckpointStaging>>;
 }
-
 /// Path-safe participant IDs are `[A-Za-z0-9._-]+`, never `.` or `..`.
 pub(crate) fn participant_id_is_valid(id: &str) -> bool {
     !id.is_empty()
@@ -108,7 +95,6 @@ pub(crate) fn participant_id_is_valid(id: &str) -> bool {
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
 }
-
 /// Validates format, generation domain, path-safe IDs, and sorted/unique layout.
 pub(crate) fn validate_checkpoint_data(data: &CheckpointData, staging: bool) -> CoreResult<()> {
     if data.format_version != CHECKPOINT_FORMAT_VERSION {
@@ -142,7 +128,6 @@ pub(crate) fn validate_checkpoint_data(data: &CheckpointData, staging: bool) -> 
     }
     Ok(())
 }
-
 pub(crate) fn participant_set_matches(
     snapshots: &[ParticipantSnapshot],
     expected: &[String],
@@ -150,50 +135,41 @@ pub(crate) fn participant_set_matches(
     snapshots.len() == expected.len()
         && snapshots.iter().zip(expected).all(|(snapshot, id)| &snapshot.participant_id == id)
 }
-
 fn deadline_elapsed(deadline: Option<Instant>) -> bool {
     deadline.is_some_and(|deadline| Instant::now() >= deadline)
 }
-
 fn deadline_error() -> CoreError {
     CoreError::Checkpoint("checkpoint preparation deadline elapsed".into())
 }
-
 #[derive(Default)]
 struct InMemoryState {
     latest: Option<CheckpointData>,
     staging: bool,
 }
-
 /// Pure-RAM, zero-I/O backend for isolated tests; never auto-installed.
 pub struct InMemoryCheckpointBackend {
     state: Arc<Mutex<InMemoryState>>,
 }
-
 impl InMemoryCheckpointBackend {
     pub fn new() -> Self {
         Self { state: Arc::new(Mutex::new(InMemoryState::default())) }
     }
-
     /// Latest committed generation, if any (test inspection only).
     pub fn latest_generation(&self) -> Option<u64> {
         lock_or_recover(&self.state).latest.as_ref().map(|data| data.generation)
     }
 }
-
 impl Default for InMemoryCheckpointBackend {
     fn default() -> Self {
         Self::new()
     }
 }
-
 struct InMemoryStaging {
     state: Arc<Mutex<InMemoryState>>,
     data: Option<CheckpointData>,
     deadline: Option<Instant>,
     held: bool,
 }
-
 impl InMemoryStaging {
     fn release(&mut self) {
         if self.held {
@@ -202,13 +178,11 @@ impl InMemoryStaging {
         }
     }
 }
-
 impl Drop for InMemoryStaging {
     fn drop(&mut self) {
         self.release();
     }
 }
-
 #[async_trait]
 impl CheckpointStaging for InMemoryStaging {
     async fn commit(mut self: Box<Self>) -> CoreResult<u64> {
@@ -227,19 +201,16 @@ impl CheckpointStaging for InMemoryStaging {
         self.held = false;
         Ok(generation)
     }
-
     async fn abort(mut self: Box<Self>) -> CoreResult<()> {
         self.release();
         Ok(())
     }
 }
-
 #[async_trait]
 impl CheckpointBackend for InMemoryCheckpointBackend {
     async fn load_latest(&self) -> CoreResult<Option<CheckpointData>> {
         Ok(lock_or_recover(&self.state).latest.clone())
     }
-
     async fn stage(
         &self,
         data: CheckpointData,

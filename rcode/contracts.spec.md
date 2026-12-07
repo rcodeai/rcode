@@ -160,6 +160,159 @@ To uphold `DIR-INV-04` and `ARCH-DEC-09` without sacrificing SSOT or type safety
 - Feature contract keys, topics, and hooks MUST use a unique `<feature_namespace>.<name>` prefix (matching the feature's canonical namespace, never colliding with core prefixes `config.*`, `signal.*`, `session.*`, `agent.*`, `llm.*`, `tool.*`, `frontend.*`). Restart-required `ConfigPath` declarations and their comparator IDs MUST be owned by the declaring feature and stay within its own config section(s), never another feature's; comparator IDs MUST be stable and non-empty, and the built-in exact comparator ID is `core.exact`.
 - Sibling implementation extensions and user hooks MAY depend on a `<feature>-contract` crate to interoperate with zero edits to `core/`, `protocol/`, `contracts.spec.md`, or unrelated extensions (`ARCH-INV-02`, `ARCH-INV-04`).
 
+### `CTR-API-05`: Domain-Free Configuration Value Resolution
+
+`rcode-core` owns one synchronous, pure, domain-free configuration value contract used by every config owner. The common lifecycle is raw JSON → owner-selected typed value → owner validation → runtime use; raw storage never changes. It converts raw JSON values into typed values under an owner-static policy without making `config_loader` schema-aware, adding a global loader registry, or inspecting raw documents automatically.
+
+- **Injected immutable context**: Resolution receives a caller-constructed `ConfigResolutionContext` that is immutable and stable for the owning composition's resolution/validation lifetime and is the sole source of ambient facts (notably a home directory). The context may carry a non-UTF-8-safe home representation; resolution must not require lossy UTF-8 round-tripping. Core performs no environment, filesystem, OS, network, or shell lookup; a missing required fact (for example no home for `ExpandHome`) is a value-free error, never an implicit fallback.
+- **Owner-static opt-in**: Each configuration field owner statically declares that a field uses a built-in or custom resolver and its policy. There is no automatic type detection from raw JSON shape, no global resolver/schema registry, and no raw-document normalization. `config_loader` continues to merge and propose raw `ConfigDocument`s and never interprets typed field values, caches them, or writes them back. Request DTOs, builders, defaults, and direct runtime inputs are outside this contract and stay owner-validated.
+- **Built-in resolvers**: The built-in `Path`, `Duration`, and `ByteSize` configuration types are realized by `PathResolver`, `DurationResolver`, and `ByteSizeResolver`; typed outputs use the owner's declared native representation or unit.
+  - `PathResolver` with the explicit `ExpandHome` policy expands a leading `~` / `~/...` (and native Windows `~\\...`) using the injected context and produces the owner's native path representation. `~user`, relative, `..`, empty, separator, security, restart, and I/O timing policies remain owner-specific; provider URLs and credential/environment names are not path fields. Every explicit owner-declared path field that can reference a user home opts into `ExpandHome` — including checkpoint directory, explicit session data directory, observability log file, CLI history file, tool workspace root, daemon Unix socket, and config-loader config path — while default path construction and home joins remain owner layout/selector logic and each owner retains its existing relative/`..`/empty/security/restart/I/O rules.
+  - `DurationResolver` accepts the existing nonnegative JSON integer in the field's existing native unit, or a strict case-sensitive ASCII string of a decimal integer plus exactly one `ms|s|m|h|d` unit. Whitespace, signs, floats, exponents, compound expressions, bare numeric strings, and implicit rounding are invalid; conversion uses checked arithmetic, is exact to the owner's native unit, and rejects a value not exactly representable there. Field defaults, zero, bounds, required sections, and reload policy remain owner-owned.
+  - `ByteSizeResolver` accepts the existing nonnegative JSON integer in the field's existing native unit, or a strict case-sensitive ASCII string of a decimal integer plus exactly one `B|KB|MB|GB|TB|KiB|MiB|GiB|TiB` unit, where `KB`/`MB`/`GB`/`TB` are powers of 1000 and `KiB`/`MiB`/`GiB`/`TiB` are powers of 1024. Whitespace, signs, floats, exponents, compound expressions, bare numeric strings, and rounding are invalid; conversion uses checked arithmetic, is exact to the owner's native unit, and rejects a value not exactly representable there. Field defaults, zero, bounds, required sections, and reload policy remain owner-owned.
+  - The numeric syntax applies to configuration fields only, not request DTOs or builders. No migration or compatibility fallback is introduced; the integer and strict-unit-string forms are exhaustive. The approved candidate matrix covers config-loader debounce, agent request and tool-batch timeouts, tool-runtime default timeout and output bytes, provider default timeout, daemon schedule interval, and daemon frame bytes; each field keeps its own defaults, zero/omission, bounds, required-section, and reload semantics.
+- **Custom resolvers**: An owner MAY provide a `ConfigResolver` implemented as a synchronous, pure resolver over a raw JSON value plus `ConfigResolutionContext`. Custom resolvers MUST NOT perform I/O, await, network access, shell/process execution, ambient lookup, mutation, or normalization of a shared raw document, and MUST return either a typed value or `ConfigValueError`.
+- **Value-free errors**: `ConfigValueError` identifies only a static field/path label and a fixed error kind; it never contains a raw value, secret, formatted input, or ambient value. Error kinds are owned by the core API specification, not by calling owners.
+- **Lifecycle**: A raw JSON value becomes typed only at an owner-requested read or validation point, after any loader `!command` resolution, as part of the existing startup `config.validate` pass and both reload validation passes (desired first, effective when it raw-differs), before commit. A resolution or validation failure rejects the reload transaction value-free (a startup failure aborts startup); the active snapshot, version, and pending restart set remain unchanged, and nothing is committed or partially applied. Typed values are used at runtime only by their owner under the same raw snapshot generation.
+- **Unchanged raw surface**: `ConfigDocument`, `ConfigSnapshot`, raw document access, `ConfigComparator`, restart-path declarations, reload status/version/pending outcomes, `config.reloaded` / `config.reload.failed` / `config.restart_required` events, and turn/child snapshot pinning remain raw, unchanged, and I/O-free. Resolution never writes back into a snapshot or event. Checkpoint home resolution is strict at startup and during desired/effective reload validation; a missing injected home rejects before commit rather than being deferred to backend open or restart, even though its raw lexical comparator stays I/O-free. This intentionally strengthens the prior restart-only missing-home behavior.
+- **Core boundary**: The contract is implemented in `rcode-core` as a domain-free utility with no dependency on `rcode-protocol`, any extension, preset, or shared component; it stays within `CORE-INV-01`'s existing non-test LOC ceiling, adds no `EngineBuilder` / `ConfigStore` service and no change to their existing signatures, and leaves `rcode-protocol` DTOs unchanged.
+#### Concrete API and Owner Binding
+
+The following public API is exported by `rcode_core`. It uses the existing `serde_json::Value` raw-field boundary and `std` types only; it adds no parser, path, or other dependency.
+
+```rust
+pub struct ConfigResolutionContext {
+    home_dir: Option<std::path::PathBuf>,
+}
+impl ConfigResolutionContext {
+    /// Constructed by the composition or owning crate from an explicit injected fact.
+    pub fn new(home_dir: Option<std::path::PathBuf>) -> Self;
+    pub fn home_dir(&self) -> Option<&std::path::Path>;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigValueErrorKind {
+    InvalidType,
+    InvalidSyntax,
+    UnsupportedUnit,
+    InvalidValue,
+    MissingHome,
+    Overflow,
+    InexactConversion,
+}
+impl ConfigValueErrorKind {
+    /// Stable, fixed ASCII code for safe diagnostics.
+    pub const fn code(self) -> &'static str;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConfigValueError {
+    field: &'static str,
+    kind: ConfigValueErrorKind,
+}
+impl ConfigValueError {
+    pub const fn new(field: &'static str, kind: ConfigValueErrorKind) -> Self;
+    pub const fn field(&self) -> &'static str;
+    pub const fn kind(&self) -> ConfigValueErrorKind;
+}
+impl std::fmt::Display for ConfigValueError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result;
+}
+impl std::error::Error for ConfigValueError {}
+impl From<ConfigValueError> for CoreError {
+    fn from(error: ConfigValueError) -> Self {
+        CoreError::Config(error.to_string())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathExpansion {
+    Literal,
+    ExpandHome,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PathResolver {
+    expansion: PathExpansion,
+}
+impl PathResolver {
+    pub const fn new(expansion: PathExpansion) -> Self;
+    pub fn resolve(
+        &self,
+        raw: &serde_json::Value,
+        field: &'static str,
+        context: &ConfigResolutionContext,
+    ) -> Result<std::path::PathBuf, ConfigValueError>;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DurationUnit {
+    Milliseconds,
+    Seconds,
+    Minutes,
+    Hours,
+    Days,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DurationResolver {
+    integer_unit: DurationUnit,
+}
+impl DurationResolver {
+    pub const fn new(integer_unit: DurationUnit) -> Self;
+    /// Returns the resolved nonnegative count in `integer_unit`.
+    pub fn resolve(
+        &self,
+        raw: &serde_json::Value,
+        field: &'static str,
+    ) -> Result<u64, ConfigValueError>;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ByteSizeResolver;
+impl ByteSizeResolver {
+    pub const fn new() -> Self;
+    /// Returns the resolved nonnegative byte count.
+    pub fn resolve(
+        &self,
+        raw: &serde_json::Value,
+        field: &'static str,
+    ) -> Result<u64, ConfigValueError>;
+    /// As `resolve`, with checked conversion to a platform-native `usize`.
+    pub fn resolve_usize(
+        &self,
+        raw: &serde_json::Value,
+        field: &'static str,
+    ) -> Result<usize, ConfigValueError>;
+}
+
+
+/// Capture-free owner function form; the owner supplies a static field label at the call site.
+pub type ConfigResolverFn<T> = fn(
+    raw: &serde_json::Value,
+    field: &'static str,
+    context: &ConfigResolutionContext,
+) -> Result<T, ConfigValueError>;
+/// Owner-defined synchronous resolver. Object-safe for each fixed, owned `T`.
+pub trait ConfigResolver<T: 'static>: Send + Sync + 'static {
+    fn resolve(
+        &self,
+        raw: &serde_json::Value,
+        field: &'static str,
+        context: &ConfigResolutionContext,
+    ) -> Result<T, ConfigValueError>;
+}
+```
+
+- **Static field binding**: Each owner field's code selects one built-in policy or custom resolver at compile time and passes a non-empty source-defined `&'static str` label (for example `"checkpoint.directory"`). The label is never derived from raw JSON or other input; a custom resolver's error MUST retain the passed label. A custom implementation may be held as its concrete static type or as `&'static dyn ConfigResolver<T>` for one fixed sized `T`; the trait has no associated types or generic methods. There is no runtime resolver registry, per-candidate boxing, or data-driven resolver selection. Resolver objects MUST be immutable and deterministic from `(raw, field, context)`, with no interior mutation, captured candidate state, I/O, async work, network, process, shell, or ambient lookup.
+- **Context construction and reuse**: The composition or owner constructs `ConfigResolutionContext::new(home_dir)` outside `rcode-core` from explicitly supplied facts; `None` is explicit absence, not a request for fallback discovery. The context has no setter and MUST NOT expose its home in `Debug`/diagnostics. Owners share the same immutable context (normally by `std::sync::Arc`) with their validators and runtime conversion and reuse it for startup, desired/effective candidates, and the same raw snapshot generation. `Path` access stays in `std::path`; the home is never converted through lossy UTF-8. Core performs no environment, current-directory, OS, or filesystem lookup.
+- **Resolver semantics**: Call a resolver only for a present, non-null raw field; omission, `null`, defaulting, required-section handling, and all business bounds stay owner-owned. `PathResolver` accepts a JSON string and returns its native `PathBuf`. `Literal` returns the path unchanged. `ExpandHome` expands only `~`, `~/...`, and native Windows `~\\...` by joining the injected home; if expansion is requested and no home exists it returns `MissingHome`. `~user` is not expanded (it is returned literally for the owner to accept or reject); relative paths, empty values, `..`, canonicalization, existence, permissions, security, restart, and I/O policies remain owner-specific. The resolver does no filesystem access and preserves non-UTF-8 home components.
+- **Strict numeric syntax**: `DurationResolver` accepts an unsigned JSON integer in its configured native unit, or ASCII decimal digits immediately followed by exactly one case-sensitive `ms|s|m|h|d` unit. It returns a `u64` count in that native unit; checked conversion must be exact, with overflow reported as `Overflow` and a non-integral conversion as `InexactConversion`. `ByteSizeResolver` accepts an unsigned JSON integer in bytes, or ASCII decimal digits immediately followed by exactly one case-sensitive `B|KB|MB|GB|TB|KiB|MiB|GiB|TiB` unit; decimal units use powers of 1000 and `KiB`-family units powers of 1024. `resolve_usize` additionally rejects values not representable by the target platform. Both reject floats, negative numbers, whitespace, signs, exponents, compound expressions, bare numeric strings, and malformed strings; leading zeroes are allowed. No rounding, saturation, or wrapping is permitted. Zero acceptance and field bounds remain owner-owned.
+- **Value-free error model**: `ConfigValueError` stores only the static field label and the closed core-owned `ConfigValueErrorKind`; `Display` and `Debug` expose only those two fields, and `Error::source()` is always absent. `kind().code()` is a stable fixed code. It never stores a raw/resolved value, input text, `PathBuf`, ambient fact, serde/parser error, or arbitrary custom message. `From<ConfigValueError>` maps to the existing `CoreError::Config` using that safe display only; no new `CoreError` variant is required.
+- **Validation rejection mapping**: In an owner validator on `HOOK_CONFIG_VALIDATE`, an expected resolver failure MUST set `payload.rejection_reason = Some(error.to_string())` and return `Ok(HookOutcome::ShortCircuit)`, not return the resolver error as an arbitrary hook `Err`. This is the existing fail-fast validation rejection path: startup validation aborts with `CoreError::Config` and the safe reason; reload validation returns `CoreError::ConfigReloadRejected { reason }` and publishes the existing value-free `config.reload.failed`. Active snapshot, version, and pending paths remain unchanged. Direct owner `CoreResult` conversions outside the hook use `CoreError::from(error)`.
+- **Typed/raw ownership and invocation**: The resolver returns an owned `T` only to the owning field conversion. The owner validator explicitly reads raw candidate fields and calls its statically selected resolver during the existing startup `HOOK_CONFIG_VALIDATE` pass and both desired/effective reload passes (the effective pass runs only when raw-different); `rcode-core` only dispatches those existing validators and never discovers resolvers, invokes a registry, or normalizes a raw document. `config_loader.path` may also use its own static resolver in its pre-candidate source-selection bootstrap, then remains owner-validated; this does not add a core registry or make the loader aware of other schemas. `ConfigSnapshot::section<T>` remains ordinary raw serde deserialization and performs no special-type resolution. Typed owner config/runtime state is separate from the raw config type and is owned/version-bound by that owner; validators do not cache or publish typed values. No resolved value is written into `ConfigDocument`, `ConfigSnapshot`, comparator input, reload outcome, or event.
+- **Failure timing**: Every resolver/typed-validation failure for a candidate is observed before commit. In particular, checkpoint `ExpandHome` with no injected home rejects during startup and desired/effective validation, not at backend open or restart; the checkpoint comparator remains lexical and I/O-free. Loader-originated `!command` output is resolved before owner validation; direct `ConfigStore` producers do not acquire loader command behavior.
+- **Unchanged execution boundary**: `ConfigStore`, `ConfigSnapshot`, `ConfigComparator`, hook signatures, restart declarations, reload transaction ordering, events, and snapshot pinning do not change. Core adds no `EngineBuilder`/`ConfigStore` service or registry and does not retain typed values; this API remains synchronous, domain-free, side-effect-free, and within the existing core dependency and non-test LOC limits.
+
 ## Event & Hook Conventions
 
 ### `CTR-EVT-01`: Typed `EventTopic<T>`, `EventEnvelope<T>`, & Delivery Semantics
@@ -326,6 +479,8 @@ impl<P: Send + 'static> HookKey<P> {
 
 - **`CTR-INV-08` (Mandatory, Fail-Closed Checkpoint/Restore)**: Every `Engine` composition registers exactly one `dyn CheckpointBackend` root service (`CTR-API-02`); a missing backend is a startup error (`CoreError::ServiceMissing`) and is never silently disabled, and core never auto-installs one. Production compositions use a durable backend; isolated tests use `rcode_core::InMemoryCheckpointBackend` explicitly. Restore validates the newest generation in full and never falls back to, repairs, truncates, or deletes it; the stored participant set must exactly equal the current declarations, every `prepare_restore` must succeed before any `apply_restore`, and no external admission occurs before all applies succeed and `run` starts. Restore uses the current effective configuration and never restores old configuration values. A participant validates any referenced external data at its own `prepare_restore` preflight under the participant-declared acceptance predicate and any held external lease; this is a point-in-time check, not a guarantee that external files stay unchanged until later participants apply or `Engine::init` returns. Missing, corrupt, or drifted data observed at that preflight outside the declared predicate fails closed; later external changes are accepted live multiwriter behavior, are not revalidated against the checkpoint, and are never overwritten, repaired, truncated, or recreated by restore. Accepted idle-session delete/recreate ABA adds no new protocol/Core API, incarnation token, or turn-entry metadata recheck. Concrete external-state algorithms are owned by the component specs: JSONL lease ordering/release and metadata/history verification are `extensions/session_store/spec.md` `STR-API-06`; live-handle metadata, mailbox/artifact restoration, and accepted idle ABA details are `extensions/agent_runtime/spec.md` `AGT-API-08` (with the store side in `STR-API-06`). For a same-path file-backed input-history restore the predicate may accept only the exact captured backing-file baseline or the exact canonical bytes that the participant's own ordinary persistence has written for the captured entries after capture, disabled persistence and `history_file = None` are never captured, and a changed history path follows current configuration without migration (`CLI-API-05`). Participant payloads are opaque, participant-redacted bytes (`CTR-INV-06`) that may embed complete serialized state, including arbitrary user-authored messages/prompts, session metadata, and an enabled, successfully loaded file-backed input history; that user-authored content is preserved verbatim even where a user pasted a secret, and the system does not classify or strip unknown secrets inside it, so the content's author remains responsible for it. Checkpoint capture is provenance-based: application-managed credential, configuration, and environment sources are never captured, and payload bytes are never scanned for or matched against managed secret values, so an identical byte sequence occurring inside verbatim user-authored content is not itself a violation. Raw credentials, raw configuration documents, environment values, and rendered output/transcript history never enter a manifest, log, or error; manifests, logs, and errors stay value-free, and core never logs, formats, or returns participant payload bytes. Graceful publication is one atomic, non-cancellable commit awaited to its real result; failures before publication leave the previous generation authoritative, a crash cannot expose a partial generation, and fatal run errors, forced work cancellation, or preparation expiry never publish a partial or stale-as-fresh generation. Capture follows the trusted drain boundary (`CTR-INV-02`): it starts only after `StopIngress` sealed external sources, the complete global `DrainProducers` pass returned, and every `DrainObservers` sealed internal admission and drained observers; the guarantee that no compliant publication or internal call remains is an extension contract rather than a kernel-verified bus property, so no-loss is guaranteed only for compliant, already-admitted work and pre-seal queued events. A non-compliant publication racing a receiver's seal-to-fence window may be routed/captured or lost; one arriving after the final fence completes and the read loop is frozen is not routed into the generation, and nothing is retroactively flushed.
 
+- **`CTR-INV-09` (Configuration Value Purity & Pre-Commit Lifecycle)**: Shared configuration value typing and resolution is a `rcode-core`-owned, domain-free, synchronous, side-effect-free contract (`CTR-API-05`). It uses an immutable caller-injected `ConfigResolutionContext` and returns `ConfigValueError` without raw values. Each field owner statically opts in to a built-in (`PathResolver` + `ExpandHome`, `DurationResolver`, `ByteSizeResolver`) or custom pure `ConfigResolver` policy; there is no automatic type detection, no global loader resolver/schema registry, and no raw-document normalization. Resolution runs after loader `!command` resolution in the startup validation pass and in both desired/effective reload validation passes before commit; any value error rejects the reload transaction value-free (or aborts startup) with the active snapshot, version, and pending set unchanged. Raw `ConfigDocument` / `ConfigSnapshot` access, `ConfigComparator`, restart declarations, reload outcomes, events, and snapshot pinning remain raw and I/O-free; typed values are never written back. Resolvers MUST NOT perform I/O, await, network access, shell/process execution, or ambient lookup, and `config_loader` remains schema-agnostic. `rcode-core` gains no dependency on `rcode-protocol`, any extension, preset, or shared component, no new `EngineBuilder` / `ConfigStore` service and no change to their existing signatures, and remains within `CORE-INV-01`'s non-test LOC ceiling. Checkpoint home resolution is strict at startup and desired/effective validation; a missing injected home rejects before commit while its raw lexical comparator stays I/O-free.
+
 ## Workspace & Dependency Policy
 
 - **`CTR-INV-05` (Workspace Layout & Toolchain)**:
@@ -377,3 +532,4 @@ impl<P: Send + 'static> HookKey<P> {
 | `CTR-DEC-10` | Codify workspace-wide unit test isolation rules (`CTR-INV-07`), standalone `Scope::new_root`, and ephemeral `port: 0` daemon binding | Rely on ad-hoc test helpers, global env mutation, or fixed test ports | Prevents parallel `cargo test` flakes, eliminates `unsafe std::env::set_var` races, and lets every extension verify its `ACC` criteria offline and deterministically. |
 | `CTR-DEC-11` | Startup-frozen synchronous config commit observers under unique stable IDs + a separate `std` commit gate with a gated synchronous `ConfigStore::admit` API + a committed-version-specific terminal latch (`ConfigObserverPanicked`) that preserves the commit, force-cancels the invoking root work token before gate release, publishes normal value-free events, and is surfaced by the Engine | Async post-publication observers; gating ordinary snapshot reads; exposing the store/scope to callbacks; propagating panic payloads or emitting `config.reload.failed` for a committed transaction; rolling back the committed snapshot/pending set | Gives derived-state consumers (notably daemon rate/transport caches under `DMN-API-04`) a single linearization point against commits without slowing normal reads, and turns an observer panic into a deterministic terminal restart signal rather than a torn commit, a silent `Ok`, or a misreported rejection. |
 | `CTR-DEC-12` | Core-orchestrated checkpoint lifecycle over a singular generic `dyn CheckpointBackend`: required participant declarations, separate graceful shutdown-intent vs. forced work-cancellation tokens, trusted three-phase quiescence (prompt external seal, producer drain with internal admission still open, internal seal plus observer drain), a dedicated preparation timeout, all-prepare-then-all-apply restore before admission, one fail-closed newest-generation load, and one non-cancellable atomic commit | Checkpoint I/O in core; auto-registered backends; a single conflated root cancellation; capture before drain; timeout/retry/race around commit; progressive restore or admission before restore completes; falling back to older generations; a kernel-enforced bus drain barrier or unbounded yield-until-quiet polling | One domain-free, I/O-free core contract that every composition and test can implement, with a clean separation between graceful drain and destructive cancellation and a single durable publication boundary that crashes and failures cannot partially expose. |
+| `CTR-DEC-13` | A domain-free `rcode-core` configuration value contract with immutable injected `ConfigResolutionContext`, owner-static opt-in, built-in `PathResolver` + `ExpandHome`, `DurationResolver`, `ByteSizeResolver`, custom pure `ConfigResolver`s, and value-free `ConfigValueError`s; raw snapshots/comparators/events and loader schema-agnosticism unchanged | Loader-owned schema/type registry; automatic type detection from JSON shape; global raw-document normalization; protocol-owned value types; per-extension duplicated parsers; I/O/async/network/shell resolvers | Gives every config owner consistent typed semantics and exact checked conversions while preserving the zero-torn reload, raw restart comparator, and turn-pinning contracts and keeping `rcode-core` domain-free. |

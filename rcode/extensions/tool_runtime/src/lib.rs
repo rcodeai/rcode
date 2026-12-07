@@ -18,12 +18,13 @@ mod validation;
 
 pub use config::ToolRuntimeConfig;
 
+use crate::config::system_home;
 use async_trait::async_trait;
 use futures_util::future::{self, Either};
 use futures_util::pin_mut;
 use rcode_core::{
-    CheckpointParticipation, CoreError, CoreResult, Extension, QuiescePhase, Scope, ScopeFilter,
-    TOPIC_CONFIG_RELOADED,
+    CheckpointParticipation, ConfigResolutionContext, CoreError, CoreResult, Extension,
+    QuiescePhase, Scope, ScopeFilter, TOPIC_CONFIG_RELOADED,
 };
 use rcode_protocol::{
     keys, SubagentSpawner, Tool, ToolExecutor, ToolRegistry, ToolReservation, ToolVisibility,
@@ -87,6 +88,7 @@ fn visibility(enabled: bool) -> ToolVisibility {
 pub struct ToolRuntimeExtension {
     max_parallel_calls: Arc<AtomicUsize>,
     builtins: Mutex<Option<BuiltinBindings>>,
+    resolution: Arc<ConfigResolutionContext>,
 }
 
 /// Static factory used by `rcode-build` discovery.
@@ -96,7 +98,21 @@ pub fn create_extension() -> CoreResult<Arc<dyn Extension>> {
     Ok(Arc::new(ToolRuntimeExtension {
         max_parallel_calls: Arc::new(AtomicUsize::new(1)),
         builtins: Mutex::new(None),
+        resolution: Arc::new(ConfigResolutionContext::new(system_home())),
     }))
+}
+
+impl ToolRuntimeExtension {
+    /// Test-only constructor with an explicitly sampled home instead of the process
+    /// environment (`CTR-INV-07`).
+    #[cfg(test)]
+    fn with_home(home: Option<std::path::PathBuf>) -> Self {
+        Self {
+            max_parallel_calls: Arc::new(AtomicUsize::new(1)),
+            builtins: Mutex::new(None),
+            resolution: Arc::new(ConfigResolutionContext::new(home)),
+        }
+    }
 }
 
 #[async_trait]
@@ -139,13 +155,13 @@ impl Extension for ToolRuntimeExtension {
     ///
     /// Spec: TOOL-API-01, TOOL-API-02, CTR-API-02, CTR-API-03
     async fn init(&self, scope: &Scope) -> CoreResult<()> {
-        let configuration = config::load(scope)?;
+        let configuration = config::load(scope, &self.resolution)?;
         configuration.validate().map_err(rcode_core::CoreError::Config)?;
         scope.set_local(&keys::WORKSPACE_POLICY, configuration.to_policy());
         self.max_parallel_calls
             .store(configuration.max_parallel_calls, Ordering::Relaxed);
 
-        config::register_validation(scope)?;
+        config::register_validation(scope, Arc::clone(&self.resolution))?;
 
         let registry = scope
             .get_or_init_service::<ToolRegistry, _>(|| Arc::new(ToolRegistry::new()));
@@ -205,7 +221,7 @@ impl Extension for ToolRuntimeExtension {
         let Some(spawner) = scope.service::<dyn SubagentSpawner>() else {
             return Ok(());
         };
-        let configuration = config::load(scope)?;
+        let configuration = config::load(scope, &self.resolution)?;
         if let Err(reason) = configuration.validate() {
             return Err(CoreError::Config(reason));
         }
@@ -260,12 +276,9 @@ impl Extension for ToolRuntimeExtension {
 
 impl ToolRuntimeExtension {
     fn apply_reload(&self, scope: &Scope) {
-        let configuration = match scope
-            .config()
-            .section::<ToolRuntimeConfig>(config::NAMESPACE)
+        let configuration = match config::read_snapshot(scope.config().as_ref(), &self.resolution)
         {
-            Ok(Some(configuration)) => configuration,
-            Ok(None) => ToolRuntimeConfig::default(),
+            Ok(configuration) => configuration,
             Err(error) => {
                 tracing::warn!(%error, "ignoring unreadable tool_runtime configuration");
                 return;
@@ -294,5 +307,62 @@ impl ToolRuntimeExtension {
         scope.set_local(&keys::WORKSPACE_POLICY, configuration.to_policy());
         self.max_parallel_calls
             .store(configuration.max_parallel_calls, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rcode_core::ConfigDocument;
+    use rcode_protocol::{keys, WorkspacePolicy};
+    use serde_json::json;
+
+    fn document(workspace_root: serde_json::Value) -> ConfigDocument {
+        let mut document = ConfigDocument::new();
+        document.insert(
+            config::NAMESPACE.to_string(),
+            json!({
+                "workspace_root": workspace_root,
+                "default_timeout_ms": 5_000,
+                "max_output_bytes": 4_096,
+                "allowed_commands": [],
+                "max_parallel_calls": 4,
+                "enable_builtin_fs": true,
+                "enable_builtin_command": true,
+                "enable_builtin_subagent_tool": true,
+            }),
+        );
+        document
+    }
+
+    #[tokio::test]
+    async fn init_rejects_a_missing_home_before_installing_policy() {
+        let scope = Scope::new_root(document(json!("~/project")));
+        let extension = ToolRuntimeExtension::with_home(None);
+        let error = extension.init(&scope).await.expect_err("missing home rejects");
+        assert!(error.to_string().contains("missing_home"));
+        assert!(scope.service::<ToolRegistry>().is_none());
+        assert!(scope.service::<dyn ToolExecutor>().is_none());
+    }
+
+    #[tokio::test]
+    async fn init_resolves_a_home_reference_into_the_trusted_policy() {
+        let scope = Scope::new_root(document(json!("~/project")));
+        let extension = ToolRuntimeExtension::with_home(Some(
+            std::path::PathBuf::from("/home/user"),
+        ));
+        extension.init(&scope).await.expect("home reference resolves");
+        let policy = scope
+            .require_service::<ToolRegistry>()
+            .expect("registry service");
+        assert!(policy.is_reserved("read_file"));
+        assert_eq!(
+            scope
+                .get_local::<WorkspacePolicy>(&keys::WORKSPACE_POLICY)
+                .expect("policy state")
+                .expect("policy installed")
+                .workspace_root,
+            std::path::PathBuf::from("/home/user/project")
+        );
     }
 }

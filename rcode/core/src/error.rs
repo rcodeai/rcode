@@ -1,8 +1,6 @@
 //! Structured core error model shared by `rcode-protocol`, extensions, and presets (`CTR-ERR-01`).
-
 /// Canonical result alias for every `rcode-core` API (`CTR-ERR-01`).
 pub type CoreResult<T> = Result<T, CoreError>;
-
 #[derive(Debug, thiserror::Error)]
 pub enum CoreError {
     #[error("extension not found: {0}")] ExtensionNotFound(String),

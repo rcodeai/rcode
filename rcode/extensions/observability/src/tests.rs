@@ -2154,3 +2154,12 @@ async fn engine_checkpoint_drains_observers_before_capture_and_restores_before_r
     restored_engine.shutdown().await.expect("restored shutdown");
 }
 
+#[tokio::test]
+async fn init_rejects_a_missing_home_before_opening_the_log_sink() {
+    let root = Scope::new_root(document(json!({ "log_file": "~/observability.log" })));
+    let extension = ObservabilityExtension::isolated_with_home(None);
+    let error = extension.init(&root).await.expect_err("missing home rejects");
+    assert!(error.to_string().contains("missing_home"));
+    assert!(lock(&extension.writer).is_none());
+}
+

@@ -12,6 +12,7 @@ const NON_TEST_SOURCES: &[(&str, &str)] = &[
     ("src/hooks.rs", include_str!("../src/hooks.rs")),
     ("src/events.rs", include_str!("../src/events.rs")),
     ("src/config.rs", include_str!("../src/config.rs")),
+    ("src/config_value.rs", include_str!("../src/config_value.rs")),
     ("src/checkpoint.rs", include_str!("../src/checkpoint.rs")),
     ("src/engine.rs", include_str!("../src/engine.rs")),
 ];

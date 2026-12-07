@@ -23,8 +23,8 @@ use crate::config::{CheckpointConfig, DEFAULT_DIRECTORY_TEMPLATE};
 use async_trait::async_trait;
 use manifest::{Manifest, ManifestParticipant, MANIFEST_FILE, MANIFEST_FORMAT, PAYLOADS_DIR};
 use rcode_core::{
-    CheckpointBackend, CheckpointData, CheckpointStaging, CoreError, CoreResult,
-    ParticipantSnapshot, CHECKPOINT_FORMAT_VERSION,
+    CheckpointBackend, CheckpointData, CheckpointStaging, ConfigResolutionContext, CoreError,
+    CoreResult, ParticipantSnapshot, PathExpansion, PathResolver, CHECKPOINT_FORMAT_VERSION,
 };
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
@@ -41,6 +41,8 @@ const LOCK_FILE: &str = "lock";
 const GENERATIONS_DIR: &str = "generations";
 const DIRECTORY_MODE: u32 = 0o700;
 const FILE_MODE: u32 = 0o600;
+/// Static `ExpandHome` conversion for the configured checkpoint root.
+const DIRECTORY_RESOLVER: PathResolver = PathResolver::new(PathExpansion::ExpandHome);
 
 static NEXT_STAGING_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -1040,32 +1042,13 @@ fn resolve_checkpoint_root(
             "checkpoint.directory must not contain parent-directory components".to_string(),
         ));
     }
-    let tilde_rest = configured.to_str().and_then(|text| {
-        if text == "~" {
-            Some("")
-        } else if text.starts_with("~/") {
-            Some(text[2..].trim_start_matches('/'))
-        } else if cfg!(windows) && text.starts_with("~\\") {
-            Some(text[2..].trim_start_matches(|ch| ch == '/' || ch == '\\'))
-        } else {
-            None
-        }
-    });
-    let expanded = match tilde_rest {
-        Some(rest) => {
-            let home_dir = home.home().ok_or_else(|| {
-                CoreError::Config(
-                    "checkpoint.directory requires a home directory".to_string(),
-                )
-            })?;
-            if rest.is_empty() {
-                home_dir
-            } else {
-                home_dir.join(rest)
-            }
-        }
-        None => configured.clone(),
-    };
+    let text = configured.to_str().ok_or_else(|| {
+        CoreError::Config("checkpoint.directory must be a valid UTF-8 path".to_string())
+    })?;
+    let raw = serde_json::Value::String(text.to_string());
+    let context = ConfigResolutionContext::new(home.home());
+    let expanded = DIRECTORY_RESOLVER
+        .resolve(&raw, "checkpoint.directory", &context)?;
     if !expanded.is_absolute() {
         return Err(CoreError::Config(
             "checkpoint.directory must be absolute or start with '~'".to_string(),

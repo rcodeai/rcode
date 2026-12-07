@@ -23,16 +23,16 @@ pub use config::{LogFormat, ObservabilityConfig};
 
 use crate::checkpoint::MetricsParticipant;
 use crate::config::{
-    format_comparator, load_config, log_file_comparator, validate_candidate, FORMAT_COMPARATOR_ID,
-    LOG_FILE_COMPARATOR_ID, NAMESPACE,
+    format_comparator, load_config, log_file_comparator, read_config, system_home,
+    validate_candidate, FORMAT_COMPARATOR_ID, LOG_FILE_COMPARATOR_ID, NAMESPACE,
 };
 use crate::logging::{install_subscriber, open_writer, LiveConfig, SharedWriter};
 use crate::metrics::{MetricsCollector, TrackingConfig};
 use rcode_core::{
-    BoxFuture, CheckpointParticipant, CheckpointParticipation, ConfigPath,
-    ConfigValidationPayload, CoreResult, EventEnvelope, EventReceiver, Extension, HookOutcome,
-    QuiescePhase, Scope, ScopeFilter, HOOK_CONFIG_VALIDATE, TOPIC_CONFIG_RELOAD_FAILED,
-    TOPIC_CONFIG_RELOADED,
+    CheckpointParticipant, CheckpointParticipation, ConfigPath,
+    ConfigResolutionContext, ConfigValidationPayload, CoreResult, EventEnvelope, EventReceiver,
+    Extension, HookOutcome, QuiescePhase, Scope, ScopeFilter, HOOK_CONFIG_VALIDATE,
+    TOPIC_CONFIG_RELOAD_FAILED, TOPIC_CONFIG_RELOADED,
 };
 use rcode_protocol::topics;
 use rcode_protocol::MetricsReader;
@@ -255,24 +255,21 @@ impl ObserverDrains {
     }
 }
 
-/// `config.validate` gatekeeper for the extension's own namespace.
+/// Applies the extension's validation rules to one candidate.
 ///
-/// Invalid filter syntax or a malformed section short-circuits the candidate before the active
-/// snapshot can change (`OBS-API-02`, `OBS-ACC-02`).
-fn validation_hook<'a>(
-    _scope: &'a Scope,
-    payload: &'a mut ConfigValidationPayload,
-) -> BoxFuture<'a, CoreResult<HookOutcome>> {
-    let validation = validate_candidate(&payload.candidate);
-    Box::pin(async move {
-        match validation {
-            Ok(()) => Ok(HookOutcome::Continue),
-            Err(reason) => {
-                payload.rejection_reason = Some(reason);
-                Ok(HookOutcome::ShortCircuit)
-            }
+/// Invalid filter syntax, a malformed section, or an unresolvable present `log_file` short-
+/// circuits the candidate before the active snapshot can change (`OBS-API-02`, `OBS-ACC-02`).
+fn validation_outcome(
+    payload: &mut ConfigValidationPayload,
+    resolution: &ConfigResolutionContext,
+) -> CoreResult<HookOutcome> {
+    match validate_candidate(&payload.candidate, resolution) {
+        Ok(()) => Ok(HookOutcome::Continue),
+        Err(reason) => {
+            payload.rejection_reason = Some(reason);
+            Ok(HookOutcome::ShortCircuit)
         }
-    })
+    }
 }
 
 /// Declares the output settings that only take effect at init/restart (`OBS-API-04`).
@@ -305,6 +302,7 @@ pub struct ObservabilityExtension {
     drains: Arc<ObserverDrains>,
     checkpoint: Arc<dyn CheckpointParticipant>,
     writer: Mutex<Option<SharedWriter>>,
+    resolution: Arc<ConfigResolutionContext>,
     install_global: bool,
     #[cfg(test)]
     observer_probe: Option<Arc<dyn ObserverEntryProbe>>,
@@ -323,6 +321,7 @@ impl ObservabilityExtension {
             drains,
             checkpoint,
             writer: Mutex::new(None),
+            resolution: Arc::new(ConfigResolutionContext::new(system_home())),
             install_global: true,
             #[cfg(test)]
             observer_probe: None,
@@ -336,10 +335,20 @@ impl ObservabilityExtension {
         Self { install_global: false, ..Self::new() }
     }
 
+    /// Test constructor with an explicitly sampled home instead of the process environment.
+    #[cfg(test)]
+    fn isolated_with_home(home: Option<std::path::PathBuf>) -> Self {
+        let mut extension = Self::isolated();
+        extension.resolution = Arc::new(ConfigResolutionContext::new(home));
+        extension
+    }
+
     fn register_validation_hook(&self, scope: &Scope) -> CoreResult<()> {
-        scope
-            .hooks()
-            .register(&HOOK_CONFIG_VALIDATE, 0, validation_hook)
+        let resolution = Arc::clone(&self.resolution);
+        scope.hooks().register(&HOOK_CONFIG_VALIDATE, 0, move |_scope, payload| {
+            let resolution = Arc::clone(&resolution);
+            Box::pin(async move { validation_outcome(payload, &resolution) })
+        })
     }
 
     fn subscribe_observers(
@@ -349,6 +358,7 @@ impl ObservabilityExtension {
     ) -> CoreResult<Vec<EventDrain>> {
         let bus = scope.event_bus();
         let metrics = &self.metrics;
+        let resolution = Arc::clone(&self.resolution);
         let event_probe = EventProbe {
             #[cfg(test)]
             probe: self.observer_probe.clone(),
@@ -364,6 +374,7 @@ impl ObservabilityExtension {
                 let metrics = Arc::clone(metrics);
                 let live = Arc::clone(&live);
                 let scope = scope.clone();
+                let resolution = Arc::clone(&resolution);
                 move |envelope| {
                     let event = &envelope.payload;
                     tracing::info!(
@@ -372,7 +383,8 @@ impl ObservabilityExtension {
                         changed_sections = ?event.changed_sections,
                         "configuration reloaded"
                     );
-                    match scope.config().section::<ObservabilityConfig>(NAMESPACE) {
+                    let snapshot = scope.config();
+                    match read_config(snapshot.as_ref(), &resolution) {
                         Ok(Some(config)) => live.apply(&config),
                         Ok(None) => live.apply(&ObservabilityConfig::default()),
                         Err(error) => tracing::warn!(
@@ -673,7 +685,7 @@ impl Extension for ObservabilityExtension {
 
     /// Spec: OBS-API-01, OBS-API-02, OBS-ACC-03
     async fn init(&self, scope: &Scope) -> CoreResult<()> {
-        let loaded = load_config(scope);
+        let loaded = load_config(scope, &self.resolution)?;
         declare_restart_required_paths(scope)?;
         self.register_validation_hook(scope)?;
 

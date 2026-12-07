@@ -1,7 +1,6 @@
 //! Strongly typed hook registry with deterministic ordering and failure isolation.
 //!
 //! Spec: CORE-API-05, CTR-HOOK-01, CORE-ACC-02
-
 use crate::error::{CoreError, CoreResult};
 use crate::keys::{BoxFuture, HookErrorPolicy, HookKey, HookOutcome};
 use crate::scope::Scope;
@@ -9,7 +8,6 @@ use crate::util::{lock_or_recover, panic_message, CatchUnwind};
 use std::any::{type_name, Any, TypeId};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-
 /// Payload-erased hook; the concrete `P` is recovered by downcasting at call time.
 trait ErasedHook: Send + Sync {
     fn call<'a>(
@@ -18,13 +16,11 @@ trait ErasedHook: Send + Sync {
         payload: &'a mut dyn Any,
     ) -> BoxFuture<'a, CoreResult<HookOutcome>>;
 }
-
 struct TypedHook<P: Send + 'static, F> {
     hook_name: &'static str,
     callback: F,
     _marker: std::marker::PhantomData<fn(&mut P)>,
 }
-
 impl<P, F> ErasedHook for TypedHook<P, F>
 where
     P: Send + 'static,
@@ -45,19 +41,16 @@ where
         }
     }
 }
-
 struct Entry {
     priority: i32,
     order: u64,
     hook: Arc<dyn ErasedHook>,
 }
-
 struct Slot {
     type_id: TypeId,
     type_name: &'static str,
     entries: Vec<Entry>,
 }
-
 impl Slot {
     fn ensure_payload_type<P: Send + 'static>(&self, hook: &str) -> CoreResult<()> {
         if self.type_id == TypeId::of::<P>() {
@@ -66,24 +59,20 @@ impl Slot {
         Err(CoreError::HookTypeMismatch { hook: hook.to_string(), expected: self.type_name })
     }
 }
-
 #[derive(Default)]
 struct RegistryInner {
     slots: HashMap<&'static str, Slot>,
     next_order: u64,
 }
-
 /// Registry of typed async hook chains keyed by `HookKey<P>` (`CORE-API-05`).
 #[derive(Clone)]
 pub struct HookRegistry {
     inner: Arc<Mutex<RegistryInner>>,
 }
-
 impl HookRegistry {
     pub fn new() -> Self {
         Self { inner: Arc::new(Mutex::new(RegistryInner::default())) }
     }
-
     /// Registers a callback run in ascending `priority`, tie-broken by registration order.
     ///
     /// A hook name is permanently bound to one payload type; a different `P` under the same
@@ -114,7 +103,6 @@ impl HookRegistry {
         }
         Ok(())
     }
-
     /// Runs every hook registered under `key` against the in-flight payload (`CORE-ACC-02`).
     pub async fn trigger<P: Send + 'static>(
         &self,

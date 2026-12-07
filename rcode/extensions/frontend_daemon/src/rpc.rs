@@ -123,7 +123,8 @@ where
     let bucket = scope
         .config_store()
         .admit(|snapshot| -> CoreResult<Arc<Mutex<crate::TokenBucket>>> {
-            let config = crate::config_from_snapshot(snapshot)?;
+            let context = inner.config_context();
+            let config = crate::config_from_snapshot(snapshot, context.as_ref())?;
             let bucket = Arc::new(Mutex::new(crate::TokenBucket::new(
                 clock.now(),
                 config.max_request_burst,
@@ -199,7 +200,8 @@ where
                             // observer boundary and no debit straddles a commit.
                             let admission =
                                 scope.config_store().admit(|snapshot| -> CoreResult<bool> {
-                                    let config = crate::config_from_snapshot(snapshot)?;
+                                    let context = inner.config_context();
+                                    let config = crate::config_from_snapshot(snapshot, context.as_ref())?;
                                     let now = clock.now();
                                     let mut state = lock_or_recover(bucket.as_ref());
                                     Ok(state.debit(

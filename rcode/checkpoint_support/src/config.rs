@@ -3,7 +3,10 @@
 //!
 //! Spec: CSP-API-02, CSP-ACC-01, CSP-DEC-05, CSP-DEC-11
 
-use rcode_core::{ConfigDocument, ConfigPath, CoreError, CoreResult};
+use rcode_core::{
+    ConfigDocument, ConfigPath, ConfigResolutionContext, CoreError, CoreResult, PathExpansion,
+    PathResolver,
+};
 use serde::{Deserialize, Serialize};
 use std::path::{Component, Path, PathBuf};
 
@@ -13,10 +16,14 @@ pub(crate) const CONFIG_NAMESPACE: &str = "checkpoint";
 pub(crate) const DIRECTORY_FIELD: &str = "directory";
 /// Stable comparator ID for `["checkpoint", "directory"]` (`CSP-API-02`, `CORE-API-07`).
 pub(crate) const DIRECTORY_COMPARATOR_ID: &str = "checkpoint_support.directory";
-/// Built-in default directory template; expanded only by the backend at open time.
+/// Built-in default directory template; resolved by validation and the backend.
 pub(crate) const DEFAULT_DIRECTORY_TEMPLATE: &str = "~/.rcode/local/checkpoints";
 /// Minimum accepted number of retained complete generations.
 const MIN_RETENTION: usize = 1;
+/// Static `ExpandHome` conversion for the restart-required directory.
+const DIRECTORY_RESOLVER: PathResolver = PathResolver::new(PathExpansion::ExpandHome);
+/// Value-free field label used by resolver diagnostics.
+const DIRECTORY_FIELD_LABEL: &str = "checkpoint.directory";
 
 /// `"checkpoint"` namespace settings (`CSP-API-02`).
 ///
@@ -47,18 +54,45 @@ impl Default for CheckpointConfig {
 
 /// Side-effect-free schema and value validation shared by `init` and the validate hook.
 ///
-/// It never resolves home, checks existence, creates directories, opens locks, or touches
-/// checkpoint files (`CSP-API-02`); a valid directory change is pending, not a rejection.
-pub(crate) fn validate(config: &CheckpointConfig) -> CoreResult<()> {
+/// It never checks existence, creates directories, opens locks, or touches checkpoint files
+/// (`CSP-API-02`); a valid directory change is pending, not a rejection. The statically
+/// declared `ExpandHome` conversion runs here so an unresolvable `~` or built-in template is
+/// rejected before commit, without any filesystem access.
+pub(crate) fn validate(
+    config: &CheckpointConfig,
+    context: &ConfigResolutionContext,
+) -> CoreResult<()> {
     if config.retention < MIN_RETENTION {
         return Err(CoreError::Config(
             "'checkpoint.retention' must be at least 1".to_string(),
         ));
     }
-    if let Some(directory) = &config.directory {
-        validate_directory(directory)?;
+    let raw = config
+        .directory
+        .as_deref()
+        .unwrap_or_else(|| Path::new(DEFAULT_DIRECTORY_TEMPLATE));
+    validate_directory(raw)?;
+    let resolved = resolve_directory(raw, context)?;
+    if !resolved.is_absolute() {
+        return Err(CoreError::Config(
+            "'checkpoint.directory' must resolve to an absolute path".to_string(),
+        ));
     }
     Ok(())
+}
+
+/// Applies the owner-static `ExpandHome` conversion to a validated raw directory.
+fn resolve_directory(
+    directory: &Path,
+    context: &ConfigResolutionContext,
+) -> CoreResult<PathBuf> {
+    let text = directory.to_str().ok_or_else(|| {
+        CoreError::Config("'checkpoint.directory' must be a valid UTF-8 path".to_string())
+    })?;
+    let raw = serde_json::Value::String(text.to_string());
+    DIRECTORY_RESOLVER
+        .resolve(&raw, DIRECTORY_FIELD_LABEL, context)
+        .map_err(CoreError::from)
 }
 
 fn validate_directory(directory: &Path) -> CoreResult<()> {
@@ -253,6 +287,7 @@ mod tests {
 
     #[test]
     fn validation_rejects_invalid_directories_and_retention() {
+        let context = validation_context(None);
         for directory in [
             PathBuf::from(""),
             PathBuf::from("relative/base"),
@@ -262,16 +297,17 @@ mod tests {
         ] {
             let config = CheckpointConfig { directory: Some(directory), retention: 3 };
             assert!(
-                matches!(validate(&config), Err(CoreError::Config(_))),
+                matches!(validate(&config, &context), Err(CoreError::Config(_))),
                 "an invalid directory was unexpectedly accepted"
             );
         }
         let zero = CheckpointConfig { directory: None, retention: 0 };
-        assert!(matches!(validate(&zero), Err(CoreError::Config(_))));
+        assert!(matches!(validate(&zero, &context), Err(CoreError::Config(_))));
     }
 
     #[test]
     fn validation_accepts_absolute_and_tilde_directories() {
+        let context = validation_context(Some(absolute_fixture().as_path()));
         for directory in [
             absolute_fixture(),
             PathBuf::from("~"),
@@ -279,8 +315,47 @@ mod tests {
             PathBuf::from(DEFAULT_DIRECTORY_TEMPLATE),
         ] {
             let config = CheckpointConfig { directory: Some(directory), retention: 1 };
-            assert!(validate(&config).is_ok(), "a valid directory was unexpectedly rejected");
+            assert!(
+                validate(&config, &context).is_ok(),
+                "a valid directory was unexpectedly rejected"
+            );
         }
-        assert!(validate(&CheckpointConfig::default()).is_ok());
+        assert!(validate(&CheckpointConfig::default(), &context).is_ok());
+    }
+
+    #[test]
+    fn validation_expands_tilde_and_rejects_a_missing_home() {
+        let context = validation_context(Some(absolute_fixture().as_path()));
+        let tilde = CheckpointConfig {
+            directory: Some(PathBuf::from("~/checkpoints")),
+            retention: 3,
+        };
+        assert!(validate(&tilde, &context).is_ok());
+        assert_eq!(
+            resolve_directory(Path::new("~/checkpoints"), &context).expect("tilde expansion"),
+            absolute_fixture().join("checkpoints")
+        );
+
+        let missing_home = validation_context(None);
+        let error = validate(&tilde, &missing_home)
+            .expect_err("a tilde path requires the injected home");
+        assert!(matches!(error, CoreError::Config(_)));
+        assert!(
+            validate(&CheckpointConfig::default(), &missing_home).is_err(),
+            "the default template is also home-bearing"
+        );
+
+        let absolute = CheckpointConfig {
+            directory: Some(absolute_fixture()),
+            retention: 3,
+        };
+        assert!(
+            validate(&absolute, &missing_home).is_ok(),
+            "an explicit absolute path never needs home"
+        );
+    }
+
+    fn validation_context(home: Option<&Path>) -> ConfigResolutionContext {
+        ConfigResolutionContext::new(home.map(Path::to_path_buf))
     }
 }

@@ -3,10 +3,18 @@
 
 use crate::home::{self, HomeReader};
 use crate::{SessionStoreConfig, StoreBackend};
-use rcode_core::{CoreError, CoreResult};
+use rcode_core::{
+    ConfigResolutionContext, CoreError, CoreResult, PathExpansion, PathResolver,
+};
 use rcode_protocol::{AgentId, SessionId};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use tokio::sync::watch;
+
+/// Static `ExpandHome` conversion for an explicit `session_store.data_dir`.
+const DATA_DIR_RESOLVER: PathResolver = PathResolver::new(PathExpansion::ExpandHome);
+/// Value-free field label used by resolver diagnostics.
+const DATA_DIR_FIELD: &str = "session_store.data_dir";
 
 /// Hot-reloadable subset of `"session_store"` configuration applied without replacing the store.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,14 +91,21 @@ pub(crate) struct StoreRuntime {
     backend: StoreBackend,
     jsonl_layout: Option<JsonlLayout>,
     hot: watch::Sender<HotSettings>,
+    context: Arc<ConfigResolutionContext>,
 }
 
 impl StoreRuntime {
-    pub(crate) fn new(config: &SessionStoreConfig, home_reader: &HomeReader) -> CoreResult<Self> {
-        validate_config(config)?;
+    pub(crate) fn new(
+        config: &SessionStoreConfig,
+        home_reader: &HomeReader,
+        context: Arc<ConfigResolutionContext>,
+    ) -> CoreResult<Self> {
+        validate_config(config, &context)?;
         let jsonl_layout = if config.backend == StoreBackend::Jsonl {
             Some(match config.data_dir.as_deref() {
-                Some(data_dir) => JsonlLayout::Explicit { data_dir: data_dir.to_path_buf() },
+                Some(data_dir) => JsonlLayout::Explicit {
+                    data_dir: resolve_data_dir(data_dir, &context)?,
+                },
                 None => JsonlLayout::Home { home: home::resolve(home_reader)? },
             })
         } else {
@@ -101,6 +116,7 @@ impl StoreRuntime {
             backend: config.backend.clone(),
             jsonl_layout,
             hot,
+            context,
         })
     }
 
@@ -110,6 +126,11 @@ impl StoreRuntime {
 
     pub(crate) fn jsonl_layout(&self) -> Option<&JsonlLayout> {
         self.jsonl_layout.as_ref()
+    }
+
+    /// Immutable home facts shared with the validation hook and hot-reload refreshes.
+    pub(crate) fn context(&self) -> &ConfigResolutionContext {
+        &self.context
     }
 
     /// Snapshot of the currently effective hot settings.
@@ -133,13 +154,37 @@ impl StoreRuntime {
 }
 
 /// Validates the parts of `"session_store"` configuration shared by startup and hot reload.
-pub(crate) fn validate_config(config: &SessionStoreConfig) -> CoreResult<()> {
+///
+/// Only an explicit JSONL `data_dir` opts into `ExpandHome`; a `Memory` candidate keeps its
+/// existing ignore-`data_dir` semantics and never needs home. Relative, `..`, and `~user`
+/// literals keep their existing owner policy because the resolver leaves them untouched.
+pub(crate) fn validate_config(
+    config: &SessionStoreConfig,
+    context: &ConfigResolutionContext,
+) -> CoreResult<()> {
     if let Some(data_dir) = config.data_dir.as_deref() {
         if data_dir.as_os_str().is_empty() {
             return Err(CoreError::Config(
                 "session_store.data_dir must not be empty".to_string(),
             ));
         }
+        if config.backend == StoreBackend::Jsonl {
+            resolve_data_dir(data_dir, context)?;
+        }
     }
     Ok(())
+}
+
+/// Applies the statically declared `ExpandHome` policy to an explicit `data_dir`.
+pub(crate) fn resolve_data_dir(
+    data_dir: &Path,
+    context: &ConfigResolutionContext,
+) -> CoreResult<PathBuf> {
+    let text = data_dir.to_str().ok_or_else(|| {
+        CoreError::Config("session_store.data_dir must be a valid UTF-8 path".to_string())
+    })?;
+    let raw = serde_json::Value::String(text.to_string());
+    DATA_DIR_RESOLVER
+        .resolve(&raw, DATA_DIR_FIELD, context)
+        .map_err(CoreError::from)
 }

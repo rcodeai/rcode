@@ -3,10 +3,14 @@
 //! Spec: LLM-API-02, LLM-EXC-03, LLM-ACC-01
 
 use crate::CONFIG_NAMESPACE;
-use rcode_core::{CoreError, CoreResult};
+use rcode_core::{CoreError, CoreResult, DurationResolver, DurationUnit};
 use secrecy::{ExposeSecret, SecretString};
+use serde_json::Value;
 use std::collections::HashMap;
 use std::fmt;
+
+/// Native millisecond duration field resolved before ordinary numeric serde.
+const DEFAULT_TIMEOUT_FIELD: &str = "default_timeout_ms";
 
 /// Injectable environment-variable lookup so tests never mutate process-global env
 /// (`CTR-INV-07`).
@@ -321,11 +325,49 @@ pub(crate) fn validate_base_url(provider_id: &str, base_url: &str) -> Result<(),
     Ok(())
 }
 
+/// Resolves every configured entry's owner-static duration field over the raw section before
+/// ordinary numeric deserialization. The snapshot itself is never mutated.
+pub(crate) fn resolve_section(
+    snapshot: &rcode_core::ConfigSnapshot,
+) -> CoreResult<LlmProvidersConfig> {
+    let Some(section) = snapshot.raw_section(CONFIG_NAMESPACE) else {
+        return Ok(LlmProvidersConfig::default());
+    };
+    let mut resolved = section.clone();
+    if let Some(providers) = resolved
+        .get_mut("providers")
+        .and_then(Value::as_object_mut)
+    {
+        let resolver = DurationResolver::new(DurationUnit::Milliseconds);
+        for entry in providers.values_mut() {
+            let Some(entry) = entry.as_object_mut() else {
+                continue;
+            };
+            let Some(value) = entry.get(DEFAULT_TIMEOUT_FIELD) else {
+                continue;
+            };
+            // Explicit `null` remains `None`; only supplied values are resolved.
+            if value.is_null() {
+                continue;
+            }
+            let milliseconds = resolver
+                .resolve(value, DEFAULT_TIMEOUT_FIELD)
+                .map_err(CoreError::from)?;
+            entry.insert(DEFAULT_TIMEOUT_FIELD.to_string(), Value::from(milliseconds));
+        }
+    }
+    serde_json::from_value(resolved).map_err(|error| {
+        CoreError::Config(format!(
+            "invalid configuration section '{CONFIG_NAMESPACE}': {error}"
+        ))
+    })
+}
+
 /// Loads and validates the current namespace section from a configuration snapshot.
 pub(crate) fn load_config(
     snapshot: &rcode_core::ConfigSnapshot,
 ) -> CoreResult<LlmProvidersConfig> {
-    let config = snapshot.section_or_default::<LlmProvidersConfig>(CONFIG_NAMESPACE)?;
+    let config = resolve_section(snapshot)?;
     validate_config(&config).map_err(CoreError::Config)?;
     Ok(config)
 }
@@ -333,9 +375,12 @@ pub(crate) fn load_config(
 #[cfg(test)]
 mod tests {
     use super::{
-        default_api_key_env, default_base_url, kind_enabled, ApiKeySource, EnvSource,
+        default_api_key_env, default_base_url, kind_enabled, resolve_section, ApiKeySource,
+        EnvSource,
     };
+    use rcode_core::{ConfigDocument, ConfigValidationPayload, HookOutcome, Scope};
     use secrecy::SecretString;
+    use serde_json::{json, Value};
     use std::collections::HashMap;
 
     struct TestEnv(HashMap<String, String>);
@@ -347,6 +392,101 @@ mod tests {
                 .cloned()
                 .filter(|value| !value.is_empty())
         }
+    }
+
+    fn snapshot(value: Value) -> rcode_core::ConfigSnapshot {
+        let mut document = ConfigDocument::new();
+        document.insert(crate::CONFIG_NAMESPACE.to_string(), value);
+        Scope::new_root(document).config().as_ref().clone()
+    }
+
+    #[test]
+    fn provider_timeout_string_resolves_without_mutating_the_raw_snapshot() {
+        let snapshot = snapshot(json!({
+            "providers": {
+                "openai": {
+                    "kind": "openai",
+                    "default_timeout_ms": "2m",
+                },
+                "omitted": { "kind": "openai" },
+                "nullable": { "kind": "openai", "default_timeout_ms": null },
+            }
+        }));
+        let config = resolve_section(&snapshot).expect("valid duration string");
+        assert_eq!(
+            config.providers["openai"].default_timeout_ms,
+            Some(120_000)
+        );
+        assert_eq!(config.providers["omitted"].default_timeout_ms, None);
+        assert_eq!(config.providers["nullable"].default_timeout_ms, None);
+        assert_eq!(
+            snapshot.raw_section(crate::CONFIG_NAMESPACE).expect("raw section")["providers"]
+                ["openai"]["default_timeout_ms"],
+            json!("2m")
+        );
+    }
+
+    #[test]
+    fn provider_timeout_integer_is_preserved() {
+        let snapshot = snapshot(json!({
+            "providers": { "openai": { "kind": "openai", "default_timeout_ms": 250 } }
+        }));
+        let config = resolve_section(&snapshot).expect("integer duration");
+        assert_eq!(config.providers["openai"].default_timeout_ms, Some(250));
+    }
+
+    #[test]
+    fn invalid_provider_timeout_forms_are_rejected() {
+        for value in [
+            json!("1.5s"),
+            json!("1 s"),
+            json!("+1s"),
+            json!("1e3ms"),
+            json!("1ms2s"),
+            json!("1000"),
+            json!("1w"),
+            json!(-1),
+        ] {
+            let rendered = value.clone();
+            let snapshot = snapshot(json!({
+                "providers": { "openai": { "kind": "openai", "default_timeout_ms": value } }
+            }));
+            assert!(
+                resolve_section(&snapshot).is_err(),
+                "value must be rejected: {rendered}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn validate_hook_rejects_invalid_timeout_with_a_value_free_reason() {
+        let current = Scope::new_root(ConfigDocument::new()).config();
+        let candidate = snapshot(json!({
+            "providers": { "openai": { "kind": "openai", "default_timeout_ms": "1.5s" } }
+        }));
+        let mut payload = ConfigValidationPayload {
+            current,
+            candidate: std::sync::Arc::new(candidate),
+            changed_sections: vec![crate::CONFIG_NAMESPACE.to_string()],
+            rejection_reason: None,
+        };
+        let hook_scope = Scope::new_root(ConfigDocument::new());
+        let outcome = crate::validate_hook(&hook_scope, &mut payload)
+            .await
+            .expect("hook must not return an arbitrary error");
+        assert_eq!(outcome, HookOutcome::ShortCircuit);
+        let reason = payload.rejection_reason.expect("rejection reason");
+        assert!(reason.contains("default_timeout_ms"));
+        assert!(reason.contains("invalid_syntax"));
+        assert!(!reason.contains("1.5s"));
+    }
+
+    #[test]
+    fn absent_section_resolves_to_no_providers() {
+        let snapshot = Scope::new_root(ConfigDocument::new()).config();
+        let config = resolve_section(&snapshot).expect("absent section");
+        assert!(config.providers.is_empty());
+        assert_eq!(serde_json::to_value(&config).unwrap(), json!({ "providers": {} }));
     }
 
     #[test]

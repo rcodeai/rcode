@@ -31,16 +31,16 @@ pub use io::CliIo;
 
 use crate::bus::EventStreams;
 use crate::checkpoint::{DrainControl, HistoryCheckpointParticipant};
-use crate::config::CONFIG_NAMESPACE;
+use crate::config::{read_section, system_home, CONFIG_NAMESPACE};
 use crate::plain::PlainSurface;
 use crate::runtime::Ui;
 use crate::state::{lock, CliState};
 use crate::surface::Surface;
 use async_trait::async_trait;
 use rcode_core::{
-    BoxFuture, CheckpointParticipation, ConfigValidationPayload, CoreError, CoreResult, Extension,
-    HookOutcome, InterruptSignalPayload, QuiescePhase, Scope, StateKey, HOOK_CONFIG_VALIDATE,
-    HOOK_SIGNAL_INTERRUPT,
+    BoxFuture, CheckpointParticipation, ConfigResolutionContext, ConfigValidationPayload,
+    CoreError, CoreResult, Extension, HookOutcome, InterruptSignalPayload, QuiescePhase, Scope,
+    StateKey, HOOK_CONFIG_VALIDATE, HOOK_SIGNAL_INTERRUPT,
 };
 use rcode_protocol::SessionController;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -65,6 +65,7 @@ pub struct FrontendCliExtension {
     state: Arc<Mutex<CliState>>,
     participant: Arc<HistoryCheckpointParticipant>,
     control: Arc<DrainControl>,
+    resolution: Arc<ConfigResolutionContext>,
     io: Mutex<Option<CliIo>>,
     events: Mutex<Option<EventStreams>>,
     initialized: AtomicBool,
@@ -74,11 +75,16 @@ impl FrontendCliExtension {
     /// Creates an extension that opens process stdin/stdout in `run` (`CLI-API-01`).
     pub fn new() -> Self {
         let state = Arc::new(Mutex::new(CliState::default()));
-        let participant = Arc::new(HistoryCheckpointParticipant::new(Arc::clone(&state)));
+        let resolution = Arc::new(ConfigResolutionContext::new(system_home()));
+        let participant = Arc::new(HistoryCheckpointParticipant::new(
+            Arc::clone(&state),
+            Arc::clone(&resolution),
+        ));
         Self {
             state,
             participant,
             control: Arc::new(DrainControl::new()),
+            resolution,
             io: Mutex::new(None),
             events: Mutex::new(None),
             initialized: AtomicBool::new(false),
@@ -92,6 +98,19 @@ impl FrontendCliExtension {
     pub fn with_io(io: CliIo) -> Self {
         let extension = Self::new();
         *lock(&extension.io) = Some(io);
+        extension
+    }
+
+    /// Test-only constructor with an explicitly sampled home instead of the process
+    /// environment (`CTR-INV-07`).
+    #[cfg(test)]
+    pub(crate) fn with_home(home: Option<std::path::PathBuf>) -> Self {
+        let mut extension = Self::new();
+        extension.resolution = Arc::new(ConfigResolutionContext::new(home));
+        extension.participant = Arc::new(HistoryCheckpointParticipant::new(
+            Arc::clone(&extension.state),
+            Arc::clone(&extension.resolution),
+        ));
         extension
     }
 }
@@ -147,10 +166,14 @@ impl Extension for FrontendCliExtension {
             });
         }
 
-        let config = load_config(scope)?;
+        let config = load_config(scope, &self.resolution)?;
         lock(&self.state).config = config;
 
-        scope.hooks().register(&HOOK_CONFIG_VALIDATE, 0, validate_config_hook)?;
+        let resolution = Arc::clone(&self.resolution);
+        scope.hooks().register(&HOOK_CONFIG_VALIDATE, 0, move |_scope, payload| {
+            let resolution = Arc::clone(&resolution);
+            Box::pin(async move { validate_config(payload, &resolution) })
+        })?;
         scope.hooks().register(&HOOK_SIGNAL_INTERRUPT, 0, interrupt_hook)?;
         scope.set_local(&INTERRUPT_STATE, Arc::clone(&self.state));
         *lock(&self.events) = Some(EventStreams::subscribe(scope)?);
@@ -182,6 +205,7 @@ impl Extension for FrontendCliExtension {
             Arc::clone(&self.control),
             surface,
             events,
+            Arc::clone(&self.resolution),
         )
         .run()
         .await
@@ -206,16 +230,18 @@ impl Extension for FrontendCliExtension {
     }
 }
 
-fn load_config(scope: &Scope) -> CoreResult<CliConfig> {
-    let config = scope
-        .config()
-        .section::<CliConfig>(CONFIG_NAMESPACE)
-        .map_err(|_| {
-            CoreError::Config(format!("invalid '{CONFIG_NAMESPACE}' configuration section"))
-        })?
-        .unwrap_or_default();
-    config.validate().map_err(CoreError::Config)?;
-    Ok(config)
+fn load_config(
+    scope: &Scope,
+    resolution: &ConfigResolutionContext,
+) -> CoreResult<CliConfig> {
+    match read_section(
+        scope.config().raw_section(CONFIG_NAMESPACE),
+        resolution,
+    ) {
+        Ok(Some(config)) => Ok(config),
+        Ok(None) => Ok(CliConfig::default()),
+        Err(error) => Err(CoreError::Config(error.to_string())),
+    }
 }
 
 /// Surface selected for this run (`CLI-ACC-07`).
@@ -275,29 +301,19 @@ fn stdio_terminal_available() -> bool {
 }
 
 /// `config.validate` validator for the `"frontend_cli"` namespace (`CLI-API-02`).
-fn validate_config_hook<'a>(
-    _scope: &'a Scope,
-    payload: &'a mut ConfigValidationPayload,
-) -> BoxFuture<'a, CoreResult<HookOutcome>> {
-    Box::pin(async move {
-        match payload.candidate.section::<CliConfig>(CONFIG_NAMESPACE) {
-            Ok(None) => Ok(HookOutcome::Continue),
-            Ok(Some(config)) => match config.validate() {
-                Ok(()) => Ok(HookOutcome::Continue),
-                Err(reason) => {
-                    payload.rejection_reason = Some(reason);
-                    Ok(HookOutcome::ShortCircuit)
-                }
-            },
-            Err(_) => {
-                // Validation reasons flow into config.reload.failed and reload notices;
-                // never echo serde details, which can contain raw configuration values.
-                payload.rejection_reason =
-                    Some(format!("invalid '{CONFIG_NAMESPACE}' configuration section"));
-                Ok(HookOutcome::ShortCircuit)
-            }
+fn validate_config(
+    payload: &mut ConfigValidationPayload,
+    resolution: &ConfigResolutionContext,
+) -> CoreResult<HookOutcome> {
+    match read_section(payload.candidate.raw_section(CONFIG_NAMESPACE), resolution) {
+        Ok(_) => Ok(HookOutcome::Continue),
+        Err(error) => {
+            // Validation reasons flow into config.reload.failed and reload notices; resolver
+            // failures are value-free and serde details are never echoed.
+            payload.rejection_reason = Some(error.to_string());
+            Ok(HookOutcome::ShortCircuit)
         }
-    })
+    }
 }
 
 /// Cooperative two-tier `Ctrl+C` handler (`CORE-API-08`, `CLI-ACC-01`).
@@ -396,6 +412,38 @@ mod tests {
         assert_eq!(
             plan_surface(false, || true),
             SurfacePlan::PlainStdio
+        );
+    }
+
+    #[tokio::test]
+    async fn init_rejects_a_missing_home_for_the_history_sink() {
+        let mut document = rcode_core::ConfigDocument::new();
+        document.insert(
+            CONFIG_NAMESPACE.to_string(),
+            serde_json::json!({ "history_file": "~/state/cli-history" }),
+        );
+        let scope = Scope::new_root(document);
+        let extension = FrontendCliExtension::with_home(None);
+        let error = extension.init(&scope).await.expect_err("missing home rejects");
+        assert!(error.to_string().contains("missing_home"));
+        assert!(lock(&extension.state).history_path.is_none());
+    }
+
+    #[tokio::test]
+    async fn init_resolves_a_home_reference_into_the_runtime_config() {
+        let mut document = rcode_core::ConfigDocument::new();
+        document.insert(
+            CONFIG_NAMESPACE.to_string(),
+            serde_json::json!({ "history_file": "~/state/cli-history" }),
+        );
+        let scope = Scope::new_root(document);
+        let extension = FrontendCliExtension::with_home(Some(std::path::PathBuf::from(
+            "/home/user",
+        )));
+        extension.init(&scope).await.expect("home reference resolves");
+        assert_eq!(
+            lock(&extension.state).config.history_file,
+            Some(std::path::PathBuf::from("/home/user/state/cli-history"))
         );
     }
 }

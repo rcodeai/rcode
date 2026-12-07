@@ -59,12 +59,11 @@ impl MonotonicClock for TestClock {
 }
 
 fn document(config: &DaemonConfig) -> ConfigDocument {
-    let mut document = ConfigDocument::new();
-    document.insert(
-        CONFIG_NAMESPACE.to_string(),
-        serde_json::to_value(config).expect("serialize daemon config"),
-    );
-    document
+    raw_daemon_document(serde_json::to_value(config).expect("serialize daemon config"))
+}
+
+fn raw_daemon_document(section: Value) -> ConfigDocument {
+    ConfigDocument::from_iter([(CONFIG_NAMESPACE.to_string(), section)])
 }
 
 fn root_document(value: Value) -> ConfigDocument {
@@ -4952,4 +4951,188 @@ async fn dmn_acc_12_real_composition_drain_window_helper() {
     assert_eq!(root.config().version(), reload_version);
 
     println!("DMN_ACC_12_OK version={reload_version} revision=2 turn=completed generation=1");
+}
+
+// --- DMN-ACC-16 / DMN-API-02: typed config units and ExpandHome resolution ---
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unit_strings_and_expand_home_resolve_at_startup_without_mutating_raw_snapshot() {
+    let home = tempfile::tempdir().expect("unique tempdir");
+    let socket_path = home.path().join("daemon.sock");
+    let raw = json!({
+        "transport": { "type": "unix_socket", "path": "~/daemon.sock" },
+        "max_connections": 4,
+        "max_frame_bytes": "2KiB",
+        "max_requests_per_second": 20,
+        "max_request_burst": 40,
+        "schedules": [{
+            "id": "job",
+            "session_id": "scheduler-session",
+            "interval_secs": "2s",
+            "prompt": "prompt",
+            "enabled": true,
+        }],
+    });
+    let scope = Scope::new_root(raw_daemon_document(raw));
+    let extension = Arc::new(FrontendDaemonExtension::new());
+    extension.set_home_dir_for_test(Some(home.path().to_path_buf()));
+    extension.init(&scope).await.expect("init resolves typed config");
+
+    assert_eq!(
+        extension.bound_endpoint(),
+        Some(BoundEndpoint::Unix(socket_path.clone()))
+    );
+    assert!(socket_path.exists(), "resolved socket path must be bound");
+
+    let config = extension.active_config_for_test();
+    assert_eq!(config.max_frame_bytes, 2 * 1024);
+    assert_eq!(config.schedules[0].interval_secs, 2);
+
+    let raw_section = scope
+        .config()
+        .raw_section(CONFIG_NAMESPACE)
+        .expect("raw daemon section")
+        .clone();
+    assert_eq!(raw_section["max_frame_bytes"], json!("2KiB"));
+    assert_eq!(raw_section["schedules"][0]["interval_secs"], json!("2s"));
+    assert_eq!(
+        raw_section["transport"]["path"],
+        json!("~/daemon.sock")
+    );
+
+    extension.shutdown(&scope).await.expect("shutdown daemon");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn missing_home_rejects_unix_path_expansion_value_free() {
+    let raw = json!({
+        "transport": { "type": "unix_socket", "path": "~/daemon.sock" },
+        "max_connections": 4,
+        "max_frame_bytes": 1024,
+        "max_requests_per_second": 20,
+        "max_request_burst": 40,
+        "schedules": [],
+    });
+    let scope = Scope::new_root(raw_daemon_document(raw));
+    let extension = Arc::new(FrontendDaemonExtension::new());
+    extension.set_home_dir_for_test(None);
+    let error = extension
+        .init(&scope)
+        .await
+        .expect_err("a home expansion without home must fail");
+    match error {
+        CoreError::Config(reason) => {
+            assert!(reason.contains("transport.path"));
+            assert!(reason.contains("missing_home"));
+            assert!(!reason.contains("~/daemon.sock"));
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+    assert_eq!(extension.bound_endpoint(), None);
+}
+
+#[tokio::test]
+async fn invalid_byte_size_reload_is_rejected_without_changing_the_active_snapshot() {
+    let config = DaemonConfig {
+        transport: DaemonTransport::TcpLoopback { port: 0 },
+        max_connections: 4,
+        max_frame_bytes: 8 * 1024,
+        schedules: Vec::new(),
+        ..DaemonConfig::default()
+    };
+    let scope = Scope::new_root(document(&config));
+    let extension = Arc::new(FrontendDaemonExtension::new());
+    extension.init(&scope).await.expect("init daemon");
+    scope
+        .config_store()
+        .freeze_startup()
+        .expect("freeze config store");
+
+    let mut invalid = serde_json::to_value(config).expect("serialize daemon config");
+    invalid["max_frame_bytes"] = json!("1.5KB");
+    let error = scope
+        .config_store()
+        .propose_reload(&scope, raw_daemon_document(invalid))
+        .await
+        .expect_err("invalid units must be rejected");
+    match error {
+        CoreError::ConfigReloadRejected { reason } => {
+            assert!(reason.contains("max_frame_bytes"));
+            assert!(reason.contains("invalid_syntax"));
+            assert!(!reason.contains("1.5KB"));
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+    assert_eq!(scope.config().version(), 1);
+
+    extension.shutdown(&scope).await.expect("shutdown daemon");
+}
+
+#[test]
+fn interval_duration_units_must_convert_exactly_to_whole_seconds() {
+    let raw = json!({
+        "transport": { "type": "tcp_loopback", "port": 0 },
+        "max_frame_bytes": 1024,
+        "max_connections": 4,
+        "max_requests_per_second": 20,
+        "max_request_burst": 40,
+        "schedules": [{
+            "id": "job",
+            "session_id": "scheduler-session",
+            "interval_secs": "500ms",
+            "prompt": "prompt",
+            "enabled": true,
+        }],
+    });
+    let error = crate::resolve_config(&raw, &rcode_core::ConfigResolutionContext::new(None))
+        .expect_err("sub-second intervals are not exactly representable in seconds");
+    let reason = error.to_string();
+    assert!(reason.contains("interval_secs"));
+    assert!(reason.contains("inexact_conversion"));
+}
+
+#[cfg(unix)]
+#[test]
+fn transport_comparator_stays_lexical_and_ignores_hot_unit_string_fields() {
+    let path = transport_path();
+    let raw_home = json!({
+        "transport": { "type": "unix_socket", "path": "~/daemon.sock" },
+        "max_frame_bytes": 1024,
+        "max_connections": 4,
+        "max_requests_per_second": 20,
+        "max_request_burst": 40,
+        "schedules": [],
+    });
+    let raw_home_units = json!({
+        "transport": { "type": "unix_socket", "path": "~/daemon.sock" },
+        "max_frame_bytes": "1.5KB",
+        "max_connections": 8,
+        "max_requests_per_second": 30,
+        "max_request_burst": 60,
+        "schedules": [],
+    });
+    let mut absolute_spelling = raw_home.clone();
+    absolute_spelling["transport"]["path"] = json!("/home/example/daemon.sock");
+    let raw_home = raw_daemon_document(raw_home);
+    assert!(
+        crate::transport_comparator(
+            &raw_home,
+            &raw_daemon_document(raw_home_units),
+            &path,
+        )
+        .expect("hot unit-string changes must not break transport comparison"),
+        "raw spelling is equal and hot fields must be ignored"
+    );
+
+    assert!(
+        !crate::transport_comparator(
+            &raw_home,
+            &raw_daemon_document(absolute_spelling),
+            &path,
+        )
+        .expect("raw path spellings compare lexically"),
+        "the comparator must not expand a leading home reference"
+    );
 }

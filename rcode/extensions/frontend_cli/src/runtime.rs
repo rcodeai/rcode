@@ -6,14 +6,15 @@
 use crate::bus::{BusEvent, EventStreams};
 use crate::checkpoint::DrainControl;
 use crate::commands::{parse, Command, HELP_TEXT};
-use crate::config::{CliConfig, CONFIG_NAMESPACE};
+use crate::config::{read_section, CliConfig, CONFIG_NAMESPACE};
 use crate::history::History;
 use crate::state::{lock, new_turn_id, session_label, CliState};
 use crate::surface::{InputEvent, OutputKind, Surface, UiView};
 use crate::FRONTEND_SOURCE;
 use rcode_core::{
-    ConfigReloadOutcome, ConfigReloadStatus, ConfigReloader, ConfigSnapshot, CoreError,
-    CoreResult, HookOutcome, InterruptSignalPayload, Scope, HOOK_SIGNAL_INTERRUPT,
+    ConfigReloadOutcome, ConfigReloadStatus, ConfigReloader, ConfigResolutionContext,
+    ConfigSnapshot, CoreError, CoreResult, HookOutcome, InterruptSignalPayload, Scope,
+    HOOK_SIGNAL_INTERRUPT,
 };
 use rcode_protocol::hooks;
 #[cfg(feature = "tui")]
@@ -68,6 +69,7 @@ pub(crate) struct Ui {
     scope: Scope,
     state: Arc<Mutex<CliState>>,
     control: Arc<DrainControl>,
+    resolution: Arc<ConfigResolutionContext>,
     surface: Box<dyn Surface>,
     events: EventStreams,
     config_rx: watch::Receiver<Arc<ConfigSnapshot>>,
@@ -98,6 +100,7 @@ impl Ui {
         control: Arc<DrainControl>,
         surface: Box<dyn Surface>,
         events: EventStreams,
+        resolution: Arc<ConfigResolutionContext>,
     ) -> Self {
         let config_rx = scope.config_store().subscribe();
         let config_snapshot = scope.config();
@@ -110,6 +113,7 @@ impl Ui {
             scope,
             state,
             control,
+            resolution,
             surface,
             events,
             config_rx,
@@ -284,11 +288,15 @@ impl Ui {
         let snapshot = self.scope.config();
         #[cfg(feature = "tui")]
         let previous_version = self.config_version;
-        let config = match snapshot.section::<CliConfig>(CONFIG_NAMESPACE) {
+        let config = match read_section(
+            snapshot.raw_section(CONFIG_NAMESPACE),
+            &self.resolution,
+        ) {
             Ok(Some(config)) => config,
             Ok(None) => CliConfig::default(),
-            Err(_) => {
+            Err(error) => {
                 tracing::warn!(
+                    %error,
                     "invalid 'frontend_cli' configuration; keeping previous values"
                 );
                 return Ok(());
@@ -1936,6 +1944,7 @@ mod checkpoint_tests {
             Arc::clone(&control),
             Box::new(SilentSurface),
             events,
+            Arc::new(ConfigResolutionContext::new(None)),
         );
         let submission =
             tokio::spawn(async move { ui.submit_prompt("hello".to_string()).await });
@@ -2204,6 +2213,7 @@ mod transcript_isolation_tests {
             Arc::new(DrainControl::new()),
             Box::new(IsolatingSurface { log: Arc::clone(&log) }),
             events,
+            Arc::new(ConfigResolutionContext::new(None)),
         );
         let wrote = ui
             .handle_event(BusEvent::StatusBarUpdated)
@@ -2403,6 +2413,7 @@ mod thinking_tests {
             Arc::new(DrainControl::new()),
             Box::new(ThinkingSurface { log, tui }),
             events,
+            Arc::new(ConfigResolutionContext::new(None)),
         )
     }
 

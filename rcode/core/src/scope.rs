@@ -1,7 +1,6 @@
 //! Hierarchical `Scope` tree: typed services, local/inherited state, and cancellation.
 //!
 //! Spec: CORE-API-03, CORE-INV-03, CORE-INV-04, CTR-INV-01, CTR-INV-03
-
 use crate::config::{ConfigDocument, ConfigSnapshot, ConfigStore};
 use crate::error::{CoreError, CoreResult};
 use crate::events::EventBus;
@@ -14,27 +13,20 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio_util::sync::CancellationToken;
-
 static NEXT_SCOPE_ID: AtomicU64 = AtomicU64::new(1);
-
 /// Stable identifier of one node in a `Scope` tree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct ScopeId(u64);
-
 impl ScopeId {
     pub fn raw(self) -> u64 { self.0 }
 }
-
 fn next_scope_id() -> ScopeId { ScopeId(NEXT_SCOPE_ID.fetch_add(1, Ordering::Relaxed)) }
-
 fn state_type_mismatch<T>(name: &'static str) -> CoreError {
     CoreError::StateTypeMismatch { key: name.to_string(), expected: type_name::<T>() }
 }
-
 struct StateEntry {
     value: Box<dyn Any + Send + Sync>,
 }
-
 /// One immutable tree node; children keep their ancestors alive for inherited lookups.
 struct ScopeNode {
     id: ScopeId,
@@ -49,13 +41,11 @@ struct ScopeNode {
     token: CancellationToken,
     shutdown: CancellationToken,
 }
-
 /// Cheap-to-clone execution handle into a hierarchical microkernel scope (`CORE-API-03`).
 #[derive(Clone)]
 pub struct Scope {
     node: Arc<ScopeNode>,
 }
-
 impl Scope {
     /// Standalone root scope with fresh primitives, usable without an `Engine` (`CTR-INV-07`).
     /// Its `ConfigStore` starts startup-open; standalone users must call
@@ -73,7 +63,6 @@ impl Scope {
             }),
         }
     }
-
     fn fork_inner(&self, pinned_config: Option<Arc<ConfigSnapshot>>) -> Self {
         let parent = Arc::clone(&self.node);
         let id = next_scope_id();
@@ -90,55 +79,41 @@ impl Scope {
             }),
         }
     }
-
     /// Forks a child with an independent local state map and a derived child token.
     pub fn fork(&self) -> Scope { self.fork_inner(None) }
-
     /// Forks a child that pins the current configuration snapshot (`CTR-INV-04`).
     pub fn fork_pinned(&self) -> Scope { self.fork_inner(Some(self.config())) }
-
     pub fn id(&self) -> ScopeId { self.node.id }
     pub fn parent_id(&self) -> Option<ScopeId> { self.node.parent.as_ref().map(|parent| parent.id) }
-
     /// Root-to-self identifier chain, used by `ScopeFilter::Subtree` routing.
     pub fn lineage(&self) -> Arc<[ScopeId]> { Arc::clone(&self.node.lineage) }
-
     pub fn event_bus(&self) -> &EventBus { &self.node.event_bus }
     pub fn hooks(&self) -> &HookRegistry { &self.node.hooks }
     pub fn config_store(&self) -> &ConfigStore { &self.node.config_store }
-
     /// Pinned snapshot if this scope or an ancestor pinned one, else the latest active snapshot.
     pub fn config(&self) -> Arc<ConfigSnapshot> {
         self.ancestors()
             .find_map(|node| node.pinned_config.as_ref().map(Arc::clone))
             .unwrap_or_else(|| self.node.config_store.current())
     }
-
     /// Hierarchical cancellation token (`CTR-INV-01`).
     pub fn cancellation(&self) -> &CancellationToken { &self.node.token }
-
     /// Cancels only this scope and its descendants (`CORE-INV-04`).
     pub fn cancel(&self) { self.node.token.cancel(); }
-
     /// Root-owned graceful shutdown-intent token (`CTR-INV-01`); shared unchanged by descendants.
     pub fn shutdown_signal(&self) -> &CancellationToken { &self.node.shutdown }
-
     /// Requests graceful shutdown of the entire root scope: cancels only the shutdown-intent
     /// token and never aborts in-flight work (`CORE-API-03`).
     pub fn request_shutdown(&self) { self.root_node().shutdown.cancel(); }
-
     /// Forces non-graceful termination: cancels the root work token immediately and skips
     /// checkpoint preparation (`CORE-API-03`).
     pub fn request_forced_shutdown(&self) { self.root_node().token.cancel(); }
-
     fn ancestors(&self) -> impl Iterator<Item = &ScopeNode> {
         std::iter::successors(Some(&*self.node), |node| node.parent.as_deref())
     }
-
     fn root_node(&self) -> &ScopeNode {
         self.ancestors().last().expect("scope tree always has a root")
     }
-
     /// Registers a typed read-only capability; `T` may be `?Sized`, so `dyn Trait` works too.
     ///
     /// Slots are keyed by `TypeId::of::<Arc<T>>()`; children shadow ancestors (`CTR-API-01`).
@@ -154,7 +129,6 @@ impl Scope {
         services.insert(key, Box::new(service));
         Ok(())
     }
-
     fn find_service<T: ?Sized + Send + Sync + 'static>(&self) -> Option<Arc<T>> {
         let key = TypeId::of::<Arc<T>>();
         self.ancestors().find_map(|node| {
@@ -162,7 +136,6 @@ impl Scope {
             services.get(&key).and_then(|service| service.downcast_ref::<Arc<T>>()).cloned()
         })
     }
-
     /// Returns an inherited service or lazily initializes and registers it on this scope.
     pub fn get_or_init_service<T, F>(&self, init: F) -> Arc<T>
     where
@@ -184,27 +157,22 @@ impl Scope {
             }
         }
     }
-
     pub fn service<T: ?Sized + Send + Sync + 'static>(&self) -> Option<Arc<T>> {
         self.find_service::<T>()
     }
-
     pub fn require_service<T: ?Sized + Send + Sync + 'static>(&self) -> CoreResult<Arc<T>> {
         self.find_service::<T>().ok_or_else(|| CoreError::ServiceMissing(type_name::<T>()))
     }
-
     pub fn set_local<T: Send + Sync + 'static>(&self, key: &StateKey<T>, value: T) {
         lock_or_recover(&self.node.state)
             .insert(key.name(), StateEntry { value: Box::new(value) });
     }
-
     pub fn get_local<T: Clone + Send + Sync + 'static>(
         &self,
         key: &StateKey<T>,
     ) -> CoreResult<Option<T>> {
         read_state::<T>(&self.node, key.name())
     }
-
     pub fn get_inherited<T: Clone + Send + Sync + 'static>(
         &self,
         key: &StateKey<T>,
@@ -216,7 +184,6 @@ impl Scope {
         }
         Ok(None)
     }
-
     /// Atomically updates a local state slot in place, avoiding read-clone-write races.
     pub fn update_local<T, F, R>(&self, key: &StateKey<T>, update: F) -> CoreResult<Option<R>>
     where
@@ -234,7 +201,6 @@ impl Scope {
             .map(|value| Some(update(value)))
             .ok_or_else(|| state_type_mismatch::<T>(key.name()))
     }
-
     pub fn remove_local<T: Send + Sync + 'static>(
         &self,
         key: &StateKey<T>,
@@ -251,7 +217,6 @@ impl Scope {
         }
     }
 }
-
 fn read_state<T: Clone + Send + Sync + 'static>(
     node: &ScopeNode,
     name: &'static str,

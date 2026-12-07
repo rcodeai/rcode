@@ -34,7 +34,8 @@ pub use openai::OpenAiCompatProvider;
 pub use responses::{ResponsesDialect, ResponsesProvider};
 
 use config::{
-    default_api_key_env, default_base_url, kind_enabled, load_config, validate_config,
+    default_api_key_env, default_base_url, kind_enabled, load_config, resolve_section,
+    validate_config,
 };
 use rcode_core::{
     BoxFuture, CheckpointParticipation, ConfigValidationPayload, CoreError, CoreResult, Extension,
@@ -315,12 +316,8 @@ fn validate_hook<'a>(
     payload: &'a mut ConfigValidationPayload,
 ) -> BoxFuture<'a, CoreResult<HookOutcome>> {
     Box::pin(async move {
-        let validation = payload
-            .candidate
-            .section::<LlmProvidersConfig>(CONFIG_NAMESPACE);
-        match validation {
-            Ok(None) => Ok(HookOutcome::Continue),
-            Ok(Some(config)) => match validate_config(&config) {
+        match resolve_section(&payload.candidate) {
+            Ok(config) => match validate_config(&config) {
                 Ok(()) => Ok(HookOutcome::Continue),
                 Err(reason) => {
                     payload.rejection_reason =

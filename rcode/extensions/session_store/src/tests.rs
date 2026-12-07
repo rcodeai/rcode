@@ -16,9 +16,9 @@ use crate::jsonl::{JsonlSessionStore, ListingGate, TransactionGate};
 use crate::locks::shared_session_gate;
 use crate::runtime::{HotSettings, StoreRuntime};
 use rcode_core::{
-    ConfigDocument, ConfigPath, ConfigReloadStatus, CoreError, CoreResult, EventEnvelope,
-    EventReceiver, Extension, Scope, ScopeFilter, TOPIC_CONFIG_RELOADED,
-    TOPIC_CONFIG_RESTART_REQUIRED,
+    ConfigDocument, ConfigPath, ConfigReloadStatus, ConfigResolutionContext, CoreError,
+    CoreResult, EventEnvelope, EventReceiver, Extension, Scope, ScopeFilter,
+    TOPIC_CONFIG_RELOADED, TOPIC_CONFIG_RESTART_REQUIRED,
 };
 use rcode_protocol::{
     AgentId, DialogMessage, NativeContinuationDialect, ProviderContinuation, Role, SessionId,
@@ -636,6 +636,61 @@ async fn jsonl_missing_home_is_config_error() {
     let scope = Scope::new_root(document(&jsonl_config(temp.path())));
     let extension = SessionStoreExtension::with_home_reader(missing_home_reader());
     extension.init(&scope).await.expect("explicit data_dir does not require home");
+    assert!(scope.service::<dyn SessionStore>().is_some());
+}
+
+#[tokio::test]
+async fn explicit_tilde_data_dir_expands_with_the_injected_home() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let home = temp.path().join("home");
+    let mut config = home_jsonl_config(None);
+    config.data_dir = Some(PathBuf::from("~/.rcode/custom"));
+    let harness = setup_with_home(config, home_reader(home.as_path())).await;
+
+    let session = SessionId::new("tilde-explicit");
+    let agent = AgentId::new("main");
+    harness
+        .store
+        .create_session(rich_meta(&session, 1))
+        .await
+        .expect("create in expanded explicit data_dir");
+    harness
+        .store
+        .append_message(&session, &agent, DialogMessage::user("hi", 2))
+        .await
+        .expect("append in expanded explicit data_dir");
+    let expected = home
+        .join(".rcode")
+        .join("custom")
+        .join("sessions")
+        .join(session.0.as_str())
+        .join("meta.json");
+    assert!(
+        tokio::fs::metadata(&expected).await.is_ok(),
+        "explicit tilde data_dir was not expanded"
+    );
+}
+
+#[tokio::test]
+async fn explicit_tilde_data_dir_requires_home_but_memory_ignores_it() {
+    let mut config = home_jsonl_config(None);
+    config.data_dir = Some(PathBuf::from("~/store"));
+    let scope = Scope::new_root(document(&config));
+    let extension = SessionStoreExtension::with_home_reader(missing_home_reader());
+    let error = extension
+        .init(&scope)
+        .await
+        .expect_err("explicit tilde data_dir requires home for jsonl");
+    assert!(matches!(error, CoreError::Config(_)));
+    assert!(scope.service::<dyn SessionStore>().is_none());
+
+    let mut memory = memory_config();
+    memory.data_dir = Some(PathBuf::from("~/ignored"));
+    let scope = Scope::new_root(document(&memory));
+    SessionStoreExtension::with_home_reader(missing_home_reader())
+        .init(&scope)
+        .await
+        .expect("memory keeps ignoring data_dir without home");
     assert!(scope.service::<dyn SessionStore>().is_some());
 }
 
@@ -2825,8 +2880,10 @@ async fn jsonl_root_agent_id_round_trips_verbatim() {
 /// without either a global environment change or a second cooperating process.
 async fn direct_jsonl_store(data_dir: &Path) -> JsonlSessionStore {
     let config = jsonl_config(data_dir);
+    let home = missing_home_reader();
+    let context = Arc::new(ConfigResolutionContext::new(home()));
     let runtime = Arc::new(
-        StoreRuntime::new(&config, &missing_home_reader()).expect("jsonl store runtime"),
+        StoreRuntime::new(&config, &home, context).expect("jsonl store runtime"),
     );
     JsonlSessionStore::open(runtime).await.expect("open direct jsonl store")
 }

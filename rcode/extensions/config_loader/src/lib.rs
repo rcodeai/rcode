@@ -20,10 +20,11 @@ mod tests;
 
 use async_trait::async_trait;
 use rcode_core::{
-    BoxFuture, CheckpointParticipation, ConfigDocument, ConfigPath, ConfigReloadFailedEvent,
-    ConfigReloadOutcome, ConfigReloader, ConfigValidationPayload, CoreError, CoreResult, Extension,
-    ConfigReloadStatus,
-    HookOutcome, QuiescePhase, Scope, HOOK_CONFIG_VALIDATE, TOPIC_CONFIG_RELOAD_FAILED,
+    CheckpointParticipation, ConfigDocument, ConfigPath, ConfigReloadFailedEvent,
+    ConfigReloadOutcome, ConfigReloader, ConfigResolutionContext, ConfigValidationPayload,
+    CoreError, CoreResult, Extension, ConfigReloadStatus,
+    HookOutcome, PathExpansion, PathResolver, QuiescePhase, Scope, HOOK_CONFIG_VALIDATE,
+    TOPIC_CONFIG_RELOAD_FAILED,
 };
 use rcode_protocol::{
     CommandArgKind, CommandContext, CommandOutput, CommandRegistry, CommandSpec, SessionId,
@@ -76,6 +77,18 @@ const MIN_DEBOUNCE_MS: u64 = 20;
 const EVENT_SOURCE: &str = NAMESPACE;
 /// Stable comparator ID for `config_loader.path` restart equivalence (`CFG-API-05`).
 const PATH_COMPARATOR_ID: &str = "config_loader.path";
+/// Static selector-path conversion shared by startup, reload, and validation (`CFG-API-02`).
+const CONFIG_PATH_RESOLVER: PathResolver = PathResolver::new(PathExpansion::ExpandHome);
+
+/// Raw selector spelling plus its statically resolved reader/watcher path.
+///
+/// The raw value remains the only one written into snapshots and compared for restart
+/// equivalence; `resolved` never replaces raw documents (`CFG-API-05`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SelectedPath {
+    pub(crate) raw: PathBuf,
+    pub(crate) resolved: PathBuf,
+}
 
 /// `"config_loader"` namespace settings (`CFG-API-02`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -204,6 +217,8 @@ struct LoaderState {
     /// Root scope captured during `init` so the registered `ConfigReloader` service can
     /// run the same two-phase transaction as watcher/SIGHUP reloads (`CFG-API-03`).
     scope: Option<Scope>,
+    /// Immutable home facts sampled once during `init` and shared with validation/reloads.
+    resolution_context: Option<Arc<ConfigResolutionContext>>,
     /// Resolved active file; fixed for the process lifetime of the extension.
     path: Option<PathBuf>,
     /// Preset initial document captured before the first merge; reapplied on every reload.
@@ -279,6 +294,7 @@ impl LoaderCore {
             command_runner: Arc::new(ShellCommandRunner),
             state: Mutex::new(LoaderState {
                 scope: None,
+                resolution_context: None,
                 path: None,
                 preset_overrides: ConfigDocument::new(),
                 preset_defaults: ConfigDocument::new(),
@@ -321,6 +337,13 @@ impl LoaderCore {
         core.command_runner = command_runner;
         core.test_signals = Mutex::new(signals);
         core
+    }
+
+    /// Returns the immutable home facts sampled during `initialize`.
+    fn resolution_context(&self) -> CoreResult<Arc<ConfigResolutionContext>> {
+        lock(&self.state).resolution_context.clone().ok_or_else(|| {
+            CoreError::Config(format!("'{NAMESPACE}' has not been initialized"))
+        })
     }
 
     /// Admits one watcher/SIGHUP/debounce reload transaction unless `StopIngress` has sealed
@@ -415,31 +438,47 @@ impl LoaderCore {
             .service::<PresetDefaults>()
             .map(|service| service.document().clone())
             .unwrap_or_default();
-        let selected_path = self
-            .resolve_path_selectors(&preset_overrides, &preset_defaults, true)
-            .await?;
+        let context = Arc::new(ConfigResolutionContext::new(environment_home(
+            self.environment.as_ref(),
+        )));
+        let selected_path = resolve_path_selectors(
+            self.environment.as_ref(),
+            &context,
+            &preset_overrides,
+            &preset_defaults,
+            self.default_file(),
+            true,
+        )
+        .await?;
 
         {
             let mut state = lock(&self.state);
             state.scope = Some(scope.clone());
-            state.path = selected_path.clone();
+            state.resolution_context = Some(Arc::clone(&context));
+            state.path = selected_path.as_ref().map(|selected| selected.resolved.clone());
             state.preset_overrides = preset_overrides;
             state.preset_defaults = preset_defaults;
             state.settings = ConfigLoaderConfig::default();
         }
 
-        let merged = self
-            .build_candidate(selected_path.as_deref(), selected_path.as_deref())
-            .await?;
-        let effective_settings = merge::loader_config_from(&merged)?;
+        let active_path = selected_path.as_ref().map(|selected| selected.resolved.as_path());
+        let desired_raw = selected_path.as_ref().map(|selected| selected.raw.as_path());
+        let merged = self.build_candidate(active_path, desired_raw).await?;
+        let effective_settings = merge::loader_config_from(&merged, &context)?;
         {
             lock(&self.state).settings = effective_settings;
         }
 
         scope.config_store().replace_initial(merged)?;
+        let hook_context = Arc::clone(&context);
         scope
             .hooks()
-            .register(&HOOK_CONFIG_VALIDATE, 0, validate_loader_config)?;
+            .register(&HOOK_CONFIG_VALIDATE, 0, move |_scope, payload| {
+                let context = Arc::clone(&hook_context);
+                Box::pin(async move {
+                    Ok::<HookOutcome, CoreError>(validate_loader_config(&context, payload))
+                })
+            })?;
         let restart_path = ConfigPath::new([NAMESPACE, "path"])?;
         scope
             .config_store()
@@ -449,23 +488,6 @@ impl LoaderCore {
                 compare_path_setting,
             )?;
         Ok(())
-    }
-
-    /// Resolves the desired external selector path without reading any TOML.
-    async fn resolve_path_selectors(
-        &self,
-        preset_overrides: &ConfigDocument,
-        preset_defaults: &ConfigDocument,
-        create_default_if_missing: bool,
-    ) -> CoreResult<Option<PathBuf>> {
-        resolve_path_selectors(
-            self.environment.as_ref(),
-            preset_overrides,
-            preset_defaults,
-            self.default_file(),
-            create_default_if_missing,
-        )
-        .await
     }
 
     /// Rebuilds the full layered candidate from the active file + preset layers + environment,
@@ -541,6 +563,7 @@ impl LoaderCore {
     /// Resolves desired selectors, reads only the active file, and commits through the core
     /// two-phase transaction (`CFG-API-03`, `CFG-API-05`).
     async fn reload_and_report(&self, scope: &Scope) -> CoreResult<ConfigReloadOutcome> {
+        let context = self.resolution_context()?;
         let (active_path, preset_overrides, preset_defaults) = {
             let state = lock(&self.state);
             (
@@ -552,6 +575,7 @@ impl LoaderCore {
 
         let desired_path = match resolve_path_selectors(
             self.environment.as_ref(),
+            &context,
             &preset_overrides,
             &preset_defaults,
             self.default_file(),
@@ -568,8 +592,9 @@ impl LoaderCore {
             }
         };
 
+        let desired_raw = desired_path.as_ref().map(|selected| selected.raw.as_path());
         let candidate = match self
-            .build_candidate(active_path.as_deref(), desired_path.as_deref())
+            .build_candidate(active_path.as_deref(), desired_raw)
             .await
         {
             Ok(candidate) => candidate,
@@ -583,7 +608,9 @@ impl LoaderCore {
 
         match scope.config_store().propose_reload(scope, candidate).await {
             Ok(outcome) => {
-                if let Ok(settings) = merge::loader_config_from(scope.config().document()) {
+                if let Ok(settings) =
+                    merge::loader_config_from(scope.config().document(), &context)
+                {
                     lock(&self.state).settings = settings;
                 }
                 tracing::debug!(
@@ -687,11 +714,12 @@ impl LoaderCore {
     /// and cancellation loop (`CFG-API-04`, `CFG-API-05`). Reload errors never terminate the
     /// watcher (`CFG-EXC-03`).
     async fn run_loop(&self, scope: Scope) -> CoreResult<()> {
+        let context = self.resolution_context()?;
         let (target, mut settings) = {
             let state = lock(&self.state);
             (state.path.clone(), state.settings.clone())
         };
-        if let Ok(current) = merge::loader_config_from(scope.config().document()) {
+        if let Ok(current) = merge::loader_config_from(scope.config().document(), &context) {
             settings = current;
         }
 
@@ -738,7 +766,9 @@ impl LoaderCore {
                     if changed.is_err() {
                         break;
                     }
-                    if let Ok(settings) = merge::loader_config_from(scope.config().document()) {
+                    if let Ok(settings) =
+                        merge::loader_config_from(scope.config().document(), &context)
+                    {
                         debounce = Duration::from_millis(
                             settings.debounce_ms.max(MIN_DEBOUNCE_MS)
                         );
@@ -996,35 +1026,28 @@ pub fn create_extension() -> CoreResult<Arc<dyn Extension>> {
 /// startup or reload default (`CFG-API-02`).
 async fn resolve_path_selectors(
     environment: &dyn Environment,
+    context: &ConfigResolutionContext,
     preset_overrides: &ConfigDocument,
     preset_defaults: &ConfigDocument,
     default_file: Option<&Path>,
     create_default_if_missing: bool,
-) -> CoreResult<Option<PathBuf>> {
-    if let Some(path) = non_empty_environment_path(environment, CONFIG_PATH_ENV) {
+) -> CoreResult<Option<SelectedPath>> {
+    if let Some(path) = selected_environment_path(environment, context, CONFIG_PATH_ENV)? {
         return Ok(Some(path));
     }
-    if let Some(path) = non_empty_environment_path(environment, BOOTSTRAP_PATH_ENV) {
+    if let Some(path) = selected_environment_path(environment, context, BOOTSTRAP_PATH_ENV)? {
         return Ok(Some(path));
     }
-    if let Some(path) = non_empty_path(merge::configured_path_from(preset_overrides)?) {
+    if let Some(path) = non_empty_path(merge::configured_path_from(preset_overrides, context)?) {
         return Ok(Some(path));
     }
-    if let Some(path) = non_empty_path(merge::configured_path_from(preset_defaults)?) {
+    if let Some(path) = non_empty_path(merge::configured_path_from(preset_defaults, context)?) {
         return Ok(Some(path));
     }
 
-    let default_path = default_file.map(Path::to_path_buf).or_else(|| {
-        environment
-            .get(HOME_ENV)
-            .filter(|home| !home.is_empty())
-            .map(|home| {
-                PathBuf::from(home)
-                    .join(DEFAULT_CONFIG_DIR)
-                    .join(DEFAULT_CONFIG_SUBDIR)
-                    .join(DEFAULT_CONFIG_FILE)
-            })
-    });
+    let default_path = default_file
+        .map(Path::to_path_buf)
+        .or_else(|| context.home_dir().map(default_config_path));
     let Some(default_path) = default_path else {
         if create_default_if_missing {
             tracing::warn!("default configuration file unavailable: HOME (Unix) or USERPROFILE (Windows) is not set; continuing without a configuration file");
@@ -1033,10 +1056,12 @@ async fn resolve_path_selectors(
     };
 
     if create_default_if_missing {
-        Ok(ensure_default_config_file(&default_path).await)
+        Ok(ensure_default_config_file(&default_path)
+            .await
+            .map(selected_default_path))
     } else {
         match tokio::fs::try_exists(&default_path).await {
-            Ok(true) => Ok(Some(default_path)),
+            Ok(true) => Ok(Some(selected_default_path(default_path))),
             Ok(false) => Ok(None),
             Err(error) => {
                 tracing::debug!(
@@ -1048,6 +1073,25 @@ async fn resolve_path_selectors(
             }
         }
     }
+}
+
+fn default_config_path(home: &Path) -> PathBuf {
+    home.join(DEFAULT_CONFIG_DIR)
+        .join(DEFAULT_CONFIG_SUBDIR)
+        .join(DEFAULT_CONFIG_FILE)
+}
+
+/// The built-in default is already home-joined, so its raw and resolved spellings coincide.
+fn selected_default_path(path: PathBuf) -> SelectedPath {
+    SelectedPath { resolved: path.clone(), raw: path }
+}
+
+/// Samples the injectable home lookup once for the immutable resolution context.
+fn environment_home(environment: &dyn Environment) -> Option<PathBuf> {
+    environment
+        .get(HOME_ENV)
+        .filter(|home| !home.is_empty())
+        .map(PathBuf::from)
 }
 
 /// Creates a missing startup default without racing or overwriting another process (`CFG-ACC-10`).
@@ -1123,15 +1167,21 @@ async fn ensure_default_config_file(path: &Path) -> Option<PathBuf> {
     }
 }
 
-fn non_empty_environment_path(environment: &dyn Environment, key: &str) -> Option<PathBuf> {
-    environment
-        .get(key)
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
+fn selected_environment_path(
+    environment: &dyn Environment,
+    context: &ConfigResolutionContext,
+    key: &str,
+) -> CoreResult<Option<SelectedPath>> {
+    let Some(raw) = environment.get(key).filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    let value = serde_json::Value::String(raw.clone());
+    let resolved = CONFIG_PATH_RESOLVER.resolve(&value, "config_loader.path", context)?;
+    Ok(Some(SelectedPath { raw: PathBuf::from(raw), resolved }))
 }
 
-fn non_empty_path(path: Option<PathBuf>) -> Option<PathBuf> {
-    path.filter(|path| !path.as_os_str().is_empty())
+fn non_empty_path(path: Option<SelectedPath>) -> Option<SelectedPath> {
+    path.filter(|path| !path.raw.as_os_str().is_empty())
 }
 
 async fn resolve_command_values(
@@ -1284,27 +1334,27 @@ fn normalized_path<'a>(
 ///
 /// Side-effect-free and value-free: it neither reads files nor mutates loader state, and its
 /// rejection reasons never echo configuration values.
-fn validate_loader_config<'a>(
-    _scope: &'a Scope,
-    payload: &'a mut ConfigValidationPayload,
-) -> BoxFuture<'a, CoreResult<HookOutcome>> {
-    Box::pin(async move {
-        let outcome = match merge::loader_config_from(payload.candidate.document()) {
-            Err(_) => Err(format!("invalid '{NAMESPACE}' configuration")),
-            Ok(config) if config.debounce_ms < MIN_DEBOUNCE_MS => Err(format!(
-                "'{NAMESPACE}.debounce_ms' must be at least {MIN_DEBOUNCE_MS}ms"
-            )),
-            Ok(_) => Ok(HookOutcome::Continue),
-        };
+fn validate_loader_config(
+    context: &ConfigResolutionContext,
+    payload: &mut ConfigValidationPayload,
+) -> HookOutcome {
+    let outcome = match merge::loader_config_from(payload.candidate.document(), context) {
+        Err(error) => Err(format!(
+            "invalid '{NAMESPACE}' configuration: {error}"
+        )),
+        Ok(config) if config.debounce_ms < MIN_DEBOUNCE_MS => Err(format!(
+            "'{NAMESPACE}.debounce_ms' must be at least {MIN_DEBOUNCE_MS}ms"
+        )),
+        Ok(_) => Ok(HookOutcome::Continue),
+    };
 
-        match outcome {
-            Ok(outcome) => Ok(outcome),
-            Err(reason) => {
-                payload.rejection_reason = Some(reason);
-                Ok(HookOutcome::ShortCircuit)
-            }
+    match outcome {
+        Ok(outcome) => outcome,
+        Err(reason) => {
+            payload.rejection_reason = Some(reason);
+            HookOutcome::ShortCircuit
         }
-    })
+    }
 }
 
 /// Recovers from poisoned locks: no loader invariant can be left half-updated by a panic.

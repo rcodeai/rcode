@@ -218,16 +218,24 @@ fn request_body(
         body.insert("max_output_tokens".to_string(), json!(max_tokens));
     }
     if let Some(level) = req.thinking_level {
-        let effort = match dialect {
-            ResponsesDialect::Openai => level.as_str(),
-            ResponsesDialect::Deepseek => match level {
-                ThinkingLevel::None => "none",
-                ThinkingLevel::Minimal | ThinkingLevel::Low => "low",
-                ThinkingLevel::Medium | ThinkingLevel::High => "high",
-                ThinkingLevel::Xhigh | ThinkingLevel::Max => "max",
-            },
+        let reasoning = match dialect {
+            // LLM-API-03: enable a readable summary for explicitly enabled OpenAI thinking
+            // levels; `ThinkingLevel::None` sends effort only.
+            ResponsesDialect::Openai if level != ThinkingLevel::None => {
+                json!({"effort": level.as_str(), "summary": "auto"})
+            }
+            ResponsesDialect::Openai => json!({"effort": level.as_str()}),
+            ResponsesDialect::Deepseek => {
+                let effort = match level {
+                    ThinkingLevel::None => "none",
+                    ThinkingLevel::Minimal | ThinkingLevel::Low => "low",
+                    ThinkingLevel::Medium | ThinkingLevel::High => "high",
+                    ThinkingLevel::Xhigh | ThinkingLevel::Max => "max",
+                };
+                json!({"effort": effort})
+            }
         };
-        body.insert("reasoning".to_string(), json!({"effort": effort}));
+        body.insert("reasoning".to_string(), reasoning);
     }
     if !req.tools.is_empty() {
         let mut tools = Vec::with_capacity(req.tools.len());
@@ -1010,6 +1018,18 @@ fn parse_terminal_response(
             "thinking".to_string(),
             Value::String(std::mem::take(&mut projection.thinking)),
         );
+    } else if status == "completed" && dialect.is_openai() {
+        // LLM-API-03: reasoning summaries are readable plaintext. The output-level summary is
+        // authoritative; when it is absent, a completed terminal may carry the same readable
+        // summary at the response level.
+        if let Some(Value::String(summary)) = response
+            .get("reasoning")
+            .and_then(|reasoning| reasoning.get("summary"))
+        {
+            if !summary.is_empty() {
+                extra.insert("thinking".to_string(), Value::String(summary.clone()));
+            }
+        }
     }
     let mut message = DialogMessage::assistant(
         std::mem::take(&mut projection.text),

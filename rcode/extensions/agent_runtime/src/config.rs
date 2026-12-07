@@ -3,15 +3,20 @@
 //! Spec: AGT-API-02, AGT-ACC-05, AGT-ACC-15, CTR-INV-04
 
 use rcode_core::{
-    BoxFuture, ConfigSnapshot, ConfigValidationPayload, CoreError, CoreResult, HookOutcome, Scope,
-    HOOK_CONFIG_VALIDATE,
+    BoxFuture, ConfigSnapshot, ConfigValidationPayload, CoreError, CoreResult, DurationResolver,
+    DurationUnit, HookOutcome, Scope, HOOK_CONFIG_VALIDATE,
 };
-use serde::{Deserialize, Serialize};
 use rcode_protocol::ModelSpec;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::BTreeMap;
 
 /// Configuration namespace owned by this extension.
 pub const SECTION: &str = "agent_runtime";
+
+/// Native millisecond duration fields resolved by the owner before ordinary numeric serde.
+const REQUEST_TIMEOUT_FIELD: &str = "request_timeout_ms";
+const TOOL_BATCH_TIMEOUT_FIELD: &str = "tool_batch_timeout_ms";
 
 /// Configuration for one named subagent role.
 ///
@@ -172,9 +177,31 @@ pub(crate) fn read_config(scope: &Scope) -> CoreResult<AgentRuntimeConfig> {
     read_config_snapshot(&scope.config())
 }
 
-/// Reads the `"agent_runtime"` section from one (possibly pinned) snapshot.
+/// Reads the `"agent_runtime"` section from one (possibly pinned) snapshot and applies the
+/// owner-static duration conversion to the raw spellings without mutating the snapshot.
 pub(crate) fn read_config_snapshot(snapshot: &ConfigSnapshot) -> CoreResult<AgentRuntimeConfig> {
-    snapshot.section_or_default(SECTION)
+    resolve_section(snapshot)
+}
+
+/// Resolves the owner-static duration fields over a raw section, then deserializes the section
+/// through the ordinary numeric schema. Absent sections use `AgentRuntimeConfig::default()`.
+fn resolve_section(snapshot: &ConfigSnapshot) -> CoreResult<AgentRuntimeConfig> {
+    let Some(section) = snapshot.raw_section(SECTION) else {
+        return Ok(AgentRuntimeConfig::default());
+    };
+    let mut resolved = section.clone();
+    if let Some(object) = resolved.as_object_mut() {
+        let resolver = DurationResolver::new(DurationUnit::Milliseconds);
+        for field in [REQUEST_TIMEOUT_FIELD, TOOL_BATCH_TIMEOUT_FIELD] {
+            if let Some(value) = object.get(field) {
+                let milliseconds = resolver.resolve(value, field).map_err(CoreError::from)?;
+                object.insert(field.to_string(), Value::from(milliseconds));
+            }
+        }
+    }
+    serde_json::from_value(resolved).map_err(|error| {
+        CoreError::Config(format!("invalid configuration section '{SECTION}': {error}"))
+    })
 }
 
 /// Registers the `"agent_runtime"` validator for startup validation and atomic hot reload.
@@ -191,14 +218,13 @@ fn validate_section<'a>(
     payload: &'a mut ConfigValidationPayload,
 ) -> BoxFuture<'a, CoreResult<HookOutcome>> {
     Box::pin(async move {
-        match payload.candidate.section::<AgentRuntimeConfig>(SECTION) {
-            Ok(Some(config)) => {
+        match resolve_section(&payload.candidate) {
+            Ok(config) => {
                 if let Err(error) = config.validate() {
                     payload.rejection_reason = Some(error.to_string());
                     return Ok(HookOutcome::ShortCircuit);
                 }
             }
-            Ok(None) => {}
             Err(error) => {
                 payload.rejection_reason = Some(error.to_string());
                 return Ok(HookOutcome::ShortCircuit);
@@ -206,4 +232,110 @@ fn validate_section<'a>(
         }
         Ok(HookOutcome::Continue)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{read_config_snapshot, resolve_section, validate_section, SECTION};
+    use rcode_core::{
+        ConfigDocument, ConfigValidationPayload, HookOutcome, Scope,
+    };
+    use serde_json::{json, Value};
+
+    fn document(value: Value) -> ConfigDocument {
+        let mut document = ConfigDocument::new();
+        document.insert(SECTION.to_string(), value);
+        document
+    }
+
+    #[test]
+    fn duration_strings_resolve_to_native_milliseconds_without_touching_the_raw_snapshot() {
+        let scope = Scope::new_root(document(json!({
+            "request_timeout_ms": "2m",
+            "tool_batch_timeout_ms": "100ms",
+        })));
+        let config = read_config_snapshot(&scope.config()).expect("valid duration strings");
+        assert_eq!(config.request_timeout_ms, 120_000);
+        assert_eq!(config.tool_batch_timeout_ms, 100);
+
+        let raw = scope.config();
+        assert_eq!(
+            raw.raw_section(SECTION).expect("raw section")["request_timeout_ms"],
+            json!("2m")
+        );
+        assert_eq!(
+            raw.raw_section(SECTION).expect("raw section")["tool_batch_timeout_ms"],
+            json!("100ms")
+        );
+    }
+
+    #[test]
+    fn integer_durations_and_omitted_fields_keep_defaults() {
+        let scope = Scope::new_root(document(json!({
+            "request_timeout_ms": 250,
+        })));
+        let config = read_config_snapshot(&scope.config()).expect("integer duration");
+        assert_eq!(config.request_timeout_ms, 250);
+        assert_eq!(
+            config.tool_batch_timeout_ms,
+            super::AgentRuntimeConfig::default().tool_batch_timeout_ms
+        );
+    }
+
+    #[test]
+    fn invalid_duration_syntax_and_bounds_are_rejected() {
+        for value in [
+            json!("1.5s"),
+            json!("1 s"),
+            json!("+1s"),
+            json!("1e3ms"),
+            json!("1ms2s"),
+            json!("120000"),
+            json!("1w"),
+            json!(-1),
+            json!("0ms"),
+            json!("99ms"),
+        ] {
+            let rendered = value.clone();
+            let scope = Scope::new_root(document(json!({ "request_timeout_ms": value })));
+            let error = read_config_snapshot(&scope.config());
+            let rejected = match error {
+                Ok(config) => config.validate().is_err(),
+                Err(_) => true,
+            };
+            assert!(rejected, "value must be rejected: {rendered}");
+        }
+    }
+
+    #[tokio::test]
+    async fn hook_rejects_invalid_duration_with_a_value_free_reason() {
+        let current = Scope::new_root(ConfigDocument::new()).config();
+        let candidate = Scope::new_root(document(json!({
+            "request_timeout_ms": "1.5s",
+        })))
+        .config();
+        let mut payload = ConfigValidationPayload {
+            current,
+            candidate,
+            changed_sections: vec![SECTION.to_string()],
+            rejection_reason: None,
+        };
+        let hook_scope = Scope::new_root(ConfigDocument::new());
+        let outcome = validate_section(&hook_scope, &mut payload)
+            .await
+            .expect("hook must not return an arbitrary error");
+        assert_eq!(outcome, HookOutcome::ShortCircuit);
+        let reason = payload.rejection_reason.expect("rejection reason");
+        assert!(reason.contains("request_timeout_ms"));
+        assert!(reason.contains("invalid_syntax"));
+        assert!(!reason.contains("1.5s"));
+    }
+
+    #[test]
+    fn absent_section_resolves_to_defaults() {
+        let config = resolve_section(&Scope::new_root(ConfigDocument::new()).config())
+            .expect("absent section");
+        assert_eq!(config.request_timeout_ms, 120_000);
+        assert_eq!(config.tool_batch_timeout_ms, 120_000);
+    }
 }

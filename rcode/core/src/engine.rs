@@ -1,7 +1,6 @@
 //! Two-phase extension lifecycle: topological init/post-init, supervised concurrent run, reverse shutdown.
 //!
 //! Spec: CORE-API-01, CORE-API-02, CORE-API-04, CORE-INV-02, CTR-INV-02
-
 use crate::checkpoint::{
     participant_id_is_valid, participant_set_matches, validate_checkpoint_data, CheckpointBackend,
     CheckpointData, CheckpointParticipant, CheckpointParticipation, CheckpointStaging,
@@ -18,7 +17,6 @@ use std::time::Duration;
 use tokio::sync::Mutex;
 use tokio::task::{JoinError, JoinSet};
 use tokio::time::Instant;
-
 /// Dyn-compatible async extension lifecycle: `init`, `post_init`, then `run`, then `shutdown`
 /// (`CORE-API-01`).
 #[async_trait]
@@ -38,20 +36,16 @@ pub trait Extension: Send + Sync {
     async fn run(&self, scope: Scope) -> CoreResult<()> { let _ = scope; Ok(()) }
     async fn shutdown(&self, scope: &Scope) -> CoreResult<()> { let _ = scope; Ok(()) }
 }
-
 fn position(extensions: &[Arc<dyn Extension>], name: &str) -> Option<usize> {
     extensions.iter().position(|extension| extension.name() == name)
 }
-
 /// Deterministic, duplicate-rejecting extension collection (`CORE-API-04`).
 #[derive(Default)]
 pub struct ExtensionRegistry {
     extensions: Vec<Arc<dyn Extension>>,
 }
-
 impl ExtensionRegistry {
     pub fn new() -> Self { Self::default() }
-
     pub fn register(&mut self, extension: Arc<dyn Extension>) -> CoreResult<()> {
         if position(&self.extensions, extension.name()).is_some() {
             return Err(CoreError::DuplicateExtension(extension.name().to_string()));
@@ -59,21 +53,17 @@ impl ExtensionRegistry {
         self.extensions.push(extension);
         Ok(())
     }
-
     pub fn replace(&mut self, extension: Arc<dyn Extension>) {
         match position(&self.extensions, extension.name()) {
             Some(index) => self.extensions[index] = extension,
             None => self.extensions.push(extension),
         }
     }
-
     pub fn get(&self, name: &str) -> Option<Arc<dyn Extension>> {
         position(&self.extensions, name).map(|index| Arc::clone(&self.extensions[index]))
     }
-
     pub fn iter(&self) -> impl Iterator<Item = &Arc<dyn Extension>> { self.extensions.iter() }
 }
-
 /// Validates the dependency graph before constructing an `Engine` (`CORE-API-02`).
 pub struct EngineBuilder {
     registry: ExtensionRegistry,
@@ -82,7 +72,6 @@ pub struct EngineBuilder {
     checkpoint_preparation_timeout: Option<Duration>,
     root_participation: Option<CheckpointParticipation>,
 }
-
 impl EngineBuilder {
     pub fn new() -> Self {
         // Draining and checkpoint preparation are unbounded until configured: no numeric
@@ -95,54 +84,44 @@ impl EngineBuilder {
             root_participation: None,
         }
     }
-
     pub fn with_registry(mut self, registry: ExtensionRegistry) -> CoreResult<Self> {
         for extension in registry.extensions {
             self.registry.register(extension)?;
         }
         Ok(self)
     }
-
     pub fn register<E: Extension + 'static>(self, extension: E) -> CoreResult<Self> {
         self.register_arc(Arc::new(extension))
     }
-
     pub fn register_arc(mut self, extension: Arc<dyn Extension>) -> CoreResult<Self> {
         self.registry.register(extension)?;
         Ok(self)
     }
-
     pub fn replace<E: Extension + 'static>(self, extension: E) -> Self {
         self.replace_arc(Arc::new(extension))
     }
-
     pub fn replace_arc(mut self, extension: Arc<dyn Extension>) -> Self {
         self.registry.replace(extension);
         self
     }
-
     pub fn with_initial_config(mut self, config: ConfigDocument) -> Self {
         self.initial_config = config;
         self
     }
-
     pub fn with_shutdown_timeout(mut self, timeout: Duration) -> Self {
         self.shutdown_timeout = Some(timeout);
         self
     }
-
     /// REQUIRED: the composition root must explicitly declare its checkpoint participation.
     pub fn with_root_checkpoint_participation(mut self, participation: CheckpointParticipation) -> Self {
         self.root_participation = Some(participation);
         self
     }
-
     /// Bounds graceful checkpoint preparation only; independent of `with_shutdown_timeout`.
     pub fn with_checkpoint_preparation_timeout(mut self, timeout: Duration) -> Self {
         self.checkpoint_preparation_timeout = Some(timeout);
         self
     }
-
     /// Validates names, graph, root participation, and participant IDs; returns a `Created` engine.
     pub fn build(self) -> CoreResult<Engine> {
         let EngineBuilder {
@@ -201,12 +180,10 @@ impl EngineBuilder {
         })
     }
 }
-
 struct ParticipantBinding {
     id: String,
     participant: Arc<dyn CheckpointParticipant>,
 }
-
 fn validate_graph(extensions: &[Arc<dyn Extension>]) -> CoreResult<Vec<usize>> {
     let mut edges: Vec<HashSet<usize>> = vec![HashSet::new(); extensions.len()];
     for (index, extension) in extensions.iter().enumerate() {
@@ -227,7 +204,6 @@ fn validate_graph(extensions: &[Arc<dyn Extension>]) -> CoreResult<Vec<usize>> {
     }
     topological_order(extensions, &edges)
 }
-
 fn topological_order(extensions: &[Arc<dyn Extension>], edges: &[HashSet<usize>]) -> CoreResult<Vec<usize>> {
     let count = extensions.len();
     let mut indegree = vec![0usize; count];
@@ -259,7 +235,6 @@ fn topological_order(extensions: &[Arc<dyn Extension>], edges: &[HashSet<usize>]
         .collect();
     Err(CoreError::DependencyCycle(cycle))
 }
-
 /// Absorbs one finished run task; returns `false` when it signals fatal termination.
 fn absorb_join_result(
     joined: Result<CoreResult<()>, JoinError>,
@@ -281,7 +256,6 @@ fn absorb_join_result(
         }
     }
 }
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LifecycleState {
     Created,
@@ -289,7 +263,6 @@ enum LifecycleState {
     Running,
     ShutDown,
 }
-
 impl LifecycleState {
     fn as_str(self) -> &'static str {
         match self {
@@ -299,7 +272,6 @@ impl LifecycleState {
             LifecycleState::ShutDown => "ShutDown",
         }
     }
-
     fn require(self, expected: LifecycleState) -> CoreResult<()> {
         if self == expected {
             return Ok(());
@@ -307,7 +279,6 @@ impl LifecycleState {
         Err(CoreError::InvalidLifecycleState { expected: expected.as_str(), actual: self.as_str() })
     }
 }
-
 /// Two-phase microkernel engine owning the root scope and every extension (`CORE-API-02`).
 pub struct Engine {
     root: Scope,
@@ -319,17 +290,14 @@ pub struct Engine {
     checkpoint_preparation_timeout: Option<Duration>,
     lifecycle: Mutex<LifecycleState>,
 }
-
 impl Engine {
     pub fn root_scope(&self) -> Scope { self.root.clone() }
-
     pub async fn run_lifecycle(&self) -> CoreResult<()> {
         self.init().await?;
         let run_result = self.run().await;
         let shutdown_result = self.shutdown().await;
         run_result.and(shutdown_result)
     }
-
     /// Phase 1: topological init, one startup `HOOK_CONFIG_VALIDATE` pass, restart-registry
     /// freeze, then topological `post_init`.
     ///
@@ -364,7 +332,6 @@ impl Engine {
             }
         }
     }
-
     async fn startup(&self, initialized: &mut Vec<usize>) -> CoreResult<()> {
         for index in &self.order {
             self.extensions[*index].init(&self.root).await?;
@@ -394,7 +361,6 @@ impl Engine {
         }
         self.restore().await
     }
-
     /// Mandatory backend lookup and all-or-nothing two-phase restore (`CORE-API-02`, `CORE-INV-09`).
     async fn restore(&self) -> CoreResult<()> {
         let backend = self.root.require_service::<dyn CheckpointBackend>()?;
@@ -430,7 +396,6 @@ impl Engine {
         }
         Ok(())
     }
-
     pub async fn run(&self) -> CoreResult<()> {
         {
             let mut state = self.lifecycle.lock().await;
@@ -452,7 +417,6 @@ impl Engine {
             },
         }
     }
-
     async fn quiesce_all(&self) -> CoreResult<()> {
         for phase in [QuiescePhase::StopIngress, QuiescePhase::DrainProducers] {
             for index in self.order.iter().rev() {
@@ -466,7 +430,6 @@ impl Engine {
         }
         Ok(())
     }
-
     async fn capture(&self) -> CoreResult<CheckpointData> {
         let mut participants = Vec::with_capacity(self.participants.len());
         for binding in &self.participants {
@@ -485,7 +448,6 @@ impl Engine {
             participants,
         })
     }
-
     fn preparation_timeout_error(&self) -> CoreError {
         CoreError::Timeout {
             operation: "checkpoint preparation".to_string(),
@@ -494,7 +456,6 @@ impl Engine {
                 .map_or(0, |timeout| timeout.as_millis() as u64),
         }
     }
-
     async fn prepare_checkpoint(&self) -> CoreResult<Box<dyn CheckpointStaging>> {
         let backend = self.root.require_service::<dyn CheckpointBackend>()?;
         let deadline = self
@@ -520,7 +481,6 @@ impl Engine {
             Err(_) => Err(self.preparation_timeout_error()),
         }
     }
-
     async fn prepare_and_commit(
         &self,
         tasks: &mut JoinSet<CoreResult<()>>,
@@ -567,7 +527,6 @@ impl Engine {
             first_error.get_or_insert(error);
         }
     }
-
     async fn supervise(&self) -> CoreResult<()> {
         let mut tasks = JoinSet::new();
         for index in &self.order {
@@ -626,7 +585,6 @@ impl Engine {
         }
         first_error.map_or(Ok(()), Err)
     }
-
     pub async fn shutdown(&self) -> CoreResult<()> {
         self.cancel_and_shutdown().await?;
         match self.root.config_store().terminal_error() {
@@ -634,7 +592,6 @@ impl Engine {
             None => Ok(()),
         }
     }
-
     async fn cancel_and_shutdown(&self) -> CoreResult<()> {
         self.root.cancel();
         let mut state = self.lifecycle.lock().await;

@@ -7,11 +7,13 @@
 //! history sink and never writes; restore installs in-memory history only after proving that the
 //! backing file is either the capture baseline or the CLI's exact canonical persisted form.
 
-use crate::config::{CliConfig, CONFIG_NAMESPACE};
+use crate::config::{read_section, CONFIG_NAMESPACE};
 use crate::history::{for_each_encoded_part, History};
 use crate::state::{lock, CliState};
 use async_trait::async_trait;
-use rcode_core::{CheckpointParticipant, CoreError, CoreResult, PreparedRestore, Scope};
+use rcode_core::{
+    CheckpointParticipant, ConfigResolutionContext, CoreError, CoreResult, PreparedRestore, Scope,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fmt::Write as _;
@@ -35,11 +37,15 @@ const RESTORE_STATE_MISMATCH: &str = "frontend_cli checkpoint restore state mism
 /// (`CLI-API-05`).
 pub(crate) struct HistoryCheckpointParticipant {
     state: Arc<Mutex<CliState>>,
+    resolution: Arc<ConfigResolutionContext>,
 }
 
 impl HistoryCheckpointParticipant {
-    pub(crate) fn new(state: Arc<Mutex<CliState>>) -> Self {
-        Self { state }
+    pub(crate) fn new(
+        state: Arc<Mutex<CliState>>,
+        resolution: Arc<ConfigResolutionContext>,
+    ) -> Self {
+        Self { state, resolution }
     }
 
     fn capture_sync(&self) -> CoreResult<Vec<u8>> {
@@ -93,7 +99,7 @@ impl CheckpointParticipant for HistoryCheckpointParticipant {
         let Some(captured) = decode_history(payload, schema_version)? else {
             return Ok(Box::new(PreparedHistoryRestore::FollowCurrent));
         };
-        let current = configured_history_path(scope)?;
+        let current = configured_history_path(scope, &self.resolution)?;
         if current.as_ref() != Some(&captured.path) {
             // Current configuration is authoritative; never migrate captured entries into a
             // different or disabled sink (`CLI-EXC-05`).
@@ -205,8 +211,11 @@ fn decode_history(payload: &[u8], schema_version: u32) -> CoreResult<Option<Capt
     Ok(Some(captured))
 }
 
-fn configured_history_path(scope: &Scope) -> CoreResult<Option<PathBuf>> {
-    match scope.config().section::<CliConfig>(CONFIG_NAMESPACE) {
+fn configured_history_path(
+    scope: &Scope,
+    resolution: &ConfigResolutionContext,
+) -> CoreResult<Option<PathBuf>> {
+    match read_section(scope.config().raw_section(CONFIG_NAMESPACE), resolution) {
         Ok(Some(config)) => Ok(config.history_file),
         Ok(None) => Ok(None),
         Err(_) => Err(CoreError::Config(

@@ -48,7 +48,7 @@ The provider timeout and retry fields are fallbacks. During normal agent turns, 
 
 Some endpoints return readable reasoning or thinking text separately from the answer. The adapters pass that text through for display when the provider supplies it:
 
-- **Responses (`openai` and `deepseek_responses`)**: an adapter may expose a provider-documented plaintext summary or reasoning-text field when present; raw native items, encrypted fields, signatures, and `redacted_thinking` blocks are not converted to readable thinking.
+- **Responses (`openai` and `deepseek_responses`)**: an adapter may expose a provider-documented plaintext summary or reasoning-text field when present; raw native items, encrypted fields, signatures, and `redacted_thinking` blocks are not converted to readable thinking. For `kind = "openai"`, explicitly selecting a thinking level other than none requests a readable summary; whether the upstream returns one is provider-dependent and independent of opaque native continuation. For a valid completed response, a nonempty top-level `response.reasoning.summary` is used as a readable-summary fallback when the output-level summary projection is empty, without duplicate text or exposing native/encrypted continuation; failed or incomplete responses are unaffected.
 - **Chat Completions (`openai_compat`)**: the adapter reads optional `delta.reasoning_content` while streaming and `message.reasoning_content` on a complete response only when the explicitly selected `chat_protocol` supplies those fields.
 - **Anthropic**: the adapter reads readable `thinking` blocks and streamed `thinking_delta` fragments, including non-empty initial block text.
 

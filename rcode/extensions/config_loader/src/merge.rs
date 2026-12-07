@@ -4,11 +4,20 @@
 //! injectable seams, then hands the raw data to these deterministic transformations
 //! (`CFG-API-02`, `CFG-EXC-01`, `CTR-INV-07`).
 
-use super::{ConfigLoaderConfig, DEFAULT_ENV_PREFIX, NAMESPACE};
-use rcode_core::{ConfigDocument, CoreError, CoreResult};
+use super::{ConfigLoaderConfig, SelectedPath, CONFIG_PATH_RESOLVER, NAMESPACE, DEFAULT_ENV_PREFIX};
+use rcode_core::{
+    ConfigDocument, ConfigResolutionContext, CoreError, CoreResult, DurationResolver,
+    DurationUnit,
+};
 use serde_json::{Map, Value};
 use std::path::PathBuf;
 use toml::Value as TomlValue;
+
+/// Owner-static duration conversion for `config_loader.debounce_ms`.
+const DEBOUNCE_RESOLVER: DurationResolver = DurationResolver::new(DurationUnit::Milliseconds);
+/// Static field label used for value-free resolver diagnostics.
+const PATH_FIELD: &str = "config_loader.path";
+const DEBOUNCE_FIELD: &str = "config_loader.debounce_ms";
 
 /// Parses a TOML document into the schema-agnostic root configuration map.
 ///
@@ -220,12 +229,26 @@ fn insert_nested_map(map: &mut Map<String, Value>, path: &[String], value: Value
 /// Other loader fields are intentionally not deserialized here so environment overrides can
 /// repair them with higher precedence before the final full-section validation. An absent or
 /// non-object section yields no configured path; the explicit `RCODE_CONFIG` and default
-/// probes still apply.
-pub(crate) fn configured_path_from(document: &ConfigDocument) -> CoreResult<Option<PathBuf>> {
-    match document.get(NAMESPACE).and_then(|section| section.get("path")) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(path)) => Ok(Some(PathBuf::from(path))),
-        Some(_) => Err(CoreError::Config(format!(
+/// probes still apply. The returned raw spelling is retained for snapshot/comparator use while
+/// `resolved` is the statically declared `ExpandHome` conversion (`CFG-API-02`).
+pub(crate) fn configured_path_from(
+    document: &ConfigDocument,
+    context: &ConfigResolutionContext,
+) -> CoreResult<Option<SelectedPath>> {
+    let Some(value) = document
+        .get(NAMESPACE)
+        .and_then(Value::as_object)
+        .and_then(|section| section.get("path"))
+    else {
+        return Ok(None);
+    };
+    match value {
+        Value::Null => Ok(None),
+        Value::String(raw) => {
+            let resolved = CONFIG_PATH_RESOLVER.resolve(value, PATH_FIELD, context)?;
+            Ok(Some(SelectedPath { raw: PathBuf::from(raw), resolved }))
+        }
+        _ => Err(CoreError::Config(format!(
             "invalid '{}.path' configuration: expected a string",
             NAMESPACE
         ))),
@@ -252,12 +275,46 @@ pub(crate) fn env_prefix_from(document: &ConfigDocument) -> CoreResult<String> {
     }
 }
 
-/// Deserializes the owning `"config_loader"` section with crate defaults for absent fields.
-pub(crate) fn loader_config_from(document: &ConfigDocument) -> CoreResult<ConfigLoaderConfig> {
-    match document.get(NAMESPACE) {
-        None => Ok(ConfigLoaderConfig::default()),
-        Some(value) => serde_json::from_value(value.clone()).map_err(|error| {
-            CoreError::Config(format!("invalid '{}' configuration: {error}", NAMESPACE))
-        }),
-    }
+/// Deserializes the owning `"config_loader"` section with crate defaults for absent fields,
+/// then applies the owner-static `ExpandHome` path and `Duration` conversions.
+///
+/// Raw documents remain untouched: the returned value is an owner-local resolved view used by
+/// startup, validation, and runtime readers. Unit strings never pass through the derived
+/// `u64` serde field; only the raw JSON value reaches [`DurationResolver`].
+pub(crate) fn loader_config_from(
+    document: &ConfigDocument,
+    context: &ConfigResolutionContext,
+) -> CoreResult<ConfigLoaderConfig> {
+    let Some(section) = document.get(NAMESPACE) else {
+        return Ok(ConfigLoaderConfig::default());
+    };
+    let Some(object) = section.as_object() else {
+        return Err(invalid_loader_config());
+    };
+    let defaults = ConfigLoaderConfig::default();
+
+    let path = match object.get("path") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(CONFIG_PATH_RESOLVER.resolve(value, PATH_FIELD, context)?),
+    };
+    let watch_enabled = match object.get("watch_enabled") {
+        None => defaults.watch_enabled,
+        Some(Value::Bool(value)) => *value,
+        Some(_) => return Err(invalid_loader_config()),
+    };
+    let debounce_ms = match object.get("debounce_ms") {
+        None => defaults.debounce_ms,
+        Some(value) => DEBOUNCE_RESOLVER.resolve(value, DEBOUNCE_FIELD)?,
+    };
+    let env_prefix = match object.get("env_prefix") {
+        None => defaults.env_prefix,
+        Some(Value::String(prefix)) => prefix.clone(),
+        Some(_) => return Err(invalid_loader_config()),
+    };
+
+    Ok(ConfigLoaderConfig { path, watch_enabled, debounce_ms, env_prefix })
+}
+
+fn invalid_loader_config() -> CoreError {
+    CoreError::Config(format!("invalid '{}' configuration", NAMESPACE))
 }

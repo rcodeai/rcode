@@ -19,6 +19,9 @@ All lower-tier specifications (`architecture.spec.md`, `contracts.spec.md`, cont
 - **`DIR-INV-03` (Cross-Platform Static Compilation)**: The system MUST compile into a self-contained static native binary across Linux, macOS, and Windows with no external runtime interpreters and no system-linked native shared-library dependencies (such as system OpenSSL).
 - **`DIR-INV-04` (Zero-Modification User Extensibility)**: Users MUST be able to author and integrate custom code — both hooks and full extensions — without modifying any existing project source code (including `core/`, `protocol/`, official `extensions/`, or upstream core files). Integration MUST be achievable solely by adding user crates/modules and declaring composition dependencies or configuration.
 - **`DIR-INV-05` (Governance Precedence)**: `rcode/core.spec.md` is the highest-authority project direction document. Every architectural choice, contract, extension design, and implementation MUST be validated against `DIR-INV-01..04`. Any conflict between a lower-tier spec or code change and `rcode/core.spec.md` MUST trigger the STOP Protocol in repository-root `AGENTS.md` and MUST NOT compromise this direction.
+- **`DIR-INV-06` (Domain-Free, Owner-Declared Configuration Values)**: Shared configuration value typing and resolution MUST be a domain-free, synchronous, side-effect-free core capability with immutable caller-injected context and explicit owner-static opt-in. It MUST preserve raw configuration documents, restart comparators, and value-free error and notification behavior, and MUST NOT introduce automatic type detection, a loader schema registry, domain-specific behavior, or ambient I/O into the core.
+
+`CTR-API-05` is the normative public API for this capability. Each owner statically binds a field label to one built-in or custom resolver, constructs and reuses an immutable `ConfigResolutionContext`, and owns the resulting typed value. During the existing startup and desired/effective `HOOK_CONFIG_VALIDATE` passes, the owner validator reads the raw candidate and calls that resolver; `rcode-core` only dispatches the existing hook and never discovers a resolver, invokes a registry, or normalizes a raw document. Resolver failures map through the existing value-free hook rejection and `CoreError` paths. Resolved values never enter `ConfigDocument`, snapshots, comparators, events, or pending-path state.
 
 ## Non-Negotiable Exclusions (`MUST NOT`)
 
@@ -26,6 +29,7 @@ All lower-tier specifications (`architecture.spec.md`, `contracts.spec.md`, cont
 - **`DIR-EXC-02`**: MUST NOT allow a newly added feature or hook to silently mutate, depend on, or break the internal implementation details of unrelated features.
 - **`DIR-EXC-03`**: MUST NOT rely on dynamic library loading (`dlopen` / `.so` / `.dylib` / `.dll`), external scripting runtimes, or native C TLS dependencies that compromise cross-platform static single-binary compilation.
 - **`DIR-EXC-04`**: MUST NOT duplicate concrete crate APIs, dependency lists, or internal mechanics in `core.spec.md`; concrete architecture and contracts belong strictly in `architecture.spec.md`, `contracts.spec.md`, and component specs (SSOT).
+- **`DIR-EXC-05`**: MUST NOT implement configuration value resolution with I/O, async execution, network or shell access, or dependencies on protocol/extension crates, and MUST NOT grow the core beyond its existing non-test LOC invariant.
 
 ## Relationship to Lower-Tier Specifications
 
