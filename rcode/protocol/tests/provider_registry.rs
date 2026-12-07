@@ -66,7 +66,9 @@ fn registration_lookup_and_listing_are_deterministic() {
         registry.list(),
         vec!["anthropic".to_string(), "openai".to_string()]
     );
-    assert_eq!(registry.get("openai").expect("registered").id(), "openai");
+    let registered = registry.get("openai").expect("registered");
+    assert_eq!(registered.id(), "openai");
+    assert!(registered.native_continuation().is_none());
 }
 
 #[test]

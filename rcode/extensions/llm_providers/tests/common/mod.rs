@@ -65,7 +65,23 @@ pub enum Reply {
         content_type: &'static str,
         body: String,
     },
-    /// A complete non-streaming response whose headers are withheld until `gate` resolves.
+    /// A complete non-streaming response with explicit upstream headers.
+    ResponseWithHeaders {
+        status: u16,
+        content_type: &'static str,
+        headers: Vec<(String, String)>,
+        body: String,
+    },
+    /// A non-streaming response with headers and a partial body sent before `gate` resolves.
+    StagedResponse {
+        status: u16,
+        content_type: &'static str,
+        body_head: String,
+        gate: oneshot::Receiver<()>,
+        body_tail: String,
+        headers_sent: oneshot::Sender<()>,
+    },
+    /// A non-streaming response whose headers are withheld until `gate` resolves.
     GatedJson {
         body: String,
         gate: oneshot::Receiver<()>,
@@ -97,6 +113,42 @@ impl Reply {
             content_type: "application/json",
             body: body.to_string(),
         }
+    }
+
+    pub fn json_with_headers(
+        status: u16,
+        body: Value,
+        headers: Vec<(String, String)>,
+    ) -> Self {
+        Self::ResponseWithHeaders {
+            status,
+            content_type: "application/json",
+            headers,
+            body: body.to_string(),
+        }
+    }
+
+    /// Sends response headers and a body prefix, then waits for `gate` before completing the body.
+    /// The returned receiver resolves after the headers and prefix are written to the socket.
+    pub fn response_staged(
+        status: u16,
+        content_type: &'static str,
+        body_head: String,
+        gate: oneshot::Receiver<()>,
+        body_tail: String,
+    ) -> (Self, oneshot::Receiver<()>) {
+        let (headers_sent, headers_received) = oneshot::channel();
+        (
+            Self::StagedResponse {
+                status,
+                content_type,
+                body_head,
+                gate,
+                body_tail,
+                headers_sent,
+            },
+            headers_received,
+        )
     }
 
     /// Withholds the complete JSON response until the test releases `gate`.
@@ -323,6 +375,33 @@ async fn write_reply(socket: &mut TcpStream, reply: Reply) -> io::Result<()> {
             content_type,
             body,
         } => write_regular_response(socket, status, content_type, &body).await,
+        Reply::ResponseWithHeaders {
+            status,
+            content_type,
+            headers,
+            body,
+        } => write_response_with_headers(socket, status, content_type, &body, &headers).await,
+        Reply::StagedResponse {
+            status,
+            content_type,
+            body_head,
+            gate,
+            body_tail,
+            headers_sent,
+        } => {
+            let content_length = body_head.len() + body_tail.len();
+            let headers = format!(
+                "HTTP/1.1 {status} {}\r\nContent-Type: {content_type}\r\nContent-Length: {content_length}\r\nConnection: close\r\n\r\n",
+                status_reason(status)
+            );
+            socket.write_all(headers.as_bytes()).await?;
+            socket.write_all(body_head.as_bytes()).await?;
+            socket.flush().await?;
+            let _ = headers_sent.send(());
+            let _ = gate.await;
+            socket.write_all(body_tail.as_bytes()).await?;
+            socket.shutdown().await
+        }
         Reply::GatedJson { body, gate } => {
             let _ = gate.await;
             write_regular_response(socket, 200, "application/json", &body).await
@@ -404,6 +483,30 @@ async fn write_regular_response(
         status_reason(status),
         body.len()
     );
+    socket.write_all(head.as_bytes()).await?;
+    socket.write_all(body.as_bytes()).await?;
+    socket.shutdown().await
+}
+
+async fn write_response_with_headers(
+    socket: &mut TcpStream,
+    status: u16,
+    content_type: &str,
+    body: &str,
+    extra_headers: &[(String, String)],
+) -> io::Result<()> {
+    let mut head = format!(
+        "HTTP/1.1 {status} {}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n",
+        status_reason(status),
+        body.len()
+    );
+    for (name, value) in extra_headers {
+        head.push_str(name);
+        head.push_str(": ");
+        head.push_str(value);
+        head.push_str("\r\n");
+    }
+    head.push_str("Connection: close\r\n\r\n");
     socket.write_all(head.as_bytes()).await?;
     socket.write_all(body.as_bytes()).await?;
     socket.shutdown().await

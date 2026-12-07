@@ -1,0 +1,1151 @@
+//! Real-protocol OpenAI and DeepSeek Responses adapter tests against an ephemeral loopback server.
+
+#![cfg(any(feature = "openai", feature = "openai-compat"))]
+
+mod common;
+
+use common::{MapEnv, MockServer, Reply};
+use futures_util::StreamExt;
+use rcode_core::{ConfigDocument, Scope};
+use rcode_llm_providers::{
+    ApiKeySource, ProviderSettings, ResponsesDialect, ResponsesProvider,
+};
+use rcode_protocol::{
+    DialogMessage, FinishReason, LlmProvider, LlmRequest, LlmStreamEvent, NativeContinuationDialect,
+    ProviderContinuation, ToolCallResult, ToolDefinition, PROVIDER_CONTINUATION_KEY,
+};
+use serde_json::{json, Map, Value};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+fn frame(kind: &str, mut value: Value) -> String {
+    value["type"] = json!(kind);
+    format!("event: {kind}\ndata: {value}\n\n")
+}
+
+fn settings(base_url: &str) -> ProviderSettings {
+    ProviderSettings {
+        base_url: base_url.to_string(),
+        api_key: Some(ApiKeySource::Secret(secrecy::SecretString::from(
+            "responses-test-key".to_string(),
+        ))),
+        native_context_scope: Some("responses-test-account".to_string()),
+        extra_headers: HashMap::from([("x-test-header".to_string(), "configured".to_string())]),
+        ..ProviderSettings::default()
+    }
+}
+
+fn provider(
+    server: &MockServer,
+    provider_id: &str,
+    dialect: ResponsesDialect,
+) -> ResponsesProvider {
+    ResponsesProvider::new(
+        provider_id,
+        settings(&match dialect {
+            ResponsesDialect::Openai => format!("{}/v1", server.base_url()),
+            ResponsesDialect::Deepseek => server.base_url(),
+        }),
+        dialect,
+        Arc::new(MapEnv::default()),
+    )
+    .expect("build Responses provider")
+}
+
+fn tools() -> Vec<ToolDefinition> {
+    vec![ToolDefinition {
+        name: "read_file".to_string(),
+        description: "Read a file".to_string(),
+        parameters: Vec::new(),
+        raw_json_schema: Some(json!({
+            "type": "object",
+            "properties": {"path": {"type": "string"}},
+            "required": ["path"],
+        })),
+    }]
+}
+
+fn request(provider: &str, messages: Vec<DialogMessage>, tools: Vec<ToolDefinition>) -> LlmRequest {
+    LlmRequest {
+        provider: provider.to_string(),
+        model: "gpt-test".to_string(),
+        system_prompt: Some("Follow the instructions.".to_string()),
+        messages,
+        tools,
+        temperature: Some(0.2),
+        max_tokens: Some(64),
+        timeout_ms: Some(5_000),
+        max_retries: Some(0),
+        thinking_level: None,
+        extra: Map::new(),
+    }
+}
+
+fn terminal_response(id: &str, model: &str, output: Vec<Value>) -> Value {
+    json!({
+        "id": id,
+        "object": "response",
+        "status": "completed",
+        "model": model,
+        "output": output,
+        "usage": {"input_tokens": 11, "output_tokens": 7},
+    })
+}
+
+fn response_output() -> Vec<Value> {
+    vec![
+        json!({
+            "id": "rs_opaque",
+            "type": "reasoning",
+            "status": "completed",
+            "summary": [{"type": "summary_text", "text": "Inspect the request."}],
+            "encrypted_content": "encrypted-reasoning-token",
+        }),
+        json!({
+            "id": "msg_opaque",
+            "type": "message",
+            "status": "completed",
+            "role": "assistant",
+            "phase": "final",
+            "content": [{"type": "output_text", "text": "I will read the file."}],
+        }),
+        json!({
+            "id": "fc_item_opaque",
+            "type": "function_call",
+            "status": "completed",
+            "call_id": "call_canonical",
+            "name": "read_file",
+            "arguments": "{\"path\":\"notes.txt\"}",
+        }),
+    ]
+}
+
+fn function_call_item(
+    item_id: &str,
+    call_id: &str,
+    name: &str,
+    arguments: Option<&str>,
+    status: &str,
+) -> Value {
+    let mut item = json!({
+        "id": item_id,
+        "type": "function_call",
+        "status": status,
+        "call_id": call_id,
+        "name": name,
+    });
+    if let Some(arguments) = arguments {
+        item["arguments"] = json!(arguments);
+    }
+    item
+}
+
+async fn stream_error_text(
+    provider: &ResponsesProvider,
+    scope: &Scope,
+    request: &LlmRequest,
+) -> String {
+    let mut stream = provider
+        .stream(scope, request)
+        .await
+        .expect("start error fixture stream");
+    while let Some(event) = stream.next().await {
+        match event {
+            Err(error) => return error.to_string(),
+            Ok(LlmStreamEvent::Completed(_)) => panic!("error fixture unexpectedly completed"),
+            Ok(_) => {}
+        }
+    }
+    panic!("error fixture stream ended without an error")
+}
+
+#[tokio::test]
+async fn complete_replays_ordered_native_call_history_and_pairs_by_call_id() {
+    let original_output = response_output();
+    let server = MockServer::start(vec![
+        Reply::json(terminal_response(
+            "resp_initial",
+            "gpt-test",
+            original_output.clone(),
+        )),
+        Reply::json(terminal_response(
+            "resp_followup",
+            "gpt-test",
+            vec![json!({
+                "id": "msg_followup",
+                "type": "message",
+                "status": "completed",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "The file is ready."}],
+            })],
+        )),
+    ])
+    .await;
+    let provider_id = "openai-primary";
+    let provider = provider(&server, provider_id, ResponsesDialect::Openai);
+    let scope = Scope::new_root(ConfigDocument::new());
+    let tool_defs = tools();
+
+    let first = provider
+        .complete(
+            &scope,
+            &request(
+                provider_id,
+                vec![DialogMessage::user("Read notes.txt", 1)],
+                tool_defs.clone(),
+            ),
+        )
+        .await
+        .expect("complete OpenAI Responses request");
+    assert_eq!(first.message.content, "I will read the file.");
+    assert_eq!(first.message.tool_calls.len(), 1);
+    assert_eq!(first.message.tool_calls[0].id, "call_canonical");
+    assert_ne!(first.message.tool_calls[0].id, "fc_item_opaque");
+    assert_eq!(first.message.tool_calls[0].name, "read_file");
+    assert_eq!(first.message.tool_calls[0].arguments["path"], json!("notes.txt"));
+    assert_eq!(first.finish_reason, FinishReason::ToolCalls);
+    assert_eq!(first.usage.input_tokens, 11);
+    assert_eq!(first.usage.output_tokens, 7);
+    assert_eq!(first.extra["id"], json!("resp_initial"));
+    assert_eq!(first.extra["model"], json!("gpt-test"));
+    assert_eq!(
+        first.message.extra[PROVIDER_CONTINUATION_KEY]["payload"],
+        json!(original_output.clone())
+    );
+    let continuation: ProviderContinuation = serde_json::from_value(
+        first.message.extra[PROVIDER_CONTINUATION_KEY].clone(),
+    )
+    .expect("decode continuation envelope");
+    assert_eq!(continuation.version, 1);
+    assert_eq!(continuation.provider, provider_id);
+    assert_eq!(continuation.model, "gpt-test");
+    assert_eq!(continuation.dialect, NativeContinuationDialect::OpenaiResponses);
+    assert_eq!(continuation.scope, "responses-test-account");
+    assert_eq!(continuation.prefix.len(), 64);
+
+    let result = DialogMessage::tool_result(
+        &ToolCallResult {
+            call_id: "call_canonical".to_string(),
+            name: "read_file".to_string(),
+            output: "notes contents".to_string(),
+            is_error: false,
+            truncated: false,
+        },
+        3,
+    );
+    let followup = provider
+        .complete(
+            &scope,
+            &request(
+                provider_id,
+                vec![
+                    DialogMessage::user("Read notes.txt", 1),
+                    first.message.clone(),
+                    result,
+                    DialogMessage::user("Summarize it", 4),
+                ],
+                tool_defs,
+            ),
+        )
+        .await
+        .expect("complete follow-up with native history");
+    assert_eq!(followup.message.content, "The file is ready.");
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2);
+    for recorded in &requests {
+        assert_eq!(recorded.method, "POST");
+        assert_eq!(recorded.path, "/v1/responses");
+        assert_eq!(recorded.header("authorization"), Some("Bearer responses-test-key"));
+        assert_eq!(recorded.header("x-test-header"), Some("configured"));
+        let body = recorded.json();
+        assert_eq!(body["store"], json!(false));
+        assert!(body.get("previous_response_id").is_none());
+        assert!(body.get("conversation").is_none());
+        assert_eq!(body["instructions"], json!("Follow the instructions."));
+        assert_eq!(body["tools"][0]["type"], json!("function"));
+        assert_eq!(body["tools"][0]["name"], json!("read_file"));
+        assert!(body["tools"][0].get("function").is_none());
+        assert_eq!(
+            body["tools"][0]["parameters"]["properties"]["path"]["type"],
+            json!("string")
+        );
+    }
+    let followup_input = requests[1].json()["input"].clone();
+    assert_eq!(
+        followup_input,
+        json!([
+            {"role": "user", "content": "Read notes.txt"},
+            original_output[0].clone(),
+            original_output[1].clone(),
+            original_output[2].clone(),
+            {
+                "type": "function_call_output",
+                "call_id": "call_canonical",
+                "output": "notes contents",
+            },
+            {"role": "user", "content": "Summarize it"},
+        ])
+    );
+}
+
+#[tokio::test]
+async fn rejects_stale_and_malformed_native_continuation_before_dispatch() {
+    let server = MockServer::start(vec![Reply::json(terminal_response(
+        "resp_initial",
+        "gpt-test",
+        response_output(),
+    ))])
+    .await;
+    let provider_id = "openai-validation";
+    let provider = provider(&server, provider_id, ResponsesDialect::Openai);
+    let scope = Scope::new_root(ConfigDocument::new());
+    let tool_defs = tools();
+    let first = provider
+        .complete(
+            &scope,
+            &request(
+                provider_id,
+                vec![DialogMessage::user("Read notes.txt", 1)],
+                tool_defs.clone(),
+            ),
+        )
+        .await
+        .expect("create native continuation");
+    let result = DialogMessage::tool_result(
+        &ToolCallResult {
+            call_id: "call_canonical".to_string(),
+            name: "read_file".to_string(),
+            output: "notes contents".to_string(),
+            is_error: false,
+            truncated: false,
+        },
+        3,
+    );
+
+    let stale = provider
+        .complete(
+            &scope,
+            &request(
+                provider_id,
+                vec![
+                    DialogMessage::user("edited prefix", 1),
+                    first.message.clone(),
+                    result.clone(),
+                ],
+                tool_defs.clone(),
+            ),
+        )
+        .await;
+    assert!(stale.is_err());
+    assert_eq!(server.request_count(), 1);
+
+    let mut malformed_assistant = first.message;
+    malformed_assistant.extra[PROVIDER_CONTINUATION_KEY]["payload"][2]["call_id"] =
+        json!("wrong-call-id");
+    let malformed = provider
+        .complete(
+            &scope,
+            &request(
+                provider_id,
+                vec![
+                    DialogMessage::user("Read notes.txt", 1),
+                    malformed_assistant,
+                    result,
+                ],
+                tool_defs,
+            ),
+        )
+        .await;
+    assert!(malformed.is_err());
+    assert_eq!(server.request_count(), 1);
+}
+
+#[tokio::test]
+async fn openai_sse_assembles_indexed_items_and_completed_terminal() {
+    let output = vec![
+        json!({
+            "id": "msg_stream",
+            "type": "message",
+            "status": "completed",
+            "role": "assistant",
+            "content": [
+                {"type": "output_text", "text": "Hello"},
+                {"type": "output_text", "text": "."},
+            ],
+        }),
+        json!({
+            "id": "fc_item_stream",
+            "type": "function_call",
+            "status": "completed",
+            "call_id": "call_stream",
+            "name": "read_file",
+            "arguments": "{\"path\":\"notes.txt\"}",
+        }),
+    ];
+    let frames = vec![
+        frame(
+            "response.created",
+            json!({"response": {
+                "id": "resp_openai_stream",
+                "model": "gpt-test",
+                "status": "in_progress",
+                "output": [],
+            }}),
+        ),
+        frame(
+            "response.output_item.added",
+            json!({
+                "output_index": 0,
+                "item": {
+                    "id": "msg_stream",
+                    "type": "message",
+                    "status": "in_progress",
+                    "role": "assistant",
+                    "content": [],
+                },
+            }),
+        ),
+        frame(
+            "response.content_part.added",
+            json!({
+                "item_id": "msg_stream",
+                "output_index": 0,
+                "content_index": 0,
+                "part": {"type": "output_text", "text": ""},
+            }),
+        ),
+        frame(
+            "response.output_text.delta",
+            json!({
+                "item_id": "msg_stream",
+                "output_index": 0,
+                "content_index": 0,
+                "delta": "Hello",
+            }),
+        ),
+        frame(
+            "response.output_text.done",
+            json!({
+                "item_id": "msg_stream",
+                "output_index": 0,
+                "content_index": 0,
+                "text": "Hello",
+            }),
+        ),
+        frame(
+            "response.content_part.done",
+            json!({
+                "item_id": "msg_stream",
+                "output_index": 0,
+                "content_index": 0,
+                "part": {"type": "output_text", "text": "Hello"},
+            }),
+        ),
+        frame(
+            "response.content_part.added",
+            json!({
+                "item_id": "msg_stream",
+                "output_index": 0,
+                "content_index": 1,
+                "part": {"type": "output_text", "text": ""},
+            }),
+        ),
+        frame(
+            "response.output_text.delta",
+            json!({
+                "item_id": "msg_stream",
+                "output_index": 0,
+                "content_index": 1,
+                "delta": ".",
+            }),
+        ),
+        frame(
+            "response.output_text.done",
+            json!({
+                "item_id": "msg_stream",
+                "output_index": 0,
+                "content_index": 1,
+                "text": ".",
+            }),
+        ),
+        frame(
+            "response.content_part.done",
+            json!({
+                "item_id": "msg_stream",
+                "output_index": 0,
+                "content_index": 1,
+                "part": {"type": "output_text", "text": "."},
+            }),
+        ),
+        frame(
+            "response.output_item.done",
+            json!({"output_index": 0, "item": output[0].clone()}),
+        ),
+        frame(
+            "response.output_item.added",
+            json!({
+                "output_index": 1,
+                "item": {
+                    "id": "fc_item_stream",
+                    "type": "function_call",
+                    "status": "in_progress",
+                    "call_id": "call_stream",
+                    "name": "read_file",
+                    "arguments": "",
+                },
+            }),
+        ),
+        frame(
+            "response.function_call_arguments.delta",
+            json!({
+                "item_id": "fc_item_stream",
+                "output_index": 1,
+                "delta": "{\"path\":",
+            }),
+        ),
+        frame(
+            "response.function_call_arguments.delta",
+            json!({
+                "item_id": "fc_item_stream",
+                "output_index": 1,
+                "delta": "\"notes.txt\"}",
+            }),
+        ),
+        frame(
+            "response.function_call_arguments.done",
+            json!({
+                "item_id": "fc_item_stream",
+                "output_index": 1,
+                "arguments": "{\"path\":\"notes.txt\"}",
+            }),
+        ),
+        frame(
+            "response.output_item.done",
+            json!({"output_index": 1, "item": output[1].clone()}),
+        ),
+        frame(
+            "response.completed",
+            json!({"response": terminal_response("resp_openai_stream", "gpt-test", output.clone())}),
+        ),
+    ];
+    let server = MockServer::start(vec![Reply::sse(frames)]).await;
+    let provider_id = "openai-stream";
+    let provider = provider(&server, provider_id, ResponsesDialect::Openai);
+    let scope = Scope::new_root(ConfigDocument::new());
+    let mut stream = provider
+        .stream(
+            &scope,
+            &request(
+                provider_id,
+                vec![DialogMessage::user("Say hello", 1)],
+                tools(),
+            ),
+        )
+        .await
+        .expect("start OpenAI Responses stream");
+
+    let mut events = Vec::new();
+    while let Some(event) = stream.next().await {
+        events.push(event.expect("OpenAI Responses stream event"));
+    }
+    assert_eq!(events.len(), 3);
+    assert_eq!(events[0], LlmStreamEvent::TextDelta("Hello".to_string()));
+    assert_eq!(events[1], LlmStreamEvent::TextDelta(".".to_string()));
+    let LlmStreamEvent::Completed(response) = &events[2] else {
+        panic!("expected OpenAI Responses terminal, got {:?}", events[2]);
+    };
+    assert_eq!(response.message.content, "Hello.");
+    assert_eq!(response.finish_reason, FinishReason::ToolCalls);
+    assert_eq!(response.message.tool_calls[0].id, "call_stream");
+    assert_eq!(response.message.tool_calls[0].name, "read_file");
+    assert_eq!(response.message.tool_calls[0].arguments["path"], json!("notes.txt"));
+    assert_eq!(response.usage.input_tokens, 11);
+    assert_eq!(response.usage.output_tokens, 7);
+    assert_eq!(response.extra["id"], json!("resp_openai_stream"));
+    assert!(response.message.extra.contains_key(PROVIDER_CONTINUATION_KEY));
+    let body = server.requests()[0].json();
+    assert_eq!(body["stream"], json!(true));
+    assert_eq!(body["store"], json!(false));
+    assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
+    assert!(body.get("previous_response_id").is_none());
+}
+
+#[tokio::test]
+async fn rejects_changed_function_identity_and_conflicting_done_items() {
+    let original_added = function_call_item(
+        "fc_identity",
+        "call_identity",
+        "read_file",
+        Some(""),
+        "in_progress",
+    );
+    let original_done = function_call_item(
+        "fc_identity",
+        "call_identity",
+        "read_file",
+        Some("{}"),
+        "completed",
+    );
+    let changed_call_id = function_call_item(
+        "fc_identity",
+        "call_changed",
+        "read_file",
+        Some("{}"),
+        "completed",
+    );
+    let changed_name = function_call_item(
+        "fc_identity",
+        "call_identity",
+        "write_file",
+        Some("{}"),
+        "completed",
+    );
+    let changed_item_id = function_call_item(
+        "fc_changed",
+        "call_identity",
+        "read_file",
+        Some("{}"),
+        "completed",
+    );
+    let first_done = function_call_item(
+        "fc_identity",
+        "call_identity",
+        "read_file",
+        Some("{\"path\":\"first\"}"),
+        "completed",
+    );
+    let second_done = function_call_item(
+        "fc_identity",
+        "call_identity",
+        "read_file",
+        Some("{\"path\":\"second\"}"),
+        "completed",
+    );
+    let scenarios = vec![
+        (
+            "call_id changed at done",
+            original_added.clone(),
+            vec![changed_call_id.clone()],
+            changed_call_id.clone(),
+        ),
+        (
+            "name changed at done",
+            original_added.clone(),
+            vec![changed_name.clone()],
+            changed_name.clone(),
+        ),
+        (
+            "item id changed at done",
+            original_added.clone(),
+            vec![changed_item_id.clone()],
+            changed_item_id.clone(),
+        ),
+        (
+            "call_id changed at terminal",
+            original_added.clone(),
+            vec![original_done.clone()],
+            changed_call_id,
+        ),
+        (
+            "name changed at terminal",
+            original_added.clone(),
+            vec![original_done.clone()],
+            changed_name,
+        ),
+        (
+            "item id changed at terminal",
+            original_added.clone(),
+            vec![original_done.clone()],
+            changed_item_id,
+        ),
+        (
+            "duplicate done conflicted",
+            original_added,
+            vec![first_done, second_done.clone()],
+            second_done,
+        ),
+    ];
+
+    for (case, added, done_items, terminal_item) in scenarios {
+        let mut frames = vec![frame(
+            "response.output_item.added",
+            json!({"output_index": 0, "item": added}),
+        )];
+        frames.extend(done_items.into_iter().map(|item| {
+            frame(
+                "response.output_item.done",
+                json!({"output_index": 0, "item": item}),
+            )
+        }));
+        frames.push(frame(
+            "response.completed",
+            json!({"response": terminal_response("resp_identity", "gpt-test", vec![terminal_item])}),
+        ));
+        let server = MockServer::start(vec![Reply::sse(frames)]).await;
+        let provider_id = "openai-identity";
+        let provider = provider(&server, provider_id, ResponsesDialect::Openai);
+        let scope = Scope::new_root(ConfigDocument::new());
+        let mut stream = provider
+            .stream(
+                &scope,
+                &request(
+                    provider_id,
+                    vec![DialogMessage::user("Read the file", 1)],
+                    tools(),
+                ),
+            )
+            .await
+            .expect("start function identity stream");
+        let mut saw_error = false;
+        let mut saw_completed = false;
+        while let Some(event) = stream.next().await {
+            match event {
+                Err(_) => saw_error = true,
+                Ok(LlmStreamEvent::Completed(_)) => saw_completed = true,
+                Ok(_) => {}
+            }
+        }
+        assert!(saw_error, "case {case} should fail");
+        assert!(!saw_completed, "case {case} must not commit a call");
+    }
+}
+
+#[tokio::test]
+async fn unscoped_reasoning_tool_calls_fail_but_plain_calls_remain_valid() {
+    let provider_id = "openai-unscoped";
+    let reasoning_and_call = vec![
+        json!({
+            "id": "rs_unscoped",
+            "type": "reasoning",
+            "status": "completed",
+            "summary": [{"type": "summary_text", "text": "Need continuation."}],
+        }),
+        function_call_item("fc_unscoped", "call_unscoped", "read_file", Some("{}"), "completed"),
+    ];
+    let plain_call = vec![function_call_item(
+        "fc_plain",
+        "call_plain",
+        "read_file",
+        None,
+        "completed",
+    )];
+    let server = MockServer::start(vec![
+        Reply::json(terminal_response("resp_reasoning_call", "gpt-test", reasoning_and_call.clone())),
+        Reply::json(terminal_response("resp_plain_call", "gpt-test", plain_call)),
+        Reply::sse(vec![frame(
+            "response.completed",
+            json!({"response": terminal_response("resp_reasoning_stream", "gpt-test", reasoning_and_call)}),
+        )]),
+    ])
+    .await;
+    let mut provider_settings = settings(&format!("{}/v1", server.base_url()));
+    provider_settings.native_context_scope = None;
+    let provider = ResponsesProvider::new(
+        provider_id,
+        provider_settings,
+        ResponsesDialect::Openai,
+        Arc::new(MapEnv::default()),
+    )
+    .expect("build unscoped Responses provider");
+    let scope = Scope::new_root(ConfigDocument::new());
+    let request = request(
+        provider_id,
+        vec![DialogMessage::user("Use a tool", 1)],
+        tools(),
+    );
+
+    let error = provider
+        .complete(&scope, &request)
+        .await
+        .expect_err("reasoning plus tool calls require retained native state");
+    assert!(error.to_string().contains("without native_context_scope"));
+
+    let response = provider
+        .complete(&scope, &request)
+        .await
+        .expect("plain unscoped tool call remains valid");
+    assert_eq!(response.message.tool_calls.len(), 1);
+    assert_eq!(response.message.tool_calls[0].id, "call_plain");
+    assert!(response.message.tool_calls[0].arguments.is_empty());
+    assert!(!response.message.extra.contains_key(PROVIDER_CONTINUATION_KEY));
+
+    let mut stream = provider
+        .stream(&scope, &request)
+        .await
+        .expect("start unscoped reasoning/tool stream");
+    let mut saw_stream_error = false;
+    let mut saw_completed = false;
+    while let Some(event) = stream.next().await {
+        match event {
+            Err(_) => saw_stream_error = true,
+            Ok(LlmStreamEvent::Completed(_)) => saw_completed = true,
+            Ok(_) => {}
+        }
+    }
+    assert!(saw_stream_error);
+    assert!(!saw_completed);
+}
+
+#[tokio::test]
+async fn completed_missing_arguments_follow_approved_responses_default() {
+    let provider_id = "openai-missing-arguments";
+    let output = vec![function_call_item(
+        "fc_missing_args",
+        "call_missing_args",
+        "read_file",
+        None,
+        "completed",
+    )];
+    let server = MockServer::start(vec![Reply::json(terminal_response(
+        "resp_missing_args",
+        "gpt-test",
+        output,
+    ))])
+    .await;
+    let provider = provider(&server, provider_id, ResponsesDialect::Openai);
+    let scope = Scope::new_root(ConfigDocument::new());
+    let response = provider
+        .complete(
+            &scope,
+            &request(
+                provider_id,
+                vec![DialogMessage::user("Use the tool", 1)],
+                tools(),
+            ),
+        )
+        .await
+        .expect("missing Responses arguments map to an empty object per LLM-API-03");
+    assert_eq!(response.message.tool_calls.len(), 1);
+    assert!(response.message.tool_calls[0].arguments.is_empty());
+}
+
+#[tokio::test]
+async fn deepseek_sse_preserves_plaintext_output_and_uses_its_terminal() {
+    let output = vec![
+        json!({
+            "id": "rs_deepseek",
+            "type": "reasoning",
+            "status": "completed",
+            "content": [{"type": "reasoning_text", "text": "Plan briefly."}],
+        }),
+        json!({
+            "id": "msg_deepseek",
+            "type": "message",
+            "status": "completed",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "DeepSeek answer."}],
+        }),
+    ];
+    let mut sequence_number = 0;
+    let mut semantic_frame = |kind: &str, mut value: Value| {
+        value["sequence_number"] = json!(sequence_number);
+        sequence_number += 1;
+        frame(kind, value)
+    };
+    let frames = vec![
+        semantic_frame(
+            "response.created",
+            json!({"response": {
+                "id": "resp_deepseek_stream",
+                "model": "deepseek-flash",
+                "status": "in_progress",
+                "output": [],
+            }}),
+        ),
+        semantic_frame(
+            "response.output_item.added",
+            json!({
+                "output_index": 0,
+                "item": {"id": "rs_deepseek", "type": "reasoning", "status": "in_progress"},
+            }),
+        ),
+        semantic_frame(
+            "response.reasoning_text.delta",
+            json!({
+                "item_id": "rs_deepseek",
+                "output_index": 0,
+                "delta": "Plan briefly.",
+            }),
+        ),
+        semantic_frame(
+            "response.reasoning_text.done",
+            json!({
+                "item_id": "rs_deepseek",
+                "output_index": 0,
+                "text": "Plan briefly.",
+            }),
+        ),
+        semantic_frame(
+            "response.output_item.done",
+            json!({"output_index": 0, "item": output[0].clone()}),
+        ),
+        semantic_frame(
+            "response.output_item.added",
+            json!({
+                "output_index": 1,
+                "item": {"id": "msg_deepseek", "type": "message", "status": "in_progress"},
+            }),
+        ),
+        semantic_frame(
+            "response.output_text.delta",
+            json!({
+                "item_id": "msg_deepseek",
+                "output_index": 1,
+                "delta": "DeepSeek answer.",
+            }),
+        ),
+        semantic_frame(
+            "response.output_text.done",
+            json!({
+                "item_id": "msg_deepseek",
+                "output_index": 1,
+                "text": "DeepSeek answer.",
+            }),
+        ),
+        semantic_frame(
+            "response.output_item.done",
+            json!({"output_index": 1, "item": output[1].clone()}),
+        ),
+        semantic_frame(
+            "response.completed",
+            json!({"response": terminal_response("resp_deepseek_stream", "deepseek-flash", output.clone())}),
+        ),
+    ];
+    let server = MockServer::start(vec![Reply::sse(frames)]).await;
+    let provider_id = "deepseek-primary";
+    let provider = provider(&server, provider_id, ResponsesDialect::Deepseek);
+    let scope = Scope::new_root(ConfigDocument::new());
+    let mut request = request(
+        provider_id,
+        vec![DialogMessage::user("Answer carefully", 1)],
+        tools(),
+    );
+    request.model = "deepseek-flash".to_string();
+    request.thinking_level = Some(rcode_protocol::ThinkingLevel::Xhigh);
+    let mut stream = provider
+        .stream(&scope, &request)
+        .await
+        .expect("start DeepSeek Responses stream");
+
+    let mut events = Vec::new();
+    while let Some(event) = stream.next().await {
+        events.push(event.expect("DeepSeek Responses stream event"));
+    }
+    assert_eq!(events.len(), 3);
+    assert_eq!(events[0], LlmStreamEvent::ThinkingDelta("Plan briefly.".to_string()));
+    assert_eq!(events[1], LlmStreamEvent::TextDelta("DeepSeek answer.".to_string()));
+    let LlmStreamEvent::Completed(response) = &events[2] else {
+        panic!("expected DeepSeek Responses terminal, got {:?}", events[2]);
+    };
+    assert_eq!(response.message.content, "DeepSeek answer.");
+    assert_eq!(response.message.extra[PROVIDER_CONTINUATION_KEY]["payload"], json!(output.clone()));
+    assert_eq!(response.extra["thinking"], json!("Plan briefly."));
+    assert_eq!(response.extra["id"], json!("resp_deepseek_stream"));
+
+    let body = server.requests()[0].json();
+    assert_eq!(body["stream"], json!(true));
+    assert!(body.get("store").is_none());
+    assert!(body.get("previous_response_id").is_none());
+    assert!(body.get("include").is_none());
+    assert_eq!(body["tools"][0]["type"], json!("function"));
+    assert!(body["tools"][0].get("function").is_none());
+    assert_eq!(body["reasoning"]["effort"], json!("max"));
+    assert_eq!(server.requests()[0].path, "/responses");
+}
+
+#[tokio::test]
+async fn incomplete_failed_and_unterminated_streams_never_commit_tool_calls() {
+    let incomplete = json!({
+        "id": "resp_incomplete",
+        "object": "response",
+        "status": "incomplete",
+        "model": "gpt-test",
+        "incomplete_details": {"reason": "max_output_tokens"},
+        "output": [{
+            "id": "fc_partial",
+            "type": "function_call",
+            "status": "incomplete",
+            "call_id": "call_partial",
+            "name": "read_file",
+            "arguments": null,
+        }],
+        "usage": {"input_tokens": 5, "output_tokens": 64},
+    });
+
+    let incomplete_frames = vec![
+        frame(
+            "response.output_item.added",
+            json!({
+                "output_index": 0,
+                "item": {
+                    "id": "fc_partial",
+                    "type": "function_call",
+                    "status": "in_progress",
+                    "call_id": "call_partial",
+                    "name": "read_file",
+                    "arguments": "",
+                },
+            }),
+        ),
+        frame(
+            "response.output_item.done",
+            json!({"output_index": 0, "item": incomplete["output"][0].clone()}),
+        ),
+        frame("response.incomplete", json!({"response": incomplete.clone()})),
+    ];
+    let failed = json!({
+        "id": "resp_failed",
+        "object": "response",
+        "status": "failed",
+        "model": "gpt-test",
+        "output": [],
+        "error": {"code": "server_error", "message": "failed"},
+    });
+    let unterminated_frames = vec![frame(
+        "response.output_item.added",
+        json!({
+            "output_index": 0,
+            "item": {
+                "id": "fc_unterminated",
+                "type": "function_call",
+                "status": "in_progress",
+                "call_id": "call_unterminated",
+                "name": "read_file",
+                "arguments": "",
+            },
+        }),
+    )];
+    let server = MockServer::start(vec![
+        Reply::sse(incomplete_frames),
+        Reply::sse(vec![frame("response.failed", json!({"response": failed}))]),
+        Reply::sse(unterminated_frames),
+    ])
+    .await;
+    let provider_id = "openai-terminals";
+    let provider = provider(&server, provider_id, ResponsesDialect::Openai);
+    let scope = Scope::new_root(ConfigDocument::new());
+    let request = request(
+        provider_id,
+        vec![DialogMessage::user("Use a tool", 1)],
+        tools(),
+    );
+
+    let mut incomplete_stream = provider
+        .stream(&scope, &request)
+        .await
+        .expect("start incomplete Responses stream");
+    let mut incomplete_events = Vec::new();
+    while let Some(event) = incomplete_stream.next().await {
+        incomplete_events.push(event.expect("incomplete terminal event"));
+    }
+    assert_eq!(incomplete_events.len(), 1);
+    let LlmStreamEvent::Completed(incomplete_response) = &incomplete_events[0] else {
+        panic!("expected max-token terminal, got {:?}", incomplete_events[0]);
+    };
+    assert_eq!(incomplete_response.finish_reason, FinishReason::MaxTokens);
+    assert!(incomplete_response.message.tool_calls.is_empty());
+    assert!(!incomplete_response.message.extra.contains_key(PROVIDER_CONTINUATION_KEY));
+
+    let mut failed_stream = provider
+        .stream(&scope, &request)
+        .await
+        .expect("start failed Responses stream");
+    let mut saw_failed_terminal = false;
+    while let Some(event) = failed_stream.next().await {
+        match event {
+            Err(_) => saw_failed_terminal = true,
+            Ok(LlmStreamEvent::Completed(_)) => panic!("failed response was committed"),
+            Ok(_) => {}
+        }
+    }
+    assert!(saw_failed_terminal);
+
+    let mut unterminated_stream = provider
+        .stream(&scope, &request)
+        .await
+        .expect("start unterminated Responses stream");
+    let mut saw_eof_error = false;
+    while let Some(event) = unterminated_stream.next().await {
+        match event {
+            Err(_) => saw_eof_error = true,
+            Ok(LlmStreamEvent::Completed(_)) => panic!("unterminated response was committed"),
+            Ok(_) => {}
+        }
+    }
+    assert!(saw_eof_error);
+}
+
+#[tokio::test]
+async fn provider_errors_and_decoder_failures_do_not_echo_payloads() {
+    let upstream_secret = "upstream-message-secret";
+    let sse_decoder_secret = "sse-decoder-secret";
+    let failed_secret = "failed-response-secret";
+    let json_decoder_secret = "json-decoder-secret";
+    let argument_decoder_secret = "argument-decoder-secret";
+    let malformed_sse = format!(
+        "event: response.created\ndata: {{\"secret\":\"{sse_decoder_secret}\", broken}}\n\n"
+    );
+    let failed_response = json!({
+        "id": "resp_failed_secret",
+        "object": "response",
+        "status": "failed",
+        "model": "gpt-test",
+        "output": [],
+        "error": {"message": failed_secret},
+    });
+    let invalid_json_reply = Reply::Response {
+        status: 200,
+        content_type: "application/json",
+        body: format!("{{\"secret\":\"{json_decoder_secret}\", broken}}"),
+    };
+    let invalid_arguments = format!("not-json-{argument_decoder_secret}");
+    let invalid_arguments_response = terminal_response(
+        "resp_bad_arguments",
+        "gpt-test",
+        vec![function_call_item(
+            "fc_bad_arguments",
+            "call_bad_arguments",
+            "read_file",
+            Some(invalid_arguments.as_str()),
+            "completed",
+        )],
+    );
+    let server = MockServer::start(vec![
+        Reply::sse(vec![frame("error", json!({"message": upstream_secret}))]),
+        Reply::sse(vec![malformed_sse]),
+        Reply::sse(vec![frame(
+            "response.failed",
+            json!({"response": failed_response}),
+        )]),
+        invalid_json_reply,
+        Reply::json(invalid_arguments_response),
+    ])
+    .await;
+    let provider_id = "openai-redacted-errors";
+    let provider = provider(&server, provider_id, ResponsesDialect::Openai);
+    let scope = Scope::new_root(ConfigDocument::new());
+    let request = request(
+        provider_id,
+        vec![DialogMessage::user("Read the file", 1)],
+        tools(),
+    );
+
+    let stream_error = stream_error_text(&provider, &scope, &request).await;
+    assert!(!stream_error.contains(upstream_secret));
+    let sse_decode_error = stream_error_text(&provider, &scope, &request).await;
+    assert!(!sse_decode_error.contains(sse_decoder_secret));
+    let failed_error = stream_error_text(&provider, &scope, &request).await;
+    assert!(!failed_error.contains(failed_secret));
+
+    let json_decode_error = provider
+        .complete(&scope, &request)
+        .await
+        .expect_err("malformed JSON response must fail");
+    assert!(!json_decode_error.to_string().contains(json_decoder_secret));
+    let argument_error = provider
+        .complete(&scope, &request)
+        .await
+        .expect_err("malformed function arguments must fail");
+    assert!(!argument_error.to_string().contains(argument_decoder_secret));
+}

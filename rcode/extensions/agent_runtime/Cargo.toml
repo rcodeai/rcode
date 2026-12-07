@@ -15,6 +15,7 @@ async-trait = { workspace = true }
 futures-util = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
 # `macros` is required for `tokio::select!` (cancellation-aware racing) and `#[tokio::test]`.
 tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
 tracing = { workspace = true }

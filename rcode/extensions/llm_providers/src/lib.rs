@@ -1,9 +1,9 @@
 //! `rcode-llm-providers`: pure-Rust rustls LLM adapters registered into `ProviderRegistry`.
 //!
-//! The extension ships feature-gated OpenAI Chat Completions, Anthropic Messages, and generic
-//! OpenAI-compatible adapters. Every adapter is a thin wire-protocol implementation behind
-//! `rcode_protocol::LlmProvider` (`PROTO-API-05`): no conversation history, no tool execution,
-//! and no sibling extension coupling (`LLM-EXC-01`, `LLM-EXC-02`, `LLM-EXC-04`).
+//! The extension ships feature-gated OpenAI Responses, Anthropic Messages, OpenAI-compatible Chat
+//! Completions, and DeepSeek Responses adapters. Every adapter is a thin wire-protocol
+//! implementation behind `rcode_protocol::LlmProvider` (`PROTO-API-05`): no conversation history,
+//! no tool execution, and no sibling extension coupling (`LLM-EXC-01`, `LLM-EXC-02`, `LLM-EXC-04`).
 //!
 //! Spec: LLM-API-01, LLM-API-02, LLM-API-03, LLM-API-04, LLM-ACC-01..06
 
@@ -12,8 +12,10 @@
 #[cfg(feature = "anthropic")]
 mod anthropic;
 mod config;
-#[cfg(any(feature = "openai", feature = "openai-compat"))]
+#[cfg(feature = "openai-compat")]
 mod openai;
+#[cfg(any(feature = "openai", feature = "openai-compat"))]
+mod responses;
 #[cfg(any(feature = "openai", feature = "anthropic", feature = "openai-compat"))]
 mod schema;
 #[cfg(any(feature = "openai", feature = "anthropic", feature = "openai-compat"))]
@@ -26,8 +28,10 @@ pub use anthropic::AnthropicProvider;
 pub use config::{
     ApiKeySource, EnvSource, LlmProvidersConfig, ProviderEntryConfig, ProviderSettings, SystemEnv,
 };
+#[cfg(feature = "openai-compat")]
+pub use openai::OpenAiCompatProvider;
 #[cfg(any(feature = "openai", feature = "openai-compat"))]
-pub use openai::OpenAiProvider;
+pub use responses::{ResponsesDialect, ResponsesProvider};
 
 use config::{
     default_api_key_env, default_base_url, kind_enabled, load_config, validate_config,
@@ -139,6 +143,8 @@ impl LlmProvidersExtension {
         };
         let settings = ProviderSettings {
             base_url,
+            chat_protocol: entry.chat_protocol.clone(),
+            native_context_scope: entry.native_context_scope.clone(),
             api_key,
             default_timeout_ms: entry.default_timeout_ms,
             default_max_retries: entry.default_max_retries,
@@ -147,17 +153,26 @@ impl LlmProvidersExtension {
         let env = Arc::clone(&self.env);
         match entry.kind.as_str() {
             #[cfg(feature = "openai")]
-            "openai" => Ok(Arc::new(OpenAiProvider::with_client(
+            "openai" => Ok(Arc::new(ResponsesProvider::with_client(
+                self.client.clone(),
+                provider_id,
+                settings,
+                ResponsesDialect::Openai,
+                env,
+            )?)),
+            #[cfg(feature = "openai-compat")]
+            "openai_compat" => Ok(Arc::new(OpenAiCompatProvider::with_client(
                 self.client.clone(),
                 provider_id,
                 settings,
                 env,
             )?)),
             #[cfg(feature = "openai-compat")]
-            "openai_compat" => Ok(Arc::new(OpenAiProvider::with_client(
+            "deepseek_responses" => Ok(Arc::new(ResponsesProvider::with_client(
                 self.client.clone(),
                 provider_id,
                 settings,
+                ResponsesDialect::Deepseek,
                 env,
             )?)),
             #[cfg(feature = "anthropic")]

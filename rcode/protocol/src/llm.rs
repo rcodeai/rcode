@@ -2,11 +2,16 @@
 //!
 //! Spec: PROTO-API-05, PROTO-DEC-02, PROTO-DEC-03
 
-use crate::{DialogMessage, FinishReason, ThinkingLevel, TokenUsage, ToolDefinition};
+use crate::{
+    DialogMessage, FinishReason, Role, ThinkingLevel, TokenUsage, ToolCallRequest, ToolDefinition,
+    PROVIDER_CONTINUATION_KEY, THINKING_DISPLAY_KEY,
+};
+use crate::domain::DebugSafeExtra;
 use futures_core::Stream;
 use rcode_core::{CoreError, CoreResult, Scope};
+use serde::ser::SerializeMap;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::{Arc, PoisonError, RwLock};
@@ -17,7 +22,7 @@ use std::sync::{Arc, PoisonError, RwLock};
 /// `rcode-protocol`.
 ///
 /// Spec: PROTO-API-05
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct LlmRequest {
     pub provider: String,
     pub model: String,
@@ -40,16 +45,45 @@ pub struct LlmRequest {
     pub extra: serde_json::Map<String, Value>,
 }
 
+impl std::fmt::Debug for LlmRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LlmRequest")
+            .field("provider", &self.provider)
+            .field("model", &self.model)
+            .field("system_prompt", &self.system_prompt)
+            .field("messages", &self.messages)
+            .field("tools", &self.tools)
+            .field("temperature", &self.temperature)
+            .field("max_tokens", &self.max_tokens)
+            .field("timeout_ms", &self.timeout_ms)
+            .field("max_retries", &self.max_retries)
+            .field("thinking_level", &self.thinking_level)
+            .field("extra", &DebugSafeExtra(&self.extra))
+            .finish()
+    }
+}
+
 /// One fully assembled LLM response.
 ///
 /// Spec: PROTO-API-05
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LlmResponse {
     pub message: DialogMessage,
     pub finish_reason: FinishReason,
     pub usage: TokenUsage,
     #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
     pub extra: serde_json::Map<String, Value>,
+}
+
+impl std::fmt::Debug for LlmResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LlmResponse")
+            .field("message", &self.message)
+            .field("finish_reason", &self.finish_reason)
+            .field("usage", &self.usage)
+            .field("extra", &DebugSafeExtra(&self.extra))
+            .finish()
+    }
 }
 
 /// Incremental event emitted by a streaming LLM call.
@@ -72,12 +106,217 @@ pub type LlmEventStream = Pin<
     Box<dyn Stream<Item = rcode_core::CoreResult<LlmStreamEvent>> + Send>,
 >;
 
+/// Native wire dialect for provider-owned continuation state.
+///
+/// Spec: PROTO-API-05
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NativeContinuationDialect {
+    /// Anthropic Messages wire dialect.
+    AnthropicMessages,
+    /// DeepSeek Chat Completions wire dialect.
+    DeepseekChat,
+    /// Kimi Chat Completions wire dialect.
+    KimiChat,
+    /// OpenAI Responses API wire dialect, not Chat Completions.
+    OpenaiResponses,
+    /// DeepSeek Responses API wire dialect, distinct from `DeepseekChat`.
+    DeepseekResponses,
+}
+
+/// Provider capability for producing and replaying native continuation state.
+///
+/// Spec: PROTO-API-05
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativeContinuationCapability {
+    pub dialect: NativeContinuationDialect,
+    /// Stable, nonsecret adapter label; change it whenever the effective route/account identity changes.
+    pub scope: String,
+}
+
+/// Versioned provider-native continuation envelope stored in assistant message metadata.
+///
+/// Spec: PROTO-API-05
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderContinuation {
+    /// The only currently defined envelope version is `1`.
+    pub version: u32,
+    /// Exact `LlmProvider::id()` registration ID that produced this value.
+    pub provider: String,
+    /// Exact requested model string that produced this value.
+    pub model: String,
+    /// Native wire dialect; MUST match the producing adapter's capability.
+    pub dialect: NativeContinuationDialect,
+    /// Exact nonsecret scope label from the producing adapter's capability.
+    pub scope: String,
+    /// Complete dialect-owned opaque wire JSON; preserve its value and array order.
+    pub payload: Value,
+    /// Version-1 lowercase hexadecimal SHA-256 fingerprint of the required message prefix.
+    pub prefix: String,
+}
+
+impl std::fmt::Debug for ProviderContinuation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProviderContinuation")
+            .field("version", &self.version)
+            .field("provider", &self.provider)
+            .field("model", &self.model)
+            .field("dialect", &self.dialect)
+            .field("scope", &self.scope)
+            .finish()
+    }
+}
+
+/// Failure to construct the canonical request-prefix preimage.
+#[derive(Debug)]
+pub enum NativeContinuationPrefixError {
+    PrefixLengthOutOfRange { prefix_len: usize, message_count: usize },
+    Serialization(serde_json::Error),
+}
+
+#[derive(Serialize)]
+struct NativeContinuationRequestPrefix<'a> {
+    provider: &'a str,
+    model: &'a str,
+    system_prompt: &'a Option<String>,
+    messages: Vec<NativeContinuationMessagePrefix<'a>>,
+    tools: &'a [ToolDefinition],
+    temperature: &'a Option<f32>,
+    max_tokens: &'a Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thinking_level: Option<&'a ThinkingLevel>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    extra: Option<NativeContinuationExtra<'a>>,
+}
+
+#[derive(Serialize)]
+struct NativeContinuationMessagePrefix<'a> {
+    role: Role,
+    content: &'a str,
+    tool_calls: &'a [ToolCallRequest],
+    tool_call_id: Option<&'a str>,
+    extra: NativeContinuationExtra<'a>,
+}
+
+struct NativeContinuationExtra<'a>(&'a Map<String, Value>);
+
+impl NativeContinuationExtra<'_> {
+    fn filtered_len(&self) -> usize {
+        let mut entry_count = self.0.len();
+        if self.0.contains_key(THINKING_DISPLAY_KEY) {
+            entry_count -= 1;
+        }
+        if self.0.contains_key(PROVIDER_CONTINUATION_KEY) {
+            entry_count -= 1;
+        }
+        entry_count
+    }
+}
+
+impl Serialize for NativeContinuationExtra<'_> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        let mut map = serializer.serialize_map(Some(self.filtered_len()))?;
+        for (key, value) in self.0 {
+            if key.as_str() == THINKING_DISPLAY_KEY || key.as_str() == PROVIDER_CONTINUATION_KEY {
+                continue;
+            }
+            map.serialize_entry(key, value)?;
+        }
+        map.end()
+    }
+}
+
+fn canonicalize_native_continuation_json(value: Value) -> Value {
+    match value {
+        Value::Array(values) => Value::Array(
+            values
+                .into_iter()
+                .map(canonicalize_native_continuation_json)
+                .collect(),
+        ),
+        Value::Object(values) => {
+            let mut entries: Vec<_> = values.into_iter().collect();
+            entries.sort_unstable_by(|(left, _), (right, _)| {
+                left.as_bytes().cmp(right.as_bytes())
+            });
+            let mut canonical = Map::new();
+            for (key, value) in entries {
+                canonical.insert(key, canonicalize_native_continuation_json(value));
+            }
+            Value::Object(canonical)
+        }
+        value => value,
+    }
+}
+
+/// Builds deterministic, domain-separated bytes for a prefix of an effective `LlmRequest`.
+/// Pure and zero-I/O; returns the canonical preimage and does not compute SHA-256.
+///
+/// Spec: PROTO-API-05
+pub fn native_continuation_prefix_bytes(
+    effective_request: &LlmRequest,
+    prefix_len: usize,
+) -> Result<Vec<u8>, NativeContinuationPrefixError> {
+    let message_count = effective_request.messages.len();
+    if prefix_len > message_count {
+        return Err(NativeContinuationPrefixError::PrefixLengthOutOfRange {
+            prefix_len,
+            message_count,
+        });
+    }
+
+    let messages = effective_request.messages[..prefix_len]
+        .iter()
+        .map(|message| NativeContinuationMessagePrefix {
+            role: message.role,
+            content: &message.content,
+            tool_calls: &message.tool_calls,
+            tool_call_id: message.tool_call_id.as_deref(),
+            extra: NativeContinuationExtra(&message.extra),
+        })
+        .collect();
+    let extra = NativeContinuationExtra(&effective_request.extra);
+    let extra = if extra.filtered_len() == 0 {
+        None
+    } else {
+        Some(extra)
+    };
+    let projection = NativeContinuationRequestPrefix {
+        provider: &effective_request.provider,
+        model: &effective_request.model,
+        system_prompt: &effective_request.system_prompt,
+        messages,
+        tools: &effective_request.tools,
+        temperature: &effective_request.temperature,
+        max_tokens: &effective_request.max_tokens,
+        thinking_level: effective_request.thinking_level.as_ref(),
+        extra,
+    };
+    let projection = serde_json::to_value(projection)
+        .map_err(NativeContinuationPrefixError::Serialization)?;
+    let projection = canonicalize_native_continuation_json(projection);
+
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(b"rcode.provider-continuation.prefix.v1\0");
+    serde_json::to_writer(&mut bytes, &projection)
+        .map_err(NativeContinuationPrefixError::Serialization)?;
+    Ok(bytes)
+}
+
 /// LLM provider implementation registered by official or user extensions.
 ///
 /// Spec: PROTO-API-05
 #[async_trait::async_trait]
 pub trait LlmProvider: Send + Sync {
     fn id(&self) -> &str;
+    /// Synchronous, object-safe capability query. The default keeps legacy providers opted out.
+    fn native_continuation(&self) -> Option<&NativeContinuationCapability> {
+        None
+    }
     async fn complete(&self, scope: &Scope, req: &LlmRequest) -> CoreResult<LlmResponse>;
     async fn stream(&self, scope: &Scope, req: &LlmRequest) -> CoreResult<LlmEventStream>;
 }

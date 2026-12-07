@@ -6,14 +6,14 @@
 //!
 //! Spec: LLM-API-02, LLM-API-03, LLM-ACC-03
 
-#![cfg(any(feature = "openai", feature = "openai-compat"))]
+#![cfg(feature = "openai-compat")]
 
 mod common;
 
 use common::{MapEnv, MockServer, Reply};
 use futures_util::StreamExt;
 use rcode_core::{ConfigDocument, CoreError, Scope};
-use rcode_llm_providers::{ApiKeySource, EnvSource, OpenAiProvider, ProviderSettings};
+use rcode_llm_providers::{ApiKeySource, EnvSource, OpenAiCompatProvider, ProviderSettings};
 use rcode_protocol::{LlmEventStream, LlmProvider, LlmRequest, LlmStreamEvent};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
@@ -21,12 +21,17 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::oneshot;
 
-const KEY_ENV: &str = "MOCK_OPENAI_KEY";
+const KEY_ENV: &str = "MOCK_CHAT_KEY";
 const FAST_TIMEOUT_MS: u64 = 50;
 const BODY_TIMEOUT_MS: u64 = 250;
 const STREAM_IDLE_TIMEOUT_MS: u64 = 250;
 const WAIT_BEFORE_RELEASE_MS: u64 = 200;
 const SAFETY_TIMEOUT: Duration = Duration::from_secs(2);
+
+const DIAGNOSTIC_URL_CANARY: &str = "diagnostic-url-canary";
+const CONFIGURED_HEADER_CANARY: &str = "configured-header-canary";
+const RESPONSE_HEADER_CANARY: &str = "response-header-canary";
+const UPSTREAM_MESSAGE_CANARY: &str = "upstream-message-canary";
 
 fn completion() -> Value {
     json!({
@@ -40,7 +45,7 @@ fn completion() -> Value {
 
 fn request(timeout_ms: Option<u64>, max_retries: Option<u32>) -> LlmRequest {
     LlmRequest {
-        provider: "openai".to_string(),
+        provider: "openai_compat".to_string(),
         model: "gpt-test".to_string(),
         thinking_level: None,
         system_prompt: None,
@@ -58,13 +63,14 @@ fn build_provider(
     server: &MockServer,
     default_timeout_ms: Option<u64>,
     default_max_retries: Option<u32>,
-) -> OpenAiProvider {
-    let env: Arc<dyn EnvSource> =
-        Arc::new(MapEnv::new(&[(KEY_ENV, "sk-loopback")]));
-    OpenAiProvider::new(
-        "openai",
+) -> OpenAiCompatProvider {
+    let env: Arc<dyn EnvSource> = Arc::new(MapEnv::new(&[(KEY_ENV, "sk-loopback")]));
+    OpenAiCompatProvider::new(
+        "openai_compat",
         ProviderSettings {
             base_url: format!("{}/v1", server.base_url()),
+            chat_protocol: Some("generic".to_string()),
+            native_context_scope: None,
             api_key: Some(ApiKeySource::Env(KEY_ENV.to_string())),
             default_timeout_ms,
             default_max_retries,
@@ -72,7 +78,72 @@ fn build_provider(
         },
         env,
     )
-    .expect("build OpenAI provider")
+    .expect("build OpenAI-compatible Chat provider")
+}
+
+fn build_diagnostic_provider(
+    server: &MockServer,
+    default_timeout_ms: Option<u64>,
+    default_max_retries: Option<u32>,
+) -> OpenAiCompatProvider {
+    let env: Arc<dyn EnvSource> = Arc::new(MapEnv::new(&[(KEY_ENV, "sk-loopback")]));
+    let mut extra_headers = HashMap::new();
+    extra_headers.insert(
+        "x-configured-diagnostic".to_string(),
+        CONFIGURED_HEADER_CANARY.to_string(),
+    );
+    OpenAiCompatProvider::new(
+        "openai_compat",
+        ProviderSettings {
+            base_url: format!(
+                "{}/{DIAGNOSTIC_URL_CANARY}/v1?access_token={DIAGNOSTIC_URL_CANARY}",
+                server.base_url()
+            ),
+            chat_protocol: Some("generic".to_string()),
+            native_context_scope: None,
+            api_key: Some(ApiKeySource::Env(KEY_ENV.to_string())),
+            default_timeout_ms,
+            default_max_retries,
+            extra_headers,
+        },
+        env,
+    )
+    .expect("build diagnostic OpenAI-compatible Chat provider")
+}
+
+fn diagnostic_body(code: Option<&str>, error_type: Option<&str>) -> Value {
+    let mut error = Map::new();
+    if let Some(code) = code {
+        error.insert("code".to_string(), json!(code));
+    }
+    if let Some(error_type) = error_type {
+        error.insert("type".to_string(), json!(error_type));
+    }
+    error.insert("message".to_string(), json!(UPSTREAM_MESSAGE_CANARY));
+    json!({"error": error})
+}
+
+fn canary_response_headers() -> Vec<(String, String)> {
+    vec![
+        (
+            "x-error-code".to_string(),
+            "model_access_denied".to_string(),
+        ),
+        (
+            "x-upstream-diagnostic".to_string(),
+            RESPONSE_HEADER_CANARY.to_string(),
+        ),
+    ]
+}
+
+fn assert_chat_requests(server: &MockServer, expected_count: usize) {
+    let requests = server.requests();
+    assert_eq!(requests.len(), expected_count);
+    for request in requests {
+        assert_eq!(request.method, "POST");
+        assert_eq!(request.path, "/v1/chat/completions");
+        assert_eq!(request.header("authorization"), Some("Bearer sk-loopback"));
+    }
 }
 
 fn scope() -> Scope {
@@ -109,6 +180,56 @@ fn assert_503(error: CoreError) {
     }
 }
 
+fn assert_failure_diagnostic(error: CoreError, status: u16, hint: Option<&str>) {
+    let reason = match status {
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        other => panic!("unexpected diagnostic status {other}"),
+    };
+    let mut expected = format!(
+        "openai_compat returned HTTP {status} ({reason}) for Chat Completions"
+    );
+    if let Some(hint) = hint {
+        expected.push_str("; ");
+        expected.push_str(hint);
+    }
+    let message = match &error {
+        CoreError::External { message, .. } => message,
+        other => panic!("expected HTTP status diagnostic, got {other:?}"),
+    };
+    assert_eq!(message, &expected);
+
+    let display = error.to_string();
+    let debug = format!("{error:?}");
+    for canary in [
+        DIAGNOSTIC_URL_CANARY,
+        CONFIGURED_HEADER_CANARY,
+        RESPONSE_HEADER_CANARY,
+        UPSTREAM_MESSAGE_CANARY,
+        "sk-loopback",
+    ] {
+        assert!(!display.contains(canary), "diagnostic leaked {canary}: {display}");
+        assert!(!debug.contains(canary), "diagnostic leaked {canary}: {debug}");
+    }
+}
+
+fn assert_diagnostic_requests(server: &MockServer, expected_count: usize) {
+    let requests = server.requests();
+    assert_eq!(requests.len(), expected_count);
+    for request in requests {
+        assert_eq!(request.method, "POST");
+        assert!(request.path.contains(DIAGNOSTIC_URL_CANARY));
+        assert!(request
+            .path
+            .contains(&format!("access_token={DIAGNOSTIC_URL_CANARY}")));
+        assert_eq!(
+            request.header("x-configured-diagnostic"),
+            Some(CONFIGURED_HEADER_CANARY)
+        );
+        assert_eq!(request.header("authorization"), Some("Bearer sk-loopback"));
+    }
+}
+
 #[tokio::test]
 async fn retry_budget_resolves_request_then_provider_default() {
     let scope = scope();
@@ -127,7 +248,7 @@ async fn retry_budget_resolves_request_then_provider_default() {
         .await
         .expect("configured default retries recover");
     assert_eq!(response.message.content, "ok");
-    assert_eq!(server.request_count(), 3);
+    assert_chat_requests(&server, 3);
 
     // `None` without a configured default means no retries.
     let server = MockServer::start(vec![
@@ -142,7 +263,7 @@ async fn retry_budget_resolves_request_then_provider_default() {
         Err(error) => error,
     };
     assert_503(error);
-    assert_eq!(server.request_count(), 1);
+    assert_chat_requests(&server, 1);
 
     // `Some(0)` disables a nonzero configured retry budget.
     let server = MockServer::start(vec![
@@ -157,7 +278,7 @@ async fn retry_budget_resolves_request_then_provider_default() {
         Err(error) => error,
     };
     assert_503(error);
-    assert_eq!(server.request_count(), 1);
+    assert_chat_requests(&server, 1);
 
     // A positive request budget overrides a zero configured budget.
     let server = MockServer::start(vec![
@@ -173,7 +294,7 @@ async fn retry_budget_resolves_request_then_provider_default() {
         .await
         .expect("positive request retries override the zero default");
     assert_eq!(response.message.content, "ok");
-    assert_eq!(server.request_count(), 3);
+    assert_chat_requests(&server, 3);
 }
 
 async fn assert_complete_has_no_early_deadline(
@@ -213,7 +334,7 @@ async fn assert_complete_has_no_early_deadline(
         .expect("completion after release")
         .expect("successful completion after release");
     assert_eq!(response.message.content, "ok");
-    assert_eq!(server.request_count(), 1);
+    assert_chat_requests(&server, 1);
 }
 
 #[tokio::test]
@@ -247,7 +368,7 @@ async fn configured_default_timeout_bounds_complete() {
         Err(error) => error,
     };
     assert_timeout(error, FAST_TIMEOUT_MS);
-    assert_eq!(server.request_count(), 1);
+    assert_chat_requests(&server, 1);
     drop(gate_tx);
 }
 
@@ -267,7 +388,7 @@ async fn positive_request_timeout_overrides_larger_provider_default() {
         Err(error) => error,
     };
     assert_timeout(error, FAST_TIMEOUT_MS);
-    assert_eq!(server.request_count(), 1);
+    assert_chat_requests(&server, 1);
     drop(gate_tx);
 }
 
@@ -295,7 +416,7 @@ async fn complete_timeout_covers_response_body() {
         Err(error) => error,
     };
     assert_timeout(error, BODY_TIMEOUT_MS);
-    assert_eq!(server.request_count(), 1);
+    assert_chat_requests(&server, 1);
     drop(gate_tx);
 }
 
@@ -315,7 +436,7 @@ async fn stream_header_acquisition_uses_default_timeout() {
         Err(error) => error,
     };
     assert_timeout(error, FAST_TIMEOUT_MS);
-    assert_eq!(server.request_count(), 1);
+    assert_chat_requests(&server, 1);
     drop(gate_tx);
 }
 
@@ -335,7 +456,7 @@ async fn stream_idle_gap_yields_timeout_event() {
     let mut stream = provider
         .stream(&scope, &req)
         .await
-        .expect("open OpenAI stream");
+        .expect("open Chat Completions stream");
     let event = tokio::time::timeout(SAFETY_TIMEOUT, stream.next())
         .await
         .expect("idle timeout must resolve")
@@ -343,7 +464,7 @@ async fn stream_idle_gap_yields_timeout_event() {
     let error = event.expect_err("idle SSE read must time out");
     assert_timeout(error, STREAM_IDLE_TIMEOUT_MS);
     assert!(stream.next().await.is_none());
-    assert_eq!(server.request_count(), 1);
+    assert_chat_requests(&server, 1);
     drop(gate_tx);
 }
 
@@ -407,7 +528,7 @@ async fn assert_stream_has_no_idle_deadline(
         other => panic!("expected Completed event, got {other:?}"),
     }
     assert!(stream.next().await.is_none());
-    assert_eq!(server.request_count(), 1);
+    assert_chat_requests(&server, 1);
 }
 
 #[tokio::test]
@@ -479,7 +600,7 @@ async fn stream_idle_timeout_resets_per_read() {
     let mut stream = provider
         .stream(&scope, &req)
         .await
-        .expect("open OpenAI stream");
+        .expect("open Chat Completions stream");
 
     let first = stream
         .next()
@@ -503,5 +624,218 @@ async fn stream_idle_timeout_resets_per_read() {
         other => panic!("expected Completed event, got {other:?}"),
     }
     assert!(stream.next().await.is_none());
-    assert_eq!(server.request_count(), 1);
+    assert_chat_requests(&server, 1);
+}
+
+#[tokio::test]
+async fn http_failure_diagnostics_add_only_approved_hints_for_generic_chat() {
+    let cases = [
+        (
+            401,
+            Some("invalid_api_key"),
+            None,
+            "upstream reports invalid or missing credentials",
+            false,
+        ),
+        (
+            401,
+            Some("unrecognized_code"),
+            Some("authentication_error"),
+            "upstream reports invalid or missing credentials",
+            true,
+        ),
+        (
+            403,
+            Some("model_not_found"),
+            Some("permission_error"),
+            "upstream reports the requested model was not found or is not accessible",
+            false,
+        ),
+        (
+            403,
+            Some("model_access_denied"),
+            None,
+            "upstream reports access to the requested model was denied",
+            true,
+        ),
+        (
+            403,
+            Some("permission_denied"),
+            None,
+            "upstream reports insufficient permissions",
+            false,
+        ),
+        (
+            403,
+            Some("unrecognized_code"),
+            Some("permission_error"),
+            "upstream reports insufficient permissions",
+            true,
+        ),
+    ];
+
+    for (status, code, error_type, hint, streaming) in cases {
+        let reply = Reply::json_with_headers(
+            status,
+            diagnostic_body(code, error_type),
+            canary_response_headers(),
+        );
+        let server = MockServer::start(vec![reply]).await;
+        let provider = build_diagnostic_provider(&server, None, Some(3));
+        let scope = scope();
+        let req = request(Some(0), Some(4));
+        let error = if streaming {
+            match provider.stream(&scope, &req).await {
+                Ok(_) => panic!("HTTP failure must prevent opening a stream"),
+                Err(error) => error,
+            }
+        } else {
+            match provider.complete(&scope, &req).await {
+                Ok(_) => panic!("HTTP failure must prevent completion"),
+                Err(error) => error,
+            }
+        };
+
+        assert_failure_diagnostic(error, status, Some(hint));
+        assert_diagnostic_requests(&server, 1);
+    }
+}
+
+#[tokio::test]
+async fn http_failure_diagnostics_fall_back_for_untrusted_or_oversized_bodies() {
+    let oversized_padding = "x".repeat(9 * 1024);
+    let bodies = vec![
+        diagnostic_body(Some("unrecognized_code"), None).to_string(),
+        format!(
+            "{{\"error\":{{\"code\":\"model_access_denied\",\"message\":\"{UPSTREAM_MESSAGE_CANARY}\","
+        ),
+        format!(
+            "{{\"error\":{{\"padding\":\"{oversized_padding}\",\"code\":\"model_access_denied\",\"message\":\"{UPSTREAM_MESSAGE_CANARY}\"}}}}"
+        ),
+    ];
+
+    for body in bodies {
+        let server = MockServer::start(vec![Reply::ResponseWithHeaders {
+            status: 403,
+            content_type: "application/json",
+            headers: canary_response_headers(),
+            body,
+        }])
+        .await;
+        let provider = build_diagnostic_provider(&server, None, Some(3));
+        let scope = scope();
+        let req = request(Some(0), Some(4));
+        let error = match provider.complete(&scope, &req).await {
+            Ok(_) => panic!("untrusted HTTP error body must not create success"),
+            Err(error) => error,
+        };
+
+        assert_failure_diagnostic(error, 403, None);
+        assert_diagnostic_requests(&server, 1);
+    }
+}
+
+async fn assert_stalled_diagnostic_body_falls_back(timeout_ms: Option<u64>) {
+    let (gate_tx, gate_rx) = oneshot::channel();
+    let body_head = String::from("{\"error\":{\"code\":\"model_access_denied\"");
+    let body_tail = format!(",\"message\":\"{UPSTREAM_MESSAGE_CANARY}\"}}}}");
+    let (reply, headers_received) = Reply::response_staged(
+        403,
+        "application/json",
+        body_head,
+        gate_rx,
+        body_tail,
+    );
+    let server = MockServer::start(vec![reply]).await;
+    let provider = build_diagnostic_provider(&server, None, Some(3));
+    let scope = scope();
+    let req = request(timeout_ms, Some(4));
+    let future = provider.complete(&scope, &req);
+    tokio::pin!(future);
+
+    tokio::time::pause();
+    // Keep paused time from auto-advancing while Tokio drives the real loopback I/O.
+    let keep_runtime_runnable = tokio::spawn(async {
+        loop {
+            tokio::task::yield_now().await;
+        }
+    });
+    let (headers_result, early_result) = tokio::select! {
+        biased;
+        result = &mut future => (None, Some(result)),
+        result = headers_received => (Some(result), None),
+    };
+    keep_runtime_runnable.abort();
+    let _ = keep_runtime_runnable.await;
+    if let Some(result) = early_result {
+        panic!("stalled error body returned before response headers: {result:?}");
+    }
+    headers_result
+        .expect("wait for staged response headers")
+        .expect("mock server sent response headers and body prefix");
+
+    // The operation deadline must win when configured (< the 100ms probe cap); without an
+    // operation deadline, advance just past the probe cap to verify status-only fallback.
+    let budget_ms = timeout_ms.unwrap_or(100);
+    tokio::time::advance(Duration::from_millis(budget_ms + 1)).await;
+    let result = tokio::time::timeout(SAFETY_TIMEOUT, &mut future)
+        .await
+        .expect("stalled optional body probe must resolve within its budget");
+    tokio::time::resume();
+    let error = match result {
+        Ok(_) => panic!("stalled HTTP failure body must not become success"),
+        Err(error) => error,
+    };
+
+    assert_failure_diagnostic(error, 403, None);
+    assert_diagnostic_requests(&server, 1);
+    drop(gate_tx);
+}
+
+#[tokio::test]
+async fn http_failure_diagnostics_bound_stalled_body_probe_without_operation_deadline() {
+    assert_stalled_diagnostic_body_falls_back(None).await;
+}
+
+#[tokio::test]
+async fn http_failure_diagnostics_keep_status_when_probe_uses_operation_deadline() {
+    assert_stalled_diagnostic_body_falls_back(Some(FAST_TIMEOUT_MS)).await;
+}
+
+#[tokio::test]
+async fn http_failure_diagnostics_probe_propagates_scope_cancellation() {
+    let (gate_tx, gate_rx) = oneshot::channel();
+    let (reply, headers_received) = Reply::response_staged(
+        403,
+        "application/json",
+        String::from("{\"error\":{\"code\":\"model_access_denied\""),
+        gate_rx,
+        format!(",\"message\":\"{UPSTREAM_MESSAGE_CANARY}\"}}}}"),
+    );
+    let server = MockServer::start(vec![reply]).await;
+    let provider = build_diagnostic_provider(&server, None, Some(3));
+    let scope = scope();
+    let req = request(Some(0), Some(4));
+    let future = provider.complete(&scope, &req);
+    tokio::pin!(future);
+
+    tokio::select! {
+        biased;
+        result = &mut future => panic!("stalled error body returned before cancellation: {result:?}"),
+        _ = headers_received => {}
+    }
+    tokio::select! {
+        biased;
+        result = &mut future => panic!("diagnostic probe resolved before cancellation: {result:?}"),
+        _ = tokio::task::yield_now() => {}
+    }
+    scope.cancel();
+    let error = tokio::time::timeout(SAFETY_TIMEOUT, &mut future)
+        .await
+        .expect("scope cancellation must abort the diagnostic body probe")
+        .expect_err("scope cancellation must propagate");
+
+    assert!(matches!(error, CoreError::Cancelled));
+    assert_diagnostic_requests(&server, 1);
+    drop(gate_tx);
 }

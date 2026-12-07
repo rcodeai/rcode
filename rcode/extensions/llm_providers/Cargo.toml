@@ -7,11 +7,11 @@ description = "Pure-Rust rustls LLM provider adapters (OpenAI, Anthropic, OpenAI
 
 [features]
 default = ["openai", "anthropic", "openai-compat"]
-# OpenAI Chat Completions adapter (`LLM-API-01`).
+# OpenAI Responses API adapter (`kind = "openai"`, `LLM-API-01`).
 openai = []
-# Anthropic Messages API adapter (`LLM-API-01`).
+# Anthropic Messages API adapter (`kind = "anthropic"`, `LLM-API-01`).
 anthropic = []
-# Generic OpenAI-compatible custom endpoints (Ollama, vLLM, corporate gateways).
+# OpenAI-compatible Chat Completions and DeepSeek Responses adapters (`LLM-API-01`).
 openai-compat = []
 
 [dependencies]
@@ -25,6 +25,8 @@ futures-core = { workspace = true }
 futures-util = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
+# Native continuation request-prefix fingerprints (`PROTO-API-05`).
+sha2 = { workspace = true }
 secrecy = { workspace = true }
 async-trait = { workspace = true }
 tracing = { workspace = true }

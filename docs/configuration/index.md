@@ -5,7 +5,7 @@ description: How rcode finds, merges, and reloads configuration.
 
 # Configuration overview
 
-`rcode-chatbot` and `rcode-daemon` load the default `~/.rcode/config.toml` or a higher-priority selected file, together with structured `RCODE__*` environment overrides through `rcode-config-loader`. `rcode-minimal` does not include the config loader, so it does not read a TOML file or these rcode configuration overrides.
+`rcode-chatbot` and `rcode-daemon` load the default `~/.rcode/shared/config.toml` or a higher-priority selected file, together with structured `RCODE__*` environment overrides through `rcode-config-loader`. `rcode-minimal` does not include the config loader, so it does not read a TOML file or these rcode configuration overrides.
 
 This page explains where configuration comes from and how changes take effect. Each configuration section has its own page in the [section directory](#configuration-sections).
 
@@ -17,7 +17,7 @@ At startup, rcode selects a single TOML path using these sources in priority ord
 2. `RCODE__CONFIG_LOADER__PATH`, when set to a non-empty path.
 3. The preset's explicit `config_loader.path` override.
 4. The preset's default `config_loader.path`.
-5. The default home path: `~/.rcode/config.toml` (Unix: `$HOME/.rcode/config.toml`; Windows: `%USERPROFILE%\.rcode\config.toml`). If missing at startup and no explicit selector was chosen, the loader creates a comment-only starter.
+5. The default home path: `~/.rcode/shared/config.toml` (Unix: `$HOME/.rcode/shared/config.toml`; Windows: `%USERPROFILE%\.rcode\shared\config.toml`). If missing at startup and no explicit selector was chosen, the loader creates a comment-only starter.
 6. No TOML file, if the default home path is unavailable or fallback-file creation fails.
 
 The default path is a startup fallback: when its file is missing, startup creates parent directories and a comment-only template without overwriting an existing file. If home resolution or file creation fails, rcode logs a warning and continues without a config file using preset/built-in defaults. By contrast, an explicit selector (items 1–4) is tried as-is; a missing explicitly selected file fails startup and is never auto-created. The chosen path is fixed for the lifetime of the process. A reload rereads that same file and does not create a missing one or search for a different path. The selected TOML file cannot set its own `config_loader.path`: rcode has to know which file to open before it can read TOML. Choose the path with one of the earlier sources instead. Not finding a TOML file does not disable preset defaults or environment overrides.

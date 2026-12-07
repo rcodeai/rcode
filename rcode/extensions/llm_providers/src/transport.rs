@@ -29,17 +29,35 @@ pub(crate) enum AuthStyle {
 struct WireFailure {
     retryable: bool,
     error: CoreError,
+    diagnostic_response: Option<DiagnosticResponse>,
+}
+
+struct DiagnosticResponse {
+    status: StatusCode,
+    response: Response,
+    operation: &'static str,
 }
 
 impl WireFailure {
     fn fatal(error: CoreError) -> Self {
-        Self { retryable: false, error }
+        Self {
+            retryable: false,
+            error,
+            diagnostic_response: None,
+        }
     }
 
     fn retryable(error: CoreError) -> Self {
-        Self { retryable: true, error }
+        Self {
+            retryable: true,
+            error,
+            diagnostic_response: None,
+        }
     }
 }
+
+const ERROR_BODY_LIMIT: usize = 8 * 1024;
+const ERROR_BODY_PROBE_TIMEOUT: Duration = Duration::from_millis(100);
 
 /// HTTP client shared by one concrete provider adapter.
 pub(crate) struct WireClient {
@@ -138,6 +156,7 @@ impl WireClient {
         scope: &Scope,
         req: &LlmRequest,
         body: &Value,
+        operation: &'static str,
         parse: F,
     ) -> CoreResult<T>
     where
@@ -145,21 +164,30 @@ impl WireClient {
     {
         let timeout_ms = self.effective_timeout_ms(req);
         let max_retries = self.effective_retries(req);
-        self.with_deadline("completion", timeout_ms, async {
-            let mut retries = 0;
-            loop {
-                match self.attempt_parsed(scope, body, &parse).await {
-                    Ok(value) => return Ok(value),
-                    Err(failure) if failure.retryable && retries < max_retries => {
-                        retries += 1;
-                        self.log_retry(retries, max_retries);
-                        self.backoff(scope, retries - 1).await?;
+        let operation_started = tokio::time::Instant::now();
+        let result = self
+            .with_deadline("completion", timeout_ms, async {
+                let mut retries = 0;
+                loop {
+                    match self.attempt_parsed(scope, body, operation, &parse).await {
+                        Ok(value) => return Ok(Ok(value)),
+                        Err(failure) if failure.retryable && retries < max_retries => {
+                            retries += 1;
+                            self.log_retry(retries, max_retries);
+                            self.backoff(scope, retries - 1).await?;
+                        }
+                        Err(failure) => return Ok(Err(failure)),
                     }
-                    Err(failure) => return Err(failure.error),
                 }
-            }
-        })
-        .await
+            })
+            .await?;
+        match result {
+            Ok(value) => Ok(value),
+            Err(failure) => Err(
+                self.failure_error(scope, failure, timeout_ms, operation_started)
+                    .await,
+            ),
+        }
     }
 
     /// Opens a successful streaming response, retrying only before any event is consumed.
@@ -172,27 +200,37 @@ impl WireClient {
         scope: &Scope,
         req: &LlmRequest,
         body: &Value,
+        operation: &'static str,
     ) -> CoreResult<Response> {
         let timeout_ms = self.effective_timeout_ms(req);
         let max_retries = self.effective_retries(req);
-        self.with_deadline("stream", timeout_ms, async {
-            let mut retries = 0;
-            loop {
-                match self
-                    .attempt_response(scope, body, "text/event-stream")
-                    .await
-                {
-                    Ok(response) => return Ok(response),
-                    Err(failure) if failure.retryable && retries < max_retries => {
-                        retries += 1;
-                        self.log_retry(retries, max_retries);
-                        self.backoff(scope, retries - 1).await?;
+        let operation_started = tokio::time::Instant::now();
+        let result = self
+            .with_deadline("stream", timeout_ms, async {
+                let mut retries = 0;
+                loop {
+                    match self
+                        .attempt_response(scope, body, "text/event-stream", operation)
+                        .await
+                    {
+                        Ok(response) => return Ok(Ok(response)),
+                        Err(failure) if failure.retryable && retries < max_retries => {
+                            retries += 1;
+                            self.log_retry(retries, max_retries);
+                            self.backoff(scope, retries - 1).await?;
+                        }
+                        Err(failure) => return Ok(Err(failure)),
                     }
-                    Err(failure) => return Err(failure.error),
                 }
-            }
-        })
-        .await
+            })
+            .await?;
+        match result {
+            Ok(response) => Ok(response),
+            Err(failure) => Err(
+                self.failure_error(scope, failure, timeout_ms, operation_started)
+                    .await,
+            ),
+        }
     }
 
     /// Resolves the effective deadline: `None` inherits the provider default, `Some(0)`
@@ -259,13 +297,14 @@ impl WireClient {
         &self,
         scope: &Scope,
         body: &Value,
+        operation: &'static str,
         parse: &F,
     ) -> Result<T, WireFailure>
     where
         F: Fn(&[u8]) -> CoreResult<T>,
     {
         let response = self
-            .attempt_response(scope, body, "application/json")
+            .attempt_response(scope, body, "application/json", operation)
             .await?;
         match cancel_or(scope, response.bytes()).await {
             Ok(Ok(bytes)) => parse(&bytes).map_err(WireFailure::fatal),
@@ -279,6 +318,7 @@ impl WireClient {
         scope: &Scope,
         body: &Value,
         accept: &'static str,
+        operation: &'static str,
     ) -> Result<Response, WireFailure> {
         let request = self
             .request(body)
@@ -289,7 +329,7 @@ impl WireClient {
             .map_err(|error| self.network_failure(error))?;
         let status = response.status();
         if !status.is_success() {
-            return Err(self.status_failure(status));
+            return Err(self.status_failure(status, response, operation));
         }
         Ok(response)
     }
@@ -328,21 +368,125 @@ impl WireClient {
             .json(body))
     }
 
-    fn status_failure(&self, status: StatusCode) -> WireFailure {
+    fn status_failure(
+        &self,
+        status: StatusCode,
+        response: Response,
+        operation: &'static str,
+    ) -> WireFailure {
         // 408 request timeout, 429 rate limit, and 5xx are transient (`LLM-API-03`).
         let retryable = status == StatusCode::TOO_MANY_REQUESTS
             || status == StatusCode::REQUEST_TIMEOUT
             || status.is_server_error();
-        let error = external(format!(
-            "{} returned HTTP {} ({})",
-            self.provider_id,
-            status.as_u16(),
-            status.canonical_reason().unwrap_or("provider error")
-        ));
-        if retryable {
-            WireFailure::retryable(error)
+        let error = self.status_error(status, operation, None);
+        let diagnostic_response = if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
+        {
+            Some(DiagnosticResponse {
+                status,
+                response,
+                operation,
+            })
         } else {
-            WireFailure::fatal(error)
+            None
+        };
+        WireFailure {
+            retryable,
+            error,
+            diagnostic_response,
+        }
+    }
+
+    fn status_error(
+        &self,
+        status: StatusCode,
+        operation: &str,
+        hint: Option<&str>,
+    ) -> CoreError {
+        let reason = status.canonical_reason().unwrap_or("provider error");
+        match hint {
+            Some(hint) => external(format!(
+                "{} returned HTTP {} ({reason}) for {operation}; {hint}",
+                self.provider_id,
+                status.as_u16(),
+            )),
+            None => external(format!(
+                "{} returned HTTP {} ({reason}) for {operation}",
+                self.provider_id,
+                status.as_u16(),
+            )),
+        }
+    }
+
+    async fn failure_error(
+        &self,
+        scope: &Scope,
+        failure: WireFailure,
+        timeout_ms: Option<u64>,
+        operation_started: tokio::time::Instant,
+    ) -> CoreError {
+        let WireFailure {
+            error,
+            diagnostic_response,
+            ..
+        } = failure;
+        let Some(diagnostic) = diagnostic_response else {
+            return error;
+        };
+        let remaining = timeout_ms
+            .map(|ms| Duration::from_millis(ms).saturating_sub(operation_started.elapsed()))
+            .unwrap_or(ERROR_BODY_PROBE_TIMEOUT)
+            .min(ERROR_BODY_PROBE_TIMEOUT);
+        match self
+            .error_body_hint(scope, diagnostic.response, diagnostic.status, remaining)
+            .await
+        {
+            Ok(Some(hint)) => self.status_error(diagnostic.status, diagnostic.operation, Some(hint)),
+            Ok(None) => error,
+            Err(error) => error,
+        }
+    }
+
+    async fn error_body_hint(
+        &self,
+        scope: &Scope,
+        response: Response,
+        status: StatusCode,
+        budget: Duration,
+    ) -> CoreResult<Option<&'static str>> {
+        if scope.cancellation().is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+        if response
+            .content_length()
+            .is_some_and(|length| length > ERROR_BODY_LIMIT as u64)
+            || budget.is_zero()
+        {
+            return Ok(None);
+        }
+        let read_body = async move {
+            let capacity = response
+                .content_length()
+                .unwrap_or(0)
+                .min(ERROR_BODY_LIMIT as u64) as usize;
+            let mut response = response;
+            let mut body = Vec::with_capacity(capacity);
+            loop {
+                match response.chunk().await {
+                    Ok(Some(chunk)) => {
+                        if chunk.len() > ERROR_BODY_LIMIT - body.len() {
+                            return None;
+                        }
+                        body.extend_from_slice(&chunk);
+                    }
+                    Ok(None) => return error_body_hint(status, &body),
+                    Err(_) => return None,
+                }
+            }
+        };
+        match cancel_or(scope, tokio::time::timeout(budget, read_body)).await {
+            Err(failure) => Err(failure.error),
+            Ok(Err(_)) => Ok(None),
+            Ok(Ok(hint)) => Ok(hint),
         }
     }
 
@@ -355,6 +499,57 @@ impl WireClient {
         )))
     }
 }
+/// Error-code classifications and hints permitted by `LLM-API-03`.
+#[derive(Clone, Copy)]
+enum DiagnosticCode {
+    InvalidCredentials,
+    ModelNotFound,
+    ModelAccessDenied,
+    InsufficientPermissions,
+}
+
+impl DiagnosticCode {
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "invalid_api_key" | "authentication_error" => Some(Self::InvalidCredentials),
+            "model_not_found" => Some(Self::ModelNotFound),
+            "model_access_denied" => Some(Self::ModelAccessDenied),
+            "permission_denied" | "permission_error" => Some(Self::InsufficientPermissions),
+            _ => None,
+        }
+    }
+}
+
+fn error_body_hint(status: StatusCode, body: &[u8]) -> Option<&'static str> {
+    let value: Value = serde_json::from_slice(body).ok()?;
+    let error = value.get("error")?;
+    let code = error
+        .get("code")
+        .and_then(Value::as_str)
+        .and_then(DiagnosticCode::parse)
+        .or_else(|| {
+            error
+                .get("type")
+                .and_then(Value::as_str)
+                .and_then(DiagnosticCode::parse)
+        })?;
+    match (status, code) {
+        (StatusCode::UNAUTHORIZED, DiagnosticCode::InvalidCredentials) => {
+            Some("upstream reports invalid or missing credentials")
+        }
+        (StatusCode::FORBIDDEN, DiagnosticCode::ModelNotFound) => {
+            Some("upstream reports the requested model was not found or is not accessible")
+        }
+        (StatusCode::FORBIDDEN, DiagnosticCode::ModelAccessDenied) => {
+            Some("upstream reports access to the requested model was denied")
+        }
+        (StatusCode::FORBIDDEN, DiagnosticCode::InsufficientPermissions) => {
+            Some("upstream reports insufficient permissions")
+        }
+        _ => None,
+    }
+}
+
 
 /// Races one future against scope cancellation (`LLM-API-03`, `CTR-INV-01`).
 async fn cancel_or<F: Future>(scope: &Scope, future: F) -> Result<F::Output, WireFailure> {

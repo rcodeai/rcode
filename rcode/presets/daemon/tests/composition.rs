@@ -281,6 +281,7 @@ mod unix {
 
     fn generation_path(home: &Path, generation: &str) -> PathBuf {
         home.join(".rcode")
+            .join("local")
             .join("checkpoints")
             .join("daemon")
             .join("generations")
@@ -410,7 +411,7 @@ mod unix {
         for directory in [&home, &tmpdir, &other_home, &other_tmpdir] {
             std::fs::create_dir_all(directory).expect("create isolated child directory");
         }
-        let default_config = home.join(".rcode").join("config.toml");
+        let default_config = home.join(".rcode").join("shared").join("config.toml");
         assert!(
             !default_config.exists(),
             "default config should be missing before daemon startup"
@@ -431,7 +432,13 @@ mod unix {
             "default config starter must be comment-only: {starter}"
         );
         let session_id = create_session(&mut first, 2, "default store").await;
-        let meta_path = home.join(".rcode").join("sessions").join(&session_id).join("data").join("meta.json");
+        let meta_path = home
+            .join(".rcode")
+            .join("local")
+            .join("sessions")
+            .join(&session_id)
+            .join("data")
+            .join("meta.json");
         let meta: Value = serde_json::from_slice(&std::fs::read(&meta_path).expect("read JSONL session metadata"))
             .expect("parse JSONL session metadata");
         assert_eq!(meta["session_id"].as_str(), Some(session_id.as_str()));
@@ -499,7 +506,7 @@ mod unix {
         assert_eq!(health["result"]["status"].as_str(), Some("ok"));
         create_session(&mut memory, 2, "memory override").await;
         assert!(!data_dir.exists(), "TOML memory backend must not create the JSONL store");
-        assert!(!home.join(".rcode").join("sessions").exists());
+        assert!(!home.join(".rcode").join("local").join("sessions").exists());
 
         write_memory_store_config(&config, &log_file, &data_dir, true);
         let reload = memory
@@ -524,7 +531,7 @@ mod unix {
             data_dir.join("sessions").join(&session_id).join("meta.json").is_file(),
             "environment backend must win while honoring the TOML data_dir"
         );
-        assert!(!other_home.join(".rcode").join("sessions").exists());
+        assert!(!other_home.join(".rcode").join("local").join("sessions").exists());
 
         write_memory_store_config(&config, &log_file, &data_dir, true);
         let reload = jsonl

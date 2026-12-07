@@ -14,7 +14,7 @@ pub(crate) const DIRECTORY_FIELD: &str = "directory";
 /// Stable comparator ID for `["checkpoint", "directory"]` (`CSP-API-02`, `CORE-API-07`).
 pub(crate) const DIRECTORY_COMPARATOR_ID: &str = "checkpoint_support.directory";
 /// Built-in default directory template; expanded only by the backend at open time.
-const DEFAULT_DIRECTORY_TEMPLATE: &str = "~/.rcode/checkpoints";
+pub(crate) const DEFAULT_DIRECTORY_TEMPLATE: &str = "~/.rcode/local/checkpoints";
 /// Minimum accepted number of retained complete generations.
 const MIN_RETENTION: usize = 1;
 
@@ -24,7 +24,7 @@ const MIN_RETENTION: usize = 1;
 /// are ignored by the workspace configuration convention.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckpointConfig {
-    /// Checkpoint root directory. Defaults to `~/.rcode/checkpoints` when omitted.
+    /// Checkpoint root directory. Defaults to `~/.rcode/local/checkpoints` when omitted.
     /// Must be absolute or start with `~`; relative paths are rejected.
     #[serde(default)]
     pub directory: Option<PathBuf>,
@@ -96,7 +96,7 @@ fn validate_directory(directory: &Path) -> CoreResult<()> {
 /// Pure, non-capturing restart comparator for `["checkpoint", "directory"]` (`CSP-API-02`).
 ///
 /// An absent value (or explicit `null`) means the built-in default template
-/// `~/.rcode/checkpoints`. Comparisons use lexical normalization of redundant separators
+/// `~/.rcode/local/checkpoints`. Comparisons use lexical normalization of redundant separators
 /// and `.` components only: no home expansion, filesystem access, symlink resolution, or
 /// existence checks. `..` components are preserved, so they never collapse lexically.
 pub(crate) fn compare_directory(
@@ -199,7 +199,7 @@ mod tests {
     #[test]
     fn comparator_treats_absent_null_and_default_template_as_equivalent() {
         let absent = ConfigDocument::new();
-        let explicit = document(json!({ "directory": DEFAULT_DIRECTORY_TEMPLATE }));
+        let explicit = document(json!({ "directory": "~/.rcode/local/checkpoints" }));
         let null = document(json!({ "directory": null }));
         let path = directory_path();
 
@@ -234,7 +234,8 @@ mod tests {
     #[test]
     fn comparator_does_not_expand_tilde_or_touch_the_filesystem() {
         let template = document(json!({ "directory": DEFAULT_DIRECTORY_TEMPLATE }));
-        let expanded = document(json!({ "directory": "/home/sentinel/.rcode/checkpoints" }));
+        let expanded =
+            document(json!({ "directory": "/home/sentinel/.rcode/local/checkpoints" }));
         let tilde_root = document(json!({ "directory": "~" }));
         let path = directory_path();
 

@@ -9,7 +9,7 @@ An LLM provider is the connector that sends a model request to an API. Each conf
 
 Having `OPENAI_API_KEY` in the process environment does **not** automatically register an OpenAI provider. Add an entry under `llm_providers.providers`, then set `default_provider` in `[agent_runtime]` to that entry's ID (for example, `default_provider = "openai"`). See [Agent runtime](/configuration/agent-runtime) for the available fields and built-in defaults.
 
-For `rcode-chatbot` and `rcode-daemon`, add provider entries to the default `~/.rcode/config.toml` (`$HOME/.rcode/config.toml` on Unix; `%USERPROFILE%\.rcode\config.toml` on Windows). If this file is missing and no higher-priority selector is set, startup creates parent directories and a comment-only starter. If home lookup or creation fails, startup warns and continues without a config file using preset/built-in defaults. `RCODE_CONFIG` is the highest-priority selector and overrides the default; an explicitly selected missing file fails startup rather than being created. See the [configuration overview](/configuration/) for the complete path-selector order.
+For `rcode-chatbot` and `rcode-daemon`, add provider entries to the default `~/.rcode/shared/config.toml` (`$HOME/.rcode/shared/config.toml` on Unix; `%USERPROFILE%\.rcode\shared\config.toml` on Windows). If this file is missing and no higher-priority selector is set, startup creates parent directories and a comment-only starter. If home lookup or creation fails, startup warns and continues without a config file using preset/built-in defaults. `RCODE_CONFIG` is the highest-priority selector and overrides the default; an explicitly selected missing file fails startup rather than being created. See the [configuration overview](/configuration/) for the complete path-selector order.
 
 ## Provider fields
 
@@ -18,21 +18,27 @@ For `rcode-chatbot` and `rcode-daemon`, add provider entries to the default `~/.
 | Field | Type and default | Behavior and constraints |
 | --- | --- | --- |
 | `providers` | Map of provider ID to entry; defaults to `{}`. | Each key is the ID used by `agent_runtime.default_provider`. IDs must not be blank. Only entries in this map are registered by this extension. |
-| `kind` | Required string in each entry; no default. | Selects the adapter: `"openai"`, `"anthropic"`, or `"openai_compat"`. The kind must be enabled in the build. |
-| `base_url` | Optional string. | Defaults to `https://api.openai.com/v1` for `openai` and `https://api.anthropic.com/v1` for `anthropic`. `openai_compat` has no built-in URL, so it must be set explicitly. The URL must be absolute, use `http` or `https`, and include a host. The adapter appends its API endpoint to this base URL. |
+| `kind` | Required string in each entry; no default. | Selects the adapter: `"openai"` (OpenAI Responses), `"anthropic"` (Anthropic Messages), `"openai_compat"` (OpenAI-compatible Chat Completions), or `"deepseek_responses"` (DeepSeek Responses). The kind must be enabled in the build. |
+| `base_url` | Optional string. | Defaults to `https://api.openai.com/v1` for `openai`, `https://api.anthropic.com/v1` for `anthropic`, and `https://api.deepseek.com` for `deepseek_responses`. `openai_compat` has no built-in URL, so it must be set explicitly. The URL must be absolute, use `http` or `https`, and include a host. The adapter appends its API endpoint to this base URL. |
 | `api_key` | Optional string. | Literal API key or command-backed value; used as a fallback when no applicable environment variable supplies a non-empty key. A leading `!` follows the [string command rules](/configuration/). |
-| `api_key_env` | Optional string. | Names the environment variable containing the API key. A non-empty value in that variable always overrides `api_key`. When omitted, `openai` reads `OPENAI_API_KEY`, `anthropic` reads `ANTHROPIC_API_KEY`, and `openai_compat` has no default key variable. A custom name must not be blank. |
+| `api_key_env` | Optional string. | Names the environment variable containing the API key. A non-empty value in that variable always overrides `api_key`. When omitted, `openai` reads `OPENAI_API_KEY`, `anthropic` reads `ANTHROPIC_API_KEY`, and `deepseek_responses` reads `DEEPSEEK_API_KEY`; `openai_compat` has no default key variable. A custom name must not be blank. |
+| `chat_protocol` | Optional string; valid only for `openai_compat`; defaults to `"generic"`. | Selects the Chat Completions dialect: `"generic"`, `"deepseek"`, or `"kimi"`. DeepSeek and Kimi Chat must be opted into explicitly; rcode does not infer them from provider ID, model, or URL. |
+| `native_context_scope` | Optional nonsecret string; unset by default. | Stable label for the configured endpoint, upstream account, or routing identity. For adapters that support native continuation, the label must be nonempty after trimming and must change whenever that identity changes. It must not contain credentials or raw secret routing material. When omitted, native continuation cannot be replayed; ordinary provider requests still work. |
 | `default_timeout_ms` | Optional positive integer in milliseconds; no provider-level deadline if omitted. | Fallback deadline only when a request does not provide its own timeout. `0` is invalid here. |
 | `default_max_retries` | Optional unsigned integer; no retries if omitted. | Fallback retry count only when a request does not provide its own count. The value counts retries after the first attempt; `0` disables retries. The adapter retries eligible transient failures, not every API error. |
 | `extra_headers` | Map of header names to string values; defaults to `{}`. | Adds static HTTP request headers for this provider. Header names and values must be valid HTTP headers. Values are literal configuration text, so do not put secrets in a committed TOML file. |
 
-A provider entry with `kind = "openai_compat"` must specify its own `base_url`; the other two kinds can use their built-in endpoint and environment-variable defaults. A missing or unsupported kind, a kind disabled in the binary, an invalid URL, a zero provider timeout, an empty `api_key_env`, or an invalid header rejects the configuration.
+A provider entry with `kind = "openai_compat"` must specify its own `base_url`; the other three kinds can use their built-in endpoint and environment-variable defaults. A missing or unsupported kind or `chat_protocol`, a kind disabled in the binary, an invalid URL, a zero provider timeout, an empty `api_key_env` or `native_context_scope`, or an invalid header rejects the configuration.
+
+`kind = "openai"` selects OpenAI Responses, not Chat Completions. If an existing `openai` entry targeted a Chat Completions endpoint, change its kind to `openai_compat`, set that endpoint's `base_url`, and set `chat_protocol` only when selecting a DeepSeek or Kimi Chat dialect. Omitting `chat_protocol` selects generic Chat Completions.
 
 ## How provider routing and credentials work
 
 The runtime looks up `agent_runtime.default_provider` as a provider **ID** in the registered provider set. The `kind` value chooses how that entry speaks to the service; it does not set the runtime's provider ID. If you name an entry `local-ollama`, set `default_provider = "local-ollama"` in `[agent_runtime]`.
 
-`api_key_env` names an environment variable; it is not the key itself. You can also set `api_key` to a literal key such as `"sk-..."` or a command such as `"!op read ..."` or `"!pass show ..."`. The environment variable named by `api_key_env` always takes precedence when it is set and non-empty. If `api_key_env` is omitted, `openai` uses `OPENAI_API_KEY` and `anthropic` uses `ANTHROPIC_API_KEY`; a non-empty value in either built-in variable has the same precedence. If the selected environment variable is unset or empty, or if no environment variable is configured, rcode uses `api_key` as the fallback. `openai_compat` has no built-in environment variable, so set `api_key_env` to use an environment-supplied key.
+HTTP failures show the provider ID, API operation, and status. For `401` or `403`, a recognized JSON `error.code` or `error.type` can add a hint. Unknown errors still show the status without guessing the cause or echoing the upstream message.
+
+`api_key_env` names an environment variable; it is not the key itself. You can also set `api_key` to a literal key such as `"sk-..."` or a command such as `"!op read ..."` or `"!pass show ..."`. The environment variable named by `api_key_env` always takes precedence when it is set and non-empty. If `api_key_env` is omitted, `openai` uses `OPENAI_API_KEY`, `anthropic` uses `ANTHROPIC_API_KEY`, and `deepseek_responses` uses `DEEPSEEK_API_KEY`; a non-empty value in the applicable built-in variable has the same precedence. If the selected environment variable is unset or empty, or if no environment variable is configured, rcode uses `api_key` as the fallback. `openai_compat` has no built-in environment variable, so set `api_key_env` to use an environment-supplied key.
 
 For security, prefer `api_key_env` or a command that retrieves a key from a secret manager over hardcoding a raw key in `config.toml`, especially in a committed file. `!command` values are resolved during configuration loading; see the [configuration overview](/configuration/) for details.
 
@@ -42,16 +48,26 @@ The provider timeout and retry fields are fallbacks. During normal agent turns, 
 
 Some endpoints return readable reasoning or thinking text separately from the answer. The adapters pass that text through for display when the provider supplies it:
 
-- **OpenAI and `openai_compat`**: the adapter reads the selected choice's optional `delta.reasoning_content` while streaming and `message.reasoning_content` on a complete response.
+- **Responses (`openai` and `deepseek_responses`)**: an adapter may expose a provider-documented plaintext summary or reasoning-text field when present; raw native items, encrypted fields, signatures, and `redacted_thinking` blocks are not converted to readable thinking.
+- **Chat Completions (`openai_compat`)**: the adapter reads optional `delta.reasoning_content` while streaming and `message.reasoning_content` on a complete response only when the explicitly selected `chat_protocol` supplies those fields.
 - **Anthropic**: the adapter reads readable `thinking` blocks and streamed `thinking_delta` fragments, including non-empty initial block text.
 
-The adapters do not infer thinking from ordinary answer text or synthesize it when it is absent. Availability is provider-, endpoint-, and model-specific: an OpenAI-compatible gateway may omit `reasoning_content` even when its model reasons internally. Only readable thinking text is carried; provider-native signatures and `redacted_thinking` content are not displayed or stored. When present, non-empty thinking is forwarded separately from answer text during streaming, and the assembled text is available in the completed response data. When a response completes successfully, the agent runtime saves that thinking as display-only metadata on the appended assistant message with the generating turn ID. The metadata is stored with conversation history, preserved by checkpoints that capture that history, visible to history readers and to subscribers of the completed-response event, and stripped from request-message copies before the before-request hook and the provider request. Unfinished streamed fragments and failed or incomplete attempts are not stored.
+The adapters do not infer thinking from ordinary answer text or synthesize it when it is absent. Availability is provider-, endpoint-, and model-specific: a Chat Completions gateway may omit `reasoning_content` even when its model reasons internally. Only readable thinking text is carried for display; provider-native signatures and `redacted_thinking` blocks are not displayed as readable thinking. A supported adapter may retain provider-native values separately in its `provider_continuation` payload, described below. When present, non-empty thinking is forwarded separately from answer text during streaming, and the assembled text is available in the completed response data. When a response completes successfully, the agent runtime saves that thinking as display-only metadata on the appended assistant message with the generating turn ID. The metadata is stored with conversation history, preserved by checkpoints that capture that history, visible to history readers and to subscribers of the completed-response event, and stripped from request-message copies before `LLM_BEFORE_REQUEST` and the provider request. Unfinished streamed fragments and failed or incomplete attempts are not stored.
 
-This pass-through does not change request encoding or add provider-specific reasoning continuation. Thinking is never sent back to the provider and is not part of a future model request. Whether reasoning is requested and how much effort it uses are governed separately by the model specification's optional `thinking_level` and the provider request settings, not by whether a frontend displays the thinking. For the TUI display setting, `/thinking`, and replay behavior, see [CLI frontend configuration](/configuration/frontend-cli#thinking-display).
+This display pass-through does not change request encoding. Readable text stored under `thinking_display` is display-only: it is not sent back to the provider or treated as provider-native continuation. Native provider continuation is separate opaque state described below. Whether reasoning is requested and how much effort it uses are governed separately by the model specification's optional `thinking_level` and the provider request settings, not by whether a frontend displays the thinking. For the TUI display setting, `/thinking`, and replay behavior, see [CLI frontend configuration](/configuration/frontend-cli#thinking-display).
+
+## Native provider continuation and stored data
+
+Supported adapters may return native provider state as an opaque `provider_continuation` envelope on assistant messages. Native continuation is separate from `thinking_display` and is not rendered by the thinking UI. Replay is available only when the adapter advertises a matching dialect and a stable, nonsecret `native_context_scope` is configured; rotate that label whenever the endpoint, upstream account, or routing identity changes. Omitting it disables native replay without disabling ordinary requests.
+For Anthropic, a request with prior tool calls is eligible only when every prior assistant tool-call message has a matching native continuation envelope; the adapter requires a configured nonsecret `native_context_scope` and rejects missing envelopes—including those in legacy history—before HTTP, while history with no prior tool calls remains eligible.
+
+The complete native payload remains attached to the assistant message and is retained by session history, checkpoints, and completed-response events. Provider-returned payloads may contain sensitive data, so treat those stores and event consumers accordingly. Native continuation does not change existing history trimming or checkpoint retention behavior. `LLM_BEFORE_REQUEST` receives request-message copies with both `provider_continuation` and `thinking_display` removed; `LLM_AFTER_RESPONSE` does not receive the native envelope. Unrelated message and response data remains available to the hooks.
 
 ## Examples
 
 ### OpenAI
+
+The `openai` kind uses OpenAI Responses, not Chat Completions. Requests set `store: false`; continuation replays the full local conversation and never chains through a server-side `response_id`. For Chat Completions, migrate to `openai_compat` as described above.
 
 The built-in URL and `OPENAI_API_KEY` name are used when omitted:
 
@@ -109,6 +125,42 @@ extra_headers = { "X-Client-Name" = "rcode" }
 ```sh
 export TEAM_LLM_TOKEN="your-gateway-token"
 ```
+
+### DeepSeek Responses
+
+`deepseek_responses` targets the DeepSeek Responses API. When omitted, `base_url` defaults to `https://api.deepseek.com` and `api_key_env` defaults to `DEEPSEEK_API_KEY`:
+
+```toml
+[llm_providers.providers.deepseek]
+kind = "deepseek_responses"
+```
+
+To use a proxy or another credential variable, override the defaults explicitly:
+
+```toml
+[llm_providers.providers.deepseek-proxy]
+kind = "deepseek_responses"
+base_url = "https://deepseek.example.internal"
+api_key_env = "TEAM_DEEPSEEK_TOKEN"
+```
+
+### DeepSeek and Kimi Chat Completions
+
+DeepSeek and Kimi Chat are explicit `openai_compat` dialects; they are distinct from the `deepseek_responses` kind. Replace these example base URLs with the Chat Completions base URL for each service:
+
+```toml
+[llm_providers.providers.deepseek-chat]
+kind = "openai_compat"
+base_url = "https://deepseek-gateway.example/v1"
+chat_protocol = "deepseek"
+
+[llm_providers.providers.kimi-chat]
+kind = "openai_compat"
+base_url = "https://kimi-gateway.example/v1"
+chat_protocol = "kimi"
+```
+
+`openai_compat` has no built-in API-key environment variable; set `api_key_env` explicitly if the selected service requires a key.
 
 ## Reload behavior
 

@@ -33,6 +33,8 @@ fn api_key_source_debug_redacts_secret_material() {
 fn provider_settings_debug_redacts_keys_and_header_values() {
     let settings = ProviderSettings {
         base_url: "https://example.invalid/v1?token=query-secret".to_string(),
+        chat_protocol: Some("deepseek".to_string()),
+        native_context_scope: Some("private-native-scope".to_string()),
         api_key: Some(ApiKeySource::Secret(SecretString::from(
             "sk-inline-secret".to_string(),
         ))),
@@ -45,6 +47,8 @@ fn provider_settings_debug_redacts_keys_and_header_values() {
     };
     let rendered = format!("{settings:?}");
     assert!(rendered.contains("[REDACTED]"));
+    assert!(rendered.contains("deepseek"));
+    assert!(!rendered.contains("private-native-scope"));
     assert!(rendered.contains("authorization"));
     assert!(rendered.contains("x-request-id"));
     assert!(!rendered.contains("sk-inline-secret"));
@@ -57,6 +61,8 @@ fn provider_entry_debug_redacts_inline_api_key() {
     let api_key = "inline-provider-secret";
     let entry = ProviderEntryConfig {
         kind: "openai".to_string(),
+        chat_protocol: None,
+        native_context_scope: Some("private-entry-scope".to_string()),
         base_url: None,
         api_key_env: None,
         api_key: Some(api_key.to_string()),
@@ -66,6 +72,7 @@ fn provider_entry_debug_redacts_inline_api_key() {
     };
     let rendered = format!("{entry:?}");
     assert!(rendered.contains("[REDACTED]"));
+    assert!(!rendered.contains("private-entry-scope"));
     assert!(!rendered.contains(api_key));
 }
 
@@ -77,6 +84,8 @@ fn configuration_snapshots_store_env_names_not_plaintext_secrets() {
                 "openai".to_string(),
                 ProviderEntryConfig {
                     kind: "openai".to_string(),
+                    chat_protocol: None,
+                    native_context_scope: None,
                     base_url: None,
                     api_key_env: Some("OPENAI_API_KEY".to_string()),
                     api_key: None,
@@ -92,6 +101,8 @@ fn configuration_snapshots_store_env_names_not_plaintext_secrets() {
                 "local".to_string(),
                 ProviderEntryConfig {
                     kind: "openai_compat".to_string(),
+                    chat_protocol: Some("generic".to_string()),
+                    native_context_scope: Some("local-account-scope".to_string()),
                     base_url: Some("http://127.0.0.1:11434/v1".to_string()),
                     api_key_env: None,
                     api_key: None,
@@ -112,6 +123,14 @@ fn configuration_snapshots_store_env_names_not_plaintext_secrets() {
         json!(30_000)
     );
     assert_eq!(
+        serialized["providers"]["local"]["chat_protocol"],
+        json!("generic")
+    );
+    assert_eq!(
+        serialized["providers"]["local"]["native_context_scope"],
+        json!("local-account-scope")
+    );
+    assert_eq!(
         serialized["providers"]["local"]["base_url"],
         json!("http://127.0.0.1:11434/v1")
     );
@@ -128,6 +147,11 @@ fn configuration_snapshots_store_env_names_not_plaintext_secrets() {
         roundtrip.providers["local"].base_url.as_deref(),
         Some("http://127.0.0.1:11434/v1")
     );
+    assert_eq!(roundtrip.providers["local"].chat_protocol.as_deref(), Some("generic"));
+    assert_eq!(
+        roundtrip.providers["local"].native_context_scope.as_deref(),
+        Some("local-account-scope")
+    );
 }
 
 #[test]
@@ -135,4 +159,9 @@ fn provider_entry_defaults_missing_inline_api_key() {
     let entry: ProviderEntryConfig =
         serde_json::from_value(json!({"kind": "openai"})).expect("deserialize old config");
     assert!(entry.api_key.is_none());
+    assert!(entry.chat_protocol.is_none());
+    assert!(entry.native_context_scope.is_none());
+    let serialized = serde_json::to_value(&entry).expect("serialize old provider config");
+    assert!(serialized.get("chat_protocol").is_none());
+    assert!(serialized.get("native_context_scope").is_none());
 }

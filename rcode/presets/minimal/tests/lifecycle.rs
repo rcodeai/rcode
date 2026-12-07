@@ -68,7 +68,11 @@ impl IsolatedEnv {
     }
 
     fn namespace(&self) -> PathBuf {
-        self.home.join(".rcode").join("checkpoints").join("minimal")
+        self.home
+            .join(".rcode")
+            .join("local")
+            .join("checkpoints")
+            .join("minimal")
     }
 }
 

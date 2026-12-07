@@ -82,8 +82,15 @@ impl ApiKeySource {
 /// Spec: LLM-API-02
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct ProviderEntryConfig {
-    /// Wire protocol kind: `"openai"`, `"anthropic"`, or `"openai_compat"`.
+    /// Wire protocol kind: `"openai"`, `"anthropic"`, `"openai_compat"`, or `"deepseek_responses"`.
     pub kind: String,
+    /// Explicit Chat Completions dialect for `openai_compat`; omission means `generic`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_protocol: Option<String>,
+    /// Optional nonsecret routing/account identity used to scope native continuation.
+    /// Omission disables native continuation; the label is intentionally absent from `Debug`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_context_scope: Option<String>,
     /// Single canonical base URL (endpoint path is appended by the adapter). `None` uses the
     /// kind's built-in default; `"openai_compat"` requires an explicit value.
     #[serde(default)]
@@ -114,6 +121,7 @@ impl fmt::Debug for ProviderEntryConfig {
             .field("kind", &self.kind)
             .field("base_url", &self.base_url.as_deref().map(redacted_url))
             .field("api_key_env", &self.api_key_env)
+            .field("chat_protocol", &self.chat_protocol)
             .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
             .field("default_timeout_ms", &self.default_timeout_ms)
             .field("default_max_retries", &self.default_max_retries)
@@ -153,6 +161,10 @@ pub struct LlmProvidersConfig {
 #[derive(Clone, Default)]
 pub struct ProviderSettings {
     pub base_url: String,
+    /// Explicit Chat Completions dialect for `openai_compat`; omission means `generic`.
+    pub chat_protocol: Option<String>,
+    /// Optional nonsecret identity scope; intentionally omitted from `Debug` output.
+    pub native_context_scope: Option<String>,
     pub api_key: Option<ApiKeySource>,
     /// Used only when the request's `timeout_ms` is `None`; absent means no deadline.
     pub default_timeout_ms: Option<u64>,
@@ -166,6 +178,7 @@ impl fmt::Debug for ProviderSettings {
         let header_names: Vec<&str> = self.extra_headers.keys().map(String::as_str).collect();
         f.debug_struct("ProviderSettings")
             .field("base_url", &redacted_url(&self.base_url))
+            .field("chat_protocol", &self.chat_protocol)
             .field("api_key", &self.api_key)
             .field("default_timeout_ms", &self.default_timeout_ms)
             .field("default_max_retries", &self.default_max_retries)
@@ -179,15 +192,17 @@ pub(crate) fn default_api_key_env(kind: &str) -> Option<&'static str> {
     match kind {
         "openai" => Some("OPENAI_API_KEY"),
         "anthropic" => Some("ANTHROPIC_API_KEY"),
+        "deepseek_responses" => Some("DEEPSEEK_API_KEY"),
         _ => None,
     }
 }
 
-/// Built-in base URL for a provider kind; `"openai_compat"` intentionally has none.
+/// Built-in base URL fallback; `"openai_compat"` intentionally has none.
 pub(crate) fn default_base_url(kind: &str) -> Option<&'static str> {
     match kind {
         "openai" => Some("https://api.openai.com/v1"),
         "anthropic" => Some("https://api.anthropic.com/v1"),
+        "deepseek_responses" => Some("https://api.deepseek.com"),
         _ => None,
     }
 }
@@ -198,12 +213,13 @@ pub(crate) fn kind_enabled(kind: &str) -> bool {
         "openai" => cfg!(feature = "openai"),
         "anthropic" => cfg!(feature = "anthropic"),
         "openai_compat" => cfg!(feature = "openai-compat"),
+        "deepseek_responses" => cfg!(feature = "openai-compat"),
         _ => false,
     }
 }
 
 fn known_kind(kind: &str) -> bool {
-    matches!(kind, "openai" | "anthropic" | "openai_compat")
+    matches!(kind, "openai" | "anthropic" | "openai_compat" | "deepseek_responses")
 }
 
 /// Validates the whole `"llm_providers"` section, returning a human-readable rejection reason.
@@ -220,13 +236,33 @@ pub(crate) fn validate_config(config: &LlmProvidersConfig) -> Result<(), String>
         let kind = entry.kind.as_str();
         if !known_kind(kind) {
             return Err(format!(
-                "provider '{provider_id}': unsupported kind '{kind}'; expected one of \
-                 \"openai\", \"anthropic\", or \"openai_compat\""
+                "provider '{provider_id}': unsupported kind '{kind}'; expected openai, anthropic, openai_compat, or deepseek_responses"
             ));
         }
         if !kind_enabled(kind) {
             return Err(format!(
                 "provider '{provider_id}': kind '{kind}' is not enabled in this build"
+            ));
+        }
+        if entry.chat_protocol.is_some() && kind != "openai_compat" {
+            return Err(format!(
+                "provider '{provider_id}': chat_protocol is only valid for kind \"openai_compat\""
+            ));
+        }
+        if let Some(chat_protocol) = entry.chat_protocol.as_deref() {
+            if !matches!(chat_protocol, "generic" | "deepseek" | "kimi") {
+                return Err(format!(
+                    "provider '{provider_id}': unsupported chat_protocol '{chat_protocol}'; expected \"generic\", \"deepseek\", or \"kimi\""
+                ));
+            }
+        }
+        if entry
+            .native_context_scope
+            .as_deref()
+            .is_some_and(|scope| scope.trim().is_empty())
+        {
+            return Err(format!(
+                "provider '{provider_id}': native_context_scope must not be empty"
             ));
         }
         match &entry.base_url {
@@ -296,7 +332,9 @@ pub(crate) fn load_config(
 
 #[cfg(test)]
 mod tests {
-    use super::{ApiKeySource, EnvSource};
+    use super::{
+        default_api_key_env, default_base_url, kind_enabled, ApiKeySource, EnvSource,
+    };
     use secrecy::SecretString;
     use std::collections::HashMap;
 
@@ -333,5 +371,33 @@ mod tests {
             String::new(),
         )]));
         assert_eq!(source.resolve(&empty), Some("inline-secret".to_string()));
+    }
+
+    #[test]
+    fn built_in_kind_defaults_are_explicit() {
+        assert_eq!(default_api_key_env("openai"), Some("OPENAI_API_KEY"));
+        assert_eq!(default_api_key_env("anthropic"), Some("ANTHROPIC_API_KEY"));
+        assert_eq!(default_api_key_env("openai_compat"), None);
+        assert_eq!(
+            default_api_key_env("deepseek_responses"),
+            Some("DEEPSEEK_API_KEY")
+        );
+
+        assert_eq!(default_base_url("openai"), Some("https://api.openai.com/v1"));
+        assert_eq!(default_base_url("anthropic"), Some("https://api.anthropic.com/v1"));
+        assert_eq!(default_base_url("openai_compat"), None);
+        assert_eq!(
+            default_base_url("deepseek_responses"),
+            Some("https://api.deepseek.com")
+        );
+
+        assert_eq!(kind_enabled("openai"), cfg!(feature = "openai"));
+        assert_eq!(kind_enabled("anthropic"), cfg!(feature = "anthropic"));
+        assert_eq!(kind_enabled("openai_compat"), cfg!(feature = "openai-compat"));
+        assert_eq!(
+            kind_enabled("deepseek_responses"),
+            cfg!(feature = "openai-compat")
+        );
+        assert!(!kind_enabled("unknown"));
     }
 }

@@ -13,12 +13,14 @@ use rcode_llm_providers::{
     AnthropicProvider, ApiKeySource, EnvSource, LlmProvidersExtension, ProviderSettings,
 };
 use rcode_protocol::{
-    DialogMessage, FinishReason, LlmProvider, LlmRequest, LlmStreamEvent, ParamType, ParameterSpec,
-    Role, ThinkingLevel, ToolCallRequest, ToolCallResult, ToolDefinition,
-    ProviderRegistry,
+    native_continuation_prefix_bytes, DialogMessage, FinishReason, LlmProvider, LlmRequest,
+    LlmStreamEvent, NativeContinuationDialect, ParamType, ParameterSpec, ProviderContinuation,
+    ProviderRegistry, Role, ThinkingLevel, ToolCallRequest, ToolCallResult, ToolDefinition,
+    PROVIDER_CONTINUATION_KEY, THINKING_DISPLAY_KEY, TOOL_RESULT_IS_ERROR_KEY,
 };
 use secrecy::SecretString;
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -30,14 +32,40 @@ fn data_frame(value: Value) -> String {
     format!("data: {value}\n\n")
 }
 
+fn block_start(index: u32, block: Value) -> String {
+    frame(
+        "content_block_start",
+        json!({"type": "content_block_start", "index": index, "content_block": block}),
+    )
+}
+
+fn block_delta(index: u32, delta: Value) -> String {
+    frame(
+        "content_block_delta",
+        json!({"type": "content_block_delta", "index": index, "delta": delta}),
+    )
+}
+
+fn block_stop(index: u32) -> String {
+    frame("content_block_stop", json!({"type": "content_block_stop", "index": index}))
+}
+
 fn settings(base_url: &str) -> ProviderSettings {
     ProviderSettings {
         base_url: base_url.to_string(),
+        chat_protocol: None,
+        native_context_scope: None,
         api_key: Some(ApiKeySource::Env("MOCK_ANTHROPIC_KEY".to_string())),
         default_timeout_ms: None,
         default_max_retries: None,
         extra_headers: HashMap::from([("x-test-header".to_string(), "configured".to_string())]),
     }
+}
+
+fn settings_with_scope(base_url: &str, scope: &str) -> ProviderSettings {
+    let mut settings = settings(base_url);
+    settings.native_context_scope = Some(scope.to_string());
+    settings
 }
 
 fn provider(server: &MockServer, env: &Arc<MapEnv>) -> AnthropicProvider {
@@ -47,6 +75,19 @@ fn provider(server: &MockServer, env: &Arc<MapEnv>) -> AnthropicProvider {
         env.clone(),
     )
     .expect("build Anthropic provider")
+}
+
+fn provider_with_scope(
+    server: &MockServer,
+    env: &Arc<MapEnv>,
+    scope: &str,
+) -> AnthropicProvider {
+    AnthropicProvider::new(
+        "anthropic",
+        settings_with_scope(&format!("{}/v1", server.base_url()), scope),
+        env.clone(),
+    )
+    .expect("build scoped Anthropic provider")
 }
 
 async fn configured_api_key(
@@ -161,25 +202,6 @@ fn history() -> Vec<DialogMessage> {
     vec![
         DialogMessage::user("read the file", 1),
         DialogMessage::system("extra system instructions", 2),
-        DialogMessage::assistant(
-            "",
-            vec![ToolCallRequest {
-                id: "call_prev".to_string(),
-                name: "shell".to_string(),
-                arguments: Map::from_iter([("path".to_string(), json!("prior.txt"))]),
-            }],
-            3,
-        ),
-        DialogMessage::tool_result(
-            &ToolCallResult {
-                call_id: "call_prev".to_string(),
-                name: "shell".to_string(),
-                output: "prior contents".to_string(),
-                is_error: false,
-                truncated: false,
-            },
-            4,
-        ),
     ]
 }
 
@@ -197,6 +219,136 @@ fn request(max_retries: u32) -> LlmRequest {
         max_retries: Some(max_retries),
         extra: Map::new(),
     }
+}
+
+fn request_with_prior_tool_exchange(max_retries: u32, native_scope: &str) -> LlmRequest {
+    let mut request = request(max_retries);
+    let call = ToolCallRequest {
+        id: "call_prev".to_string(),
+        name: "shell".to_string(),
+        arguments: Map::from_iter([("path".to_string(), json!("prior.txt"))]),
+    };
+    let payload = json!([{
+        "type": "tool_use",
+        "id": "call_prev",
+        "name": "shell",
+        "input": {"path": "prior.txt"},
+    }]);
+    let mut assistant = DialogMessage::assistant("", vec![call], 3);
+    let continuation = ProviderContinuation {
+        version: 1,
+        provider: request.provider.clone(),
+        model: request.model.clone(),
+        dialect: NativeContinuationDialect::AnthropicMessages,
+        scope: native_scope.to_string(),
+        payload,
+        prefix: prefix_fingerprint(&request, request.messages.len()),
+    };
+    assistant.extra.insert(
+        PROVIDER_CONTINUATION_KEY.to_string(),
+        serde_json::to_value(continuation).expect("serialize scoped tool history"),
+    );
+    request.messages.push(assistant);
+    request.messages.push(DialogMessage::tool_result(
+        &ToolCallResult {
+            call_id: "call_prev".to_string(),
+            name: "shell".to_string(),
+            output: "prior contents".to_string(),
+            is_error: false,
+            truncated: false,
+        },
+        4,
+    ));
+    request
+}
+
+fn prefix_fingerprint(request: &LlmRequest, prefix_len: usize) -> String {
+    let bytes = native_continuation_prefix_bytes(request, prefix_len)
+        .expect("serialize continuation request prefix");
+    let digest = Sha256::digest(bytes);
+    let mut prefix = String::with_capacity(64);
+    for byte in digest {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        prefix.push(HEX[(byte >> 4) as usize] as char);
+        prefix.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    prefix
+}
+
+fn followup_request(
+    mut request: LlmRequest,
+    assistant: DialogMessage,
+    is_error: bool,
+) -> LlmRequest {
+    let call = assistant
+        .tool_calls
+        .first()
+        .expect("fixture assistant contains a tool call");
+    let next_timestamp = assistant.timestamp_ms + 1;
+    let result = DialogMessage::tool_result(
+        &ToolCallResult {
+            call_id: call.id.clone(),
+            name: call.name.clone(),
+            output: "tool output".to_string(),
+            is_error,
+            truncated: false,
+        },
+        next_timestamp,
+    );
+    request.messages.push(assistant);
+    request.messages.push(result);
+    request
+        .messages
+        .push(DialogMessage::user("continue", next_timestamp + 1));
+    request
+}
+
+fn native_assistant(request: &LlmRequest, scope: &str) -> DialogMessage {
+    let tool_call = ToolCallRequest {
+        id: "toolu-validation".to_string(),
+        name: "shell".to_string(),
+        arguments: Map::from_iter([("cmd".to_string(), json!("ls"))]),
+    };
+    let payload = json!([
+        {
+            "type": "thinking",
+            "thinking": "private-thought",
+            "signature": "sig-private",
+            "provider_meta": {"sequence": [1, {"sealed": true}]},
+        },
+        {
+            "type": "text",
+            "text": "native answer",
+            "cache_control": {"type": "ephemeral"},
+        },
+        {
+            "type": "redacted_thinking",
+            "data": "redacted-private",
+            "opaque": {"nonce": 17},
+        },
+        {
+            "type": "tool_use",
+            "id": "toolu-validation",
+            "name": "shell",
+            "input": {"cmd": "ls"},
+            "caller": {"type": "direct"},
+        },
+    ]);
+    let mut assistant = DialogMessage::assistant("native answer", vec![tool_call], 5);
+    let continuation = ProviderContinuation {
+        version: 1,
+        provider: request.provider.clone(),
+        model: request.model.clone(),
+        dialect: NativeContinuationDialect::AnthropicMessages,
+        scope: scope.to_string(),
+        payload,
+        prefix: prefix_fingerprint(request, request.messages.len()),
+    };
+    assistant.extra.insert(
+        PROVIDER_CONTINUATION_KEY.to_string(),
+        serde_json::to_value(continuation).expect("serialize Anthropic continuation fixture"),
+    );
+    assistant
 }
 
 fn env() -> Arc<MapEnv> {
@@ -232,6 +384,15 @@ fn assert_arguments_error(error: CoreError) {
                 message.contains("arguments") || message.contains("non-object"),
                 "unexpected message: {message}"
             );
+        }
+        other => panic!("expected CoreError::External, got {other:?}"),
+    }
+}
+
+fn assert_external_error_contains(error: &CoreError, expected: &str) {
+    match error {
+        CoreError::External { message, .. } => {
+            assert!(message.contains(expected), "unexpected diagnostic: {message}");
         }
         other => panic!("expected CoreError::External, got {other:?}"),
     }
@@ -318,11 +479,14 @@ async fn streams_text_then_completed_with_tool_use_and_usage() {
     ];
     let server = MockServer::start(vec![Reply::sse(frames)]).await;
     let env = env();
-    let provider = provider(&server, &env);
+    let provider = provider_with_scope(&server, &env, "anthropic-account-a");
     let scope = Scope::new_root(ConfigDocument::new());
 
     let mut stream = provider
-        .stream(&scope, &request(0))
+        .stream(
+            &scope,
+            &request_with_prior_tool_exchange(0, "anthropic-account-a"),
+        )
         .await
         .expect("start Anthropic stream");
     let mut events = Vec::new();
@@ -389,6 +553,7 @@ async fn streams_text_then_completed_with_tool_use_and_usage() {
             "type": "tool_result",
             "tool_use_id": "call_prev",
             "content": "prior contents",
+            "is_error": false,
         })
     );
     assert_eq!(body["tools"][0]["name"], json!("shell"));
@@ -503,6 +668,7 @@ async fn streams_initial_thinking_text_and_thinking_deltas_in_order() {
                 "delta": {"type": "signature_delta", "signature": "sig-2"},
             }),
         ),
+        frame("content_block_stop", json!({"type": "content_block_stop", "index": 0})),
         frame(
             "content_block_start",
             json!({
@@ -511,6 +677,7 @@ async fn streams_initial_thinking_text_and_thinking_deltas_in_order() {
                 "content_block": {"type": "redacted_thinking", "data": "opaque-secret"},
             }),
         ),
+        frame("content_block_stop", json!({"type": "content_block_stop", "index": 1})),
         frame(
             "content_block_start",
             json!({
@@ -535,6 +702,7 @@ async fn streams_initial_thinking_text_and_thinking_deltas_in_order() {
                 "delta": {"type": "text_delta", "text": "wer"},
             }),
         ),
+        frame("content_block_stop", json!({"type": "content_block_stop", "index": 2})),
         frame(
             "message_delta",
             json!({
@@ -602,11 +770,877 @@ async fn complete_parses_text_and_tool_use_blocks() {
     assert_eq!(response.message.tool_calls[0].id, "toolu_2");
     assert_eq!(response.message.tool_calls[0].name, "shell");
     assert_eq!(response.message.tool_calls[0].arguments["cmd"], json!("pwd"));
+    assert!(response.message.extra.get(PROVIDER_CONTINUATION_KEY).is_none());
     assert_eq!(response.usage.input_tokens, 3);
     assert_eq!(response.usage.output_tokens, 4);
 
     let body = server.requests()[0].json();
     assert_eq!(body["stream"], json!(false));
+}
+
+#[tokio::test]
+async fn complete_round_trips_full_native_content_blocks() {
+    let expected_blocks = vec![
+        json!({
+            "type": "text",
+            "text": "The ",
+            "vendor_text": {"spans": [1, 2]},
+        }),
+        json!({
+            "type": "thinking",
+            "thinking": "plan",
+            "signature": "private-signature",
+            "vendor_thinking": {"version": 3},
+        }),
+        json!({
+            "type": "redacted_thinking",
+            "data": "private-redacted-payload",
+            "vendor_redacted": [false, {"opaque": "value"}],
+        }),
+        json!({
+            "type": "text",
+            "text": "answer",
+            "cache_control": {"type": "ephemeral"},
+        }),
+        json!({
+            "type": "tool_use",
+            "id": "toolu_native_complete",
+            "name": "shell",
+            "input": {"cmd": "pwd"},
+            "caller": {"type": "direct"},
+        }),
+        json!({
+            "type": "future_native_block",
+            "payload": {"items": ["keep", 7, true]},
+        }),
+    ];
+    let server = MockServer::start(vec![
+        Reply::json(json!({
+            "id": "msg-native-complete",
+            "model": "claude-test",
+            "content": expected_blocks.clone(),
+            "stop_reason": "tool_use",
+            "usage": {"input_tokens": 8, "output_tokens": 9},
+        })),
+        Reply::json(json!({
+            "content": [{"type": "text", "text": "continued"}],
+            "stop_reason": "end_turn",
+        })),
+    ])
+    .await;
+    let env = env();
+    let provider = provider_with_scope(&server, &env, "anthropic-account-a");
+    let scope = Scope::new_root(ConfigDocument::new());
+    let request = request(0);
+
+    let response = provider
+        .complete(&scope, &request)
+        .await
+        .expect("complete with full Anthropic continuation");
+    assert_eq!(response.message.content, "The answer");
+    assert_eq!(response.extra["thinking"], json!("plan"));
+    assert!(!response.message.content.contains("private-signature"));
+    assert!(!response.message.content.contains("private-redacted-payload"));
+    assert_eq!(response.message.tool_calls.len(), 1);
+    assert_eq!(response.message.tool_calls[0].id, "toolu_native_complete");
+    assert_eq!(response.message.tool_calls[0].arguments["cmd"], json!("pwd"));
+
+    let continuation: ProviderContinuation = serde_json::from_value(
+        response.message.extra[PROVIDER_CONTINUATION_KEY].clone(),
+    )
+    .expect("versioned Anthropic continuation");
+    assert_eq!(continuation.version, 1);
+    assert_eq!(continuation.provider, "anthropic");
+    assert_eq!(continuation.model, "claude-test");
+    assert_eq!(continuation.dialect, NativeContinuationDialect::AnthropicMessages);
+    assert_eq!(continuation.scope, "anthropic-account-a");
+    assert_eq!(continuation.payload, json!(expected_blocks));
+    assert_eq!(
+        continuation.prefix,
+        prefix_fingerprint(&request, request.messages.len())
+    );
+
+    let followup = followup_request(request, response.message.clone(), true);
+    provider
+        .complete(&scope, &followup)
+        .await
+        .expect("replay exact Anthropic content blocks");
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2);
+    let body = requests[1].json();
+    assert_eq!(body["messages"][1]["role"], json!("assistant"));
+    assert_eq!(body["messages"][1]["content"], json!(expected_blocks));
+    assert_eq!(
+        body["messages"][2]["content"][0],
+        json!({
+            "type": "tool_result",
+            "tool_use_id": "toolu_native_complete",
+            "content": "tool output",
+            "is_error": true,
+        })
+    );
+}
+
+#[test]
+fn native_continuation_capability_requires_configured_scope() {
+    let provider = AnthropicProvider::new(
+        "anthropic",
+        settings("https://example.invalid/v1"),
+        Arc::new(MapEnv::default()),
+    )
+    .expect("build legacy Anthropic provider");
+    assert!(provider.native_continuation().is_none());
+
+    let provider = AnthropicProvider::new(
+        "anthropic",
+        settings_with_scope("https://example.invalid/v1", "anthropic-account-a"),
+        Arc::new(MapEnv::default()),
+    )
+    .expect("build scoped Anthropic provider");
+    let capability = provider
+        .native_continuation()
+        .expect("configured Anthropic continuation capability");
+    assert_eq!(capability.dialect, NativeContinuationDialect::AnthropicMessages);
+    assert_eq!(capability.scope, "anthropic-account-a");
+}
+
+#[tokio::test]
+async fn streams_round_trip_full_native_content_and_citations_in_index_order() {
+    let frames = vec![
+        frame(
+            "message_start",
+            json!({
+                "type": "message_start",
+                "message": {
+                    "id": "msg-native-stream",
+                    "model": "claude-test",
+                    "usage": {"input_tokens": 5, "output_tokens": 1},
+                },
+            }),
+        ),
+        frame(
+            "content_block_start",
+            json!({
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": {
+                    "type": "text",
+                    "text": "",
+                    "vendor_text": {"segment": 0},
+                    "citations": null,
+                },
+            }),
+        ),
+        frame(
+            "content_block_delta",
+            json!({
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "text_delta", "text": "Stream"},
+            }),
+        ),
+        frame(
+            "content_block_delta",
+            json!({
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {
+                    "type": "citations_delta",
+                    "citation": {
+                        "type": "char_location",
+                        "cited_text": "Stream",
+                        "document_index": 0,
+                        "start_char_index": 0,
+                        "end_char_index": 6,
+                    },
+                },
+            }),
+        ),
+        frame(
+            "content_block_start",
+            json!({
+                "type": "content_block_start",
+                "index": 1,
+                "content_block": {
+                    "type": "thinking",
+                    "thinking": "plan",
+                    "signature": "private-signature-start",
+                    "vendor_thinking": {"mode": "extended"},
+                },
+            }),
+        ),
+        frame(
+            "content_block_delta",
+            json!({
+                "type": "content_block_delta",
+                "index": 1,
+                "delta": {"type": "thinking_delta", "thinking": " more"},
+            }),
+        ),
+        frame(
+            "content_block_delta",
+            json!({
+                "type": "content_block_delta",
+                "index": 1,
+                "delta": {"type": "signature_delta", "signature": "-private-signature-end"},
+            }),
+        ),
+        frame(
+            "content_block_delta",
+            json!({
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {
+                    "type": "citations_delta",
+                    "citation": {
+                        "type": "page_location",
+                        "cited_text": "answer",
+                        "document_index": 1,
+                        "start_page_number": 2,
+                        "end_page_number": 3,
+                    },
+                },
+            }),
+        ),
+        frame("content_block_stop", json!({"type": "content_block_stop", "index": 0})),
+        frame("content_block_stop", json!({"type": "content_block_stop", "index": 1})),
+        frame(
+            "content_block_start",
+            json!({
+                "type": "content_block_start",
+                "index": 2,
+                "content_block": {
+                    "type": "redacted_thinking",
+                    "data": "private-redacted-stream",
+                    "vendor_redacted": {"opaque": [4, 8]},
+                },
+            }),
+        ),
+        frame("content_block_stop", json!({"type": "content_block_stop", "index": 2})),
+        frame(
+            "content_block_start",
+            json!({
+                "type": "content_block_start",
+                "index": 3,
+                "content_block": {
+                    "type": "text",
+                    "text": "",
+                    "cache_control": {"type": "ephemeral"},
+                },
+            }),
+        ),
+        frame(
+            "content_block_delta",
+            json!({
+                "type": "content_block_delta",
+                "index": 3,
+                "delta": {"type": "text_delta", "text": " answer"},
+            }),
+        ),
+        frame("content_block_stop", json!({"type": "content_block_stop", "index": 3})),
+        frame(
+            "content_block_start",
+            json!({
+                "type": "content_block_start",
+                "index": 4,
+                "content_block": {
+                    "type": "tool_use",
+                    "id": "toolu_native_stream",
+                    "name": "shell",
+                    "input": {},
+                    "caller": {"type": "direct", "tool_id": "caller-4"},
+                },
+            }),
+        ),
+        frame(
+            "content_block_delta",
+            json!({
+                "type": "content_block_delta",
+                "index": 4,
+                "delta": {"type": "input_json_delta", "partial_json": "{\"cmd\":\"pwd\"}"},
+            }),
+        ),
+        frame("content_block_stop", json!({"type": "content_block_stop", "index": 4})),
+        frame(
+            "content_block_start",
+            json!({
+                "type": "content_block_start",
+                "index": 5,
+                "content_block": {
+                    "type": "future_native_block",
+                    "payload": {"ordered": ["unknown", 12, false]},
+                },
+            }),
+        ),
+        frame("content_block_stop", json!({"type": "content_block_stop", "index": 5})),
+        frame(
+            "message_delta",
+            json!({
+                "type": "message_delta",
+                "delta": {"stop_reason": "tool_use"},
+                "usage": {"output_tokens": 7},
+            }),
+        ),
+        frame("message_stop", json!({"type": "message_stop"})),
+    ];
+    let expected_blocks = json!([
+        {
+            "type": "text",
+            "text": "Stream",
+            "vendor_text": {"segment": 0},
+            "citations": [
+                {
+                    "type": "char_location",
+                    "cited_text": "Stream",
+                    "document_index": 0,
+                    "start_char_index": 0,
+                    "end_char_index": 6,
+                },
+                {
+                    "type": "page_location",
+                    "cited_text": "answer",
+                    "document_index": 1,
+                    "start_page_number": 2,
+                    "end_page_number": 3,
+                },
+            ],
+        },
+        {
+            "type": "thinking",
+            "thinking": "plan more",
+            "signature": "private-signature-start-private-signature-end",
+            "vendor_thinking": {"mode": "extended"},
+        },
+        {
+            "type": "redacted_thinking",
+            "data": "private-redacted-stream",
+            "vendor_redacted": {"opaque": [4, 8]},
+        },
+        {
+            "type": "text",
+            "text": " answer",
+            "cache_control": {"type": "ephemeral"},
+        },
+        {
+            "type": "tool_use",
+            "id": "toolu_native_stream",
+            "name": "shell",
+            "input": {"cmd": "pwd"},
+            "caller": {"type": "direct", "tool_id": "caller-4"},
+        },
+        {"type": "future_native_block", "payload": {"ordered": ["unknown", 12, false]}},
+    ]);
+    let server = MockServer::start(vec![
+        Reply::sse(frames),
+        Reply::json(json!({
+            "content": [{"type": "text", "text": "continued"}],
+            "stop_reason": "end_turn",
+        })),
+    ])
+    .await;
+    let env = env();
+    let provider = provider_with_scope(&server, &env, "anthropic-account-a");
+    let scope = Scope::new_root(ConfigDocument::new());
+    let request = request(0);
+    let mut stream = provider
+        .stream(&scope, &request)
+        .await
+        .expect("start scoped Anthropic stream");
+    let mut events = Vec::new();
+    while let Some(event) = stream.next().await {
+        events.push(event.expect("Anthropic stream event"));
+    }
+    assert_eq!(events.len(), 5);
+    assert_eq!(events[0], LlmStreamEvent::TextDelta("Stream".to_string()));
+    assert_eq!(events[1], LlmStreamEvent::ThinkingDelta("plan".to_string()));
+    assert_eq!(events[2], LlmStreamEvent::ThinkingDelta(" more".to_string()));
+    assert_eq!(events[3], LlmStreamEvent::TextDelta(" answer".to_string()));
+    let LlmStreamEvent::Completed(response) = events.pop().expect("terminal event") else {
+        panic!("expected terminal Completed event");
+    };
+    assert_eq!(response.message.content, "Stream answer");
+    assert_eq!(response.extra["thinking"], json!("plan more"));
+    assert_eq!(response.message.tool_calls.len(), 1);
+    assert_eq!(response.message.tool_calls[0].arguments["cmd"], json!("pwd"));
+    assert!(!response.extra["thinking"].as_str().unwrap().contains("private-signature"));
+    assert!(!response.extra["thinking"].as_str().unwrap().contains("private-redacted-stream"));
+    let continuation: ProviderContinuation = serde_json::from_value(
+        response.message.extra[PROVIDER_CONTINUATION_KEY].clone(),
+    )
+    .expect("streamed Anthropic continuation");
+    assert_eq!(continuation.payload, expected_blocks);
+    assert_eq!(continuation.provider, "anthropic");
+    assert_eq!(continuation.model, "claude-test");
+    assert_eq!(continuation.dialect, NativeContinuationDialect::AnthropicMessages);
+    assert_eq!(continuation.scope, "anthropic-account-a");
+    assert_eq!(
+        continuation.prefix,
+        prefix_fingerprint(&request, request.messages.len())
+    );
+
+    let followup = followup_request(request, response.message.clone(), false);
+    provider
+        .complete(&scope, &followup)
+        .await
+        .expect("replay streamed native content blocks");
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2);
+    let body = requests[1].json();
+    assert_eq!(body["messages"][1]["content"], expected_blocks);
+    assert_eq!(
+        body["messages"][2]["content"][0]["is_error"],
+        json!(false)
+    );
+}
+
+#[tokio::test]
+async fn native_replay_rejects_folded_system_suffix_before_http() {
+    let server = MockServer::start(vec![Reply::json(json!({
+        "content": [{"type": "text", "text": "ok"}],
+        "stop_reason": "end_turn",
+    }))])
+    .await;
+    let provider = provider_with_scope(&server, &env(), "anthropic-account-a");
+    let scope = Scope::new_root(ConfigDocument::new());
+    let mut valid = request_with_prior_tool_exchange(0, "anthropic-account-a");
+    valid.messages.push(DialogMessage::system("", 5));
+    let mut invalid = valid.clone();
+    invalid.messages.push(DialogMessage::system("change the global system prompt", 6));
+
+    let error = provider.complete(&scope, &invalid).await.expect_err("reject suffix");
+    assert_external_error_contains(&error, "changes the system prompt");
+    let error = match provider.stream(&scope, &invalid).await {
+        Err(error) => error,
+        Ok(_) => panic!("stream dispatched with a changed system suffix"),
+    };
+    assert_external_error_contains(&error, "changes the system prompt");
+    assert_eq!(server.request_count(), 0);
+
+    provider.complete(&scope, &valid).await.expect("empty system suffix is not folded");
+    assert_eq!(
+        server.requests()[0].json()["system"],
+        json!("You are rcode.\n\nextra system instructions"),
+    );
+}
+
+#[tokio::test]
+async fn native_thinking_requires_nonempty_signature_for_capture_and_replay() {
+    let server = MockServer::start(vec![
+        Reply::json(json!({
+            "content": [{"type": "thinking", "thinking": "unsigned"}],
+            "stop_reason": "end_turn",
+        })),
+        Reply::sse(vec![
+            block_start(0, json!({"type": "thinking", "thinking": "", "signature": ""})),
+            block_stop(0),
+            data_frame(json!({"type": "message_stop"})),
+        ]),
+    ])
+    .await;
+    let provider = provider_with_scope(&server, &env(), "anthropic-account-a");
+    let scope = Scope::new_root(ConfigDocument::new());
+    let base = request(0);
+
+    let error = provider.complete(&scope, &base).await.expect_err("missing signature");
+    assert_external_error_contains(&error, "nonempty signature");
+    let mut stream = provider.stream(&scope, &base).await.expect("start stream");
+    let error = stream.next().await.expect("terminal error").expect_err("empty signature");
+    assert_external_error_contains(&error, "nonempty signature");
+    assert!(stream.next().await.is_none());
+
+    let mut assistant = native_assistant(&base, "anthropic-account-a");
+    assistant.extra.get_mut(PROVIDER_CONTINUATION_KEY).unwrap()["payload"][0]["signature"] =
+        json!("");
+    let replay = followup_request(base, assistant, false);
+    let error = provider.complete(&scope, &replay).await.expect_err("unsigned replay");
+    assert_external_error_contains(&error, "nonempty signature");
+    assert_eq!(server.request_count(), 2);
+}
+
+#[tokio::test]
+async fn successful_native_stream_requires_a_stop_for_each_started_block() {
+    let frames = vec![
+        block_start(0, json!({"type": "text", "text": ""})),
+        block_start(1, json!({"type": "tool_use", "id": "call-open", "name": "shell", "input": {}})),
+        block_stop(0),
+        data_frame(json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"}})),
+        data_frame(json!({"type": "message_stop"})),
+    ];
+    let server = MockServer::start(vec![Reply::sse(frames)]).await;
+    let provider = provider_with_scope(&server, &env(), "anthropic-account-a");
+    let scope = Scope::new_root(ConfigDocument::new());
+    let mut stream = provider.stream(&scope, &request(0)).await.expect("start stream");
+    let error = stream.next().await.expect("terminal error").expect_err("unclosed tool block");
+    assert_external_error_contains(&error, "unclosed content block");
+    assert!(stream.next().await.is_none());
+}
+
+#[tokio::test]
+async fn max_tokens_preserves_partial_answer_without_tool_calls_or_native_state() {
+    let server = MockServer::start(vec![
+        Reply::json(json!({
+            "content": [
+                {"type": "text", "text": "partial answer"},
+                {"type": "tool_use", "id": "call-closed", "name": "shell", "input": {}},
+                {"type": "tool_use", "id": "call-open", "name": "shell", "input": "unfinished"},
+            ],
+            "stop_reason": "max_tokens",
+            "usage": {"output_tokens": 9},
+        })),
+        Reply::sse(vec![
+            block_start(0, json!({"type": "text", "text": ""})),
+            block_delta(0, json!({"type": "text_delta", "text": "partial answer"})),
+            block_stop(0),
+            block_start(1, json!({"type": "tool_use", "id": "call-closed", "name": "shell", "input": {}})),
+            block_stop(1),
+            block_start(2, json!({"type": "tool_use", "id": "call-open", "name": "shell", "input": {}})),
+            block_delta(2, json!({"type": "input_json_delta", "partial_json": "{\"cmd\":"})),
+            data_frame(json!({
+                "type": "message_delta",
+                "delta": {"stop_reason": "max_tokens"},
+                "usage": {"output_tokens": 9},
+            })),
+            data_frame(json!({"type": "message_stop"})),
+        ]),
+    ])
+    .await;
+    let provider = provider_with_scope(&server, &env(), "anthropic-account-a");
+    let scope = Scope::new_root(ConfigDocument::new());
+    let request = request(0);
+    let complete = provider.complete(&scope, &request).await.expect("truncated response");
+
+    let mut stream = provider.stream(&scope, &request).await.expect("start stream");
+    assert_eq!(
+        stream.next().await.expect("text event").expect("readable text"),
+        LlmStreamEvent::TextDelta("partial answer".to_string()),
+    );
+    let LlmStreamEvent::Completed(streamed) =
+        stream.next().await.expect("terminal event").expect("truncated response")
+    else {
+        panic!("expected Completed");
+    };
+    assert!(stream.next().await.is_none());
+
+    for response in [complete, streamed] {
+        assert_eq!(response.finish_reason, FinishReason::MaxTokens);
+        assert_eq!(response.message.content, "partial answer");
+        assert_eq!(response.usage.output_tokens, 9);
+        assert!(response.message.tool_calls.is_empty());
+        assert!(!response.message.extra.contains_key(PROVIDER_CONTINUATION_KEY));
+    }
+}
+
+#[tokio::test]
+async fn native_stream_rejects_unknown_content_block_mutations() {
+    let with_mutation = |mutation| {
+        vec![
+            block_start(0, json!({"type": "text", "text": ""})),
+            mutation,
+            block_stop(0),
+            data_frame(json!({"type": "message_stop"})),
+        ]
+    };
+    let unknown = block_delta(0, json!({"type": "future_delta", "value": "opaque"}));
+    let extra_field = block_delta(0, json!({"type": "text_delta", "text": "", "extra": "opaque"}));
+    let plain = with_mutation(unknown.clone());
+    let server = MockServer::start(vec![
+        Reply::sse(with_mutation(unknown)),
+        Reply::sse(with_mutation(extra_field)),
+        Reply::sse(plain),
+    ])
+    .await;
+    let env = env();
+    let scoped = provider_with_scope(&server, &env, "anthropic-account-a");
+    let scope = Scope::new_root(ConfigDocument::new());
+    let request = request(0);
+    for _ in 0..2 {
+        let mut stream = scoped.stream(&scope, &request).await.expect("start stream");
+        let error = stream.next().await.expect("terminal error").expect_err("unknown mutation");
+        assert_external_error_contains(&error, "unsupported native content-block mutation");
+        assert!(stream.next().await.is_none());
+    }
+
+    let plain = provider(&server, &env);
+    let mut stream = plain.stream(&scope, &request).await.expect("start plain stream");
+    let LlmStreamEvent::Completed(response) =
+        stream.next().await.expect("terminal event").expect("plain stream")
+    else {
+        panic!("expected Completed without native replay");
+    };
+    assert!(!response.message.extra.contains_key(PROVIDER_CONTINUATION_KEY));
+    assert!(stream.next().await.is_none());
+}
+
+#[tokio::test]
+async fn invalid_native_continuations_and_tool_pairs_fail_before_http() {
+    let server = MockServer::start(vec![]).await;
+    let env = env();
+    let scoped_provider = provider_with_scope(&server, &env, "anthropic-account-a");
+    let scope = Scope::new_root(ConfigDocument::new());
+    let base_request = request(0);
+    let assistant = native_assistant(&base_request, "anthropic-account-a");
+    let assistant_index = base_request.messages.len();
+    let valid = followup_request(base_request.clone(), assistant, false);
+
+    let mut malformed = valid.clone();
+    malformed.messages[assistant_index].extra.insert(
+        PROVIDER_CONTINUATION_KEY.to_string(),
+        json!({"version": 1}),
+    );
+
+    let mut missing_continuation = valid.clone();
+    missing_continuation.messages[assistant_index]
+        .extra
+        .remove(PROVIDER_CONTINUATION_KEY);
+    let mut wrong_source = valid.clone();
+    wrong_source.messages[assistant_index].extra[PROVIDER_CONTINUATION_KEY]["provider"] =
+        json!("other-provider");
+
+    let mut wrong_model = valid.clone();
+    wrong_model.messages[assistant_index].extra[PROVIDER_CONTINUATION_KEY]["model"] =
+        json!("other-model");
+
+    let mut wrong_dialect = valid.clone();
+    wrong_dialect.messages[assistant_index].extra[PROVIDER_CONTINUATION_KEY]["dialect"] =
+        json!("openai_responses");
+
+    let mut wrong_scope = valid.clone();
+    wrong_scope.messages[assistant_index].extra[PROVIDER_CONTINUATION_KEY]["scope"] =
+        json!("other-account");
+
+    let mut wrong_version = valid.clone();
+    wrong_version.messages[assistant_index].extra[PROVIDER_CONTINUATION_KEY]["version"] =
+        json!(2);
+
+    let mut stale_prefix = valid.clone();
+    stale_prefix.messages[0].content.push('!');
+
+    let mut malformed_payload = valid.clone();
+    malformed_payload.messages[assistant_index].extra[PROVIDER_CONTINUATION_KEY]["payload"] =
+        json!("not-an-array");
+
+    let mut tampered_projection = valid.clone();
+    tampered_projection.messages[assistant_index].extra[PROVIDER_CONTINUATION_KEY]["payload"][1]
+        ["text"] = json!("different answer");
+
+    let mut mismatched_tool_result = valid.clone();
+    mismatched_tool_result.messages[assistant_index + 1].tool_call_id =
+        Some("wrong-tool-call".to_string());
+
+    let mut incomplete_tool_pair = valid.clone();
+    incomplete_tool_pair.messages.truncate(assistant_index + 1);
+    let mut malformed_error_bit = valid.clone();
+    malformed_error_bit.messages[assistant_index + 1]
+        .extra
+        .insert(TOOL_RESULT_IS_ERROR_KEY.to_string(), json!("true"));
+
+    let invalid_requests = [
+        ("missing continuation", missing_continuation),
+        ("malformed envelope", malformed),
+        ("wrong source", wrong_source),
+        ("wrong model", wrong_model),
+        ("wrong dialect", wrong_dialect),
+        ("wrong scope", wrong_scope),
+        ("wrong version", wrong_version),
+        ("stale prefix", stale_prefix),
+        ("malformed payload", malformed_payload),
+        ("tampered projection", tampered_projection),
+        ("mismatched tool result", mismatched_tool_result),
+        ("incomplete tool pair", incomplete_tool_pair),
+        ("malformed error marker", malformed_error_bit),
+    ];
+    for (label, invalid) in invalid_requests {
+        let error = scoped_provider
+            .complete(&scope, &invalid)
+            .await
+            .expect_err("invalid continuation must be rejected before dispatch");
+        let message = match error {
+            CoreError::External { message, .. } => message,
+            other => panic!("{label}: expected CoreError::External, got {other:?}"),
+        };
+        assert!(!message.contains("sig-private"), "{label}: signature leaked");
+        assert!(
+            !message.contains("redacted-private"),
+            "{label}: redacted payload leaked"
+        );
+        assert_eq!(server.request_count(), 0, "{label}: dispatched HTTP request");
+    }
+    let legacy_provider = provider(&server, &env);
+    let error = legacy_provider
+        .complete(&scope, &valid)
+        .await
+        .expect_err("continuation without configured scope must fail closed");
+    assert!(matches!(error, CoreError::External { .. }));
+    assert_eq!(server.request_count(), 0);
+}
+
+#[tokio::test]
+async fn legacy_tool_result_without_error_marker_replays_as_success() {
+    let server = MockServer::start(vec![Reply::json(json!({
+        "content": [{"type": "text", "text": "ok"}],
+        "stop_reason": "end_turn",
+    }))])
+    .await;
+    let env = env();
+    let provider = provider_with_scope(&server, &env, "anthropic-account-a");
+    let scope = Scope::new_root(ConfigDocument::new());
+    let mut request = request_with_prior_tool_exchange(0, "anthropic-account-a");
+    request.messages[3].extra.remove(TOOL_RESULT_IS_ERROR_KEY);
+
+    provider
+        .complete(&scope, &request)
+        .await
+        .expect("legacy history without error marker remains valid");
+    let body = server.requests()[0].json();
+    assert_eq!(body["messages"][2]["content"][0]["is_error"], json!(false));
+}
+
+#[tokio::test]
+async fn prior_tool_call_history_without_scope_fails_before_http_complete() {
+    let server = MockServer::start(vec![]).await;
+    let env = env();
+    let provider = provider(&server, &env);
+    let scope = Scope::new_root(ConfigDocument::new());
+    let unscoped_envelope = request_with_prior_tool_exchange(0, "anthropic-account-a");
+    let mut legacy_history = unscoped_envelope.clone();
+    legacy_history.messages[2]
+        .extra
+        .remove(PROVIDER_CONTINUATION_KEY);
+    legacy_history.messages[2]
+        .extra
+        .insert(THINKING_DISPLAY_KEY.to_string(), json!("display only"));
+
+    for (label, request) in [
+        ("unscoped continuation", unscoped_envelope),
+        ("legacy history", legacy_history),
+    ] {
+        let error = provider
+            .complete(&scope, &request)
+            .await
+            .expect_err("tool-call history without configured scope must fail closed");
+        match error {
+            CoreError::External { .. } => {}
+            other => panic!("{label}: expected CoreError::External, got {other:?}"),
+        }
+        assert_eq!(server.request_count(), 0, "{label}: dispatched HTTP request");
+    }
+}
+
+#[tokio::test]
+async fn prior_tool_call_history_without_scope_fails_before_http_stream() {
+    let server = MockServer::start(vec![]).await;
+    let env = env();
+    let provider = provider(&server, &env);
+    let scope = Scope::new_root(ConfigDocument::new());
+    let unscoped_envelope = request_with_prior_tool_exchange(0, "anthropic-account-a");
+    let mut legacy_history = unscoped_envelope.clone();
+    legacy_history.messages[2]
+        .extra
+        .remove(PROVIDER_CONTINUATION_KEY);
+    legacy_history.messages[2]
+        .extra
+        .insert(THINKING_DISPLAY_KEY.to_string(), json!("display only"));
+
+    for (label, request) in [
+        ("unscoped continuation", unscoped_envelope),
+        ("legacy history", legacy_history),
+    ] {
+        let error = match provider.stream(&scope, &request).await {
+            Err(error) => error,
+            Ok(_) => panic!("{label}: dispatched stream without a matching scope"),
+        };
+        match error {
+            CoreError::External { .. } => {}
+            other => panic!("{label}: expected CoreError::External, got {other:?}"),
+        }
+        assert_eq!(server.request_count(), 0, "{label}: dispatched HTTP request");
+    }
+}
+
+#[tokio::test]
+async fn signed_tool_exchange_without_scope_fails_closed_in_complete() {
+    let server = MockServer::start(vec![Reply::json(json!({
+        "content": [
+            {"type": "thinking", "thinking": "private thought", "signature": "private signature"},
+            {"type": "tool_use", "id": "toolu_signed", "name": "shell", "input": {"cmd": "ls"}},
+        ],
+        "stop_reason": "tool_use",
+    }))])
+    .await;
+    let env = env();
+    let provider = provider(&server, &env);
+    let scope = Scope::new_root(ConfigDocument::new());
+
+    let error = provider
+        .complete(&scope, &request(0))
+        .await
+        .expect_err("signed tool exchange without scope must fail closed");
+    let message = match error {
+        CoreError::External { message, .. } => message,
+        other => panic!("expected CoreError::External, got {other:?}"),
+    };
+    assert!(message.contains("requires native continuation scope"));
+    assert!(!message.contains("private signature"));
+    assert_eq!(server.request_count(), 1);
+}
+
+#[tokio::test]
+async fn signed_tool_exchange_without_scope_fails_closed_in_stream() {
+    let server = MockServer::start(vec![Reply::sse(vec![
+        frame(
+            "content_block_start",
+            json!({
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": {
+                    "type": "thinking",
+                    "thinking": "private thought",
+                    "signature": "private signature",
+                },
+            }),
+        ),
+        frame(
+            "content_block_start",
+            json!({
+                "type": "content_block_start",
+                "index": 1,
+                "content_block": {
+                    "type": "tool_use",
+                    "id": "toolu_signed",
+                    "name": "shell",
+                    "input": {"cmd": "ls"},
+                },
+            }),
+        ),
+        frame("content_block_stop", json!({"type": "content_block_stop", "index": 0})),
+        frame("content_block_stop", json!({"type": "content_block_stop", "index": 1})),
+        frame("message_stop", json!({"type": "message_stop"})),
+    ])])
+    .await;
+    let env = env();
+    let provider = provider(&server, &env);
+    let scope = Scope::new_root(ConfigDocument::new());
+    let mut stream = provider
+        .stream(&scope, &request(0))
+        .await
+        .expect("start Anthropic stream");
+    match stream.next().await {
+        Some(Ok(LlmStreamEvent::ThinkingDelta(text))) => assert_eq!(text, "private thought"),
+        other => panic!("expected readable thinking delta, got {other:?}"),
+    }
+    let error = match stream.next().await {
+        Some(Err(error)) => error,
+        Some(Ok(event)) => panic!("expected missing-continuation error, got {event:?}"),
+        None => panic!("stream ended before missing-continuation error"),
+    };
+    let message = match error {
+        CoreError::External { message, .. } => message,
+        other => panic!("expected CoreError::External, got {other:?}"),
+    };
+    assert!(message.contains("requires native continuation scope"));
+    assert!(!message.contains("private signature"));
+    assert!(stream.next().await.is_none());
+    assert_eq!(server.request_count(), 1);
 }
 
 #[tokio::test]
@@ -665,7 +1699,7 @@ async fn thinking_level_maps_to_adaptive_effort() {
 }
 
 #[tokio::test]
-async fn stream_error_events_surface_as_provider_errors() {
+async fn stream_error_events_omit_upstream_native_state() {
     let frames = vec![
         frame(
             "message_start",
@@ -682,7 +1716,7 @@ async fn stream_error_events_surface_as_provider_errors() {
             "error",
             json!({
                 "type": "error",
-                "error": {"type": "overloaded_error", "message": "try later"},
+                "error": {"type": "overloaded_error", "message": "echoed-native-signature"},
             }),
         ),
     ];
@@ -700,10 +1734,37 @@ async fn stream_error_events_surface_as_provider_errors() {
         .await
         .expect("error event")
         .expect_err("stream error");
-    match error {
-        CoreError::External { message, .. } => assert!(message.contains("try later")),
-        other => panic!("expected CoreError::External, got {other:?}"),
-    }
+    assert_external_error_contains(&error, "upstream stream error");
+    assert!(!format!("{error:?}").contains("echoed-native-signature"));
+    assert!(stream.next().await.is_none());
+}
+
+#[tokio::test]
+async fn decode_and_tool_argument_diagnostics_omit_upstream_values() {
+    const OPAQUE: &str = "opaque-native-payload";
+    let server = MockServer::start(vec![
+        Reply::json(json!({"usage": {"input_tokens": OPAQUE}})),
+        Reply::sse(vec![
+            block_start(0, json!({"type": "tool_use", "id": "call-0", "name": OPAQUE, "input": {}})),
+            block_delta(0, json!({"type": "input_json_delta", "partial_json": format!("{{\"key\":\"{OPAQUE}")})),
+            block_stop(0),
+            data_frame(json!({"type": "message_stop"})),
+        ]),
+    ])
+    .await;
+    let provider = provider_with_scope(&server, &env(), "anthropic-account-a");
+    let scope = Scope::new_root(ConfigDocument::new());
+    let request = request(0);
+
+    let error = provider.complete(&scope, &request).await.expect_err("malformed response");
+    assert_external_error_contains(&error, "invalid message payload");
+    assert!(!format!("{error:?}").contains(OPAQUE));
+
+    let mut stream = provider.stream(&scope, &request).await.expect("start stream");
+    let error = stream.next().await.expect("terminal error").expect_err("invalid arguments");
+    assert_external_error_contains(&error, "invalid JSON tool arguments");
+    assert!(!format!("{error:?}").contains(OPAQUE));
+    assert!(stream.next().await.is_none());
 }
 
 #[tokio::test]
@@ -780,6 +1841,7 @@ async fn stream_distinguishes_explicit_null_from_missing_tool_input() {
                     },
                 }),
             ),
+            frame("content_block_stop", json!({"type": "content_block_stop", "index": 0})),
             frame("message_stop", json!({"type": "message_stop"})),
         ]),
         Reply::sse(vec![
@@ -804,6 +1866,7 @@ async fn stream_distinguishes_explicit_null_from_missing_tool_input() {
                     "delta": {"type": "input_json_delta", "partial_json": "null"},
                 }),
             ),
+            frame("content_block_stop", json!({"type": "content_block_stop", "index": 0})),
             frame("message_stop", json!({"type": "message_stop"})),
         ]),
         Reply::sse(vec![
@@ -819,6 +1882,7 @@ async fn stream_distinguishes_explicit_null_from_missing_tool_input() {
                     },
                 }),
             ),
+            frame("content_block_stop", json!({"type": "content_block_stop", "index": 0})),
             frame("message_stop", json!({"type": "message_stop"})),
         ]),
     ])
@@ -886,6 +1950,7 @@ async fn completed_tool_calls_require_nonempty_unique_ids() {
                     "content_block": {"type": "tool_use", "name": "shell", "input": {}},
                 }),
             ),
+            frame("content_block_stop", json!({"type": "content_block_stop", "index": 0})),
             frame("message_stop", json!({"type": "message_stop"})),
         ]),
         Reply::sse(vec![
@@ -897,6 +1962,7 @@ async fn completed_tool_calls_require_nonempty_unique_ids() {
                     "content_block": {"type": "tool_use", "id": "", "name": "shell", "input": {}},
                 }),
             ),
+            frame("content_block_stop", json!({"type": "content_block_stop", "index": 0})),
             frame("message_stop", json!({"type": "message_stop"})),
         ]),
         Reply::sse(vec![
@@ -926,6 +1992,8 @@ async fn completed_tool_calls_require_nonempty_unique_ids() {
                     },
                 }),
             ),
+            frame("content_block_stop", json!({"type": "content_block_stop", "index": 0})),
+            frame("content_block_stop", json!({"type": "content_block_stop", "index": 1})),
             frame("message_stop", json!({"type": "message_stop"})),
         ]),
     ])
@@ -1017,6 +2085,7 @@ async fn stream_argument_payload_edges() {
                     "delta": {"type": "input_json_delta", "partial_json": ""},
                 }),
             ),
+            frame("content_block_stop", json!({"type": "content_block_stop", "index": 0})),
             frame("message_stop", json!({"type": "message_stop"})),
         ]),
         Reply::sse(vec![
@@ -1041,6 +2110,7 @@ async fn stream_argument_payload_edges() {
                     "delta": {"type": "input_json_delta", "partial_json": " \t\n"},
                 }),
             ),
+            frame("content_block_stop", json!({"type": "content_block_stop", "index": 0})),
             frame("message_stop", json!({"type": "message_stop"})),
         ]),
         Reply::sse(vec![
@@ -1065,6 +2135,7 @@ async fn stream_argument_payload_edges() {
                     "delta": {"type": "input_json_delta", "partial_json": "{\"cmd\":"},
                 }),
             ),
+            frame("content_block_stop", json!({"type": "content_block_stop", "index": 0})),
             frame("message_stop", json!({"type": "message_stop"})),
         ]),
         Reply::sse(vec![
@@ -1081,6 +2152,7 @@ async fn stream_argument_payload_edges() {
                     },
                 }),
             ),
+            frame("content_block_stop", json!({"type": "content_block_stop", "index": 0})),
             frame("message_stop", json!({"type": "message_stop"})),
         ]),
         Reply::sse(vec![
@@ -1097,6 +2169,7 @@ async fn stream_argument_payload_edges() {
                     },
                 }),
             ),
+            frame("content_block_stop", json!({"type": "content_block_stop", "index": 0})),
             frame("message_stop", json!({"type": "message_stop"})),
         ]),
         Reply::sse(vec![
@@ -1113,6 +2186,7 @@ async fn stream_argument_payload_edges() {
                     },
                 }),
             ),
+            frame("content_block_stop", json!({"type": "content_block_stop", "index": 0})),
             frame("message_stop", json!({"type": "message_stop"})),
         ]),
         Reply::sse(vec![
@@ -1129,6 +2203,7 @@ async fn stream_argument_payload_edges() {
                     },
                 }),
             ),
+            frame("content_block_stop", json!({"type": "content_block_stop", "index": 0})),
             frame("message_stop", json!({"type": "message_stop"})),
         ]),
         Reply::sse(vec![
@@ -1145,6 +2220,7 @@ async fn stream_argument_payload_edges() {
                     },
                 }),
             ),
+            frame("content_block_stop", json!({"type": "content_block_stop", "index": 0})),
             frame("message_stop", json!({"type": "message_stop"})),
         ]),
     ])
@@ -1213,6 +2289,8 @@ async fn debug_redacts_secrets_and_header_values() {
         "anthropic-secret",
         ProviderSettings {
             base_url: "https://example.invalid/v1?token=query-secret".to_string(),
+            chat_protocol: None,
+            native_context_scope: None,
             api_key: Some(ApiKeySource::Secret(SecretString::from(
                 "sk-ant-inline-secret".to_string(),
             ))),

@@ -19,7 +19,7 @@ pub use fs::{
 pub use home::{HomeDir, ProcessHomeDir};
 pub use namespace::CheckpointNamespace;
 
-use crate::config::CheckpointConfig;
+use crate::config::{CheckpointConfig, DEFAULT_DIRECTORY_TEMPLATE};
 use async_trait::async_trait;
 use manifest::{Manifest, ManifestParticipant, MANIFEST_FILE, MANIFEST_FORMAT, PAYLOADS_DIR};
 use rcode_core::{
@@ -36,7 +36,6 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::sync::watch;
 use tokio::time::Instant;
 
-const DEFAULT_DIRECTORY: &str = "~/.rcode/checkpoints";
 const STAGING_PREFIX: &str = ".staging-";
 const LOCK_FILE: &str = "lock";
 const GENERATIONS_DIR: &str = "generations";
@@ -1027,7 +1026,7 @@ fn resolve_checkpoint_root(
     home: &dyn HomeDir,
 ) -> CoreResult<PathBuf> {
     let configured =
-        directory.clone().unwrap_or_else(|| PathBuf::from(DEFAULT_DIRECTORY));
+        directory.clone().unwrap_or_else(|| PathBuf::from(DEFAULT_DIRECTORY_TEMPLATE));
     if configured.as_os_str().is_empty() {
         return Err(CoreError::Config(
             "checkpoint.directory must not be empty".to_string(),

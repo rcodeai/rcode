@@ -89,7 +89,7 @@ pub struct ToolCallResult {
 /// features persist and pass domain-specific metadata without editing `rcode-protocol`.
 ///
 /// Spec: PROTO-API-01
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DialogMessage {
     pub role: Role,
     pub content: String,
@@ -101,6 +101,19 @@ pub struct DialogMessage {
     /// Open extension slot for future features without editing `rcode-protocol`.
     #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
     pub extra: serde_json::Map<String, Value>,
+}
+
+impl std::fmt::Debug for DialogMessage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DialogMessage")
+            .field("role", &self.role)
+            .field("content", &self.content)
+            .field("tool_calls", &self.tool_calls)
+            .field("tool_call_id", &self.tool_call_id)
+            .field("timestamp_ms", &self.timestamp_ms)
+            .field("extra", &DebugSafeExtra(&self.extra))
+            .finish()
+    }
 }
 
 impl DialogMessage {
@@ -144,15 +157,20 @@ impl DialogMessage {
         }
     }
 
-    /// Builds a tool-result message correlated with `result.call_id`.
+    /// Builds a tool-result message correlated with `result.call_id`, preserving `is_error` in `extra`.
     pub fn tool_result(result: &ToolCallResult, timestamp_ms: u64) -> Self {
+        let mut extra = serde_json::Map::new();
+        extra.insert(
+            TOOL_RESULT_IS_ERROR_KEY.to_string(),
+            Value::Bool(result.is_error),
+        );
         Self {
             role: Role::Tool,
             content: result.output.clone(),
             tool_calls: Vec::new(),
             tool_call_id: Some(result.call_id.clone()),
             timestamp_ms,
-            extra: serde_json::Map::new(),
+            extra,
         }
     }
 }
@@ -161,6 +179,34 @@ impl DialogMessage {
 ///
 /// Spec: PROTO-API-01
 pub const THINKING_DISPLAY_KEY: &str = "thinking_display";
+
+/// Reserved `DialogMessage.extra` key for a tool result's `ToolCallResult::is_error` boolean.
+///
+/// A missing key in a legacy stored tool message means `false`; present non-boolean values are
+/// malformed and must not be truthiness-coerced.
+///
+/// Spec: PROTO-API-01
+pub const TOOL_RESULT_IS_ERROR_KEY: &str = "tool_result_is_error";
+
+/// Reserved `DialogMessage.extra` key for an assistant-only provider-native continuation envelope.
+///
+/// Spec: PROTO-API-01, PROTO-API-05
+pub const PROVIDER_CONTINUATION_KEY: &str = "provider_continuation";
+
+/// Borrowed debug projection that hides provider-native continuation payloads.
+pub(crate) struct DebugSafeExtra<'a>(pub(crate) &'a serde_json::Map<String, Value>);
+
+impl std::fmt::Debug for DebugSafeExtra<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut map = f.debug_map();
+        for (key, value) in self.0 {
+            if key.as_str() != PROVIDER_CONTINUATION_KEY {
+                map.entry(key, value);
+            }
+        }
+        map.finish()
+    }
+}
 
 /// Persisted display-only thinking attached to an assistant message.
 ///

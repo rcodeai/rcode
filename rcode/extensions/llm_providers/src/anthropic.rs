@@ -3,21 +3,20 @@
 //! Spec: LLM-API-01, LLM-API-03, LLM-ACC-02, LLM-ACC-03
 
 use crate::config::{EnvSource, ProviderSettings};
-use crate::schema::{
-    arguments_from_value, json_kind, map_finish_reason, parse_arguments_json, tool_json_schema,
-    validate_tool_call_ids,
-};
+use crate::schema::{json_kind, map_finish_reason, tool_json_schema, validate_tool_call_ids};
 use crate::sse::{stream_response, Assembled, AssembledDelta, SseAssembler, SseEvent};
 use crate::transport::{AuthStyle, WireClient};
 use crate::{external, now_ms};
 use reqwest::Client;
 use rcode_core::{CoreResult, Scope};
 use rcode_protocol::{
-    DialogMessage, LlmEventStream, LlmProvider, LlmRequest, LlmResponse, Role, ThinkingLevel,
-    TokenUsage, ToolCallRequest,
+    native_continuation_prefix_bytes, DialogMessage, LlmEventStream, LlmProvider, LlmRequest,
+    LlmResponse, NativeContinuationCapability, NativeContinuationDialect, Role, ThinkingLevel,
+    TokenUsage, ToolCallRequest, PROVIDER_CONTINUATION_KEY, TOOL_RESULT_IS_ERROR_KEY,
 };
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
@@ -29,6 +28,7 @@ const DEFAULT_MAX_TOKENS: u32 = 4096;
 /// Anthropic Messages API provider (`LLM-API-01`).
 pub struct AnthropicProvider {
     wire: WireClient,
+    native_continuation: Option<NativeContinuationCapability>,
 }
 
 impl AnthropicProvider {
@@ -57,6 +57,13 @@ impl AnthropicProvider {
         settings: ProviderSettings,
         env: Arc<dyn EnvSource>,
     ) -> CoreResult<Self> {
+        let native_continuation = settings
+            .native_context_scope
+            .clone()
+            .map(|scope| NativeContinuationCapability {
+                dialect: NativeContinuationDialect::AnthropicMessages,
+                scope,
+            });
         let wire = WireClient::new(
             client,
             provider_id.into(),
@@ -66,7 +73,10 @@ impl AnthropicProvider {
             AuthStyle::XApiKey,
             env,
         )?;
-        Ok(Self { wire })
+        Ok(Self {
+            wire,
+            native_continuation,
+        })
     }
 }
 
@@ -85,36 +95,55 @@ impl LlmProvider for AnthropicProvider {
         self.wire.provider_id()
     }
 
+    fn native_continuation(&self) -> Option<&NativeContinuationCapability> {
+        self.native_continuation.as_ref()
+    }
+
     async fn complete(&self, scope: &Scope, req: &LlmRequest) -> CoreResult<LlmResponse> {
-        let body = request_body(req, false)?;
-        let provider_id = self.wire.provider_id();
+        let (body, native_continuation) =
+            request_body(req, false, self.id(), self.native_continuation())?;
+        let provider_id = self.id();
         self.wire
-            .send_json(scope, req, &body, |bytes| {
-                let value: Value = serde_json::from_slice(bytes).map_err(|error| {
-                    external(format!("{provider_id} returned invalid JSON: {error}"))
-                })?;
-                parse_message(provider_id, value)
+            .send_json(scope, req, &body, "Messages", |bytes| {
+                let value: Value = serde_json::from_slice(bytes)
+                    .map_err(|_| external(format!("{provider_id} returned invalid JSON")))?;
+                parse_message(provider_id, native_continuation.as_ref(), value)
             })
             .await
     }
 
     async fn stream(&self, scope: &Scope, req: &LlmRequest) -> CoreResult<LlmEventStream> {
-        let body = request_body(req, true)?;
+        let (body, native_continuation) =
+            request_body(req, true, self.id(), self.native_continuation())?;
         let idle_timeout_ms = self.wire.effective_timeout_ms(req);
-        let response = self.wire.send_stream(scope, req, &body).await?;
+        let response = self.wire.send_stream(scope, req, &body, "Messages").await?;
         Ok(stream_response(
             scope.clone(),
-            self.wire.provider_id().to_string(),
+            self.id().to_string(),
             response,
             idle_timeout_ms,
-            AnthropicAssembler::new(self.wire.provider_id().to_string()),
+            AnthropicAssembler::new(self.id().to_string(), native_continuation),
         ))
     }
 }
 
+/// Request-bound metadata used to attach newly returned Anthropic continuation state.
+struct NativeContinuationContext {
+    provider: String,
+    model: String,
+    scope: String,
+    prefix: String,
+}
+
 /// Serializes one `LlmRequest` into an Anthropic Messages wire body.
-fn request_body(req: &LlmRequest, stream: bool) -> CoreResult<Value> {
-    let (system, messages) = build_messages(req)?;
+fn request_body(
+    req: &LlmRequest,
+    stream: bool,
+    provider_id: &str,
+    capability: Option<&NativeContinuationCapability>,
+) -> CoreResult<(Value, Option<NativeContinuationContext>)> {
+    let native_continuation = continuation_context(req, provider_id, capability)?;
+    let (system, messages) = build_messages(req, provider_id, capability)?;
     let mut body = Map::new();
     body.insert("model".to_string(), Value::String(req.model.clone()));
     body.insert(
@@ -153,42 +182,48 @@ fn request_body(req: &LlmRequest, stream: bool) -> CoreResult<Value> {
         }
         body.insert("tools".to_string(), Value::Array(tools));
     }
-    Ok(Value::Object(body))
+    Ok((Value::Object(body), native_continuation))
 }
 
-fn build_messages(req: &LlmRequest) -> CoreResult<(Option<String>, Vec<Value>)> {
+fn build_messages(
+    req: &LlmRequest,
+    provider_id: &str,
+    capability: Option<&NativeContinuationCapability>,
+) -> CoreResult<(Option<String>, Vec<Value>)> {
+    validate_tool_pairs(req, provider_id)?;
     let mut system_parts: Vec<&str> = Vec::new();
     if let Some(system) = &req.system_prompt {
         if !system.is_empty() {
             system_parts.push(system.as_str());
         }
     }
-
     let mut messages: Vec<(bool, Vec<Value>)> = Vec::new();
-    for message in &req.messages {
+    let mut replayed_native_assistant = false;
+    for (index, message) in req.messages.iter().enumerate() {
+        let native_content =
+            validate_native_message(req, message, index, provider_id, capability)?;
+        replayed_native_assistant |= native_content.is_some();
         let assistant = match message.role {
             Role::System => {
                 if !message.content.is_empty() {
+                    // This suffix is outside the hash but would change the producing prompt.
+                    if replayed_native_assistant {
+                        return Err(external(format!(
+                            "{provider_id} request changes the system prompt after native continuation"
+                        )));
+                    }
                     system_parts.push(message.content.as_str());
                 }
                 continue;
             }
-            Role::User => false,
+            Role::User | Role::Tool => false,
             Role::Assistant => true,
-            Role::Tool => false,
         };
-        let mut blocks = Vec::new();
+        let mut blocks = native_content.map_or_else(Vec::new, |content| content.to_vec());
         match message.role {
-            Role::User => push_text_block(&mut blocks, &message.content),
-            Role::Assistant => {
-                push_text_block(&mut blocks, &message.content);
-                for call in &message.tool_calls {
-                    blocks.push(json!({
-                        "type": "tool_use",
-                        "id": call.id,
-                        "name": call.name,
-                        "input": call.arguments,
-                    }));
+            Role::User | Role::Assistant => {
+                if native_content.is_none() {
+                    push_text_block(&mut blocks, &message.content);
                 }
             }
             Role::Tool => {
@@ -199,11 +234,12 @@ fn build_messages(req: &LlmRequest) -> CoreResult<(Option<String>, Vec<Value>)> 
                     "type": "tool_result",
                     "tool_use_id": tool_use_id,
                     "content": message.content,
+                    "is_error": tool_result_is_error(message, provider_id)?,
                 }));
             }
             Role::System => unreachable!("system messages are folded into the top-level system"),
         }
-        if blocks.is_empty() {
+        if blocks.is_empty() && native_content.is_none() {
             continue;
         }
         match messages.last_mut() {
@@ -237,6 +273,499 @@ fn build_messages(req: &LlmRequest) -> CoreResult<(Option<String>, Vec<Value>)> 
     Ok((system, messages))
 }
 
+fn continuation_context(
+    req: &LlmRequest,
+    provider_id: &str,
+    capability: Option<&NativeContinuationCapability>,
+) -> CoreResult<Option<NativeContinuationContext>> {
+    let Some(capability) = capability else {
+        return Ok(None);
+    };
+    if capability.dialect != NativeContinuationDialect::AnthropicMessages
+        || capability.scope.trim().is_empty()
+        || req.provider.as_str() != provider_id
+    {
+        return Err(external(format!(
+            "{provider_id} cannot bind Anthropic native continuation to this request"
+        )));
+    }
+    Ok(Some(NativeContinuationContext {
+        provider: provider_id.to_string(),
+        model: req.model.clone(),
+        scope: capability.scope.clone(),
+        prefix: prefix_fingerprint(req, req.messages.len(), provider_id)?,
+    }))
+}
+
+fn prefix_fingerprint(
+    req: &LlmRequest,
+    prefix_len: usize,
+    provider_id: &str,
+) -> CoreResult<String> {
+    let bytes = native_continuation_prefix_bytes(req, prefix_len).map_err(|_| {
+        external(format!(
+            "{provider_id} could not fingerprint the native continuation request prefix"
+        ))
+    })?;
+    let digest = Sha256::digest(bytes);
+    let mut prefix = String::with_capacity(64);
+    for byte in digest {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        prefix.push(HEX[(byte >> 4) as usize] as char);
+        prefix.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    Ok(prefix)
+}
+
+fn validate_native_message<'a>(
+    req: &LlmRequest,
+    message: &'a DialogMessage,
+    index: usize,
+    provider_id: &str,
+    capability: Option<&NativeContinuationCapability>,
+) -> CoreResult<Option<&'a [Value]>> {
+    let Some(raw) = message.extra.get(PROVIDER_CONTINUATION_KEY) else {
+        if message.role == Role::Assistant && !message.tool_calls.is_empty() {
+            return Err(external(format!(
+                "{provider_id} request contains assistant tool calls without native continuation"
+            )));
+        }
+        return Ok(None);
+    };
+    if message.role != Role::Assistant {
+        return Err(external(format!(
+            "{provider_id} request contains native continuation on a non-assistant message"
+        )));
+    }
+    let Some(capability) = capability else {
+        return Err(external(format!(
+            "{provider_id} cannot replay native continuation without configured scope"
+        )));
+    };
+    if req.provider.as_str() != provider_id {
+        return Err(external(format!(
+            "{provider_id} native continuation source does not match the request provider"
+        )));
+    }
+    if capability.dialect != NativeContinuationDialect::AnthropicMessages
+        || capability.scope.trim().is_empty()
+    {
+        return Err(external(format!(
+            "{provider_id} has an invalid Anthropic native continuation capability"
+        )));
+    }
+    let envelope = raw.as_object().ok_or_else(|| {
+        external(format!(
+            "{provider_id} request contains a malformed native continuation envelope"
+        ))
+    })?;
+    if envelope.len() != 7
+        || envelope.keys().any(|key| {
+            !matches!(
+                key.as_str(),
+                "version" | "provider" | "model" | "dialect" | "scope" | "payload" | "prefix"
+            )
+        })
+    {
+        return Err(external(format!(
+            "{provider_id} request contains a malformed native continuation envelope"
+        )));
+    }
+    if envelope.get("version").and_then(Value::as_u64) != Some(1) {
+        return Err(external(format!(
+            "{provider_id} native continuation has an unsupported version"
+        )));
+    }
+    if envelope.get("provider").and_then(Value::as_str) != Some(provider_id) {
+        return Err(external(format!(
+            "{provider_id} native continuation source does not match this provider"
+        )));
+    }
+    if envelope.get("model").and_then(Value::as_str) != Some(req.model.as_str()) {
+        return Err(external(format!(
+            "{provider_id} native continuation model does not match the request"
+        )));
+    }
+    if envelope.get("dialect").and_then(Value::as_str) != Some("anthropic_messages") {
+        return Err(external(format!(
+            "{provider_id} native continuation dialect does not match Anthropic Messages"
+        )));
+    }
+    if envelope.get("scope").and_then(Value::as_str) != Some(capability.scope.as_str()) {
+        return Err(external(format!(
+            "{provider_id} native continuation scope does not match this provider"
+        )));
+    }
+    let prefix = envelope.get("prefix").and_then(Value::as_str).ok_or_else(|| {
+        external(format!(
+            "{provider_id} native continuation has a malformed prefix fingerprint"
+        ))
+    })?;
+    let expected_prefix = prefix_fingerprint(req, index, provider_id)?;
+    if prefix != expected_prefix.as_str() {
+        return Err(external(format!(
+            "{provider_id} native continuation request prefix fingerprint does not match"
+        )));
+    }
+    let content = envelope
+        .get("payload")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            external(format!(
+                "{provider_id} native continuation payload is not an ordered content-block array"
+            ))
+        })?;
+    validate_native_projection(provider_id, content, message)?;
+    Ok(Some(content))
+}
+
+fn has_thinking_signature(block: &Value) -> bool {
+    block
+        .get("signature")
+        .and_then(Value::as_str)
+        .is_some_and(|signature| !signature.is_empty())
+}
+
+fn validate_native_projection(
+    provider_id: &str,
+    content: &[Value],
+    message: &DialogMessage,
+) -> CoreResult<()> {
+    let mut text_offset = 0usize;
+    let mut tool_call_index = 0;
+    for (index, block) in content.iter().enumerate() {
+        if !block.is_object() {
+            return Err(external(format!(
+                "{provider_id} native continuation payload contains malformed block #{index}"
+            )));
+        }
+        let kind = block
+            .get("type")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                external(format!(
+                    "{provider_id} native continuation payload block #{index} has no type"
+                ))
+            })?;
+        match kind {
+            "text" => {
+                let text = block
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        external(format!(
+                            "{provider_id} native continuation payload has malformed text block #{index}"
+                        ))
+                    })?;
+                let end = text_offset.checked_add(text.len()).ok_or_else(|| {
+                    external(format!(
+                        "{provider_id} native continuation text projection is invalid"
+                    ))
+                })?;
+                if message.content.get(text_offset..end) != Some(text) {
+                    return Err(external(format!(
+                        "{provider_id} native continuation payload does not match its assistant projection"
+                    )));
+                }
+                text_offset = end;
+            }
+            "thinking" => {
+                if block.get("thinking").and_then(Value::as_str).is_none() {
+                    return Err(external(format!(
+                        "{provider_id} native continuation payload has malformed thinking block #{index}"
+                    )));
+                }
+                if !has_thinking_signature(block) {
+                    return Err(external(format!(
+                        "{provider_id} native thinking block #{index} lacks a nonempty signature"
+                    )));
+                }
+            }
+            "redacted_thinking" => {
+                if block.get("data").and_then(Value::as_str).is_none() {
+                    return Err(external(format!(
+                        "{provider_id} native continuation payload has malformed redacted block #{index}"
+                    )));
+                }
+            }
+            "tool_use" => {
+                let id = block
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty())
+                    .ok_or_else(|| {
+                        external(format!(
+                            "{provider_id} native continuation payload has tool block #{index} without an id"
+                        ))
+                    })?;
+                let name = block
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .filter(|name| !name.is_empty())
+                    .ok_or_else(|| {
+                        external(format!(
+                            "{provider_id} native continuation payload has tool block #{index} without a name"
+                        ))
+                    })?;
+                let call = message.tool_calls.get(tool_call_index).ok_or_else(|| {
+                    external(format!(
+                        "{provider_id} native continuation payload does not match its assistant projection"
+                    ))
+                })?;
+                if id != call.id.as_str() || name != call.name.as_str() {
+                    return Err(external(format!(
+                        "{provider_id} native continuation payload does not match its assistant projection"
+                    )));
+                }
+                match block.get("input") {
+                    Some(Value::Object(arguments)) if arguments == &call.arguments => {}
+                    Some(Value::Object(_)) => {
+                        return Err(external(format!(
+                            "{provider_id} native continuation payload does not match its assistant projection"
+                        )))
+                    }
+                    Some(input) => {
+                        return Err(external(format!(
+                            "{provider_id} native continuation payload has non-object tool arguments: got {}",
+                            json_kind(input)
+                        )))
+                    }
+                    None if call.arguments.is_empty() => {}
+                    None => {
+                        return Err(external(format!(
+                            "{provider_id} native continuation payload does not match its assistant projection"
+                        )))
+                    }
+                }
+                tool_call_index += 1;
+            }
+            _ => {}
+        }
+    }
+    if text_offset != message.content.len() || tool_call_index != message.tool_calls.len() {
+        return Err(external(format!(
+            "{provider_id} native continuation payload does not match its assistant projection"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_tool_pairs(req: &LlmRequest, provider_id: &str) -> CoreResult<()> {
+    let mut pending: Vec<&str> = Vec::new();
+    let mut next_result = 0;
+    for (index, message) in req.messages.iter().enumerate() {
+        match message.role {
+            Role::Assistant => {
+                if next_result < pending.len() {
+                    return Err(external(format!(
+                        "{provider_id} request has an incomplete tool-call/result pair before message #{index}"
+                    )));
+                }
+                pending.clear();
+                next_result = 0;
+                validate_tool_call_ids(provider_id, &message.tool_calls).map_err(|_| {
+                    external(format!("{provider_id} request has invalid or duplicate tool-call ids"))
+                })?;
+                pending.extend(message.tool_calls.iter().map(|call| call.id.as_str()));
+            }
+            Role::Tool => {
+                tool_result_is_error(message, provider_id)?;
+                let call_id = message
+                    .tool_call_id
+                    .as_deref()
+                    .filter(|call_id| !call_id.is_empty())
+                    .ok_or_else(|| {
+                        external(format!(
+                            "{provider_id} request contains a tool result without a non-empty tool_call_id"
+                        ))
+                    })?;
+                let Some(expected) = pending.get(next_result) else {
+                    return Err(external(format!(
+                        "{provider_id} request contains a tool result without a matching tool call"
+                    )));
+                };
+                if call_id != *expected {
+                    return Err(external(format!(
+                        "{provider_id} request tool-call/result order does not match"
+                    )));
+                }
+                next_result += 1;
+                if next_result == pending.len() {
+                    pending.clear();
+                    next_result = 0;
+                }
+            }
+            Role::User | Role::System => {
+                if next_result < pending.len() {
+                    return Err(external(format!(
+                        "{provider_id} request has an incomplete tool-call/result pair before message #{index}"
+                    )));
+                }
+            }
+        }
+    }
+    if next_result < pending.len() {
+        return Err(external(format!(
+            "{provider_id} request ends with an incomplete tool-call/result pair"
+        )));
+    }
+    Ok(())
+}
+
+fn tool_result_is_error(message: &DialogMessage, provider_id: &str) -> CoreResult<bool> {
+    match message.extra.get(TOOL_RESULT_IS_ERROR_KEY) {
+        None => Ok(false),
+        Some(Value::Bool(is_error)) => Ok(*is_error),
+        Some(_) => Err(external(format!(
+            "{provider_id} request contains a malformed tool-result error marker"
+        ))),
+    }
+}
+
+fn tool_input_object<'a>(
+    provider_id: &str,
+    input: &'a Value,
+) -> CoreResult<&'a Map<String, Value>> {
+    input.as_object().ok_or_else(|| {
+        external(format!(
+            "{provider_id} returned non-object JSON tool arguments: got {}",
+            json_kind(input)
+        ))
+    })
+}
+
+fn project_content_blocks(
+    provider_id: &str,
+    content: &[Value],
+    truncated: bool,
+    native_replay: bool,
+) -> CoreResult<(String, String, Vec<ToolCallRequest>)> {
+    let mut text = String::new();
+    let mut thinking = String::new();
+    let mut tool_calls = Vec::new();
+    for (index, block) in content.iter().enumerate() {
+        if !block.is_object() {
+            return Err(external(format!(
+                "{provider_id} returned malformed content block #{index}"
+            )));
+        }
+        let kind = block
+            .get("type")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                external(format!(
+                    "{provider_id} returned content block #{index} without a type"
+                ))
+            })?;
+        match kind {
+            "text" => {
+                let chunk = block
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        external(format!(
+                            "{provider_id} returned malformed text block #{index}"
+                        ))
+                    })?;
+                text.push_str(chunk);
+            }
+            "thinking" => {
+                let chunk = block
+                    .get("thinking")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        external(format!(
+                            "{provider_id} returned malformed thinking block #{index}"
+                        ))
+                    })?;
+                if native_replay && !has_thinking_signature(block) {
+                    return Err(external(format!(
+                        "{provider_id} native thinking block #{index} lacks a nonempty signature"
+                    )));
+                }
+                if !truncated && block.get("signature").is_some_and(|signature| !signature.is_string()) {
+                    return Err(external(format!(
+                        "{provider_id} returned malformed thinking signature in block #{index}"
+                    )));
+                }
+                thinking.push_str(chunk);
+            }
+            "redacted_thinking" if !truncated => {
+                if block.get("data").and_then(Value::as_str).is_none() {
+                    return Err(external(format!(
+                        "{provider_id} returned malformed redacted thinking block #{index}"
+                    )));
+                }
+            }
+            "tool_use" if !truncated => {
+                let name = block
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .filter(|name| !name.is_empty())
+                    .ok_or_else(|| {
+                        external(format!(
+                            "{provider_id} returned tool block #{index} without a name"
+                        ))
+                    })?;
+                let id = block
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty())
+                    .ok_or_else(|| {
+                        external(format!(
+                            "{provider_id} returned tool block #{index} without a non-empty id"
+                        ))
+                    })?
+                    .to_string();
+                let arguments = match block.get("input") {
+                    Some(input) => tool_input_object(provider_id, input)?.clone(),
+                    None => Map::new(),
+                };
+                tool_calls.push(ToolCallRequest {
+                    id,
+                    name: name.to_string(),
+                    arguments,
+                });
+            }
+            _ => {}
+        }
+    }
+    validate_tool_call_ids(provider_id, &tool_calls).map_err(|_| {
+        external(format!("{provider_id} returned invalid or duplicate tool-call ids"))
+    })?;
+    Ok((text, thinking, tool_calls))
+}
+
+fn native_continuation_required(content: &[Value]) -> bool {
+    if !content
+        .iter()
+        .any(|block| block.get("type").and_then(Value::as_str) == Some("tool_use"))
+    {
+        return false;
+    }
+    content.iter().any(|block| {
+        match block.get("type").and_then(Value::as_str) {
+            Some("text") => has_unknown_block_fields(block, &["type", "text"]),
+            Some("thinking") => {
+                has_thinking_signature(block)
+                    || has_unknown_block_fields(block, &["type", "thinking", "signature"])
+            }
+            Some("redacted_thinking") => true,
+            Some("tool_use") => has_unknown_block_fields(block, &["type", "id", "name", "input"]),
+            _ => true,
+        }
+    })
+}
+
+fn has_unknown_block_fields(block: &Value, known: &[&str]) -> bool {
+    let Some(block) = block.as_object() else {
+        return true;
+    };
+    block
+        .keys()
+        .any(|field| !known.contains(&field.as_str()))
+}
+
 fn push_text_block(blocks: &mut Vec<Value>, content: &str) {
     if !content.is_empty() {
         blocks.push(json!({"type": "text", "text": content}));
@@ -265,56 +794,33 @@ struct AnthropicUsage {
     output_tokens: u64,
 }
 
-fn parse_message(provider_id: &str, value: Value) -> CoreResult<LlmResponse> {
-    let message: AnthropicMessage = serde_json::from_value(value).map_err(|error| {
-        external(format!("{provider_id} returned an invalid message payload: {error}"))
-    })?;
-    let mut text = String::new();
-    let mut thinking = String::new();
-    let mut tool_calls = Vec::new();
-    for (index, block) in message.content.into_iter().enumerate() {
-        let kind = block.get("type").and_then(Value::as_str).unwrap_or("");
-        match kind {
-            "text" => {
-                if let Some(chunk) = block.get("text").and_then(Value::as_str) {
-                    text.push_str(chunk);
-                }
-            }
-            "thinking" => {
-                if let Some(chunk) = block.get("thinking").and_then(Value::as_str) {
-                    thinking.push_str(chunk);
-                }
-            }
-            "tool_use" => {
-                let name = block
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .filter(|name| !name.is_empty())
-                    .ok_or_else(|| {
-                        external(format!(
-                            "{provider_id} returned tool block #{index} without a name"
-                        ))
-                    })?;
-                let id = block
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .filter(|id| !id.is_empty())
-                    .ok_or_else(|| {
-                        external(format!(
-                            "{provider_id} returned tool block #{index} without a non-empty id"
-                        ))
-                    })?
-                    .to_string();
-                let arguments = match block.get("input").cloned() {
-                    Some(input) => arguments_from_value(provider_id, name, input)?,
-                    None => Map::new(),
-                };
-                tool_calls.push(ToolCallRequest { id, name: name.to_string(), arguments });
-            }
-            _ => {}
-        }
+fn is_truncated_stop_reason(reason: Option<&str>) -> bool {
+    matches!(reason, Some("max_tokens" | "length"))
+}
+
+fn parse_message(
+    provider_id: &str,
+    native_continuation: Option<&NativeContinuationContext>,
+    value: Value,
+) -> CoreResult<LlmResponse> {
+    let message: AnthropicMessage = serde_json::from_value(value)
+        .map_err(|_| external(format!("{provider_id} returned an invalid message payload")))?;
+    let truncated = is_truncated_stop_reason(message.stop_reason.as_deref());
+    let native_continuation = native_continuation.filter(|_| !truncated);
+    if !truncated
+        && native_continuation.is_none()
+        && native_continuation_required(&message.content)
+    {
+        return Err(external(format!(
+            "{provider_id} returned a tool-use exchange with native content that requires native continuation scope"
+        )));
     }
-    validate_tool_call_ids(provider_id, &tool_calls)?;
+    let (text, thinking, tool_calls) = project_content_blocks(
+        provider_id,
+        &message.content,
+        truncated,
+        native_continuation.is_some(),
+    )?;
     let finish_reason = map_finish_reason(message.stop_reason.as_deref(), !tool_calls.is_empty());
     let usage = message
         .usage
@@ -332,29 +838,53 @@ fn parse_message(provider_id: &str, value: Value) -> CoreResult<LlmResponse> {
     if !thinking.is_empty() {
         extra.insert("thinking".to_string(), Value::String(thinking));
     }
+    let mut assistant = DialogMessage::assistant(text, tool_calls, now_ms());
+    if let Some(native_continuation) = native_continuation {
+        assistant.extra.insert(
+            PROVIDER_CONTINUATION_KEY.to_string(),
+            native_continuation_value(native_continuation, message.content),
+        );
+    }
     Ok(LlmResponse {
-        message: DialogMessage::assistant(text, tool_calls, now_ms()),
+        message: assistant,
         finish_reason,
         usage,
         extra,
     })
 }
 
-#[derive(Default)]
-struct ToolBlock {
-    id: Option<String>,
-    name: String,
-    initial_input: Option<Map<String, Value>>,
-    initial_input_kind: Option<&'static str>,
+fn native_continuation_value(
+    context: &NativeContinuationContext,
+    payload: Vec<Value>,
+) -> Value {
+    let mut envelope = Map::new();
+    envelope.insert("version".to_string(), Value::from(1));
+    envelope.insert(
+        "provider".to_string(),
+        Value::String(context.provider.clone()),
+    );
+    envelope.insert("model".to_string(), Value::String(context.model.clone()));
+    envelope.insert(
+        "dialect".to_string(),
+        Value::String("anthropic_messages".to_string()),
+    );
+    envelope.insert("scope".to_string(), Value::String(context.scope.clone()));
+    envelope.insert("payload".to_string(), Value::Array(payload));
+    envelope.insert("prefix".to_string(), Value::String(context.prefix.clone()));
+    Value::Object(envelope)
+}
+
+struct NativeContentBlock {
+    value: Value,
     input_json: String,
-    explicit_null_input: bool,
+    closed: bool,
 }
 
 struct AnthropicAssembler {
     provider_id: String,
-    text: String,
-    thinking: String,
-    blocks: BTreeMap<u32, ToolBlock>,
+    native_continuation: Option<NativeContinuationContext>,
+    blocks: BTreeMap<u32, NativeContentBlock>,
+    unsupported_native_block_mutation: bool,
     stop_reason: Option<String>,
     usage: TokenUsage,
     extra: Map<String, Value>,
@@ -362,12 +892,15 @@ struct AnthropicAssembler {
 }
 
 impl AnthropicAssembler {
-    fn new(provider_id: String) -> Self {
+    fn new(
+        provider_id: String,
+        native_continuation: Option<NativeContinuationContext>,
+    ) -> Self {
         Self {
             provider_id,
-            text: String::new(),
-            thinking: String::new(),
+            native_continuation,
             blocks: BTreeMap::new(),
+            unsupported_native_block_mutation: false,
             stop_reason: None,
             usage: TokenUsage::default(),
             extra: Map::new(),
@@ -401,64 +934,185 @@ impl AnthropicAssembler {
         }
     }
 
-    fn finish(&mut self) -> CoreResult<LlmResponse> {
-        let blocks = std::mem::take(&mut self.blocks);
-        let mut tool_calls = Vec::with_capacity(blocks.len());
-        for (index, block) in blocks {
-            if block.name.is_empty() {
+    fn append_block_field(
+        &mut self,
+        index: u32,
+        block_type: &str,
+        field: &str,
+        chunk: &str,
+    ) -> CoreResult<()> {
+        let provider_id = self.provider_id.as_str();
+        let Some(block) = self.blocks.get_mut(&index) else {
+            return Err(external(format!(
+                "{provider_id} returned a delta for an unknown content block"
+            )));
+        };
+        if block.closed {
+            return Err(external(format!(
+                "{provider_id} returned a delta after a content block stopped"
+            )));
+        }
+        if block.value.get("type").and_then(Value::as_str) != Some(block_type) {
+            return Err(external(format!(
+                "{provider_id} returned a {field} delta for an incompatible content block"
+            )));
+        }
+        if chunk.is_empty() {
+            return Ok(());
+        }
+        let Some(fields) = block.value.as_object_mut() else {
+            return Err(external(format!(
+                "{provider_id} returned a delta for a malformed content block"
+            )));
+        };
+        match fields.get_mut(field) {
+            Some(Value::String(value)) => value.push_str(chunk),
+            Some(_) => {
                 return Err(external(format!(
-                    "{} returned tool block #{index} without a name",
+                    "{provider_id} returned a malformed content-block {field} delta"
+                )))
+            }
+            None => {
+                fields.insert(field.to_string(), Value::String(chunk.to_string()));
+            }
+        }
+        Ok(())
+    }
+
+    fn append_citation(&mut self, index: u32, citation: Value) -> CoreResult<()> {
+        let provider_id = self.provider_id.as_str();
+        let Some(block) = self.blocks.get_mut(&index) else {
+            return Err(external(format!(
+                "{provider_id} returned a citation for an unknown content block"
+            )));
+        };
+        if block.closed {
+            return Err(external(format!(
+                "{provider_id} returned a citation after a content block stopped"
+            )));
+        }
+        if block.value.get("type").and_then(Value::as_str) != Some("text") {
+            return Err(external(format!(
+                "{provider_id} returned a citation for a non-text content block"
+            )));
+        }
+        let Some(fields) = block.value.as_object_mut() else {
+            return Err(external(format!(
+                "{provider_id} returned a citation for a malformed content block"
+            )));
+        };
+        match fields.get_mut("citations") {
+            Some(Value::Array(citations)) => citations.push(citation),
+            Some(slot @ Value::Null) => *slot = Value::Array(vec![citation]),
+            Some(_) => {
+                return Err(external(format!(
+                    "{provider_id} returned malformed native citations"
+                )))
+            }
+            None => {
+                fields.insert("citations".to_string(), Value::Array(vec![citation]));
+            }
+        }
+        Ok(())
+    }
+
+    fn observe_native_delta_fields(&mut self, delta: &Value, known: &[&str]) {
+        if self.native_continuation.is_some() && has_unknown_block_fields(delta, known) {
+            self.unsupported_native_block_mutation = true;
+        }
+    }
+
+    fn finish(&mut self) -> CoreResult<LlmResponse> {
+        let truncated = is_truncated_stop_reason(self.stop_reason.as_deref());
+        let native_continuation = self.native_continuation.as_ref().filter(|_| !truncated);
+        if native_continuation.is_some() && self.unsupported_native_block_mutation {
+            return Err(external(format!(
+                "{} returned an unsupported native content-block mutation",
+                self.provider_id
+            )));
+        }
+        let blocks = std::mem::take(&mut self.blocks);
+        let mut content = Vec::with_capacity(blocks.len());
+        for (expected_index, (index, mut block)) in blocks.into_iter().enumerate() {
+            if !truncated && !block.closed {
+                return Err(external(format!(
+                    "{} returned message_stop with an unclosed content block",
                     self.provider_id
                 )));
             }
-            if block.explicit_null_input {
+            if index as usize != expected_index {
                 return Err(external(format!(
-                    "{} returned non-object JSON arguments for tool '{}': got null",
-                    self.provider_id, block.name
+                    "{} returned a non-contiguous content-block sequence",
+                    self.provider_id
                 )));
             }
-            if let Some(kind) = block.initial_input_kind {
-                return Err(external(format!(
-                    "{} returned non-object JSON arguments for tool '{}': got {kind}",
-                    self.provider_id, block.name
-                )));
-            }
-            let id = block
-                .id
-                .filter(|id| !id.is_empty())
-                .ok_or_else(|| {
+            if !truncated && !block.input_json.trim().is_empty() {
+                if let Some(input) = block.value.get("input") {
+                    tool_input_object(&self.provider_id, input)?;
+                }
+                let input: Value = serde_json::from_str(&block.input_json).map_err(|_| {
                     external(format!(
-                        "{} returned tool block #{index} without a non-empty id",
+                        "{} returned invalid JSON tool arguments",
                         self.provider_id
                     ))
                 })?;
-            let arguments = if block.input_json.trim().is_empty() {
-                block.initial_input.unwrap_or_default()
-            } else {
-                parse_arguments_json(&self.provider_id, &block.name, &block.input_json)?
-            };
-            tool_calls.push(ToolCallRequest { id, name: block.name, arguments });
+                tool_input_object(&self.provider_id, &input)?;
+                let Some(fields) = block.value.as_object_mut() else {
+                    return Err(external(format!(
+                        "{} returned a malformed tool block",
+                        self.provider_id
+                    )));
+                };
+                fields.insert("input".to_string(), input);
+            }
+            content.push(block.value);
         }
-        validate_tool_call_ids(&self.provider_id, &tool_calls)?;
+        if !truncated
+            && self.native_continuation.is_none()
+            && native_continuation_required(&content)
+        {
+            return Err(external(format!(
+                "{} returned a tool-use exchange with native content that requires native continuation scope",
+                self.provider_id
+            )));
+        }
+        let (text, thinking, tool_calls) = project_content_blocks(
+            &self.provider_id,
+            &content,
+            truncated,
+            native_continuation.is_some(),
+        )?;
         let finish_reason = map_finish_reason(self.stop_reason.as_deref(), !tool_calls.is_empty());
         let mut extra = std::mem::take(&mut self.extra);
-        if !self.thinking.is_empty() {
-            extra.insert(
-                "thinking".to_string(),
-                Value::String(std::mem::take(&mut self.thinking)),
+        if !thinking.is_empty() {
+            extra.insert("thinking".to_string(), Value::String(thinking));
+        }
+        let mut assistant = DialogMessage::assistant(text, tool_calls, now_ms());
+        if let Some(native_continuation) = native_continuation {
+            assistant.extra.insert(
+                PROVIDER_CONTINUATION_KEY.to_string(),
+                native_continuation_value(native_continuation, content),
             );
         }
         Ok(LlmResponse {
-            message: DialogMessage::assistant(
-                std::mem::take(&mut self.text),
-                tool_calls,
-                now_ms(),
-            ),
+            message: assistant,
             finish_reason,
             usage: self.usage,
             extra,
         })
     }
+}
+
+fn content_block_index(provider_id: &str, value: &Value) -> CoreResult<u32> {
+    value
+        .get("index")
+        .and_then(Value::as_u64)
+        .and_then(|index| u32::try_from(index).ok())
+        .ok_or_else(|| {
+            external(format!(
+                "{provider_id} returned an invalid content-block index"
+            ))
+        })
 }
 
 impl SseAssembler for AnthropicAssembler {
@@ -467,12 +1121,8 @@ impl SseAssembler for AnthropicAssembler {
         if data.is_empty() {
             return Ok(Assembled::default());
         }
-        let value: Value = serde_json::from_str(data).map_err(|error| {
-            external(format!(
-                "{} returned invalid SSE JSON: {error}",
-                self.provider_id
-            ))
-        })?;
+        let value: Value = serde_json::from_str(data)
+            .map_err(|_| external(format!("{} returned invalid SSE JSON", self.provider_id)))?;
         let kind = value
             .get("type")
             .and_then(Value::as_str)
@@ -487,73 +1137,158 @@ impl SseAssembler for AnthropicAssembler {
                 }
             }
             "content_block_start" => {
-                let index = value.get("index").and_then(Value::as_u64).unwrap_or(0) as u32;
-                if let Some(block) = value.get("content_block") {
-                    match block.get("type").and_then(Value::as_str) {
-                        Some("thinking") => {
-                            if let Some(text) = block.get("thinking").and_then(Value::as_str) {
-                                if !text.is_empty() {
-                                    self.thinking.push_str(text);
-                                    deltas.push(AssembledDelta::Thinking(text.to_string()));
-                                }
-                            }
-                        }
-                        Some("tool_use") => {
-                            let entry = self.blocks.entry(index).or_default();
-                            if let Some(id) = block.get("id").and_then(Value::as_str) {
-                                if !id.is_empty() {
-                                    entry.id = Some(id.to_string());
-                                }
-                            }
-                            if let Some(name) = block.get("name").and_then(Value::as_str) {
-                                entry.name.push_str(name);
-                            }
-                            if let Some(input) = block.get("input") {
-                                match input {
-                                    Value::Null => entry.explicit_null_input = true,
-                                    Value::Object(arguments) => {
-                                        if !arguments.is_empty() {
-                                            entry.initial_input = Some(arguments.clone());
-                                        }
-                                    }
-                                    other => {
-                                        entry.initial_input_kind = Some(json_kind(other));
-                                    }
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
+                let index = content_block_index(&self.provider_id, &value)?;
+                let block = value.get("content_block").cloned().ok_or_else(|| {
+                    external(format!(
+                        "{} returned a content-block start without a block",
+                        self.provider_id
+                    ))
+                })?;
+                if self.blocks.contains_key(&index) {
+                    return Err(external(format!(
+                        "{} returned a duplicate content-block start",
+                        self.provider_id
+                    )));
+                }
+                let kind = block.get("type").and_then(Value::as_str).unwrap_or("");
+                let initial_text = (kind == "text")
+                    .then(|| block.get("text").and_then(Value::as_str))
+                    .flatten()
+                    .filter(|text| !text.is_empty())
+                    .map(str::to_string);
+                let initial_thinking = (kind == "thinking")
+                    .then(|| block.get("thinking").and_then(Value::as_str))
+                    .flatten()
+                    .filter(|text| !text.is_empty())
+                    .map(str::to_string);
+                self.blocks.insert(
+                    index,
+                    NativeContentBlock {
+                        value: block,
+                        input_json: String::new(),
+                        closed: false,
+                    },
+                );
+                if let Some(text) = initial_text {
+                    deltas.push(AssembledDelta::Text(text));
+                }
+                if let Some(thinking) = initial_thinking {
+                    deltas.push(AssembledDelta::Thinking(thinking));
                 }
             }
+            "content_block_stop" => {
+                let index = content_block_index(&self.provider_id, &value)?;
+                let Some(block) = self.blocks.get_mut(&index) else {
+                    return Err(external(format!(
+                        "{} stopped an unknown content block",
+                        self.provider_id
+                    )));
+                };
+                if block.closed {
+                    return Err(external(format!(
+                        "{} returned a duplicate content-block stop",
+                        self.provider_id
+                    )));
+                }
+                block.closed = true;
+            }
             "content_block_delta" => {
-                let index = value.get("index").and_then(Value::as_u64).unwrap_or(0) as u32;
-                if let Some(delta) = value.get("delta") {
-                    match delta.get("type").and_then(Value::as_str).unwrap_or("") {
-                        "text_delta" => {
-                            if let Some(text) = delta.get("text").and_then(Value::as_str) {
-                                if !text.is_empty() {
-                                    self.text.push_str(text);
-                                    deltas.push(AssembledDelta::Text(text.to_string()));
-                                }
-                            }
+                let Some(delta) = value.get("delta") else {
+                    self.unsupported_native_block_mutation = true;
+                    return Ok(Assembled::default());
+                };
+                match delta.get("type").and_then(Value::as_str).unwrap_or("") {
+                    "text_delta" => {
+                        self.observe_native_delta_fields(delta, &["type", "text"]);
+                        let index = content_block_index(&self.provider_id, &value)?;
+                        let text = delta.get("text").and_then(Value::as_str).ok_or_else(|| {
+                            external(format!("{} returned a malformed text delta", self.provider_id))
+                        })?;
+                        self.append_block_field(index, "text", "text", text)?;
+                        if !text.is_empty() {
+                            deltas.push(AssembledDelta::Text(text.to_string()));
                         }
-                        "thinking_delta" => {
-                            if let Some(chunk) = delta.get("thinking").and_then(Value::as_str) {
-                                if !chunk.is_empty() {
-                                    self.thinking.push_str(chunk);
-                                    deltas.push(AssembledDelta::Thinking(chunk.to_string()));
-                                }
-                            }
-                        }
-                        "input_json_delta" => {
-                            if let Some(partial) = delta.get("partial_json").and_then(Value::as_str)
-                            {
-                                self.blocks.entry(index).or_default().input_json.push_str(partial);
-                            }
-                        }
-                        _ => {}
                     }
+                    "thinking_delta" => {
+                        self.observe_native_delta_fields(delta, &["type", "thinking"]);
+                        let index = content_block_index(&self.provider_id, &value)?;
+                        let thinking = delta
+                            .get("thinking")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| {
+                                external(format!(
+                                    "{} returned a malformed thinking delta",
+                                    self.provider_id
+                                ))
+                            })?;
+                        self.append_block_field(index, "thinking", "thinking", thinking)?;
+                        if !thinking.is_empty() {
+                            deltas.push(AssembledDelta::Thinking(thinking.to_string()));
+                        }
+                    }
+                    "signature_delta" => {
+                        self.observe_native_delta_fields(delta, &["type", "signature"]);
+                        let index = content_block_index(&self.provider_id, &value)?;
+                        let signature = delta
+                            .get("signature")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| {
+                                external(format!(
+                                    "{} returned a malformed signature delta",
+                                    self.provider_id
+                                ))
+                            })?;
+                        self.append_block_field(index, "thinking", "signature", signature)?;
+                    }
+                    "input_json_delta" => {
+                        self.observe_native_delta_fields(delta, &["type", "partial_json"]);
+                        let index = content_block_index(&self.provider_id, &value)?;
+                        let partial = delta
+                            .get("partial_json")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| {
+                                external(format!(
+                                    "{} returned a malformed tool-input delta",
+                                    self.provider_id
+                                ))
+                            })?;
+                        let provider_id = self.provider_id.as_str();
+                        let Some(block) = self.blocks.get_mut(&index) else {
+                            return Err(external(format!(
+                                "{provider_id} returned a delta for an unknown content block"
+                            )));
+                        };
+                        if block.closed {
+                            return Err(external(format!(
+                                "{provider_id} returned a delta after a content block stopped"
+                            )));
+                        }
+                        if block.value.get("type").and_then(Value::as_str) != Some("tool_use") {
+                            return Err(external(format!(
+                                "{provider_id} returned a tool-input delta for a non-tool block"
+                            )));
+                        }
+                        block.input_json.push_str(partial);
+                    }
+                    "citations_delta" if self.native_continuation.is_some() => {
+                        self.observe_native_delta_fields(delta, &["type", "citation"]);
+                        let index = content_block_index(&self.provider_id, &value)?;
+                        let citation = delta
+                            .get("citation")
+                            .filter(|citation| citation.is_object())
+                            .ok_or_else(|| {
+                                external(format!(
+                                    "{} returned a malformed citations delta",
+                                    self.provider_id
+                                ))
+                            })?;
+                        self.append_citation(index, citation.clone())?;
+                    }
+                    _ if self.native_continuation.is_some() => {
+                        // Defer rejection until we know whether this message will be replayable.
+                        self.unsupported_native_block_mutation = true;
+                    }
+                    _ => {}
                 }
             }
             "message_delta" => {
@@ -574,12 +1309,13 @@ impl SseAssembler for AnthropicAssembler {
                 return Ok(Assembled::completed(self.finish()?));
             }
             "error" => {
-                let message = value
-                    .get("error")
-                    .and_then(|error| error.get("message"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("provider stream error");
-                return Err(external(format!("{} stream error: {message}", self.provider_id)));
+                return Err(external(format!(
+                    "{} returned an upstream stream error",
+                    self.provider_id
+                )));
+            }
+            _ if kind.starts_with("content_block_") && self.native_continuation.is_some() => {
+                self.unsupported_native_block_mutation = true;
             }
             _ => {}
         }

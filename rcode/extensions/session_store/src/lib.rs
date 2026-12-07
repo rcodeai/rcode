@@ -88,7 +88,7 @@ pub struct SessionStoreConfig {
     /// Required field (no serde default): selected persistence backend.
     pub backend: StoreBackend,
     /// Optional base directory for JSONL files. When omitted for JSONL, each session resolves
-    /// to `~/.rcode/sessions/{id}/data/` (`STR-API-02`); ignored by `Memory`.
+    /// to `~/.rcode/local/sessions/{id}/data/` (`STR-API-02`); ignored by `Memory`.
     #[serde(default)]
     pub data_dir: Option<PathBuf>,
     /// Maximum messages retained per agent context before oldest non-system pruning

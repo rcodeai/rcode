@@ -64,6 +64,7 @@ pub struct ToolCallResult {
     pub call_id: String,
     pub name: String,
     pub output: String,
+    /// Whether the tool call failed; copied to tool-result `DialogMessage` metadata.
     pub is_error: bool,
     pub truncated: bool,
 }
@@ -85,16 +86,24 @@ pub struct DialogMessage {
 /// Reserved `DialogMessage.extra` key for persisted display-only thinking.
 pub const THINKING_DISPLAY_KEY: &str = "thinking_display";
 
+/// Reserved `DialogMessage.extra` key for a tool result's `ToolCallResult::is_error` boolean.
+pub const TOOL_RESULT_IS_ERROR_KEY: &str = "tool_result_is_error";
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThinkingDisplay {
     pub turn_id: TurnId,
     pub text: String,
 }
 
+/// Reserved `DialogMessage.extra` key for an assistant-only provider-native continuation envelope (`PROTO-API-05`).
+pub const PROVIDER_CONTINUATION_KEY: &str = "provider_continuation";
+
 impl DialogMessage {
     pub fn system(content: impl Into<String>, timestamp_ms: u64) -> Self;
     pub fn user(content: impl Into<String>, timestamp_ms: u64) -> Self;
     pub fn assistant(content: impl Into<String>, tool_calls: Vec<ToolCallRequest>, timestamp_ms: u64) -> Self;
+    /// Builds a `Role::Tool` message, copying `call_id` to `tool_call_id`, `output` to `content`,
+    /// and `is_error` as a JSON boolean to `extra[TOOL_RESULT_IS_ERROR_KEY]` (including `false`).
     pub fn tool_result(result: &ToolCallResult, timestamp_ms: u64) -> Self;
 }
 
@@ -230,6 +239,7 @@ impl WorkspacePolicy {
 }
 ```
 
+Reserved `DialogMessage.extra` metadata (`PROTO-API-01`): `tool_result_is_error` is the reserved boolean on `Role::Tool` messages. `DialogMessage::tool_result` always writes `ToolCallResult::is_error` as a JSON boolean, including `false`; on older stored tool messages where the key is absent, readers MUST interpret the result as success (`false`). A present non-boolean value is malformed and MUST NOT be truthiness-coerced. Preserve unrelated `extra` entries. `PROVIDER_CONTINUATION_KEY` is reserved for an assistant-only version-1 `ProviderContinuation` envelope (`PROTO-API-05`), independent of `THINKING_DISPLAY_KEY`; it does not change the existing display-only thinking semantics. Unknown, older, or malformed continuation values remain readable as message metadata but are never replayable; the exact envelope and prefix rules are specified under `PROTO-API-05`.
 Identifier preservation and generation (`PROTO-API-01`): `SessionId`, `AgentId`, and `TurnId` are opaque string newtypes; their constructors accept any string and validate no format. Explicit identifiers supplied by a caller, event payload, or persisted metadata — including auto-create `SessionId`s and externally stored session IDs — MUST be preserved verbatim and never rewritten. Identifier minting is owned by the component that generates it: the authorized official generators (`rcode-agent-runtime`, `rcode-frontend-cli`, `rcode-frontend-daemon`) mint a random UUIDv4 with a type prefix (`session-<uuid>`, `agent-<uuid>`, or `turn-<uuid>`, in lowercase hyphenated form) instead of a process-global counter, so cooperating processes sharing one session namespace cannot collide; user extensions keep their own generated-ID policy. A session's root agent identity remains deterministic: `<session_id>.agent-0`, derived from the session ID and never independently generated; child agent and subagent turn IDs are minted as `agent-<uuid>` and `turn-<uuid>`. `rcode-protocol` neither generates identifiers nor depends on `uuid` (`PROTO-EXC-04`).
 
 - **`PROTO-API-02` (Typed `StateKey<T>` Constants, `ArtifactStore`, & `AgentMailbox`)**: Matches `CTR-API-03`.
@@ -394,7 +404,7 @@ pub struct LlmResponseCompletedEvent {
     pub session_id: SessionId,
     pub agent_id: AgentId,
     pub turn_id: TurnId,
-    /// Completed assistant message, including any persisted display-only thinking (`PROTO-API-01`).
+    /// Committed assistant message, including any persisted display or native metadata.
     pub message: DialogMessage,
     pub finish_reason: FinishReason,
     pub usage: TokenUsage,
@@ -773,9 +783,77 @@ pub type LlmEventStream = std::pin::Pin<
     Box<dyn futures_core::Stream<Item = rcode_core::CoreResult<LlmStreamEvent>> + Send>,
 >;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NativeContinuationDialect {
+    /// Anthropic Messages wire dialect.
+    AnthropicMessages,
+    /// DeepSeek Chat Completions wire dialect.
+    DeepseekChat,
+    /// Kimi Chat Completions wire dialect.
+    KimiChat,
+    /// OpenAI Responses API wire dialect, not Chat Completions.
+    OpenaiResponses,
+    /// DeepSeek Responses API wire dialect, distinct from `DeepseekChat`.
+    DeepseekResponses,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativeContinuationCapability {
+    pub dialect: NativeContinuationDialect,
+    /// Stable, nonsecret adapter label; change it whenever the effective route/account identity changes.
+    pub scope: String,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderContinuation {
+    /// The only currently defined envelope version is `1`.
+    pub version: u32,
+    /// Exact `LlmProvider::id()` registration ID that produced this value.
+    pub provider: String,
+    /// Exact requested model string that produced this value.
+    pub model: String,
+    /// Native wire dialect; MUST match the producing adapter's capability.
+    pub dialect: NativeContinuationDialect,
+    /// Exact nonsecret scope label from the producing adapter's capability.
+    pub scope: String,
+    /// Complete dialect-owned opaque wire JSON; preserve its value and array order.
+    pub payload: Value,
+    /// Version-1 lowercase hexadecimal SHA-256 fingerprint of the required message prefix.
+    pub prefix: String,
+}
+
+impl std::fmt::Debug for ProviderContinuation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProviderContinuation")
+            .field("version", &self.version)
+            .field("provider", &self.provider)
+            .field("model", &self.model)
+            .field("dialect", &self.dialect)
+            .field("scope", &self.scope)
+            .finish()
+    }
+}
+
+#[derive(Debug)]
+pub enum NativeContinuationPrefixError {
+    PrefixLengthOutOfRange { prefix_len: usize, message_count: usize },
+    Serialization(serde_json::Error),
+}
+
+/// Builds deterministic, domain-separated bytes for a prefix of an effective `LlmRequest`.
+/// Pure and zero-I/O; returns the canonical preimage and does not compute SHA-256.
+pub fn native_continuation_prefix_bytes(
+    effective_request: &LlmRequest,
+    prefix_len: usize,
+) -> Result<Vec<u8>, NativeContinuationPrefixError>;
+
 #[async_trait::async_trait]
 pub trait LlmProvider: Send + Sync {
     fn id(&self) -> &str;
+    /// Synchronous, object-safe capability query. The default keeps legacy providers opted out.
+    fn native_continuation(&self) -> Option<&NativeContinuationCapability> { None }
     async fn complete(&self, scope: &Scope, req: &LlmRequest) -> rcode_core::CoreResult<LlmResponse>;
     async fn stream(&self, scope: &Scope, req: &LlmRequest) -> rcode_core::CoreResult<LlmEventStream>;
 }
@@ -798,6 +876,24 @@ impl ProviderRegistry {
 `LlmResponse.extra["thinking"]` optionally carries completed readable provider thinking as a JSON string, including assembled streamed thinking. An absent, empty, or non-string field supplies no completed thinking. `ThinkingDelta` is distinct from answer text; exhaustive consumers of `LlmStreamEvent` must handle both variants.
 
 At successful response append, the runtime may store completed readable thinking in the assistant message as `ThinkingDisplay` under `THINKING_DISPLAY_KEY` (`PROTO-API-01`). `turn_id` identifies the generating turn and `text` is nonempty. Old records or malformed or empty display metadata supply no replayable thinking. The stored key is visible to history readers and in the completed-message event; the runtime removes it from request-message copies before `LLM_BEFORE_REQUEST`. Neither representation is provider-native continuation state.
+
+An opted-in provider may return a `ProviderContinuation` only in an assistant response message's `extra[PROVIDER_CONTINUATION_KEY]`. The v1 envelope is a JSON object with exactly seven required fields and no others: `version`, `provider`, `model`, `dialect`, `scope`, `payload`, and `prefix`. `version` MUST equal `1`; `provider` is the exact producing `LlmProvider::id()` registration ID; `model` is the exact requested model string; `dialect` MUST match the provider capability and its wire format; and `scope` MUST exactly match the capability's nonsecret scope. `payload` is the complete dialect-owned JSON wire state, preserved at value fidelity including array order; it MUST NOT contain credentials, raw route secrets, or server-side session linkage. `ProviderContinuation::Debug` omits both `payload` and `prefix`. The five dialect variants serialize as distinct `snake_case` tags: `anthropic_messages`, `deepseek_chat`, `kimi_chat`, `openai_responses`, and `deepseek_responses`.
+
+`native_continuation_prefix_bytes(effective_request, prefix_len)` is the shared pure, deterministic, zero-I/O helper. `effective_request` MUST be the exact final authoritative request delivered to the resolved provider, after permitted hooks and runtime reattachment of eligible continuation metadata from authoritative history. The runtime MUST NOT hash an unvalidated hook request or raw store projection; a directly called adapter uses the `LlmRequest` it actually received. `prefix_len` is a count of messages, not an index adjustment: it is `effective_request.messages.len()` when producing the response envelope, and equals the zero-based index of the assistant message carrying an existing envelope when validating it. Values greater than `messages.len()` return `NativeContinuationPrefixError::PrefixLengthOutOfRange { prefix_len, message_count }`.
+
+The canonical request projection includes exactly `provider`, `model`, `system_prompt`, `messages[..prefix_len]`, `tools`, `temperature`, `max_tokens`, `thinking_level`, and `extra`, using the declared `LlmRequest`/DTO serde field names and omission rules. It excludes `timeout_ms` and `max_retries`. The `extra` map in an effective request contains only nonsecret request extensions that affect wire input; every entry participates. Provider credentials, adapter configuration beyond the listed request fields, capability scope, and raw route/account secrets are not inputs and MUST remain outside this request projection and its `extra` map. The helper does not inspect adapter configuration or use key-name heuristics to find secrets.
+
+Within `messages[..prefix_len]`, each message projects exactly `role` (the snake_case role string), `content`, `tool_calls` (in input order, each call containing exactly `id`, `name`, and `arguments`), `tool_call_id` (a string or JSON `null`), and `extra` (all entries except `THINKING_DISPLAY_KEY` and `PROVIDER_CONTINUATION_KEY`). `timestamp_ms` is excluded entirely; `TOOL_RESULT_IS_ERROR_KEY` and every other nonexcluded message extra participate. Message order, tool-call order, tool parameter order, and every nested JSON array order are preserved. Recursively canonicalize every JSON object map, including request/message extras, message objects, tool definitions, and tool-call arguments, by sorting member keys in ascending UTF-8 byte order. Encode the resulting projection as compact UTF-8 JSON using `serde_json` string/number encoding, with no insignificant whitespace or trailing newline, independent of source map insertion order. Prefix bytes are exactly `b"rcode.provider-continuation.prefix.v1\0"` concatenated with those canonical JSON bytes.
+
+The helper returns `NativeContinuationPrefixError::Serialization(serde_json::Error)` on canonical-serialization failure, with no partial bytes or lossy fallback; it does not validate provenance or tool pairing. It performs no hashing and adds no `sha2` dependency. Runtime and `llm_providers` MUST compute SHA-256 over exactly the returned bytes; `ProviderContinuation.prefix` is the 64-character lowercase hexadecimal digest, with no additional prefix or transformation.
+
+When no stable nonsecret `native_context_scope` label is available, including when the optional label is absent, the adapter MUST report no capability and native state MUST NOT be replayed. The label MUST change when routing or upstream-account identity changes. `NativeContinuationCapability` has no version field; any “capability version” check means only `ProviderContinuation.version == 1`. Older records, unknown versions or dialects, malformed values, and envelopes with missing or extra v1 fields remain readable as opaque `DialogMessage.extra` JSON but are never replayable. An adapter directly called with a request MUST independently validate provenance, payload shape, projected assistant content/tool calls, prefix, and tool-result pairing before any network I/O. A required missing, mismatched, truncated, changed, or reordered prefix, or malformed/partial/ambiguous tool pair, fails closed; adapters MUST NOT guess, drop or reorder messages, shorten history, fabricate native items, or rerun tools. A tool call MUST have exactly one matching `Role::Tool` result by `tool_call_id`; orphan, missing, duplicate, or malformed pairs are rejected. The reserved `TOOL_RESULT_IS_ERROR_KEY` is a JSON boolean on tool results; its absence on a legacy message means success (`false`), and malformed present values are not coerced.
+
+The official `openai` provider kind uses `OpenaiResponses` for the OpenAI Responses API; `openai_compat` remains the Chat Completions provider and is the migration path for Chat Completions endpoints. The initial OpenAI Responses request MUST use `store: false`. Continuation uses full local message replay and MUST NOT chain through server-side response IDs. `DeepseekResponses` is a separate dialect from `DeepseekChat`; DeepSeek/Kimi Chat dialect selection is explicit configuration, not inferred. OpenAI Responses and DeepSeek Responses item schemas and stream-event parsing are dialect-specific and MUST NOT be cross-interpreted. No dialect's native payload changes the local message history or session-store pruning semantics.
+
+`native_continuation()` is synchronous, performs no I/O, and reports what the resolved adapter accepts; its default is `None`. Runtime dispatch may attach native metadata only to the same resolved instance whose capability matched the final request. A capability is not a guarantee of upstream acceptance. If the applicable provider, model, dialect, or scope does not match exactly, the envelope is incompatible and cannot be replayed. Resolved credentials and custom routing details cannot be inferred from the nonsecret scope label; operators control its lifecycle (`LLM-API-02`).
+
+In `PROTO-API-03` LLM hooks, caller-authored data is not a trusted source of native envelopes. `LLM_BEFORE_REQUEST` receives message copies with only `PROVIDER_CONTINUATION_KEY` and `THINKING_DISPLAY_KEY` removed; ordinary and unrelated message data, including `TOOL_RESULT_IS_ERROR_KEY`, remains intact. `LLM_AFTER_RESPONSE` does not receive the native envelope, while unrelated response data remains intact. `AGT-API-04` governs reattachment from authoritative history and validation after hooks. The completed event carries the appended message, not a redacted projection; `LlmResponseCompletedEvent.message`, committed history, and checkpoint-visible history retain the full stored display and native metadata. Their readers may see sensitive provider output in the native payload; neither raw continuation nor its prefix is diagnostic data.
 
 - **`PROTO-API-06` (`SessionStore`, `SessionLease`, `SessionController`, & `SubagentSpawner` Service Traits)**:
 
@@ -1204,7 +1300,9 @@ impl StatusBarRegistry {
 ## Acceptance / Verification
 
 - **`PROTO-ACC-01`**: Unit tests verify `Serialize`/`Deserialize` round-trips for all `PROTO-API-01` DTOs and all `PROTO-API-03` serializable event payloads, including a required root-first JSON-array round-trip of `WorkspacePolicy::ancestor_roots` and a deserialization failure when that field is absent (no silent empty default).
+  - `ToolCallResult.is_error` round-trips through `DialogMessage::tool_result` as a boolean under `TOOL_RESULT_IS_ERROR_KEY`; legacy tool messages without the key read as success (`false`), and unrelated `extra` values remain intact.
   - Persisted `ThinkingDisplay` round-trips as assistant message metadata without changing answer content or unrelated metadata; older messages without the key remain readable.
+  - Supported native dialect tags and opaque payloads round-trip through assistant messages and completed events. Missing, malformed, future, or unknown continuation envelopes do not prevent message reads but never enable replay. A legacy `dyn LlmProvider` has no continuation capability by default.
 - **`PROTO-ACC-02`**: `cargo check -p rcode-protocol` succeeds with zero direct dependencies on `tokio`, HTTP/TLS, I/O, or extension crates.
 - **`PROTO-ACC-03`**: Unit tests verify all `keys::*`, `topics::*`, and `hooks::*` constant names, delivery modes, and error policies match `contracts.spec.md` (`CTR-API-03`, `CTR-EVT-02`, `CTR-HOOK-02`).
 - **`PROTO-ACC-04`**: Unit tests verify `ToolRegistry` (including duplicate rejection and allowlist filtering), `ProviderRegistry` (including duplicate rejection, `upsert`, and `remove`), `ArtifactStore`, `AgentMailbox` bounded FIFO overflow/drain (including the `AgentMailbox::new(0)` edge: zero capacity stays bounded, drops every incoming message, and `push` returns `true` for overflow), and `WorkspacePolicy::narrow` monotonic narrowing guarantees, including ordered multi-level ancestor-chain derivation (parent chain followed by the parent's root), isolation from `requested.ancestor_roots`, and explicit `.` preservation when the parent root is empty or `.`.
@@ -1213,6 +1311,9 @@ impl StatusBarRegistry {
 - **`PROTO-ACC-07`**: Deterministic mock-based tests verify the session lease surface: `dyn SessionStore` and `dyn SessionLease` are object-safe and usable behind `Arc`; `lease_session` returns a handle whose `session_id` equals the acquired ID; `append_message`/`load_messages`/`fork_messages` take no session ID and operate only on that bound session; an explicit `release` is idempotent, and operations after release return the identity-populated `CoreError::External` without writing; cloning the `Arc` does not acquire a second lease; `SessionController::load_session_messages` defaults to returning an empty vector; and `cargo check -p rcode-protocol` still shows no direct `tokio`, filesystem, or `uuid` dependency (`PROTO-ACC-02`).
 - **`PROTO-ACC-08`**: Deterministic mock-based tests verify passive-listing semantics under concurrent deletion (`PROTO-API-06`, `PROTO-INV-04`): `list_sessions` acquires no lease, so a call completes while another caller holds a session lease, and the listing is non-atomic by contract. When the store reports `NotFound` for an entry enumerated before its metadata is read (simulating another cooperating process deleting that session mid-listing), the listing skips that entry and returns the remaining metadata in ascending `SessionId` order; when the store reports any non-`NotFound` failure for an entry — permission, malformed metadata, corruption, or another I/O error — the `list_sessions` call fails with that propagated error instead of silently dropping the entry; and a store whose namespace root is absent (enumeration reports `NotFound` for the root itself) still returns `Ok` with an empty list, preserving the initial empty-root semantics rather than treating the root as a vanished entry.
 - **`PROTO-ACC-09`**: Unit tests verify `CommandRegistry` (`/help` pre-registration, custom `SharedCommand` registration, duplicate/alias collision rejection, deterministic `specs()`, and `execute` dispatch) and `complete_input` (command prefix matching, alias matching, `SessionId` argument filtering by ID and case-insensitive title, `replace_range` calculation, and DTO JSON round-trips).
+
+- **`PROTO-ACC-10`**: Native-continuation tests verify `native_continuation()` is dyn-compatible and defaults to `None`, capability and envelope provider/model/dialect/scope matching, the exact closed v1 envelope schema, redacted `Debug`, and lossless opaque payload serialization. Canonical-helper tests verify the exact effective-request fields and exclusions, map-order independence, message/tool/parameter and nested-array order preservation, timestamp/display/native-key/timeout/retry independence, range and serialization errors without partial bytes, and that runtime/adapters hash the returned bytes unchanged; changed, missing, truncated, or reordered authoritative prefixes and incomplete, duplicate, orphan, or malformed tool pairs fail closed before provider I/O without dropping messages or rerunning tools.
+- **`PROTO-ACC-11`**: Hook/event integration tests verify `LLM_BEFORE_REQUEST` removes only the reserved native/display keys while preserving unrelated message fields (including `TOOL_RESULT_IS_ERROR_KEY`), `LLM_AFTER_RESPONSE` does not receive native metadata, and the committed response event plus history/checkpoint reads retain the full appended message metadata.
 
 ## Decisions
 

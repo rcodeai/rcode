@@ -21,8 +21,9 @@ use rcode_core::{
     TOPIC_CONFIG_RESTART_REQUIRED,
 };
 use rcode_protocol::{
-    AgentId, DialogMessage, Role, SessionId, SessionMeta, SessionStore, ThinkingDisplay,
-    ToolCallRequest, ToolCallResult, TurnId, THINKING_DISPLAY_KEY,
+    AgentId, DialogMessage, NativeContinuationDialect, ProviderContinuation, Role, SessionId,
+    SessionMeta, SessionStore, ThinkingDisplay, ToolCallRequest, ToolCallResult, TurnId,
+    PROVIDER_CONTINUATION_KEY, THINKING_DISPLAY_KEY, TOOL_RESULT_IS_ERROR_KEY,
 };
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
@@ -612,6 +613,7 @@ async fn required_fields_and_optional_defaults() {
     let agent_path = home
         .path()
         .join(".rcode")
+        .join("local")
         .join("sessions")
         .join(session.0.as_str())
         .join("data")
@@ -674,6 +676,139 @@ async fn jsonl_explicit_layout_contract_survives_reopen() {
     }
 }
 
+/// Opaque native assistant state and tool-result errors remain exact through JSONL append/load,
+/// fork, and close/reopen (`STR-API-03`).
+#[tokio::test]
+async fn jsonl_native_continuation_and_tool_error_survive_fork_and_reopen() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let session = SessionId::new("native-reopen");
+    let source_agent = AgentId::new("source");
+    let fork_agent = AgentId::new("fork");
+
+    let continuation = ProviderContinuation {
+        version: 1,
+        provider: "anthropic".to_string(),
+        model: "claude-sonnet-4-5-20250929".to_string(),
+        dialect: NativeContinuationDialect::AnthropicMessages,
+        scope: "tenant-account-7".to_string(),
+        payload: json!({
+            "id": "msg_fixture_01",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-sonnet-4-5-20250929",
+            "content": [
+                {
+                    "type": "thinking",
+                    "thinking": "I should inspect the requested source file.",
+                    "signature": "MEQCIFIXTURE_SIGNED_THINKING_SIGNATURE=="
+                },
+                {
+                    "type": "redacted_thinking",
+                    "data": "Q29uZmlkZW50aWFsIGZpeHR1cmUgYmxvY2s="
+                },
+                { "type": "text", "text": "I will inspect the source file." },
+                {
+                    "type": "tool_use",
+                    "id": "call-read-library",
+                    "name": "read_file",
+                    "input": { "path": "src/lib.rs" }
+                }
+            ],
+            "stop_reason": "tool_use",
+            "stop_sequence": null,
+            "usage": { "input_tokens": 128, "output_tokens": 37 }
+        }),
+        prefix: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+            .to_string(),
+    };
+    let continuation_value =
+        serde_json::to_value(&continuation).expect("serialize provider continuation");
+
+    let tool_call = ToolCallRequest {
+        id: "call-read-library".to_string(),
+        name: "read_file".to_string(),
+        arguments: json_map(&[("path", json!("src/lib.rs"))]),
+    };
+    let mut assistant =
+        DialogMessage::assistant("I will inspect the source file.", vec![tool_call], 1_001);
+    assistant
+        .extra
+        .insert(PROVIDER_CONTINUATION_KEY.to_string(), continuation_value.clone());
+
+    let failed_result = ToolCallResult {
+        call_id: "call-read-library".to_string(),
+        name: "read_file".to_string(),
+        output: "permission denied: src/lib.rs".to_string(),
+        is_error: true,
+        truncated: false,
+    };
+    let messages = vec![
+        DialogMessage::user("Summarize src/lib.rs.", 1_000),
+        assistant,
+        DialogMessage::tool_result(&failed_result, 1_002),
+        DialogMessage::assistant(
+            "I could not read the file because access was denied.",
+            Vec::new(),
+            1_003,
+        ),
+    ];
+
+    let store = Arc::new(direct_jsonl_store(temp.path()).await);
+    store.create_session(rich_meta(&session, 1)).await.expect("create session");
+    let lease = store.lease_session(&session).await.expect("acquire lease");
+    for message in &messages {
+        lease
+            .append_message(&source_agent, message.clone())
+            .await
+            .expect("append message");
+    }
+    lease
+        .fork_messages(&source_agent, &fork_agent)
+        .await
+        .expect("fork history");
+    assert_eq!(lease.load_messages(&source_agent).await.expect("load source"), messages);
+    assert_eq!(lease.load_messages(&fork_agent).await.expect("load fork"), messages);
+    lease.release().await.expect("release lease");
+    drop(lease);
+    drop(store);
+
+    let reopened = Arc::new(direct_jsonl_store(temp.path()).await);
+    let reopened_lease = reopened.lease_session(&session).await.expect("reopen lease");
+    let source_history = reopened_lease
+        .load_messages(&source_agent)
+        .await
+        .expect("reload source history");
+    let fork_history = reopened_lease
+        .load_messages(&fork_agent)
+        .await
+        .expect("reload fork history");
+    assert_eq!(source_history, messages, "source history must keep its exact order");
+    assert_eq!(fork_history, messages, "fork history must keep its exact order");
+    assert_eq!(
+        source_history[1].extra.get(PROVIDER_CONTINUATION_KEY),
+        Some(&continuation_value),
+        "the complete native continuation envelope must survive reopen"
+    );
+    assert_eq!(
+        source_history[1].extra[PROVIDER_CONTINUATION_KEY]["payload"]["content"][0]["signature"],
+        json!("MEQCIFIXTURE_SIGNED_THINKING_SIGNATURE=="),
+        "the opaque signed field must survive reopen"
+    );
+    assert_eq!(
+        source_history[1].extra[PROVIDER_CONTINUATION_KEY]["payload"]["content"][1]["data"],
+        json!("Q29uZmlkZW50aWFsIGZpeHR1cmUgYmxvY2s="),
+        "the opaque redacted field must survive reopen"
+    );
+    assert_eq!(
+        source_history[2].extra.get(TOOL_RESULT_IS_ERROR_KEY),
+        Some(&Value::Bool(true)),
+        "the tool error marker must survive reopen"
+    );
+    reopened_lease.release().await.expect("release reopened lease");
+    drop(reopened_lease);
+    drop(reopened);
+}
+
 #[tokio::test]
 async fn jsonl_home_default_layout_round_trips() {
     let home = tempfile::tempdir().expect("home temp dir");
@@ -681,7 +816,8 @@ async fn jsonl_home_default_layout_round_trips() {
     let harness = setup_with_home(config.clone(), home_reader(home.path())).await;
     let snapshot = exercise_contract(&*harness.store).await;
 
-    let session_dir = home.path().join(".rcode").join("sessions").join("s1-main").join("data");
+    let session_dir =
+        home.path().join(".rcode").join("local").join("sessions").join("s1-main").join("data");
     assert!(tokio::fs::metadata(session_dir.join("meta.json")).await.is_ok());
     assert!(tokio::fs::metadata(session_dir.join("agents").join("main.jsonl")).await.is_ok());
     assert!(!home.path().join("sessions").exists(), "explicit root layout must not be used");
@@ -1951,6 +2087,7 @@ async fn home_availability_does_not_block_hot_reload() {
     let agent_path = home
         .path()
         .join(".rcode")
+        .join("local")
         .join("sessions")
         .join("home-reload")
         .join("data")

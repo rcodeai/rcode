@@ -625,7 +625,7 @@ async fn config_resolution_uses_injected_home_and_rejects_invalid_paths() {
     .await
     .expect("tilde-expanded open");
     assert!(home_path
-        .join(".rcode/checkpoints/chatbot/generations")
+        .join(".rcode/local/checkpoints/chatbot/generations")
         .is_dir());
     drop(backend);
 
@@ -2383,7 +2383,7 @@ async fn home_sentinel_is_never_rendered_in_artifacts_or_errors() {
     let (data, expected) = single_participant(b"home");
     let staging = backend.stage(data, &expected, None).await.unwrap();
     let generation = staging.commit().await.unwrap();
-    let generations = home.join(".rcode/checkpoints/chatbot").join(GENERATIONS_DIR);
+    let generations = home.join(".rcode/local/checkpoints/chatbot").join(GENERATIONS_DIR);
     let manifest = std_fs::read(
         generations
             .join(format_generation_name(generation))

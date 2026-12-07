@@ -8,7 +8,7 @@ The entry point explicitly registers `CheckpointSupport` with the `minimal` name
 
 Without `rcode-config-loader`, this preset reads no TOML file or environment configuration layer. The checkpoint backend therefore uses its built-in defaults:
 
-- Directory: `~/.rcode/checkpoints/minimal` (under the current user's home directory).
+- Directory: `~/.rcode/local/checkpoints/minimal` (under the current user's home directory).
 - Retention: 3 complete generations.
 - Checkpoint preparation timeout: 30,000 ms.
 - Ordinary run-task shutdown timeout: 5,000 ms.

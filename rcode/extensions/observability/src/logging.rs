@@ -81,17 +81,26 @@ impl<'a> tracing_subscriber::fmt::writer::MakeWriter<'a> for SharedWriter {
     }
 }
 
-/// Opens the configured sink. Open failures fall back to stderr so observability can never break
-/// the agent (`DIR-INV-02`); the error is returned for audit logging.
+/// Opens the configured sink. At startup/restart a missing parent chain is created for a
+/// nonempty parent, then the file is opened create-and-append so existing records survive.
+/// Creation or open failures fall back to stderr so observability can never break the agent
+/// (`DIR-INV-02`); the error is returned for audit logging.
 ///
-/// Spec: OBS-EXC-02, OBS-ACC-04
+/// Spec: OBS-API-02, OBS-EXC-02, OBS-ACC-04
 pub(crate) fn open_writer(config: &ObservabilityConfig) -> (SharedWriter, Option<io::Error>) {
     match &config.log_file {
         None => (SharedWriter::stderr(), None),
-        Some(path) => match std::fs::OpenOptions::new().create(true).append(true).open(path) {
-            Ok(file) => (SharedWriter::new(file), None),
-            Err(error) => (SharedWriter::stderr(), Some(error)),
-        },
+        Some(path) => {
+            if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+                if let Err(error) = std::fs::create_dir_all(parent) {
+                    return (SharedWriter::stderr(), Some(error));
+                }
+            }
+            match std::fs::OpenOptions::new().create(true).append(true).open(path) {
+                Ok(file) => (SharedWriter::new(file), None),
+                Err(error) => (SharedWriter::stderr(), Some(error)),
+            }
+        }
     }
 }
 
@@ -401,11 +410,43 @@ mod tests {
         assert!(contents.contains("first-line"), "log contents: {contents}");
         assert!(contents.contains("second-line"), "log contents: {contents}");
 
+        // A regular file where the parent directory must be is a deterministic open failure.
+        let blocked = dir.path().join("blocked-parent");
+        std::fs::write(&blocked, b"not a directory").expect("seed blocking file");
         let fallback = ObservabilityConfig {
-            log_file: Some(dir.path().join("missing").join("nested.log")),
+            log_file: Some(blocked.join("nested.log")),
             ..ObservabilityConfig::default()
         };
         let (_writer, error) = open_writer(&fallback);
         assert!(error.is_some(), "unopenable log file must fall back to stderr");
+    }
+
+    #[test]
+    fn log_file_sink_creates_missing_parent_directories() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let nested = dir
+            .path()
+            .join("missing")
+            .join("nested")
+            .join("observability.log");
+        let parent = nested.parent().expect("nested log parent");
+        assert!(!parent.exists(), "parent chain starts absent");
+        let config = ObservabilityConfig {
+            log_file: Some(nested.clone()),
+            ..ObservabilityConfig::default()
+        };
+
+        let (writer, error) = open_writer(&config);
+        assert!(error.is_none(), "nested log file opens after creating parents");
+        assert!(parent.is_dir(), "missing parent directories are created");
+        {
+            let mut handle = writer.clone();
+            writeln!(handle, "nested-line").expect("write");
+        }
+        writer.flush().expect("flush");
+        assert_eq!(
+            std::fs::read_to_string(&nested).expect("read nested log file"),
+            "nested-line\n"
+        );
     }
 }

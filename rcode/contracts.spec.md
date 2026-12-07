@@ -227,7 +227,7 @@ Canonical `EventTopic<T>` constants and payload DTOs live in `rcode-protocol` (`
 | `llm.request.sent` | `Broadcast` | `LlmRequestSentEvent` | `rcode-agent-runtime` | Request dispatched to a resolved `LlmProvider` |
 | `llm.response.chunk` | `Broadcast` | `LlmResponseChunkEvent` | `rcode-agent-runtime` | Incremental streamed answer text from the provider |
 | `llm.thinking.chunk` | `Broadcast` | `LlmThinkingChunkEvent` | `rcode-agent-runtime` | Live, explicitly identified readable thinking for one agent turn; separate from answer text (`PROTO-API-03`) |
-| `llm.response.completed` | `Broadcast` | `LlmResponseCompletedEvent` | `rcode-agent-runtime` | Single LLM call assembled (message, finish reason, usage, tool calls); the message may include persisted display-only thinking (`PROTO-API-01/03`) |
+| `llm.response.completed` | `Broadcast` | `LlmResponseCompletedEvent` | `rcode-agent-runtime` | Single LLM call assembled (message, finish reason, usage, tool calls); carries the committed assistant message, including any readable thinking and provider-native continuation metadata (`PROTO-API-01/03/05`) |
 | `llm.error` | `Broadcast` | `LlmErrorEvent` | `rcode-agent-runtime` | LLM request or stream error / cancellation |
 | `tool.batch.requested` | `Broadcast` | `ToolBatchRequestedEvent` | `rcode-tool-runtime` | Observational notice that a batch of 1..N tool calls began executing |
 | `tool.call.started` | `Broadcast` | `ToolCallStartedEvent` | `rcode-tool-runtime` | Individual tool invocation started (observation only) |
@@ -287,8 +287,8 @@ impl<P: Send + 'static> HookKey<P> {
 | `session.after_turn` | `TurnCompleteHookPayload` | `IsolateAndLog` | `rcode-agent-runtime` | After a turn finishes, before emitting `session.turn.completed` |
 | `agent.before_subagent_spawn` | `SubagentSpawnHookPayload` | `FailFast` | `rcode-agent-runtime` | Before forking a subagent scope (may enforce quotas, narrow tools, or deny) |
 | `agent.after_subagent_complete` | `SubagentResultHookPayload` | `IsolateAndLog` | `rcode-agent-runtime` | After a subagent completes and before returning its result to the parent |
-| `llm.before_request` | `LlmRequestHookPayload` | `FailFast` | `rcode-agent-runtime` | Before dispatching messages/tools/params to `LlmProvider` |
-| `llm.after_response` | `LlmResponseHookPayload` | `FailFast` | `rcode-agent-runtime` | After provider returns a complete message and before committing to `SessionStore` |
+| `llm.before_request` | `LlmRequestHookPayload` | `FailFast` | `rcode-agent-runtime` | Before dispatching messages/tools/params to `LlmProvider`; the hook sees neither persisted display metadata nor native continuation in the request messages (`PROTO-API-03`, `AGT-API-04`) |
+| `llm.after_response` | `LlmResponseHookPayload` | `FailFast` | `rcode-agent-runtime` | After provider returns a complete message and before committing to `SessionStore`; the hook does not receive native continuation (`PROTO-API-03`, `AGT-API-04`) |
 | `llm.on_error` | `LlmErrorHookPayload` | `IsolateAndLog` | `rcode-agent-runtime` | When an LLM call fails after retries or is cancelled |
 | `tool.before_execute` | `ToolExecuteHookPayload` | `FailFast` | `rcode-tool-runtime` | Before executing each validated `ToolCallRequest` (security guards/approvals can short-circuit) |
 | `tool.after_execute` | `ToolResultHookPayload` | `FailFast` | `rcode-tool-runtime` | After tool execution completes (may redact/post-process `ToolCallResult`) |

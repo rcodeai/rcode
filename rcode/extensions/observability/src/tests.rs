@@ -1267,8 +1267,10 @@ async fn log_file_restart_equivalence_is_lexical_and_never_opens_pending_sinks()
         "equivalent spellings never truncate the active sink"
     );
 
-    // A normalized difference is pending, keeps the active value, and opens no new sink.
-    let pending_log = dir.path().join("pending.log");
+    // A normalized difference is pending, keeps the active value, and opens no new sink or
+    // parent directories (`OBS-API-04`).
+    let pending_dir = dir.path().join("pending-directory");
+    let pending_log = pending_dir.join("pending.log");
     let mut pending_document = root.config().document().clone();
     pending_document
         .get_mut(NAMESPACE)
@@ -1287,6 +1289,10 @@ async fn log_file_restart_equivalence_is_lexical_and_never_opens_pending_sinks()
         vec![config_path(&[NAMESPACE, "log_file"])]
     );
     assert!(!pending_log.exists(), "a pending log file is never created");
+    assert!(
+        !pending_dir.exists(),
+        "a pending log file never creates its parent directories"
+    );
     let event = try_recv(&mut restart)
         .await
         .expect("config.restart_required event");

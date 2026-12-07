@@ -11,7 +11,7 @@
 - [ ] Obtain explicit user approval to move the component spec from `Draft` to `Approved`.
       Do not promote `Status` before that approval.
 - [ ] Confirm the user decisions encoded in the draft:
-      default root `~/.rcode/checkpoints`; retention 3 configurable; all three presets
+      default root `~/.rcode/local/checkpoints`; retention 3 configurable; all three presets
       participating; `minimal` gaining the dependency; await-released stable OS file lock;
       staged complete generations; fail-closed newest restore (including corrupt or
       incompatible newest state); no raw secrets/configuration; rendered output/transcript

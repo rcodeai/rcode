@@ -22,7 +22,7 @@ To compile with the optional TUI support:
 cargo run --release --manifest-path presets/chatbot/Cargo.toml --features tui
 ```
 
-The binary does not accept runtime flags or subcommands. It reads the selected TOML file and structured environment variables; by default, the file is `~/.rcode/config.toml` (`$HOME/.rcode/config.toml` on Unix; `%USERPROFILE%\.rcode\config.toml` on Windows). If this default is missing and no higher-priority selector is set, startup creates its parent directories and a comment-only starter. If home lookup or creation fails, startup logs a warning and continues without a config file using preset/built-in defaults. `RCODE_CONFIG` has highest selector priority, followed by `RCODE__CONFIG_LOADER__PATH` and preset-supplied `config_loader.path`; explicit selections do not auto-create missing files and fail startup if absent. See [LLM provider settings](/configuration/llm-providers) and [CLI frontend settings](/configuration/frontend-cli) for the settings used by this preset.
+The binary does not accept runtime flags or subcommands. It reads the selected TOML file and structured environment variables; by default, the file is `~/.rcode/shared/config.toml` (`$HOME/.rcode/shared/config.toml` on Unix; `%USERPROFILE%\.rcode\shared\config.toml` on Windows). If this default is missing and no higher-priority selector is set, startup creates its parent directories and a comment-only starter. If home lookup or creation fails, startup logs a warning and continues without a config file using preset/built-in defaults. `RCODE_CONFIG` has highest selector priority, followed by `RCODE__CONFIG_LOADER__PATH` and preset-supplied `config_loader.path`; explicit selections do not auto-create missing files and fail startup if absent. See [LLM provider settings](/configuration/llm-providers) and [CLI frontend settings](/configuration/frontend-cli) for the settings used by this preset.
 
 ### Plain CLI and TUI selection
 
@@ -32,7 +32,7 @@ A normal non-empty line is sent as a prompt to the focused session. The recogniz
 
 ## Minimal provider configuration
 
-Add an LLM provider to the default file `~/.rcode/config.toml` or to the file selected by an explicit path selector. Setting an API key alone does not register a provider:
+Add an LLM provider to the default file `~/.rcode/shared/config.toml` or to the file selected by an explicit path selector. Setting an API key alone does not register a provider:
 
 ```toml
 [llm_providers.providers.openai]
@@ -82,7 +82,7 @@ The default bindings are:
 | `Up` / `Down` | Navigate input history; while the completion popup is open, move through candidates. |
 | `PageUp` / `PageDown` | Scroll the transcript up or down. |
 
-For a TUI-enabled build, customize these bindings in `~/.rcode/config.toml` (or the explicitly selected file) under `[frontend_cli.keybindings]`:
+For a TUI-enabled build, customize these bindings in `~/.rcode/shared/config.toml` (or the explicitly selected file) under `[frontend_cli.keybindings]`:
 
 ```toml
 [frontend_cli]

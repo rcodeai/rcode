@@ -177,7 +177,7 @@ backend never silently disables restore.
 // Spec: CSP-API-02
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CheckpointConfig {
-    /// Checkpoint root directory. Defaults to `~/.rcode/checkpoints` when omitted.
+    /// Checkpoint root directory. Defaults to `~/.rcode/local/checkpoints` when omitted.
     /// Must be absolute or start with `~`; relative paths are rejected.
     #[serde(default)]
     pub directory: Option<std::path::PathBuf>,
@@ -199,7 +199,7 @@ impl Default for CheckpointConfig {
 - The `"checkpoint"` section is optional. An absent section or an absent field uses the
   built-in default above; partial sections inherit per-field defaults. Unknown fields are
   ignored using the workspace configuration convention.
-- `directory` defaults to `~/.rcode/checkpoints`. `~` expansion applies only to exactly
+- `directory` defaults to `~/.rcode/local/checkpoints`. `~` expansion applies only to exactly
   `~` or a path starting with `~/` (or `~\` on Windows); `~user` is rejected. It uses
   `HOME` on Unix and `USERPROFILE` on Windows through an injectable home-directory reader
   (`CTR-INV-07`). A missing home variable is `CoreError::Config`. An explicitly supplied
@@ -222,11 +222,11 @@ impl Default for CheckpointConfig {
   with `ConfigPath::new(["checkpoint", "directory"])?`, the stable comparator ID
   `"checkpoint_support.directory"`, and a pure, non-capturing, schema/default-normalized
   comparator. The comparator compares the configured directory (absent means the default
-  template `~/.rcode/checkpoints`) without filesystem access, home lookup, symlink
+  template `~/.rcode/local/checkpoints`) without filesystem access, home lookup, symlink
   canonicalization, or path-existence checks. A raw representation change that normalizes
   equal still applies to the effective snapshot and increments the version with no pending
   path, as `CORE-API-07` specifies. The comparator treats an absent directory and the
-  explicit default template `~/.rcode/checkpoints` as equivalent, compares path spellings
+  explicit default template `~/.rcode/local/checkpoints` as equivalent, compares path spellings
   after lexical normalization of redundant separators and `.` components without resolving
   `~`, home, or the filesystem, and considers differing normalized paths non-equivalent.
   Registration follows the core rule: re-registering the same `(path, comparator ID)` is
@@ -869,9 +869,9 @@ Isolated `Engine` tests MUST explicitly register the core-owned
 
 | Preset | Namespace | Root participation | Checkpoint config default | Preparation deadline | Ordinary run-task drain |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `chatbot` | `chatbot` | `Stateless` | `directory` omitted (`~/.rcode/checkpoints`), `retention = 3` | 30,000 ms | 5,000 ms |
-| `daemon` | `daemon` | `Stateless` | `directory` omitted (`~/.rcode/checkpoints`), `retention = 3` | 30,000 ms | 5,000 ms |
-| `minimal` | `minimal` | `Stateless` | `directory` omitted (`~/.rcode/checkpoints`), `retention = 3` | 30,000 ms | 5,000 ms |
+| `chatbot` | `chatbot` | `Stateless` | `directory` omitted (`~/.rcode/local/checkpoints`), `retention = 3` | 30,000 ms | 5,000 ms |
+| `daemon` | `daemon` | `Stateless` | `directory` omitted (`~/.rcode/local/checkpoints`), `retention = 3` | 30,000 ms | 5,000 ms |
+| `minimal` | `minimal` | `Stateless` | `directory` omitted (`~/.rcode/local/checkpoints`), `retention = 3` | 30,000 ms | 5,000 ms |
 
 The three standard presets use the shared component (`PMIN-API-01`/`PMIN-API-02`,
 `PBOT-API-01`/`PBOT-API-02`, `PDMN-API-01`/`PDMN-API-02`), declare `Stateless` root
@@ -940,7 +940,7 @@ contract rather than a mechanically enforced capability model:
 
 ## Acceptance / Verification
 
-- **`CSP-ACC-01`**: Config tests verify the absent section/field defaults (`~/.rcode/checkpoints`,
+- **`CSP-ACC-01`**: Config tests verify the absent section/field defaults (`~/.rcode/local/checkpoints`,
   retention 3), partial-section fallback, `~`/`USERPROFILE` home injection, absolute-path
   acceptance, relative/`..`/empty directory rejection, retention `< 1` rejection, exactly
   `["checkpoint", "directory"]` restart-required declaration, and hot `retention` that

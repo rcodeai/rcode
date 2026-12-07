@@ -873,6 +873,7 @@ dependencies = [
  "rcode-protocol",
  "serde",
  "serde_json",
+ "sha2",
  "tokio",
  "tracing",
  "uuid",
@@ -974,6 +975,7 @@ dependencies = [
  "secrecy",
  "serde",
  "serde_json",
+ "sha2",
  "tokio",
  "tracing",
 ]

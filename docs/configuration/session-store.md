@@ -14,7 +14,7 @@ The effective configuration must contain `backend` and `fsync_on_append`. The sh
 | Field | Type and default | Behavior and reload |
 | --- | --- | --- |
 | `backend` | Required: `"memory"` or `"jsonl"`; chatbot/daemon preset value is `"jsonl"`. | `memory` keeps session metadata and history in process memory and does not persist them across a process restart. `jsonl` stores them in per-session files. Changing the backend requires a process restart. |
-| `data_dir` | Optional path; omitted by default. | Used only by `jsonl`. With no explicit base directory, each session uses `~/.rcode/sessions/<id>/data/`. With an explicit `data_dir`, each session uses `<data_dir>/sessions/<id>/`. Ignored by `memory`. Changing it requires a process restart. |
+| `data_dir` | Optional path; omitted by default. | Used only by `jsonl`. With no explicit base directory, each session uses `~/.rcode/local/sessions/<id>/data/`. With an explicit `data_dir`, each session uses `<data_dir>/sessions/<id>/`. Ignored by `memory`. Changing it requires a process restart. |
 | `max_messages_per_context` | Optional non-negative integer; omitted (`None`) means unlimited. | Maximum retained messages for each agent's history. When trimming is needed, the oldest non-system messages are removed first; system messages are never pruned and can make the history exceed the limit. Hot-reloadable. |
 | `fsync_on_append` | Required boolean; chatbot/daemon preset value is `true`. | For JSONL, `true` asks the store to sync appended data to the filesystem on every append, favoring durability over write speed. `false` avoids that sync for faster writes with weaker protection against a sudden system failure. Hot-reloadable for later appends. It has no disk-sync effect with `memory`. |
 

@@ -5,7 +5,7 @@
 //!
 //! ```text
 //! # Omitted data_dir (JSONL default, home injected for tests):
-//! ~/.rcode/sessions/
+//! ~/.rcode/local/sessions/
 //! ├── <session_id>.lock            # stable sibling lease lock; never unlinked
 //! └── <session_id>/
 //!     └── data/

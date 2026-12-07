@@ -267,6 +267,7 @@ async fn default_home_startup_child_probe() {
         0 | 1 => root
             .join("home")
             .join(".rcode")
+            .join("local")
             .join("checkpoints")
             .join(NAMESPACE),
         2 => root.join("explicit").join(NAMESPACE),

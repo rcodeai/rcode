@@ -9,15 +9,15 @@ description: How rcode restores state, reloads configuration, and shuts down saf
 
 ## Default storage locations
 
-- **Session data:** `rcode-chatbot` and `rcode-daemon` use JSONL session storage by default, under `~/.rcode/sessions/<session_id>/data/`. The `rcode-minimal` preset does not include a session store by default.
-- **Checkpoints:** the default directory is `~/.rcode/checkpoints/<namespace>/`. The namespace is `chatbot`, `daemon`, or `minimal`, according to the preset.
+- **Session data:** `rcode-chatbot` and `rcode-daemon` use JSONL session storage by default, under `~/.rcode/local/sessions/<session_id>/data/`. The `rcode-minimal` preset does not include a session store by default.
+- **Checkpoints:** the default directory is `~/.rcode/local/checkpoints/<namespace>/`. The namespace is `chatbot`, `daemon`, or `minimal`, according to the preset.
 - **Home directory:** rcode resolves `~` from `HOME` on Unix and `USERPROFILE` on Windows.
 
 The session-data root can be changed with `session_store.data_dir`; the checkpoint root can be changed with `checkpoint.directory`. Both settings require a restart. See [session store configuration](/configuration/session-store) and [checkpoint configuration](/configuration/checkpoint) for details.
 
 ## Startup and restore
 
-The chatbot and daemon presets load the selected TOML file and current environment overrides. When no explicit selector is set, the default file is `~/.rcode/config.toml` (`$HOME/.rcode/config.toml` on Unix; `%USERPROFILE%\.rcode\config.toml` on Windows). If it is missing, startup creates its parent directories and writes a comment-only starter without overwriting an existing file. If home lookup or creation fails, they log a warning and continue without a configuration file, using preset/built-in defaults. Selector precedence is `RCODE_CONFIG` (highest), `RCODE__CONFIG_LOADER__PATH`, then preset-supplied `config_loader.path`; missing files selected explicitly fail startup rather than being created. The built-in minimal preset has no configuration loader and does not read TOML or configuration environment overrides by default.
+The chatbot and daemon presets load the selected TOML file and current environment overrides. When no explicit selector is set, the default file is `~/.rcode/shared/config.toml` (`$HOME/.rcode/shared/config.toml` on Unix; `%USERPROFILE%\.rcode\shared\config.toml` on Windows). If it is missing, startup creates its parent directories and writes a comment-only starter without overwriting an existing file. If home lookup or creation fails, they log a warning and continue without a configuration file, using preset/built-in defaults. Selector precedence is `RCODE_CONFIG` (highest), `RCODE__CONFIG_LOADER__PATH`, then preset-supplied `config_loader.path`; missing files selected explicitly fail startup rather than being created. The built-in minimal preset has no configuration loader and does not read TOML or configuration environment overrides by default.
 
 Before normal work begins, rcode opens the preset's checkpoint storage and restores the latest complete checkpoint. If there is no checkpoint yet, the preset starts without restored state. Startup fails closed in these cases:
 

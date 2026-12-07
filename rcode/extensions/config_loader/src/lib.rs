@@ -49,6 +49,7 @@ const CONFIG_PATH_ENV: &str = "RCODE_CONFIG";
 const BOOTSTRAP_PATH_ENV: &str = "RCODE__CONFIG_LOADER__PATH";
 /// Default configuration directory and file (`CFG-API-02`, `CFG-ACC-10`).
 const DEFAULT_CONFIG_DIR: &str = ".rcode";
+const DEFAULT_CONFIG_SUBDIR: &str = "shared";
 const DEFAULT_CONFIG_FILE: &str = "config.toml";
 #[cfg(windows)]
 const HOME_ENV: &str = "USERPROFILE";
@@ -1020,6 +1021,7 @@ async fn resolve_path_selectors(
             .map(|home| {
                 PathBuf::from(home)
                     .join(DEFAULT_CONFIG_DIR)
+                    .join(DEFAULT_CONFIG_SUBDIR)
                     .join(DEFAULT_CONFIG_FILE)
             })
     });

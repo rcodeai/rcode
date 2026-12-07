@@ -257,6 +257,7 @@ fn path_string(path: &Path) -> String {
 
 fn default_config_path(home: &Path) -> PathBuf {
     home.join(super::DEFAULT_CONFIG_DIR)
+        .join(super::DEFAULT_CONFIG_SUBDIR)
         .join(super::DEFAULT_CONFIG_FILE)
 }
 
@@ -1165,7 +1166,11 @@ async fn no_selected_file_omits_the_path_value() {
 async fn missing_default_is_created_with_comments_and_watched() {
     let directory = TempDir::new().expect("unique temporary directory");
     let home = directory.path().join("home");
-    let config_path = default_config_path(&home);
+    let config_path = home.join(".rcode").join("shared").join("config.toml");
+    assert!(
+        !config_path.parent().expect("generated default parent").exists(),
+        "the shared parent directory is absent before startup"
+    );
     let defaults = json!({
         "demo": { "value": "from-defaults", "retained": true },
         "config_loader": { "watch_enabled": true, "debounce_ms": 20 }

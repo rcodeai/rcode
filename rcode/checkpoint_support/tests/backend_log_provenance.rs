@@ -157,7 +157,8 @@ async fn backend_log_provenance_child_probe() {
     .expect("install the child-local tracing subscriber");
 
     let namespace = CheckpointNamespace::new("chatbot").expect("valid namespace");
-    let namespace_root = home.join(".rcode").join("checkpoints").join(namespace.as_str());
+    let namespace_root =
+        home.join(".rcode").join("local").join("checkpoints").join(namespace.as_str());
     let generations = namespace_root.join("generations");
     std::fs::create_dir_all(&generations).expect("prepare startup staging leftover");
     std::fs::write(generations.join(".staging-leftover"), b"leftover")
@@ -251,7 +252,7 @@ async fn backend_log_provenance_child_probe() {
     // `CheckpointFs` seam and verify their worker warnings stay value-free. The `~` expansion
     // also goes through an injected home whose path carries the home sentinel.
     let injected_home_root = root.join(format!("{HOME_SENTINEL}-injected-fault-home"));
-    let fault_root = injected_home_root.join(".rcode").join("checkpoints");
+    let fault_root = injected_home_root.join(".rcode").join("local").join("checkpoints");
     let (fs, flags) = LogFaultFs::new();
     let retention: Arc<dyn Fn() -> CoreResult<usize> + Send + Sync> = Arc::new(|| Ok(1));
     let injected_home: Arc<dyn HomeDir> = Arc::new(FixedHome(Some(injected_home_root)));

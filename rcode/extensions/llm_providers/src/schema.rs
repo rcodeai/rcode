@@ -4,9 +4,9 @@
 
 use crate::external;
 use rcode_core::CoreResult;
-use rcode_protocol::{
-    FinishReason, ParamType, ParameterSpec, ToolCallRequest, ToolDefinition,
-};
+#[cfg(any(feature = "anthropic", feature = "openai-compat"))]
+use rcode_protocol::FinishReason;
+use rcode_protocol::{ParamType, ParameterSpec, ToolCallRequest, ToolDefinition};
 use serde_json::{Map, Value};
 
 /// Builds a provider JSON Schema object for one tool definition.
@@ -137,6 +137,7 @@ pub(crate) fn json_kind(value: &Value) -> &'static str {
     }
 }
 
+#[cfg(any(feature = "anthropic", feature = "openai-compat"))]
 /// Maps OpenAI/Anthropic wire termination reasons onto the protocol `FinishReason`.
 pub(crate) fn map_finish_reason(reason: Option<&str>, has_tool_calls: bool) -> FinishReason {
     match reason {

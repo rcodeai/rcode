@@ -53,6 +53,8 @@ impl LlmProvider for MockProvider {
 fn entry(kind: &str, base_url: &str) -> ProviderEntryConfig {
     ProviderEntryConfig {
         kind: kind.to_string(),
+        chat_protocol: None,
+        native_context_scope: None,
         base_url: Some(base_url.to_string()),
         api_key_env: Some("MOCK_CONFIG_KEY".to_string()),
         api_key: None,
@@ -177,6 +179,8 @@ async fn init_preserves_third_party_providers_and_reload_upserts_and_removes() {
         "alpha",
         ProviderEntryConfig {
             kind: "openai".to_string(),
+            chat_protocol: None,
+            native_context_scope: None,
             base_url: Some("not a url".to_string()),
             api_key_env: Some("MOCK_CONFIG_KEY".to_string()),
             api_key: None,
@@ -316,6 +320,8 @@ async fn init_rejects_invalid_startup_configuration() {
         "broken",
         ProviderEntryConfig {
             kind: "openai".to_string(),
+            chat_protocol: None,
+            native_context_scope: None,
             base_url: Some("not a url".to_string()),
             api_key_env: None,
             api_key: None,
@@ -355,6 +361,8 @@ async fn config_validate_rejects_unsupported_kinds_and_bad_timeouts() {
         "mystery",
         ProviderEntryConfig {
             kind: "mystery".to_string(),
+            chat_protocol: None,
+            native_context_scope: None,
             base_url: Some("http://127.0.0.1:9/v1".to_string()),
             api_key_env: None,
             api_key: None,
@@ -379,6 +387,8 @@ async fn config_validate_rejects_unsupported_kinds_and_bad_timeouts() {
         "openai",
         ProviderEntryConfig {
             kind: "openai".to_string(),
+            chat_protocol: None,
+            native_context_scope: None,
             base_url: Some("http://127.0.0.1:9/v1".to_string()),
             api_key: None,
             api_key_env: None,
@@ -420,12 +430,52 @@ async fn config_validate_rejects_unsupported_kinds_and_bad_timeouts() {
         }
     }
 
+    let wrong_chat_kind = config(&[(
+        "openai",
+        ProviderEntryConfig {
+            chat_protocol: Some("generic".to_string()),
+            ..entry("openai", "http://127.0.0.1:9/v1")
+        },
+    )]);
+    let error = scope
+        .config_store()
+        .propose_reload(&scope, wrong_chat_kind)
+        .await
+        .expect_err("chat_protocol is restricted to openai_compat");
+    match error {
+        CoreError::ConfigReloadRejected { reason } => {
+            assert!(reason.contains("chat_protocol is only valid for kind"));
+        }
+        other => panic!("expected ConfigReloadRejected, got {other:?}"),
+    }
+
+    let empty_scope = config(&[(
+        "openai",
+        ProviderEntryConfig {
+            native_context_scope: Some("   ".to_string()),
+            ..entry("openai", "http://127.0.0.1:9/v1")
+        },
+    )]);
+    let error = scope
+        .config_store()
+        .propose_reload(&scope, empty_scope)
+        .await
+        .expect_err("an empty native_context_scope is rejected");
+    match error {
+        CoreError::ConfigReloadRejected { reason } => {
+            assert!(reason.contains("native_context_scope must not be empty"));
+        }
+        other => panic!("expected ConfigReloadRejected, got {other:?}"),
+    }
+
     #[cfg(feature = "openai-compat")]
     {
         let missing_base_url = config(&[(
             "local",
             ProviderEntryConfig {
                 kind: "openai_compat".to_string(),
+                chat_protocol: None,
+                native_context_scope: None,
                 base_url: None,
                 api_key_env: None,
                 api_key: None,
@@ -445,5 +495,55 @@ async fn config_validate_rejects_unsupported_kinds_and_bad_timeouts() {
             }
             other => panic!("expected ConfigReloadRejected, got {other:?}"),
         }
+
+        for chat_protocol in ["generic", "deepseek", "kimi"] {
+            let valid_chat_protocol = config(&[(
+                "local",
+                ProviderEntryConfig {
+                    chat_protocol: Some(chat_protocol.to_string()),
+                    ..entry("openai_compat", "http://127.0.0.1:9/v1")
+                },
+            )]);
+            let outcome = scope
+                .config_store()
+                .propose_reload(&scope, valid_chat_protocol)
+                .await
+                .expect("supported openai_compat chat_protocol is accepted");
+            assert_eq!(outcome.status, ConfigReloadStatus::Applied);
+        }
+
+        let invalid_chat_protocol = config(&[(
+            "local",
+            ProviderEntryConfig {
+                chat_protocol: Some("unknown".to_string()),
+                ..entry("openai_compat", "http://127.0.0.1:9/v1")
+            },
+        )]);
+        let error = scope
+            .config_store()
+            .propose_reload(&scope, invalid_chat_protocol)
+            .await
+            .expect_err("unsupported chat_protocol is rejected");
+        match error {
+            CoreError::ConfigReloadRejected { reason } => {
+                assert!(reason.contains("unsupported chat_protocol"));
+            }
+            other => panic!("expected ConfigReloadRejected, got {other:?}"),
+        }
+
+        let deepseek_responses = config(&[(
+            "deepseek",
+            ProviderEntryConfig {
+                kind: "deepseek_responses".to_string(),
+                base_url: None,
+                api_key_env: None,
+                ..entry("deepseek_responses", "http://127.0.0.1:9/v1")
+            },
+        )]);
+        scope
+            .config_store()
+            .propose_reload(&scope, deepseek_responses)
+            .await
+            .expect("deepseek_responses is a supported openai-compat kind");
     }
 }

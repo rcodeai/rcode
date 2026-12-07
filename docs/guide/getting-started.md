@@ -12,11 +12,11 @@ description: Install the toolchain, configure an LLM provider, choose a frontend
 
 > **Offline build note:** `rcode-build` runs `cargo metadata --offline --locked` during preset builds, which inspects `[dev-dependencies]` as well as runtime dependencies. On a fresh Cargo cache, run `cargo fetch --locked --manifest-path <preset>/Cargo.toml` once before `cargo build` or `cargo run` so `Cargo.lock` dependencies (including dev-dependencies) are cached locally before `build.rs` runs. Keep each preset's `Cargo.lock` under `rcode/presets/` up to date when modifying dependencies.
 
-## Configure `~/.rcode/config.toml`
+## Configure `~/.rcode/shared/config.toml`
 
 `rcode-chatbot` and `rcode-daemon` do **not** auto-register an LLM provider just because `OPENAI_API_KEY` is set. Declare at least one provider under `[llm_providers.providers.<id>]`. The default agent model uses provider `"openai"` and model `"gpt-4o-mini"`.
 
-By default, `rcode-chatbot` and `rcode-daemon` read `~/.rcode/config.toml` (`$HOME/.rcode/config.toml` on Unix; `%USERPROFILE%\.rcode\config.toml` on Windows). If no explicit path selector is set and the file is missing, startup creates the parent directories and a comment-only starter without overwriting existing files. Add the provider shown below to that file—the starter has no active settings. If home lookup or default-file creation fails, startup logs a warning and continues without a config file using preset/built-in defaults.
+By default, `rcode-chatbot` and `rcode-daemon` read `~/.rcode/shared/config.toml` (`$HOME/.rcode/shared/config.toml` on Unix; `%USERPROFILE%\.rcode\shared\config.toml` on Windows). If no explicit path selector is set and the file is missing, startup creates the parent directories and a comment-only starter without overwriting existing files. Add the provider shown below to that file—the starter has no active settings. If home lookup or default-file creation fails, startup logs a warning and continues without a config file using preset/built-in defaults.
 
 `RCODE_CONFIG` is the highest-priority path selector; it overrides `RCODE__CONFIG_LOADER__PATH` and preset-supplied `config_loader.path`. Explicitly selected missing files fail startup rather than being auto-created.
 
@@ -71,8 +71,8 @@ cargo run --release --manifest-path presets/chatbot/Cargo.toml --features tui
 
 ## Default data locations
 
-The chatbot preset uses JSONL session storage by default. Session data is stored under `~/.rcode/sessions/<session_id>/data/`; its checkpoints are stored under `~/.rcode/checkpoints/chatbot/`. The daemon and minimal presets use their own checkpoint namespace directories under `~/.rcode/checkpoints/`.
+The chatbot preset uses JSONL session storage by default. Session data is stored under `~/.rcode/local/sessions/<session_id>/data/`; its checkpoints are stored under `~/.rcode/local/checkpoints/chatbot/`. The daemon and minimal presets use their own checkpoint namespace directories under `~/.rcode/local/checkpoints/`.
 
 For these default `~` paths, rcode uses `HOME` on Unix and `USERPROFILE` on Windows. Change the session-data and checkpoint roots with `session_store.data_dir` and `checkpoint.directory`; both take effect after a restart. See [session store configuration](/configuration/session-store), [checkpoint configuration](/configuration/checkpoint), and the [lifecycle guide](/guide/lifecycle) for restore and shutdown behavior.
 
-`rcode-chatbot` and `rcode-daemon` have no CLI flags or subcommands; they use `~/.rcode/config.toml` by default (or the explicitly selected file) plus structured environment overrides. `RCODE_CONFIG` is the highest-priority path selector. `rcode-minimal` has no configuration loader. See the [presets overview](/presets/) for commands and the [lifecycle guide](/guide/lifecycle) for startup restore, signals, reloads, and shutdown behavior.
+`rcode-chatbot` and `rcode-daemon` have no CLI flags or subcommands; they use `~/.rcode/shared/config.toml` by default (or the explicitly selected file) plus structured environment overrides. `RCODE_CONFIG` is the highest-priority path selector. `rcode-minimal` has no configuration loader. See the [presets overview](/presets/) for commands and the [lifecycle guide](/guide/lifecycle) for startup restore, signals, reloads, and shutdown behavior.

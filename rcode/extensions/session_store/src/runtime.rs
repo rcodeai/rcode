@@ -29,7 +29,7 @@ impl HotSettings {
 pub(crate) enum JsonlLayout {
     /// `<data_dir>/sessions/<session_id>/` for an explicitly configured `data_dir`.
     Explicit { data_dir: PathBuf },
-    /// `~/.rcode/sessions/<session_id>/data/` when `data_dir` is omitted.
+    /// `~/.rcode/local/sessions/<session_id>/data/` when `data_dir` is omitted.
     Home { home: PathBuf },
 }
 
@@ -37,7 +37,7 @@ impl JsonlLayout {
     pub(crate) fn sessions_root(&self) -> PathBuf {
         match self {
             Self::Explicit { data_dir } => data_dir.join("sessions"),
-            Self::Home { home } => home.join(".rcode").join("sessions"),
+            Self::Home { home } => home.join(".rcode").join("local").join("sessions"),
         }
     }
 
