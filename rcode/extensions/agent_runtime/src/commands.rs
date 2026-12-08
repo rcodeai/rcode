@@ -2,6 +2,7 @@
 //!
 //! Spec: AGT-API-09
 
+use crate::runtime::{CloseDeleteOutcome, RuntimeCore};
 use async_trait::async_trait;
 use rcode_core::{CoreResult, Scope};
 use rcode_protocol::{
@@ -14,6 +15,7 @@ use std::sync::Arc;
 
 const MODEL_USAGE: &str =
     "usage: /model [<provider/model[:level]> [fallback1 ...] | fallbacks <spec1,spec2,...|clear> | reset]";
+const CLOSE_USAGE: &str = "usage: /close confirm [id]";
 
 pub(crate) fn register(registry: &CommandRegistry) -> CoreResult<()> {
     registry.register(Arc::new(NewCommand::new()))?;
@@ -163,10 +165,10 @@ impl CloseCommand {
         Self {
             spec: command_spec(
                 "/close",
-                "/close [id]",
-                "close a session",
+                "/close confirm [id]",
+                "close a session and delete its data",
                 true,
-                CommandArgKind::SessionId,
+                CommandArgKind::Custom,
             ),
         }
     }
@@ -184,22 +186,84 @@ impl SharedCommand for CloseCommand {
         ctx: &CommandContext,
         args: Option<&str>,
     ) -> CoreResult<CommandOutput> {
-        let target = args
-            .map(|id| SessionId::new(id.to_string()))
-            .or_else(|| ctx.session_id.clone());
-        let Some(target) = target else {
-            return Ok(command_output("no active session to close", true));
+        let Some(args) = args else {
+            return Ok(command_output(
+                "warning: closing a session deletes its data; use /close confirm [id]",
+                false,
+            ));
         };
+        let mut parts = args.split_whitespace();
+        if parts.next() != Some("confirm") {
+            return Ok(command_output(CLOSE_USAGE, true));
+        }
+        let explicit = parts.next();
+        if parts.next().is_some() {
+            return Ok(command_output(CLOSE_USAGE, true));
+        }
+        let target = match explicit {
+            Some(id) => SessionId::new(id),
+            None => match ctx.session_id.clone() {
+                Some(id) => id,
+                None => return Ok(command_output("no session is focused; use /close confirm [id]", true)),
+            },
+        };
+        let id = &target.0;
+        if id.is_empty()
+            || id == "."
+            || id == ".."
+            || !id.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+        {
+            return Ok(command_output("invalid session ID", true));
+        }
 
-        let controller = scope.require_service::<dyn SessionController>()?;
-        controller
-            .close_session(&target, "closed via command".into())
-            .await?;
-        Ok(command_output(
-            format!("closed session {}", target.0),
-            false,
-        ))
+        let Some(runtime) = scope.service::<RuntimeCore>() else {
+            return Ok(command_output("session deletion is unavailable", true));
+        };
+        let output = match runtime.close_and_delete(&target).await {
+            CloseDeleteOutcome::Deleted { live_closed } => close_result(
+                if live_closed {
+                    "session closed and deleted"
+                } else {
+                    "stored session deleted"
+                },
+                false,
+                live_closed,
+                true,
+            ),
+            CloseDeleteOutcome::Unknown => command_output("unknown session", true),
+            CloseDeleteOutcome::InProgress => command_output("session deletion is already in progress", true),
+            CloseDeleteOutcome::Unavailable => command_output("session deletion is unavailable", true),
+            CloseDeleteOutcome::LookupFailed => command_output("could not inspect session storage", true),
+            CloseDeleteOutcome::CloseFailed { live_closed } => close_result(
+                if live_closed {
+                    "session closed, but its work did not settle; session data was not deleted"
+                } else {
+                    "session could not be closed; session data was not deleted"
+                },
+                true,
+                live_closed,
+                false,
+            ),
+            CloseDeleteOutcome::DeleteFailed { live_closed } => close_result(
+                if live_closed {
+                    "session closed, but session data could not be deleted"
+                } else {
+                    "session data could not be deleted"
+                },
+                true,
+                live_closed,
+                false,
+            ),
+        };
+        Ok(output)
     }
+}
+
+fn close_result(content: &str, is_error: bool, live_closed: bool, deleted: bool) -> CommandOutput {
+    let mut output = command_output(content, is_error);
+    output.extra.insert("session_closed".to_string(), live_closed.into());
+    output.extra.insert("session_deleted".to_string(), deleted.into());
+    output
 }
 
 struct ModelCommand {

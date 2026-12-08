@@ -1,8 +1,8 @@
 //! Scoped event subscriptions consumed by the interactive frontend (`CLI-API-03`).
 
 use rcode_core::{
-    ConfigReloadFailedEvent, ConfigReloadedEvent, CoreError, CoreResult, EventReceiver, Scope,
-    ScopeFilter,
+    ConfigReloadFailedEvent, ConfigReloadedEvent, CoreError, CoreResult, DeliveryMode,
+    EventReceiver, EventTopic, Scope, ScopeFilter,
 };
 #[cfg(feature = "tui")]
 use rcode_core::EventEnvelope;
@@ -16,6 +16,21 @@ use rcode_protocol::{
 #[cfg(feature = "tui")]
 use rcode_protocol::LlmThinkingChunkEvent;
 use std::sync::Arc;
+
+const SESSION_GENERATION_FENCE: EventTopic<()> =
+    EventTopic::new("frontend_cli.internal.session_generation_fence", DeliveryMode::Reliable);
+
+pub(crate) async fn session_generation_fence(scope: &Scope) -> CoreResult<u64> {
+    scope
+        .event_bus()
+        .publish(&SESSION_GENERATION_FENCE, scope, "frontend_cli", None, ())
+        .await
+}
+
+pub(crate) struct SequencedBusEvent {
+    pub(crate) id: u64,
+    pub(crate) event: BusEvent,
+}
 
 /// Domain event delivered to the renderer.
 pub(crate) enum BusEvent {
@@ -39,6 +54,31 @@ pub(crate) enum BusEvent {
     OutputDisplay(Arc<FrontendOutputDisplayEvent>, String),
     ConfigReloaded(Arc<ConfigReloadedEvent>),
     ConfigReloadFailed(Arc<ConfigReloadFailedEvent>),
+}
+
+impl BusEvent {
+    /// Identifies queued session-scoped updates that must not revive deleted transcripts.
+    pub(crate) fn session_update_id(&self) -> Option<&rcode_protocol::SessionId> {
+        match self {
+            Self::SessionMetadataUpdated(meta) => Some(&meta.session_id),
+            Self::TurnStarted(event) => Some(&event.session_id),
+            Self::TurnCompleted(event) => Some(&event.session_id),
+            Self::LlmChunk(event) => Some(&event.session_id),
+            #[cfg(feature = "tui")]
+            Self::LlmThinking(event) => Some(&event.session_id),
+            Self::LlmCompleted(event) => Some(&event.session_id),
+            Self::LlmError(event) => Some(&event.session_id),
+            Self::ToolStarted(event) => Some(&event.session_id),
+            Self::ToolOutput(event) => Some(&event.session_id),
+            Self::ToolCompleted(event) => Some(&event.session_id),
+            Self::SubagentSpawned(event) => Some(&event.session_id),
+            Self::SubagentCompleted(event) => Some(&event.session_id),
+            Self::OutputDisplay(event, _) => event.session_id.as_ref(),
+            Self::SessionCreated(event) => Some(&event.meta.session_id),
+            Self::SessionClosed(event) => Some(&event.session_id),
+            Self::StatusBarUpdated | Self::ConfigReloaded(_) | Self::ConfigReloadFailed(_) => None,
+        }
+    }
 }
 
 /// Transcript topic whose relative delivery order is visible to the user.
@@ -105,8 +145,8 @@ impl TranscriptHeads {
     }
 
     /// Removes and returns the retained head with the smallest envelope id.
-    fn pop_min(&mut self) -> Option<BusEvent> {
-        let (_, slot) = self.earliest()?;
+    fn pop_min(&mut self) -> Option<SequencedBusEvent> {
+        let (id, slot) = self.earliest()?;
         let head = match slot {
             TranscriptSlot::Chunk => self.chunk.take(),
             TranscriptSlot::Completed => self.completed.take(),
@@ -114,7 +154,7 @@ impl TranscriptHeads {
             TranscriptSlot::TurnStarted => self.turn_started.take(),
             TranscriptSlot::TurnCompleted => self.turn_completed.take(),
         };
-        head.map(|(_, event)| event)
+        head.map(|(_, event)| SequencedBusEvent { id, event })
     }
 
     fn earliest(&self) -> Option<(u64, TranscriptSlot)> {
@@ -182,8 +222,8 @@ impl EventStreams {
     /// Every `recv` is cancellation safe, so the run loop may race this future against input
     /// and cancellation without losing envelopes.
     #[cfg(not(feature = "tui"))]
-    pub(crate) async fn next(&mut self) -> CoreResult<Option<BusEvent>> {
-        self.domain.next().await.map(|(_, event)| Some(event))
+    pub(crate) async fn next(&mut self) -> CoreResult<Option<SequencedBusEvent>> {
+        self.domain.next().await.map(|(id, event)| Some(SequencedBusEvent { id, event }))
     }
 
     /// Awaits the next event including TUI-only thinking chunks.
@@ -200,7 +240,7 @@ impl EventStreams {
     /// same-turn chunk. Other lifecycle, config, and tool topics keep their previous priority;
     /// events not yet ready carry no ordering promise.
     #[cfg(feature = "tui")]
-    pub(crate) async fn next(&mut self) -> CoreResult<Option<BusEvent>> {
+    pub(crate) async fn next(&mut self) -> CoreResult<Option<SequencedBusEvent>> {
         if !self.heads.is_empty() {
             self.fill_heads().await;
             let event = self.heads.pop_min().expect("a retained transcript head is queued");
@@ -215,13 +255,11 @@ impl EventStreams {
             next = self.domain.next() => next?,
         };
         let Some(slot) = transcript_slot(&event) else {
-            return Ok(Some(event));
+            return Ok(Some(SequencedBusEvent { id, event }));
         };
         self.heads.acquire(slot, id, event);
         self.fill_heads().await;
-        Ok(Some(
-            self.heads.pop_min().expect("an acquired transcript head is queued"),
-        ))
+        Ok(Some(self.heads.pop_min().expect("an acquired transcript head is queued")))
     }
 
     /// Retains the oldest ready envelope of each fillable transcript topic.
@@ -485,7 +523,7 @@ mod tests {
         let mut labels = Vec::with_capacity(count);
         for _ in 0..count {
             labels.push(label(
-                events.next().await.expect("stream is open").expect("an event"),
+                events.next().await.expect("stream is open").expect("an event").event,
             ));
         }
         labels

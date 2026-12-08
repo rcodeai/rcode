@@ -79,6 +79,41 @@ pub(crate) trait Surface: Send {
         self.write(kind, content, stream_chunk).await
     }
 
+    /// Writes answer output with the originating turn for transcript isolation.
+    async fn write_session_turn(
+        &mut self,
+        session_id: Option<&SessionId>,
+        _turn_id: &TurnId,
+        kind: OutputKind,
+        content: &str,
+        stream_chunk: bool,
+    ) -> CoreResult<()> {
+        self.write_session(session_id, kind, content, stream_chunk).await
+    }
+
+    /// Writes tool output with its call identity so concurrent tool streams remain isolated.
+    async fn write_session_tool(
+        &mut self,
+        session_id: Option<&SessionId>,
+        turn_id: &TurnId,
+        _call_id: &str,
+        kind: OutputKind,
+        content: &str,
+        stream_chunk: bool,
+    ) -> CoreResult<()> {
+        self.write_session_turn(session_id, turn_id, kind, content, stream_chunk).await
+    }
+
+    /// Discards parser state for one completed tool call.
+    async fn finish_tool_stream(
+        &mut self,
+        _session_id: Option<&SessionId>,
+        _turn_id: &TurnId,
+        _call_id: &str,
+    ) -> CoreResult<()> {
+        Ok(())
+    }
+
     /// Appends one provider-supplied thinking fragment to the TUI transcript.
     ///
     /// Thinking is displayed separately from answer output and never enters the generic
@@ -105,12 +140,26 @@ pub(crate) trait Surface: Send {
         Ok(())
     }
 
+    /// Discards a transcript after its session has been successfully deleted.
+    async fn forget_session(&mut self, _session_id: &SessionId) -> CoreResult<()> {
+        Ok(())
+    }
+
     /// Terminates an open streaming line.
     async fn finish_stream(&mut self) -> CoreResult<()>;
 
     /// Terminates an open streaming line for a specific session.
     async fn finish_session_stream(&mut self, _session_id: Option<&SessionId>) -> CoreResult<()> {
         self.finish_stream().await
+    }
+
+    /// Closes the thinking and answer blocks belonging to one completed provider call.
+    async fn finish_turn_stream(
+        &mut self,
+        _session_id: Option<&SessionId>,
+        _turn_id: &TurnId,
+    ) -> CoreResult<()> {
+        Ok(())
     }
     /// Finishes a completed turn block in the session transcript, when the surface uses blocks.
     async fn finish_session_block(&mut self, _session_id: Option<&SessionId>) -> CoreResult<()> {

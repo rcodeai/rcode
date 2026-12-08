@@ -215,13 +215,11 @@ fn configured_history_path(
     scope: &Scope,
     resolution: &ConfigResolutionContext,
 ) -> CoreResult<Option<PathBuf>> {
-    match read_section(scope.config().raw_section(CONFIG_NAMESPACE), resolution) {
-        Ok(Some(config)) => Ok(config.history_file),
-        Ok(None) => Ok(None),
-        Err(_) => Err(CoreError::Config(
+    read_section(scope.config().raw_section(CONFIG_NAMESPACE), resolution)
+        .map(|config| config.history_file)
+        .map_err(|_| CoreError::Config(
             "invalid 'frontend_cli' checkpoint configuration".to_string(),
-        )),
-    }
+        ))
 }
 
 fn read_file_fingerprint(path: &Path) -> CoreResult<Option<FileFingerprint>> {

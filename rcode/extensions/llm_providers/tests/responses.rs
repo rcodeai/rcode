@@ -1,4 +1,6 @@
 //! Real-protocol OpenAI and DeepSeek Responses adapter tests against an ephemeral loopback server.
+//!
+//! Spec: LLM-API-03, LLM-ACC-02
 
 #![cfg(any(feature = "openai", feature = "openai-compat"))]
 
@@ -723,6 +725,357 @@ async fn openai_sse_completed_terminal_reasoning_summary_sets_thinking_without_d
         response.extra["thinking"],
         json!("Top-level stream summary.")
     );
+}
+
+#[tokio::test]
+async fn openai_complete_excludes_only_exact_terminal_reasoning_summary_modes() {
+    let cases = [
+        ("auto", None),
+        ("concise", None),
+        ("detailed", None),
+        ("AUTO", Some("AUTO")),
+        ("Detailed", Some("Detailed")),
+        (" detailed", Some(" detailed")),
+        ("auto ", Some("auto ")),
+    ];
+    let output = vec![json!({
+        "id": "msg_summary_table",
+        "type": "message",
+        "status": "completed",
+        "role": "assistant",
+        "content": [{"type": "output_text", "text": "Table answer."}],
+    })];
+    let replies = cases
+        .iter()
+        .enumerate()
+        .map(|(index, (summary, _))| {
+            Reply::json(terminal_with_reasoning_summary(
+                &format!("resp_summary_case_{index}"),
+                "gpt-test",
+                output.clone(),
+                summary,
+            ))
+        })
+        .collect();
+    let server = MockServer::start(replies).await;
+    let provider_id = "openai-summary-modes";
+    let provider = provider(&server, provider_id, ResponsesDialect::Openai);
+    let scope = Scope::new_root(ConfigDocument::new());
+    for (summary, expected) in cases {
+        let response = provider
+            .complete(
+                &scope,
+                &request(
+                    provider_id,
+                    vec![DialogMessage::user("Answer briefly", 1)],
+                    tools(),
+                ),
+            )
+            .await
+            .expect("complete OpenAI Responses request for a summary-mode terminal");
+        assert_eq!(response.message.content, "Table answer.");
+        assert_eq!(response.finish_reason, FinishReason::Stop);
+        match expected {
+            Some(expected) => assert_eq!(
+                response.extra["thinking"],
+                json!(expected),
+                "summary '{summary}' must relay unchanged"
+            ),
+            None => assert!(
+                !response.extra.contains_key("thinking"),
+                "summary mode '{summary}' must not relay as readable thinking"
+            ),
+        }
+    }
+    assert_eq!(server.request_count(), cases.len());
+}
+
+#[tokio::test]
+async fn openai_complete_prefers_output_item_summary_text_over_terminal_fallback() {
+    let modes = ["auto", "concise", "detailed"];
+    let replies = modes
+        .iter()
+        .enumerate()
+        .map(|(index, mode)| {
+            let output = vec![
+                json!({
+                    "id": "rs_summary_literal",
+                    "type": "reasoning",
+                    "status": "completed",
+                    "summary": [{"type": "summary_text", "text": mode}],
+                }),
+                json!({
+                    "id": "msg_summary_literal",
+                    "type": "message",
+                    "status": "completed",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "Literal answer."}],
+                }),
+            ];
+            Reply::json(terminal_with_reasoning_summary(
+                &format!("resp_summary_literal_{index}"),
+                "gpt-test",
+                output,
+                "Top-level fallback must lose.",
+            ))
+        })
+        .collect();
+    let server = MockServer::start(replies).await;
+    let provider_id = "openai-summary-literal";
+    let provider = provider(&server, provider_id, ResponsesDialect::Openai);
+    let scope = Scope::new_root(ConfigDocument::new());
+    for mode in modes {
+        let response = provider
+            .complete(
+                &scope,
+                &request(
+                    provider_id,
+                    vec![DialogMessage::user("Answer literally", 1)],
+                    tools(),
+                ),
+            )
+            .await
+            .expect("complete OpenAI Responses request with an output-item summary");
+        assert_eq!(response.message.content, "Literal answer.");
+        assert_eq!(
+            response.extra["thinking"],
+            json!(mode),
+            "explicit output-item summary text '{mode}' must relay unchanged"
+        );
+    }
+    assert_eq!(server.request_count(), modes.len());
+}
+
+#[tokio::test]
+async fn openai_sse_excludes_terminal_reasoning_summary_modes() {
+    let output = vec![json!({
+        "id": "msg_stream_mode",
+        "type": "message",
+        "status": "completed",
+        "role": "assistant",
+        "content": [{"type": "output_text", "text": "Mode stream answer."}],
+    })];
+    for (index, mode) in ["auto", "concise", "detailed"].into_iter().enumerate() {
+        let frames = vec![
+            frame(
+                "response.created",
+                json!({"response": {
+                    "id": format!("resp_summary_mode_stream_{index}"),
+                    "model": "gpt-test",
+                    "status": "in_progress",
+                    "output": [],
+                }}),
+            ),
+            frame(
+                "response.output_item.added",
+                json!({
+                    "output_index": 0,
+                    "item": {
+                        "id": "msg_stream_mode",
+                        "type": "message",
+                        "status": "in_progress",
+                        "role": "assistant",
+                        "content": [],
+                    },
+                }),
+            ),
+            frame(
+                "response.output_text.delta",
+                json!({
+                    "item_id": "msg_stream_mode",
+                    "output_index": 0,
+                    "content_index": 0,
+                    "delta": "Mode stream answer.",
+                }),
+            ),
+            frame(
+                "response.output_text.done",
+                json!({
+                    "item_id": "msg_stream_mode",
+                    "output_index": 0,
+                    "content_index": 0,
+                    "text": "Mode stream answer.",
+                }),
+            ),
+            frame(
+                "response.output_item.done",
+                json!({"output_index": 0, "item": output[0].clone()}),
+            ),
+            frame(
+                "response.completed",
+                json!({"response": terminal_with_reasoning_summary(
+                    &format!("resp_summary_mode_stream_{index}"),
+                    "gpt-test",
+                    output.clone(),
+                    mode,
+                )}),
+            ),
+        ];
+        let server = MockServer::start(vec![Reply::sse(frames)]).await;
+        let provider_id = format!("openai-summary-mode-stream-{index}");
+        let provider = provider(&server, &provider_id, ResponsesDialect::Openai);
+        let scope = Scope::new_root(ConfigDocument::new());
+        let mut stream = provider
+            .stream(
+                &scope,
+                &request(
+                    &provider_id,
+                    vec![DialogMessage::user("Answer briefly", 1)],
+                    tools(),
+                ),
+            )
+            .await
+            .expect("start OpenAI Responses stream for a summary-mode terminal");
+        let mut events = Vec::new();
+        while let Some(event) = stream.next().await {
+            events.push(event.expect("OpenAI summary-mode stream event"));
+        }
+        assert_eq!(events.len(), 2);
+        assert_eq!(
+            events[0],
+            LlmStreamEvent::TextDelta("Mode stream answer.".to_string())
+        );
+        let LlmStreamEvent::Completed(response) = &events[1] else {
+            panic!("expected OpenAI Responses terminal, got {:?}", events[1]);
+        };
+        assert!(
+            !response.extra.contains_key("thinking"),
+            "summary mode '{mode}' must not relay as readable thinking"
+        );
+    }
+}
+
+#[tokio::test]
+async fn openai_sse_preserves_literal_detailed_summary_deltas() {
+    let reasoning_item = json!({
+        "id": "rs_summary_delta",
+        "type": "reasoning",
+        "status": "completed",
+        "summary": [{"type": "summary_text", "text": "detailed"}],
+    });
+    let message_item = json!({
+        "id": "msg_summary_delta",
+        "type": "message",
+        "status": "completed",
+        "role": "assistant",
+        "content": [{"type": "output_text", "text": "Literal answer."}],
+    });
+    let frames = vec![
+        frame(
+            "response.created",
+            json!({"response": {
+                "id": "resp_summary_delta",
+                "model": "gpt-test",
+                "status": "in_progress",
+                "output": [],
+            }}),
+        ),
+        frame(
+            "response.output_item.added",
+            json!({
+                "output_index": 0,
+                "item": {
+                    "id": "rs_summary_delta",
+                    "type": "reasoning",
+                    "status": "in_progress",
+                    "summary": [],
+                },
+            }),
+        ),
+        frame(
+            "response.reasoning_summary_text.delta",
+            json!({
+                "item_id": "rs_summary_delta",
+                "output_index": 0,
+                "summary_index": 0,
+                "delta": "detailed",
+            }),
+        ),
+        frame(
+            "response.reasoning_summary_text.done",
+            json!({
+                "item_id": "rs_summary_delta",
+                "output_index": 0,
+                "summary_index": 0,
+                "text": "detailed",
+            }),
+        ),
+        frame(
+            "response.output_item.done",
+            json!({"output_index": 0, "item": reasoning_item.clone()}),
+        ),
+        frame(
+            "response.output_item.added",
+            json!({
+                "output_index": 1,
+                "item": {
+                    "id": "msg_summary_delta",
+                    "type": "message",
+                    "status": "in_progress",
+                    "role": "assistant",
+                    "content": [],
+                },
+            }),
+        ),
+        frame(
+            "response.output_text.delta",
+            json!({
+                "item_id": "msg_summary_delta",
+                "output_index": 1,
+                "content_index": 0,
+                "delta": "Literal answer.",
+            }),
+        ),
+        frame(
+            "response.output_text.done",
+            json!({
+                "item_id": "msg_summary_delta",
+                "output_index": 1,
+                "content_index": 0,
+                "text": "Literal answer.",
+            }),
+        ),
+        frame(
+            "response.output_item.done",
+            json!({"output_index": 1, "item": message_item.clone()}),
+        ),
+        frame(
+            "response.completed",
+            json!({"response": terminal_with_reasoning_summary(
+                "resp_summary_delta",
+                "gpt-test",
+                vec![reasoning_item, message_item],
+                "concise",
+            )}),
+        ),
+    ];
+    let server = MockServer::start(vec![Reply::sse(frames)]).await;
+    let provider_id = "openai-summary-delta";
+    let provider = provider(&server, provider_id, ResponsesDialect::Openai);
+    let scope = Scope::new_root(ConfigDocument::new());
+    let mut stream = provider
+        .stream(
+            &scope,
+            &request(
+                provider_id,
+                vec![DialogMessage::user("Answer literally", 1)],
+                tools(),
+            ),
+        )
+        .await
+        .expect("start OpenAI Responses stream with literal summary deltas");
+    let mut events = Vec::new();
+    while let Some(event) = stream.next().await {
+        events.push(event.expect("OpenAI literal summary stream event"));
+    }
+    assert_eq!(events.len(), 3);
+    assert_eq!(events[0], LlmStreamEvent::ThinkingDelta("detailed".to_string()));
+    assert_eq!(events[1], LlmStreamEvent::TextDelta("Literal answer.".to_string()));
+    let LlmStreamEvent::Completed(response) = &events[2] else {
+        panic!("expected OpenAI Responses terminal, got {:?}", events[2]);
+    };
+    assert_eq!(response.message.content, "Literal answer.");
+    assert_eq!(response.extra["thinking"], json!("detailed"));
 }
 
 #[tokio::test]

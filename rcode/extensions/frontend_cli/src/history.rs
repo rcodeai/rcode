@@ -170,7 +170,7 @@ fn decode_entry(encoded: &str) -> Cow<'_, str> {
 }
 
 /// Creates a new uniquely named temporary file beside the destination (`CLI-API-04`).
-fn create_temporary(
+pub(crate) fn create_temporary(
     parent: &Path,
     file_name: &std::ffi::OsStr,
 ) -> io::Result<(std::path::PathBuf, std::fs::File)> {

@@ -23,11 +23,11 @@ use rcode_protocol::{
     StatusBarItemProvider, StatusBarRegistry, SubagentSpawner, TokenUsage, TurnCompletedEvent,
     TurnCompletionStatus, TurnId, TurnSubmittedEvent,
 };
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::{poll_fn, Future};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch, OwnedMutexGuard};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
@@ -337,6 +337,56 @@ impl SessionHandle {
     }
 }
 
+pub(crate) enum CloseDeleteOutcome {
+    Deleted { live_closed: bool },
+    Unknown,
+    InProgress,
+    Unavailable,
+    LookupFailed,
+    CloseFailed { live_closed: bool },
+    DeleteFailed { live_closed: bool },
+}
+
+struct SessionGate {
+    runtime: Arc<RuntimeCore>,
+    session_id: SessionId,
+    gate: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl Drop for SessionGate {
+    fn drop(&mut self) {
+        self.runtime
+            .release_attach_gate_if_idle(&self.session_id, &self.gate);
+    }
+}
+
+struct SessionGateGuard {
+    lock: Option<OwnedMutexGuard<()>>,
+    _gate: SessionGate,
+}
+
+impl Drop for SessionGateGuard {
+    fn drop(&mut self) {
+        drop(self.lock.take());
+    }
+}
+
+struct DeletionGuard {
+    runtime: Arc<RuntimeCore>,
+    session_id: SessionId,
+}
+
+impl Drop for DeletionGuard {
+    fn drop(&mut self) {
+        lock_or_recover(&self.runtime.deleting_sessions).remove(&self.session_id);
+        self.runtime.wake_deletion_waiters();
+    }
+}
+
+fn deleting_session_error() -> CoreError {
+    CoreError::Config("session deletion in progress".to_string())
+}
+
 
 /// Deterministic session root agent identity: `<session_id>.agent-0`.
 ///
@@ -488,8 +538,10 @@ pub(crate) struct RuntimeCore {
     pub(crate) agent_mailboxes: Mutex<HashMap<(SessionId, AgentId), Weak<AgentMailbox>>>,
     /// Serializes session creation so the concurrency limit cannot be raced.
     creation: tokio::sync::Mutex<()>,
-    /// Per-session attach gates so concurrent attaches build exactly one live handle.
+    /// Per-session gates serialize attachment, creation, and close/delete operations.
     attach_gates: Mutex<HashMap<SessionId, Arc<tokio::sync::Mutex<()>>>>,
+    deleting_sessions: Mutex<HashSet<SessionId>>,
+    deletion_wakeup: watch::Sender<u64>,
     /// Graceful checkpoint ingress/admission fence (`AGT-API-08`).
     pub(crate) admission: Arc<RuntimeAdmission>,
     /// Wakes drain waiters whenever a session worker queue/running state changes.
@@ -532,6 +584,7 @@ impl RuntimeCore {
         let (drain_requests, drain_receiver) = mpsc::unbounded_channel();
         let (producer_wakeup, _) = watch::channel(0u64);
         let (run_alive, _) = watch::channel(false);
+        let (deletion_wakeup, _) = watch::channel(0u64);
         let runtime = Arc::new(Self {
             root,
             fallback_store: Arc::new(InMemorySessionStore::new()),
@@ -539,6 +592,8 @@ impl RuntimeCore {
             agent_mailboxes: Mutex::new(HashMap::new()),
             creation: tokio::sync::Mutex::new(()),
             attach_gates: Mutex::new(HashMap::new()),
+            deleting_sessions: Mutex::new(HashSet::new()),
+            deletion_wakeup,
             admission: RuntimeAdmission::new(),
             producer_wakeup,
             drain_requests,
@@ -576,7 +631,8 @@ impl RuntimeCore {
         scope.register_service::<dyn SessionController>(controller)?;
         let spawner: Arc<RuntimeCore> = Arc::clone(&this);
         let spawner: Arc<dyn SubagentSpawner> = spawner;
-        scope.register_service::<dyn SubagentSpawner>(spawner)
+        scope.register_service::<dyn SubagentSpawner>(spawner)?;
+        scope.register_service::<RuntimeCore>(this)
     }
 
     /// Publishes a typed event under the caller's scope, returning its event id.
@@ -654,6 +710,175 @@ impl RuntimeCore {
                 let fallback: Arc<dyn SessionStore> = self.fallback_store.clone();
                 fallback
             }
+        }
+    }
+
+    fn session_gate(&self, session_id: &SessionId) -> SessionGate {
+        let gate = {
+            let mut gates = lock_or_recover(&self.attach_gates);
+            Arc::clone(
+                gates
+                    .entry(session_id.clone())
+                    .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+            )
+        };
+        SessionGate {
+            runtime: self.this(),
+            session_id: session_id.clone(),
+            gate,
+        }
+    }
+
+    async fn lock_session(&self, session_id: &SessionId) -> SessionGateGuard {
+        let gate = self.session_gate(session_id);
+        let lock = Arc::clone(&gate.gate).lock_owned().await;
+        SessionGateGuard {
+            lock: Some(lock),
+            _gate: gate,
+        }
+    }
+
+    async fn lock_available_session(&self, session_id: &SessionId) -> CoreResult<SessionGateGuard> {
+        let gate = self.session_gate(session_id);
+        let mut wakeup = self.deletion_wakeup.subscribe();
+        loop {
+            if self.session_is_deleting(session_id) {
+                return Err(deleting_session_error());
+            }
+            tokio::select! {
+                biased;
+                changed = wakeup.changed() => {
+                    changed.map_err(|_| CoreError::Cancelled)?;
+                }
+                lock = Arc::clone(&gate.gate).lock_owned() => {
+                    if self.session_is_deleting(session_id) {
+                        drop(lock);
+                        return Err(deleting_session_error());
+                    }
+                    return Ok(SessionGateGuard {
+                        lock: Some(lock),
+                        _gate: gate,
+                    });
+                }
+            }
+        }
+    }
+
+    fn session_is_deleting(&self, session_id: &SessionId) -> bool {
+        lock_or_recover(&self.deleting_sessions).contains(session_id)
+    }
+
+    fn wake_deletion_waiters(&self) {
+        self.deletion_wakeup
+            .send_modify(|version| *version = version.wrapping_add(1));
+    }
+
+    fn begin_deletion(&self, session_id: &SessionId) -> Option<DeletionGuard> {
+        if !lock_or_recover(&self.deleting_sessions).insert(session_id.clone()) {
+            return None;
+        }
+        self.wake_deletion_waiters();
+        Some(DeletionGuard {
+            runtime: self.this(),
+            session_id: session_id.clone(),
+        })
+    }
+
+    fn begin_close_session(&self, session_id: &SessionId) -> CoreResult<Arc<SessionHandle>> {
+        let handle = lock_or_recover(&self.sessions)
+            .remove(session_id)
+            .ok_or_else(|| CoreError::Config(format!("unknown session: {}", session_id.0)))?;
+        handle.scope.cancel();
+        lock_or_recover(&self.agent_mailboxes).retain(|(id, _), _| id != session_id);
+        Ok(handle)
+    }
+
+    async fn publish_session_closed(&self, handle: &SessionHandle, reason: String) {
+        self.publish_logged(
+            &handle.scope,
+            &topics::SESSION_CLOSED,
+            SessionClosedEvent {
+                session_id: handle.session_id.clone(),
+                reason,
+            },
+        )
+        .await;
+    }
+
+    async fn settle_closed_session(&self, handle: &SessionHandle) -> CoreResult<()> {
+        let worker = lock_or_recover(&handle.worker).take();
+        let worker_result = match worker {
+            Some(worker) => worker.await,
+            None => Ok(()),
+        };
+        let mut wakeup = handle.quota.subscribe();
+        while handle.quota.active() != 0 {
+            wakeup.changed().await.map_err(|_| CoreError::Cancelled)?;
+        }
+        worker_result.map_err(|_| CoreError::External {
+            extension: SOURCE.to_string(),
+            message: "session worker failed to settle".to_string(),
+        })
+    }
+
+    pub(crate) async fn close_and_delete(&self, session_id: &SessionId) -> CloseDeleteOutcome {
+        let admission = match self.admit_lifecycle() {
+            Ok(admission) => admission,
+            Err(_) => return CloseDeleteOutcome::Unavailable,
+        };
+        // Unknown targets must not interfere with another operation on the same ID.
+        let live = lock_or_recover(&self.sessions).contains_key(session_id);
+        if !live {
+            match self.resolve_store().list_sessions().await {
+                Ok(sessions) if sessions.iter().any(|meta| &meta.session_id == session_id) => {}
+                Ok(_) => return CloseDeleteOutcome::Unknown,
+                Err(_) => return CloseDeleteOutcome::LookupFailed,
+            }
+        }
+        let Some(deletion) = self.begin_deletion(session_id) else {
+            return CloseDeleteOutcome::InProgress;
+        };
+        let runtime = self.this();
+        let session_id = session_id.clone();
+        match tokio::spawn(async move {
+            let _admission = admission;
+            let _deletion = deletion;
+            runtime.close_and_delete_inner(&session_id).await
+        })
+        .await
+        {
+            Ok(outcome) => outcome,
+            Err(_) => CloseDeleteOutcome::Unavailable,
+        }
+    }
+
+    async fn close_and_delete_inner(&self, session_id: &SessionId) -> CloseDeleteOutcome {
+        let _gate = self.lock_session(session_id).await;
+        let store = self.resolve_store();
+        let live = lock_or_recover(&self.sessions).contains_key(session_id);
+        if !live {
+            match store.list_sessions().await {
+                Ok(sessions) if sessions.iter().any(|meta| &meta.session_id == session_id) => {}
+                Ok(_) => return CloseDeleteOutcome::Unknown,
+                Err(_) => return CloseDeleteOutcome::LookupFailed,
+            }
+        }
+
+        if live {
+            let handle = match self.begin_close_session(session_id) {
+                Ok(handle) => handle,
+                Err(_) => return CloseDeleteOutcome::CloseFailed { live_closed: false },
+            };
+            self.publish_session_closed(&handle, "closed via command".to_string())
+                .await;
+            if self.settle_closed_session(&handle).await.is_err() {
+                return CloseDeleteOutcome::CloseFailed { live_closed: true };
+            }
+        }
+
+        match store.delete_session(session_id).await {
+            Ok(()) => CloseDeleteOutcome::Deleted { live_closed: live },
+            Err(_) => CloseDeleteOutcome::DeleteFailed { live_closed: live },
         }
     }
 
@@ -1036,12 +1261,16 @@ impl RuntimeCore {
         tags: Vec<String>,
         metadata: BTreeMap<String, String>,
     ) -> CoreResult<(Arc<SessionHandle>, u64)> {
-        let _creating = self.creation.lock().await;
-        let config = read_config(&self.root)?;
         // A caller-supplied ID is preserved verbatim; a minted one is a random UUIDv4 so
         // cooperating processes sharing one session namespace cannot collide (`PROTO-API-01`).
         let session_id = requested_id
             .unwrap_or_else(|| SessionId::new(format!("session-{}", Uuid::new_v4())));
+        let _gate = self.lock_available_session(&session_id).await?;
+        let _creating = self.creation.lock().await;
+        if self.session_is_deleting(&session_id) {
+            return Err(deleting_session_error());
+        }
+        let config = read_config(&self.root)?;
         {
             let sessions = lock_or_recover(&self.sessions);
             if sessions.contains_key(&session_id) {
@@ -1072,12 +1301,14 @@ impl RuntimeCore {
         let store = self.resolve_store();
         store.create_session(meta.clone()).await?;
         let (handle, queue_rx) = self.build_live_handle(meta.clone(), store, &config);
-        self.spawn_worker(&handle, queue_rx);
         {
+            let deleting = lock_or_recover(&self.deleting_sessions);
+            if deleting.contains(&session_id) {
+                return Err(deleting_session_error());
+            }
             let mut sessions = lock_or_recover(&self.sessions);
+            self.spawn_worker(&handle, queue_rx);
             sessions.insert(session_id.clone(), Arc::clone(&handle));
-            // Register only after winning the live set, while it is still locked, so a
-            // concurrent attach loser never clobbers or removes this root mailbox.
             self.register_agent_mailbox(&session_id, &handle.agent_id, &handle.root_mailbox);
         }
 
@@ -1106,66 +1337,38 @@ impl RuntimeCore {
     /// Admits an already-stored session without re-creating it or publishing `session.created`
     /// (`AGT-API-03`, `AGT-ACC-08`).
     async fn attach_session_inner(&self, session_id: &SessionId) -> CoreResult<SessionMeta> {
-        let gate = {
-            let mut gates = lock_or_recover(&self.attach_gates);
-            Arc::clone(
-                gates
-                    .entry(session_id.clone())
-                    .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
-            )
-        };
-        let _attaching = gate.lock().await;
+        let _gate = self.lock_available_session(session_id).await?;
 
         // Idempotent fast path: an already-live session needs no store read.
         let existing = lock_or_recover(&self.sessions).get(session_id).cloned();
         if let Some(handle) = existing {
-            let meta = handle.meta();
-            self.release_attach_gate_if_idle(session_id, &gate);
-            return Ok(meta);
+            return Ok(handle.meta());
         }
 
-        let config = match read_config(&self.root) {
-            Ok(config) => config,
-            Err(error) => {
-                self.release_attach_gate_if_idle(session_id, &gate);
-                return Err(error);
-            }
-        };
+        let config = read_config(&self.root)?;
         let store = self.resolve_store();
         // Standalone leased metadata read (`PROTO-API-06`); attach holds no lease across
         // handle construction and never overwrites stored metadata or history.
-        let meta = match store.load_session(session_id).await {
-            Ok(meta) => meta,
-            Err(error) => {
-                self.release_attach_gate_if_idle(session_id, &gate);
-                return Err(error);
-            }
-        };
+        let meta = store.load_session(session_id).await?;
         let (handle, queue_rx) = self.build_live_handle(meta.clone(), store, &config);
-        self.spawn_worker(&handle, queue_rx);
 
         {
+            let deleting = lock_or_recover(&self.deleting_sessions);
+            if deleting.contains(session_id) {
+                return Err(deleting_session_error());
+            }
             let mut sessions = lock_or_recover(&self.sessions);
             if let Some(existing) = sessions.get(session_id) {
-                // A concurrent create won the registration race; keep its handle and its
-                // mailbox registration untouched.
-                let existing_meta = existing.meta();
-                drop(sessions);
-                handle.scope.cancel();
-                self.release_attach_gate_if_idle(session_id, &gate);
-                return Ok(existing_meta);
+                return Ok(existing.meta());
             }
+            self.spawn_worker(&handle, queue_rx);
             sessions.insert(session_id.clone(), Arc::clone(&handle));
             self.register_agent_mailbox(session_id, &handle.agent_id, &handle.root_mailbox);
         }
-
-        // The live handle is registered; later attaches can observe it without another read.
-        self.release_attach_gate_if_idle(session_id, &gate);
         Ok(meta)
     }
 
-    /// Drops the per-session gate once no attach waiter retains it. Any later attach either
-    /// observes the now-live handle or creates a fresh gate; both paths are safe.
+    /// Drops a per-session gate once no operation or waiter retains it.
     fn release_attach_gate_if_idle(
         &self,
         session_id: &SessionId,
@@ -1289,7 +1492,6 @@ impl RuntimeCore {
             .await;
         }
         lock_or_recover(&self.agent_mailboxes).clear();
-        lock_or_recover(&self.attach_gates).clear();
         for handle in sessions {
             let worker = lock_or_recover(&handle.worker).take();
             if let Some(worker) = worker {
@@ -1373,23 +1575,24 @@ impl SessionController for RuntimeCore {
     }
 
     async fn close_session(&self, session_id: &SessionId, reason: String) -> CoreResult<()> {
-        let _admission = self.admit_lifecycle()?;
-        let handle = lock_or_recover(&self.sessions)
-            .remove(session_id)
-            .ok_or_else(|| CoreError::Config(format!("unknown session: {}", session_id.0)))?;
-        // Cancelling the session scope cancels every child agent/subagent/turn token.
-        handle.scope.cancel();
-        lock_or_recover(&self.agent_mailboxes).retain(|(id, _), _| id != session_id);
-        self.publish_logged(
-            &handle.scope,
-            &topics::SESSION_CLOSED,
-            SessionClosedEvent {
-                session_id: session_id.clone(),
-                reason,
-            },
-        )
-        .await;
-        Ok(())
+        let admission = self.admit_lifecycle()?;
+        let gate = self.lock_available_session(session_id).await?;
+        let handle = self.begin_close_session(session_id)?;
+        let runtime = self.this();
+        let (published, received) = oneshot::channel();
+        tokio::spawn(async move {
+            let _admission = admission;
+            let _gate = gate;
+            runtime.publish_session_closed(&handle, reason).await;
+            let _ = published.send(());
+            if let Err(error) = runtime.settle_closed_session(&handle).await {
+                tracing::warn!(%error, "failed to settle closed session");
+            }
+        });
+        received.await.map_err(|_| CoreError::External {
+            extension: SOURCE.to_string(),
+            message: "session close failed".to_string(),
+        })
     }
 
     async fn cancel_turn(

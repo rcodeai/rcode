@@ -3,12 +3,18 @@
 //!
 //! Spec: CLI-API-03, CLI-API-04, CLI-ACC-01..03, CLI-ACC-05..12
 
-use crate::bus::{BusEvent, EventStreams};
+use crate::bus::{session_generation_fence, BusEvent, EventStreams, SequencedBusEvent};
 use crate::checkpoint::DrainControl;
 use crate::commands::{parse, Command, HELP_TEXT};
-use crate::config::{read_section, CliConfig, CONFIG_NAMESPACE};
+#[cfg(all(test, feature = "tui"))]
+use crate::config::CliConfig;
+use crate::config::{read_section, CONFIG_NAMESPACE};
 use crate::history::History;
+#[cfg(feature = "tui")]
+use crate::local_state::LocalState;
 use crate::state::{lock, new_turn_id, session_label, CliState};
+#[cfg(feature = "tui")]
+use crate::status::project_tui_status;
 use crate::surface::{InputEvent, OutputKind, Surface, UiView};
 use crate::FRONTEND_SOURCE;
 use rcode_core::{
@@ -25,7 +31,9 @@ use rcode_protocol::{
     FrontendOutputDisplayEvent, FrontendOutputHookPayload, ModelSpec, SessionController, SessionId,
     SessionStore, TurnCompletionStatus, TurnId, TurnSubmittedEvent,
 };
-use std::collections::{BTreeMap, HashSet};
+#[cfg(test)]
+use rcode_protocol::SessionMeta;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
@@ -40,9 +48,17 @@ const THINKING_USAGE: &str = "usage: /thinking [on|off]";
 /// calls (the tool loop), which are separated at completion boundaries; subagents run under
 /// their own agent and turn IDs.
 type AnswerKey = (SessionId, AgentId, TurnId);
+type ToolOutputKey = (SessionId, TurnId, String);
 
 fn answer_key(session_id: &SessionId, agent_id: &AgentId, turn_id: &TurnId) -> AnswerKey {
     (session_id.clone(), agent_id.clone(), turn_id.clone())
+}
+
+#[derive(Clone)]
+struct ToolStreamGeneration {
+    event_id: u64,
+    stream_id: String,
+    completed: bool,
 }
 
 enum LineOutcome {
@@ -54,7 +70,7 @@ enum Step {
     Cancelled,
     IngressClosed,
     ConfigChanged(bool),
-    Event(CoreResult<Option<BusEvent>>),
+    Event(CoreResult<Option<SequencedBusEvent>>),
     Input(CoreResult<Option<InputEvent>>),
 }
 
@@ -81,12 +97,27 @@ pub(crate) struct Ui {
     open_streams: HashSet<Option<SessionId>>,
     stored_only_sessions: HashSet<SessionId>,
     seeded_history: HashSet<SessionId>,
+    /// Close events already accounted for by a completed shared command.
+    ignored_close_events: HashSet<SessionId>,
+    /// Deleted IDs reject queued output until a later event generation or fresh discovery.
+    deleted_sessions: HashMap<SessionId, u64>,
+    session_event_floor: HashMap<SessionId, u64>,
+    tool_streams: HashMap<ToolOutputKey, ToolStreamGeneration>,
+    #[cfg(feature = "tui")]
+    local_state_dir: Option<PathBuf>,
+    #[cfg(feature = "tui")]
+    local_state: Option<LocalState>,
+    #[cfg(feature = "tui")]
+    observed_focus: Option<SessionId>,
     /// Calls whose answer text was already rendered as stream chunks; cleared when that call's
     /// completion is handled so only the same call is deduplicated.
     streamed_answers: HashSet<AnswerKey>,
     /// Turns whose latest completed model response text was rendered; drives the turn-level
     /// `final_content` fallback only when no final response text reached the transcript.
     rendered_answers: HashSet<AnswerKey>,
+    /// Display destinations changed by output hooks, so each projected block can be closed.
+    turn_redirects: HashMap<(SessionId, TurnId), HashSet<Option<SessionId>>>,
+    tool_redirects: HashMap<ToolOutputKey, HashSet<Option<SessionId>>>,
     /// Temporary TUI-local `/thinking` choice; `None` follows the effective configuration.
     #[cfg(feature = "tui")]
     thinking_override: Option<bool>,
@@ -125,8 +156,20 @@ impl Ui {
             open_streams: HashSet::new(),
             stored_only_sessions: HashSet::new(),
             seeded_history: HashSet::new(),
+            ignored_close_events: HashSet::new(),
+            deleted_sessions: HashMap::new(),
+            #[cfg(feature = "tui")]
+            local_state_dir: None,
+            #[cfg(feature = "tui")]
+            local_state: None,
+            #[cfg(feature = "tui")]
+            observed_focus: None,
             streamed_answers: HashSet::new(),
             rendered_answers: HashSet::new(),
+            turn_redirects: HashMap::new(),
+            tool_redirects: HashMap::new(),
+            session_event_floor: HashMap::new(),
+            tool_streams: HashMap::new(),
             #[cfg(feature = "tui")]
             thinking_override: None,
             interrupt_count: 0,
@@ -138,7 +181,21 @@ impl Ui {
     pub(crate) async fn run(mut self) -> CoreResult<()> {
         self.apply_config()?;
         self.initialize_history().await?;
+        #[cfg(feature = "tui")]
+        let saved_focus = self.configure_local_state().await?;
+        self.sync()?;
         self.seed_sessions().await;
+        #[cfg(feature = "tui")]
+        {
+            if let Some(session_id) = saved_focus {
+                if self.is_known_session(&session_id)
+                    && self.try_focus_session_target(&session_id).await.is_err()
+                {
+                    self.notice("frontend local focus could not be restored").await?;
+                }
+            }
+            self.record_focus_change().await?;
+        }
         self.sync()?;
         self.show_prompt().await?;
         let mut ingress_open = !self.control.is_latched();
@@ -166,12 +223,39 @@ impl Ui {
                 Step::ConfigChanged(true) => {
                     self.apply_config()?;
                     self.apply_history_change().await?;
+                    #[cfg(feature = "tui")]
+                    self.configure_local_state().await?;
                     self.sync()?;
                 }
                 Step::ConfigChanged(false) => self.config_watch_open = false,
                 Step::Event(result) => {
-                    let Some(event) = result? else { break };
-                    let wrote = self.handle_event(event).await?;
+                    let Some(sequenced) = result? else { break };
+                    #[cfg(feature = "tui")]
+                    let event = &sequenced.event;
+                    #[cfg(feature = "tui")]
+                    let focus_may_change = matches!(
+                        event,
+                        BusEvent::SessionCreated(_)
+                            | BusEvent::SessionClosed(_)
+                            | BusEvent::SessionMetadataUpdated(_)
+                    );
+                    #[cfg(feature = "tui")]
+                    let config_may_change = matches!(
+                        event,
+                        BusEvent::ConfigReloaded(_) | BusEvent::ConfigReloadFailed(_)
+                    );
+                    let wrote = self
+                        .handle_sequenced_event(sequenced.id, sequenced.event)
+                        .await?;
+                    #[cfg(feature = "tui")]
+                    {
+                        if config_may_change {
+                            self.configure_local_state().await?;
+                        }
+                        if focus_may_change {
+                            self.record_focus_change().await?;
+                        }
+                    }
                     if wrote && !self.focused_stream_open() && self.focused_is_idle() {
                         self.show_prompt().await?;
                     }
@@ -200,6 +284,15 @@ impl Ui {
         }
     }
 
+    async fn accept_discovered_session(&mut self, session_id: &SessionId) -> CoreResult<()> {
+        if self.deleted_sessions.contains_key(session_id) {
+            let fence = session_generation_fence(&self.scope).await?;
+            self.deleted_sessions.remove(session_id);
+            self.session_event_floor.insert(session_id.clone(), fence);
+        }
+        Ok(())
+    }
+
     async fn refresh_sessions(
         &mut self,
         include_stored: bool,
@@ -214,9 +307,10 @@ impl Ui {
         if let Some(controller) = self.scope.service::<dyn SessionController>() {
             match controller.list_active_sessions().await {
                 Ok(sessions) => {
-                    let mut state = lock(&self.state);
                     for meta in sessions {
                         let session_id = meta.session_id.clone();
+                        self.accept_discovered_session(&session_id).await?;
+                        let mut state = lock(&self.state);
                         state.upsert_session_with_focus(meta, auto_focus_active);
                         self.stored_only_sessions.remove(&session_id);
                     }
@@ -231,14 +325,11 @@ impl Ui {
             if let Some(store) = self.scope.service::<dyn SessionStore>() {
                 match store.list_sessions().await {
                     Ok(sessions) => {
-                        let mut state = lock(&self.state);
                         for meta in sessions {
                             let session_id = meta.session_id.clone();
-                            if !state
-                                .sessions
-                                .iter()
-                                .any(|known| known.session_id == session_id)
-                            {
+                            self.accept_discovered_session(&session_id).await?;
+                            let mut state = lock(&self.state);
+                            if !state.sessions.iter().any(|known| known.session_id == session_id) {
                                 state.upsert_session_with_focus(meta, false);
                                 self.stored_only_sessions.insert(session_id);
                             }
@@ -283,6 +374,67 @@ impl Ui {
         self.surface.focus_session(Some(session_id)).await
     }
 
+    /// Opens the effective TUI state directory without changing the current focus.
+    #[cfg(feature = "tui")]
+    async fn configure_local_state(&mut self) -> CoreResult<Option<SessionId>> {
+        if !self.surface.supports_status_bar() {
+            return Ok(None);
+        }
+        let directory = {
+            let state = lock(&self.state);
+            if self.local_state_dir.as_deref() == Some(state.config.local_state_dir.as_path()) {
+                return Ok(None);
+            }
+            state.config.local_state_dir.clone()
+        };
+        let loaded = LocalState::load(&directory);
+        self.local_state_dir = Some(directory);
+        match loaded {
+            Ok(state) => {
+                let saved_focus = state.saved_focus().cloned();
+                self.local_state = Some(state);
+                Ok(saved_focus)
+            }
+            Err(_) => {
+                self.local_state = None;
+                self.notice("frontend local state could not be read").await?;
+                Ok(None)
+            }
+        }
+    }
+
+    /// Writes only an actual focus change, never a directory-switch migration.
+    #[cfg(feature = "tui")]
+    async fn record_focus_change(&mut self) -> CoreResult<()> {
+        let Some(directory) = self.local_state_dir.as_ref() else {
+            return Ok(());
+        };
+        let focused = {
+            let state = lock(&self.state);
+            if self.observed_focus.as_ref() == state.focused.as_ref() {
+                return Ok(());
+            }
+            state.focused.clone()
+        };
+        self.observed_focus = focused;
+        let focused = self.observed_focus.as_ref();
+        let saved = match self.local_state.as_mut() {
+            Some(state) => state.save(focused),
+            None => match LocalState::load(directory) {
+                Ok(mut state) => {
+                    let saved = state.save(focused);
+                    self.local_state = Some(state);
+                    saved
+                }
+                Err(error) => Err(error),
+            },
+        };
+        if saved.is_err() {
+            self.notice("frontend local state could not be saved").await?;
+        }
+        Ok(())
+    }
+
     /// Applies the latest committed `"frontend_cli"` snapshot without restarting (`CLI-ACC-03`).
     fn apply_config(&mut self) -> CoreResult<()> {
         let snapshot = self.scope.config();
@@ -292,8 +444,7 @@ impl Ui {
             snapshot.raw_section(CONFIG_NAMESPACE),
             &self.resolution,
         ) {
-            Ok(Some(config)) => config,
-            Ok(None) => CliConfig::default(),
+            Ok(config) => config,
             Err(error) => {
                 tracing::warn!(
                     %error,
@@ -487,7 +638,7 @@ impl Ui {
 
     fn sync(&mut self) -> CoreResult<()> {
         #[cfg(feature = "tui")]
-        let status_items = if self.surface.supports_status_bar() {
+        let mut status_items = if self.surface.supports_status_bar() {
             let focused = {
                 let state = lock(&self.state);
                 state.focused.clone()
@@ -502,6 +653,8 @@ impl Ui {
         };
 
         let state = lock(&self.state);
+        #[cfg(feature = "tui")]
+        project_tui_status(&mut status_items, &state);
         let view = UiView {
             config: &state.config,
             command_specs: &self.command_specs,
@@ -603,6 +756,126 @@ impl Ui {
     fn forget_session_answers(&mut self, session_id: &SessionId) {
         self.streamed_answers.retain(|key| &key.0 != session_id);
         self.rendered_answers.retain(|key| &key.0 != session_id);
+        self.turn_redirects.retain(|(origin, _), destinations| {
+            destinations.retain(|destination| destination.as_ref() != Some(session_id));
+            origin != session_id && !destinations.is_empty()
+        });
+        self.tool_redirects.retain(|(origin, _, _), destinations| {
+            destinations.retain(|destination| destination.as_ref() != Some(session_id));
+            origin != session_id && !destinations.is_empty()
+        });
+        self.tool_streams.retain(|(origin, _, _), _| origin != session_id);
+    }
+
+    async fn finish_turn_output(&mut self, session_id: &SessionId, turn_id: &TurnId) -> CoreResult<()> {
+        self.surface.finish_turn_stream(Some(session_id), turn_id).await?;
+        if !self.turn_redirects.is_empty() {
+            if let Some(destinations) = self.turn_redirects.remove(&(session_id.clone(), turn_id.clone())) {
+                for destination in destinations {
+                    self.surface.finish_turn_stream(destination.as_ref(), turn_id).await?;
+                }
+            }
+        }
+        let tool_keys = self.tool_redirects.keys()
+            .filter(|(origin, turn, _)| origin == session_id && turn == turn_id)
+            .cloned()
+            .collect::<Vec<_>>();
+        for key in tool_keys {
+            if let Some(destinations) = self.tool_redirects.remove(&key) {
+                for destination in destinations {
+                    self.open_streams.remove(&destination);
+                    self.surface.finish_tool_stream(destination.as_ref(), &key.1, &key.2).await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn finish_tool_output(
+        &mut self,
+        session_id: &SessionId,
+        turn_id: &TurnId,
+        call_id: &str,
+    ) -> CoreResult<()> {
+        self.surface.finish_tool_stream(Some(session_id), turn_id, call_id).await?;
+        let key = (session_id.clone(), turn_id.clone(), call_id.to_string());
+        if let Some(destinations) = self.tool_redirects.remove(&key) {
+            for destination in destinations {
+                self.open_streams.remove(&destination);
+                self.surface.finish_tool_stream(destination.as_ref(), turn_id, call_id).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn start_tool_generation(
+        &mut self,
+        session_id: &SessionId,
+        turn_id: &TurnId,
+        call_id: &str,
+        event_id: u64,
+    ) -> CoreResult<Option<String>> {
+        let key = (session_id.clone(), turn_id.clone(), call_id.to_string());
+        if let Some(previous) = self.tool_streams.get(&key).cloned() {
+            if event_id <= previous.event_id {
+                return Ok(None);
+            }
+            if !previous.completed {
+                self.finish_tool_output(session_id, turn_id, &previous.stream_id).await?;
+            }
+        }
+        let stream_id = format!("{call_id}@{event_id}");
+        self.tool_streams.insert(key, ToolStreamGeneration {
+            event_id,
+            stream_id: stream_id.clone(),
+            completed: false,
+        });
+        Ok(Some(stream_id))
+    }
+
+    fn tool_generation_for_output(
+        &mut self,
+        session_id: &SessionId,
+        turn_id: &TurnId,
+        call_id: &str,
+        event_id: u64,
+    ) -> Option<String> {
+        let key = (session_id.clone(), turn_id.clone(), call_id.to_string());
+        if let Some(generation) = self.tool_streams.get(&key) {
+            return (event_id >= generation.event_id && !generation.completed)
+                .then(|| generation.stream_id.clone());
+        }
+        let stream_id = format!("{call_id}@{event_id}");
+        self.tool_streams.insert(key, ToolStreamGeneration {
+            event_id,
+            stream_id: stream_id.clone(),
+            completed: false,
+        });
+        Some(stream_id)
+    }
+
+    fn complete_tool_generation(
+        &mut self,
+        session_id: &SessionId,
+        turn_id: &TurnId,
+        call_id: &str,
+        event_id: u64,
+    ) -> Option<String> {
+        let key = (session_id.clone(), turn_id.clone(), call_id.to_string());
+        if let Some(generation) = self.tool_streams.get_mut(&key) {
+            if event_id < generation.event_id || generation.completed {
+                return None;
+            }
+            generation.completed = true;
+            return Some(generation.stream_id.clone());
+        }
+        let stream_id = format!("{call_id}@{event_id}");
+        self.tool_streams.insert(key, ToolStreamGeneration {
+            event_id,
+            stream_id: stream_id.clone(),
+            completed: true,
+        });
+        Some(stream_id)
     }
 
     async fn write_line(&mut self, kind: OutputKind, text: &str) -> CoreResult<()> {
@@ -638,6 +911,45 @@ impl Ui {
         is_stream_chunk: bool,
         publish: bool,
     ) -> CoreResult<bool> {
+        self.render_content_with_turn(kind, session_id, content, is_stream_chunk, publish, None).await
+    }
+
+    async fn render_content_with_turn(
+        &mut self,
+        kind: OutputKind,
+        session_id: Option<SessionId>,
+        content: String,
+        is_stream_chunk: bool,
+        publish: bool,
+        turn: Option<(&SessionId, &TurnId)>,
+    ) -> CoreResult<bool> {
+        self.render_content_with_identity(kind, session_id, content, is_stream_chunk, publish, turn, None)
+            .await
+    }
+
+    async fn render_tool_content(
+        &mut self,
+        kind: OutputKind,
+        session_id: Option<SessionId>,
+        content: String,
+        is_stream_chunk: bool,
+        publish: bool,
+        tool: (&SessionId, &TurnId, &str),
+    ) -> CoreResult<bool> {
+        self.render_content_with_identity(kind, session_id, content, is_stream_chunk, publish, None, Some(tool))
+            .await
+    }
+
+    async fn render_content_with_identity(
+        &mut self,
+        kind: OutputKind,
+        session_id: Option<SessionId>,
+        content: String,
+        is_stream_chunk: bool,
+        publish: bool,
+        turn: Option<(&SessionId, &TurnId)>,
+        tool: Option<(&SessionId, &TurnId, &str)>,
+    ) -> CoreResult<bool> {
         if content.is_empty() {
             return Ok(false);
         }
@@ -659,9 +971,37 @@ impl Ui {
         }
         let FrontendOutputHookPayload { session_id, content, is_stream_chunk } = payload;
         let ends_with_newline = content.ends_with('\n');
-        self.surface
-            .write_session(session_id.as_ref(), kind, &content, is_stream_chunk)
-            .await?;
+        if let Some((origin, turn_id, call_id)) = tool {
+            self.surface
+                .write_session_tool(session_id.as_ref(), turn_id, call_id, kind, &content, is_stream_chunk)
+                .await?;
+            if is_stream_chunk && session_id.as_ref() != Some(origin) {
+                let destination = session_id.clone().or_else(|| lock(&self.state).focused.clone());
+                if destination.as_ref() != Some(origin) {
+                    self.tool_redirects
+                        .entry((origin.clone(), turn_id.clone(), call_id.to_string()))
+                        .or_default()
+                        .insert(destination);
+                }
+            }
+        } else if let Some((origin, turn_id)) = turn {
+            self.surface
+                .write_session_turn(session_id.as_ref(), turn_id, kind, &content, is_stream_chunk)
+                .await?;
+            if session_id.as_ref() != Some(origin) {
+                let destination = session_id.clone().or_else(|| lock(&self.state).focused.clone());
+                if destination.as_ref() != Some(origin) {
+                    self.turn_redirects
+                        .entry((origin.clone(), turn_id.clone()))
+                        .or_default()
+                        .insert(destination);
+                }
+            }
+        } else {
+            self.surface
+                .write_session(session_id.as_ref(), kind, &content, is_stream_chunk)
+                .await?;
+        }
         if is_stream_chunk {
             if ends_with_newline {
                 self.open_streams.remove(&session_id);
@@ -674,7 +1014,36 @@ impl Ui {
         Ok(true)
     }
 
+    #[cfg(test)]
     async fn handle_event(&mut self, event: BusEvent) -> CoreResult<bool> {
+        self.handle_sequenced_event(0, event).await
+    }
+
+    async fn handle_sequenced_event(
+        &mut self,
+        event_id: u64,
+        event: BusEvent,
+    ) -> CoreResult<bool> {
+        if let BusEvent::SessionCreated(payload) = &event {
+            let session_id = &payload.meta.session_id;
+            let had_deleted_generation = self.deleted_sessions.contains_key(session_id);
+            if self.deleted_sessions.get(session_id).is_some_and(|fence| event_id <= *fence)
+                || self.session_event_floor.get(session_id).is_some_and(|floor| event_id < *floor)
+            {
+                return Ok(false);
+            }
+            self.deleted_sessions.remove(session_id);
+            if had_deleted_generation || self.session_event_floor.contains_key(session_id) {
+                self.session_event_floor.insert(session_id.clone(), event_id);
+            }
+        }
+        if let Some(session_id) = event.session_update_id() {
+            if self.deleted_sessions.contains_key(session_id)
+                || self.session_event_floor.get(session_id).is_some_and(|floor| event_id < *floor)
+            {
+                return Ok(false);
+            }
+        }
         match event {
             BusEvent::SessionCreated(payload) => {
                 let meta = payload.meta.clone();
@@ -705,6 +1074,9 @@ impl Ui {
             }
             BusEvent::SessionClosed(payload) => {
                 let session_id = payload.session_id.clone();
+                if self.ignored_close_events.remove(&session_id) {
+                    return Ok(false);
+                }
                 let focused_before = lock(&self.state).focused.clone();
                 if focused_before.as_ref() == Some(&session_id)
                     || self.surface.isolates_session_transcripts()
@@ -722,11 +1094,7 @@ impl Ui {
                     .retain(|open| open.as_ref() != Some(&session_id));
                 self.forget_session_answers(&session_id);
                 if focused_before != focused_after {
-                    if let Some(focused) = focused_after.as_ref() {
-                        self.seed_and_focus_session(focused).await?;
-                    } else {
-                        self.surface.focus_session(None).await?;
-                    }
+                    self.focus_surviving_session(&session_id).await?;
                 }
                 if !known {
                     return Ok(false);
@@ -761,12 +1129,13 @@ impl Ui {
                                 .as_ref()
                                 .filter(|content| !content.is_empty())
                             {
-                                self.render_content(
+                                self.render_content_with_turn(
                                     OutputKind::Content,
                                     Some(session_id.clone()),
                                     content.clone(),
                                     false,
                                     focused,
+                                    Some((&session_id, &payload.turn_id)),
                                 )
                                 .await?;
                             }
@@ -814,6 +1183,10 @@ impl Ui {
                         .await?;
                     }
                 }
+                self.finish_turn_output(&session_id, &payload.turn_id).await?;
+                self.tool_streams.retain(|(origin, turn, _), _| {
+                    origin != &session_id || turn != &payload.turn_id
+                });
                 self.surface
                     .finish_session_block(Some(&session_id))
                     .await?;
@@ -822,8 +1195,13 @@ impl Ui {
                 Ok(focused)
             }
             BusEvent::SessionMetadataUpdated(meta) => {
-                // Spec: CLI-API-03
+                let focused_before = lock(&self.state).focused.clone();
+                let session_id = meta.session_id.clone();
                 lock(&self.state).upsert_session(meta);
+                let focused_after = lock(&self.state).focused.clone();
+                if focused_before != focused_after {
+                    self.seed_and_focus_session(&session_id).await?;
+                }
                 Ok(false)
             }
             BusEvent::TurnStarted(payload) => {
@@ -840,12 +1218,13 @@ impl Ui {
                     return Ok(false);
                 }
                 let wrote = self
-                    .render_content(
+                    .render_content_with_turn(
                         OutputKind::Content,
                         Some(payload.session_id.clone()),
                         payload.delta.clone(),
                         true,
                         focused,
+                        Some((&payload.session_id, &payload.turn_id)),
                     )
                     .await?;
                 if wrote {
@@ -882,17 +1261,19 @@ impl Ui {
                     .await?;
                 if !streamed && !payload.message.content.is_empty() {
                     let content_wrote = self
-                        .render_content(
+                        .render_content_with_turn(
                             OutputKind::Content,
                             Some(payload.session_id.clone()),
                             payload.message.content.clone(),
                             false,
                             focused,
+                            Some((&payload.session_id, &payload.turn_id)),
                         )
                         .await?;
                     rendered = content_wrote;
                     wrote |= content_wrote;
                 }
+                self.finish_turn_output(&payload.session_id, &payload.turn_id).await?;
                 // The latest completed call decides whether the turn-level `final_content`
                 // fallback would duplicate already-rendered response text.
                 if rendered {
@@ -921,9 +1302,15 @@ impl Ui {
                         focused,
                     )
                     .await?;
+                self.finish_turn_output(&payload.session_id, &payload.turn_id).await?;
                 Ok(focused && wrote)
             }
             BusEvent::ToolStarted(payload) => {
+                let Some(stream_id) = self.start_tool_generation(
+                    &payload.session_id, &payload.turn_id, &payload.call.id, event_id,
+                ).await? else {
+                    return Ok(false);
+                };
                 let focused = self.is_focused(&payload.session_id);
                 if (!focused && !self.surface.isolates_session_transcripts())
                     || !self.show_tool_output()
@@ -931,17 +1318,23 @@ impl Ui {
                     return Ok(false);
                 }
                 let wrote = self
-                    .render_content(
+                    .render_tool_content(
                         OutputKind::Content,
                         Some(payload.session_id.clone()),
                         format!("[tool] {} started", payload.call.name),
                         false,
                         focused,
+                        (&payload.session_id, &payload.turn_id, &stream_id),
                     )
                     .await?;
                 Ok(focused && wrote)
             }
             BusEvent::ToolOutput(payload) => {
+                let Some(stream_id) = self.tool_generation_for_output(
+                    &payload.session_id, &payload.turn_id, &payload.call_id, event_id,
+                ) else {
+                    return Ok(false);
+                };
                 let focused = self.is_focused(&payload.session_id);
                 if (!focused && !self.surface.isolates_session_transcripts())
                     || !self.show_tool_output()
@@ -949,23 +1342,36 @@ impl Ui {
                     return Ok(false);
                 }
                 let wrote = self
-                    .render_content(
+                    .render_tool_content(
                         OutputKind::Content,
                         Some(payload.session_id.clone()),
                         payload.chunk.clone(),
                         true,
                         focused,
+                        (&payload.session_id, &payload.turn_id, &stream_id),
                     )
                     .await?;
                 Ok(focused && wrote)
             }
             BusEvent::ToolCompleted(payload) => {
+                let Some(stream_id) = self.complete_tool_generation(
+                    &payload.session_id, &payload.turn_id, &payload.result.call_id, event_id,
+                ) else {
+                    return Ok(false);
+                };
                 let focused = self.is_focused(&payload.session_id);
                 if !focused && !self.surface.isolates_session_transcripts() {
+                    self.finish_tool_output(
+                        &payload.session_id, &payload.turn_id, &stream_id,
+                    ).await?;
                     return Ok(false);
                 }
                 let show = self.show_tool_output();
                 if !show && !payload.result.is_error {
+                    self.finish_stream_for(Some(&payload.session_id)).await?;
+                    self.finish_tool_output(
+                        &payload.session_id, &payload.turn_id, &stream_id,
+                    ).await?;
                     return Ok(false);
                 }
                 let name = payload.result.name.clone();
@@ -984,14 +1390,18 @@ impl Ui {
                     )
                 };
                 let wrote = self
-                    .render_content(
+                    .render_tool_content(
                         kind,
                         Some(payload.session_id.clone()),
                         text,
                         false,
                         focused,
+                        (&payload.session_id, &payload.turn_id, &stream_id),
                     )
                     .await?;
+                self.finish_tool_output(
+                    &payload.session_id, &payload.turn_id, &stream_id,
+                ).await?;
                 Ok(focused && wrote)
             }
             BusEvent::SubagentSpawned(payload) => {
@@ -1091,18 +1501,25 @@ impl Ui {
     }
 
     async fn handle_input(&mut self, input: InputEvent) -> CoreResult<LineOutcome> {
-        match input {
+        let outcome = match input {
             InputEvent::Line(line) => self.handle_line(&line).await,
             InputEvent::Quit => {
                 self.scope.request_shutdown();
                 Ok(LineOutcome::Exit)
             }
             InputEvent::NextSession => {
+                self.apply_config()?;
                 self.focus_next_session().await?;
                 Ok(LineOutcome::Continue)
             }
             InputEvent::Interrupt => self.handle_interrupt().await,
+        }?;
+        #[cfg(feature = "tui")]
+        {
+            self.configure_local_state().await?;
+            self.record_focus_change().await?;
         }
+        Ok(outcome)
     }
 
     /// Cooperative two-tier interrupt: cancel the focused turn or fall through to shutdown
@@ -1126,30 +1543,35 @@ impl Ui {
         Ok(LineOutcome::Continue)
     }
 
-    async fn focus_session_target(&mut self, target: SessionId) -> CoreResult<bool> {
-        if self.stored_only_sessions.contains(&target) {
-            let Some(controller) = self.scope.service::<dyn SessionController>() else {
-                self.notice("session controller unavailable").await?;
-                return Ok(false);
-            };
-            match controller.attach_session(&target).await {
-                Ok(meta) => {
-                    lock(&self.state).upsert_session_with_focus(meta, false);
-                    self.stored_only_sessions.remove(&target);
+    async fn try_focus_session_target(&mut self, target: &SessionId) -> CoreResult<()> {
+        if self.stored_only_sessions.contains(target) {
+            let controller = self.scope.service::<dyn SessionController>().ok_or_else(|| {
+                CoreError::External {
+                    extension: "frontend_cli".to_string(),
+                    message: "session controller unavailable".to_string(),
                 }
-                Err(error) => {
-                    self.notice(&format!("failed to attach session {}: {error}", target.0))
-                        .await?;
-                    return Ok(false);
-                }
-            }
+            })?;
+            let meta = controller.attach_session(target).await?;
+            self.accept_discovered_session(target).await?;
+            lock(&self.state).upsert_session_with_focus(meta, false);
+            self.stored_only_sessions.remove(target);
         }
         if !self.surface.isolates_session_transcripts() {
             self.finish_stream().await?;
         }
+        self.seed_and_focus_session(target).await?;
         lock(&self.state).focused = Some(target.clone());
-        self.seed_and_focus_session(&target).await?;
-        Ok(true)
+        Ok(())
+    }
+
+    async fn focus_session_target(&mut self, target: SessionId) -> CoreResult<bool> {
+        match self.try_focus_session_target(&target).await {
+            Ok(()) => Ok(true),
+            Err(error) => {
+                self.notice(&format!("failed to focus session {}: {error}", target.0)).await?;
+                Ok(false)
+            }
+        }
     }
 
     async fn focus_next_session(&mut self) -> CoreResult<()> {
@@ -1227,6 +1649,12 @@ impl Ui {
         let locally_handled = locally_handled || matches!(&command, Command::Thinking(_));
         if !locally_handled {
             if let Some(registry) = self.scope.service::<CommandRegistry>() {
+                if let Command::Close(arguments) = &command {
+                    if registry.get("/close").is_none() {
+                        self.close_unavailable(arguments.as_deref()).await?;
+                        return Ok(LineOutcome::Continue);
+                    }
+                }
                 if matches!(&command, Command::Sessions) {
                     if let Err(error) = self.refresh_sessions(true, false).await {
                         self.notice(&format!("failed to list sessions: {error}"))
@@ -1257,7 +1685,25 @@ impl Ui {
                         } else {
                             output
                         };
-                        self.notice(&output.content).await?;
+                        if let Command::Close(arguments) = &command {
+                            if let Some(target) = confirmed_close_target(
+                                arguments.as_deref(),
+                                context.session_id.as_ref(),
+                            ) {
+                                let deleted = output.extra.get("session_deleted").and_then(|value| value.as_bool());
+                                let closed = output.extra.get("session_closed").and_then(|value| value.as_bool()) == Some(true);
+                                if !output.is_error && deleted == Some(true) {
+                                    self.apply_close_result(&target, true, closed).await?;
+                                } else if output.is_error && deleted == Some(false) && closed {
+                                    self.apply_close_result(&target, false, true).await?;
+                                }
+                            }
+                        }
+                        if output.is_error {
+                            self.write_line(OutputKind::Error, &output.content).await?;
+                        } else {
+                            self.notice(&output.content).await?;
+                        }
                     }
                     Err(error) => {
                         self.notice(&error.to_string()).await?;
@@ -1278,7 +1724,7 @@ impl Ui {
             Command::New(title) => self.create_session(title).await?,
             Command::Sessions => self.list_sessions().await?,
             Command::Switch(session_id) => self.switch_session(session_id).await?,
-            Command::Close(session_id) => self.close_session(session_id).await?,
+            Command::Close(arguments) => self.close_unavailable(arguments.as_deref()).await?,
             Command::Model(arguments) => self.update_model(arguments).await?,
             #[cfg(feature = "tui")]
             Command::Thinking(argument) => self.set_thinking(argument).await?,
@@ -1375,6 +1821,7 @@ impl Ui {
         {
             Ok(meta) => {
                 let session_id = meta.session_id.clone();
+                self.accept_discovered_session(&session_id).await?;
                 lock(&self.state).upsert_session(meta);
                 self.seeded_history.insert(session_id.clone());
                 self.stored_only_sessions.remove(&session_id);
@@ -1460,6 +1907,7 @@ impl Ui {
         {
             Ok(meta) => {
                 let session_id = meta.session_id.clone();
+                self.accept_discovered_session(&session_id).await?;
                 let label = session_label(&meta);
                 self.finish_stream().await?;
                 {
@@ -1531,6 +1979,7 @@ impl Ui {
             if let Some(controller) = self.scope.service::<dyn SessionController>() {
                 match controller.attach_session(&target).await {
                     Ok(meta) => {
+                        self.accept_discovered_session(&target).await?;
                         lock(&self.state).upsert_session_with_focus(meta, false);
                         self.stored_only_sessions.remove(&target);
                     }
@@ -1743,65 +2192,104 @@ impl Ui {
         self.finish_command().await
     }
 
-    async fn close_session(&mut self, session_id: Option<String>) -> CoreResult<()> {
-        let focused = { lock(&self.state).focused.clone() };
-        let target = match session_id {
-            Some(session_id) => SessionId::new(session_id),
-            None => match focused {
-                Some(focused) => focused,
-                None => {
-                    self.notice("no active session to close").await?;
-                    self.finish_command().await?;
-                    return Ok(());
-                }
-            },
+    async fn close_unavailable(&mut self, arguments: Option<&str>) -> CoreResult<()> {
+        let message = if arguments.is_none() {
+            "warning: /close confirm [id] closes the session and deletes its data; shared /close command unavailable"
+        } else {
+            "shared /close command unavailable; usage: /close confirm [id]"
         };
-        let Some(controller) = self.scope.service::<dyn SessionController>() else {
-            self.notice("session controller unavailable").await?;
-            self.finish_command().await?;
-            return Ok(());
-        };
-        match controller
-            .close_session(&target, "closed from frontend_cli".to_string())
-            .await
-        {
-            Ok(()) => {
-                if self.surface.isolates_session_transcripts() {
-                    self.finish_stream_for(Some(&target)).await?;
-                } else {
-                    self.finish_stream().await?;
-                }
-                let focused_before = lock(&self.state).focused.clone();
-                let focused_after = {
-                    let mut state = lock(&self.state);
-                    state.remove_session(&target);
-                    state.focused.clone()
-                };
-                self.stored_only_sessions.remove(&target);
-                self.seeded_history.remove(&target);
-                self.open_streams
-                    .retain(|open| open.as_ref() != Some(&target));
-                self.forget_session_answers(&target);
-                if focused_before != focused_after {
-                    if let Some(focused) = focused_after.as_ref() {
-                        self.seed_and_focus_session(focused).await?;
-                    } else {
-                        self.surface.focus_session(None).await?;
-                    }
-                }
-                self.notice(&format!("closed session {}", target.0))
-                    .await?;
-            }
-            Err(error) => {
-                self.notice(&format!(
-                    "failed to close session {}: {error}",
-                    target.0
-                ))
-                .await?;
-            }
-        }
+        self.notice(message).await?;
         self.finish_command().await
     }
+
+    /// Applies the structured outcome of the shared close command, never the live-only RPC.
+    async fn apply_close_result(
+        &mut self,
+        target: &SessionId,
+        deleted: bool,
+        closed: bool,
+    ) -> CoreResult<()> {
+        let deletion_fence = if deleted {
+            Some(session_generation_fence(&self.scope).await?)
+        } else {
+            None
+        };
+        if closed && !deleted {
+            self.ignored_close_events.insert(target.clone());
+        }
+        if self.surface.isolates_session_transcripts() {
+            self.finish_stream_for(Some(target)).await?;
+        } else {
+            self.finish_stream().await?;
+        }
+        let (focused_before, focused_after) = {
+            let mut state = lock(&self.state);
+            let before = state.focused.clone();
+            let retained = if deleted {
+                None
+            } else {
+                state.sessions.iter().find(|meta| &meta.session_id == target).cloned()
+            };
+            state.remove_session(target);
+            if let Some(meta) = retained {
+                state.upsert_session_with_focus(meta, false);
+            }
+            (before, state.focused.clone())
+        };
+        if deleted {
+            self.session_event_floor.remove(target);
+            self.deleted_sessions.insert(target.clone(), deletion_fence.expect("deleted sessions are fenced"));
+            self.stored_only_sessions.remove(target);
+            self.seeded_history.remove(target);
+            self.surface.forget_session(target).await?;
+        } else {
+            self.stored_only_sessions.insert(target.clone());
+        }
+        self.open_streams.retain(|open| open.as_ref() != Some(target));
+        self.forget_session_answers(target);
+        if focused_before != focused_after {
+            self.focus_surviving_session(target).await?;
+        }
+        Ok(())
+    }
+
+    /// Activates an available survivor through the same attach and history path as `/switch`.
+    async fn focus_surviving_session(&mut self, excluded: &SessionId) -> CoreResult<()> {
+        let candidates = {
+            let state = lock(&self.state);
+            if state.focused.is_none() {
+                Vec::new()
+            } else {
+                state.sessions.iter().rev()
+                    .filter(|meta| &meta.session_id != excluded)
+                    .map(|meta| meta.session_id.clone())
+                    .collect::<Vec<_>>()
+            }
+        };
+        for session_id in &candidates {
+            if self.try_focus_session_target(session_id).await.is_ok() {
+                return Ok(());
+            }
+        }
+        lock(&self.state).focused = None;
+        self.surface.focus_session(None).await?;
+        if !candidates.is_empty() {
+            self.notice("unable to focus a remaining session").await?;
+        }
+        Ok(())
+    }
+}
+
+fn confirmed_close_target(arguments: Option<&str>, focused: Option<&SessionId>) -> Option<SessionId> {
+    let mut tokens = arguments?.split_whitespace();
+    if tokens.next() != Some("confirm") {
+        return None;
+    }
+    let explicit = tokens.next();
+    if tokens.next().is_some() {
+        return None;
+    }
+    explicit.map(SessionId::new).or_else(|| focused.cloned())
 }
 
 /// Formats an explicit `/reload` outcome without configuration values or history contents
@@ -1991,8 +2479,9 @@ mod transcript_isolation_tests {
     use super::*;
     use rcode_core::ConfigDocument;
     use rcode_protocol::{
-        AgentId, DialogMessage, LlmResponseChunkEvent, SessionMeta, TokenUsage,
-        TurnCompletedEvent, TurnId,
+        AgentId, DialogMessage, LlmResponseChunkEvent, SessionClosedEvent, SessionCreatedEvent,
+        TokenUsage, ToolCallCompletedEvent, ToolCallRequest, ToolCallResult,
+        ToolCallStartedEvent, ToolOutputChunkEvent, TurnCompletedEvent, TurnId,
     };
 
     #[derive(Default)]
@@ -2003,6 +2492,8 @@ mod transcript_isolation_tests {
         seeded: Vec<(SessionId, Vec<DialogMessage>)>,
         focused: Vec<Option<SessionId>>,
         prompts: Vec<String>,
+        tool_writes: Vec<(String, String, bool)>,
+        tool_finishes: Vec<String>,
     }
 
     struct IsolatingSurface {
@@ -2045,6 +2536,31 @@ mod transcript_isolation_tests {
                 .expect("surface log lock")
                 .writes
                 .push((session_id.cloned(), kind, content.to_string(), stream_chunk));
+            Ok(())
+        }
+
+        async fn write_session_tool(
+            &mut self,
+            _session_id: Option<&SessionId>,
+            _turn_id: &TurnId,
+            call_id: &str,
+            _kind: OutputKind,
+            content: &str,
+            stream_chunk: bool,
+        ) -> CoreResult<()> {
+            self.log.lock().expect("surface log lock").tool_writes
+                .push((call_id.to_string(), content.to_string(), stream_chunk));
+            Ok(())
+        }
+
+        async fn finish_tool_stream(
+            &mut self,
+            _session_id: Option<&SessionId>,
+            _turn_id: &TurnId,
+            call_id: &str,
+        ) -> CoreResult<()> {
+            self.log.lock().expect("surface log lock").tool_finishes
+                .push(call_id.to_string());
             Ok(())
         }
 
@@ -2185,6 +2701,152 @@ mod transcript_isolation_tests {
         }
     }
 
+    #[tokio::test]
+    async fn stale_session_created_does_not_clear_delete_tombstone() {
+        let scope = Scope::new_root(ConfigDocument::new());
+        let state = Arc::new(Mutex::new(CliState::default()));
+        let id = SessionId::new("deleted-session");
+        let log = Arc::new(Mutex::new(SurfaceLog::default()));
+        let events = EventStreams::subscribe(&scope).expect("event subscriptions");
+        let mut ui = Ui::new(
+            scope.clone(),
+            Arc::clone(&state),
+            Arc::new(DrainControl::new()),
+            Box::new(IsolatingSurface { log }),
+            events,
+            Arc::new(ConfigResolutionContext::new(None)),
+        );
+        ui.deleted_sessions.insert(id.clone(), 5);
+
+        assert!(!ui.handle_event(BusEvent::SessionCreated(Arc::new(SessionCreatedEvent {
+            meta: session_meta("deleted-session"),
+            scope_id: scope.id(),
+        }))).await.expect("stale creation is ignored"));
+        assert!(ui.deleted_sessions.contains_key(&id));
+        assert!(lock(&state).sessions.is_empty());
+
+    }
+
+
+    #[tokio::test]
+    async fn reused_session_id_discards_pre_creation_events() {
+        let scope = Scope::new_root(ConfigDocument::new());
+        let state = Arc::new(Mutex::new(CliState::default()));
+        let id = SessionId::new("reused-session");
+        let log = Arc::new(Mutex::new(SurfaceLog::default()));
+        let events = EventStreams::subscribe(&scope).expect("event subscriptions");
+        let mut ui = Ui::new(
+            scope.clone(),
+            Arc::clone(&state),
+            Arc::new(DrainControl::new()),
+            Box::new(IsolatingSurface { log: Arc::clone(&log) }),
+            events,
+            Arc::new(ConfigResolutionContext::new(None)),
+        );
+        ui.deleted_sessions.insert(id.clone(), 10);
+
+        let stale_created = || BusEvent::SessionCreated(Arc::new(SessionCreatedEvent {
+            meta: session_meta("reused-session"),
+            scope_id: scope.id(),
+        }));
+        let chunk = |delta: &str| BusEvent::LlmChunk(Arc::new(LlmResponseChunkEvent {
+            session_id: id.clone(),
+            agent_id: AgentId::new("agent-0"),
+            turn_id: TurnId::new("turn-reused"),
+            delta: delta.to_string(),
+        }));
+
+        assert!(!ui.handle_sequenced_event(9, stale_created()).await.expect("old creation is ignored"));
+        assert!(!ui.handle_sequenced_event(11, chunk("old output")).await.expect("deleted output is ignored"));
+        assert!(ui.handle_sequenced_event(20, stale_created()).await.expect("new generation is created"));
+        assert!(!ui.handle_sequenced_event(19, BusEvent::SessionClosed(Arc::new(SessionClosedEvent {
+            session_id: id.clone(),
+            reason: "old incarnation closed".to_string(),
+        }))).await.expect("old close is ignored"));
+        assert!(!ui.handle_sequenced_event(9, stale_created()).await.expect("late old creation is ignored"));
+        assert!(!ui.handle_sequenced_event(18, chunk("late old output")).await.expect("old generation output is ignored"));
+        assert!(ui.handle_sequenced_event(21, chunk("new generation output")).await.expect("new generation output renders"));
+
+        let state = lock(&state);
+        assert_eq!(state.sessions.iter().map(|meta| &meta.session_id).collect::<Vec<_>>(), vec![&id]);
+        let log = lock(&log);
+        assert!(log.writes.iter().any(|(_, _, content, _)| content == "new generation output"));
+        assert!(!log.writes.iter().any(|(_, _, content, _)| content.contains("old output")));
+    }
+
+    #[tokio::test]
+    async fn reused_tool_call_id_keeps_parser_generations_separate() {
+        let scope = Scope::new_root(ConfigDocument::new());
+        let session = SessionId::new("tool-session");
+        let turn = TurnId::new("tool-turn");
+        let state = Arc::new(Mutex::new(CliState::default()));
+        lock(&state).focused = Some(session.clone());
+        let log = Arc::new(Mutex::new(SurfaceLog::default()));
+        let events = EventStreams::subscribe(&scope).expect("event subscriptions");
+        let mut ui = Ui::new(
+            scope,
+            Arc::clone(&state),
+            Arc::new(DrainControl::new()),
+            Box::new(IsolatingSurface { log: Arc::clone(&log) }),
+            events,
+            Arc::new(ConfigResolutionContext::new(None)),
+        );
+        let start = || BusEvent::ToolStarted(Arc::new(ToolCallStartedEvent {
+            session_id: session.clone(),
+            agent_id: AgentId::new("agent-0"),
+            turn_id: turn.clone(),
+            call: ToolCallRequest {
+                id: "call-reused".to_string(),
+                name: "shell".to_string(),
+                arguments: serde_json::Map::new(),
+            },
+        }));
+        let output = |chunk: &str| BusEvent::ToolOutput(Arc::new(ToolOutputChunkEvent {
+            session_id: session.clone(),
+            agent_id: AgentId::new("agent-0"),
+            turn_id: turn.clone(),
+            call_id: "call-reused".to_string(),
+            stream: "stdout".to_string(),
+            chunk: chunk.to_string(),
+        }));
+        let completed = || BusEvent::ToolCompleted(Arc::new(ToolCallCompletedEvent {
+            session_id: session.clone(),
+            agent_id: AgentId::new("agent-0"),
+            turn_id: turn.clone(),
+            result: ToolCallResult {
+                call_id: "call-reused".to_string(),
+                name: "shell".to_string(),
+                output: String::new(),
+                is_error: false,
+                truncated: false,
+            },
+            duration_ms: 1,
+        }));
+
+        ui.handle_sequenced_event(10, start()).await.expect("first call starts");
+        ui.handle_sequenced_event(11, output("first partial **")).await.expect("first output streams");
+        ui.handle_sequenced_event(20, start()).await.expect("reused call starts a new generation");
+        assert!(!ui.handle_sequenced_event(12, output("stale output")).await.expect("old output is ignored"));
+        assert!(!ui.handle_sequenced_event(15, completed()).await.expect("old completion is ignored"));
+        ui.handle_sequenced_event(21, output("second partial **")).await.expect("second output streams");
+        ui.handle_sequenced_event(22, completed()).await.expect("second completion finishes");
+        ui.handle_sequenced_event(30, start()).await.expect("completed call ID can be reused");
+        ui.handle_sequenced_event(31, output("third partial **")).await.expect("reused call streams independently");
+        ui.handle_sequenced_event(32, completed()).await.expect("reused call completes independently");
+
+        let log = lock(&log);
+        assert!(log.tool_writes.iter().any(|(id, content, chunk)| {
+            id == "call-reused@10" && content == "first partial **" && *chunk
+        }));
+        assert!(log.tool_writes.iter().any(|(id, content, chunk)| {
+            id == "call-reused@20" && content == "second partial **" && *chunk
+        }));
+        assert!(log.tool_writes.iter().any(|(id, content, chunk)| {
+            id == "call-reused@30" && content == "third partial **" && *chunk
+        }));
+        assert!(!log.tool_writes.iter().any(|(_, content, _)| content == "stale output"));
+        assert_eq!(log.tool_finishes, vec!["call-reused@10", "call-reused@20", "call-reused@30"]);
+    }
     #[tokio::test]
     async fn background_events_stay_scoped_and_focus_paths_seed_history() {
         let scope = Scope::new_root(ConfigDocument::new());
@@ -2413,7 +3075,7 @@ mod thinking_tests {
             Arc::new(DrainControl::new()),
             Box::new(ThinkingSurface { log, tui }),
             events,
-            Arc::new(ConfigResolutionContext::new(None)),
+            Arc::new(ConfigResolutionContext::new(Some(PathBuf::from("/home/frontend-test")))),
         )
     }
 
@@ -2768,3 +3430,7 @@ mod thinking_tests {
         }
     }
 }
+
+#[cfg(all(test, feature = "tui"))]
+#[path = "focus_tests.rs"]
+mod focus_tests;

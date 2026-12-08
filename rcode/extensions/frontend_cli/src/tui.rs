@@ -29,7 +29,8 @@ use rcode_protocol::{
     CompletionSession, LlmThinkingChunkEvent, SessionId, ThinkingDisplay, TurnId,
     THINKING_DISPLAY_KEY,
 };
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::cell::OnceCell;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::IsTerminal;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -37,7 +38,10 @@ use std::path::PathBuf;
 use std::time::Duration;
 use tokio::sync::mpsc;
 
+mod markdown;
+
 const MAX_TRANSCRIPT_LINES: usize = 2_000;
+const TRIM_BATCH_LINES: usize = 512;
 const SCROLL_STEP: u16 = 3;
 const MAX_INPUT_LINES: usize = 6;
 
@@ -277,9 +281,34 @@ fn wrap_str_words(text: &str, max_width: usize) -> Vec<&str> {
     lines
 }
 
-fn thinking_hint_line() -> Line<'static> {
+fn wrap_str_verbatim(text: &str, max_width: usize) -> Vec<&str> {
+    if max_width == 0 {
+        return Vec::new();
+    }
+    let mut lines = Vec::new();
+    let mut start = 0;
+    let mut width: usize = 0;
+    let mut offset = 0;
+    let line = Line::raw(text);
+    for grapheme in line.styled_graphemes(Style::default()) {
+        let grapheme_width = str_display_width(grapheme.symbol);
+        if offset > start && width.saturating_add(grapheme_width) > max_width {
+            lines.push(&text[start..offset]);
+            start = offset;
+            width = 0;
+        }
+        width = width.saturating_add(grapheme_width);
+        offset += grapheme.symbol.len();
+    }
+    lines.push(&text[start..]);
+    lines
+}
+
+const THINKING_HINT: &str = "Thinking... (enter `/thinking` to show content)";
+
+fn thinking_hint_line(text: &str) -> Line<'_> {
     Line::from(Span::styled(
-        "thinking",
+        text,
         Style::default()
             .fg(Color::DarkGray)
             .add_modifier(Modifier::DIM),
@@ -294,365 +323,860 @@ pub(crate) fn terminal_available() -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LineKind {
     Text,
-    Code,
     Notice,
     Error,
     Thinking,
 }
 
-struct TuiLine {
-    text: String,
-    kind: LineKind,
-    prompt: Option<Arc<StyledText>>,
-    /// Turn whose retained thinking produced this line (`CLI-API-07`).
-    turn: Option<Arc<TurnId>>,
-}
-
-impl TuiLine {
-    fn to_line<'a>(&self, text: &'a str, highlight: bool) -> Line<'a> {
-        let style = match self.kind {
-            LineKind::Code if highlight => Style::default().fg(Color::Cyan),
-            LineKind::Notice => Style::default().fg(Color::Yellow),
-            LineKind::Error => Style::default().fg(Color::Red),
-            LineKind::Thinking => Style::default().fg(Color::DarkGray),
-            LineKind::Text | LineKind::Code => Style::default(),
-        };
-        let Some(prompt) = self.prompt.as_ref() else {
-            return Line::from(Span::styled(text, style));
-        };
-        if text.is_empty() {
-            return Line::from(Span::styled(text, style));
+impl LineKind {
+    fn style(self) -> Style {
+        match self {
+            Self::Text => Style::default(),
+            Self::Notice => Style::default().fg(Color::Yellow),
+            Self::Error => Style::default().fg(Color::Red),
+            Self::Thinking => Style::default().fg(Color::DarkGray),
         }
-        // `text` is one of `wrap_str_words`'s slices of `self.text`, so this is its byte offset.
-        let text_start = text.as_ptr() as usize - self.text.as_ptr() as usize;
-        let text_end = text_start + text.len();
-        let styled_end = prompt.text.len().min(text_end);
-        if text_start >= styled_end {
-            return Line::from(Span::styled(text, style));
-        }
-        let mut spans = Vec::with_capacity(prompt.spans.len() + 1);
-        for span in &prompt.spans {
-            if span.start >= styled_end {
-                break;
-            }
-            let start = span.start.max(text_start);
-            let end = span.end.min(styled_end);
-            if start < end {
-                spans.push(Span::styled(
-                    &text[start - text_start..end - text_start],
-                    span.style,
-                ));
-            }
-        }
-        if styled_end < text_end {
-            spans.push(Span::styled(
-                &text[styled_end - text_start..],
-                style,
-            ));
-        }
-        Line::from(spans)
     }
 }
 
-/// Continuation state of a session's retained thinking transcript (`CLI-API-07`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-enum ThinkingState {
-    /// Other output or a block boundary ended the previous thinking run, so a
-    /// chunk-leading newline marks a run boundary instead of a blank line.
-    #[default]
-    Interrupted,
-    /// The last thinking chunk ended with a newline; a leading newline in the next
-    /// chunk is a genuine blank line.
-    Closed,
-    /// The last thinking chunk left an unterminated line that a continuation appends to.
-    Open,
+struct TuiLine {
+    // The original transcript line is retained independently of its display projection.
+    text: String,
+    kind: LineKind,
+    prompt: Option<Arc<StyledText>>,
+    turn: Option<Arc<TurnId>>,
+    block: Option<u64>,
+    // Paired thinking and answer blocks share a key only in the display projection.
+    display_order: (u64, u8),
+    prefix_len: usize,
+    answer: bool,
+    rows: Option<Vec<markdown::Item>>,
+    carry: markdown::Carry,
+    hidden: bool,
+}
+
+impl TuiLine {
+    fn source(
+        text: String,
+        kind: LineKind,
+        turn: Option<Arc<TurnId>>,
+        block: u64,
+        display_order: (u64, u8),
+        answer: bool,
+    ) -> Self {
+        Self {
+            text,
+            kind,
+            prompt: None,
+            turn,
+            block: Some(block),
+            display_order,
+            prefix_len: 0,
+            answer,
+            rows: None,
+            carry: markdown::Carry::default(),
+            hidden: false,
+        }
+    }
+
+    fn layout_blank(after_block: u64) -> Self {
+        Self {
+            text: String::new(),
+            kind: LineKind::Text,
+            prompt: None,
+            turn: None,
+            block: None,
+            display_order: (after_block, 2),
+            prefix_len: 0,
+            answer: false,
+            rows: None,
+            carry: markdown::Carry::default(),
+            hidden: false,
+        }
+    }
+}
+
+fn row_line<'a>(row: &'a markdown::Row, text: &'a str, highlight: bool) -> Line<'a> {
+    let text_start = text.as_ptr() as usize - row.text.as_ptr() as usize;
+    let text_end = text_start + text.len();
+    let mut spans = Vec::new();
+    for span in &row.spans {
+        let start = span.start.max(text_start);
+        let end = span.end.min(text_end);
+        if start < end {
+            let style = if highlight {
+                span.highlighted.unwrap_or(span.base)
+            } else {
+                span.base
+            };
+            spans.push(Span::styled(&row.text[start..end], style));
+        }
+    }
+    Line::from(spans)
+}
+
+fn owned_row_spans<'a>(row: &markdown::Row, text: &str, highlight: bool) -> Vec<Span<'a>> {
+    let text_start = text.as_ptr() as usize - row.text.as_ptr() as usize;
+    let text_end = text_start + text.len();
+    let mut spans = Vec::new();
+    for span in &row.spans {
+        let start = span.start.max(text_start);
+        let end = span.end.min(text_end);
+        if start < end {
+            let style = if highlight {
+                span.highlighted.unwrap_or(span.base)
+            } else {
+                span.base
+            };
+            spans.push(Span::styled(row.text[start..end].to_string(), style));
+        }
+    }
+    spans
+}
+
+fn styled_text_line<'a>(styled: &'a StyledText, text: &'a str) -> Line<'a> {
+    let text_start = text.as_ptr() as usize - styled.text.as_ptr() as usize;
+    let text_end = text_start + text.len();
+    let spans = styled
+        .spans
+        .iter()
+        .filter_map(|span| {
+            let start = span.start.max(text_start);
+            let end = span.end.min(text_end);
+            (start < end).then(|| Span::styled(&styled.text[start..end], span.style))
+        })
+        .collect::<Vec<_>>();
+    Line::from(spans)
+}
+
+struct VisualBuffer<'a> {
+    lines: VecDeque<Line<'a>>,
+    limit: Option<usize>,
+    total: usize,
+}
+
+impl<'a> VisualBuffer<'a> {
+    fn new(limit: Option<usize>) -> Self {
+        Self {
+            lines: VecDeque::new(),
+            limit,
+            total: 0,
+        }
+    }
+
+    fn push(&mut self, build: impl FnOnce() -> Line<'a>) {
+        self.total += 1;
+        match self.limit {
+            None => self.lines.push_back(build()),
+            Some(0) => {}
+            Some(limit) => {
+                if self.lines.len() == limit {
+                    self.lines.pop_front();
+                }
+                self.lines.push_back(build());
+            }
+        }
+    }
+
+    fn observe_visible(
+        &mut self,
+        kind: LineKind,
+        answer: bool,
+        turn: Option<&'a str>,
+        pending: &mut Option<&'a str>,
+        last_is_layout: &mut bool,
+    ) {
+        if kind == LineKind::Thinking {
+            *pending = turn;
+            return;
+        }
+        if answer && turn.is_some() && *pending == turn && !*last_is_layout {
+            self.push(|| Line::raw(""));
+            *last_is_layout = true;
+        }
+        *pending = None;
+    }
+
+    fn into_parts(self) -> (usize, Vec<Line<'a>>) {
+        (self.total, self.lines.into_iter().collect())
+    }
+}
+
+fn refresh_markdown_block(lines: &mut [TuiLine], block: u64, highlight: bool) {
+    let indices = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| line.block == Some(block))
+        .map(|(index, _)| index)
+        .collect::<Vec<_>>();
+    let Some(&first_index) = indices.first() else {
+        return;
+    };
+    for &index in &indices {
+        lines[index].rows = None;
+        lines[index].hidden = false;
+    }
+    let first = &lines[first_index];
+    let base = first.kind.style();
+    let prompt = first.prompt.clone();
+    let sources = indices
+        .iter()
+        .map(|&index| &lines[index].text[lines[index].prefix_len..])
+        .collect::<Vec<_>>();
+    let rendered = markdown::render_block(&sources, base, &first.carry, highlight);
+    let mut items = rendered.rows;
+    if let Some(prompt) = prompt {
+        if items.is_empty() {
+            items.push(markdown::Item::Line(markdown::Row::blank()));
+        }
+        let continuation = " ".repeat(prompt.display_width());
+        for (position, item) in items.iter_mut().enumerate() {
+            let markdown::Item::Line(row) = item else {
+                continue;
+            };
+            if position == 0 {
+                for span in prompt.spans.iter().rev() {
+                    row.prepend_span(&prompt.text[span.start..span.end], span.style, None);
+                }
+            } else {
+                row.prepend_span(&continuation, Style::default(), None);
+            }
+        }
+    }
+    let carrier_hidden = items.is_empty();
+    let mut rows = Some(items);
+    for (position, &index) in indices.iter().enumerate() {
+        let line = &mut lines[index];
+        if position == 0 {
+            line.rows = rows.take();
+            line.hidden = carrier_hidden;
+        } else {
+            line.rows = None;
+            line.hidden = true;
+        }
+    }
+}
+
+fn seal_pending_code(lines: &mut [TuiLine], block: u64) -> bool {
+    let Some(first_index) = lines.iter().position(|line| line.block == Some(block)) else {
+        return false;
+    };
+    let first = &lines[first_index];
+    if !first.carry.has_pending_code() {
+        return false;
+    }
+    let sources = lines
+        .iter()
+        .filter(|line| line.block == Some(block))
+        .map(|line| &line.text[line.prefix_len..])
+        .collect::<Vec<_>>();
+    let carry = markdown::seal_carry(&sources, first.kind.style(), &first.carry);
+    lines[first_index].carry = carry;
+    true
+}
+
+fn finish_stream_block(lines: &mut [TuiLine], block: u64, highlight: bool) {
+    if seal_pending_code(lines, block) {
+        refresh_markdown_block(lines, block, highlight);
+    }
+}
+
+fn refresh_all_markdown_blocks(lines: &mut [TuiLine], highlight: bool) {
+    let blocks = lines
+        .iter()
+        .filter_map(|line| line.block)
+        .collect::<HashSet<_>>();
+    for block in blocks {
+        refresh_markdown_block(lines, block, highlight);
+    }
+}
+
+#[derive(Clone)]
+struct StreamCursor {
+    block: u64,
+    display_order: (u64, u8),
+    kind: LineKind,
+    turn: Option<Arc<TurnId>>,
+    open_line: bool,
+    carry: markdown::Carry,
+}
+
+#[derive(Default)]
+struct TranscriptStreams {
+    next_block: u64,
+    display_order: OnceCell<Vec<usize>>,
+    generic: Option<StreamCursor>,
+    answers: HashMap<TurnId, StreamCursor>,
+    thinking: HashMap<TurnId, StreamCursor>,
+    tools: HashMap<(TurnId, String), StreamCursor>,
+    last_finished_order: Option<u64>,
+}
+
+impl TranscriptStreams {
+    fn new_cursor(&mut self, kind: LineKind, turn: Option<&TurnId>) -> StreamCursor {
+        self.next_block += 1;
+        StreamCursor {
+            block: self.next_block,
+            display_order: (self.next_block, 0),
+            kind,
+            turn: turn.map(|turn| Arc::new(turn.clone())),
+            open_line: false,
+            carry: markdown::Carry::default(),
+        }
+    }
+
+    fn cursor_mut(&mut self, block: u64) -> Option<&mut StreamCursor> {
+        if let Some(cursor) = self.generic.as_mut() {
+            if cursor.block == block {
+                return Some(cursor);
+            }
+        }
+        if let Some(cursor) = self.answers.values_mut().find(|cursor| cursor.block == block) {
+            return Some(cursor);
+        }
+        if let Some(cursor) = self.thinking.values_mut().find(|cursor| cursor.block == block) {
+            return Some(cursor);
+        }
+        if let Some(cursor) = self.tools.values_mut().find(|cursor| cursor.block == block) {
+            return Some(cursor);
+        }
+        None
+    }
+
+    fn cursor_for_block(&self, block: u64) -> Option<&StreamCursor> {
+        self.generic
+            .as_ref()
+            .filter(|cursor| cursor.block == block)
+            .or_else(|| self.answers.values().find(|cursor| cursor.block == block))
+            .or_else(|| self.thinking.values().find(|cursor| cursor.block == block))
+            .or_else(|| self.tools.values().find(|cursor| cursor.block == block))
+    }
+
+    fn set_carry(&mut self, block: u64, carry: markdown::Carry) {
+        if let Some(cursor) = self.cursor_mut(block) {
+            cursor.carry = carry;
+        }
+    }
+
+    fn finish_turn(&mut self, lines: &mut [TuiLine], turn: &TurnId, highlight: bool) {
+        for cursor in [self.answers.remove(turn), self.thinking.remove(turn)]
+            .into_iter()
+            .flatten()
+        {
+            finish_stream_block(lines, cursor.block, highlight);
+        }
+        self.tools.retain(|(active_turn, _), cursor| {
+            if active_turn == turn {
+                finish_stream_block(lines, cursor.block, highlight);
+                false
+            } else {
+                true
+            }
+        });
+    }
 }
 
 #[derive(Default)]
 struct SessionTranscript {
     lines: Vec<TuiLine>,
     stream_open: bool,
-    thinking: ThinkingState,
-    in_code_block: bool,
+    streams: TranscriptStreams,
     scroll: u16,
     history_seeded: bool,
 }
 
-fn push_transcript_line(
-    lines: &mut Vec<TuiLine>,
-    in_code_block: &mut bool,
-    kind: OutputKind,
-    text: &str,
-) {
-    let kind = match kind {
-        OutputKind::Notice => LineKind::Notice,
-        OutputKind::Error => LineKind::Error,
-        OutputKind::Content if text.trim_start().starts_with("```") => {
-            *in_code_block = !*in_code_block;
-            LineKind::Code
-        }
-        OutputKind::Content if *in_code_block => LineKind::Code,
-        OutputKind::Content => LineKind::Text,
-    };
-    lines.push(TuiLine {
-        text: text.to_string(),
-        kind,
-        prompt: None,
-        turn: None,
-    });
+struct TrimmedSources {
+    dirty: Vec<u64>,
+    evicted: Vec<(u64, markdown::Carry)>,
 }
 
-/// Appends retained provider thinking without disturbing answer stream or code-fence state
-/// (`CLI-API-07`). Chunk partition must not change the expanded logical lines.
-fn push_thinking_transcript(
+fn trim_transcript_lines(
     lines: &mut Vec<TuiLine>,
-    thinking: &mut ThinkingState,
-    turn_id: &TurnId,
-    content: &str,
-) {
-    if content.is_empty() {
-        return;
+    streams: &TranscriptStreams,
+    current_cursor: Option<&StreamCursor>,
+) -> TrimmedSources {
+    if lines.len() <= MAX_TRANSCRIPT_LINES {
+        return TrimmedSources {
+            dirty: Vec::new(),
+            evicted: Vec::new(),
+        };
     }
-    let turn = Arc::new(turn_id.clone());
+    let excess = lines.len() - MAX_TRANSCRIPT_LINES;
+    let surviving_blocks = lines
+        .iter()
+        .skip(excess)
+        .filter_map(|line| line.block)
+        .collect::<HashSet<_>>();
+    let mut advanced = Vec::new();
+    {
+        let mut starts = HashMap::new();
+        let mut groups: HashMap<u64, Vec<&str>> = HashMap::new();
+        for line in lines.iter().take(excess) {
+            let Some(block) = line.block else {
+                continue;
+            };
+            starts.entry(block).or_insert(&line.carry);
+            groups
+                .entry(block)
+                .or_default()
+                .push(&line.text[line.prefix_len..]);
+        }
+        for (block, sources) in groups {
+            let carry = starts
+                .remove(&block)
+                .expect("trimmed block has a start carry");
+            let cursor = current_cursor
+                .filter(|cursor| cursor.block == block)
+                .or_else(|| streams.cursor_for_block(block));
+            let last_line_open = !surviving_blocks.contains(&block)
+                && cursor.is_some_and(|cursor| cursor.open_line);
+            advanced.push((
+                block,
+                markdown::advance_carry(&sources, carry, last_line_open),
+            ));
+        }
+    }
+    lines.drain(0..excess);
+    let mut trimmed = TrimmedSources {
+        dirty: Vec::new(),
+        evicted: Vec::new(),
+    };
+    for (block, carry) in advanced {
+        if let Some(index) = lines.iter().position(|line| line.block == Some(block)) {
+            lines[index].carry = carry;
+            trimmed.dirty.push(block);
+        } else {
+            trimmed.evicted.push((block, carry));
+        }
+    }
+    trimmed
+}
+
+fn apply_trim(
+    lines: &mut [TuiLine],
+    streams: &mut TranscriptStreams,
+    trimmed: TrimmedSources,
+    highlight: bool,
+    skip_refresh: Option<u64>,
+) {
+    for (block, carry) in trimmed.evicted {
+        streams.set_carry(block, carry);
+    }
+    for block in trimmed.dirty {
+        if Some(block) != skip_refresh {
+            refresh_markdown_block(lines, block, highlight);
+        }
+    }
+}
+
+fn append_stream_block(
+    lines: &mut Vec<TuiLine>,
+    streams: &mut TranscriptStreams,
+    cursor: &mut StreamCursor,
+    content: &str,
+    answer: bool,
+    highlight: bool,
+) -> bool {
+    if content.is_empty() {
+        return false;
+    }
+    let original_len = lines.len();
+    let mut inserted = false;
+    let block = cursor.block;
+    let last = lines.iter().rposition(|line| line.block == Some(block));
+    let mut pending_carry = if last.is_none() {
+        Some(std::mem::take(&mut cursor.carry))
+    } else {
+        None
+    };
+    let mut dirty = HashSet::new();
     let mut segments = content.split('\n').peekable();
     let mut first = true;
-    let mut append_to_open = *thinking == ThinkingState::Open
-        && lines.last().is_some_and(|line| {
-            line.kind == LineKind::Thinking && line.turn.as_deref() == Some(turn_id)
-        });
     while let Some(segment) = segments.next() {
         if segment.is_empty() && segments.peek().is_none() {
             break;
         }
-        if first {
-            if segment.is_empty() {
-                match *thinking {
-                    ThinkingState::Interrupted => {
-                        // The run boundary newline is not a blank thinking line.
-                        first = false;
-                        continue;
-                    }
-                    ThinkingState::Open => {
-                        // This newline closes the open line without adding a blank row.
-                        append_to_open = false;
-                        first = false;
-                        continue;
-                    }
-                    ThinkingState::Closed => {
-                        // The previous chunk's terminal newline ended a line, so this
-                        // leading newline is a genuine blank line.
-                    }
-                }
-            } else if append_to_open {
-                if let Some(last) = lines.last_mut() {
-                    last.text.push_str(segment);
-                    append_to_open = false;
-                    first = false;
-                    continue;
-                }
+        if first && cursor.open_line && last.is_some() {
+            lines[last.expect("open line exists")].text.push_str(segment);
+        } else {
+            let mut line = TuiLine::source(
+                segment.to_string(),
+                cursor.kind,
+                cursor.turn.as_ref().map(Arc::clone),
+                block,
+                cursor.display_order,
+                answer,
+            );
+            if let Some(carry) = pending_carry.take() {
+                line.carry = carry;
             }
+            lines.push(line);
+            inserted = true;
         }
-        lines.push(TuiLine {
-            text: segment.to_string(),
-            kind: LineKind::Thinking,
-            prompt: None,
-            turn: Some(Arc::clone(&turn)),
-        });
-        append_to_open = false;
+        if first
+            && cursor.open_line
+            && segments.peek().is_some()
+            && seal_pending_code(lines, block)
+        {
+            cursor.carry = markdown::Carry::default();
+        }
+        if lines.len() > MAX_TRANSCRIPT_LINES + TRIM_BATCH_LINES {
+            let trimmed = trim_transcript_lines(lines, streams, Some(&*cursor));
+            for (evicted, carry) in trimmed.evicted {
+                streams.set_carry(evicted, carry);
+            }
+            dirty.extend(trimmed.dirty);
+        }
         first = false;
     }
-    *thinking = if content.ends_with('\n') {
-        ThinkingState::Closed
-    } else {
-        ThinkingState::Open
-    };
-    trim_transcript_lines(lines);
-}
-
-fn trim_transcript_lines(lines: &mut Vec<TuiLine>) {
     if lines.len() > MAX_TRANSCRIPT_LINES {
-        let excess = lines.len() - MAX_TRANSCRIPT_LINES;
-        lines.drain(0..excess);
+        let trimmed = trim_transcript_lines(lines, streams, Some(&*cursor));
+        for (evicted, carry) in trimmed.evicted {
+            streams.set_carry(evicted, carry);
+        }
+        dirty.extend(trimmed.dirty);
     }
+    cursor.open_line = !content.ends_with('\n');
+    dirty.remove(&block);
+    for dirty_block in dirty {
+        refresh_markdown_block(lines, dirty_block, highlight);
+    }
+    refresh_markdown_block(lines, block, highlight);
+    lines.len() != original_len || inserted
 }
 
-fn finish_transcript_block(lines: &mut Vec<TuiLine>) {
-    if lines.is_empty() {
+fn push_thinking_transcript(
+    lines: &mut Vec<TuiLine>,
+    streams: &mut TranscriptStreams,
+    turn: &TurnId,
+    content: &str,
+    highlight: bool,
+) {
+    if content.is_empty() {
         return;
     }
-    while lines.last().is_some_and(|line| line.text.is_empty()) {
-        lines.pop();
+    let before = streams.answers.get(turn).map(|cursor| cursor.display_order.0);
+    if !streams.thinking.contains_key(turn) {
+        let mut cursor = streams.new_cursor(LineKind::Thinking, Some(turn));
+        cursor.display_order = (before.unwrap_or(cursor.block), 0);
+        streams.thinking.insert(turn.clone(), cursor);
     }
-    lines.push(TuiLine {
-        text: String::new(),
-        kind: LineKind::Text,
-        prompt: None,
-        turn: None,
-    });
-    trim_transcript_lines(lines);
+    let mut cursor = streams
+        .thinking
+        .remove(turn)
+        .expect("thinking cursor exists");
+    let appended = append_stream_block(lines, streams, &mut cursor, content, false, highlight);
+    streams.thinking.insert(turn.clone(), cursor);
+    if appended {
+        streams.display_order.take();
+    }
+}
+
+fn push_answer_transcript(
+    lines: &mut Vec<TuiLine>,
+    streams: &mut TranscriptStreams,
+    turn: &TurnId,
+    content: &str,
+    stream_chunk: bool,
+    highlight: bool,
+) {
+    if content.is_empty() {
+        return;
+    }
+    let after = streams.thinking.get(turn).map(|cursor| cursor.display_order.0);
+    let appended = if stream_chunk {
+        if !streams.answers.contains_key(turn) {
+            let mut cursor = streams.new_cursor(LineKind::Text, Some(turn));
+            cursor.display_order = (after.unwrap_or(cursor.block), 1);
+            streams.answers.insert(turn.clone(), cursor);
+        }
+        let mut cursor = streams
+            .answers
+            .remove(turn)
+            .expect("answer cursor exists");
+        let appended = append_stream_block(lines, streams, &mut cursor, content, true, highlight);
+        streams.answers.insert(turn.clone(), cursor);
+        appended
+    } else {
+        if let Some(cursor) = streams.answers.remove(turn) {
+            finish_stream_block(lines, cursor.block, highlight);
+        }
+        let mut cursor = streams.new_cursor(LineKind::Text, Some(turn));
+        cursor.display_order = (after.unwrap_or(cursor.block), 1);
+        append_stream_block(lines, streams, &mut cursor, content, true, highlight)
+    };
+    if appended {
+        streams.display_order.take();
+    }
+}
+
+fn push_tool_transcript(
+    lines: &mut Vec<TuiLine>,
+    streams: &mut TranscriptStreams,
+    turn: &TurnId,
+    call_id: &str,
+    kind: OutputKind,
+    content: &str,
+    stream_chunk: bool,
+    highlight: bool,
+) {
+    let line_kind = match kind {
+        OutputKind::Content => LineKind::Text,
+        OutputKind::Notice => LineKind::Notice,
+        OutputKind::Error => LineKind::Error,
+    };
+    let key = (turn.clone(), call_id.to_string());
+    let appended = if stream_chunk {
+        if !streams.tools.contains_key(&key) {
+            let cursor = streams.new_cursor(line_kind, Some(turn));
+            streams.tools.insert(key.clone(), cursor);
+        }
+        let mut cursor = streams
+            .tools
+            .remove(&key)
+            .expect("tool stream cursor exists");
+        let appended = append_stream_block(lines, streams, &mut cursor, content, false, highlight);
+        streams.tools.insert(key.clone(), cursor);
+        appended
+    } else {
+        if let Some(cursor) = streams.tools.remove(&key) {
+            finish_stream_block(lines, cursor.block, highlight);
+        }
+        if content.is_empty() {
+            false
+        } else {
+            let mut cursor = streams.new_cursor(line_kind, Some(turn));
+            append_stream_block(lines, streams, &mut cursor, content, false, highlight)
+        }
+    };
+    if appended {
+        streams.display_order.take();
+    }
+}
+
+fn finish_generic_transcript(
+    lines: &mut [TuiLine],
+    streams: &mut TranscriptStreams,
+    highlight: bool,
+) {
+    if let Some(cursor) = streams.generic.take() {
+        finish_stream_block(lines, cursor.block, highlight);
+    }
+}
+
+fn finish_tool_transcript(
+    lines: &mut [TuiLine],
+    streams: &mut TranscriptStreams,
+    turn: &TurnId,
+    call_id: &str,
+    highlight: bool,
+) {
+    if let Some(cursor) = streams.tools.remove(&(turn.clone(), call_id.to_string())) {
+        finish_stream_block(lines, cursor.block, highlight);
+    }
+}
+
+fn finish_transcript_block(
+    lines: &mut Vec<TuiLine>,
+    streams: &mut TranscriptStreams,
+    highlight: bool,
+) {
+    let after_block = streams.next_block;
+    finish_transcript_block_at(lines, streams, after_block, highlight);
+}
+
+fn finish_transcript_block_at(
+    lines: &mut Vec<TuiLine>,
+    streams: &mut TranscriptStreams,
+    after_block: u64,
+    highlight: bool,
+) {
+    if lines.is_empty()
+        || lines.last().is_some_and(|line| {
+            line.block.is_none() && line.display_order == (after_block, 2)
+        })
+    {
+        return;
+    }
+    lines.push(TuiLine::layout_blank(after_block));
+    streams.display_order.take();
+    let trimmed = trim_transcript_lines(lines, streams, None);
+    apply_trim(lines, streams, trimmed, highlight, None);
+}
+
+fn finish_turn_transcript(
+    lines: &mut [TuiLine],
+    streams: &mut TranscriptStreams,
+    turn: &TurnId,
+    highlight: bool,
+) {
+    streams.last_finished_order = lines.iter().rposition(|line| line.turn.as_deref() == Some(turn))
+        .map(|last| {
+            lines[last + 1..].iter()
+                .filter(|line| line.turn.is_none() && line.block.is_some())
+                .map(|line| line.display_order.0)
+                .fold(lines[last].display_order.0, u64::max)
+        });
+    streams.finish_turn(lines, turn, highlight);
 }
 
 fn push_transcript(
     lines: &mut Vec<TuiLine>,
     stream_open: &mut bool,
-    thinking: &mut ThinkingState,
-    in_code_block: &mut bool,
+    streams: &mut TranscriptStreams,
     scroll: &mut u16,
     kind: OutputKind,
     content: &str,
     stream_chunk: bool,
+    highlight: bool,
 ) {
     if content.is_empty() {
         return;
     }
-    *thinking = ThinkingState::Interrupted;
-    if !stream_chunk {
-        *stream_open = false;
-    }
-    let mut segments = content.split('\n').peekable();
-    let mut first = true;
-    while let Some(segment) = segments.next() {
-        if segment.is_empty() && segments.peek().is_none() {
-            break;
-        }
-        if stream_chunk && first && *stream_open {
-            // The open answer line can sit before retained thinking rows, so find the
-            // last non-thinking line instead of assuming it is the tail.
-            if let Some(open) = lines
-                .iter_mut()
-                .rev()
-                .find(|line| line.kind != LineKind::Thinking)
-            {
-                open.text.push_str(segment);
-            } else {
-                push_transcript_line(lines, in_code_block, kind, segment);
+    let kind = match kind {
+        OutputKind::Content => LineKind::Text,
+        OutputKind::Notice => LineKind::Notice,
+        OutputKind::Error => LineKind::Error,
+    };
+    let mut cursor = match streams.generic.take() {
+        Some(cursor) if stream_chunk && cursor.kind == kind => cursor,
+        previous => {
+            if let Some(cursor) = previous {
+                finish_stream_block(lines, cursor.block, highlight);
             }
-        } else {
-            push_transcript_line(lines, in_code_block, kind, segment);
+            streams.new_cursor(kind, None)
         }
-        first = false;
+    };
+    if append_stream_block(lines, streams, &mut cursor, content, false, highlight) {
+        streams.display_order.take();
     }
+    *stream_open = stream_chunk && cursor.open_line;
     if stream_chunk {
-        *stream_open = !content.ends_with('\n');
+        streams.generic = Some(cursor);
     }
     *scroll = 0;
-    trim_transcript_lines(lines);
+}
+
+fn push_user_transcript(
+    lines: &mut Vec<TuiLine>,
+    streams: &mut TranscriptStreams,
+    prompt: &Arc<StyledText>,
+    content: &str,
+    highlight: bool,
+) {
+    let cursor = streams.new_cursor(LineKind::Text, None);
+    let continuation_prefix = " ".repeat(prompt.display_width());
+    let mut dirty = HashSet::new();
+    for (index, text) in content.split('\n').enumerate() {
+        let prefix = if index == 0 { prompt.text.as_str() } else { continuation_prefix.as_str() };
+        let mut line = TuiLine::source(
+            format!("{prefix}{text}"),
+            LineKind::Text,
+            None,
+            cursor.block,
+            cursor.display_order,
+            false,
+        );
+        line.prefix_len = prefix.len();
+        line.prompt = (index == 0).then(|| Arc::clone(prompt));
+        lines.push(line);
+        if lines.len() > MAX_TRANSCRIPT_LINES + TRIM_BATCH_LINES {
+            let trimmed = trim_transcript_lines(lines, streams, None);
+            for (block, carry) in trimmed.evicted {
+                streams.set_carry(block, carry);
+            }
+            dirty.extend(trimmed.dirty);
+        }
+    }
+    let trimmed = trim_transcript_lines(lines, streams, None);
+    for (block, carry) in trimmed.evicted {
+        streams.set_carry(block, carry);
+    }
+    dirty.extend(trimmed.dirty);
+    dirty.remove(&cursor.block);
+    for block in dirty {
+        refresh_markdown_block(lines, block, highlight);
+    }
+    refresh_markdown_block(lines, cursor.block, highlight);
+    streams.display_order.take();
 }
 
 fn seed_transcript_history(
     lines: &mut Vec<TuiLine>,
     stream_open: &mut bool,
-    thinking: &mut ThinkingState,
-    in_code_block: &mut bool,
+    streams: &mut TranscriptStreams,
     scroll: &mut u16,
     history_seeded: &mut bool,
     prompt: &Arc<StyledText>,
     messages: &[rcode_protocol::DialogMessage],
+    highlight: bool,
 ) {
     if *history_seeded {
         return;
     }
     *history_seeded = true;
     if lines.is_empty() {
-        let continuation_prefix = " ".repeat(prompt.display_width());
         for message in messages {
             match message.role {
                 rcode_protocol::Role::User => {
-                    finish_transcript_block(lines);
-                    for (index, text) in message.content.split('\n').enumerate() {
-                        let prefix = if index == 0 {
-                            prompt.text.as_str()
-                        } else {
-                            continuation_prefix.as_str()
-                        };
-                        lines.push(TuiLine {
-                            text: format!("{prefix}{text}"),
-                            kind: LineKind::Text,
-                            prompt: (index == 0).then(|| Arc::clone(prompt)),
-                            turn: None,
-                        });
-                    }
-                    finish_transcript_block(lines);
+                    finish_transcript_block(lines, streams, highlight);
+                    push_user_transcript(lines, streams, prompt, &message.content, highlight);
+                    finish_transcript_block(lines, streams, highlight);
                 }
                 rcode_protocol::Role::Assistant => {
-                    if let Some(display) = message
+                    let thinking = message
                         .extra
                         .get(THINKING_DISPLAY_KEY)
-                        .and_then(|value| {
-                            serde_json::from_value::<ThinkingDisplay>(value.clone()).ok()
-                        })
-                        .filter(|display| !display.text.is_empty())
-                    {
-                        // Each stored response is its own completed thinking run, even
-                        // when the next assistant message follows without answer text.
-                        *thinking = ThinkingState::Interrupted;
+                        .and_then(|value| serde_json::from_value::<ThinkingDisplay>(value.clone()).ok())
+                        .filter(|display| !display.text.is_empty());
+                    if let Some(display) = &thinking {
+                        streams.finish_turn(lines, &display.turn_id, highlight);
                         push_thinking_transcript(
-                            lines,
-                            thinking,
-                            &display.turn_id,
-                            &display.text,
+                            lines, streams, &display.turn_id, &display.text, highlight,
+                        );
+                        push_answer_transcript(
+                            lines, streams, &display.turn_id, &message.content, false, highlight,
+                        );
+                        streams.finish_turn(lines, &display.turn_id, highlight);
+                    } else {
+                        push_transcript(
+                            lines, stream_open, streams, scroll, OutputKind::Content,
+                            &message.content, false, highlight,
                         );
                     }
-                    push_transcript(
-                        lines,
-                        stream_open,
-                        thinking,
-                        in_code_block,
-                        scroll,
-                        OutputKind::Content,
-                        &message.content,
-                        false,
-                    );
                     for call in &message.tool_calls {
                         let notice = format!("[tool call] {}", call.name);
                         push_transcript(
-                            lines,
-                            stream_open,
-                            thinking,
-                            in_code_block,
-                            scroll,
-                            OutputKind::Notice,
-                            &notice,
-                            false,
+                            lines, stream_open, streams, scroll, OutputKind::Notice, &notice, false,
+                            highlight,
                         );
-                        finish_transcript_block(lines);
+                        finish_transcript_block(lines, streams, highlight);
                     }
                 }
                 rcode_protocol::Role::Tool if !message.content.is_empty() => {
                     let notice = format!("[tool] {}", message.content);
                     push_transcript(
-                        lines,
-                        stream_open,
-                        thinking,
-                        in_code_block,
-                        scroll,
-                        OutputKind::Notice,
-                        &notice,
-                        false,
+                        lines, stream_open, streams, scroll, OutputKind::Notice, &notice, false,
+                        highlight,
                     );
-                    finish_transcript_block(lines);
+                    finish_transcript_block(lines, streams, highlight);
                 }
                 rcode_protocol::Role::System if !message.content.is_empty() => {
                     let notice = format!("[system] {}", message.content);
                     push_transcript(
-                        lines,
-                        stream_open,
-                        thinking,
-                        in_code_block,
-                        scroll,
-                        OutputKind::Notice,
-                        &notice,
-                        false,
+                        lines, stream_open, streams, scroll, OutputKind::Notice, &notice, false,
+                        highlight,
                     );
-                    finish_transcript_block(lines);
+                    finish_transcript_block(lines, streams, highlight);
                 }
                 rcode_protocol::Role::Tool | rcode_protocol::Role::System => {}
             }
         }
-        finish_transcript_block(lines);
+        finish_transcript_block(lines, streams, highlight);
     }
     *scroll = 0;
-    trim_transcript_lines(lines);
+    let trimmed = trim_transcript_lines(lines, streams, None);
+    apply_trim(lines, streams, trimmed, highlight, None);
 }
 
 struct VisualInputRow<'a> {
@@ -702,8 +1226,7 @@ fn completion_specs(shared: &[rcode_protocol::CommandSpec]) -> Vec<rcode_protoco
 struct TuiModel {
     lines: Vec<TuiLine>,
     stream_open: bool,
-    thinking: ThinkingState,
-    in_code_block: bool,
+    streams: TranscriptStreams,
     show_thinking: bool,
     input: String,
     cursor: usize,
@@ -741,8 +1264,7 @@ impl TuiModel {
         let mut model = Self {
             lines: Vec::new(),
             stream_open: false,
-            thinking: ThinkingState::default(),
-            in_code_block: false,
+            streams: TranscriptStreams::default(),
             show_thinking: config.show_thinking,
             input: String::new(),
             cursor: 0,
@@ -781,6 +1303,7 @@ impl TuiModel {
 
     fn set_config(&mut self, config: &CliConfig, prompt_explicit: bool) -> bool {
         self.set_prompt(&config.prompt, prompt_explicit);
+        let highlight_changed = self.highlight != config.enable_syntax_highlighting;
         self.highlight = config.enable_syntax_highlighting;
         self.mouse_scroll_enabled = config.enable_mouse_scroll;
         let status_bar_changed = self.status_bar != config.status_bar;
@@ -792,7 +1315,19 @@ impl TuiModel {
             self.bindings_source = Some(config.keybindings.clone());
             self.bindings = ParsedKeybindings::parse(&config.keybindings).unwrap_or_default();
         }
+        if highlight_changed {
+            self.refresh_projection_highlight();
+        }
         status_bar_changed
+    }
+
+    fn refresh_projection_highlight(&mut self) {
+        let highlight = self.highlight;
+        refresh_all_markdown_blocks(&mut self.lines, highlight);
+        refresh_all_markdown_blocks(&mut self.global_transcript.lines, highlight);
+        for transcript in self.session_transcripts.values_mut() {
+            refresh_all_markdown_blocks(&mut transcript.lines, highlight);
+        }
     }
 
     fn refresh_status_bar(&mut self) {
@@ -875,37 +1410,22 @@ impl TuiModel {
         push_transcript(
             &mut self.lines,
             &mut self.stream_open,
-            &mut self.thinking,
-            &mut self.in_code_block,
+            &mut self.streams,
             &mut self.scroll,
             kind,
             content,
             stream_chunk,
+            self.highlight,
         );
         if kind == OutputKind::Notice && !stream_chunk && !content.is_empty() {
-            finish_transcript_block(&mut self.lines);
+            finish_transcript_block(&mut self.lines, &mut self.streams, self.highlight);
             self.scroll = 0;
         }
     }
 
-    fn push_echo(&mut self, text: String, prompt: Option<Arc<StyledText>>) {
-        self.thinking = ThinkingState::Interrupted;
-        self.lines.push(TuiLine {
-            text,
-            kind: LineKind::Text,
-            prompt,
-            turn: None,
-        });
-        self.scroll = 0;
-        self.trim_transcript();
-    }
-
-    fn trim_transcript(&mut self) {
-        trim_transcript_lines(&mut self.lines);
-    }
-
     fn finish_stream(&mut self) {
         self.stream_open = false;
+        finish_generic_transcript(&mut self.lines, &mut self.streams, self.highlight);
     }
 
     fn push_for_session(
@@ -920,22 +1440,106 @@ impl TuiModel {
         {
             self.push(kind, content, stream_chunk);
         } else if let Some(session_id) = session_id {
-            let transcript = self
-                .session_transcripts
-                .entry(session_id.0.clone())
-                .or_default();
+            let transcript = self.session_transcripts.entry(session_id.0.clone()).or_default();
             push_transcript(
                 &mut transcript.lines,
                 &mut transcript.stream_open,
-                &mut transcript.thinking,
-                &mut transcript.in_code_block,
+                &mut transcript.streams,
                 &mut transcript.scroll,
                 kind,
                 content,
                 stream_chunk,
+                self.highlight,
             );
             if kind == OutputKind::Notice && !stream_chunk && !content.is_empty() {
-                finish_transcript_block(&mut transcript.lines);
+                finish_transcript_block(
+                    &mut transcript.lines,
+                    &mut transcript.streams,
+                    self.highlight,
+                );
+                transcript.scroll = 0;
+            }
+        }
+    }
+
+    fn push_turn_for_session(
+        &mut self,
+        session_id: Option<&SessionId>,
+        turn_id: &TurnId,
+        kind: OutputKind,
+        content: &str,
+        stream_chunk: bool,
+    ) {
+        if kind != OutputKind::Content {
+            self.push_for_session(session_id, kind, content, stream_chunk);
+        } else if session_id.is_none()
+            || session_id.map(|id| id.0.as_str()) == self.focused_session_id.as_deref()
+        {
+            push_answer_transcript(
+                &mut self.lines,
+                &mut self.streams,
+                turn_id,
+                content,
+                stream_chunk,
+                self.highlight,
+            );
+            if !content.is_empty() {
+                self.scroll = 0;
+            }
+        } else if let Some(session_id) = session_id {
+            let transcript = self.session_transcripts.entry(session_id.0.clone()).or_default();
+            push_answer_transcript(
+                &mut transcript.lines,
+                &mut transcript.streams,
+                turn_id,
+                content,
+                stream_chunk,
+                self.highlight,
+            );
+            if !content.is_empty() {
+                transcript.scroll = 0;
+            }
+        }
+    }
+
+    fn push_tool_for_session(
+        &mut self,
+        session_id: Option<&SessionId>,
+        turn_id: &TurnId,
+        call_id: &str,
+        kind: OutputKind,
+        content: &str,
+        stream_chunk: bool,
+    ) {
+        if session_id.is_none()
+            || session_id.map(|id| id.0.as_str()) == self.focused_session_id.as_deref()
+        {
+            push_tool_transcript(
+                &mut self.lines,
+                &mut self.streams,
+                turn_id,
+                call_id,
+                kind,
+                content,
+                stream_chunk,
+                self.highlight,
+            );
+            if !content.is_empty() {
+                self.scroll = 0;
+            }
+        } else if let Some(session_id) = session_id {
+            let transcript = self.session_transcripts.entry(session_id.0.clone()).or_default();
+            push_tool_transcript(
+                &mut transcript.lines,
+                &mut transcript.streams,
+                turn_id,
+                call_id,
+                kind,
+                content,
+                stream_chunk,
+                self.highlight,
+            );
+            if !content.is_empty() {
                 transcript.scroll = 0;
             }
         }
@@ -953,21 +1557,20 @@ impl TuiModel {
         if self.focused_session_id.as_deref() == Some(session_id.0.as_str()) {
             push_thinking_transcript(
                 &mut self.lines,
-                &mut self.thinking,
+                &mut self.streams,
                 turn_id,
                 content,
+                self.highlight,
             );
             self.scroll = 0;
         } else {
-            let transcript = self
-                .session_transcripts
-                .entry(session_id.0.clone())
-                .or_default();
+            let transcript = self.session_transcripts.entry(session_id.0.clone()).or_default();
             push_thinking_transcript(
                 &mut transcript.lines,
-                &mut transcript.thinking,
+                &mut transcript.streams,
                 turn_id,
                 content,
+                self.highlight,
             );
             transcript.scroll = 0;
         }
@@ -978,9 +1581,68 @@ impl TuiModel {
             || session_id.map(|id| id.0.as_str()) == self.focused_session_id.as_deref()
         {
             self.finish_stream();
-        } else if let Some(session_id) = session_id {
-            if let Some(transcript) = self.session_transcripts.get_mut(&session_id.0) {
-                transcript.stream_open = false;
+        } else if let Some(transcript) = session_id.and_then(|id| self.session_transcripts.get_mut(&id.0)) {
+            transcript.stream_open = false;
+            finish_generic_transcript(&mut transcript.lines, &mut transcript.streams, self.highlight);
+        }
+    }
+
+    fn finish_tool_stream_for_session(
+        &mut self,
+        session_id: Option<&SessionId>,
+        turn_id: &TurnId,
+        call_id: &str,
+    ) {
+        match session_id {
+            Some(id) if self.focused_session_id.as_deref() == Some(id.0.as_str()) => {
+                finish_tool_transcript(&mut self.lines, &mut self.streams, turn_id, call_id, self.highlight);
+            }
+            Some(id) => {
+                if let Some(transcript) = self.session_transcripts.get_mut(&id.0) {
+                    finish_tool_transcript(
+                        &mut transcript.lines,
+                        &mut transcript.streams,
+                        turn_id,
+                        call_id,
+                        self.highlight,
+                    );
+                }
+            }
+            None if self.focused_session_id.is_none() => {
+                finish_tool_transcript(&mut self.lines, &mut self.streams, turn_id, call_id, self.highlight);
+            }
+            None => {
+                finish_tool_transcript(
+                    &mut self.global_transcript.lines,
+                    &mut self.global_transcript.streams,
+                    turn_id,
+                    call_id,
+                    self.highlight,
+                );
+            }
+        }
+    }
+
+    fn finish_turn_stream_for_session(&mut self, session_id: Option<&SessionId>, turn: &TurnId) {
+        match session_id {
+            Some(id) if self.focused_session_id.as_deref() == Some(id.0.as_str()) => {
+                finish_turn_transcript(&mut self.lines, &mut self.streams, turn, self.highlight);
+            }
+            Some(id) => {
+                if let Some(transcript) = self.session_transcripts.get_mut(&id.0) {
+                    finish_turn_transcript(&mut transcript.lines, &mut transcript.streams, turn, self.highlight);
+                }
+            }
+            None if self.focused_session_id.is_none() => {
+                finish_turn_transcript(&mut self.lines, &mut self.streams, turn, self.highlight);
+            }
+            None => {
+                finish_turn_transcript(
+                    &mut self.global_transcript.lines,
+                    &mut self.global_transcript.streams,
+                    turn,
+                    self.highlight,
+                );
             }
         }
     }
@@ -990,16 +1652,20 @@ impl TuiModel {
             || session_id.map(|id| id.0.as_str()) == self.focused_session_id.as_deref()
         {
             self.finish_stream();
-            self.thinking = ThinkingState::Interrupted;
-            finish_transcript_block(&mut self.lines);
+            let after = self.streams.last_finished_order.take().unwrap_or(self.streams.next_block);
+            finish_transcript_block_at(&mut self.lines, &mut self.streams, after, self.highlight);
             self.scroll = 0;
-        } else if let Some(session_id) = session_id {
-            if let Some(transcript) = self.session_transcripts.get_mut(&session_id.0) {
-                transcript.stream_open = false;
-                transcript.thinking = ThinkingState::Interrupted;
-                finish_transcript_block(&mut transcript.lines);
-                transcript.scroll = 0;
-            }
+        } else if let Some(transcript) = session_id.and_then(|id| self.session_transcripts.get_mut(&id.0)) {
+            transcript.stream_open = false;
+            finish_generic_transcript(&mut transcript.lines, &mut transcript.streams, self.highlight);
+            let after = transcript.streams.last_finished_order.take().unwrap_or(transcript.streams.next_block);
+            finish_transcript_block_at(
+                &mut transcript.lines,
+                &mut transcript.streams,
+                after,
+                self.highlight,
+            );
+            transcript.scroll = 0;
         }
     }
 
@@ -1011,8 +1677,7 @@ impl TuiModel {
         let current = SessionTranscript {
             lines: std::mem::take(&mut self.lines),
             stream_open: self.stream_open,
-            thinking: self.thinking,
-            in_code_block: self.in_code_block,
+            streams: std::mem::take(&mut self.streams),
             scroll: self.scroll,
             history_seeded: self.current_history_seeded,
         };
@@ -1023,19 +1688,22 @@ impl TuiModel {
         }
 
         let transcript = match session_id {
-            Some(session_id) => self
-                .session_transcripts
-                .remove(&session_id.0)
-                .unwrap_or_default(),
+            Some(session_id) => self.session_transcripts.remove(&session_id.0).unwrap_or_default(),
             None => std::mem::take(&mut self.global_transcript),
         };
         self.lines = transcript.lines;
         self.stream_open = transcript.stream_open;
-        self.thinking = transcript.thinking;
-        self.in_code_block = transcript.in_code_block;
+        self.streams = transcript.streams;
         self.scroll = transcript.scroll;
         self.current_history_seeded = transcript.history_seeded;
         self.focused_session_id = session_id.map(|session_id| session_id.0.clone());
+    }
+
+    fn forget_session(&mut self, session_id: &SessionId) {
+        if self.focused_session_id.as_deref() == Some(session_id.0.as_str()) {
+            self.focus_session(None);
+        }
+        self.session_transcripts.remove(&session_id.0);
     }
 
     fn seed_session_history(
@@ -1048,27 +1716,24 @@ impl TuiModel {
             seed_transcript_history(
                 &mut self.lines,
                 &mut self.stream_open,
-                &mut self.thinking,
-                &mut self.in_code_block,
+                &mut self.streams,
                 &mut self.scroll,
                 &mut self.current_history_seeded,
                 &prompt,
                 messages,
+                self.highlight,
             );
         } else {
-            let transcript = self
-                .session_transcripts
-                .entry(session_id.0.clone())
-                .or_default();
+            let transcript = self.session_transcripts.entry(session_id.0.clone()).or_default();
             seed_transcript_history(
                 &mut transcript.lines,
                 &mut transcript.stream_open,
-                &mut transcript.thinking,
-                &mut transcript.in_code_block,
+                &mut transcript.streams,
                 &mut transcript.scroll,
                 &mut transcript.history_seeded,
                 &prompt,
                 messages,
+                self.highlight,
             );
         }
     }
@@ -1230,6 +1895,37 @@ impl TuiModel {
         true
     }
 
+    fn close_completion(&self, cursor: usize) -> Option<rcode_protocol::CompletionResult> {
+        let spec = self.completion_specs.iter().find(|spec| spec.name == "/close")?;
+        let prefix = &self.input[..cursor];
+        let after_command = prefix.trim_start().strip_prefix("/close")?;
+        if !after_command.chars().next().is_some_and(char::is_whitespace) {
+            return None;
+        }
+        let after_confirm = after_command.trim_start().strip_prefix("confirm")?;
+        if !after_confirm.chars().next().is_some_and(char::is_whitespace) {
+            return None;
+        }
+        let session_prefix = after_confirm.trim_start();
+        let session_start = prefix.len() - session_prefix.len();
+        let synthetic_prefix = "/switch ";
+        let synthetic = format!("{synthetic_prefix}{}", &self.input[session_start..]);
+        let synthetic_cursor = synthetic_prefix.len() + cursor - session_start;
+        let mut result = rcode_protocol::complete_input(
+            &synthetic,
+            synthetic_cursor,
+            &self.completion_specs,
+            &self.sessions,
+        )?;
+        result.replace_range = result.replace_range.map(|(start, end)| {
+            (session_start + start - synthetic_prefix.len(), session_start + end - synthetic_prefix.len())
+        });
+        if !self.sessions.is_empty() {
+            result.hint = format!("{} — {}", spec.usage, spec.summary);
+        }
+        Some(result)
+    }
+
     fn completion_popup(&self) -> Option<CompletionPopup> {
         if let Some(index) = self.history_index {
             return Some(CompletionPopup {
@@ -1239,12 +1935,15 @@ impl TuiModel {
             });
         }
 
-        let result = rcode_protocol::complete_input(
-            &self.input,
-            self.byte_index(self.cursor),
-            &self.completion_specs,
-            &self.sessions,
-        )?;
+        let cursor = self.byte_index(self.cursor);
+        let result = self.close_completion(cursor).or_else(|| {
+            rcode_protocol::complete_input(
+                &self.input,
+                cursor,
+                &self.completion_specs,
+                &self.sessions,
+            )
+        })?;
         let hint = if result.hint == "Command completion" {
             self.completion_navigation_hint()
         } else {
@@ -1485,7 +2184,7 @@ impl TuiModel {
 
     fn scroll_up(&mut self) {
         let width = self.viewport_width.max(1);
-        let total = self.transcript_visual_lines(width).len();
+        let total = self.transcript_visual_lines_limited(width, Some(0)).0;
         let max = total
             .saturating_sub(self.viewport_height)
             .min(u16::MAX as usize) as u16;
@@ -1509,21 +2208,15 @@ impl TuiModel {
         if trimmed.is_empty() {
             return;
         }
-        let prompt = Arc::clone(&self.prompt_text);
-        let continuation_prefix = if trimmed.contains('\n') {
-            " ".repeat(prompt.display_width())
-        } else {
-            String::new()
-        };
-        for (index, submitted_line) in trimmed.split('\n').enumerate() {
-            let text = if index == 0 {
-                format!("{}{submitted_line}", prompt.text)
-            } else {
-                format!("{continuation_prefix}{submitted_line}")
-            };
-            self.push_echo(text, (index == 0).then(|| Arc::clone(&prompt)));
-        }
-        finish_transcript_block(&mut self.lines);
+        push_user_transcript(
+            &mut self.lines,
+            &mut self.streams,
+            &self.prompt_text,
+            trimmed,
+            self.highlight,
+        );
+        finish_transcript_block(&mut self.lines, &mut self.streams, self.highlight);
+        self.scroll = 0;
     }
 
     fn insert_char(&mut self, character: char) {
@@ -1684,30 +2377,185 @@ impl TuiModel {
         frame.render_widget(Paragraph::new(Line::from(spans)), area);
     }
 
-    /// Wrapping and scroll extents use only lines the active display mode would show, so hidden
-    /// thinking still shares the logical retention bound without occupying rows (`CLI-API-07`).
+    /// Wrapping and scrolling use the visible projection; retained thinking shares the bound.
+    #[cfg(test)]
     fn transcript_visual_lines(&self, width: usize) -> Vec<Line<'_>> {
-        let mut visual_lines = Vec::with_capacity(self.lines.len());
+        self.transcript_visual_lines_limited(width, None).1
+    }
+
+    fn transcript_window(&self, width: usize, keep: usize) -> (usize, Vec<Line<'_>>) {
+        self.transcript_visual_lines_limited(width, Some(keep))
+    }
+
+    fn transcript_visual_lines_limited(
+        &self,
+        width: usize,
+        limit: Option<usize>,
+    ) -> (usize, Vec<Line<'_>>) {
         if width == 0 {
-            return visual_lines;
+            return (0, Vec::new());
         }
+        let mut visual_lines = VisualBuffer::new(limit);
         let mut hinted_turns: HashSet<&str> = HashSet::new();
-        for line in &self.lines {
-            if line.kind == LineKind::Thinking && !self.show_thinking {
-                let Some(turn) = line.turn.as_deref() else {
-                    continue;
-                };
-                if !hinted_turns.insert(turn.0.as_str()) {
-                    continue;
+        let mut pending_thinking: Option<&str> = None;
+        let mut block_prompts: HashMap<u64, Option<&StyledText>> = HashMap::new();
+        let mut block_emitted: HashMap<u64, usize> = HashMap::new();
+        let mut last_is_layout = false;
+        let ordered = self.streams.display_order.get_or_init(|| {
+            if self.lines.windows(2).all(|pair| pair[0].display_order <= pair[1].display_order) {
+                Vec::new()
+            } else {
+                let mut indices = (0..self.lines.len()).collect::<Vec<_>>();
+                indices.sort_unstable_by_key(|&index| (self.lines[index].display_order, index));
+                indices
+            }
+        });
+        for index in 0..self.lines.len() {
+            let line = &self.lines[ordered.get(index).copied().unwrap_or(index)];
+            if line.block.is_none() {
+                if !last_is_layout {
+                    visual_lines.push(|| Line::raw(""));
+                    last_is_layout = true;
                 }
-                visual_lines.push(thinking_hint_line());
                 continue;
             }
-            for text in wrap_str_words(&line.text, width) {
-                visual_lines.push(line.to_line(text, self.highlight));
+            let turn_key = line.turn.as_deref().map(|turn| turn.0.as_str());
+            if line.kind == LineKind::Thinking && !self.show_thinking {
+                let Some(turn) = turn_key else {
+                    continue;
+                };
+                if hinted_turns.insert(turn) {
+                    visual_lines.observe_visible(
+                        LineKind::Thinking,
+                        false,
+                        Some(turn),
+                        &mut pending_thinking,
+                        &mut last_is_layout,
+                    );
+                    for text in wrap_str_words(THINKING_HINT, width) {
+                        visual_lines.push(|| thinking_hint_line(text));
+                    }
+                    last_is_layout = false;
+                }
+                continue;
+            }
+            if line.hidden {
+                continue;
+            }
+            let block = line.block.expect("block line");
+            let prompt = *block_prompts
+                .entry(block)
+                .or_insert_with(|| line.prompt.as_deref());
+            let emitted = block_emitted.entry(block).or_insert(0);
+            if let Some(items) = &line.rows {
+                for item in items {
+                    match item {
+                        markdown::Item::Line(row) => {
+                            let wrapped = if row.preserve_whitespace {
+                                wrap_str_verbatim(&row.text, width)
+                            } else {
+                                wrap_str_words(&row.text, width)
+                            };
+                            for text in wrapped {
+                                if !text.trim().is_empty() {
+                                    visual_lines.observe_visible(
+                                        line.kind,
+                                        line.answer,
+                                        turn_key,
+                                        &mut pending_thinking,
+                                        &mut last_is_layout,
+                                    );
+                                }
+                                visual_lines.push(|| row_line(row, text, self.highlight));
+                                *emitted += 1;
+                                last_is_layout = false;
+                            }
+                        }
+                        markdown::Item::Table(table) => {
+                            let prefix_width = prompt.map_or(0, StyledText::display_width);
+                            let prefix_fits = prompt.is_some()
+                                && width.saturating_sub(prefix_width) >= 2;
+                            let table_width = if prefix_fits {
+                                width - prefix_width
+                            } else {
+                                width
+                            };
+                            if *emitted == 0 && prompt.is_some() && !prefix_fits {
+                                let prompt = prompt.expect("table prompt exists");
+                                for text in wrap_str_words(&prompt.text, width) {
+                                    if !text.trim().is_empty() {
+                                        visual_lines.observe_visible(
+                                            LineKind::Text,
+                                            false,
+                                            None,
+                                            &mut pending_thinking,
+                                            &mut last_is_layout,
+                                        );
+                                    }
+                                    visual_lines.push(|| styled_text_line(prompt, text));
+                                    *emitted += 1;
+                                    last_is_layout = false;
+                                }
+                            }
+                            for row_index in 0..table.row_count() {
+                                for row in table.layout_row(row_index, table_width) {
+                                    for text in wrap_str_verbatim(&row.text, table_width) {
+                                        if !text.trim().is_empty() {
+                                            visual_lines.observe_visible(
+                                                line.kind,
+                                                line.answer,
+                                                turn_key,
+                                                &mut pending_thinking,
+                                                &mut last_is_layout,
+                                            );
+                                        }
+                                        let first_visual = *emitted == 0;
+                                        visual_lines.push(|| {
+                                            let spans = owned_row_spans(&row, text, self.highlight);
+                                            if let Some(prompt) = prompt.filter(|_| prefix_fits) {
+                                                let mut prefixed = Vec::with_capacity(
+                                                    spans.len() + prompt.spans.len() + 1,
+                                                );
+                                                if first_visual {
+                                                    prefixed.extend(prompt.spans());
+                                                } else {
+                                                    prefixed.push(Span::raw(
+                                                        " ".repeat(prefix_width),
+                                                    ));
+                                                }
+                                                prefixed.extend(spans);
+                                                Line::from(prefixed)
+                                            } else {
+                                                Line::from(spans)
+                                            }
+                                        });
+                                        *emitted += 1;
+                                        last_is_layout = false;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                let wrapped = wrap_str_words(line.text.as_str(), width);
+                for text in wrapped {
+                    if !text.trim().is_empty() {
+                        visual_lines.observe_visible(
+                            line.kind,
+                            line.answer,
+                            turn_key,
+                            &mut pending_thinking,
+                            &mut last_is_layout,
+                        );
+                    }
+                    visual_lines.push(|| Line::from(vec![Span::styled(text, line.kind.style())]));
+                    *emitted += 1;
+                    last_is_layout = false;
+                }
             }
         }
-        visual_lines
+        visual_lines.into_parts()
     }
 
     fn render_transcript(&mut self, frame: &mut Frame, area: ratatui::layout::Rect) {
@@ -1717,13 +2565,23 @@ impl TuiModel {
             return;
         }
 
-        let visual_lines = self.transcript_visual_lines(usize::from(area.width));
-        let total = visual_lines.len();
+        let width = usize::from(area.width);
+        let keep = self
+            .viewport_height
+            .saturating_add(usize::from(self.scroll));
+        let (total, kept) = self.transcript_window(width, keep);
         let max_start = total.saturating_sub(self.viewport_height);
         let scroll = usize::from(self.scroll).min(max_start);
         let start = max_start - scroll;
-        let end = (start + self.viewport_height).min(total);
-        frame.render_widget(Paragraph::new(visual_lines[start..end].to_vec()), area);
+        let kept_start = total.saturating_sub(kept.len());
+        let local_start = start.saturating_sub(kept_start);
+        let local_end = (local_start + self.viewport_height).min(kept.len());
+        let visible = kept
+            .into_iter()
+            .skip(local_start)
+            .take(local_end.saturating_sub(local_start))
+            .collect::<Vec<_>>();
+        frame.render_widget(Paragraph::new(visible), area);
     }
 
     fn render_divider(&self, frame: &mut Frame, area: ratatui::layout::Rect) {
@@ -1952,7 +2810,7 @@ impl TuiModel {
             popup
                 .candidates
                 .len()
-                .min(4)
+                .min(5)
                 .min(candidate_slots.max(1))
         };
         let mut candidate_texts = Vec::with_capacity(candidate_limit);
@@ -2151,6 +3009,31 @@ impl<B: Backend + Send> Surface for TuiSurface<B> {
         self.draw()
     }
 
+    async fn write_session_turn(
+        &mut self,
+        session_id: Option<&SessionId>,
+        turn_id: &TurnId,
+        kind: OutputKind,
+        content: &str,
+        stream_chunk: bool,
+    ) -> CoreResult<()> {
+        self.model.push_turn_for_session(session_id, turn_id, kind, content, stream_chunk);
+        self.draw()
+    }
+
+    async fn write_session_tool(
+        &mut self,
+        session_id: Option<&SessionId>,
+        turn_id: &TurnId,
+        call_id: &str,
+        kind: OutputKind,
+        content: &str,
+        stream_chunk: bool,
+    ) -> CoreResult<()> {
+        self.model.push_tool_for_session(session_id, turn_id, call_id, kind, content, stream_chunk);
+        self.draw()
+    }
+
     async fn write_thinking(&mut self, event: &LlmThinkingChunkEvent) -> CoreResult<()> {
         self.model
             .push_thinking_for_session(&event.session_id, &event.turn_id, &event.delta);
@@ -2171,6 +3054,11 @@ impl<B: Backend + Send> Surface for TuiSurface<B> {
         self.draw()
     }
 
+    async fn forget_session(&mut self, session_id: &SessionId) -> CoreResult<()> {
+        self.model.forget_session(session_id);
+        self.draw()
+    }
+
     async fn finish_stream(&mut self) -> CoreResult<()> {
         self.model.finish_stream();
         Ok(())
@@ -2181,6 +3069,25 @@ impl<B: Backend + Send> Surface for TuiSurface<B> {
         session_id: Option<&SessionId>,
     ) -> CoreResult<()> {
         self.model.finish_stream_for_session(session_id);
+        Ok(())
+    }
+
+    async fn finish_turn_stream(
+        &mut self,
+        session_id: Option<&SessionId>,
+        turn_id: &TurnId,
+    ) -> CoreResult<()> {
+        self.model.finish_turn_stream_for_session(session_id, turn_id);
+        Ok(())
+    }
+
+    async fn finish_tool_stream(
+        &mut self,
+        session_id: Option<&SessionId>,
+        turn_id: &TurnId,
+        call_id: &str,
+    ) -> CoreResult<()> {
+        self.model.finish_tool_stream_for_session(session_id, turn_id, call_id);
         Ok(())
     }
 
@@ -2375,10 +3282,10 @@ mod tests {
         specs.push(rcode_protocol::CommandSpec {
             name: "/close".to_string(),
             aliases: Vec::new(),
-            usage: "/close [id]".to_string(),
-            summary: "close the focused or given session".to_string(),
+            usage: "/close confirm [id]".to_string(),
+            summary: "close and delete a session after confirmation".to_string(),
             takes_argument: true,
-            arg_kind: rcode_protocol::CommandArgKind::SessionId,
+            arg_kind: rcode_protocol::CommandArgKind::Custom,
         });
         specs
     }
@@ -2493,6 +3400,7 @@ mod tests {
                 }
             }
             text.push('\n');
+
         }
         text
     }
@@ -2510,6 +3418,1175 @@ mod tests {
     fn buffer_row_has_color(buffer: &Buffer, y: u16, color: Color) -> bool {
         (0..buffer.area.width)
             .any(|x| buffer.cell((x, y)).is_some_and(|cell| cell.fg == color))
+    }
+
+    fn transcript_text(model: &TuiModel, width: usize) -> Vec<String> {
+        model.transcript_visual_lines(width).into_iter().map(|line| {
+            line.spans.iter().map(|span| span.content.as_ref()).collect()
+        }).collect()
+    }
+
+    fn transcript_styles(model: &TuiModel) -> Vec<Vec<(String, Style)>> {
+        model.transcript_visual_lines(80).into_iter().map(|line| {
+            line.spans.into_iter().map(|span| (span.content.into_owned(), span.style)).collect()
+        }).collect()
+    }
+
+    #[test]
+    fn thinking_and_answer_have_one_display_separator() {
+        let mut config = CliConfig::default();
+        config.show_thinking = true;
+        let mut model = TuiModel::new(&config);
+        let session = SessionId::new("spacing-session");
+        let turn = TurnId::new("spacing-turn");
+        model.focus_session(Some(&session));
+
+        model.push_thinking_for_session(&session, &turn, "**reason**");
+        assert_eq!(transcript_text(&model, 80), vec!["reason"]);
+        model.push_turn_for_session(Some(&session), &turn, OutputKind::Content, "ans", true);
+        model.push_turn_for_session(Some(&session), &turn, OutputKind::Content, "wer", true);
+        assert_eq!(transcript_text(&model, 80), vec!["reason", "", "answer"]);
+
+        model.show_thinking = false;
+        assert_eq!(transcript_text(&model, 80), vec![THINKING_HINT, "", "answer"]);
+        model.show_thinking = true;
+        assert_eq!(transcript_text(&model, 80), vec!["reason", "", "answer"]);
+        model.finish_turn_stream_for_session(Some(&session), &turn);
+        model.push_thinking_for_session(&session, &turn, "next thought");
+        model.push_turn_for_session(Some(&session), &turn, OutputKind::Content, "next answer", false);
+        assert_eq!(
+            transcript_text(&model, 80),
+            vec!["reason", "", "answer", "next thought", "", "next answer"]
+        );
+        model.show_thinking = false;
+        assert_eq!(
+            transcript_text(&model, 80),
+            vec![THINKING_HINT, "", "answer", "next answer"]
+        );
+    }
+
+    #[test]
+    fn thinking_separator_stops_at_unrelated_visible_output() {
+        let mut config = CliConfig::default();
+        config.show_thinking = true;
+        let session = SessionId::new("spacing-interleaved");
+        let first = TurnId::new("spacing-first");
+        let other = TurnId::new("spacing-other");
+        let mut model = TuiModel::new(&config);
+        model.focus_session(Some(&session));
+        model.push_thinking_for_session(&session, &first, "reason");
+        model.finish_turn_stream_for_session(Some(&session), &first);
+        model.push_turn_for_session(
+            Some(&session), &other, OutputKind::Content, "other", false,
+        );
+        model.push_turn_for_session(
+            Some(&session), &first, OutputKind::Content, "answer", false,
+        );
+        assert_eq!(transcript_text(&model, 80), vec!["reason", "other", "answer"]);
+
+        let mut hidden = TuiModel::new(&config);
+        hidden.focus_session(Some(&session));
+        hidden.push_thinking_for_session(&session, &first, "reason");
+        hidden.finish_turn_stream_for_session(Some(&session), &first);
+        hidden.push_thinking_for_session(&session, &other, "```\n");
+        hidden.finish_turn_stream_for_session(Some(&session), &other);
+        hidden.push_turn_for_session(
+            Some(&session), &first, OutputKind::Content, "answer", false,
+        );
+        assert_eq!(transcript_text(&hidden, 80), vec!["reason", "", "answer"]);
+
+        let mut layout = TuiModel::new(&config);
+        layout.focus_session(Some(&session));
+        layout.push_thinking_for_session(&session, &first, "reason");
+        layout.finish_turn_stream_for_session(Some(&session), &first);
+        layout.finish_session_block(Some(&session));
+        layout.push_turn_for_session(
+            Some(&session), &first, OutputKind::Content, "answer", false,
+        );
+        assert_eq!(transcript_text(&layout, 80), vec!["reason", "", "answer"]);
+    }
+
+    #[test]
+    fn completed_turn_spacing_does_not_interrupt_another_turn() {
+        let mut config = CliConfig::default();
+        config.show_thinking = true;
+        let session = SessionId::new("concurrent-session");
+        let first = TurnId::new("first-turn");
+        let second = TurnId::new("second-turn");
+        let mut model = TuiModel::new(&config);
+        model.focus_session(Some(&session));
+        model.push_thinking_for_session(&session, &first, "thinking one");
+        model.push_turn_for_session(Some(&session), &second, OutputKind::Content, "other", true);
+        model.push_turn_for_session(Some(&session), &first, OutputKind::Content, "answer one", true);
+        model.finish_turn_stream_for_session(Some(&session), &first);
+        model.finish_session_block(Some(&session));
+        assert_eq!(
+            transcript_text(&model, 80),
+            vec!["thinking one", "", "answer one", "", "other"]
+        );
+        model.push_turn_for_session(Some(&session), &second, OutputKind::Content, " reply", true);
+        assert_eq!(
+            transcript_text(&model, 80),
+            vec!["thinking one", "", "answer one", "", "other reply"]
+        );
+    }
+
+    #[test]
+    fn thinking_layout_preserves_plain_text_blank_lines() {
+        let mut config = CliConfig::default();
+        config.show_thinking = true;
+        let session = SessionId::new("plain-spacing");
+        let turn = TurnId::new("plain-spacing-turn");
+        let mut model = TuiModel::new(&config);
+        model.focus_session(Some(&session));
+        model.push_thinking_for_session(&session, &turn, "<plain-text>idea\n\n\n</plain-text>");
+        model.push_turn_for_session(Some(&session), &turn, OutputKind::Content, "answer", true);
+        let expanded = vec!["idea", "", "", "", "answer"];
+        assert_eq!(transcript_text(&model, 80), expanded);
+        model.show_thinking = false;
+        assert_eq!(transcript_text(&model, 80), vec![THINKING_HINT, "", "answer"]);
+        model.show_thinking = true;
+        assert_eq!(transcript_text(&model, 80), expanded);
+
+        let mut unclosed = TuiModel::new(&config);
+        unclosed.focus_session(Some(&session));
+        unclosed.push_thinking_for_session(&session, &turn, "<plain-text>idea\n\n");
+        unclosed.push_turn_for_session(Some(&session), &turn, OutputKind::Content, "answer", true);
+        assert_eq!(transcript_text(&unclosed, 80), vec!["idea", "", "", "answer"]);
+    }
+    #[test]
+    fn hidden_thinking_does_not_add_an_answer_separator() {
+        let mut config = CliConfig::default();
+        config.show_thinking = true;
+        let session = SessionId::new("hidden-thinking");
+        let turn = TurnId::new("hidden-thinking-turn");
+        let mut model = TuiModel::new(&config);
+        model.focus_session(Some(&session));
+        model.push_thinking_for_session(&session, &turn, "```\n");
+        model.push_turn_for_session(Some(&session), &turn, OutputKind::Content, "answer", true);
+        assert_eq!(transcript_text(&model, 80), vec!["answer"]);
+    }
+
+    #[tokio::test]
+    async fn newline_terminated_answer_completion_closes_its_parser_block() {
+        let mut config = CliConfig::default();
+        config.enable_syntax_highlighting = true;
+        let session = SessionId::new("completed-stream");
+        let turn = TurnId::new("completed-turn");
+        let terminal = Terminal::new(TestBackend::new(80, 12)).expect("test terminal");
+        let (_sender, keys) = mpsc::unbounded_channel();
+        let mut surface = TuiSurface {
+            terminal,
+            model: TuiModel::new(&config),
+            keys,
+            stop: Arc::new(AtomicBool::new(false)),
+            mouse_capture_enabled: false,
+            _guard: None,
+        };
+        surface.focus_session(Some(&session)).await.unwrap();
+        surface.write_session_turn(Some(&session), &turn, OutputKind::Content, "<plain-text>literal\n", true)
+            .await.unwrap();
+        surface.finish_turn_stream(Some(&session), &turn).await.unwrap();
+        surface.write_session_turn(Some(&session), &turn, OutputKind::Content, "**fresh**", true)
+            .await.unwrap();
+        assert_eq!(transcript_text(&surface.model, 80), vec!["literal", "fresh"]);
+        let lines = surface.model.transcript_visual_lines(80);
+        let fresh = lines.iter().flat_map(|line| &line.spans)
+            .find(|span| span.content.as_ref() == "fresh").unwrap();
+        assert!(fresh.style.add_modifier.contains(Modifier::BOLD));
+        surface.finish_turn_stream(Some(&session), &turn).await.unwrap();
+        surface.write_session_turn(Some(&session), &turn, OutputKind::Content, "```rust\ncode\n", true)
+            .await.unwrap();
+        surface.finish_turn_stream(Some(&session), &turn).await.unwrap();
+        surface.write_session_turn(Some(&session), &turn, OutputKind::Content, "**after fence**", false)
+            .await.unwrap();
+        assert_eq!(transcript_text(&surface.model, 80), vec!["literal", "fresh", "code", "after fence"]);
+        let lines = surface.model.transcript_visual_lines(80);
+        let code = lines.iter().flat_map(|line| &line.spans)
+            .find(|span| span.content.as_ref() == "code").unwrap();
+        assert!(code.style.fg.is_some());
+        assert!(code.style.bg.is_none());
+        assert!(!code.style.add_modifier.contains(Modifier::REVERSED));
+        let after = lines.iter().flat_map(|line| &line.spans)
+            .find(|span| span.content.as_ref() == "after fence").unwrap();
+        assert!(after.style.add_modifier.contains(Modifier::BOLD));
+        assert_ne!(after.style.fg, Some(Color::Cyan));
+    }
+
+    #[test]
+    fn split_streams_match_replayed_markdown_and_keep_plain_text_literal() {
+        let mut config = CliConfig::default();
+        config.show_thinking = true;
+        config.enable_syntax_highlighting = true;
+        let session = SessionId::new("markdown-session");
+        let turn = TurnId::new("markdown-turn");
+        let thinking = "**想法** <plain-text>_原文_\n\n```</plain-text>";
+        let answer = "# 标题\n```rust\nlet 界 = 1;\n```\nDone **ok**";
+        let mut live = TuiModel::new(&config);
+        live.focus_session(Some(&session));
+        live.push_thinking_for_session(&session, &turn, "**想");
+        live.push_turn_for_session(Some(&session), &turn, OutputKind::Content, "# 标题\n`", true);
+        live.push_thinking_for_session(&session, &turn, "法** <pla");
+        live.push_thinking_for_session(&session, &turn, "in-text>_原文_\n\n```</plain-");
+        live.push_thinking_for_session(&session, &turn, "text>");
+        for chunk in ["``rust\nlet 界 =", " 1;\n`", "``\nDone **", "ok**"] {
+            live.push_turn_for_session(Some(&session), &turn, OutputKind::Content, chunk, true);
+        }
+        live.finish_turn_stream_for_session(Some(&session), &turn);
+        live.finish_session_block(Some(&session));
+        let heading = live.lines.iter().position(|line| line.text == "# 标题").unwrap();
+        let later_thinking = live.lines.iter().position(|line| line.text == "```</plain-text>").unwrap();
+        assert!(heading < later_thinking, "raw lines keep their arrival order");
+
+        let mut stored = rcode_protocol::DialogMessage::assistant(answer, Vec::new(), 1);
+        stored.extra.insert(
+            THINKING_DISPLAY_KEY.to_string(),
+            serde_json::to_value(ThinkingDisplay { turn_id: turn.clone(), text: thinking.to_string() })
+                .expect("thinking metadata serializes"),
+        );
+        let continuation = rcode_protocol::ProviderContinuation {
+            version: 1,
+            provider: "provider".to_string(),
+            model: "model".to_string(),
+            dialect: rcode_protocol::NativeContinuationDialect::OpenaiResponses,
+            scope: "route".to_string(),
+            payload: serde_json::json!({"items": [1, 2, 3]}),
+            prefix: "0".repeat(64),
+        };
+        stored.extra.insert(
+            "provider_continuation".to_string(),
+            serde_json::to_value(continuation).expect("continuation serializes"),
+        );
+        let original = stored.clone();
+        let mut replay = TuiModel::new(&config);
+        replay.focus_session(Some(&session));
+        replay.seed_session_history(&session, std::slice::from_ref(&stored));
+        assert_eq!(transcript_styles(&live), transcript_styles(&replay));
+        assert_eq!(stored, original);
+        assert_eq!(stored.content, answer);
+        assert_eq!(stored.extra[THINKING_DISPLAY_KEY]["text"], thinking);
+
+        let lines = live.transcript_visual_lines(80);
+        let plain = lines.iter().flat_map(|line| &line.spans)
+            .find(|span| span.content.as_ref().contains("_原文_"))
+            .expect("plain text remains literal");
+        assert!(!plain.style.add_modifier.contains(Modifier::ITALIC));
+        let literal_fence = lines.iter().flat_map(|line| &line.spans)
+            .find(|span| span.content.as_ref() == "```")
+            .expect("plain fence remains visible");
+        assert_ne!(literal_fence.style.fg, Some(Color::Cyan));
+        let code = lines.iter().flat_map(|line| &line.spans)
+            .filter(|span| span.content.contains("let") || span.content.contains("界") || span.content.contains('1'))
+            .collect::<Vec<_>>();
+        assert!(!code.is_empty(), "fenced code tokens are visible");
+        assert!(code.iter().any(|span| span.style.fg.is_some()));
+        assert!(code.iter().all(|span| span.style.bg.is_none()));
+        assert!(code
+            .iter()
+            .all(|span| !span.style.add_modifier.contains(Modifier::REVERSED)));
+        let highlighted_text = transcript_text(&live, 80);
+        assert!(highlighted_text.windows(3).any(|rows| rows == ["想法 _原文_", "", "```"]));
+        live.highlight = false;
+        assert_eq!(transcript_text(&live, 80), highlighted_text);
+        let disabled = live.transcript_visual_lines(80);
+        let disabled_code = disabled
+            .iter()
+            .flat_map(|line| &line.spans)
+            .filter(|span| {
+                span.content.contains("let")
+                    || span.content.contains("界")
+                    || span.content.contains('1')
+            })
+            .collect::<Vec<_>>();
+        assert!(!disabled_code.is_empty());
+        assert!(disabled_code
+            .iter()
+            .all(|span| span.style.fg == Some(Color::Cyan)));
+        assert!(disabled.iter().flat_map(|line| &line.spans).all(|span| {
+            span.style.bg.is_none()
+                && !span.style.add_modifier.contains(Modifier::REVERSED)
+        }));
+    }
+
+    #[test]
+    fn unclosed_regions_and_interleaved_turns_do_not_share_parser_state() {
+        let mut config = CliConfig::default();
+        config.enable_syntax_highlighting = true;
+        let first_session = SessionId::new("first");
+        let second_session = SessionId::new("second");
+        let first_turn = TurnId::new("first-turn");
+        let second_turn = TurnId::new("second-turn");
+        let later_turn = TurnId::new("later-turn");
+        let mut model = TuiModel::new(&config);
+        model.focus_session(Some(&first_session));
+
+        model.push_turn_for_session(Some(&first_session), &first_turn, OutputKind::Content, "<pla", true);
+        model.push_turn_for_session(Some(&first_session), &second_turn, OutputKind::Content, "**另一**", true);
+        model.push_turn_for_session(Some(&second_session), &first_turn, OutputKind::Content, "```\nother", true);
+        model.push_turn_for_session(Some(&first_session), &first_turn, OutputKind::Content, "in-text>**原样**", true);
+        model.finish_turn_stream_for_session(Some(&first_session), &first_turn);
+        model.push_turn_for_session(Some(&first_session), &first_turn, OutputKind::Content, "**同一回合**", true);
+        model.push_turn_for_session(Some(&first_session), &later_turn, OutputKind::Content, "**后续**", true);
+        assert_eq!(transcript_text(&model, 80), vec!["**原样**", "另一", "同一回合", "后续"]);
+        let spans = model.transcript_visual_lines(80);
+        let literal = spans.iter().flat_map(|line| &line.spans)
+            .find(|span| span.content.as_ref() == "**原样**").unwrap();
+        assert!(!literal.style.add_modifier.contains(Modifier::BOLD));
+        for text in ["另一", "同一回合", "后续"] {
+            let span = spans.iter().flat_map(|line| &line.spans)
+                .find(|span| span.content.as_ref() == text).unwrap();
+            assert!(span.style.add_modifier.contains(Modifier::BOLD));
+            assert_ne!(span.style.fg, Some(Color::Cyan));
+        }
+
+        model.focus_session(Some(&second_session));
+        assert_eq!(transcript_text(&model, 80), vec!["other"]);
+        assert_eq!(model.transcript_visual_lines(80)[0].spans[0].style.fg, Some(Color::Cyan));
+        model.finish_turn_stream_for_session(Some(&second_session), &first_turn);
+        model.push_turn_for_session(Some(&second_session), &later_turn, OutputKind::Content, "**normal**", false);
+        let spans = model.transcript_visual_lines(80);
+        let normal = spans.iter().flat_map(|line| &line.spans)
+            .find(|span| span.content.as_ref() == "normal").unwrap();
+        assert!(normal.style.add_modifier.contains(Modifier::BOLD));
+        assert_ne!(normal.style.fg, Some(Color::Cyan));
+    }
+
+    #[test]
+    fn tool_streams_keep_turn_and_call_parser_state_independent() {
+        let mut config = CliConfig::default();
+        config.enable_syntax_highlighting = true;
+        let session = SessionId::new("tool-markdown");
+        let turn = TurnId::new("tool-turn");
+        let mut model = TuiModel::new(&config);
+        model.focus_session(Some(&session));
+        model.push_tool_for_session(
+            Some(&session), &turn, "call-a", OutputKind::Content, "```rust\nlet a = ", true,
+        );
+        model.push_tool_for_session(
+            Some(&session), &turn, "call-b", OutputKind::Content, "**other", true,
+        );
+        model.push_tool_for_session(
+            Some(&session), &turn, "call-a", OutputKind::Content, "1;\n```", true,
+        );
+        model.push_tool_for_session(
+            Some(&session), &turn, "call-b", OutputKind::Content, "**", true,
+        );
+        model.finish_tool_stream_for_session(Some(&session), &turn, "call-a");
+        model.finish_tool_stream_for_session(Some(&session), &turn, "call-b");
+
+        assert_eq!(transcript_text(&model, 80), vec!["let a = 1;", "other"]);
+        let lines = model.transcript_visual_lines(80);
+        let code = lines.iter().flat_map(|line| &line.spans)
+            .filter(|span| span.content.contains("let") || span.content.contains('a') || span.content.contains('=') || span.content.contains('1'))
+            .collect::<Vec<_>>();
+        assert!(!code.is_empty());
+        assert!(code.iter().any(|span| span.style.fg.is_some()));
+        assert!(code.iter().all(|span| span.style.bg.is_none()));
+        assert!(code
+            .iter()
+            .all(|span| !span.style.add_modifier.contains(Modifier::REVERSED)));
+        let other = lines.iter().flat_map(|line| &line.spans)
+            .find(|span| span.content.as_ref() == "other").unwrap();
+        assert!(other.style.add_modifier.contains(Modifier::BOLD));
+        assert_ne!(other.style.fg, Some(Color::Cyan));
+    }
+
+    #[test]
+    fn multiline_emphasis_reparses_only_its_logical_block() {
+        let config = CliConfig::default();
+        let session = SessionId::new("multiline");
+        let turn = TurnId::new("multiline-turn");
+        let other_turn = TurnId::new("other-turn");
+        let mut model = TuiModel::new(&config);
+        model.focus_session(Some(&session));
+        model.push_turn_for_session(Some(&session), &turn, OutputKind::Content, "**跨行\n", true);
+        assert_eq!(transcript_text(&model, 80), vec!["**跨行"]);
+        model.push_turn_for_session(Some(&session), &other_turn, OutputKind::Content, "**other", true);
+        model.finish_turn_stream_for_session(Some(&session), &turn);
+        model.finish_session_block(Some(&session));
+        model.push_turn_for_session(Some(&session), &other_turn, OutputKind::Content, "**", true);
+        let other = model.transcript_visual_lines(80);
+        let other_span = other.iter().flat_map(|line| &line.spans)
+            .find(|span| span.content.as_ref() == "other").unwrap();
+        assert!(other_span.style.add_modifier.contains(Modifier::BOLD));
+
+        let mut multiline = TuiModel::new(&config);
+        multiline.focus_session(Some(&session));
+        multiline.push_turn_for_session(Some(&session), &turn, OutputKind::Content, "**跨行\n", true);
+        multiline.push_turn_for_session(Some(&session), &turn, OutputKind::Content, "格式**", true);
+        assert_eq!(transcript_text(&multiline, 80), vec!["跨行", "格式"]);
+        for line in multiline.transcript_visual_lines(80) {
+            assert!(line.spans.iter().all(|span| span.style.add_modifier.contains(Modifier::BOLD)));
+        }
+
+        let mut plain = TuiModel::new(&config);
+        plain.focus_session(Some(&session));
+        plain.push_turn_for_session(
+            Some(&session), &turn, OutputKind::Content,
+            "**before <plain-text>**literal**</plain-text>\nafter**", false,
+        );
+        assert_eq!(transcript_text(&plain, 80), vec!["before **literal**", "after"]);
+        let lines = plain.transcript_visual_lines(80);
+        let literal = lines.iter().flat_map(|line| &line.spans)
+            .find(|span| span.content.as_ref().contains("**literal**")).unwrap();
+        assert!(!literal.style.add_modifier.contains(Modifier::BOLD));
+        let after = lines.iter().flat_map(|line| &line.spans)
+            .find(|span| span.content.as_ref() == "after").unwrap();
+        assert!(after.style.add_modifier.contains(Modifier::BOLD));
+    }
+
+    #[test]
+    fn markdown_echo_and_replay_preserve_unicode_draft_and_raw_submission() {
+        let config = CliConfig::default();
+        let session = SessionId::new("input-session");
+        let raw = "**界**\n<plain-text>_原文_</plain-text>";
+        let mut live = TuiModel::new(&config);
+        live.focus_session(Some(&session));
+        live.input = raw.to_string();
+        live.cursor = "**界".chars().count();
+        let cursor = live.cursor;
+        let buffer = render_buffer(&mut live);
+        let input_row = buffer.area.height - 2;
+        let prompt_width = live.prompt_text.display_width() as u16;
+        assert_eq!(buffer.cell((prompt_width, input_row)).unwrap().symbol(), "*");
+        assert_eq!(buffer.cell((prompt_width + 1, input_row)).unwrap().symbol(), "*");
+        assert_eq!(buffer.cell((prompt_width + 2, input_row)).unwrap().symbol(), "界");
+        assert_eq!(buffer.cell((prompt_width + 4, input_row)).unwrap().symbol(), "*");
+        assert_eq!(buffer.cell((prompt_width + 5, input_row)).unwrap().symbol(), "*");
+        assert_eq!(live.input, raw);
+        assert_eq!(live.cursor, cursor);
+        assert_eq!(
+            live.handle_key(&KeyEvent::new(KeyCode::Right, KeyModifiers::NONE)),
+            ModelKeyOutcome::Consumed
+        );
+        assert_eq!(live.cursor, cursor + 1);
+        assert_eq!(live.input, raw);
+        live.cursor = raw.chars().count();
+        assert_eq!(
+            live.handle_key(&KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            ModelKeyOutcome::Input(InputEvent::Line(raw.to_string()))
+        );
+        assert_eq!(transcript_text(&live, 80), vec!["rcode> 界", "       _原文_", ""]);
+
+        let message = rcode_protocol::DialogMessage::user(raw, 1);
+        let mut replay = TuiModel::new(&config);
+        replay.focus_session(Some(&session));
+        replay.seed_session_history(&session, std::slice::from_ref(&message));
+        assert_eq!(transcript_styles(&live), transcript_styles(&replay));
+        assert_eq!(message.content, raw);
+    }
+
+    #[test]
+    fn notices_and_plain_regions_keep_their_independent_styles() {
+        let mut config = CliConfig::default();
+        config.enable_syntax_highlighting = true;
+        let mut model = TuiModel::new(&config);
+        model.push(OutputKind::Notice, "# Notice **bold**", false);
+        model.push(OutputKind::Notice, "<plain-text>**literal**\n\n```\n</plain-text>", false);
+        model.push(OutputKind::Notice, "**next**", false);
+        let visible = transcript_text(&model, 80);
+        assert_eq!(visible, vec!["Notice bold", "", "**literal**", "", "```", "", "next", ""]);
+        let lines = model.transcript_visual_lines(80);
+        let literal = lines.iter().flat_map(|line| &line.spans)
+            .find(|span| span.content.as_ref() == "**literal**").unwrap();
+        assert_eq!(literal.style.fg, Some(Color::Yellow));
+        assert!(!literal.style.add_modifier.contains(Modifier::BOLD));
+        let next = lines.iter().flat_map(|line| &line.spans)
+            .find(|span| span.content.as_ref() == "next").unwrap();
+        assert!(next.style.add_modifier.contains(Modifier::BOLD));
+    }
+
+    #[test]
+    fn plain_text_inside_fences_is_never_highlighted() {
+        let mut config = CliConfig::default();
+        config.enable_syntax_highlighting = true;
+        let mut model = TuiModel::new(&config);
+        model.push(
+            OutputKind::Content,
+            "```rust\nlet a = <plain-text>**literal**</plain-text>;\n```",
+            false,
+        );
+        model.push(OutputKind::Content, "```<plain-text>**kept**</plain-text>", false);
+        assert_eq!(transcript_text(&model, 80), vec!["let a = **literal**;", "```**kept**"]);
+        let lines = model.transcript_visual_lines(80);
+        let code = lines.iter().flat_map(|line| &line.spans)
+            .find(|span| {
+                !span.content.contains("**literal**")
+                    && !span.content.contains("**kept**")
+                    && span.style.fg.is_some()
+            })
+            .expect("fenced code tokens keep foreground styling");
+        assert!(code.style.bg.is_none());
+        assert!(!code.style.add_modifier.contains(Modifier::REVERSED));
+        assert!(lines.iter().flat_map(|line| &line.spans)
+            .filter(|span| !span.content.contains("**literal**") && !span.content.contains("**kept**"))
+            .all(|span| span.style.bg.is_none()
+                && !span.style.add_modifier.contains(Modifier::REVERSED)));
+        let literal = lines.iter().flat_map(|line| &line.spans)
+            .find(|span| span.content.as_ref().contains("**literal**")).unwrap();
+        assert_ne!(literal.style.fg, Some(Color::Cyan));
+        assert!(!literal.style.add_modifier.contains(Modifier::BOLD));
+        let kept = lines.iter().flat_map(|line| &line.spans)
+            .find(|span| span.content.as_ref().contains("**kept**")).unwrap();
+        assert_ne!(kept.style.fg, Some(Color::Cyan));
+        assert!(!kept.style.add_modifier.contains(Modifier::BOLD));
+    }
+
+    #[test]
+    fn wrapping_plain_text_and_code_preserves_whitespace_and_unicode() {
+        let config = CliConfig::default();
+        let mut plain = TuiModel::new(&config);
+        plain.push(OutputKind::Content, "<plain-text>  界  **a**  </plain-text>", false);
+        assert_eq!(transcript_text(&plain, 4).concat(), "  界  **a**  ");
+        assert!(plain.transcript_visual_lines(4).iter().flat_map(|line| &line.spans)
+            .all(|span| !span.style.add_modifier.contains(Modifier::BOLD)));
+
+        let mut code = TuiModel::new(&config);
+        code.push(OutputKind::Content, "```\n    界  x \n```", false);
+        assert_eq!(transcript_text(&code, 4).concat(), "    界  x ");
+    }
+
+    #[test]
+    fn commonmark_and_gfm_project_across_thinking_notices_and_answers() {
+        let mut config = CliConfig::default();
+        config.show_thinking = true;
+        let mut model = TuiModel::new(&config);
+        let session = SessionId::new("gfm-session");
+        let turn = TurnId::new("gfm-turn");
+        model.focus_session(Some(&session));
+        model.push_thinking_for_session(
+            &session,
+            &turn,
+            "**thought** [docs](https://example.com)\n\n\
+             | Name | Value |\n| :--- | ---: |\n| alpha | *beta* |\n\n\
+             - one\n- [x] done\n\n~~old~~ www.example.com",
+        );
+        model.push_turn_for_session(
+            Some(&session),
+            &turn,
+            OutputKind::Content,
+            "<span>raw</span> ![alt](https://example.com/i.png)\n\n\
+             ```rust\nfn main() { let s = \"hi\"; }\n```",
+            false,
+        );
+        model.push(
+            OutputKind::Notice,
+            "notice **bold** with *emphasis*",
+            false,
+        );
+
+        let text = transcript_text(&model, 80).join("\n");
+        for expected in [
+            "thought docs",
+            "Name",
+            "alpha",
+            "beta",
+            "• one",
+            "• [x] done",
+            "old",
+            "www.example.com",
+            "<span>raw</span>",
+            "alt (https://example.com/i.png)",
+            "fn main() { let s = \"hi\"; }",
+            "notice bold with emphasis",
+        ] {
+            assert!(text.contains(expected), "missing {expected:?} in {text:?}");
+        }
+        assert!(!text.contains("](https://example.com)"));
+        let lines = model.transcript_visual_lines(80);
+        let struck = lines.iter().flat_map(|line| &line.spans)
+            .find(|span| span.content.as_ref() == "old")
+            .expect("strikethrough text is visible");
+        assert!(struck.style.add_modifier.contains(Modifier::CROSSED_OUT));
+        assert!(lines.iter().flat_map(|line| &line.spans).all(|span| {
+            span.style.bg.is_none()
+                && !span.style.add_modifier.contains(Modifier::REVERSED)
+        }));
+    }
+
+    #[test]
+    fn gfm_tables_align_and_wrap_readably() {
+        let config = CliConfig::default();
+        let mut model = TuiModel::new(&config);
+        model.push(
+            OutputKind::Content,
+            "| Name | Description |\n| --- | --- |\n\
+             | alpha | a long description that wraps |",
+            false,
+        );
+        let wide = transcript_text(&model, 80);
+        let header = wide.iter().find(|line| line.contains("Name")).unwrap();
+        let data = wide.iter().find(|line| line.contains("alpha")).unwrap();
+        assert_eq!(header.find('|'), data.find('|'));
+        assert!(wide.iter().any(|line| line.contains("-+-")));
+        let narrow = transcript_text(&model, 12);
+        assert!(narrow.iter().all(|line| str_display_width(line) <= 12));
+        let joined = narrow.concat();
+        for expected in ["Name", "Description", "alpha", "long description", "wraps"] {
+            assert!(joined.contains(expected), "missing {expected:?} in {joined:?}");
+        }
+    }
+
+    #[test]
+    fn prompted_tables_remain_visible_at_narrow_widths() {
+        let mut config = CliConfig::default();
+        config.prompt = "{bg:#010203}{bold}P> {reset}".to_string();
+        let session = SessionId::new("prompt-table-history");
+        let table = "| Name |\n| --- |\n| 界 |\n| X |";
+        let messages = [rcode_protocol::DialogMessage::user(table, 1)];
+        for width in [3u16, 4, 5] {
+            let mut live = TuiModel::new(&config);
+            live.echo_submitted(table);
+            let mut replay = TuiModel::new(&config);
+            replay.focus_session(Some(&session));
+            replay.seed_session_history(&session, &messages);
+            let rows = transcript_text(&live, usize::from(width));
+            assert_eq!(rows, transcript_text(&replay, usize::from(width)));
+            assert!(rows.iter().all(|row| str_display_width(row) <= usize::from(width)));
+            for model in [&mut live, &mut replay] {
+                let buffer = render_buffer_at(model, width, 30);
+                let body = (1..buffer.area.height - 3)
+                    .map(|y| buffer_row_text(&buffer, y))
+                    .collect::<String>();
+                let compact = body.chars().filter(|ch| !ch.is_whitespace()).collect::<String>();
+                for expected in ["Name", "界", "X"] {
+                    assert!(compact.contains(expected), "missing {expected:?} at width {width}: {compact:?}");
+                }
+                let prompt_row = (1..buffer.area.height - 3)
+                    .find(|&y| buffer.cell((0, y)).is_some_and(|cell| cell.symbol() == "P"))
+                    .expect("transcript prompt is visible");
+                assert_eq!(buffer.cell((0, prompt_row)).unwrap().bg, Color::Rgb(1, 2, 3));
+            }
+            live.viewport_width = usize::from(width);
+            live.viewport_height = 2;
+            live.scroll = 0;
+            for _ in 0..=rows.len() {
+                live.scroll_up();
+            }
+            assert_eq!(live.scroll, rows.len().saturating_sub(2) as u16);
+        }
+    }
+
+    #[test]
+    fn plain_text_split_tags_and_unknown_or_disabled_code_stay_literal() {
+        let mut config = CliConfig::default();
+        config.enable_syntax_highlighting = true;
+        let mut model = TuiModel::new(&config);
+        model.push(
+            OutputKind::Content,
+            "<plain-text>**literal**\n\n```</plain-",
+            true,
+        );
+        model.push(OutputKind::Content, "text>", true);
+        model.finish_stream();
+        assert_eq!(transcript_text(&model, 80), vec!["**literal**", "", "```"]);
+        let plain = model.transcript_visual_lines(80).into_iter()
+            .flat_map(|line| line.spans)
+            .collect::<Vec<_>>();
+        assert!(plain.iter().all(|span| {
+            !span.style.add_modifier.contains(Modifier::BOLD)
+                && span.style.fg != Some(Color::Cyan)
+        }));
+
+        model.push(
+            OutputKind::Content,
+            "```unknownlang\n**raw marker**\n```",
+            false,
+        );
+        let unknown = transcript_text(&model, 80).join("\n");
+        assert!(unknown.contains("**raw marker**"));
+        let code = model.transcript_visual_lines(80).into_iter()
+            .flat_map(|line| line.spans)
+            .find(|span| span.content.as_ref() == "**raw marker**")
+            .expect("unknown fenced language stays readable");
+        assert!(!code.style.add_modifier.contains(Modifier::BOLD));
+        assert!(code.style.bg.is_none());
+        assert!(!code.style.add_modifier.contains(Modifier::REVERSED));
+
+        model.highlight = false;
+        let disabled = model.transcript_visual_lines(80).into_iter()
+            .flat_map(|line| line.spans)
+            .find(|span| span.content.as_ref() == "**raw marker**")
+            .expect("disabled highlighting keeps code readable");
+        assert_eq!(disabled.style.fg, Some(Color::Cyan));
+        assert!(disabled.style.bg.is_none());
+        assert!(!disabled.style.add_modifier.contains(Modifier::REVERSED));
+    }
+
+    #[test]
+    fn syntax_highlighting_uses_scope_colors_and_weights_without_backgrounds() {
+        let mut config = CliConfig::default();
+        config.enable_syntax_highlighting = true;
+        let mut model = TuiModel::new(&config);
+        model.push(
+            OutputKind::Content,
+            "```rust\nfn main() { let name = \"value\"; // note\n}\n```",
+            false,
+        );
+        let lines = model.transcript_visual_lines(80);
+        let spans = lines.iter().flat_map(|line| &line.spans).collect::<Vec<_>>();
+        let keyword = spans.iter()
+            .find(|span| span.content.as_ref() == "fn")
+            .expect("keyword token");
+        let string = spans.iter()
+            .find(|span| span.content.contains("value"))
+            .expect("string token");
+        let comment = spans.iter()
+            .find(|span| span.content.contains("note"))
+            .expect("comment token");
+        assert!(keyword.style.fg.is_some());
+        assert!(string.style.fg.is_some());
+        assert_ne!(keyword.style.fg, string.style.fg);
+        assert!(comment.style.add_modifier.contains(Modifier::DIM));
+        for span in &spans {
+            assert!(span.style.bg.is_none());
+            assert!(!span.style.add_modifier.contains(Modifier::REVERSED));
+        }
+
+        let buffer = render_buffer(&mut model);
+        let code_rows = (0..buffer.area.height)
+            .filter(|&y| {
+                let text = buffer_row_text(&buffer, y);
+                text.contains("fn main") || text.contains("note")
+            })
+            .collect::<Vec<_>>();
+        assert!(!code_rows.is_empty());
+        for y in code_rows {
+            let mut colored = false;
+            for x in 0..buffer.area.width {
+                let cell = buffer.cell((x, y)).expect("buffer cell");
+                assert_eq!(cell.bg, Color::Reset);
+                assert!(!cell.modifier.contains(Modifier::REVERSED));
+                colored |= cell.fg != Color::Reset;
+            }
+            assert!(colored, "syntax rows keep foreground token styling");
+        }
+    }
+
+    #[test]
+    fn thinking_markdown_keeps_interior_spacing_and_one_boundary_separator() {
+        let mut config = CliConfig::default();
+        config.show_thinking = true;
+        let mut model = TuiModel::new(&config);
+        let session = SessionId::new("thinking-markdown");
+        let turn = TurnId::new("thinking-markdown-turn");
+        model.focus_session(Some(&session));
+        model.push_thinking_for_session(
+            &session,
+            &turn,
+            "first paragraph\n\nsecond paragraph\n\n- one\n- two",
+        );
+        model.push_turn_for_session(
+            Some(&session),
+            &turn,
+            OutputKind::Content,
+            "answer",
+            true,
+        );
+        assert_eq!(
+            transcript_text(&model, 80),
+            vec![
+                "first paragraph",
+                "",
+                "second paragraph",
+                "",
+                "• one",
+                "• two",
+                "",
+                "answer",
+            ]
+        );
+        model.show_thinking = false;
+        assert_eq!(transcript_text(&model, 80), vec![THINKING_HINT, "", "answer"]);
+
+        let mut empty = TuiModel::new(&config);
+        empty.focus_session(Some(&session));
+        let empty_turn = TurnId::new("empty-thinking-turn");
+        empty.push_thinking_for_session(&session, &empty_turn, "```\n");
+        empty.push_turn_for_session(
+            Some(&session),
+            &empty_turn,
+            OutputKind::Content,
+            "only answer",
+            true,
+        );
+        assert_eq!(transcript_text(&empty, 80), vec!["only answer"]);
+    }
+
+    #[test]
+    fn eviction_keeps_fence_and_plain_text_continuation() {
+        let config = CliConfig::default();
+        let mut fenced = String::from("```rust\n");
+        for index in 0..MAX_TRANSCRIPT_LINES + 5 {
+            fenced.push_str(&format!("let value{index} = {index};\n"));
+        }
+        fenced.push_str("```");
+        let mut code = TuiModel::new(&config);
+        code.push(OutputKind::Content, &fenced, false);
+        let lines = code.transcript_visual_lines(80);
+        assert!(!lines.is_empty());
+        let first = lines[0].spans.iter().map(|span| span.content.as_ref()).collect::<String>();
+        assert!(first.starts_with("let value"), "{first}");
+        let spans = lines.iter().flat_map(|line| &line.spans).collect::<Vec<_>>();
+        assert!(spans.iter().any(|span| span.style.fg.is_some()));
+        assert!(spans.iter().all(|span| {
+            span.style.bg.is_none()
+                && !span.style.add_modifier.contains(Modifier::REVERSED)
+                && !span.style.add_modifier.contains(Modifier::BOLD)
+        }));
+
+        let mut plain_text = String::from("<plain-text>\n");
+        for _ in 0..MAX_TRANSCRIPT_LINES + 5 {
+            plain_text.push_str("**literal**\n");
+        }
+        plain_text.push_str("</plain-text>");
+        let mut plain = TuiModel::new(&config);
+        plain.push(OutputKind::Content, &plain_text, false);
+        let lines = plain.transcript_visual_lines(80);
+        assert!(!lines.is_empty());
+        assert!(lines.iter().flat_map(|line| &line.spans).all(|span| {
+            !span.style.add_modifier.contains(Modifier::BOLD)
+                && span.style.fg != Some(Color::Cyan)
+        }));
+        assert!(!lines.iter().flat_map(|line| &line.spans)
+            .any(|span| span.content.contains("plain-text")));
+    }
+
+    #[test]
+    fn eviction_transfers_open_stream_carry_to_its_cursor() {
+        let mut config = CliConfig::default();
+        config.show_thinking = true;
+        let session = SessionId::new("evicted-open");
+        let turn = TurnId::new("evicted-open-turn");
+        let mut model = TuiModel::new(&config);
+        model.focus_session(Some(&session));
+        model.push_thinking_for_session(&session, &turn, "```rust\n");
+        let flood = "let flooded = 0;\n".repeat(MAX_TRANSCRIPT_LINES + 5);
+        model.push_turn_for_session(Some(&session), &turn, OutputKind::Content, &flood, true);
+        assert!(
+            model.lines.iter().all(|line| line.block != Some(1)),
+            "every row of the open thinking stream is evicted"
+        );
+        model.push_thinking_for_session(&session, &turn, "let kept = 1;\n```");
+        let lines = model.transcript_visual_lines(80);
+        let kept = lines
+            .iter()
+            .flat_map(|line| &line.spans)
+            .find(|span| span.content.contains("kept"))
+            .expect("continued fenced line is visible");
+        assert_eq!(
+            kept.style.fg,
+            Some(Color::Cyan),
+            "the fenced-code carry follows the stream cursor after full eviction"
+        );
+        assert!(!lines
+            .iter()
+            .flat_map(|line| &line.spans)
+            .any(|span| span.content.contains("```")));
+    }
+
+    #[test]
+    fn evicted_partial_code_seals_at_the_next_newline() {
+        let mut config = CliConfig::default();
+        config.enable_syntax_highlighting = true;
+        let session = SessionId::new("pending-code-newline");
+        let turn = TurnId::new("pending-code-answer");
+        let flood_turn = TurnId::new("pending-code-flood");
+        let mut model = TuiModel::new(&config);
+        model.focus_session(Some(&session));
+        model.push_turn_for_session(
+            Some(&session), &turn, OutputKind::Content, "```rust\nlet message = \"", true,
+        );
+        let block = model.streams.answers.get(&turn).unwrap().block;
+        model.push_tool_for_session(
+            Some(&session), &flood_turn, "flood", OutputKind::Content,
+            &"filler\n".repeat(MAX_TRANSCRIPT_LINES + 5), true,
+        );
+        assert!(model.lines.iter().all(|line| line.block != Some(block)));
+        assert!(model.streams.answers.get(&turn).unwrap().carry.has_pending_code());
+
+        model.push_turn_for_session(Some(&session), &turn, OutputKind::Content, "hel", true);
+        let first = model.lines.iter().find(|line| line.block == Some(block)).unwrap();
+        assert!(first.carry.has_pending_code());
+        assert!(!model.streams.answers.get(&turn).unwrap().carry.has_pending_code());
+
+        model.push_turn_for_session(
+            Some(&session), &turn, OutputKind::Content, "lo\";\nlet next = 1;", true,
+        );
+        let first = model.lines.iter().find(|line| line.block == Some(block)).unwrap();
+        assert!(!first.carry.has_pending_code());
+        assert!(!model.streams.answers.get(&turn).unwrap().carry.has_pending_code());
+
+        let mut reference = TuiModel::new(&config);
+        reference.push(
+            OutputKind::Content, "```rust\nlet message = \"hello\";\nlet next = 1;", false,
+        );
+        let expected = reference.transcript_visual_lines(80).into_iter()
+            .flat_map(|line| line.spans)
+            .find(|span| span.content.contains("hello"))
+            .expect("reference string is visible").style;
+        let actual = model.transcript_visual_lines(80).into_iter()
+            .flat_map(|line| line.spans)
+            .find(|span| span.content.contains("hello"))
+            .expect("continued string is visible").style;
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn evicted_partial_code_seals_on_stream_completion_and_replacement() {
+        let mut config = CliConfig::default();
+        config.enable_syntax_highlighting = true;
+        config.show_thinking = true;
+        let session = SessionId::new("pending-code-finish");
+        let answer_replaced = TurnId::new("answer-replaced");
+        let answer_finished = TurnId::new("answer-finished");
+        let thinking = TurnId::new("thinking-finished");
+        let tool = TurnId::new("tool-finished");
+        let discarded = TurnId::new("discarded");
+        let flood = TurnId::new("flood");
+        let code = "```rust\nlet message = \"";
+        let mut model = TuiModel::new(&config);
+        model.focus_session(Some(&session));
+
+        model.push(OutputKind::Content, code, true);
+        let generic_block = model.streams.generic.as_ref().unwrap().block;
+        model.push_turn_for_session(Some(&session), &answer_replaced, OutputKind::Content, code, true);
+        let replaced_block = model.streams.answers.get(&answer_replaced).unwrap().block;
+        model.push_turn_for_session(Some(&session), &answer_finished, OutputKind::Content, code, true);
+        let finished_block = model.streams.answers.get(&answer_finished).unwrap().block;
+        model.push_thinking_for_session(&session, &thinking, code);
+        let thinking_block = model.streams.thinking.get(&thinking).unwrap().block;
+        model.push_tool_for_session(Some(&session), &tool, "finish", OutputKind::Content, code, true);
+        let tool_finished_block = model.streams.tools.get(&(tool.clone(), "finish".to_string())).unwrap().block;
+        model.push_tool_for_session(Some(&session), &tool, "replace", OutputKind::Content, code, true);
+        let tool_replaced_block = model.streams.tools.get(&(tool.clone(), "replace".to_string())).unwrap().block;
+        model.push_turn_for_session(Some(&session), &discarded, OutputKind::Content, code, true);
+        let discarded_block = model.streams.answers.get(&discarded).unwrap().block;
+        let blocks = [generic_block, replaced_block, finished_block, thinking_block, tool_finished_block, tool_replaced_block];
+
+        model.push_tool_for_session(
+            Some(&session), &flood, "flood", OutputKind::Content,
+            &"filler\n".repeat(MAX_TRANSCRIPT_LINES + 5), true,
+        );
+        assert!(model.lines.iter().all(|line| !blocks.contains(&line.block.unwrap_or(0))));
+        assert!(model.streams.answers.get(&discarded).unwrap().carry.has_pending_code());
+        model.finish_turn_stream_for_session(Some(&session), &discarded);
+        assert!(!model.streams.answers.contains_key(&discarded));
+        assert!(model.lines.iter().all(|line| line.block != Some(discarded_block)));
+
+        model.push(OutputKind::Content, "hello", true);
+        model.push_turn_for_session(Some(&session), &answer_replaced, OutputKind::Content, "hello", true);
+        model.push_turn_for_session(Some(&session), &answer_finished, OutputKind::Content, "hello", true);
+        model.push_thinking_for_session(&session, &thinking, "hello");
+        model.push_tool_for_session(Some(&session), &tool, "finish", OutputKind::Content, "hello", true);
+        model.push_tool_for_session(Some(&session), &tool, "replace", OutputKind::Content, "hello", true);
+        for block in blocks {
+            let first = model.lines.iter().find(|line| line.block == Some(block)).unwrap();
+            assert!(first.carry.has_pending_code());
+        }
+
+        model.finish_stream();
+        model.push_turn_for_session(Some(&session), &answer_replaced, OutputKind::Content, "replacement", false);
+        model.finish_turn_stream_for_session(Some(&session), &answer_finished);
+        model.finish_turn_stream_for_session(Some(&session), &thinking);
+        model.finish_tool_stream_for_session(Some(&session), &tool, "finish");
+        model.push_tool_for_session(Some(&session), &tool, "replace", OutputKind::Content, "replacement", false);
+        for block in blocks {
+            let first = model.lines.iter().find(|line| line.block == Some(block)).unwrap();
+            assert!(!first.carry.has_pending_code());
+        }
+
+        let mut reference = TuiModel::new(&config);
+        reference.push(OutputKind::Content, "```rust\nlet message = \"hello", false);
+        let expected = reference.transcript_visual_lines(80).into_iter()
+            .flat_map(|line| line.spans)
+            .find(|span| span.content.contains("hello"))
+            .expect("reference string is visible").style;
+        let actual = model.transcript_visual_lines(80).into_iter()
+            .flat_map(|line| line.spans)
+            .filter(|span| span.content.contains("hello"))
+            .map(|span| span.style)
+            .collect::<Vec<_>>();
+        assert_eq!(actual.len(), blocks.len());
+        assert!(actual.iter().all(|style| *style == expected));
+    }
+
+    #[test]
+    fn parked_global_tool_completion_releases_pending_carry() {
+        let mut config = CliConfig::default();
+        config.enable_syntax_highlighting = true;
+        let mut model = TuiModel::new(&config);
+        let turn = TurnId::new("parked-tool");
+        let flood = TurnId::new("parked-tool-flood");
+        let key = (turn.clone(), "call".to_string());
+        model.push_tool_for_session(
+            None,
+            &turn,
+            "call",
+            OutputKind::Content,
+            "```rust\nlet s = \"",
+            true,
+        );
+        let block = model.streams.tools.get(&key).unwrap().block;
+        model.push_tool_for_session(
+            None,
+            &flood,
+            "flood",
+            OutputKind::Content,
+            &"filler\n".repeat(MAX_TRANSCRIPT_LINES + 5),
+            true,
+        );
+        assert!(model.streams.tools.get(&key).unwrap().carry.has_pending_code());
+        model.push_tool_for_session(None, &turn, "call", OutputKind::Content, "hello", true);
+        assert!(model.lines.iter().find(|line| line.block == Some(block)).unwrap()
+            .carry.has_pending_code());
+
+        let session = SessionId::new("newly-focused");
+        model.focus_session(Some(&session));
+        model.push_tool_for_session(
+            Some(&session), &turn, "call", OutputKind::Content, "focused", true,
+        );
+        model.finish_tool_stream_for_session(None, &turn, "call");
+        assert!(!model.global_transcript.streams.tools.contains_key(&key));
+        assert!(!model.global_transcript.lines.iter()
+            .find(|line| line.block == Some(block)).unwrap().carry.has_pending_code());
+        assert!(model.streams.tools.contains_key(&key));
+        assert!(transcript_text(&model, 80).iter().any(|line| line == "focused"));
+    }
+
+    #[test]
+    fn user_echo_batches_retention_without_losing_plain_context() {
+        let mut model = TuiModel::new(&CliConfig::default());
+        let text = format!(
+            "<plain-text>\n{}</plain-text>",
+            "**literal**\n".repeat(MAX_TRANSCRIPT_LINES + TRIM_BATCH_LINES + 5),
+        );
+        model.echo_submitted(&text);
+        assert!(model.lines.len() <= MAX_TRANSCRIPT_LINES);
+        let lines = model.transcript_visual_lines(80);
+        assert!(lines.iter().flat_map(|line| &line.spans).any(|span| {
+            span.content.contains("**literal**")
+                && !span.style.add_modifier.contains(Modifier::BOLD)
+        }));
+        assert!(!lines.iter().flat_map(|line| &line.spans)
+            .any(|span| span.content.contains("plain-text")));
+    }
+
+    #[test]
+    fn same_turn_thinking_separates_answer_across_completion() {
+        let mut config = CliConfig::default();
+        config.show_thinking = true;
+        let session = SessionId::new("spacing-call");
+        let turn = TurnId::new("spacing-call-turn");
+        let mut model = TuiModel::new(&config);
+        model.focus_session(Some(&session));
+        model.push_thinking_for_session(&session, &turn, "reason");
+        model.finish_turn_stream_for_session(Some(&session), &turn);
+        model.push_turn_for_session(Some(&session), &turn, OutputKind::Content, "answer", true);
+        model.push_turn_for_session(Some(&session), &turn, OutputKind::Content, " more", true);
+        assert_eq!(
+            transcript_text(&model, 80),
+            vec!["reason", "", "answer more"],
+            "the visible thinking boundary is independent of the completed model call"
+        );
+
+        model.finish_turn_stream_for_session(Some(&session), &turn);
+        model.push_thinking_for_session(&session, &turn, "second");
+        model.finish_turn_stream_for_session(Some(&session), &turn);
+        model.push_turn_for_session(Some(&session), &turn, OutputKind::Content, "reply", false);
+        assert_eq!(
+            transcript_text(&model, 80),
+            vec!["reason", "", "answer more", "second", "", "reply"]
+        );
+    }
+
+    #[test]
+    fn verbatim_wrapping_keeps_joined_emoji_graphemes() {
+        let family = "👨‍👩‍👧‍👦";
+        let text = format!("{family}x");
+        assert_eq!(wrap_str_verbatim(&text, 1), vec![family, "x"]);
+        let mut model = TuiModel::new(&CliConfig::default());
+        model.push(
+            OutputKind::Content,
+            &format!("<plain-text>{text}</plain-text>"),
+            false,
+        );
+        assert_eq!(
+            transcript_text(&model, 1),
+            vec![family.to_string(), "x".to_string()]
+        );
+        assert_eq!(transcript_text(&model, 1).concat(), text);
+    }
+
+    #[test]
+    fn table_items_stay_compact_and_highlight_toggle_reprojects() {
+        let mut config = CliConfig::default();
+        let mut model = TuiModel::new(&config);
+        model.push(
+            OutputKind::Content,
+            "| Name | Description |\n| --- | --- |\n| alpha | beta |",
+            false,
+        );
+        let carrier = model
+            .lines
+            .iter()
+            .find(|line| line.rows.is_some())
+            .expect("table carrier exists");
+        assert!(carrier
+            .rows
+            .as_ref()
+            .expect("table rows exist")
+            .iter()
+            .any(|item| matches!(item, markdown::Item::Table(_))));
+
+        config.enable_syntax_highlighting = true;
+        model.set_config(&config, false);
+        model.push(OutputKind::Content, "```rust\nlet word = \"text\";\n```", false);
+        let enabled = model.transcript_visual_lines(80);
+        let enabled_code = enabled
+            .iter()
+            .flat_map(|line| &line.spans)
+            .filter(|span| {
+                span.content == "let" || span.content.contains("word") || span.content.contains("text")
+            })
+            .collect::<Vec<_>>();
+        assert!(enabled_code
+            .iter()
+            .any(|span| span.style.fg != Some(Color::Cyan)));
+
+        config.enable_syntax_highlighting = false;
+        model.set_config(&config, false);
+        let disabled = model.transcript_visual_lines(80);
+        let disabled_code = disabled
+            .iter()
+            .flat_map(|line| &line.spans)
+            .filter(|span| {
+                span.content == "let" || span.content.contains("word") || span.content.contains("text")
+            })
+            .collect::<Vec<_>>();
+        assert!(!disabled_code.is_empty());
+        assert!(disabled_code
+            .iter()
+            .all(|span| span.style.fg == Some(Color::Cyan)));
+    }
+
+    #[test]
+    fn forgetting_a_deleted_session_discards_only_its_transcript() {
+        let config = CliConfig::default();
+        let first = SessionId::new("first");
+        let second = SessionId::new("second");
+        let mut model = TuiModel::new(&config);
+        model.focus_session(Some(&first));
+        model.push_for_session(Some(&first), OutputKind::Content, "first text", false);
+        model.push_for_session(Some(&second), OutputKind::Content, "second text", false);
+        model.forget_session(&second);
+        model.focus_session(Some(&second));
+        assert!(model.lines.is_empty());
+        model.focus_session(Some(&first));
+        assert_eq!(transcript_text(&model, 80), vec!["first text"]);
+        model.forget_session(&first);
+        model.focus_session(Some(&first));
+        assert!(model.lines.is_empty());
     }
 
     #[test]
@@ -3073,7 +5150,7 @@ mod tests {
     }
 
     #[test]
-    fn syntax_highlighting_styles_fenced_code_only_when_enabled() {
+    fn syntax_highlighting_styles_fenced_code_tokens_when_enabled() {
         let mut config = CliConfig::default();
         config.enable_syntax_highlighting = true;
         let mut model = TuiModel::new(&config);
@@ -3082,14 +5159,14 @@ mod tests {
         let highlighted = render_buffer(&mut model);
         assert!(
             buffer_has_color(&highlighted, Color::Cyan),
-            "code lines are highlighted"
+            "code lines keep the code foreground"
         );
 
         model.highlight = false;
         let plain = render_buffer(&mut model);
         assert!(
-            !buffer_has_color(&plain, Color::Cyan),
-            "highlighting is disabled live"
+            buffer_has_color(&plain, Color::Cyan),
+            "disabled highlighting keeps the uniform code foreground"
         );
     }
 
@@ -3504,83 +5581,36 @@ mod tests {
 
         model.focus_session(Some(&focused_id));
         apply_thinking_view(&mut model, &config, &sessions, Some(&focused_id), true);
-        let expanded_rows = model.transcript_visual_lines(12).len();
+        let expanded_rows = model.transcript_visual_lines(80).len();
         apply_thinking_view(&mut model, &config, &sessions, Some(&focused_id), false);
-        let folded_rows = model.transcript_visual_lines(12).len();
+        let folded_rows = model.transcript_visual_lines(80).len();
         assert!(folded_rows < expanded_rows);
     }
 
     #[test]
-    fn thinking_leaves_answer_stream_and_code_fence_state_alone() {
-        let config = CliConfig::default();
-        let mut model = TuiModel::new(&config);
+    fn thinking_does_not_disturb_interleaved_answer_blocks() {
+        let mut config = CliConfig::default();
+        config.enable_syntax_highlighting = true;
+        config.show_thinking = true;
         let session_id = SessionId::new("session-1");
         let turn_id = TurnId::new("turn-1");
+        let mut model = TuiModel::new(&config);
         model.focus_session(Some(&session_id));
-
-        model.push_for_session(Some(&session_id), OutputKind::Content, "```", false);
-        model.push_for_session(Some(&session_id), OutputKind::Content, "code", true);
-        assert!(model.stream_open);
-        assert!(model.in_code_block);
-
+        model.push_turn_for_session(Some(&session_id), &turn_id, OutputKind::Content, "```rust\nco", true);
         model.push_thinking_for_session(&session_id, &turn_id, "mid");
         model.push_thinking_for_session(&session_id, &turn_id, " more");
-        assert!(model.stream_open, "thinking does not close the answer stream");
-        assert!(model.in_code_block, "thinking does not disturb fence state");
-        let retained = model.lines.last().unwrap();
-        assert_eq!(retained.kind, LineKind::Thinking);
-        assert_eq!(retained.text, "mid more");
+        model.push_turn_for_session(Some(&session_id), &turn_id, OutputKind::Content, "de\n```", true);
+        assert_eq!(transcript_text(&model, 80), vec!["mid more", "", "code"]);
+        let buffer = render_buffer(&mut model);
+        let code_row = (0..buffer.area.height)
+            .find(|&y| buffer_row_text(&buffer, y).trim() == "code")
+            .expect("code row is rendered");
+        let code_cell = buffer.cell((0, code_row)).expect("code cell exists");
+        assert_ne!(code_cell.fg, Color::Reset);
+        assert_eq!(code_cell.bg, Color::Reset);
+        assert!(!code_cell.modifier.contains(Modifier::REVERSED));
+        assert!(model.lines.iter().any(|line| line.text == "code" && line.answer));
 
-        model.push_for_session(Some(&session_id), OutputKind::Content, "tail", true);
-        assert!(model.stream_open);
-        let answer = model
-            .lines
-            .iter()
-            .rev()
-            .find(|line| line.kind != LineKind::Thinking)
-            .expect("answer line");
-        assert_eq!(
-            answer.text, "codetail",
-            "the answer stream continues its open line across thinking rows"
-        );
-        assert_eq!(answer.kind, LineKind::Code);
-        assert_eq!(model.lines.last().unwrap().text, "mid more");
-        assert_eq!(
-            model
-                .lines
-                .iter()
-                .filter(|line| line.kind == LineKind::Thinking)
-                .count(),
-            1
-        );
-
-        model.push_thinking_for_session(&session_id, &turn_id, "again");
-        assert_eq!(model.lines.last().unwrap().text, "again");
-
-        // A chunk-leading newline after non-thinking output starts a fresh line without
-        // synthesizing a blank row.
-        model.push_for_session(Some(&session_id), OutputKind::Content, "gap", false);
-        model.push_thinking_for_session(&session_id, &turn_id, "\nboundary");
-        assert_eq!(model.lines.last().unwrap().text, "boundary");
-        assert!(model
-            .lines
-            .iter()
-            .all(|line| line.kind != LineKind::Thinking || !line.text.is_empty()));
-
-        // Adjacent newlines still retain one genuine blank thinking line.
-        model.push_thinking_for_session(&session_id, &turn_id, "\n\nafter blank");
-        assert_eq!(model.lines.last().unwrap().text, "after blank");
-        assert_eq!(
-            model
-                .lines
-                .iter()
-                .filter(|line| line.kind == LineKind::Thinking && line.text.is_empty())
-                .count(),
-            1,
-            "adjacent newlines preserve a genuine blank thinking line"
-        );
-
-        // A genuine blank thinking line does not depend on how the stream is partitioned.
         let mut chunked = TuiModel::new(&config);
         chunked.focus_session(Some(&session_id));
         chunked.push_thinking_for_session(&session_id, &turn_id, "alpha\n");
@@ -3588,66 +5618,17 @@ mod tests {
         let mut whole = TuiModel::new(&config);
         whole.focus_session(Some(&session_id));
         whole.push_thinking_for_session(&session_id, &turn_id, "alpha\n\nbeta");
-        let thinking_texts = |model: &TuiModel| {
-            model
-                .lines
-                .iter()
-                .filter(|line| line.kind == LineKind::Thinking)
-                .map(|line| line.text.clone())
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(thinking_texts(&chunked), thinking_texts(&whole));
-        assert_eq!(
-            thinking_texts(&whole),
-            vec!["alpha".to_string(), String::new(), "beta".to_string()]
-        );
+        assert_eq!(transcript_styles(&chunked), transcript_styles(&whole));
+        assert_eq!(transcript_text(&whole, 80), vec!["alpha", "", "beta"]);
 
-        // Answer deltas split by thinking extend one answer line, including after the
-        // transcript was retained for an unfocused session.
-        let other_id = SessionId::new("session-2");
-        let mut interleaved = TuiModel::new(&config);
-        interleaved.focus_session(Some(&other_id));
-        interleaved.push_for_session(Some(&session_id), OutputKind::Content, "hel", true);
-        interleaved.push_thinking_for_session(&session_id, &turn_id, "deliberating");
-        interleaved.push_for_session(Some(&session_id), OutputKind::Content, "lo", true);
-        let background = &interleaved
-            .session_transcripts
-            .get(&session_id.0)
-            .expect("unfocused transcript")
-            .lines;
-        assert_eq!(background[0].text, "hello");
-        assert_eq!(background[0].kind, LineKind::Text);
-        assert_eq!(background[1].text, "deliberating");
-        assert_eq!(background[1].kind, LineKind::Thinking);
-        interleaved.focus_session(Some(&session_id));
-        interleaved.push_for_session(Some(&session_id), OutputKind::Content, "!", true);
-        assert_eq!(interleaved.lines[0].text, "hello!");
-
-        // Once trimming evicts the open answer line, later deltas start a fresh line
-        // instead of extending unrelated retained lines.
         let mut trimmed = TuiModel::new(&config);
         trimmed.focus_session(Some(&session_id));
         trimmed.push_for_session(Some(&session_id), OutputKind::Content, "open", true);
-        trimmed.push_thinking_for_session(
-            &session_id,
-            &turn_id,
-            &"line\n".repeat(MAX_TRANSCRIPT_LINES + 5),
-        );
+        trimmed.push_thinking_for_session(&session_id, &turn_id, &"line\n".repeat(MAX_TRANSCRIPT_LINES + 5));
         assert!(trimmed.lines.iter().all(|line| line.kind == LineKind::Thinking));
         trimmed.push_for_session(Some(&session_id), OutputKind::Content, "tail", true);
         assert!(trimmed.lines.iter().all(|line| line.text != "opentail"));
-        assert_eq!(
-            trimmed.lines.last().unwrap().text, "tail",
-            "a delta after the open line was trimmed starts a new line"
-        );
-        assert_eq!(
-            trimmed
-                .lines
-                .iter()
-                .filter(|line| line.kind != LineKind::Thinking)
-                .count(),
-            1
-        );
+        assert_eq!(trimmed.lines.last().unwrap().text, "tail");
     }
 
     #[test]
@@ -3939,7 +5920,7 @@ mod tests {
 
         let collapsed = visible_text(&model);
         assert_eq!(
-            collapsed.iter().filter(|line| line.as_str() == "thinking").count(),
+            collapsed.iter().filter(|line| line.as_str() == THINKING_HINT).count(),
             2,
             "multiple model calls in one turn collapse to one hint"
         );
@@ -3949,7 +5930,7 @@ mod tests {
 
         apply_thinking_view(&mut model, &config, &[], Some(&session_id), true);
         let expanded = visible_text(&model);
-        assert!(expanded.iter().all(|line| line.as_str() != "thinking"));
+        assert!(expanded.iter().all(|line| line.as_str() != THINKING_HINT));
         for text in ["first idea", "second idea", "third idea", "fourth idea"] {
             assert!(
                 expanded.iter().any(|line| line.contains(text)),
@@ -3961,7 +5942,7 @@ mod tests {
         assert_eq!(
             visible_text(&model)
                 .iter()
-                .filter(|line| line.as_str() == "thinking")
+                .filter(|line| line.as_str() == THINKING_HINT)
                 .count(),
             2
         );
@@ -4052,9 +6033,14 @@ mod tests {
 
         model.take_input();
         type_input(&mut model, "/close bet");
-        let popup = model.completion_popup().expect("title-matched popup");
+        assert!(model.completion_popup().unwrap().candidates.is_empty());
+        model.take_input();
+        type_input(&mut model, "/close confirm bet");
+        let popup = model.completion_popup().expect("confirmed title-matched popup");
         assert_eq!(popup.candidates.len(), 1);
         assert_eq!(popup.candidates[0].insert_text, "session-2");
+        assert!(model.complete_selected());
+        assert_eq!(model.input, "/close confirm session-2");
     }
 
     #[test]

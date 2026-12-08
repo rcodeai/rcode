@@ -17,9 +17,13 @@ mod history;
 mod io;
 #[cfg(feature = "tui")]
 mod keys;
+#[cfg(feature = "tui")]
+mod local_state;
 mod plain;
 mod runtime;
 mod state;
+#[cfg(feature = "tui")]
+mod status;
 mod surface;
 #[cfg(feature = "tui")]
 mod tui;
@@ -234,14 +238,8 @@ fn load_config(
     scope: &Scope,
     resolution: &ConfigResolutionContext,
 ) -> CoreResult<CliConfig> {
-    match read_section(
-        scope.config().raw_section(CONFIG_NAMESPACE),
-        resolution,
-    ) {
-        Ok(Some(config)) => Ok(config),
-        Ok(None) => Ok(CliConfig::default()),
-        Err(error) => Err(CoreError::Config(error.to_string())),
-    }
+    read_section(scope.config().raw_section(CONFIG_NAMESPACE), resolution)
+        .map_err(|error| CoreError::Config(error.to_string()))
 }
 
 /// Surface selected for this run (`CLI-ACC-07`).
@@ -445,5 +443,19 @@ mod tests {
             lock(&extension.state).config.history_file,
             Some(std::path::PathBuf::from("/home/user/state/cli-history"))
         );
+    }
+
+    #[tokio::test]
+    async fn init_resolves_the_default_local_state_directory() {
+        let scope = Scope::new_root(rcode_core::ConfigDocument::new());
+        let extension = FrontendCliExtension::with_home(Some(std::path::PathBuf::from(
+            "/home/user",
+        )));
+        extension.init(&scope).await.expect("default path resolves");
+        assert_eq!(
+            lock(&extension.state).config.local_state_dir,
+            std::path::PathBuf::from("/home/user/.rcode/local")
+        );
+        assert!(scope.config().raw_section(CONFIG_NAMESPACE).is_none());
     }
 }

@@ -51,7 +51,8 @@ pub(crate) const HELP_TEXT: &str = concat!(
         ("/new [title]", "create and focus a new session", "       "),
         ("/sessions", "list known sessions", "          "),
         ("/switch <id>", "focus another session", "       "),
-        ("/close [id]", "close the focused or given session", "        "),
+        ("/close", "warn before deleting session data", "             "),
+        ("/close confirm [id]", "close and delete the focused or given session", " "),
         ("/reload", "reload configuration from disk/environment", "            "),
         ("/exit, /q", "exit the CLI", "          "),
     ),
@@ -68,7 +69,8 @@ pub(crate) const HELP_TEXT: &str = concat!(
         ("/new [title]", "create and focus a new session", "       "),
         ("/sessions", "list known sessions", "          "),
         ("/switch <id>", "focus another session", "       "),
-        ("/close [id]", "close the focused or given session", "        "),
+        ("/close", "warn before deleting session data", "             "),
+        ("/close confirm [id]", "close and delete the focused or given session", " "),
         ("/reload", "reload configuration from disk/environment", "            "),
         ("/thinking [on|off]", "expand or collapse provider thinking", " "),
         ("/exit, /q", "exit the CLI", "          "),
@@ -171,6 +173,10 @@ mod tests {
         assert_eq!(parse("/switch"), Command::Switch(None));
         assert_eq!(parse("/switch session-2"), Command::Switch(Some("session-2".to_string())));
         assert_eq!(parse("/close"), Command::Close(None));
+        assert_eq!(parse("/close confirm"), Command::Close(Some("confirm".to_string())));
+        assert_eq!(parse("/close confirm session-2"), Command::Close(Some("confirm session-2".to_string())));
+        assert_eq!(parse("/close confirm session-2 extra"), Command::Close(Some("confirm session-2 extra".to_string())));
+        assert!(HELP_TEXT.contains("/close confirm [id]"));
         assert_eq!(parse("  hello world  "), Command::Prompt("hello world".to_string()));
         assert_eq!(parse(""), Command::Empty);
         assert_eq!(parse("/nope"), Command::Unknown("/nope".to_string()));

@@ -15,12 +15,16 @@ use std::path::PathBuf;
 pub(crate) const CONFIG_NAMESPACE: &str = "frontend_cli";
 
 pub(crate) const DEFAULT_PROMPT: &str = "rcode> ";
+const DEFAULT_LOCAL_STATE_DIR: &str = "~/.rcode/local";
 
 /// Static raw-field label used by value-free resolution failures.
 const HISTORY_FILE_FIELD: &str = "history_file";
 
 /// The declared `ExpandHome` resolution policy for `history_file`.
 const HISTORY_FILE_RESOLVER: PathResolver = PathResolver::new(PathExpansion::ExpandHome);
+
+const LOCAL_STATE_DIR_FIELD: &str = "local_state_dir";
+const LOCAL_STATE_DIR_RESOLVER: PathResolver = PathResolver::new(PathExpansion::ExpandHome);
 
 /// Samples the process home directory once for the owner's resolution lifetime.
 ///
@@ -77,25 +81,32 @@ impl fmt::Display for ConfigReadError {
     }
 }
 
-/// Reads and resolves one raw `"frontend_cli"` section.
-///
-/// Ordinary serde deserialization remains the shape gate and merges partial sections onto the
-/// defaults. Only a present non-null `history_file` is typed-resolved, then the complete merged
-/// configuration is validated. Raw documents are never mutated.
+/// Reads and resolves one raw `"frontend_cli"` section, including owner-resolved defaults.
 pub(crate) fn read_section(
     section: Option<&Value>,
     context: &ConfigResolutionContext,
-) -> Result<Option<CliConfig>, ConfigReadError> {
-    let Some(section) = section else {
-        return Ok(None);
+) -> Result<CliConfig, ConfigReadError> {
+    let mut config = match section {
+        Some(section) => CliConfig::deserialize(section.clone()).map_err(|_| ConfigReadError::Section)?,
+        None => CliConfig::default(),
     };
-    let mut config = CliConfig::deserialize(section.clone()).map_err(|_| ConfigReadError::Section)?;
-    config.history_file =
-        resolve_history_file(section, context).map_err(ConfigReadError::Value)?;
-    config
-        .validate()
-        .map_err(ConfigReadError::Validation)?;
-    Ok(Some(config))
+    if let Some(section) = section {
+        config.history_file = resolve_history_file(section, context).map_err(ConfigReadError::Value)?;
+    }
+    let local_state_dir = section
+        .and_then(Value::as_object)
+        .and_then(|section| section.get(LOCAL_STATE_DIR_FIELD));
+    config.local_state_dir = match local_state_dir {
+        Some(value) => LOCAL_STATE_DIR_RESOLVER.resolve(value, LOCAL_STATE_DIR_FIELD, context),
+        None => LOCAL_STATE_DIR_RESOLVER.resolve(
+            &Value::String(DEFAULT_LOCAL_STATE_DIR.to_string()),
+            LOCAL_STATE_DIR_FIELD,
+            context,
+        ),
+    }
+    .map_err(ConfigReadError::Value)?;
+    config.validate().map_err(ConfigReadError::Validation)?;
+    Ok(config)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -165,6 +176,8 @@ pub struct CliConfig {
     /// Optional hot-reloadable history sink; switches are per-path and atomic, and `None`
     /// disables persistence (`CLI-API-04`).
     pub history_file: Option<PathBuf>,
+    /// Hot-reloadable directory containing frontend-local TUI focus state (`CLI-API-08`).
+    pub local_state_dir: PathBuf,
     /// Enables transcript syntax highlighting in TUI mode (`CLI-API-02`).
     pub enable_syntax_highlighting: bool,
     /// Enables mouse-wheel scrolling in TUI mode (`CLI-API-06`).
@@ -189,6 +202,7 @@ impl Default for CliConfig {
         Self {
             prompt: DEFAULT_PROMPT.to_string(),
             history_file: None,
+            local_state_dir: PathBuf::from(DEFAULT_LOCAL_STATE_DIR),
             enable_syntax_highlighting: false,
             enable_mouse_scroll: false,
             show_subagent_tree: true,
@@ -214,6 +228,9 @@ impl CliConfig {
             if path.as_os_str().is_empty() {
                 return Err("frontend_cli.history_file must not be empty".to_string());
             }
+        }
+        if self.local_state_dir.as_os_str().is_empty() {
+            return Err("frontend_cli.local_state_dir must not be empty".to_string());
         }
         if parse_tui_color(&self.divider_color).is_none() {
             return Err(
@@ -315,15 +332,14 @@ mod tests {
         ConfigResolutionContext::new(home.map(PathBuf::from))
     }
 
-    fn read(raw: Value, home: Option<&str>) -> Result<Option<CliConfig>, ConfigReadError> {
+    fn read(raw: Value, home: Option<&str>) -> Result<CliConfig, ConfigReadError> {
         read_section(Some(&raw), &context(home))
     }
 
     #[test]
     fn history_file_expands_a_leading_home_reference() {
         let config = read(json!({ "history_file": "~/state/cli-history" }), Some("/home/user"))
-            .expect("resolution succeeds")
-            .expect("section present");
+            .expect("resolution succeeds");
         assert_eq!(
             config.history_file,
             Some(PathBuf::from("/home/user/state/cli-history"))
@@ -333,21 +349,18 @@ mod tests {
     #[test]
     fn literal_absolute_and_null_history_paths_keep_their_meaning() {
         let literal = read(json!({ "history_file": "~user/state/cli-history" }), Some("/home"))
-            .expect("literal resolution succeeds")
-            .expect("section present");
+            .expect("literal resolution succeeds");
         assert_eq!(
             literal.history_file,
             Some(PathBuf::from("~user/state/cli-history"))
         );
 
         let relative = read(json!({ "history_file": "state/cli-history" }), Some("/home"))
-            .expect("relative resolution succeeds")
-            .expect("section present");
+            .expect("relative resolution succeeds");
         assert_eq!(relative.history_file, Some(PathBuf::from("state/cli-history")));
 
-        let disabled = read(json!({ "history_file": null }), None)
-            .expect("null disables persistence")
-            .expect("section present");
+        let disabled = read(json!({ "history_file": null, "local_state_dir": "/local" }), None)
+            .expect("null disables persistence");
         assert_eq!(disabled.history_file, None);
     }
 
@@ -361,7 +374,30 @@ mod tests {
                 if error.kind() == rcode_core::ConfigValueErrorKind::MissingHome
         ));
 
-        assert!(read(json!({ "history_file": "/abs/history" }), None).is_ok());
+        assert!(read(json!({ "history_file": "/abs/history", "local_state_dir": "/local" }), None).is_ok());
+    }
+
+    #[test]
+    fn local_state_directory_resolves_defaults_and_custom_paths() {
+        let default = read_section(None, &context(Some("/home/user"))).expect("default resolves");
+        assert_eq!(default.local_state_dir, PathBuf::from("/home/user/.rcode/local"));
+        let custom = read(json!({ "local_state_dir": "~/custom" }), Some("/home/user"))
+            .expect("custom home path resolves");
+        assert_eq!(custom.local_state_dir, PathBuf::from("/home/user/custom"));
+        let relative = read(json!({ "local_state_dir": "relative/local" }), None)
+            .expect("relative path remains literal");
+        assert_eq!(relative.local_state_dir, PathBuf::from("relative/local"));
+        assert!(read(json!({ "local_state_dir": "" }), Some("/home/user")).is_err());
+        assert!(read_section(None, &context(None)).is_err());
+        let literal = read(json!({ "local_state_dir": "~user/local" }), None)
+            .expect("another user's tilde remains literal");
+        assert_eq!(literal.local_state_dir, PathBuf::from("~user/local"));
+        let raw = json!({ "local_state_dir": "~/private-location" });
+        let error = read_section(Some(&raw), &context(None)).expect_err("missing home rejects");
+        assert!(matches!(error, ConfigReadError::Value(error)
+            if error.field() == "local_state_dir" && error.kind() == rcode_core::ConfigValueErrorKind::MissingHome));
+        assert!(!error.to_string().contains("private-location"));
+        assert_eq!(raw["local_state_dir"], "~/private-location");
     }
 
     #[test]

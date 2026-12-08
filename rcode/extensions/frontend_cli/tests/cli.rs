@@ -158,6 +158,7 @@ struct ControllerState {
     attached: Vec<SessionId>,
     next_session: u64,
     cancelled: Vec<(SessionId, Option<TurnId>)>,
+    closed: Vec<SessionId>,
 }
 
 #[derive(Default)]
@@ -180,6 +181,10 @@ impl MockController {
 
     fn cancelled_calls(&self) -> Vec<(SessionId, Option<TurnId>)> {
         self.state.lock().expect("controller lock").cancelled.clone()
+    }
+
+    fn closed_calls(&self) -> Vec<SessionId> {
+        self.state.lock().expect("controller lock").closed.clone()
     }
 }
 
@@ -254,11 +259,9 @@ impl SessionController for MockController {
     }
 
     async fn close_session(&self, session_id: &SessionId, _reason: String) -> CoreResult<()> {
-        self.state
-            .lock()
-            .expect("controller lock")
-            .sessions
-            .retain(|meta| &meta.session_id != session_id);
+        let mut state = self.state.lock().expect("controller lock");
+        state.closed.push(session_id.clone());
+        state.sessions.retain(|meta| &meta.session_id != session_id);
         Ok(())
     }
 
@@ -644,7 +647,7 @@ async fn builtin_commands_use_registered_services_without_panicking() {
         "/switch s-1",
         "/config",
         "/reload",
-        "/close s-1",
+        "/close confirm s-1",
         "/sessions",
         "/help",
         "/q",
@@ -666,8 +669,8 @@ async fn builtin_commands_use_registered_services_without_panicking() {
         output.contains("config reloaded: Applied (version 9)"),
         "{output}"
     );
-    assert!(output.contains("closed session s-1"), "{output}");
-    assert!(output.contains("no active sessions."), "{output}");
+    assert!(output.contains("shared /close command unavailable"), "{output}");
+    assert!(controller.closed_calls().is_empty());
     assert!(output.contains("commands:"), "{output}");
     assert!(output.contains("/exit, /q"), "{output}");
     assert!(scope.shutdown_signal().is_cancelled());
@@ -692,8 +695,68 @@ async fn builtin_commands_degrade_gracefully_without_services() {
     assert!(output.contains("session controller unavailable"), "{output}");
     assert!(output.contains("no active sessions."), "{output}");
     assert!(output.contains("unknown session: nowhere"), "{output}");
-    assert!(output.contains("no active session to close"), "{output}");
+    assert!(output.contains("shared /close command unavailable"), "{output}");
     assert!(output.contains("config reloader unavailable"), "{output}");
+}
+
+#[tokio::test]
+async fn close_without_a_shared_handler_never_closes_a_live_session() {
+    for with_registry in [false, true] {
+        let scope = scope_with(&CliConfig::default());
+        let controller = install_controller(&scope);
+        let session = controller
+            .create_session(Some("existing".to_string()), Vec::new(), BTreeMap::new())
+            .await
+            .expect("session exists");
+        if with_registry {
+            install_sessions_registry(&scope);
+        }
+        let (io, mut terminal) = TerminalHarness::new();
+        let (extension, handle) = start(&scope, io).await;
+        terminal.wait_for(PROMPT).await;
+        for line in [
+            "/close",
+            "/close confirm",
+            "/close confirm s-1",
+            "/close s-1",
+            "/close confirm s-1 extra",
+            "/exit",
+        ] {
+            terminal.send_line(line).await;
+        }
+        finish_run(handle).await;
+        let output = terminal.drain().await;
+        extension.shutdown(&scope).await.expect("shutdown");
+        assert!(output.contains("shared /close command unavailable"), "{output}");
+        assert!(output.contains("/close confirm [id]"), "{output}");
+        assert!(output.contains("delet"), "{output}");
+        assert!(controller.closed_calls().is_empty());
+        assert_eq!(controller.list_active_sessions().await.expect("sessions list"), vec![session]);
+    }
+}
+
+#[tokio::test]
+async fn plain_mode_does_not_read_or_write_tui_focus_state() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let path = directory.path().join("frontend-cli-state.json");
+    let corrupt = "private malformed state";
+    std::fs::write(&path, corrupt).expect("fixture writes");
+    let config = CliConfig { local_state_dir: directory.path().to_path_buf(), ..CliConfig::default() };
+    let scope = scope_with(&config);
+    let controller = install_controller(&scope);
+    controller.create_session(None, Vec::new(), BTreeMap::new()).await.expect("first session");
+    controller.create_session(None, Vec::new(), BTreeMap::new()).await.expect("second session");
+    let (io, mut terminal) = TerminalHarness::new();
+    let (extension, handle) = start(&scope, io).await;
+    terminal.wait_for(PROMPT).await;
+    terminal.send_line("/switch s-2").await;
+    terminal.send_line("/exit").await;
+    finish_run(handle).await;
+    let output = terminal.drain().await;
+    extension.shutdown(&scope).await.expect("shutdown");
+    assert!(output.contains("focused session s-2"), "{output}");
+    assert!(!output.contains("local state"), "{output}");
+    assert_eq!(std::fs::read_to_string(path).expect("fixture remains"), corrupt);
 }
 
 #[tokio::test]
@@ -2117,6 +2180,26 @@ async fn invalid_frontend_cli_config_is_rejected_by_the_validate_hook() {
     assert!(matches!(error, CoreError::ConfigReloadRejected { .. }));
     assert_eq!(scope.config().version(), 1);
 
+    let mut invalid = CliConfig::default();
+    invalid.local_state_dir = PathBuf::new();
+    let error = scope.config_store()
+        .propose_reload(&scope, config_document(&invalid))
+        .await
+        .expect_err("empty local state directory is rejected");
+    assert!(matches!(error, CoreError::ConfigReloadRejected { .. }));
+    assert_eq!(scope.config().version(), 1);
+
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let mut valid = CliConfig::default();
+    valid.local_state_dir = directory.path().join("local-state");
+    let outcome = scope.config_store()
+        .propose_reload(&scope, config_document(&valid))
+        .await
+        .expect("custom local state directory is hot");
+    assert_eq!(outcome.status, ConfigReloadStatus::Applied);
+    assert!(outcome.pending_paths.is_empty());
+    assert!(!valid.local_state_dir.exists(), "validation performs no I/O");
+
     let mut document = ConfigDocument::new();
     let mut section = serde_json::Map::new();
     section.insert("prompt".to_string(), serde_json::Value::from(7));
@@ -2130,7 +2213,7 @@ async fn invalid_frontend_cli_config_is_rejected_by_the_validate_hook() {
         .await
         .expect_err("non-string prompt is rejected");
     assert!(matches!(error, CoreError::ConfigReloadRejected { .. }));
-    assert_eq!(scope.config().version(), 1);
+    assert_eq!(scope.config().version(), 2);
 
     extension.shutdown(&scope).await.expect("shutdown");
 }

@@ -3,6 +3,8 @@
 //! Native response output is retained as an opaque, ordered continuation payload. The two
 //! dialects share the Responses envelope shape but keep their request fields and SSE events
 //! explicitly separated.
+//!
+//! Spec: LLM-API-03, LLM-ACC-02
 
 use crate::config::{EnvSource, ProviderSettings};
 use crate::schema::{
@@ -923,6 +925,14 @@ struct ParsedResponse {
     output_items: Vec<OutputItemProjection>,
 }
 
+/// Reports whether a top-level Responses `reasoning.summary` bare string is one of upstream's
+/// summary-mode enum spellings rather than readable summary text.
+///
+/// Spec: LLM-API-03, LLM-ACC-02
+fn is_reasoning_summary_mode(value: &str) -> bool {
+    matches!(value, "auto" | "concise" | "detailed")
+}
+
 fn parse_terminal_response(
     provider_id: &str,
     dialect: ResponsesDialect,
@@ -1019,14 +1029,17 @@ fn parse_terminal_response(
             Value::String(std::mem::take(&mut projection.thinking)),
         );
     } else if status == "completed" && dialect.is_openai() {
-        // LLM-API-03: reasoning summaries are readable plaintext. The output-level summary is
-        // authoritative; when it is absent, a completed terminal may carry the same readable
-        // summary at the response level.
+        // Spec: LLM-API-03, LLM-ACC-02: reasoning summaries are readable plaintext. The
+        // output-level summary projection is authoritative; only when it is empty may a completed
+        // terminal's nonempty top-level `reasoning.summary` bare string relay as readable
+        // thinking. Upstream may echo the summary-mode enum there, so exactly `auto`, `concise`,
+        // and `detailed` relay nothing while every other string relays unchanged. Explicit
+        // streamed summary deltas and output-item summary text are never filtered.
         if let Some(Value::String(summary)) = response
             .get("reasoning")
             .and_then(|reasoning| reasoning.get("summary"))
         {
-            if !summary.is_empty() {
+            if !summary.is_empty() && !is_reasoning_summary_mode(summary) {
                 extra.insert("thinking".to_string(), Value::String(summary.clone()));
             }
         }
