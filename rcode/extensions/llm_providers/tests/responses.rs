@@ -1668,3 +1668,364 @@ async fn provider_errors_and_decoder_failures_do_not_echo_payloads() {
         .expect_err("malformed function arguments must fail");
     assert!(!argument_error.to_string().contains(argument_decoder_secret));
 }
+
+#[tokio::test]
+async fn openai_responses_http_auth_diagnostics_include_allowlisted_details() {
+    // Spec: LLM-API-03, LLM-ACC-03
+    let safe_tail = "final safe diagnostic detail retained beyond the length limit";
+    let safe_context = "Additional non-sensitive diagnostic context remains available. ".repeat(5);
+    let message = format!(
+        "Safe explanation begins. Literal fixture value is responses-test-key; percent-encoded fixture value is %72esponses%2Dtest%2Dkey; Base64 fixture value is cmVzcG9uc2VzLXRlc3Qta2V5; hexadecimal fixture value is 726573706f6e7365732d746573742d6b6579. Configured request header value is configured. Body request ID is responses-request-id-canary. Response header request ID is responses-header-id-canary. User prompt echo is prompt-echo-canary. Endpoint path is /endpoint-path-canary/v1/responses. Endpoint query components are endpoint-query-name-canary=endpoint-query-value-canary. Before terminal control\u{001b}[31mANSI text\u{001b}[0m after terminal control; before line separator\u{2028}after line separator; before bidi control\u{202e}after bidi control. {safe_context}{safe_tail}"
+    );
+    assert!(message.len() > 256);
+    assert!(message.find(safe_tail).is_some_and(|offset| offset > 256));
+    let cases = [
+        (
+            401u16,
+            "invalid_api_key",
+            "authentication_error",
+            "upstream reports invalid or missing credentials",
+        ),
+        (
+            403u16,
+            "model_access_denied",
+            "permission_error",
+            "upstream reports access to the requested model was denied",
+        ),
+    ];
+
+    for (status, code, error_type, hint) in cases {
+        for streaming in [false, true] {
+            let provider_id = "openai-diagnostic";
+            let response_body = json!({"error": {
+                "message": message.as_str(),
+                "code": code,
+                "type": error_type,
+                "request_id": "responses-request-id-canary",
+            }});
+            assert!(
+                serde_json::to_vec(&response_body)
+                    .expect("serialize bounded diagnostic fixture")
+                    .len()
+                    <= 8 * 1024
+            );
+            let server = MockServer::start(vec![Reply::json_with_headers(
+                status,
+                response_body,
+                vec![(
+                    "x-request-id".to_string(),
+                    "responses-header-id-canary".to_string(),
+                )],
+            )])
+            .await;
+            let provider_settings = settings(&format!(
+                "{}/endpoint-path-canary/v1?endpoint-query-name-canary=endpoint-query-value-canary",
+                server.base_url()
+            ));
+            let adapter = ResponsesProvider::new(
+                provider_id,
+                provider_settings,
+                ResponsesDialect::Openai,
+                Arc::new(MapEnv::default()),
+            )
+            .expect("build OpenAI Responses provider");
+            let scope = Scope::new_root(ConfigDocument::new());
+            let req = request(
+                provider_id,
+                vec![DialogMessage::user("prompt-echo-canary", 1)],
+                tools(),
+            );
+            let error = if streaming {
+                match adapter.stream(&scope, &req).await {
+                    Ok(_) => panic!("HTTP failure must prevent opening a stream"),
+                    Err(error) => error,
+                }
+            } else {
+                match adapter.complete(&scope, &req).await {
+                    Ok(_) => panic!("HTTP failure must prevent completion"),
+                    Err(error) => error,
+                }
+            };
+            let text = error.to_string();
+
+            assert!(text.contains(&format!("HTTP {status}")));
+            assert!(text.contains(hint));
+            assert!(text.contains("upstream message: "));
+            assert!(text.contains(&format!("upstream code: {code}")));
+            assert!(text.contains(&format!("upstream type: {error_type}")));
+            for redacted in [
+                "responses-test-key",
+                "%72esponses%2Dtest%2Dkey",
+                "cmVzcG9uc2VzLXRlc3Qta2V5",
+                "726573706f6e7365732d746573742d6b6579",
+                "configured",
+                "responses-request-id-canary",
+                "responses-header-id-canary",
+                "prompt-echo-canary",
+                "endpoint-path-canary",
+                "endpoint-query-name-canary",
+                "endpoint-query-value-canary",
+            ] {
+                assert!(
+                    !text.contains(redacted),
+                    "status {status}, streaming {streaming}: leaked {redacted}"
+                );
+            }
+            for retained in [
+                "Safe explanation begins.",
+                "Literal fixture value is [REDACTED]",
+                "percent-encoded fixture value is [REDACTED]",
+                "Base64 fixture value is [REDACTED]",
+                "hexadecimal fixture value is [REDACTED]",
+                "Configured request header value is [REDACTED]",
+                "Body request ID is [REDACTED]",
+                "Response header request ID is [REDACTED]",
+                "User prompt echo is [REDACTED]",
+                "Endpoint path is [REDACTED]",
+                "Endpoint query components are [REDACTED]",
+                "Before terminal control",
+                "ANSI text",
+                "after terminal control",
+                "before line separator",
+                "after line separator",
+                "before bidi control",
+                "after bidi control",
+                safe_tail,
+            ] {
+                assert!(
+                    text.contains(retained),
+                    "status {status}, streaming {streaming}: missing {retained}"
+                );
+            }
+            assert!(text.contains("[REDACTED]"));
+            assert!(!text.contains('\u{001b}'));
+            assert!(!text.contains('\u{2028}'));
+            assert!(!text.contains('\u{202e}'));
+            assert!(!text.contains('\n'));
+            assert!(!text.contains('\r'));
+            assert_eq!(server.requests().len(), 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn openai_responses_http_auth_diagnostics_reject_unsafe_messages() {
+    // Spec: LLM-API-03, LLM-ACC-03, CTR-INV-06
+    let cases = [
+        (
+            "identifiable unconfigured URL",
+            "Contact https://example.invalid/private for details.".to_string(),
+            Some("Contact [REDACTED] for details."),
+            Some("https://example.invalid/private"),
+        ),
+        (
+            "credential assignment",
+            "api_key=unexpected-value".to_string(),
+            Some("api_key=[REDACTED]"),
+            Some("unexpected-value"),
+        ),
+        ("empty message", String::new(), None, None),
+    ];
+
+    for (case, message, expected_message, sensitive_span) in cases {
+        let provider_id = "openai-unsafe-diagnostic";
+        let server = MockServer::start(vec![Reply::json_with_headers(
+            403,
+            json!({"error": {
+                "message": message,
+                "code": "model_access_denied",
+                "type": "permission_error",
+            }}),
+            Vec::new(),
+        )])
+        .await;
+        let provider = provider(&server, provider_id, ResponsesDialect::Openai);
+        let scope = Scope::new_root(ConfigDocument::new());
+        let req = request(
+            provider_id,
+            vec![DialogMessage::user("Read the file", 1)],
+            tools(),
+        );
+        let error = provider
+            .complete(&scope, &req)
+            .await
+            .expect_err("HTTP failure must prevent completion");
+        let text = error.to_string();
+
+        assert!(text.contains("HTTP 403"), "case: {case}");
+        assert!(text.contains("upstream reports access to the requested model was denied"));
+        if let Some(expected_message) = expected_message {
+            assert!(
+                text.contains(&format!("upstream message: {expected_message}")),
+                "case: {case}"
+            );
+        } else {
+            assert!(!text.contains("upstream message:"), "case: {case}");
+        }
+        if let Some(sensitive_span) = sensitive_span {
+            assert!(!text.contains(sensitive_span), "case: {case}");
+        }
+        assert!(!text.contains("responses-test-key"), "case: {case}");
+        assert_eq!(server.requests().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn openai_responses_http_auth_diagnostics_ignore_unrecognized_fields_and_fallback() {
+    // Spec: LLM-API-03, LLM-ACC-03
+    let provider_id = "openai-unrecognized-diagnostic";
+    let safe_message = "The upstream rejected this authentication policy.";
+    let server = MockServer::start(vec![Reply::json_with_headers(
+        403,
+        json!({"error": {
+            "message": safe_message,
+            "code": "unrecognized-code-canary",
+            "type": "unrecognized-type-canary",
+            "request_id": "unrecognized-request-id-canary",
+        }}),
+        Vec::new(),
+    )])
+    .await;
+    let unrecognized_provider = provider(&server, provider_id, ResponsesDialect::Openai);
+    let scope = Scope::new_root(ConfigDocument::new());
+    let req = request(
+        provider_id,
+        vec![DialogMessage::user("Read the file", 1)],
+        tools(),
+    );
+    let error = unrecognized_provider
+        .complete(&scope, &req)
+        .await
+        .expect_err("HTTP failure must prevent completion")
+        .to_string();
+    assert!(error.contains(&format!("upstream message: {safe_message}")));
+    assert!(!error.contains("unrecognized-code-canary"));
+    assert!(!error.contains("unrecognized-type-canary"));
+    assert!(!error.contains("unrecognized-request-id-canary"));
+
+    let incompatible = MockServer::start(vec![Reply::json_with_headers(
+        403,
+        json!({"error": {
+            "message": safe_message,
+            "code": "invalid_api_key",
+            "type": "authentication_error",
+        }}),
+        Vec::new(),
+    )])
+    .await;
+    let incompatible_provider = provider(&incompatible, provider_id, ResponsesDialect::Openai);
+    let error = incompatible_provider
+        .complete(&scope, &req)
+        .await
+        .expect_err("HTTP failure must prevent completion")
+        .to_string();
+    assert!(error.contains(&format!("upstream message: {safe_message}")));
+    assert!(!error.contains("upstream code:"));
+    assert!(!error.contains("upstream type:"));
+    assert!(!error.contains("upstream reports"));
+
+    let oversized_padding = "x".repeat(9 * 1024);
+    let malformed = format!(
+        "{{\"error\":{{\"code\":\"model_access_denied\",\"message\":\"{safe_message}\""
+    );
+    let oversized = format!(
+        "{{\"error\":{{\"code\":\"model_access_denied\",\"message\":\"{safe_message}\",\"padding\":\"{oversized_padding}\"}}}}"
+    );
+    for body in [malformed, oversized] {
+        let server = MockServer::start(vec![Reply::Response {
+            status: 403,
+            content_type: "application/json",
+            body,
+        }])
+        .await;
+        let provider = provider(&server, provider_id, ResponsesDialect::Openai);
+        let error = provider
+            .complete(&scope, &req)
+            .await
+            .expect_err("invalid diagnostic body must not create success")
+            .to_string();
+        assert!(error.contains("HTTP 403"));
+        assert!(!error.contains("upstream reports"));
+        assert!(!error.contains("upstream message:"));
+        assert!(!error.contains("upstream code:"));
+        assert_eq!(server.requests().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn other_responses_modes_keep_status_and_fixed_hint_behavior() {
+    // Spec: LLM-API-03, LLM-ACC-03
+    let message = "The upstream rejected this account configuration.";
+    let cases = [
+        (
+            ResponsesDialect::Deepseek,
+            401u16,
+            "invalid_api_key",
+            "authentication_error",
+            Some("upstream reports invalid or missing credentials"),
+            false,
+        ),
+        (
+            ResponsesDialect::Deepseek,
+            403u16,
+            "model_access_denied",
+            "permission_error",
+            Some("upstream reports access to the requested model was denied"),
+            true,
+        ),
+        (
+            ResponsesDialect::Openai,
+            400u16,
+            "model_access_denied",
+            "permission_error",
+            None,
+            false,
+        ),
+    ];
+
+    for (dialect, status, code, error_type, hint, streaming) in cases {
+        let provider_id = "responses-status-only";
+        let server = MockServer::start(vec![Reply::json_with_headers(
+            status,
+            json!({"error": {
+                "message": message,
+                "code": code,
+                "type": error_type,
+                "request_id": "other-mode-request-id",
+            }}),
+            Vec::new(),
+        )])
+        .await;
+        let provider = provider(&server, provider_id, dialect);
+        let scope = Scope::new_root(ConfigDocument::new());
+        let req = request(
+            provider_id,
+            vec![DialogMessage::user("Read the file", 1)],
+            tools(),
+        );
+        let error = if streaming {
+            match provider.stream(&scope, &req).await {
+                Ok(_) => panic!("HTTP failure must prevent opening a stream"),
+                Err(error) => error,
+            }
+        } else {
+            match provider.complete(&scope, &req).await {
+                Ok(_) => panic!("HTTP failure must prevent completion"),
+                Err(error) => error,
+            }
+        }
+        .to_string();
+
+        assert!(error.contains(&format!("HTTP {status}")));
+        if let Some(hint) = hint {
+            assert!(error.contains(hint));
+        } else {
+            assert!(!error.contains("upstream reports"));
+        }
+        assert!(!error.contains(message));
+        assert!(!error.contains("upstream code:"));
+        assert!(!error.contains("upstream type:"));
+        assert!(!error.contains("other-mode-request-id"));
+        assert_eq!(server.requests().len(), 1);
+    }
+}

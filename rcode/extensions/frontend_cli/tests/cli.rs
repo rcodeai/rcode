@@ -21,9 +21,9 @@ use rcode_protocol::{
     session_metadata_keys, AgentId, CommandArgKind, CommandContext, CommandOutput,
     CommandRegistry, CommandSpec, ContextMode, FrontendOutputDisplayEvent,
     FrontendOutputHookPayload, SessionController, SessionId, SessionLease, SessionMeta,
-    SessionMetadataUpdatedEvent, SessionStore, SharedCommand, SubagentCompletedEvent,
-    SubagentSpawnedEvent, TokenUsage, ToolCallCompletedEvent, ToolCallRequest,
-    ToolCallResult, ToolCallStartedEvent, ToolOutputChunkEvent, TurnCompletedEvent,
+    SessionClosedEvent, SessionCreatedEvent, SessionMetadataUpdatedEvent, SessionStore, SharedCommand,
+    SubagentCompletedEvent, SubagentSpawnedEvent, TokenUsage, ToolCallCompletedEvent, ToolCallRequest,
+    LlmErrorEvent, ToolCallResult, ToolCallStartedEvent, ToolOutputChunkEvent, TurnCompletedEvent,
     TurnCompletionStatus, TurnId,
 };
 use std::collections::{BTreeMap, VecDeque};
@@ -31,6 +31,7 @@ use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -541,6 +542,42 @@ async fn publish<T: Send + Sync + 'static>(
         .expect("event publishes");
 }
 
+async fn drain_display_events(
+    displayed: &mut rcode_core::EventReceiver<FrontendOutputDisplayEvent>,
+) -> Vec<Arc<FrontendOutputDisplayEvent>> {
+    let mut events = Vec::new();
+    loop {
+        let event = tokio::select! {
+            biased;
+            event = displayed.recv() => event,
+            _ = tokio::task::yield_now() => break,
+        };
+        let Some(event) = event else {
+            break;
+        };
+        events.push(event.payload);
+    }
+    events
+}
+
+fn assert_display_sequences(
+    events: &[Arc<FrontendOutputDisplayEvent>],
+    expected_diagnostics: &[&str],
+    expected_setup: &[&str],
+) {
+    let mut diagnostics = Vec::new();
+    let mut setup = Vec::new();
+    for event in events {
+        if event.content.starts_with("llm error: ") || event.content.starts_with("turn failed: ") {
+            diagnostics.push(event.content.as_str());
+        } else {
+            setup.push(event.content.as_str());
+        }
+    }
+    assert_eq!(diagnostics, expected_diagnostics);
+    assert_eq!(setup, expected_setup);
+}
+
 fn completion(
     session_id: &SessionId,
     turn_id: &TurnId,
@@ -556,6 +593,23 @@ fn completion(
         final_content: final_content.map(str::to_string),
         error: error.map(str::to_string),
         total_usage: TokenUsage::default(),
+    }
+}
+
+fn llm_error(
+    session_id: &SessionId,
+    agent_id: &AgentId,
+    turn_id: &TurnId,
+    message: &str,
+    retryable: bool,
+) -> LlmErrorEvent {
+    LlmErrorEvent {
+        session_id: session_id.clone(),
+        agent_id: agent_id.clone(),
+        turn_id: turn_id.clone(),
+        provider: "test-provider".to_string(),
+        message: message.to_string(),
+        retryable,
     }
 }
 
@@ -1251,6 +1305,675 @@ async fn failed_turn_renders_the_error_and_restores_the_prompt() {
     terminal.send_line("/exit").await;
     finish_run(handle).await;
     extension.shutdown(&scope).await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn matching_llm_and_failed_turn_notices_deduplicate_in_both_orders() {
+    let scope = scope_with(&CliConfig::default());
+    install_controller(&scope);
+    let mut submitted = scope
+        .event_bus()
+        .subscribe(&topics::SESSION_TURN_SUBMITTED, ScopeFilter::All)
+        .expect("submitted topic subscribes");
+    let mut displayed = scope
+        .event_bus()
+        .subscribe(&topics::FRONTEND_OUTPUT_DISPLAY, ScopeFilter::All)
+        .expect("display topic subscribes");
+
+    let (io, mut terminal) = TerminalHarness::new();
+    let (extension, handle) = start(&scope, io).await;
+    terminal.wait_for(PROMPT).await;
+    terminal.send_line("/new alpha").await;
+    terminal.wait_for("created session s-1").await;
+
+    terminal.send_line("llm first").await;
+    let first_turn = tokio::time::timeout(WAIT, submitted.recv())
+        .await
+        .expect("first turn submits")
+        .expect("submission channel stays open")
+        .payload
+        .clone();
+    terminal.drain_available();
+    let prompts_before_first = terminal.occurrences(PROMPT);
+    publish(
+        &scope,
+        &topics::LLM_ERROR,
+        llm_error(
+            &first_turn.session_id,
+            &AgentId::new("agent-1"),
+            &first_turn.turn_id,
+            "first failure",
+            false,
+        ),
+    )
+    .await;
+    terminal.wait_for("llm error: first failure").await;
+    publish(
+        &scope,
+        &topics::SESSION_TURN_COMPLETED,
+        completion(
+            &first_turn.session_id,
+            &first_turn.turn_id,
+            TurnCompletionStatus::Failed,
+            None,
+            Some("first failure"),
+        ),
+    )
+    .await;
+    terminal
+        .wait_for_occurrences(PROMPT, prompts_before_first + 1)
+        .await;
+
+    terminal.send_line("completion first").await;
+    let second_turn = tokio::time::timeout(WAIT, submitted.recv())
+        .await
+        .expect("second turn submits")
+        .expect("submission channel stays open")
+        .payload
+        .clone();
+    terminal.drain_available();
+    let prompts_before_second = terminal.occurrences(PROMPT);
+    publish(
+        &scope,
+        &topics::SESSION_TURN_COMPLETED,
+        completion(
+            &second_turn.session_id,
+            &second_turn.turn_id,
+            TurnCompletionStatus::Failed,
+            None,
+            Some("completion failure"),
+        ),
+    )
+    .await;
+    terminal.wait_for("turn failed: completion failure").await;
+    terminal
+        .wait_for_occurrences(PROMPT, prompts_before_second + 1)
+        .await;
+    publish(
+        &scope,
+        &topics::LLM_ERROR,
+        llm_error(
+            &second_turn.session_id,
+            &AgentId::new("agent-1"),
+            &second_turn.turn_id,
+            "completion failure",
+            false,
+        ),
+    )
+    .await;
+    let prompts_after_completion = terminal.occurrences(PROMPT);
+    terminal.send_line("/exit").await;
+    finish_run(handle).await;
+    let display_events = drain_display_events(&mut displayed).await;
+    let output = terminal.drain().await;
+    extension.shutdown(&scope).await.expect("shutdown");
+
+    assert_eq!(output.matches("llm error: first failure").count(), 1, "{output}");
+    assert_eq!(output.matches("turn failed: first failure").count(), 0, "{output}");
+    assert_eq!(
+        output.matches("turn failed: completion failure").count(),
+        1,
+        "{output}"
+    );
+    assert_eq!(output.matches("llm error: completion failure").count(), 0, "{output}");
+    assert_eq!(output.matches(PROMPT).count(), prompts_after_completion, "{output}");
+
+    assert_display_sequences(
+        &display_events,
+        &["llm error: first failure", "turn failed: completion failure"],
+        &["created session s-1 (alpha)"],
+    );
+}
+
+#[tokio::test]
+async fn oversized_error_notice_deduplicates_and_relays_once() {
+    let scope = scope_with(&CliConfig::default());
+    install_controller(&scope);
+    let mut submitted = scope
+        .event_bus()
+        .subscribe(&topics::SESSION_TURN_SUBMITTED, ScopeFilter::All)
+        .expect("submitted topic subscribes");
+    let mut displayed = scope
+        .event_bus()
+        .subscribe(&topics::FRONTEND_OUTPUT_DISPLAY, ScopeFilter::All)
+        .expect("display topic subscribes");
+
+    let (io, mut terminal) = TerminalHarness::new();
+    let (extension, handle) = start(&scope, io).await;
+    terminal.wait_for(PROMPT).await;
+    terminal.send_line("/new alpha").await;
+    terminal.wait_for("created session s-1").await;
+    terminal.send_line("large diagnostic").await;
+    let turn = tokio::time::timeout(WAIT, submitted.recv())
+        .await
+        .expect("turn submits")
+        .expect("submission channel stays open")
+        .payload
+        .clone();
+    terminal.drain_available();
+
+    let raw_error = format!("expanded provider diagnostic {}", "x".repeat(8 * 1024));
+    let visible_error = format!("llm error: {raw_error}");
+    let prompts_before = terminal.occurrences(PROMPT);
+    publish(
+        &scope,
+        &topics::LLM_ERROR,
+        llm_error(
+            &turn.session_id,
+            &AgentId::new("agent-1"),
+            &turn.turn_id,
+            &raw_error,
+            false,
+        ),
+    )
+    .await;
+    terminal.wait_for(&visible_error).await;
+    publish(
+        &scope,
+        &topics::SESSION_TURN_COMPLETED,
+        completion(
+            &turn.session_id,
+            &turn.turn_id,
+            TurnCompletionStatus::Failed,
+            None,
+            Some(&raw_error),
+        ),
+    )
+    .await;
+    terminal
+        .wait_for_occurrences(PROMPT, prompts_before + 1)
+        .await;
+
+    terminal.send_line("/exit").await;
+    finish_run(handle).await;
+    let display_events = drain_display_events(&mut displayed).await;
+    let output = terminal.drain().await;
+    extension.shutdown(&scope).await.expect("shutdown");
+
+    assert_eq!(output.matches(visible_error.as_str()).count(), 1, "{output}");
+    let failed_error = format!("turn failed: {raw_error}");
+    assert!(!output.contains(failed_error.as_str()), "{output}");
+    assert_display_sequences(
+        &display_events,
+        &[visible_error.as_str()],
+        &["created session s-1 (alpha)"],
+    );
+}
+
+
+#[tokio::test]
+async fn error_notice_deduplication_requires_matching_identity_raw_error_and_nonretryable_source() {
+    let scope = scope_with(&CliConfig::default());
+    install_controller(&scope);
+    let mut displayed = scope
+        .event_bus()
+        .subscribe(&topics::FRONTEND_OUTPUT_DISPLAY, ScopeFilter::All)
+        .expect("display topic subscribes");
+
+    let (io, mut terminal) = TerminalHarness::new();
+    let (extension, handle) = start(&scope, io).await;
+    terminal.wait_for(PROMPT).await;
+    terminal.send_line("/new alpha").await;
+    terminal.wait_for("created session s-1").await;
+    terminal.send_line("/new beta").await;
+    terminal.wait_for("created session s-2").await;
+    let alpha = SessionId::new("s-1");
+    let beta = SessionId::new("s-2");
+    let agent = AgentId::new("agent-1");
+
+    publish(
+        &scope,
+        &topics::LLM_ERROR,
+        llm_error(&beta, &agent, &TurnId::new("standalone"), "standalone", false),
+    )
+    .await;
+    terminal.wait_for("llm error: standalone").await;
+
+    let retry_turn = TurnId::new("retryable");
+    publish(
+        &scope,
+        &topics::LLM_ERROR,
+        llm_error(&beta, &agent, &retry_turn, "retryable failure", true),
+    )
+    .await;
+    terminal.wait_for("llm error: retryable failure (retryable)").await;
+    publish(
+        &scope,
+        &topics::SESSION_TURN_COMPLETED,
+        completion(
+            &beta,
+            &retry_turn,
+            TurnCompletionStatus::Failed,
+            None,
+            Some("retryable failure"),
+        ),
+    )
+    .await;
+    terminal.wait_for("turn failed: retryable failure").await;
+
+    terminal.send_line("/switch s-1").await;
+    terminal.wait_for("focused session s-1").await;
+    let shared_turn = TurnId::new("different-session");
+    publish(
+        &scope,
+        &topics::LLM_ERROR,
+        llm_error(&alpha, &agent, &shared_turn, "session mismatch", false),
+    )
+    .await;
+    terminal.wait_for("llm error: session mismatch").await;
+    terminal.send_line("/switch s-2").await;
+    terminal.wait_for("focused session s-2").await;
+    publish(
+        &scope,
+        &topics::SESSION_TURN_COMPLETED,
+        completion(
+            &beta,
+            &shared_turn,
+            TurnCompletionStatus::Failed,
+            None,
+            Some("session mismatch"),
+        ),
+    )
+    .await;
+    terminal.wait_for("turn failed: session mismatch").await;
+
+    publish(
+        &scope,
+        &topics::LLM_ERROR,
+        llm_error(
+            &beta,
+            &agent,
+            &TurnId::new("turn-before"),
+            "turn mismatch",
+            false,
+        ),
+    )
+    .await;
+    terminal.wait_for("llm error: turn mismatch").await;
+    publish(
+        &scope,
+        &topics::SESSION_TURN_COMPLETED,
+        completion(
+            &beta,
+            &TurnId::new("turn-after"),
+            TurnCompletionStatus::Failed,
+            None,
+            Some("turn mismatch"),
+        ),
+    )
+    .await;
+    terminal.wait_for("turn failed: turn mismatch").await;
+
+    let agent_turn = TurnId::new("agent-mismatch");
+    publish(
+        &scope,
+        &topics::LLM_ERROR,
+        llm_error(
+            &beta,
+            &AgentId::new("agent-2"),
+            &agent_turn,
+            "agent mismatch",
+            false,
+        ),
+    )
+    .await;
+    terminal.wait_for("llm error: agent mismatch").await;
+    publish(
+        &scope,
+        &topics::SESSION_TURN_COMPLETED,
+        completion(
+            &beta,
+            &agent_turn,
+            TurnCompletionStatus::Failed,
+            None,
+            Some("agent mismatch"),
+        ),
+    )
+    .await;
+    terminal.wait_for("turn failed: agent mismatch").await;
+
+    let raw_turn = TurnId::new("raw-mismatch");
+    publish(
+        &scope,
+        &topics::LLM_ERROR,
+        llm_error(&beta, &agent, &raw_turn, "first raw error", false),
+    )
+    .await;
+    terminal.wait_for("llm error: first raw error").await;
+    publish(
+        &scope,
+        &topics::SESSION_TURN_COMPLETED,
+        completion(
+            &beta,
+            &raw_turn,
+            TurnCompletionStatus::Failed,
+            None,
+            Some("different raw error"),
+        ),
+    )
+    .await;
+    terminal.wait_for("turn failed: different raw error").await;
+
+    terminal.send_line("/exit").await;
+    finish_run(handle).await;
+    let display_events = drain_display_events(&mut displayed).await;
+    let output = terminal.drain().await;
+    extension.shutdown(&scope).await.expect("shutdown");
+
+    for notice in [
+        "llm error: standalone",
+        "llm error: retryable failure (retryable)",
+        "turn failed: retryable failure",
+        "llm error: session mismatch",
+        "turn failed: session mismatch",
+        "llm error: turn mismatch",
+        "turn failed: turn mismatch",
+        "llm error: agent mismatch",
+        "turn failed: agent mismatch",
+        "llm error: first raw error",
+        "turn failed: different raw error",
+    ] {
+        assert_eq!(output.matches(notice).count(), 1, "{output}");
+    }
+
+    assert_display_sequences(
+        &display_events,
+        &[
+            "llm error: standalone",
+            "llm error: retryable failure (retryable)",
+            "turn failed: retryable failure",
+            "llm error: session mismatch",
+            "turn failed: session mismatch",
+            "llm error: turn mismatch",
+            "turn failed: turn mismatch",
+            "llm error: agent mismatch",
+            "turn failed: agent mismatch",
+            "llm error: first raw error",
+            "turn failed: different raw error",
+        ],
+        &[
+            "created session s-1 (alpha)",
+            "created session s-2 (beta)",
+            "focused session s-1",
+            "focused session s-2",
+        ],
+    );
+}
+
+#[tokio::test]
+async fn error_notice_deduplication_compares_hook_text_and_destination() {
+    let scope = scope_with(&CliConfig::default());
+    install_controller(&scope);
+    let hook_calls = Arc::new(AtomicUsize::new(0));
+    let hook_calls_for_handler = Arc::clone(&hook_calls);
+    scope
+        .hooks()
+        .register(&hooks::FRONTEND_ON_OUTPUT_DISPLAY, 0, move |_scope, payload| {
+            let hook_calls = Arc::clone(&hook_calls_for_handler);
+            Box::pin(async move {
+                let action = if let Some(raw) = payload.content.strip_prefix("llm error: ") {
+                    Some((
+                        true,
+                        match raw {
+                            "equal rewrite" => 1,
+                            "different rewrite" => 2,
+                            "different destination" => 3,
+                            _ => 0,
+                        },
+                    ))
+                } else if let Some(raw) = payload.content.strip_prefix("turn failed: ") {
+                    Some((
+                        false,
+                        match raw {
+                            "equal rewrite" => 1,
+                            "different rewrite" => 2,
+                            "different destination" => 3,
+                            _ => 0,
+                        },
+                    ))
+                } else {
+                    None
+                };
+                if let Some((is_llm_error, action)) = action {
+                    hook_calls.fetch_add(1, Ordering::SeqCst);
+                    match action {
+                        1 => payload.content = "normalized notice".to_string(),
+                        2 if is_llm_error => payload.content = "llm rewritten notice".to_string(),
+                        2 => payload.content = "turn rewritten notice".to_string(),
+                        3 => {
+                            payload.content = "redirected notice".to_string();
+                            payload.session_id = Some(SessionId::new(if is_llm_error {
+                                "redirect-llm"
+                            } else {
+                                "redirect-turn"
+                            }));
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(HookOutcome::Continue)
+            })
+        })
+        .expect("output hook registers");
+    let mut displayed = scope
+        .event_bus()
+        .subscribe(&topics::FRONTEND_OUTPUT_DISPLAY, ScopeFilter::All)
+        .expect("display topic subscribes");
+
+    let (io, mut terminal) = TerminalHarness::new();
+    let (extension, handle) = start(&scope, io).await;
+    terminal.wait_for(PROMPT).await;
+    terminal.send_line("/new alpha").await;
+    terminal.wait_for("created session s-1").await;
+    let session_id = SessionId::new("s-1");
+    let agent_id = AgentId::new("agent-1");
+
+    let equal_turn = TurnId::new("equal-rewrite");
+    let prompts = terminal.occurrences(PROMPT);
+    publish(
+        &scope,
+        &topics::LLM_ERROR,
+        llm_error(&session_id, &agent_id, &equal_turn, "equal rewrite", false),
+    )
+    .await;
+    terminal.wait_for("normalized notice").await;
+    terminal.wait_for_occurrences(PROMPT, prompts + 1).await;
+    publish(
+        &scope,
+        &topics::SESSION_TURN_COMPLETED,
+        completion(
+            &session_id,
+            &equal_turn,
+            TurnCompletionStatus::Failed,
+            None,
+            Some("equal rewrite"),
+        ),
+    )
+    .await;
+    terminal.wait_for_occurrences(PROMPT, prompts + 2).await;
+
+    let different_turn = TurnId::new("different-rewrite");
+    let prompts = terminal.occurrences(PROMPT);
+    publish(
+        &scope,
+        &topics::LLM_ERROR,
+        llm_error(
+            &session_id,
+            &agent_id,
+            &different_turn,
+            "different rewrite",
+            false,
+        ),
+    )
+    .await;
+    terminal.wait_for("llm rewritten notice").await;
+    terminal.wait_for_occurrences(PROMPT, prompts + 1).await;
+    publish(
+        &scope,
+        &topics::SESSION_TURN_COMPLETED,
+        completion(
+            &session_id,
+            &different_turn,
+            TurnCompletionStatus::Failed,
+            None,
+            Some("different rewrite"),
+        ),
+    )
+    .await;
+    terminal.wait_for("turn rewritten notice").await;
+    terminal.wait_for_occurrences(PROMPT, prompts + 2).await;
+
+    let destination_turn = TurnId::new("different-destination");
+    let prompts = terminal.occurrences(PROMPT);
+    publish(
+        &scope,
+        &topics::LLM_ERROR,
+        llm_error(
+            &session_id,
+            &agent_id,
+            &destination_turn,
+            "different destination",
+            false,
+        ),
+    )
+    .await;
+    terminal.wait_for_occurrences("redirected notice", 1).await;
+    terminal.wait_for_occurrences(PROMPT, prompts + 1).await;
+    publish(
+        &scope,
+        &topics::SESSION_TURN_COMPLETED,
+        completion(
+            &session_id,
+            &destination_turn,
+            TurnCompletionStatus::Failed,
+            None,
+            Some("different destination"),
+        ),
+    )
+    .await;
+    terminal.wait_for_occurrences("redirected notice", 2).await;
+    terminal.wait_for_occurrences(PROMPT, prompts + 2).await;
+
+    terminal.send_line("/exit").await;
+    finish_run(handle).await;
+    let display_events = drain_display_events(&mut displayed).await;
+    let output = terminal.drain().await;
+    extension.shutdown(&scope).await.expect("shutdown");
+
+    assert_eq!(output.matches("normalized notice").count(), 1, "{output}");
+    assert_eq!(output.matches("llm rewritten notice").count(), 1, "{output}");
+    assert_eq!(output.matches("turn rewritten notice").count(), 1, "{output}");
+    assert_eq!(output.matches("redirected notice").count(), 2, "{output}");
+    assert_eq!(hook_calls.load(Ordering::SeqCst), 6);
+
+    assert_eq!(
+        display_events
+            .iter()
+            .map(|event| (event.content.clone(), event.session_id.clone()))
+            .collect::<Vec<_>>(),
+        [
+            ("created session s-1 (alpha)".to_string(), None),
+            ("normalized notice".to_string(), Some(session_id.clone())),
+            ("llm rewritten notice".to_string(), Some(session_id.clone())),
+            ("turn rewritten notice".to_string(), Some(session_id.clone())),
+            (
+                "redirected notice".to_string(),
+                Some(SessionId::new("redirect-llm")),
+            ),
+            (
+                "redirected notice".to_string(),
+                Some(SessionId::new("redirect-turn")),
+            ),
+        ]
+    );
+}
+
+
+#[tokio::test]
+async fn closed_session_error_notices_do_not_deduplicate_into_a_reused_session_id() {
+    let scope = scope_with(&CliConfig::default());
+    install_controller(&scope);
+    let mut displayed = scope
+        .event_bus()
+        .subscribe(&topics::FRONTEND_OUTPUT_DISPLAY, ScopeFilter::All)
+        .expect("display topic subscribes");
+
+    let (io, mut terminal) = TerminalHarness::new();
+    let (extension, handle) = start(&scope, io).await;
+    terminal.wait_for(PROMPT).await;
+    terminal.send_line("/new alpha").await;
+    terminal.wait_for("created session s-1").await;
+    let session_id = SessionId::new("s-1");
+    let agent_id = AgentId::new("agent-1");
+    let turn_id = TurnId::new("reused-turn");
+
+    publish(
+        &scope,
+        &topics::LLM_ERROR,
+        llm_error(&session_id, &agent_id, &turn_id, "old generation", false),
+    )
+    .await;
+    terminal.wait_for("llm error: old generation").await;
+    publish(
+        &scope,
+        &topics::SESSION_CLOSED,
+        SessionClosedEvent {
+            session_id: session_id.clone(),
+            reason: "test close".to_string(),
+        },
+    )
+    .await;
+    terminal.wait_for("session s-1 closed (test close)").await;
+    publish(
+        &scope,
+        &topics::SESSION_CREATED,
+        SessionCreatedEvent {
+            meta: SessionMeta {
+                session_id: session_id.clone(),
+                title: Some("new generation".to_string()),
+                created_at_ms: 2,
+                tags: Vec::new(),
+                metadata: BTreeMap::new(),
+                extra: serde_json::Map::new(),
+            },
+            scope_id: scope.id(),
+        },
+    )
+    .await;
+    terminal.wait_for("session s-1 created (new generation)").await;
+    terminal.send_line("/switch s-1").await;
+    terminal.wait_for("focused session s-1").await;
+    publish(
+        &scope,
+        &topics::SESSION_TURN_COMPLETED,
+        completion(
+            &session_id,
+            &turn_id,
+            TurnCompletionStatus::Failed,
+            None,
+            Some("old generation"),
+        ),
+    )
+    .await;
+    terminal.wait_for("turn failed: old generation").await;
+
+    terminal.send_line("/exit").await;
+    finish_run(handle).await;
+    let display_events = drain_display_events(&mut displayed).await;
+    let output = terminal.drain().await;
+    extension.shutdown(&scope).await.expect("shutdown");
+
+    assert_display_sequences(
+        &display_events,
+        &["llm error: old generation", "turn failed: old generation"],
+        &[
+            "created session s-1 (alpha)",
+            "session s-1 closed (test close)",
+            "session s-1 created (new generation)",
+            "focused session s-1",
+        ],
+    );
+    assert!(output.contains("turn failed: old generation"), "{output}");
 }
 
 #[tokio::test]

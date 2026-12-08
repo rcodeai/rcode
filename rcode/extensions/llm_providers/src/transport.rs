@@ -2,12 +2,15 @@
 //!
 //! Spec: LLM-API-03, LLM-EXC-03, LLM-ACC-03
 
+mod redaction;
+
 use crate::config::{ApiKeySource, EnvSource, ProviderSettings};
 use crate::{external, now_ms};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT};
 use reqwest::{Client, Response, StatusCode, Url};
 use rcode_core::{CoreError, CoreResult, Scope};
 use rcode_protocol::LlmRequest;
+use secrecy::{ExposeSecret, SecretString};
 use serde_json::Value;
 use std::fmt;
 use std::future::Future;
@@ -36,6 +39,27 @@ struct DiagnosticResponse {
     status: StatusCode,
     response: Response,
     operation: &'static str,
+    credential: Option<SecretString>,
+}
+
+/// Explicit private adapter opt-in; operation labels never select this policy.
+///
+/// Spec: LLM-API-03, LLM-ACC-03
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DiagnosticPolicy {
+    StatusOnly,
+    OpenaiResponses,
+}
+
+struct UpstreamErrorDetail {
+    message: Option<String>,
+    code: Option<&'static str>,
+    error_type: Option<&'static str>,
+}
+
+struct ErrorBodyDiagnostics {
+    hint: Option<&'static str>,
+    detail: Option<UpstreamErrorDetail>,
 }
 
 impl WireFailure {
@@ -67,6 +91,7 @@ pub(crate) struct WireClient {
     api_key: Option<ApiKeySource>,
     auth: AuthStyle,
     headers: HeaderMap,
+    diagnostic_policy: DiagnosticPolicy,
     default_timeout_ms: Option<u64>,
     default_max_retries: Option<u32>,
     env: Arc<dyn EnvSource>,
@@ -86,8 +111,8 @@ impl fmt::Debug for WireClient {
             .finish()
     }
 }
-
 impl WireClient {
+
     /// Builds one provider endpoint, merging provider defaults with configured extra headers.
     pub(crate) fn new(
         client: Client,
@@ -96,6 +121,29 @@ impl WireClient {
         path: &[&str],
         default_headers: &[(&str, &str)],
         auth: AuthStyle,
+        env: Arc<dyn EnvSource>,
+    ) -> CoreResult<Self> {
+        Self::with_diagnostic_policy(
+            client,
+            provider_id,
+            settings,
+            path,
+            default_headers,
+            auth,
+            DiagnosticPolicy::StatusOnly,
+            env,
+        )
+    }
+
+    /// Builds an endpoint with an explicit adapter-specific diagnostic policy.
+    pub(crate) fn with_diagnostic_policy(
+        client: Client,
+        provider_id: String,
+        settings: ProviderSettings,
+        path: &[&str],
+        default_headers: &[(&str, &str)],
+        auth: AuthStyle,
+        diagnostic_policy: DiagnosticPolicy,
         env: Arc<dyn EnvSource>,
     ) -> CoreResult<Self> {
         let endpoint = endpoint_url(&provider_id, &settings.base_url, path)?;
@@ -138,6 +186,7 @@ impl WireClient {
             headers,
             default_timeout_ms: settings.default_timeout_ms,
             default_max_retries: settings.default_max_retries,
+            diagnostic_policy,
             env,
         })
     }
@@ -184,7 +233,7 @@ impl WireClient {
         match result {
             Ok(value) => Ok(value),
             Err(failure) => Err(
-                self.failure_error(scope, failure, timeout_ms, operation_started)
+                self.failure_error(scope, failure, req, body, timeout_ms, operation_started)
                     .await,
             ),
         }
@@ -227,7 +276,7 @@ impl WireClient {
         match result {
             Ok(response) => Ok(response),
             Err(failure) => Err(
-                self.failure_error(scope, failure, timeout_ms, operation_started)
+                self.failure_error(scope, failure, req, body, timeout_ms, operation_started)
                     .await,
             ),
         }
@@ -320,52 +369,72 @@ impl WireClient {
         accept: &'static str,
         operation: &'static str,
     ) -> Result<Response, WireFailure> {
-        let request = self
+        let (request, credential) = self
             .request(body)
-            .map_err(WireFailure::fatal)?
-            .header(ACCEPT, accept);
-        let response = cancel_or(scope, request.send())
+            .map_err(WireFailure::fatal)?;
+        let response = cancel_or(scope, request.header(ACCEPT, accept).send())
             .await?
             .map_err(|error| self.network_failure(error))?;
         let status = response.status();
         if !status.is_success() {
-            return Err(self.status_failure(status, response, operation));
+            return Err(self.status_failure(status, response, operation, credential));
         }
         Ok(response)
-    }
 
-    fn request(&self, body: &Value) -> CoreResult<reqwest::RequestBuilder> {
+    }
+    fn request(
+        &self,
+        body: &Value,
+    ) -> CoreResult<(reqwest::RequestBuilder, Option<SecretString>)> {
         let mut headers = self.headers.clone();
-        if let Some(source) = &self.api_key {
-            let secret = source.resolve(self.env.as_ref()).ok_or_else(|| {
+        let diagnostic_credential = if let Some(source) = &self.api_key {
+            let resolved = source.resolve(self.env.as_ref()).ok_or_else(|| {
                 let env_name = source.env_name().unwrap_or("<unknown>");
                 external(format!(
                     "provider '{}' API key environment variable '{env_name}' is not set",
                     self.provider_id
                 ))
             })?;
-            let (name, value) = match self.auth {
-                AuthStyle::Bearer => (
-                    HeaderName::from_static("authorization"),
-                    format!("Bearer {secret}"),
-                ),
-                AuthStyle::XApiKey => (HeaderName::from_static("x-api-key"), secret),
+            let (header_value, credential) = if self.diagnostic_policy
+                == DiagnosticPolicy::OpenaiResponses
+            {
+                let credential = SecretString::from(resolved);
+                let header_value = match self.auth {
+                    AuthStyle::Bearer => format!("Bearer {}", credential.expose_secret()),
+                    AuthStyle::XApiKey => credential.expose_secret().to_owned(),
+                };
+                (header_value, Some(credential))
+            } else {
+                let header_value = match self.auth {
+                    AuthStyle::Bearer => format!("Bearer {resolved}"),
+                    AuthStyle::XApiKey => resolved,
+                };
+                (header_value, None)
+            };
+            let name = match self.auth {
+                AuthStyle::Bearer => HeaderName::from_static("authorization"),
+                AuthStyle::XApiKey => HeaderName::from_static("x-api-key"),
             };
             headers.insert(
                 name,
-                HeaderValue::from_str(&value).map_err(|_| {
+                HeaderValue::from_str(&header_value).map_err(|_| {
                     external(format!(
                         "provider '{}': API key is not a valid header value",
                         self.provider_id
                     ))
                 })?,
             );
-        }
-        Ok(self
-            .client
-            .post(self.endpoint.clone())
-            .headers(headers)
-            .json(body))
+            credential
+        } else {
+            None
+        };
+        Ok((
+            self.client
+                .post(self.endpoint.clone())
+                .headers(headers)
+                .json(body),
+            diagnostic_credential,
+        ))
     }
 
     fn status_failure(
@@ -373,18 +442,24 @@ impl WireClient {
         status: StatusCode,
         response: Response,
         operation: &'static str,
+        credential: Option<SecretString>,
     ) -> WireFailure {
         // 408 request timeout, 429 rate limit, and 5xx are transient (`LLM-API-03`).
         let retryable = status == StatusCode::TOO_MANY_REQUESTS
             || status == StatusCode::REQUEST_TIMEOUT
             || status.is_server_error();
-        let error = self.status_error(status, operation, None);
+        let error = self.status_error(status, operation, None, None);
         let diagnostic_response = if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
         {
             Some(DiagnosticResponse {
                 status,
                 response,
                 operation,
+                credential: if self.diagnostic_policy == DiagnosticPolicy::OpenaiResponses {
+                    credential
+                } else {
+                    None
+                },
             })
         } else {
             None
@@ -401,26 +476,44 @@ impl WireClient {
         status: StatusCode,
         operation: &str,
         hint: Option<&str>,
+        detail: Option<&UpstreamErrorDetail>,
     ) -> CoreError {
         let reason = status.canonical_reason().unwrap_or("provider error");
-        match hint {
-            Some(hint) => external(format!(
+        let mut message = match hint {
+            Some(hint) => format!(
                 "{} returned HTTP {} ({reason}) for {operation}; {hint}",
                 self.provider_id,
                 status.as_u16(),
-            )),
-            None => external(format!(
+            ),
+            None => format!(
                 "{} returned HTTP {} ({reason}) for {operation}",
                 self.provider_id,
                 status.as_u16(),
-            )),
+            ),
+        };
+        if let Some(detail) = detail {
+            if let Some(upstream_message) = &detail.message {
+                message.push_str("; upstream message: ");
+                message.push_str(upstream_message);
+            }
+            if let Some(code) = detail.code {
+                message.push_str("; upstream code: ");
+                message.push_str(code);
+            }
+            if let Some(error_type) = detail.error_type {
+                message.push_str("; upstream type: ");
+                message.push_str(error_type);
+            }
         }
+        external(message)
     }
 
     async fn failure_error(
         &self,
         scope: &Scope,
         failure: WireFailure,
+        request: &LlmRequest,
+        request_body: &Value,
         timeout_ms: Option<u64>,
         operation_started: tokio::time::Instant,
     ) -> CoreError {
@@ -432,35 +525,104 @@ impl WireClient {
         let Some(diagnostic) = diagnostic_response else {
             return error;
         };
-        let remaining = timeout_ms
-            .map(|ms| Duration::from_millis(ms).saturating_sub(operation_started.elapsed()))
-            .unwrap_or(ERROR_BODY_PROBE_TIMEOUT)
-            .min(ERROR_BODY_PROBE_TIMEOUT);
+        let DiagnosticResponse {
+            status,
+            response,
+            operation,
+            credential,
+        } = diagnostic;
+        let probe_deadline = tokio::time::Instant::now() + ERROR_BODY_PROBE_TIMEOUT;
+        let operation_deadline =
+            timeout_ms.and_then(|ms| operation_started.checked_add(Duration::from_millis(ms)));
+        let deadline = operation_deadline.map_or(probe_deadline, |deadline| {
+            deadline.min(probe_deadline)
+        });
+        if scope.cancellation().is_cancelled() {
+            return CoreError::Cancelled;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return error;
+        }
         match self
-            .error_body_hint(scope, diagnostic.response, diagnostic.status, remaining)
+            .error_body_diagnostics(
+                scope,
+                response,
+                status,
+                deadline,
+                request,
+                request_body,
+                credential.as_ref(),
+            )
             .await
         {
-            Ok(Some(hint)) => self.status_error(diagnostic.status, diagnostic.operation, Some(hint)),
-            Ok(None) => error,
+            Ok(Some(diagnostics)) => {
+                if scope.cancellation().is_cancelled() {
+                    return CoreError::Cancelled;
+                }
+                let include_detail = tokio::time::Instant::now() < deadline;
+                let result = self.status_error(
+                    status,
+                    operation,
+                    diagnostics.hint,
+                    if include_detail {
+                        diagnostics.detail.as_ref()
+                    } else {
+                        None
+                    },
+                );
+                if scope.cancellation().is_cancelled() {
+                    CoreError::Cancelled
+                } else if include_detail && tokio::time::Instant::now() >= deadline {
+                    self.status_error(status, operation, diagnostics.hint, None)
+                } else {
+                    result
+                }
+            }
+            Ok(None) => {
+                if scope.cancellation().is_cancelled() {
+                    CoreError::Cancelled
+                } else {
+                    error
+                }
+            }
             Err(error) => error,
         }
     }
 
-    async fn error_body_hint(
+    async fn error_body_diagnostics(
         &self,
         scope: &Scope,
         response: Response,
         status: StatusCode,
-        budget: Duration,
-    ) -> CoreResult<Option<&'static str>> {
+        deadline: tokio::time::Instant,
+        request: &LlmRequest,
+        request_body: &Value,
+        credential: Option<&SecretString>,
+    ) -> CoreResult<Option<ErrorBodyDiagnostics>> {
         if scope.cancellation().is_cancelled() {
             return Err(CoreError::Cancelled);
         }
         if response
             .content_length()
             .is_some_and(|length| length > ERROR_BODY_LIMIT as u64)
-            || budget.is_zero()
+            || tokio::time::Instant::now() >= deadline
         {
+            return Ok(None);
+        }
+        let policy = self.diagnostic_policy;
+        let endpoint = &self.endpoint;
+        let headers = &self.headers;
+        let auth = self.auth;
+        let env_name = self.api_key.as_ref().and_then(ApiKeySource::env_name);
+        let response_header_values = if policy == DiagnosticPolicy::OpenaiResponses {
+            diagnostic_response_header_values(response.headers(), scope, deadline)
+        } else {
+            None
+        };
+        if scope.cancellation().is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+        if tokio::time::Instant::now() >= deadline {
             return Ok(None);
         }
         let read_body = async move {
@@ -471,22 +633,65 @@ impl WireClient {
             let mut response = response;
             let mut body = Vec::with_capacity(capacity);
             loop {
+                if scope.cancellation().is_cancelled() {
+                    return Err(CoreError::Cancelled);
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    return Ok(None);
+                }
                 match response.chunk().await {
                     Ok(Some(chunk)) => {
-                        if chunk.len() > ERROR_BODY_LIMIT - body.len() {
-                            return None;
+                        if scope.cancellation().is_cancelled() {
+                            return Err(CoreError::Cancelled);
+                        }
+                        if tokio::time::Instant::now() >= deadline
+                            || chunk.len() > ERROR_BODY_LIMIT - body.len()
+                        {
+                            return Ok(None);
                         }
                         body.extend_from_slice(&chunk);
                     }
-                    Ok(None) => return error_body_hint(status, &body),
-                    Err(_) => return None,
+                    Ok(None) => {
+                        if scope.cancellation().is_cancelled() {
+                            return Err(CoreError::Cancelled);
+                        }
+                        if tokio::time::Instant::now() >= deadline {
+                            return Ok(None);
+                        }
+                        return error_body_diagnostics(
+                            status,
+                            &body,
+                            policy,
+                            request,
+                            request_body,
+                            credential,
+                            env_name,
+                            headers,
+                            response_header_values.as_deref(),
+                            auth,
+                            endpoint,
+                            scope,
+                            deadline,
+                        );
+                    }
+                    Err(_) => return Ok(None),
                 }
             }
         };
-        match cancel_or(scope, tokio::time::timeout(budget, read_body)).await {
+        let result = match cancel_or(
+            scope,
+            tokio::time::timeout_at(deadline, read_body),
+        )
+        .await
+        {
             Err(failure) => Err(failure.error),
             Ok(Err(_)) => Ok(None),
-            Ok(Ok(hint)) => Ok(hint),
+            Ok(Ok(result)) => result,
+        };
+        if scope.cancellation().is_cancelled() {
+            Err(CoreError::Cancelled)
+        } else {
+            result
         }
     }
 
@@ -499,6 +704,8 @@ impl WireClient {
         )))
     }
 }
+
+
 /// Error-code classifications and hints permitted by `LLM-API-03`.
 #[derive(Clone, Copy)]
 enum DiagnosticCode {
@@ -520,9 +727,7 @@ impl DiagnosticCode {
     }
 }
 
-fn error_body_hint(status: StatusCode, body: &[u8]) -> Option<&'static str> {
-    let value: Value = serde_json::from_slice(body).ok()?;
-    let error = value.get("error")?;
+fn error_body_hint(status: StatusCode, error: &Value) -> Option<&'static str> {
     let code = error
         .get("code")
         .and_then(Value::as_str)
@@ -549,6 +754,146 @@ fn error_body_hint(status: StatusCode, body: &[u8]) -> Option<&'static str> {
         _ => None,
     }
 }
+
+fn error_body_diagnostics(
+    status: StatusCode,
+    body: &[u8],
+    policy: DiagnosticPolicy,
+    request: &LlmRequest,
+    request_body: &Value,
+    credential: Option<&SecretString>,
+    env_name: Option<&str>,
+    headers: &HeaderMap,
+    response_header_values: Option<&[String]>,
+    auth: AuthStyle,
+    endpoint: &Url,
+    scope: &Scope,
+    deadline: tokio::time::Instant,
+) -> CoreResult<Option<ErrorBodyDiagnostics>> {
+    if scope.cancellation().is_cancelled() {
+        return Err(CoreError::Cancelled);
+    }
+    if tokio::time::Instant::now() >= deadline {
+        return Ok(None);
+    }
+    let value: Value = match serde_json::from_slice(body) {
+        Ok(value) => value,
+        Err(_) => return Ok(None),
+    };
+    if scope.cancellation().is_cancelled() {
+        return Err(CoreError::Cancelled);
+    }
+    if tokio::time::Instant::now() >= deadline {
+        return Ok(None);
+    }
+    let Some(error) = value.get("error") else {
+        return Ok(None);
+    };
+    let hint = error_body_hint(status, error);
+    let detail = if policy == DiagnosticPolicy::OpenaiResponses {
+        error.as_object().and_then(|error| {
+            let upstream_message = error.get("message").and_then(Value::as_str);
+            let (message, include_other_fields) = match upstream_message {
+                Some(message) if !message.trim().is_empty() => {
+                    match redaction::redact_openai_error_message(
+                        message,
+                        request,
+                        request_body,
+                        &value,
+                        credential,
+                        env_name,
+                        headers,
+                        response_header_values,
+                        auth,
+                        endpoint,
+                        scope,
+                        deadline,
+                    ) {
+                        Ok(Some(message)) => (Some(message), true),
+                        Ok(None) | Err(redaction::RedactionFailure::Incomplete) => (None, false),
+                        Err(redaction::RedactionFailure::Cancelled) => (None, false),
+                    }
+                }
+                _ => (None, true),
+            };
+            if scope.cancellation().is_cancelled() || !include_other_fields {
+                return None;
+            }
+            let code = error
+                .get("code")
+                .and_then(Value::as_str)
+                .and_then(|value| status_compatible_diagnostic_value(status, value));
+            let error_type = error
+                .get("type")
+                .and_then(Value::as_str)
+                .and_then(|value| status_compatible_diagnostic_value(status, value));
+            if message.is_none() && code.is_none() && error_type.is_none() {
+                None
+            } else {
+                Some(UpstreamErrorDetail {
+                    message,
+                    code,
+                    error_type,
+                })
+            }
+        })
+    } else {
+        None
+    };
+    if scope.cancellation().is_cancelled() {
+        return Err(CoreError::Cancelled);
+    }
+    if tokio::time::Instant::now() >= deadline {
+        return if policy == DiagnosticPolicy::OpenaiResponses {
+            Ok(Some(ErrorBodyDiagnostics { hint, detail: None }))
+        } else {
+            Ok(None)
+        };
+    }
+    Ok(Some(ErrorBodyDiagnostics { hint, detail }))
+}
+
+fn diagnostic_response_header_values(
+    headers: &HeaderMap,
+    scope: &Scope,
+    deadline: tokio::time::Instant,
+) -> Option<Vec<String>> {
+    const MAX_HEADER_BYTES: usize = 32 * 1024;
+    let mut values = Vec::new();
+    let mut bytes = 0usize;
+    for value in headers.values() {
+        if scope.cancellation().is_cancelled() || tokio::time::Instant::now() >= deadline {
+            return None;
+        }
+        if values.len() >= 128 {
+            return None;
+        }
+        let value_bytes = value.as_bytes();
+        bytes = bytes.checked_add(value_bytes.len())?;
+        if bytes > MAX_HEADER_BYTES {
+            return None;
+        }
+        let value = value.to_str().ok()?;
+        values.push(value.to_owned());
+    }
+    Some(values)
+}
+
+fn status_compatible_diagnostic_value(
+    status: StatusCode,
+    value: &str,
+) -> Option<&'static str> {
+    match (status, value) {
+        (StatusCode::UNAUTHORIZED, "invalid_api_key") => Some("invalid_api_key"),
+        (StatusCode::UNAUTHORIZED, "authentication_error") => Some("authentication_error"),
+        (StatusCode::FORBIDDEN, "model_not_found") => Some("model_not_found"),
+        (StatusCode::FORBIDDEN, "model_access_denied") => Some("model_access_denied"),
+        (StatusCode::FORBIDDEN, "permission_denied") => Some("permission_denied"),
+        (StatusCode::FORBIDDEN, "permission_error") => Some("permission_error"),
+        _ => None,
+    }
+}
+
 
 
 /// Races one future against scope cancellation (`LLM-API-03`, `CTR-INV-01`).

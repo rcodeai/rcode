@@ -33,7 +33,7 @@ use rcode_protocol::{
 };
 #[cfg(test)]
 use rcode_protocol::SessionMeta;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
@@ -49,6 +49,82 @@ const THINKING_USAGE: &str = "usage: /thinking [on|off]";
 /// their own agent and turn IDs.
 type AnswerKey = (SessionId, AgentId, TurnId);
 type ToolOutputKey = (SessionId, TurnId, String);
+const RECENT_ERROR_NOTICE_CAPACITY: usize = 64;
+const RECENT_ERROR_NOTICE_MAX_BYTES: usize = 128 * 1024;
+const LIVE_CLOSE_WATERMARK_CAPACITY: usize = 64;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ErrorNoticeSource {
+    LlmError,
+    TurnCompleted,
+}
+
+#[derive(Clone, Copy)]
+struct ErrorNoticeCandidate<'a> {
+    session_id: &'a SessionId,
+    agent_id: &'a AgentId,
+    turn_id: &'a TurnId,
+    event_id: u64,
+    raw_error: &'a str,
+    source: ErrorNoticeSource,
+}
+
+impl ErrorNoticeCandidate<'_> {
+    fn is_default_text(self, content: &str) -> bool {
+        default_error_notice_text(self.source, self.raw_error, content)
+    }
+}
+
+struct RecentErrorNotice {
+    identity: AnswerKey,
+    raw_error: String,
+    source: ErrorNoticeSource,
+    destination: Option<SessionId>,
+    write_session_id: Option<SessionId>,
+    stream_chunk: bool,
+    default_text: bool,
+    rewritten_text: Option<String>,
+}
+
+impl RecentErrorNotice {
+    fn matches_counterpart(
+        &self,
+        candidate: ErrorNoticeCandidate<'_>,
+        destination: Option<&SessionId>,
+        content: &str,
+        candidate_default_text: bool,
+    ) -> bool {
+        if self.source == candidate.source
+            || &self.identity.0 != candidate.session_id
+            || &self.identity.1 != candidate.agent_id
+            || &self.identity.2 != candidate.turn_id
+            || self.raw_error != candidate.raw_error
+            || self.destination.as_ref() != destination
+        {
+            return false;
+        }
+        if self.default_text && candidate_default_text {
+            return true;
+        }
+        if self.default_text {
+            default_error_notice_text(self.source, &self.raw_error, content)
+        } else {
+            self.rewritten_text.as_deref() == Some(content)
+        }
+    }
+}
+
+fn default_error_notice_text(
+    source: ErrorNoticeSource,
+    raw_error: &str,
+    content: &str,
+) -> bool {
+    let prefix = match source {
+        ErrorNoticeSource::LlmError => "llm error: ",
+        ErrorNoticeSource::TurnCompleted => "turn failed: ",
+    };
+    content.strip_prefix(prefix) == Some(raw_error)
+}
 
 fn answer_key(session_id: &SessionId, agent_id: &AgentId, turn_id: &TurnId) -> AnswerKey {
     (session_id.clone(), agent_id.clone(), turn_id.clone())
@@ -115,6 +191,11 @@ pub(crate) struct Ui {
     /// Turns whose latest completed model response text was rendered; drives the turn-level
     /// `final_content` fallback only when no final response text reached the transcript.
     rendered_answers: HashSet<AnswerKey>,
+    /// Recently written counterpart notices; bounded so eviction can only leave duplicates visible.
+    recent_error_notices: VecDeque<RecentErrorNotice>,
+    /// Live closes fence only diagnostic receipt matching; event handling remains unaffected.
+    live_close_watermarks: VecDeque<(SessionId, u64)>,
+    evicted_live_close_floor: Option<u64>,
     /// Display destinations changed by output hooks, so each projected block can be closed.
     turn_redirects: HashMap<(SessionId, TurnId), HashSet<Option<SessionId>>>,
     tool_redirects: HashMap<ToolOutputKey, HashSet<Option<SessionId>>>,
@@ -166,6 +247,9 @@ impl Ui {
             observed_focus: None,
             streamed_answers: HashSet::new(),
             rendered_answers: HashSet::new(),
+            recent_error_notices: VecDeque::new(),
+            live_close_watermarks: VecDeque::new(),
+            evicted_live_close_floor: None,
             turn_redirects: HashMap::new(),
             tool_redirects: HashMap::new(),
             session_event_floor: HashMap::new(),
@@ -765,6 +849,160 @@ impl Ui {
             origin != session_id && !destinations.is_empty()
         });
         self.tool_streams.retain(|(origin, _, _), _| origin != session_id);
+        self.recent_error_notices.retain(|notice| {
+            &notice.identity.0 != session_id && notice.destination.as_ref() != Some(session_id)
+        });
+    }
+
+    fn resolved_error_notice_destination(
+        &self,
+        destination: Option<&SessionId>,
+    ) -> Option<SessionId> {
+        if self.surface.isolates_session_transcripts() {
+            destination
+                .cloned()
+                .or_else(|| lock(&self.state).focused.clone())
+        } else {
+            destination.cloned()
+        }
+    }
+
+    fn record_live_close_watermark(&mut self, session_id: &SessionId, event_id: u64) {
+        let floor = if let Some(index) = self
+            .live_close_watermarks
+            .iter()
+            .position(|(closed, _)| closed == session_id)
+        {
+            let (_, previous_floor) = self
+                .live_close_watermarks
+                .remove(index)
+                .expect("watermark index exists");
+            event_id.max(previous_floor)
+        } else {
+            if self.live_close_watermarks.len() == LIVE_CLOSE_WATERMARK_CAPACITY {
+                if let Some((_, evicted_floor)) = self.live_close_watermarks.pop_front() {
+                    self.evicted_live_close_floor = Some(
+                        self.evicted_live_close_floor
+                            .map_or(evicted_floor, |floor| floor.max(evicted_floor)),
+                    );
+                }
+            }
+            event_id
+        };
+        self.live_close_watermarks
+            .push_back((session_id.clone(), floor));
+    }
+
+    fn error_notice_is_current(
+        &self,
+        candidate: ErrorNoticeCandidate<'_>,
+        destination: Option<&SessionId>,
+    ) -> bool {
+        if self
+            .evicted_live_close_floor
+            .is_some_and(|floor| candidate.event_id <= floor)
+        {
+            return false;
+        }
+        let floor_for = |session_id: &SessionId| {
+            self.live_close_watermarks
+                .iter()
+                .find(|(closed, _)| closed == session_id)
+                .map(|(_, floor)| *floor)
+        };
+        if floor_for(candidate.session_id)
+            .is_some_and(|floor| candidate.event_id <= floor)
+        {
+            return false;
+        }
+        if let Some(destination) = destination {
+            if floor_for(destination).is_some_and(|floor| candidate.event_id <= floor) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn suppress_recent_error_notice(
+        &mut self,
+        candidate: ErrorNoticeCandidate<'_>,
+        destination: Option<&SessionId>,
+        content: &str,
+        candidate_default_text: bool,
+    ) -> Option<RecentErrorNotice> {
+        if !self.error_notice_is_current(candidate, destination) {
+            return None;
+        }
+        let matching = self
+            .recent_error_notices
+            .iter()
+            .rposition(|recent| {
+                recent.matches_counterpart(
+                    candidate,
+                    destination,
+                    content,
+                    candidate_default_text,
+                )
+            });
+        matching.and_then(|index| self.recent_error_notices.remove(index))
+    }
+
+    fn remember_error_notice(
+        &mut self,
+        candidate: ErrorNoticeCandidate<'_>,
+        destination: Option<&SessionId>,
+        write_session_id: Option<&SessionId>,
+        content: &str,
+        default_text: bool,
+        stream_chunk: bool,
+    ) {
+        if !self.error_notice_is_current(candidate, destination) {
+            return;
+        }
+        let bytes = candidate
+            .session_id
+            .0
+            .len()
+            .saturating_add(candidate.agent_id.0.len())
+            .saturating_add(candidate.turn_id.0.len())
+            .saturating_add(candidate.raw_error.len())
+            .saturating_add(destination.map_or(0, |id| id.0.len()))
+            .saturating_add(write_session_id.map_or(0, |id| id.0.len()))
+            .saturating_add(if default_text { 0 } else { content.len() });
+        if bytes > RECENT_ERROR_NOTICE_MAX_BYTES {
+            return;
+        }
+        if self.recent_error_notices.len() == RECENT_ERROR_NOTICE_CAPACITY {
+            self.recent_error_notices.pop_front();
+        }
+        self.recent_error_notices.push_back(RecentErrorNotice {
+            identity: answer_key(candidate.session_id, candidate.agent_id, candidate.turn_id),
+            raw_error: candidate.raw_error.to_owned(),
+            source: candidate.source,
+            destination: destination.cloned(),
+            write_session_id: write_session_id.cloned(),
+            stream_chunk,
+            default_text,
+            rewritten_text: (!default_text).then(|| content.to_owned()),
+        });
+    }
+
+    async fn finish_suppressed_error_stream(
+        &mut self,
+        notice: &RecentErrorNotice,
+        current_stream_chunk: bool,
+    ) -> CoreResult<bool> {
+        if current_stream_chunk || !notice.stream_chunk || !self.surface.isolates_session_transcripts() {
+            return Ok(false);
+        }
+        self.surface
+            .finish_session_stream(notice.destination.as_ref())
+            .await?;
+        self.open_streams.remove(&notice.write_session_id);
+        if let Some(destination) = notice.destination.as_ref() {
+            self.open_streams.remove(&Some(destination.clone()));
+        }
+        Ok(true)
     }
 
     async fn finish_turn_output(&mut self, session_id: &SessionId, turn_id: &TurnId) -> CoreResult<()> {
@@ -923,10 +1161,29 @@ impl Ui {
         publish: bool,
         turn: Option<(&SessionId, &TurnId)>,
     ) -> CoreResult<bool> {
-        self.render_content_with_identity(kind, session_id, content, is_stream_chunk, publish, turn, None)
+        self.render_content_with_identity(kind, session_id, content, is_stream_chunk, publish, turn, None, None)
             .await
     }
 
+
+    async fn render_error_notice(
+        &mut self,
+        content: String,
+        publish: bool,
+        candidate: ErrorNoticeCandidate<'_>,
+    ) -> CoreResult<bool> {
+        self.render_content_with_identity(
+            OutputKind::Error,
+            Some(candidate.session_id.clone()),
+            content,
+            false,
+            publish,
+            None,
+            None,
+            Some(candidate),
+        )
+        .await
+    }
     async fn render_tool_content(
         &mut self,
         kind: OutputKind,
@@ -936,7 +1193,7 @@ impl Ui {
         publish: bool,
         tool: (&SessionId, &TurnId, &str),
     ) -> CoreResult<bool> {
-        self.render_content_with_identity(kind, session_id, content, is_stream_chunk, publish, None, Some(tool))
+        self.render_content_with_identity(kind, session_id, content, is_stream_chunk, publish, None, Some(tool), None)
             .await
     }
 
@@ -949,6 +1206,7 @@ impl Ui {
         publish: bool,
         turn: Option<(&SessionId, &TurnId)>,
         tool: Option<(&SessionId, &TurnId, &str)>,
+        error_notice: Option<ErrorNoticeCandidate<'_>>,
     ) -> CoreResult<bool> {
         if content.is_empty() {
             return Ok(false);
@@ -970,6 +1228,24 @@ impl Ui {
             return Ok(closed_stream);
         }
         let FrontendOutputHookPayload { session_id, content, is_stream_chunk } = payload;
+        let notice_default_text = error_notice.map(|candidate| candidate.is_default_text(&content));
+        let notice_destination = error_notice
+            .map(|_| self.resolved_error_notice_destination(session_id.as_ref()));
+        if let (Some(candidate), Some(default_text), Some(destination)) =
+            (error_notice, notice_default_text, notice_destination.as_ref())
+        {
+            if let Some(recent) = self.suppress_recent_error_notice(
+                candidate,
+                destination.as_ref(),
+                &content,
+                default_text,
+            ) {
+                let finished_stream = self
+                    .finish_suppressed_error_stream(&recent, is_stream_chunk)
+                    .await?;
+                return Ok(closed_stream || finished_stream);
+            }
+        }
         let ends_with_newline = content.ends_with('\n');
         if let Some((origin, turn_id, call_id)) = tool {
             self.surface
@@ -1001,6 +1277,18 @@ impl Ui {
             self.surface
                 .write_session(session_id.as_ref(), kind, &content, is_stream_chunk)
                 .await?;
+        }
+        if let (Some(candidate), Some(default_text), Some(destination)) =
+            (error_notice, notice_default_text, notice_destination.as_ref())
+        {
+            self.remember_error_notice(
+                candidate,
+                destination.as_ref(),
+                session_id.as_ref(),
+                &content,
+                default_text,
+                is_stream_chunk,
+            );
         }
         if is_stream_chunk {
             if ends_with_newline {
@@ -1074,7 +1362,9 @@ impl Ui {
             }
             BusEvent::SessionClosed(payload) => {
                 let session_id = payload.session_id.clone();
+                self.record_live_close_watermark(&session_id, event_id);
                 if self.ignored_close_events.remove(&session_id) {
+                    self.forget_session_answers(&session_id);
                     return Ok(false);
                 }
                 let focused_before = lock(&self.state).focused.clone();
@@ -1142,15 +1432,30 @@ impl Ui {
                         }
                     }
                     TurnCompletionStatus::Failed => {
-                        let detail = payload.error.as_deref().unwrap_or("unknown error");
-                        self.render_content(
-                            OutputKind::Error,
-                            Some(session_id.clone()),
-                            format!("turn failed: {detail}"),
-                            false,
-                            focused,
-                        )
-                        .await?;
+                        if let Some(raw_error) = payload.error.as_deref() {
+                            self.render_error_notice(
+                                format!("turn failed: {raw_error}"),
+                                focused,
+                                ErrorNoticeCandidate {
+                                    session_id: &payload.session_id,
+                                    agent_id: &payload.agent_id,
+                                    turn_id: &payload.turn_id,
+                                    event_id,
+                                    raw_error,
+                                    source: ErrorNoticeSource::TurnCompleted,
+                                },
+                            )
+                            .await?;
+                        } else {
+                            self.render_content(
+                                OutputKind::Error,
+                                Some(session_id.clone()),
+                                "turn failed: unknown error".to_string(),
+                                false,
+                                focused,
+                            )
+                            .await?;
+                        }
                     }
                     TurnCompletionStatus::Cancelled => {
                         self.render_content(
@@ -1293,15 +1598,30 @@ impl Ui {
                 } else {
                     format!("llm error: {}", payload.message)
                 };
-                let wrote = self
-                    .render_content(
+                let wrote = if payload.retryable {
+                    self.render_content(
                         OutputKind::Error,
                         Some(payload.session_id.clone()),
                         text,
                         false,
                         focused,
                     )
-                    .await?;
+                    .await?
+                } else {
+                    self.render_error_notice(
+                        text,
+                        focused,
+                        ErrorNoticeCandidate {
+                            session_id: &payload.session_id,
+                            agent_id: &payload.agent_id,
+                            turn_id: &payload.turn_id,
+                            event_id,
+                            raw_error: &payload.message,
+                            source: ErrorNoticeSource::LlmError,
+                        },
+                    )
+                    .await?
+                };
                 self.finish_turn_output(&payload.session_id, &payload.turn_id).await?;
                 Ok(focused && wrote)
             }
@@ -2700,6 +3020,275 @@ mod transcript_isolation_tests {
             extra: serde_json::Map::new(),
         }
     }
+
+    #[tokio::test]
+    async fn live_close_does_not_fence_a_queued_failed_completion() {
+        let scope = Scope::new_root(ConfigDocument::new());
+        let state = Arc::new(Mutex::new(CliState::default()));
+        let session_id = SessionId::new("closing-session");
+        let agent_id = AgentId::new("agent-1");
+        let turn_id = TurnId::new("queued-failure");
+        {
+            let mut state = lock(&state);
+            state.upsert_session(session_meta("closing-session"));
+            state.focused = Some(session_id.clone());
+            state.busy.insert(session_id.clone());
+            state.active_turns.insert(session_id.clone(), turn_id.clone());
+        }
+        let log = Arc::new(Mutex::new(SurfaceLog::default()));
+        let events = EventStreams::subscribe(&scope).expect("event subscriptions");
+        let mut ui = Ui::new(
+            scope.clone(),
+            Arc::clone(&state),
+            Arc::new(DrainControl::new()),
+            Box::new(IsolatingSurface {
+                log: Arc::clone(&log),
+            }),
+            events,
+            Arc::new(ConfigResolutionContext::new(None)),
+        );
+
+        assert!(
+            ui.handle_sequenced_event(
+                20,
+                BusEvent::SessionClosed(Arc::new(SessionClosedEvent {
+                    session_id: session_id.clone(),
+                    reason: "test close".to_string(),
+                })),
+            )
+            .await
+            .expect("higher-ID close handles")
+        );
+        {
+            let mut state = lock(&state);
+            state.busy.insert(session_id.clone());
+            state.active_turns.insert(session_id.clone(), turn_id.clone());
+        }
+        assert!(
+            !ui.handle_sequenced_event(
+                19,
+                BusEvent::TurnCompleted(Arc::new(TurnCompletedEvent {
+                    session_id: session_id.clone(),
+                    agent_id,
+                    turn_id,
+                    status: TurnCompletionStatus::Failed,
+                    final_content: None,
+                    error: Some("provider failure".to_string()),
+                    total_usage: TokenUsage::default(),
+                })),
+            )
+            .await
+            .expect("queued completion handles")
+        );
+
+        let state = lock(&state);
+        assert!(!state.busy.contains(&session_id));
+        assert!(!state.active_turns.contains_key(&session_id));
+        drop(state);
+        let log = lock(&log);
+        assert!(log.writes.iter().any(|(_, kind, content, _)| {
+            *kind == OutputKind::Error && content == "turn failed: provider failure"
+        }));
+        assert!(log.finished_blocks.contains(&Some(session_id)));
+        assert!(ui.recent_error_notices.is_empty());
+    }
+
+    #[tokio::test]
+    async fn error_notice_destinations_and_redirected_streams_follow_tui_transcripts() {
+        let scope = Scope::new_root(ConfigDocument::new());
+        let state = Arc::new(Mutex::new(CliState::default()));
+        let original_focus = SessionId::new("focused-before");
+        let later_focus = SessionId::new("focused-after");
+        let redirected = SessionId::new("redirected");
+        let origin = SessionId::new("origin");
+        let agent_id = AgentId::new("agent-1");
+        lock(&state).focused = Some(original_focus.clone());
+        let hook_focus = original_focus.clone();
+        let hook_redirect = redirected.clone();
+        scope
+            .hooks()
+            .register(&hooks::FRONTEND_ON_OUTPUT_DISPLAY, 0, move |_scope, payload| {
+                let hook_focus = hook_focus.clone();
+                let hook_redirect = hook_redirect.clone();
+                Box::pin(async move {
+                    if payload.content.ends_with("same transcript") {
+                        if payload.content.starts_with("llm error: ") {
+                            payload.session_id = None;
+                        } else {
+                            payload.session_id = Some(hook_focus);
+                        }
+                    } else if payload.content.ends_with("different focus") {
+                        if payload.content.starts_with("llm error: ") {
+                            payload.session_id = None;
+                        } else {
+                            payload.session_id = Some(hook_focus);
+                        }
+                    } else if payload.content.ends_with("redirected stream") {
+                        payload.session_id = Some(hook_redirect);
+                        payload.is_stream_chunk = payload.content.starts_with("llm error: ");
+                    }
+                    Ok(HookOutcome::Continue)
+                })
+            })
+            .expect("output hook registers");
+        let mut displayed = scope
+            .event_bus()
+            .subscribe(&topics::FRONTEND_OUTPUT_DISPLAY, rcode_core::ScopeFilter::All)
+            .expect("display topic subscribes");
+        let events = EventStreams::subscribe(&scope).expect("event subscriptions");
+        let log = Arc::new(Mutex::new(SurfaceLog::default()));
+        let mut ui = Ui::new(
+            scope.clone(),
+            Arc::clone(&state),
+            Arc::new(DrainControl::new()),
+            Box::new(IsolatingSurface {
+                log: Arc::clone(&log),
+            }),
+            events,
+            Arc::new(ConfigResolutionContext::new(None)),
+        );
+
+        assert!(
+            ui.render_error_notice(
+                "llm error: same transcript".to_string(),
+                true,
+                ErrorNoticeCandidate {
+                    session_id: &origin,
+                    agent_id: &agent_id,
+                    turn_id: &TurnId::new("same-transcript"),
+                    event_id: 1,
+                    raw_error: "same transcript",
+                    source: ErrorNoticeSource::LlmError,
+                },
+            )
+            .await
+            .expect("first notice renders")
+        );
+        assert!(
+            !ui.render_error_notice(
+                "turn failed: same transcript".to_string(),
+                true,
+                ErrorNoticeCandidate {
+                    session_id: &origin,
+                    agent_id: &agent_id,
+                    turn_id: &TurnId::new("same-transcript"),
+                    event_id: 2,
+                    raw_error: "same transcript",
+                    source: ErrorNoticeSource::TurnCompleted,
+                },
+            )
+            .await
+            .expect("matching notice is suppressed")
+        );
+
+        lock(&state).focused = Some(later_focus);
+        assert!(
+            ui.render_error_notice(
+                "llm error: different focus".to_string(),
+                true,
+                ErrorNoticeCandidate {
+                    session_id: &origin,
+                    agent_id: &agent_id,
+                    turn_id: &TurnId::new("different-focus"),
+                    event_id: 3,
+                    raw_error: "different focus",
+                    source: ErrorNoticeSource::LlmError,
+                },
+            )
+            .await
+            .expect("first focus-specific notice renders")
+        );
+        assert!(
+            ui.render_error_notice(
+                "turn failed: different focus".to_string(),
+                true,
+                ErrorNoticeCandidate {
+                    session_id: &origin,
+                    agent_id: &agent_id,
+                    turn_id: &TurnId::new("different-focus"),
+                    event_id: 4,
+                    raw_error: "different focus",
+                    source: ErrorNoticeSource::TurnCompleted,
+                },
+            )
+            .await
+            .expect("different focused transcript notice renders")
+        );
+
+        assert!(
+            ui.render_error_notice(
+                "llm error: redirected stream".to_string(),
+                true,
+                ErrorNoticeCandidate {
+                    session_id: &origin,
+                    agent_id: &agent_id,
+                    turn_id: &TurnId::new("redirected-stream"),
+                    event_id: 5,
+                    raw_error: "redirected stream",
+                    source: ErrorNoticeSource::LlmError,
+                },
+            )
+            .await
+            .expect("redirected stream renders")
+        );
+        assert!(
+            ui.render_error_notice(
+                "turn failed: redirected stream".to_string(),
+                true,
+                ErrorNoticeCandidate {
+                    session_id: &origin,
+                    agent_id: &agent_id,
+                    turn_id: &TurnId::new("redirected-stream"),
+                    event_id: 6,
+                    raw_error: "redirected stream",
+                    source: ErrorNoticeSource::TurnCompleted,
+                },
+            )
+            .await
+            .expect("matching redirected notice finishes the stream")
+        );
+
+        let mut display_contents = Vec::new();
+        let mut display_destinations = Vec::new();
+        for _ in 0..3 {
+            let event = tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                displayed.recv(),
+            )
+            .await
+            .expect("actual writes publish display events")
+            .expect("display stream stays open");
+            display_contents.push(event.payload.content.clone());
+            display_destinations.push(event.payload.session_id.clone());
+        }
+        assert_eq!(
+            display_contents,
+            [
+                "llm error: same transcript",
+                "llm error: different focus",
+                "turn failed: different focus",
+            ]
+        );
+        assert_eq!(display_destinations, [None, None, Some(original_focus)]);
+        let log = lock(&log);
+        assert_eq!(
+            log.writes
+                .iter()
+                .map(|(_, _, content, _)| content.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "llm error: same transcript",
+                "llm error: different focus",
+                "turn failed: different focus",
+                "llm error: redirected stream",
+            ]
+        );
+        assert_eq!(log.writes[3].0, Some(redirected.clone()));
+        assert!(log.writes[3].3);
+        assert_eq!(log.finished, [Some(redirected)]);
+        assert!(ui.open_streams.is_empty());
+    }
+
 
     #[tokio::test]
     async fn stale_session_created_does_not_clear_delete_tombstone() {

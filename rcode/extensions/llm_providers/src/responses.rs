@@ -11,7 +11,7 @@ use crate::schema::{
     arguments_from_value, parse_arguments_json, tool_json_schema, validate_tool_call_ids,
 };
 use crate::sse::{stream_response, Assembled, AssembledDelta, SseAssembler, SseEvent};
-use crate::transport::{AuthStyle, WireClient};
+use crate::transport::{AuthStyle, DiagnosticPolicy, WireClient};
 use crate::{external, now_ms};
 use rcode_core::{CoreResult, Scope};
 use rcode_protocol::{
@@ -98,13 +98,18 @@ impl ResponsesProvider {
             }),
             None => None,
         };
-        let wire = WireClient::new(
+        let diagnostic_policy = match dialect {
+            ResponsesDialect::Openai => DiagnosticPolicy::OpenaiResponses,
+            ResponsesDialect::Deepseek => DiagnosticPolicy::StatusOnly,
+        };
+        let wire = WireClient::with_diagnostic_policy(
             client,
             provider_id,
             settings,
             &["responses"],
             &[],
             AuthStyle::Bearer,
+            diagnostic_policy,
             env,
         )?;
         Ok(Self {
