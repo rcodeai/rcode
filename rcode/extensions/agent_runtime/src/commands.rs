@@ -84,10 +84,12 @@ impl SharedCommand for NewCommand {
         let meta = controller
             .create_session(args.map(str::to_owned), Vec::new(), BTreeMap::new())
             .await?;
-        Ok(command_output(
-            format!("created session {}", meta.session_id.0),
-            false,
-        ))
+        let session_id = meta.session_id.0;
+        let mut output = command_output(format!("created session {session_id}"), false);
+        output
+            .extra
+            .insert("created_session_id".to_string(), session_id.into());
+        Ok(output)
     }
 }
 

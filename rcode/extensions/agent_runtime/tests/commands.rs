@@ -76,7 +76,7 @@ async fn registered_session_commands_create_list_and_close_sessions() {
         );
 
         let created_without_title = registry
-            .execute(&harness.root, &CommandContext::default(), "/new")
+            .execute(&harness.root, &first_context, "/new")
             .await
             .expect("/new also creates a session without a title");
         assert!(!created_without_title.is_error);
@@ -92,6 +92,10 @@ async fn registered_session_commands_create_list_and_close_sessions() {
             .expect("second session is active")
             .clone();
         assert!(second.title.is_none());
+        assert_eq!(
+            created_without_title.extra["created_session_id"].as_str(),
+            Some(second.session_id.0.as_str())
+        );
         assert_eq!(
             created_without_title.content,
             format!("created session {}", second.session_id.0)

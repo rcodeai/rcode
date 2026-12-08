@@ -1863,8 +1863,9 @@ impl Ui {
         Ok(LineOutcome::Continue)
     }
 
+    /// Attaches and activates a session through the normal focus path (`CLI-API-03`, `CLI-ACC-01`).
     async fn try_focus_session_target(&mut self, target: &SessionId) -> CoreResult<()> {
-        if self.stored_only_sessions.contains(target) {
+        if self.stored_only_sessions.contains(target) || !self.is_known_session(target) {
             let controller = self.scope.service::<dyn SessionController>().ok_or_else(|| {
                 CoreError::External {
                     extension: "frontend_cli".to_string(),
@@ -1884,8 +1885,8 @@ impl Ui {
         Ok(())
     }
 
-    async fn focus_session_target(&mut self, target: SessionId) -> CoreResult<bool> {
-        match self.try_focus_session_target(&target).await {
+    async fn focus_session_target(&mut self, target: &SessionId) -> CoreResult<bool> {
+        match self.try_focus_session_target(target).await {
             Ok(()) => Ok(true),
             Err(error) => {
                 self.notice(&format!("failed to focus session {}: {error}", target.0)).await?;
@@ -1916,7 +1917,7 @@ impl Ui {
         };
         match next {
             Some(session_id) => {
-                if self.focus_session_target(session_id.clone()).await? {
+                if self.focus_session_target(&session_id).await? {
                     self.notice(&format!("focused session {}", session_id.0))
                         .await?;
                 }
@@ -1930,6 +1931,7 @@ impl Ui {
         }
         Ok(())
     }
+
 
     async fn handle_line(&mut self, line: &str) -> CoreResult<LineOutcome> {
         let trimmed = line.trim();
@@ -2023,6 +2025,18 @@ impl Ui {
                             self.write_line(OutputKind::Error, &output.content).await?;
                         } else {
                             self.notice(&output.content).await?;
+                        }
+                        // The shared `/new` result carries the invocation's ID explicitly; do not
+                        // infer focus from notices or session-created events (`CLI-API-03`, `CLI-ACC-01`, `CLI-API-08`).
+                        if !output.is_error && matches!(&command, Command::New(_)) {
+                            if let Some(session_id) = output
+                                .extra
+                                .get("created_session_id")
+                                .and_then(|value| value.as_str())
+                            {
+                                let session_id = SessionId::new(session_id);
+                                let _ = self.focus_session_target(&session_id).await?;
+                            }
                         }
                     }
                     Err(error) => {
@@ -2227,17 +2241,15 @@ impl Ui {
         {
             Ok(meta) => {
                 let session_id = meta.session_id.clone();
-                self.accept_discovered_session(&session_id).await?;
                 let label = session_label(&meta);
-                self.finish_stream().await?;
-                {
-                    let mut state = lock(&self.state);
-                    state.upsert_session(meta);
-                    state.focused = Some(session_id.clone());
-                }
+                self.accept_discovered_session(&session_id).await?;
+                lock(&self.state).upsert_session_with_focus(meta, false);
                 self.seeded_history.insert(session_id.clone());
                 self.stored_only_sessions.remove(&session_id);
-                self.seed_and_focus_session(&session_id).await?;
+                if self.surface.isolates_session_transcripts() {
+                    self.finish_stream().await?;
+                }
+                let _ = self.focus_session_target(&session_id).await?;
                 self.notice(&format!("created session {label}")).await?;
             }
             Err(error) => {
@@ -2310,7 +2322,7 @@ impl Ui {
             }
         }
         if self.is_known_session(&target) {
-            if self.focus_session_target(target.clone()).await? {
+            if self.focus_session_target(&target).await? {
                 self.notice(&format!("focused session {session_id}"))
                     .await?;
             }

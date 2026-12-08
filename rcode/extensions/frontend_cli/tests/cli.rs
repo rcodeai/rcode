@@ -388,6 +388,44 @@ impl SharedCommand for SessionsProbeCommand {
     }
 }
 
+struct NewSessionCommand {
+    spec: CommandSpec,
+    fail: bool,
+}
+
+#[async_trait]
+impl SharedCommand for NewSessionCommand {
+    fn spec(&self) -> &CommandSpec {
+        &self.spec
+    }
+
+    async fn execute(
+        &self,
+        scope: &Scope,
+        _context: &CommandContext,
+        args: Option<&str>,
+    ) -> CoreResult<CommandOutput> {
+        if self.fail {
+            return Err(CoreError::External {
+                extension: "frontend_cli_test".to_string(),
+                message: "session creation failed".to_string(),
+            });
+        }
+        let controller = scope.require_service::<dyn SessionController>()?;
+        let meta = controller.create_session(args.map(str::to_owned), Vec::new(), BTreeMap::new()).await?;
+        let mut extra = serde_json::Map::new();
+        extra.insert(
+            "created_session_id".to_string(),
+            serde_json::Value::String(meta.session_id.0.clone()),
+        );
+        Ok(CommandOutput {
+            content: format!("registered new session {}", meta.session_id.0),
+            is_error: false,
+            extra,
+        })
+    }
+}
+
 enum ReloadResponse {
     Outcome(ConfigReloadOutcome),
     Error(String),
@@ -482,6 +520,26 @@ fn install_sessions_registry(scope: &Scope) {
     registry
         .register(Arc::new(SessionsProbeCommand::new()))
         .expect("probe sessions command registers");
+    scope
+        .register_service::<CommandRegistry>(registry)
+        .expect("command registry service registers once");
+}
+
+fn install_new_session_registry(scope: &Scope, fail: bool) {
+    let registry = Arc::new(CommandRegistry::new());
+    registry
+        .register(Arc::new(NewSessionCommand {
+            spec: CommandSpec {
+                name: "/new".to_string(),
+                aliases: Vec::new(),
+                usage: "/new [title]".to_string(),
+                summary: "create a session".to_string(),
+                takes_argument: true,
+                arg_kind: CommandArgKind::Custom,
+            },
+            fail,
+        }))
+        .expect("new command registers");
     scope
         .register_service::<CommandRegistry>(registry)
         .expect("command registry service registers once");
@@ -879,6 +937,75 @@ async fn shared_sessions_command_refreshes_persisted_session_state() {
 
     assert!(output.contains("registry sessions"), "{output}");
     assert_eq!(store.list_calls(), 2, "startup and registry dispatch refresh the store");
+}
+
+#[tokio::test]
+async fn registered_new_focuses_and_submits_to_created_session() {
+    let scope = scope_with(&CliConfig::default());
+    let controller = install_controller(&scope);
+    let a = controller
+        .create_session(Some("alpha".to_string()), Vec::new(), BTreeMap::new())
+        .await
+        .expect("initial session creates");
+    install_new_session_registry(&scope, false);
+    let mut submitted = scope
+        .event_bus()
+        .subscribe(&topics::SESSION_TURN_SUBMITTED, ScopeFilter::All)
+        .expect("submitted topic subscribes");
+
+    let (io, mut terminal) = TerminalHarness::new();
+    let (extension, handle) = start(&scope, io).await;
+    terminal.wait_for(PROMPT).await;
+    terminal.send_line("/new beta").await;
+    terminal.wait_for("registered new session s-2").await;
+    terminal.send_line("target created session").await;
+
+    let submitted = tokio::time::timeout(WAIT, submitted.recv())
+        .await
+        .expect("submission is published")
+        .expect("submitted channel is open");
+    assert_eq!(submitted.payload.session_id, SessionId::new("s-2"));
+    assert_eq!(submitted.payload.input, "target created session");
+    assert_eq!(controller.attached_calls(), vec![SessionId::new("s-2")]);
+    assert_ne!(a.session_id, submitted.payload.session_id);
+
+    terminal.send_line("/exit").await;
+    finish_run(handle).await;
+    extension.shutdown(&scope).await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn registered_new_creation_error_keeps_previous_focus() {
+    let scope = scope_with(&CliConfig::default());
+    let controller = install_controller(&scope);
+    let a = controller
+        .create_session(Some("alpha".to_string()), Vec::new(), BTreeMap::new())
+        .await
+        .expect("initial session creates");
+    install_new_session_registry(&scope, true);
+    let mut submitted = scope
+        .event_bus()
+        .subscribe(&topics::SESSION_TURN_SUBMITTED, ScopeFilter::All)
+        .expect("submitted topic subscribes");
+
+    let (io, mut terminal) = TerminalHarness::new();
+    let (extension, handle) = start(&scope, io).await;
+    terminal.wait_for(PROMPT).await;
+    terminal.send_line("/new beta").await;
+    terminal.wait_for("session creation failed").await;
+    terminal.send_line("still on previous session").await;
+
+    let submitted = tokio::time::timeout(WAIT, submitted.recv())
+        .await
+        .expect("submission is published")
+        .expect("submitted channel is open");
+    assert_eq!(submitted.payload.session_id, a.session_id);
+    assert_eq!(submitted.payload.input, "still on previous session");
+    assert!(controller.attached_calls().is_empty());
+
+    terminal.send_line("/exit").await;
+    finish_run(handle).await;
+    extension.shutdown(&scope).await.expect("shutdown");
 }
 
 // --- CLI-API-06: session model updates ---

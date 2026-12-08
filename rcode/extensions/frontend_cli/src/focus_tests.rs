@@ -1,6 +1,6 @@
 use super::*;
 use async_trait::async_trait;
-use rcode_core::ConfigDocument;
+use rcode_core::{ConfigDocument, ScopeFilter};
 use rcode_protocol::{
     AgentId, CommandArgKind, CommandOutput, DialogMessage, LlmResponseChunkEvent,
     SessionClosedEvent, SessionCreatedEvent, SessionLease, SessionMeta, SharedCommand,
@@ -45,12 +45,18 @@ struct TestController {
 impl SessionController for TestController {
     async fn create_session(
         &self,
-        _title: Option<String>,
+        title: Option<String>,
         _tags: Vec<String>,
         _metadata: BTreeMap<String, String>,
     ) -> CoreResult<SessionMeta> {
-        *self.created.lock().expect("created lock") += 1;
-        Err(fixture_error())
+        let created = {
+            let mut created = self.created.lock().expect("created lock");
+            *created += 1;
+            *created
+        };
+        let meta = meta(&format!("session-created-{created}"), title.as_deref());
+        self.live.lock().expect("live lock").push(meta.clone());
+        Ok(meta)
     }
 
     async fn list_active_sessions(&self) -> CoreResult<Vec<SessionMeta>> {
@@ -62,8 +68,11 @@ impl SessionController for TestController {
         if self.fail_attach.as_ref() == Some(session_id) {
             return Err(fixture_error());
         }
-        let meta = self.stored.iter().find(|meta| &meta.session_id == session_id)
-            .cloned().ok_or_else(fixture_error)?;
+        let meta = self.live.lock().expect("live lock").iter()
+            .find(|meta| &meta.session_id == session_id)
+            .cloned()
+            .or_else(|| self.stored.iter().find(|meta| &meta.session_id == session_id).cloned())
+            .ok_or_else(fixture_error)?;
         let mut live = self.live.lock().expect("live lock");
         if !live.iter().any(|existing| &existing.session_id == session_id) {
             live.push(meta.clone());
@@ -407,6 +416,47 @@ fn close_registry(result: CloseResult) -> Arc<CommandRegistry> {
     registry
 }
 
+struct TestNewCommand {
+    spec: CommandSpec,
+}
+
+#[async_trait]
+impl SharedCommand for TestNewCommand {
+    fn spec(&self) -> &CommandSpec { &self.spec }
+
+    async fn execute(
+        &self,
+        scope: &Scope,
+        _context: &CommandContext,
+        args: Option<&str>,
+    ) -> CoreResult<CommandOutput> {
+        let controller = scope.require_service::<dyn SessionController>()?;
+        let meta = controller.create_session(args.map(str::to_owned), Vec::new(), BTreeMap::new()).await?;
+        let mut extra = Map::new();
+        extra.insert("created_session_id".to_string(), Value::String(meta.session_id.0.clone()));
+        Ok(CommandOutput {
+            content: format!("registered new session {}", meta.session_id.0),
+            is_error: false,
+            extra,
+        })
+    }
+}
+
+fn new_registry() -> Arc<CommandRegistry> {
+    let registry = Arc::new(CommandRegistry::new());
+    registry.register(Arc::new(TestNewCommand {
+        spec: CommandSpec {
+            name: "/new".to_string(),
+            aliases: Vec::new(),
+            usage: "/new [title]".to_string(),
+            summary: "create a session".to_string(),
+            takes_argument: true,
+            arg_kind: CommandArgKind::Custom,
+        },
+    })).expect("new command registers");
+    registry
+}
+
 #[tokio::test]
 async fn restart_restores_live_or_stored_focus_using_discovery_and_history() {
     let directory = tempfile::tempdir().expect("temporary directory");
@@ -518,6 +568,42 @@ async fn tui_status_projection_hides_ids_and_preserves_shared_values() {
     assert_eq!(idle.status.get("turn_status").map(String::as_str), Some(""));
     assert_eq!(idle.status.get("background_busy").map(String::as_str), Some("1 background session(s) busy"));
     harness.finish().await;
+}
+
+#[tokio::test]
+async fn registered_new_focus_is_displayed_persisted_and_submits_to_created_session() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let a = meta("session-a", Some("first"));
+    let mut harness = Harness::start(
+        directory.path(),
+        vec![a.clone()],
+        vec![a.clone()],
+        None,
+        None,
+        Some(new_registry()),
+        None,
+    ).await;
+    assert_eq!(harness.initial.focused, Some(a.session_id.clone()));
+    let mut submitted = harness.scope.event_bus()
+        .subscribe(&topics::SESSION_TURN_SUBMITTED, ScopeFilter::All)
+        .expect("submitted topic subscribes");
+
+    let created = SessionId::new("session-created-1");
+    harness.send("/new beta");
+    let view = harness.next_view(|view| {
+        view.focused.as_ref() == Some(&created) && view.sessions.contains(&created)
+    }).await;
+    assert_eq!(view.focused, Some(created.clone()));
+    assert_eq!(*harness.controller.attached.lock().expect("attached lock"), vec![created.clone()]);
+    assert_eq!(*harness.controller.loaded.lock().expect("loaded lock"), vec![a.session_id.clone(), created.clone()]);
+
+    harness.send("target created session");
+    let submitted = tokio::time::timeout(WAIT, submitted.recv())
+        .await.expect("submission is published").expect("submitted channel is open");
+    assert_eq!(submitted.payload.session_id, created);
+    assert_eq!(submitted.payload.input, "target created session");
+    harness.finish().await;
+    assert_eq!(read_state(directory.path())["last_focused_session"], "session-created-1");
 }
 
 #[tokio::test]
