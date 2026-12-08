@@ -110,3 +110,5 @@ The TUI provides floating slash-command completions and usage hints above the pr
 On TUI startup, `rcode` enables Kitty keyboard disambiguation (`DISAMBIGUATE_ESCAPE_CODES`), so terminals supporting the Kitty keyboard protocol—such as Kitty, Ghostty, WezTerm, Alacritty, iTerm2 with CSI-u, and Windows Terminal—can distinguish `Shift+Enter` from `Enter`. If your terminal or multiplexer does not forward modified `Enter` chords (for example, macOS Terminal.app or `tmux` without `extended-keys`), rebind `submit` (for example, `submit = "ctrl+s"`), which automatically defaults `newline` to `"enter"`, or set an explicit chord for `newline`.
 
 Mouse-wheel transcript scrolling is optional and disabled by default. Set `enable_mouse_scroll = true` in `[frontend_cli]` to enable it; the setting hot-reloads.
+
+For optional terminal-native mouse selection examples, see [Terminal-native mouse selection](/configuration/frontend-cli#terminal-native-mouse-selection).

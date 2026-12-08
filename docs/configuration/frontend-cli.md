@@ -127,4 +127,43 @@ On TUI startup, `rcode` enables Kitty keyboard disambiguation (`DISAMBIGUATE_ESC
 
 Transcript scrolling uses `PageUp` and `PageDown` by default. To scroll with the mouse wheel, set `enable_mouse_scroll = true` under `[frontend_cli]`; it is disabled by default and hot-reloadable.
 
+### Terminal-native mouse selection
+
+These optional snippets go in your terminal's configuration; rcode never applies them. They let the terminal handle a straight left-button drag for text selection rather than sending it to the TUI. They do not bind the wheel: to scroll the TUI with the mouse wheel, separately set `[frontend_cli] enable_mouse_scroll = true`.
+
+After selecting text, use your terminal's normal copy shortcut (`Cmd+C` on macOS, typically `Ctrl+Shift+C` elsewhere). This does not change `Ctrl+C` or rcode clipboard behavior.
+
+These mappings apply to mouse-grabbing apps generally, so they can also take these left-button gestures away from an app. Reconcile existing conflicting mouse or wheel mappings, and note that not every terminal supports the same mapping.
+
+For Kitty, add this to `kitty.conf` ([mouse actions](https://sw.kovidgoyal.net/kitty/conf/#mouse-actions)):
+
+```conf
+mouse_map left press grabbed mouse_selection normal
+```
+
+For WezTerm `20220807-113146-c2fee766+`, append the following after your `config.mouse_bindings` settings and before `return config`. It selects only on an unmodified single click and drag; it does not auto-copy. See [WezTerm mouse configuration](https://wezterm.org/config/mouse.html).
+
+```lua
+config.mouse_bindings = config.mouse_bindings or {}
+
+table.insert(config.mouse_bindings, {
+  event = { Down = { streak = 1, button = 'Left' } },
+  mods = 'NONE',
+  mouse_reporting = true,
+  action = wezterm.action.SelectTextAtMouseCursor 'Cell',
+})
+table.insert(config.mouse_bindings, {
+  event = { Drag = { streak = 1, button = 'Left' } },
+  mods = 'NONE',
+  mouse_reporting = true,
+  action = wezterm.action.ExtendSelectionToMouseCursor 'Cell',
+})
+table.insert(config.mouse_bindings, {
+  event = { Up = { streak = 1, button = 'Left' } },
+  mods = 'NONE',
+  mouse_reporting = true,
+  action = wezterm.action.ExtendSelectionToMouseCursor 'Cell',
+})
+```
+
 
