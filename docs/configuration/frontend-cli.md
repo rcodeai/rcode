@@ -11,7 +11,7 @@ Use `[frontend_cli]` to adjust the interactive chatbot prompt, local history, an
 | --- | --- | --- |
 | `prompt` | String; `"rcode> "` | Text displayed at the input prompt; its formatted prefix also appears on submitted echoes and replayed user messages. |
 | `history_file` | Optional path; unset | File used to persist CLI input history. If set, it must be non-empty. Changing the path keeps histories separate: rcode uses the newly selected file rather than merging it with the previous file. |
-| `enable_syntax_highlighting` | Boolean; `false` | Enables syntax highlighting in the transcript. It is relevant to builds compiled with `--features tui`; it has no visible effect in the plain line-oriented CLI. |
+| `enable_syntax_highlighting` | Boolean; `true` | Enables fenced-code syntax highlighting in the TUI. It is relevant to builds compiled with `--features tui`; it has no visible effect in the plain line-oriented CLI. |
 | `show_subagent_tree` | Boolean; `true` | Shows subagent spawn and completion notices for the focused session. |
 | `show_tool_output` | Boolean; `true` | Shows tool start/completion notices and raw tool output chunks. Set it to `false` to reduce terminal noise. |
 | `enable_mouse_scroll` | Boolean; `false` | Enables mouse-wheel transcript scrolling in the TUI when true. Hot-reloadable. |
@@ -104,6 +104,23 @@ divider_color = "rust"
 ```
 
 `divider_color` sets the one-row separator directly above the status bar. Accepted values are `dark_gray` (default), `gray`, `black`, `white`, `red`, `green`, `yellow`, `blue`, `magenta`, `cyan`, `rust` (`#CE412B`), and `#RRGGBB`.
+
+## TUI code syntax highlighting
+
+In builds compiled with `--features tui`, `enable_syntax_highlighting` defaults to `true` when omitted and is hot-reloadable. Set it to `false` to keep fenced code readable without language-token styling; a committed change reprojects retained transcript blocks on subsequent renders. This setting controls token styling only, not Markdown layout.
+
+Fenced code is highlighted only when its language label is recognized; the renderer does not infer a language from the code. The JavaScript-family labels are:
+
+| Language | Fence labels |
+| --- | --- |
+| JavaScript | `js`, `javascript`, `mjs`, `cjs` |
+| TypeScript | `ts`, `mts`, `cts`, `typescript` |
+| TSX | `tsx`, `typescriptreact` |
+| JSX | `jsx`, `javascriptreact` |
+
+Unknown or missing labels and indented code are not guessed or syntax-highlighted. Inline code appearance is unchanged by this setting.
+
+Token styles use the existing foreground-only palette: keywords and storage are magenta; comments are dim dark gray; strings are green; numbers and constants are yellow; functions are bold cyan; types are light cyan; tags are blue; attributes are yellow; and variables are blue. Markdown and code rendering add no background color or reverse video. Explicit formatting such as `{bg:#202020}` remains available for the prompt and status bar.
 
 Each status-bar template uses `{key}` substitutions from the shared root `StatusBarRegistry`; the TUI passes the focused session ID to every provider. Built-in keys are:
 

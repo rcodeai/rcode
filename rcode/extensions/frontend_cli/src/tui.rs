@@ -4255,6 +4255,7 @@ mod tests {
     #[test]
     fn eviction_transfers_open_stream_carry_to_its_cursor() {
         let mut config = CliConfig::default();
+        config.enable_syntax_highlighting = false;
         config.show_thinking = true;
         let session = SessionId::new("evicted-open");
         let turn = TurnId::new("evicted-open-turn");
@@ -4568,6 +4569,71 @@ mod tests {
         assert!(disabled_code
             .iter()
             .all(|span| span.style.fg == Some(Color::Cyan)));
+    }
+
+    #[test]
+    fn typescript_replay_and_highlighting_reprojection_keep_scope_styles() {
+        let mut config = CliConfig::default();
+        config.enable_syntax_highlighting = true;
+        let session = SessionId::new("typescript-replay");
+        let turn = TurnId::new("typescript-turn");
+        let source = "```typescript\ninterface User { name: string; }\nfunction greet(user: User): string { return user.name; }\n```";
+
+        let mut live = TuiModel::new(&config);
+        live.focus_session(Some(&session));
+        live.push_turn_for_session(
+            Some(&session),
+            &turn,
+            OutputKind::Content,
+            source,
+            true,
+        );
+        live.finish_turn_stream_for_session(Some(&session), &turn);
+        live.finish_session_block(Some(&session));
+
+        let stored = rcode_protocol::DialogMessage::assistant(source, Vec::new(), 1);
+        let mut replay = TuiModel::new(&config);
+        replay.focus_session(Some(&session));
+        replay.seed_session_history(&session, std::slice::from_ref(&stored));
+        assert_eq!(transcript_styles(&live), transcript_styles(&replay));
+
+        let enabled = transcript_styles(&live);
+        let spans = live
+            .transcript_visual_lines(80)
+            .into_iter()
+            .flat_map(|line| line.spans)
+            .collect::<Vec<_>>();
+        assert!(spans.iter().all(|span| span.style.bg.is_none()));
+        assert!(spans.iter().all(|span| {
+            !span.style.add_modifier.contains(Modifier::REVERSED)
+        }));
+        for (token, color) in [
+            ("interface", Color::Magenta),
+            ("User", Color::LightCyan),
+            ("string", Color::LightCyan),
+        ] {
+            let span = spans
+                .iter()
+                .find(|span| span.content.as_ref() == token)
+                .unwrap_or_else(|| panic!("missing TypeScript token {token:?}"));
+            assert_eq!(span.style.fg, Some(color), "{token}");
+        }
+
+        config.enable_syntax_highlighting = false;
+        live.set_config(&config, false);
+        let disabled = live.transcript_visual_lines(80);
+        for token in ["interface", "User", "string"] {
+            let span = disabled
+                .iter()
+                .flat_map(|line| &line.spans)
+                .find(|span| span.content.contains(token))
+                .unwrap_or_else(|| panic!("missing unhighlighted TypeScript token {token:?}"));
+            assert_eq!(span.style.fg, Some(Color::Cyan), "{token}");
+        }
+
+        config.enable_syntax_highlighting = true;
+        live.set_config(&config, false);
+        assert_eq!(transcript_styles(&live), enabled);
     }
 
     #[test]

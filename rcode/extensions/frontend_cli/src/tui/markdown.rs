@@ -19,7 +19,9 @@ use comrak::nodes::{
 use comrak::{parse_document, Arena, Node, Options};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Span;
-use syntect::parsing::{ParseState, Scope, ScopeStack, SyntaxSet};
+use syntect::parsing::{
+    ParseState, Scope, ScopeStack, SyntaxDefinition, SyntaxReference, SyntaxSet,
+};
 
 const PLAIN_OPEN: &str = "<plain-text>";
 const PLAIN_CLOSE: &str = "</plain-text>";
@@ -118,15 +120,28 @@ struct PendingFenceInfo {
     ended: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SyntaxSetKind {
+    Default,
+    Extended,
+}
+
+#[derive(Clone, Copy)]
+enum LanguageCandidateSource {
+    Alias(&'static str),
+    SyntaxName(usize),
+    Extension { syntax: usize, extension: usize },
+}
+
 #[derive(Clone, Copy)]
 struct LanguageCandidate {
-    syntax: usize,
-    extension: Option<usize>,
+    source: LanguageCandidateSource,
     matched: usize,
 }
 
 #[derive(Clone)]
 struct LexerCarry {
+    syntax_set: SyntaxSetKind,
     state: ParseState,
     scopes: ScopeStack,
 }
@@ -1062,10 +1077,18 @@ fn synthetic_prefix(carry: &Carry, scaffold: &str, include_opening: bool) -> (Ve
                 continuation.push(' ');
                 if info.started {
                     if let Some(candidate) = info.candidate {
-                        let syntax = &syntax_set().syntaxes()[candidate.syntax];
-                        let token = match candidate.extension {
-                            Some(index) => syntax.file_extensions[index].as_str(),
-                            None => syntax.name.as_str(),
+                        let token = match candidate.source {
+                            LanguageCandidateSource::Alias(alias) => alias,
+                            LanguageCandidateSource::SyntaxName(syntax) => {
+                                syntax_set(SyntaxSetKind::Default).syntaxes()[syntax]
+                                    .name
+                                    .as_str()
+                            }
+                            LanguageCandidateSource::Extension { syntax, extension } => {
+                                syntax_set(SyntaxSetKind::Default).syntaxes()[syntax]
+                                    .file_extensions[extension]
+                                    .as_str()
+                            }
                         };
                         continuation.push_str(&token[..candidate.matched]);
                     } else {
@@ -1131,18 +1154,39 @@ fn pending_fence_info(info: &str, source: &str) -> PendingFenceInfo {
     let ended = started && (info.split_whitespace().nth(1).is_some()
         || last_line.chars().last().is_some_and(char::is_whitespace));
     let candidate = if started {
-        syntax_set().syntaxes().iter().enumerate().find_map(|(index, syntax)| {
-            if token_prefix_matches(&syntax.name, token) {
-                return Some(LanguageCandidate { syntax: index, extension: None, matched: token.len() });
-            }
-            syntax.file_extensions.iter().enumerate().find_map(|(extension, name)| {
-                token_prefix_matches(name, token).then_some(LanguageCandidate {
-                    syntax: index,
-                    extension: Some(extension),
+        LANGUAGE_ALIASES
+            .iter()
+            .find_map(|alias| {
+                token_prefix_matches(alias.label, token).then_some(LanguageCandidate {
+                    source: LanguageCandidateSource::Alias(alias.label),
                     matched: token.len(),
                 })
             })
-        })
+            .or_else(|| {
+                syntax_set(SyntaxSetKind::Default)
+                    .syntaxes()
+                    .iter()
+                    .enumerate()
+                    .find_map(|(index, syntax)| {
+                        if token_prefix_matches(&syntax.name, token) {
+                            return Some(LanguageCandidate {
+                                source: LanguageCandidateSource::SyntaxName(index),
+                                matched: token.len(),
+                            });
+                        }
+                        syntax.file_extensions.iter().enumerate().find_map(
+                            |(extension, name)| {
+                                token_prefix_matches(name, token).then_some(LanguageCandidate {
+                                    source: LanguageCandidateSource::Extension {
+                                        syntax: index,
+                                        extension,
+                                    },
+                                    matched: token.len(),
+                                })
+                            },
+                        )
+                    })
+            })
     } else {
         None
     };
@@ -1690,21 +1734,28 @@ fn advance_lexer(
     info: &str,
     resume: Option<LexerCarry>,
 ) -> Option<LexerCarry> {
-    let (mut state, mut scopes) = match resume {
-        Some(carry) => (carry.state, carry.scopes),
+    let (syntax_set_kind, mut state, mut scopes) = match resume {
+        Some(carry) => (carry.syntax_set, carry.state, carry.scopes),
         None => {
-            let language = info.split_whitespace().next()?;
-            let syntax = syntax_set().find_syntax_by_token(language)?;
-            (ParseState::new(syntax), ScopeStack::new())
+            let selected = syntax_for_info(info)?;
+            (
+                selected.set,
+                ParseState::new(selected.syntax),
+                ScopeStack::new(),
+            )
         }
     };
     for raw in literal.split_inclusive('\n') {
-        let ops = state.parse_line(raw, syntax_set()).ok()?;
+        let ops = state.parse_line(raw, syntax_set(syntax_set_kind)).ok()?;
         for (_, op) in ops {
             let _ = scopes.apply(&op);
         }
     }
-    Some(LexerCarry { state, scopes })
+    Some(LexerCarry {
+        syntax_set: syntax_set_kind,
+        state,
+        scopes,
+    })
 }
 
 struct Renderer<'a> {
@@ -2339,7 +2390,63 @@ struct ScopeStyle {
     style: Style,
 }
 
-static SYNTAX_SET: LazyLock<SyntaxSet> = LazyLock::new(SyntaxSet::load_defaults_newlines);
+const BABEL_ARROW_PARAMETERS: &str = r"(\((?>(?>[^()]+)|\g<-1>)*\))";
+const BABEL_ARROW_PARAMETERS_COMPAT: &str = r"(\((?:[^()]|\([^()]*\))*\))";
+
+fn load_babel_syntax() -> Option<SyntaxDefinition> {
+    let upstream = include_str!("../../assets/syntaxes/JavaScriptBabel.sublime-syntax");
+    if !upstream.contains(BABEL_ARROW_PARAMETERS) {
+        return None;
+    }
+
+    // Syntect 5.3.0's regex backend cannot compile Sublime's recursive subroutine call.
+    // Bound that arrow-parameter lookahead to one nested parenthesis level; the grammar's
+    // ordinary parameter contexts still tokenize the matched parameters, while JSX rules
+    // and expression contexts remain unchanged. Keep the vendored source verbatim.
+    let compatible = upstream.replace(
+        BABEL_ARROW_PARAMETERS,
+        BABEL_ARROW_PARAMETERS_COMPAT,
+    );
+    if compatible.contains(r"\g<-1>") {
+        return None;
+    }
+    let isolated = compatible.replacen("scope: source.js\n", "scope: source.js.jsx\n", 1);
+    if isolated == compatible {
+        return None;
+    }
+
+    let mut syntax = SyntaxDefinition::load_from_str(&isolated, true, None).ok()?;
+    if !syntax
+        .file_extensions
+        .iter()
+        .any(|extension| extension.eq_ignore_ascii_case("jsx"))
+    {
+        return None;
+    }
+    syntax
+        .file_extensions
+        .retain(|extension| extension.eq_ignore_ascii_case("jsx"));
+    Some(syntax)
+}
+
+static DEFAULT_SYNTAX_SET: LazyLock<SyntaxSet> =
+    LazyLock::new(SyntaxSet::load_defaults_newlines);
+
+static EXTENDED_SYNTAX_SET: LazyLock<SyntaxSet> = LazyLock::new(|| {
+    let mut builder = SyntaxSet::load_defaults_newlines().into_builder();
+    for source in [
+        include_str!("../../assets/syntaxes/TypeScript.sublime-syntax"),
+        include_str!("../../assets/syntaxes/TypeScriptReact.sublime-syntax"),
+    ] {
+        let syntax = SyntaxDefinition::load_from_str(source, true, None)
+            .expect("bundled TypeScript syntax is valid");
+        builder.add(syntax);
+    }
+    if let Some(babel) = load_babel_syntax() {
+        builder.add(babel);
+    }
+    builder.build()
+});
 
 static SCOPE_STYLES: LazyLock<Vec<ScopeStyle>> = LazyLock::new(|| {
     let definitions = [
@@ -2360,9 +2467,11 @@ static SCOPE_STYLES: LazyLock<Vec<ScopeStyle>> = LazyLock::new(|| {
             "support.function",
             Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
         ),
-        ("entity.name.type", Style::default().fg(Color::Cyan)),
-        ("support.type", Style::default().fg(Color::Cyan)),
+        ("entity.name.class", Style::default().fg(Color::LightCyan)),
+        ("entity.name.type", Style::default().fg(Color::LightCyan)),
+        ("support.type", Style::default().fg(Color::LightCyan)),
         ("entity.name.tag", Style::default().fg(Color::Blue)),
+        ("entity.name.selector", Style::default().fg(Color::Blue)),
         (
             "entity.other.attribute-name",
             Style::default().fg(Color::Yellow),
@@ -2385,9 +2494,153 @@ static SCOPE_STYLES: LazyLock<Vec<ScopeStyle>> = LazyLock::new(|| {
         .collect()
 });
 
-fn syntax_set() -> &'static SyntaxSet {
-    &SYNTAX_SET
+#[derive(Clone, Copy)]
+enum LanguageTarget {
+    NameScope { name: &'static str, scope: &'static str },
+    Name(&'static str),
+    Token(&'static str),
+    TokenFallback {
+        first: &'static str,
+        second: &'static str,
+        name: &'static str,
+    },
 }
+
+#[derive(Clone, Copy)]
+struct LanguageAlias {
+    label: &'static str,
+    set: SyntaxSetKind,
+    target: LanguageTarget,
+}
+
+#[derive(Clone, Copy)]
+struct SelectedSyntax {
+    set: SyntaxSetKind,
+    syntax: &'static SyntaxReference,
+}
+
+const TYPESCRIPT_TARGET: LanguageTarget = LanguageTarget::NameScope {
+    name: "TypeScript",
+    scope: "source.ts",
+};
+const TSX_TARGET: LanguageTarget = LanguageTarget::NameScope {
+    name: "TypeScriptReact",
+    scope: "source.tsx",
+};
+const JSX_TARGET: LanguageTarget = LanguageTarget::Name("JavaScript (Babel)");
+const JAVASCRIPT_TARGET: LanguageTarget = LanguageTarget::NameScope {
+    name: "JavaScript",
+    scope: "source.js",
+};
+const C_TARGET: LanguageTarget = LanguageTarget::NameScope {
+    name: "C",
+    scope: "source.c",
+};
+const CPP_TARGET: LanguageTarget = LanguageTarget::NameScope {
+    name: "C++",
+    scope: "source.c++",
+};
+const SHELL_TARGET: LanguageTarget = LanguageTarget::TokenFallback {
+    first: "bash",
+    second: "sh",
+    name: "Shell Script",
+};
+
+static LANGUAGE_ALIASES: &[LanguageAlias] = &[
+    LanguageAlias { label: "ts", set: SyntaxSetKind::Extended, target: TYPESCRIPT_TARGET },
+    LanguageAlias { label: "mts", set: SyntaxSetKind::Extended, target: TYPESCRIPT_TARGET },
+    LanguageAlias { label: "cts", set: SyntaxSetKind::Extended, target: TYPESCRIPT_TARGET },
+    LanguageAlias { label: "typescript", set: SyntaxSetKind::Extended, target: TYPESCRIPT_TARGET },
+    LanguageAlias { label: "tsx", set: SyntaxSetKind::Extended, target: TSX_TARGET },
+    LanguageAlias { label: "typescriptreact", set: SyntaxSetKind::Extended, target: TSX_TARGET },
+    LanguageAlias { label: "jsx", set: SyntaxSetKind::Extended, target: JSX_TARGET },
+    LanguageAlias { label: "javascriptreact", set: SyntaxSetKind::Extended, target: JSX_TARGET },
+    LanguageAlias { label: "babel", set: SyntaxSetKind::Extended, target: JSX_TARGET },
+    LanguageAlias { label: "js", set: SyntaxSetKind::Default, target: JAVASCRIPT_TARGET },
+    LanguageAlias { label: "javascript", set: SyntaxSetKind::Default, target: JAVASCRIPT_TARGET },
+    LanguageAlias { label: "mjs", set: SyntaxSetKind::Default, target: JAVASCRIPT_TARGET },
+    LanguageAlias { label: "cjs", set: SyntaxSetKind::Default, target: JAVASCRIPT_TARGET },
+    LanguageAlias { label: "c", set: SyntaxSetKind::Default, target: C_TARGET },
+    LanguageAlias { label: "h", set: SyntaxSetKind::Default, target: C_TARGET },
+    LanguageAlias { label: "cpp", set: SyntaxSetKind::Default, target: CPP_TARGET },
+    LanguageAlias { label: "c++", set: SyntaxSetKind::Default, target: CPP_TARGET },
+    LanguageAlias { label: "cc", set: SyntaxSetKind::Default, target: CPP_TARGET },
+    LanguageAlias { label: "cxx", set: SyntaxSetKind::Default, target: CPP_TARGET },
+    LanguageAlias { label: "hh", set: SyntaxSetKind::Default, target: CPP_TARGET },
+    LanguageAlias { label: "hpp", set: SyntaxSetKind::Default, target: CPP_TARGET },
+    LanguageAlias { label: "hxx", set: SyntaxSetKind::Default, target: CPP_TARGET },
+    LanguageAlias { label: "sh", set: SyntaxSetKind::Default, target: SHELL_TARGET },
+    LanguageAlias { label: "bash", set: SyntaxSetKind::Default, target: SHELL_TARGET },
+    LanguageAlias { label: "shell", set: SyntaxSetKind::Default, target: SHELL_TARGET },
+    LanguageAlias { label: "shellscript", set: SyntaxSetKind::Default, target: SHELL_TARGET },
+    LanguageAlias { label: "py", set: SyntaxSetKind::Default, target: LanguageTarget::Token("python") },
+    LanguageAlias { label: "python3", set: SyntaxSetKind::Default, target: LanguageTarget::Token("python") },
+    LanguageAlias { label: "golang", set: SyntaxSetKind::Default, target: LanguageTarget::Token("go") },
+];
+
+fn syntax_set(kind: SyntaxSetKind) -> &'static SyntaxSet {
+    match kind {
+        SyntaxSetKind::Default => &DEFAULT_SYNTAX_SET,
+        SyntaxSetKind::Extended => &EXTENDED_SYNTAX_SET,
+    }
+}
+
+fn syntax_by_name_or_scope(
+    set_kind: SyntaxSetKind,
+    name: &str,
+    scope: &str,
+) -> Option<&'static SyntaxReference> {
+    let set = syntax_set(set_kind);
+    set.find_syntax_by_name(name).or_else(|| {
+        Scope::new(scope)
+            .ok()
+            .and_then(|scope| set.find_syntax_by_scope(scope))
+    })
+}
+
+fn language_alias(label: &str) -> Option<&'static LanguageAlias> {
+    LANGUAGE_ALIASES
+        .iter()
+        .find(|alias| label.eq_ignore_ascii_case(alias.label))
+}
+
+fn syntax_for_target(
+    set_kind: SyntaxSetKind,
+    target: LanguageTarget,
+) -> Option<&'static SyntaxReference> {
+    let set = syntax_set(set_kind);
+    match target {
+        LanguageTarget::NameScope { name, scope } => {
+            syntax_by_name_or_scope(set_kind, name, scope)
+        }
+        LanguageTarget::Name(name) => set.find_syntax_by_name(name),
+        LanguageTarget::Token(token) => set.find_syntax_by_token(token),
+        LanguageTarget::TokenFallback { first, second, name } => set
+            .find_syntax_by_token(first)
+            .or_else(|| set.find_syntax_by_token(second))
+            .or_else(|| set.find_syntax_by_name(name)),
+    }
+}
+
+fn syntax_for_alias(alias: &LanguageAlias) -> Option<SelectedSyntax> {
+    Some(SelectedSyntax {
+        set: alias.set,
+        syntax: syntax_for_target(alias.set, alias.target)?,
+    })
+}
+
+fn syntax_for_info(info: &str) -> Option<SelectedSyntax> {
+    let label = info.split_whitespace().next()?;
+    if let Some(alias) = language_alias(label) {
+        return syntax_for_alias(alias);
+    }
+    let set = SyntaxSetKind::Default;
+    Some(SelectedSyntax {
+        set,
+        syntax: syntax_set(set).find_syntax_by_token(label)?,
+    })
+}
+
 
 fn scope_styles() -> &'static [ScopeStyle] {
     &SCOPE_STYLES
@@ -2409,19 +2662,24 @@ fn highlight_code(
     info: &str,
     resume: Option<LexerCarry>,
 ) -> Option<Vec<Vec<(String, Option<Style>)>>> {
-    let (mut parse_state, mut stack) = match resume {
-        Some(carry) => (carry.state, carry.scopes),
+    let (syntax_set_kind, mut parse_state, mut stack) = match resume {
+        Some(carry) => (carry.syntax_set, carry.state, carry.scopes),
         None => {
-            let language = info.split_whitespace().next()?;
-            let syntax = syntax_set().find_syntax_by_token(language)?;
-            (ParseState::new(syntax), ScopeStack::new())
+            let selected = syntax_for_info(info)?;
+            (
+                selected.set,
+                ParseState::new(selected.syntax),
+                ScopeStack::new(),
+            )
         }
     };
     let mut result = Vec::new();
     for raw in literal.split_inclusive('\n') {
         let without_newline = raw.strip_suffix('\n').unwrap_or(raw);
         let display = without_newline.strip_suffix('\r').unwrap_or(without_newline);
-        let ops = parse_state.parse_line(raw, syntax_set()).ok()?;
+        let ops = parse_state
+            .parse_line(raw, syntax_set(syntax_set_kind))
+            .ok()?;
         let mut segments = Vec::new();
         let mut position = 0;
         for (offset, op) in ops {
@@ -2507,6 +2765,159 @@ mod tests {
         let span = row.spans.first().expect("unknown token");
         assert_eq!(span.base.fg, Some(CODE_COLOR));
         assert!(span.highlighted.is_none());
+    }
+
+    fn highlighted_token_style(language: &str, code: &str, needle: &str) -> Style {
+        let info = format!("```{language}");
+        let block = render_block(
+            &[info.as_str(), code, "```"],
+            Style::default(),
+            &Carry::default(),
+            true,
+        );
+        let row = line_rows(&block)
+            .into_iter()
+            .find(|row| row.text.contains(needle))
+            .unwrap_or_else(|| panic!("missing {needle:?} in {language} code"));
+        span(&row, needle)
+            .and_then(|span| span.highlighted)
+            .unwrap_or_else(|| panic!("missing syntax style for {needle:?} in {language}"))
+    }
+
+    #[test]
+    fn mainstream_fences_receive_scope_styles_and_keep_terminal_safe_styles() {
+        let examples = [
+            ("rust", "fn main() {}", "fn"),
+            ("python", "def greet(name): return \"hi\"", "def"),
+            ("javascript", "const answer = \"ok\";", "const"),
+            ("bash", "if [ \"$value\" ]; then echo 'ok'; fi", "if"),
+            ("go", "func main() {}", "func"),
+            ("java", "class Example {}", "class"),
+            ("c", "int main(void) { return 0; }", "return"),
+            ("cpp", "namespace sample { class Example {}; }", "namespace"),
+            ("sql", "SELECT value FROM example;", "SELECT"),
+            ("json", "{\"ready\": true}", "ready"),
+            ("html", "<div class=\"box\">content</div>", "div"),
+            ("css", ".card { color: red; }", "color"),
+        ];
+        for (language, code, token) in examples {
+            let style = highlighted_token_style(language, code, token);
+            assert_ne!(style.fg, Some(CODE_COLOR), "{language} token was not highlighted");
+            assert!(style.bg.is_none(), "{language} token has a background");
+            assert!(
+                !style.add_modifier.contains(Modifier::REVERSED),
+                "{language} token is reversed"
+            );
+        }
+
+        assert_eq!(
+            highlighted_token_style("rust", "let text = \"value\";", "value").fg,
+            Some(Color::Green)
+        );
+        assert_eq!(
+            highlighted_token_style("html", "<div class=\"box\"></div>", "div").fg,
+            Some(Color::Blue)
+        );
+        assert_eq!(
+            highlighted_token_style("html", "<div class=\"box\"></div>", "class").fg,
+            Some(Color::Yellow)
+        );
+        assert_eq!(
+            highlighted_token_style("html", "<script>const value = 1;</script>", "const").fg,
+            Some(Color::Magenta),
+            "HTML keeps its embedded JavaScript grammar"
+        );
+        assert_eq!(
+            highlighted_token_style("cpp", "namespace sample {}", "namespace").fg,
+            Some(Color::Magenta)
+        );
+        assert_eq!(
+            highlighted_token_style("c", "namespace sample {}", "namespace").fg,
+            Some(CODE_COLOR),
+            "the C alias selects C rather than the colliding C++ grammar"
+        );
+    }
+
+    #[test]
+    fn typescript_and_react_fence_aliases_use_their_own_grammars() {
+        let typescript = concat!(
+            "interface User { name: string; }\n",
+            "function greet(user: User): string { return user.name; }"
+        );
+
+        for language in ["js", "javascript", "mjs", "cjs"] {
+            assert_eq!(
+                highlighted_token_style(language, "const value = \"ok\";", "const").fg,
+                Some(Color::Magenta),
+                "{language} retains the JavaScript grammar"
+            );
+        }
+        for language in ["ts", "mts", "cts", "typescript"] {
+            assert_eq!(
+                highlighted_token_style(language, typescript, "interface").fg,
+                Some(Color::Magenta),
+                "{language} uses TypeScript keyword scopes"
+            );
+            assert_eq!(
+                highlighted_token_style(language, typescript, "User").fg,
+                Some(Color::LightCyan),
+                "{language} uses TypeScript type scopes"
+            );
+            assert_eq!(
+                highlighted_token_style(language, typescript, "string").fg,
+                Some(Color::LightCyan),
+                "{language} highlights typed parameters and return types"
+            );
+        }
+
+        let react = "const element = <Widget value=\"ok\" />";
+        for language in ["tsx", "typescriptreact", "jsx", "javascriptreact"] {
+            for (token, color) in [
+                ("const", Color::Magenta),
+                ("Widget", Color::Blue),
+                ("value", Color::Yellow),
+            ] {
+                let style = highlighted_token_style(language, react, token);
+                assert_eq!(style.fg, Some(color), "{language} highlights {token}");
+                assert!(style.bg.is_none(), "{language} {token} has a background");
+                assert!(
+                    !style.add_modifier.contains(Modifier::REVERSED),
+                    "{language} {token} is reversed"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn evicted_typescript_fence_carry_resumes_its_alias_lexer() {
+        let carry = advance_carry(
+            &["```ts", "/* open"],
+            &Carry::default(),
+            false,
+        );
+        let block = render_block(
+            &["comment */", "interface User { name: string; }", "```"],
+            Style::default(),
+            &carry,
+            true,
+        );
+        let rows = line_rows(&block);
+        let comment = rows
+            .iter()
+            .find_map(|row| span(row, "comment"))
+            .expect("continued TypeScript comment");
+        assert_eq!(
+            comment.highlighted.expect("comment syntax style").fg,
+            Some(Color::DarkGray)
+        );
+        let keyword = rows
+            .iter()
+            .find_map(|row| span(row, "interface"))
+            .expect("continued TypeScript interface");
+        assert_eq!(
+            keyword.highlighted.expect("interface syntax style").fg,
+            Some(Color::Magenta)
+        );
     }
 
     #[test]
@@ -2738,6 +3149,36 @@ mod tests {
         assert_eq!(keyword.highlighted.expect("token style").fg, Some(Color::Magenta));
         assert!(!rows.iter().any(|row| row.text.contains("```")));
         assert!(rows.iter().any(|row| row.text.contains("after")));
+
+        let marker = advance_carry(&["``"], &Carry::default(), true);
+        let opener = advance_carry(&["`javascriptrea"], &marker, true);
+        let jsx = "const element = <Widget value=\"ok\" />";
+        let carried = render_block(
+            &["ct", jsx, "```"],
+            Style::default(),
+            &opener,
+            true,
+        );
+        let uninterrupted = render_block(
+            &["```javascriptreact", jsx, "```"],
+            Style::default(),
+            &Carry::default(),
+            true,
+        );
+        assert_eq!(text_rows(&carried), text_rows(&uninterrupted));
+        let attribute = line_rows(&carried)
+            .iter()
+            .find_map(|row| span(row, "value"))
+            .and_then(|span| span.highlighted)
+            .expect("carried JSX attribute style");
+        assert_eq!(
+            attribute,
+            highlighted_token_style("javascriptreact", jsx, "value"),
+            "the split alias carries the same JSX attribute grammar"
+        );
+        assert_eq!(attribute.fg, Some(Color::Yellow));
+        assert!(attribute.bg.is_none());
+        assert!(!attribute.add_modifier.contains(Modifier::REVERSED));
 
         let ended = advance_carry(&["``"], &Carry::default(), false);
         assert!(ended.pending_fence.is_none());

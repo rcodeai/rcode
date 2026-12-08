@@ -178,7 +178,8 @@ pub struct CliConfig {
     pub history_file: Option<PathBuf>,
     /// Hot-reloadable directory containing frontend-local TUI focus state (`CLI-API-08`).
     pub local_state_dir: PathBuf,
-    /// Enables transcript syntax highlighting in TUI mode (`CLI-API-02`).
+    /// Defaults to true when omitted; explicit false disables fenced-code token styling
+    /// in TUI mode (`CLI-API-02`, `CLI-API-07`).
     pub enable_syntax_highlighting: bool,
     /// Enables mouse-wheel scrolling in TUI mode (`CLI-API-06`).
     pub enable_mouse_scroll: bool,
@@ -203,7 +204,7 @@ impl Default for CliConfig {
             prompt: DEFAULT_PROMPT.to_string(),
             history_file: None,
             local_state_dir: PathBuf::from(DEFAULT_LOCAL_STATE_DIR),
-            enable_syntax_highlighting: false,
+            enable_syntax_highlighting: true,
             enable_mouse_scroll: false,
             show_subagent_tree: true,
             show_tool_output: true,
@@ -335,6 +336,26 @@ mod tests {
     fn read(raw: Value, home: Option<&str>) -> Result<CliConfig, ConfigReadError> {
         read_section(Some(&raw), &context(home))
     }
+
+    // CLI-ACC-03, CLI-ACC-19: omitted enables language-token styling; false remains an opt-out.
+    #[test]
+    fn syntax_highlighting_defaults_on_and_honors_explicit_false() {
+        let absent = read_section(None, &context(Some("/home/user")))
+            .expect("absent section uses defaults");
+        assert!(absent.enable_syntax_highlighting);
+
+        let omitted = read(json!({}), Some("/home/user"))
+            .expect("missing field uses defaults");
+        assert!(omitted.enable_syntax_highlighting);
+
+        let disabled = read(
+            json!({ "enable_syntax_highlighting": false }),
+            Some("/home/user"),
+        )
+        .expect("explicit false deserializes");
+        assert!(!disabled.enable_syntax_highlighting);
+    }
+
 
     #[test]
     fn history_file_expands_a_leading_home_reference() {
