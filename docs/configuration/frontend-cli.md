@@ -16,9 +16,9 @@ Use `[frontend_cli]` to adjust the interactive chatbot prompt, local history, an
 | `show_tool_output` | Boolean; `true` | Shows tool start/completion notices and raw tool output chunks. Set it to `false` to reduce terminal noise. |
 | `enable_mouse_scroll` | Boolean; `false` | Enables mouse-wheel transcript scrolling in the TUI when true. Hot-reloadable. |
 | `show_thinking` | Boolean; `false` | TUI-only display preference. When true, expands provider-supplied thinking text in the live and replayed transcript instead of one `thinking` hint per turn. Display-only and hot-reloadable; see [Thinking display](#thinking-display). |
-| `top_status_bar` | Array of strings; `["{session}"]` | TUI top status-bar templates, replacing the former top session-list/header display. Uses the same template syntax as `status_bar`. An empty array hides the top bar and its divider; the bottom bar remains visible. |
+| `top_status_bar` | Array of strings; `["{session}"]` | TUI top status-bar templates, replacing the former top session-list/header display. Uses the same template syntax as `status_bar`. An empty array hides only the top bar and its divider; the bottom bar remains visible, with its divider when space permits. |
 | `status_bar` | Array of strings; `["{turn_status}", "{background_busy}", "{model}", "config v{config_version}"]` | TUI bottom status-bar templates; each string supports `{key}` substitutions and formatting tags. |
-| `divider_color` | String; `"dark_gray"` | TUI divider color, drawn immediately below the top status bar and hidden with it when `top_status_bar = []`. |
+| `divider_color` | String; `"dark_gray"` | TUI divider color used for both separators: one below the top status bar and one above the bottom status bar. |
 
 ## TUI keybindings
 
@@ -104,7 +104,7 @@ status_bar = [
 divider_color = "rust"
 ```
 
-`divider_color` sets the one-row separator immediately below the top status bar. Accepted values are `dark_gray` (default), `gray`, `black`, `white`, `red`, `green`, `yellow`, `blue`, `magenta`, `cyan`, `rust` (`#CE412B`), and `#RRGGBB`. The layout reserves space for the input and transcript; when there is not room for the top bar and divider as a pair, it omits both and favors keeping the bottom `status_bar`.
+`divider_color` sets both one-row separators: the top sits immediately below the top status bar and the bottom immediately above the bottom status bar. An empty `top_status_bar` hides only the top bar and its divider. In compact layouts, the bottom divider is omitted first; in very short layouts, both dividers are omitted to preserve the status bars, input, and transcript. Both separators are shown when space permits.
 
 ## TUI code syntax highlighting
 

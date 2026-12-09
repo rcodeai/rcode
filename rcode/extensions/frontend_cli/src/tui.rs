@@ -2368,11 +2368,18 @@ impl TuiModel {
             unallocated_height = unallocated_height.saturating_sub(2);
         }
         body_height = body_height.saturating_add(unallocated_height);
+        let bottom_divider_height = if area.height >= 5 && body_height > 1 {
+            1
+        } else {
+            0
+        };
+        body_height = body_height.saturating_sub(bottom_divider_height);
 
         let chunks = Layout::vertical([
             Constraint::Length(header_height),
             Constraint::Length(divider_height),
             Constraint::Length(body_height),
+            Constraint::Length(bottom_divider_height),
             Constraint::Length(status_height),
             Constraint::Length(input_height),
         ])
@@ -2380,11 +2387,13 @@ impl TuiModel {
         let header_area = chunks[0];
         let divider_area = chunks[1];
         let body_area = chunks[2];
-        let status_area = chunks[3];
-        let input_area = chunks[4];
+        let bottom_divider_area = chunks[3];
+        let status_area = chunks[4];
+        let input_area = chunks[5];
         self.render_status_items(frame, header_area, &self.rendered_top_status);
         self.render_divider(frame, divider_area);
         self.render_transcript(frame, body_area);
+        self.render_divider(frame, bottom_divider_area);
         self.render_status_items(frame, status_area, &self.rendered_status);
         self.render_input(frame, input_area);
         self.render_popup(frame, body_area);
@@ -4802,6 +4811,7 @@ mod tests {
         let mut default_model = TuiModel::new(&defaults);
         let default_buffer = render_buffer_at(&mut default_model, 40, 8);
         assert!(buffer_row_has_color(&default_buffer, 1, Color::DarkGray));
+        assert!(buffer_row_has_color(&default_buffer, 5, Color::DarkGray));
         assert_eq!(
             defaults.status_bar,
             vec![
@@ -4836,6 +4846,10 @@ mod tests {
             assert!(
                 buffer_row_has_color(&buffer, 1, color),
                 "divider uses configured color {name}"
+            );
+            assert!(
+                buffer_row_has_color(&buffer, 5, color),
+                "bottom divider uses configured color {name}"
             );
         }
 
@@ -4934,6 +4948,7 @@ mod tests {
         let normal = render_buffer_at(&mut normal_model, 40, 8);
         assert_eq!(buffer_row_text(&normal, 0).trim_end(), "TOP");
         assert!(buffer_row_text(&normal, 1).contains('─'));
+        assert!(buffer_row_text(&normal, 5).contains('─'));
         assert_eq!(buffer_row_text(&normal, 6).trim_end(), "BOTTOM");
 
         for (height, status_row) in [(4, 2), (3, 1), (2, 0)] {
@@ -4969,10 +4984,8 @@ mod tests {
         let mut hidden_top_model = TuiModel::new(&hidden_top_config);
         let hidden_top = render_buffer_at(&mut hidden_top_model, 40, 8);
         assert_eq!(buffer_row_text(&hidden_top, 6).trim_end(), "BOTTOM");
-        assert!(
-            (0..hidden_top.area.height)
-                .all(|row| !buffer_row_text(&hidden_top, row).contains('─'))
-        );
+        assert!(!buffer_row_text(&hidden_top, 1).contains('─'));
+        assert!(buffer_row_text(&hidden_top, 5).contains('─'));
     }
 
     #[test]
@@ -5022,6 +5035,7 @@ mod tests {
         assert!(buffer_row_text(&buffer, 4).trim().is_empty());
         assert!(buffer_row_text(&buffer, 6).trim().is_empty());
         assert!(buffer_row_text(&buffer, 8).trim().is_empty());
+        assert!(buffer_row_text(&buffer, 9).contains('─'));
 
         model.set_prompt("next> ", true);
         let retained = render_buffer_at(&mut model, 40, 12);
@@ -5301,13 +5315,12 @@ mod tests {
             .is_none());
 
         assert_eq!(surface.model.viewport_width, 8);
-        assert_eq!(surface.model.viewport_height, 2);
+        assert_eq!(surface.model.viewport_height, 1);
         assert!(wrap_str_words(&surface.model.lines[0].text, surface.model.viewport_width).len()
             > old_visual_lines);
         let buffer = surface.terminal.backend().buffer();
         assert_eq!((buffer.area.width, buffer.area.height), (8, 6));
-        assert!(buffer_row_text(buffer, 2).contains("45678901"));
-        assert!(buffer_row_text(buffer, 3).contains("23456789"));
+        assert!(buffer_row_text(buffer, 2).contains("23456789"));
     }
 
     #[test]
