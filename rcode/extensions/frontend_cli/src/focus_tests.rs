@@ -673,6 +673,20 @@ fn new_registry() -> Arc<CommandRegistry> {
     registry
 }
 
+fn assert_saved_restore_order(log: &SurfaceLog, first: &SessionId, saved: &SessionId) {
+    let first_seed = format!("seed:{}", first.0);
+    let first_sync = format!("sync:{}", first.0);
+    let saved_seed = format!("seed:{}", saved.0);
+    let saved_sync = format!("sync:{}", saved.0);
+    assert!(!log.timeline.iter().any(|entry| entry == &first_seed));
+    assert!(!log.timeline.iter().any(|entry| entry == &first_sync));
+    let saved_seed = log.timeline.iter().position(|entry| entry == &saved_seed)
+        .expect("saved transcript is seeded");
+    let saved_sync = log.timeline.iter().position(|entry| entry == &saved_sync)
+        .expect("saved focus is synchronized");
+    assert!(saved_seed < saved_sync);
+}
+
 #[tokio::test]
 async fn restart_restores_live_or_stored_focus_using_discovery_and_history() {
     let directory = tempfile::tempdir().expect("temporary directory");
@@ -691,13 +705,15 @@ async fn restart_restores_live_or_stored_focus_using_discovery_and_history() {
     assert!(stored.log.lock().expect("surface lock").seeded.iter().any(|(id, messages)| {
         id == &b.session_id && messages == &vec![DialogMessage::user("history for session-b", 1)]
     }));
+    assert_saved_restore_order(&stored.log.lock().expect("surface lock"), &a.session_id, &b.session_id);
     assert_eq!(*stored.controller.created.lock().expect("created lock"), 0);
     stored.finish().await;
 
-    let live = Harness::start(directory.path(), vec![a.clone(), b.clone()], vec![a, b.clone()], None, None, None, None).await;
+    let live = Harness::start(directory.path(), vec![a.clone(), b.clone()], vec![a.clone(), b.clone()], None, None, None, None).await;
     assert_eq!(live.initial.focused, Some(b.session_id.clone()));
     assert!(live.controller.attached.lock().expect("attached lock").is_empty());
     assert!(live.controller.loaded.lock().expect("loaded lock").contains(&b.session_id));
+    assert_saved_restore_order(&live.log.lock().expect("surface lock"), &a.session_id, &b.session_id);
     live.finish().await;
 }
 
@@ -730,9 +746,20 @@ async fn stale_corrupt_and_failed_restore_use_normal_focus_without_creating_sess
         let failed = Harness::start(directory.path(), vec![a.clone()], vec![a.clone(), b.clone()], fail_attach, fail_seed, None, None).await;
         assert_eq!(failed.initial.focused, Some(a.session_id.clone()));
         assert_eq!(*failed.controller.created.lock().expect("created lock"), 0);
-        let notices = failed.log.lock().expect("surface lock").writes.join("\n");
-        assert!(!notices.contains("session-b"));
+        let log = failed.log.lock().expect("surface lock");
+        assert!(!log.writes.join("\n").contains("session-b"));
+        let fallback_seed = log.timeline.iter().position(|entry| entry == "seed:session-a")
+            .expect("original live session is seeded after restore failure");
+        let fallback_sync = log.timeline.iter().position(|entry| entry == "sync:session-a")
+            .expect("fallback focus is synchronized");
+        let restore_notice = log.timeline.iter()
+            .position(|entry| entry == "write:frontend local focus could not be restored")
+            .expect("failed restore is reported");
+        assert!(fallback_seed < fallback_sync && fallback_sync < restore_notice);
+        assert!(!log.timeline.iter().any(|entry| entry == "sync:session-b"));
+        drop(log);
         failed.finish().await;
+        assert_eq!(read_state(directory.path())["last_focused_session"], "session-a");
     }
     std::fs::write(state_file(directory.path()), br#"{"last_focused_session":"session-a"}"#)
         .expect("fixture writes");

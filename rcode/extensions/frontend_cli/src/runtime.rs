@@ -433,19 +433,12 @@ impl Ui {
         self.initialize_history().await?;
         #[cfg(feature = "tui")]
         let saved_focus = self.configure_local_state().await?;
+        #[cfg(not(feature = "tui"))]
+        let saved_focus = None;
         self.sync()?;
-        self.seed_sessions().await;
+        self.seed_sessions(saved_focus).await?;
         #[cfg(feature = "tui")]
-        {
-            if let Some(session_id) = saved_focus {
-                if self.is_known_session(&session_id)
-                    && self.try_focus_session_target(&session_id).await.is_err()
-                {
-                    self.notice("frontend local focus could not be restored").await?;
-                }
-            }
-            self.record_focus_change().await?;
-        }
+        self.record_focus_change().await?;
         self.sync()?;
         self.show_prompt().await?;
         let mut ingress_open = !self.control.is_latched();
@@ -577,10 +570,39 @@ impl Ui {
     }
 
     /// Adopts active and persisted sessions that existed before this frontend subscribed (`CLI-API-03`).
-    async fn seed_sessions(&mut self) {
-        if let Err(error) = self.refresh_sessions(true, true).await {
+    async fn seed_sessions(&mut self, saved_focus: Option<SessionId>) -> CoreResult<()> {
+        if let Err(error) = self.refresh_sessions(true, false).await {
             tracing::debug!(%error, "unable to seed sessions at CLI startup");
         }
+        let first_active = {
+            let state = lock(&self.state);
+            state
+                .sessions
+                .iter()
+                .find(|meta| !self.stored_only_sessions.contains(&meta.session_id))
+                .map(|meta| meta.session_id.clone())
+        };
+        let mut restored_saved_focus = false;
+        let mut saved_focus_failed = false;
+        if let Some(session_id) = saved_focus {
+            if self.is_known_session(&session_id) {
+                match self.try_focus_session_target(&session_id).await {
+                    Ok(()) => restored_saved_focus = true,
+                    Err(_) => saved_focus_failed = true,
+                }
+            }
+        }
+        if !restored_saved_focus && lock(&self.state).focused.is_none() {
+            if let Some(session_id) = first_active {
+                if let Err(error) = self.seed_and_commit_focus(&session_id).await {
+                    tracing::debug!(%error, "unable to seed sessions at CLI startup");
+                }
+            }
+        }
+        if saved_focus_failed {
+            self.notice("frontend local focus could not be restored").await?;
+        }
+        Ok(())
     }
 
     async fn accept_discovered_session(&mut self, session_id: &SessionId) -> CoreResult<()> {
