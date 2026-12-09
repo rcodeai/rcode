@@ -175,13 +175,20 @@ async fn stream_error_text(
 #[tokio::test]
 async fn complete_replays_ordered_native_call_history_and_pairs_by_call_id() {
     let original_output = response_output();
+    let mut initial_response = terminal_with_reasoning_summary(
+        "resp_initial",
+        "gpt-test",
+        original_output.clone(),
+        "Top-level summary must lose to the output item summary.",
+    );
+    initial_response["usage"] = json!({
+        "input_tokens": 11,
+        "output_tokens": 7,
+        "input_tokens_details": {"cached_tokens": 3},
+        "cache_write_tokens": 2,
+    });
     let server = MockServer::start(vec![
-        Reply::json(terminal_with_reasoning_summary(
-            "resp_initial",
-            "gpt-test",
-            original_output.clone(),
-            "Top-level summary must lose to the output item summary.",
-        )),
+        Reply::json(initial_response),
         Reply::json(terminal_response(
             "resp_followup",
             "gpt-test",
@@ -219,6 +226,10 @@ async fn complete_replays_ordered_native_call_history_and_pairs_by_call_id() {
     assert_eq!(first.finish_reason, FinishReason::ToolCalls);
     assert_eq!(first.usage.input_tokens, 11);
     assert_eq!(first.usage.output_tokens, 7);
+    assert_eq!(first.usage.measured.input_tokens, Some(11));
+    assert_eq!(first.usage.measured.output_tokens, Some(7));
+    assert_eq!(first.usage.measured.cache_read_input_tokens, Some(3));
+    assert_eq!(first.usage.measured.cache_write_input_tokens, Some(2));
     assert_eq!(first.extra["id"], json!("resp_initial"));
     assert_eq!(first.extra["model"], json!("gpt-test"));
     assert_eq!(first.extra["thinking"], json!("Inspect the request."));
@@ -397,6 +408,13 @@ async fn openai_sse_assembles_indexed_items_and_completed_terminal() {
             "arguments": "{\"path\":\"notes.txt\"}",
         }),
     ];
+    let mut terminal = terminal_response("resp_openai_stream", "gpt-test", output.clone());
+    terminal["usage"] = json!({
+        "input_tokens": 11,
+        "output_tokens": 7,
+        "input_tokens_details": {"cached_tokens": 3},
+        "cache_write_tokens": 2,
+    });
     let frames = vec![
         frame(
             "response.created",
@@ -540,7 +558,7 @@ async fn openai_sse_assembles_indexed_items_and_completed_terminal() {
         ),
         frame(
             "response.completed",
-            json!({"response": terminal_response("resp_openai_stream", "gpt-test", output.clone())}),
+            json!({"response": terminal}),
         ),
     ];
     let server = MockServer::start(vec![Reply::sse(frames)]).await;
@@ -575,6 +593,10 @@ async fn openai_sse_assembles_indexed_items_and_completed_terminal() {
     assert_eq!(response.message.tool_calls[0].arguments["path"], json!("notes.txt"));
     assert_eq!(response.usage.input_tokens, 11);
     assert_eq!(response.usage.output_tokens, 7);
+    assert_eq!(response.usage.measured.input_tokens, Some(11));
+    assert_eq!(response.usage.measured.output_tokens, Some(7));
+    assert_eq!(response.usage.measured.cache_read_input_tokens, Some(3));
+    assert_eq!(response.usage.measured.cache_write_input_tokens, Some(2));
     assert_eq!(response.extra["id"], json!("resp_openai_stream"));
     assert!(response.message.extra.contains_key(PROVIDER_CONTINUATION_KEY));
     let body = server.requests()[0].json();
@@ -583,6 +605,41 @@ async fn openai_sse_assembles_indexed_items_and_completed_terminal() {
     assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
     assert_eq!(body["reasoning"], json!({"effort": "max", "summary": "auto"}));
     assert!(body.get("previous_response_id").is_none());
+}
+#[tokio::test]
+async fn openai_malformed_optional_usage_is_unknown_without_failing_completion() {
+    let mut terminal = terminal_response(
+        "resp-usage-malformed",
+        "gpt-test",
+        vec![json!({
+            "id": "msg-malformed-usage",
+            "type": "message",
+            "status": "completed",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "answer"}],
+        })],
+    );
+    terminal["usage"] = json!({
+        "input_tokens": 5,
+        "output_tokens": 0,
+        "input_tokens_details": {"cached_tokens": "malformed"},
+        "cache_write_tokens": null,
+    });
+    let server = MockServer::start(vec![Reply::json(terminal)]).await;
+    let provider_id = "openai-usage";
+    let provider = provider(&server, provider_id, ResponsesDialect::Openai);
+    let scope = Scope::new_root(ConfigDocument::new());
+
+    let response = provider
+        .complete(&scope, &request(provider_id, vec![DialogMessage::user("hi", 1)], tools()))
+        .await
+        .expect("malformed optional usage fields do not fail completion");
+    assert_eq!(response.usage.input_tokens, 5);
+    assert_eq!(response.usage.output_tokens, 0);
+    assert_eq!(response.usage.measured.input_tokens, Some(5));
+    assert_eq!(response.usage.measured.output_tokens, Some(0));
+    assert_eq!(response.usage.measured.cache_read_input_tokens, None);
+    assert_eq!(response.usage.measured.cache_write_input_tokens, None);
 }
 
 #[tokio::test]
@@ -1351,6 +1408,18 @@ async fn deepseek_sse_preserves_plaintext_output_and_uses_its_terminal() {
         sequence_number += 1;
         frame(kind, value)
     };
+    let mut terminal = terminal_with_reasoning_summary(
+        "resp_deepseek_stream",
+        "deepseek-flash",
+        output.clone(),
+        "Top-level OpenAI summary must stay OpenAI-only.",
+    );
+    terminal["usage"] = json!({
+        "input_tokens": 3475,
+        "input_tokens_details": {"cached_tokens": 512},
+        "output_tokens": 54,
+        "cache_write_tokens": 99,
+    });
     let frames = vec![
         semantic_frame(
             "response.created",
@@ -1417,15 +1486,10 @@ async fn deepseek_sse_preserves_plaintext_output_and_uses_its_terminal() {
         ),
         semantic_frame(
             "response.completed",
-            json!({"response": terminal_with_reasoning_summary(
-                "resp_deepseek_stream",
-                "deepseek-flash",
-                output.clone(),
-                "Top-level OpenAI summary must stay OpenAI-only.",
-            )}),
+            json!({"response": terminal.clone()}),
         ),
     ];
-    let server = MockServer::start(vec![Reply::sse(frames)]).await;
+    let server = MockServer::start(vec![Reply::sse(frames), Reply::json(terminal)]).await;
     let provider_id = "deepseek-primary";
     let provider = provider(&server, provider_id, ResponsesDialect::Deepseek);
     let scope = Scope::new_root(ConfigDocument::new());
@@ -1455,6 +1519,12 @@ async fn deepseek_sse_preserves_plaintext_output_and_uses_its_terminal() {
     assert_eq!(response.message.extra[PROVIDER_CONTINUATION_KEY]["payload"], json!(output.clone()));
     assert_eq!(response.extra["thinking"], json!("Plan briefly."));
     assert_eq!(response.extra["id"], json!("resp_deepseek_stream"));
+    assert_eq!(response.usage.input_tokens, 3475);
+    assert_eq!(response.usage.output_tokens, 54);
+    assert_eq!(response.usage.measured.input_tokens, Some(3475));
+    assert_eq!(response.usage.measured.output_tokens, Some(54));
+    assert_eq!(response.usage.measured.cache_read_input_tokens, Some(512));
+    assert_eq!(response.usage.measured.cache_write_input_tokens, None);
 
     let body = server.requests()[0].json();
     assert_eq!(body["stream"], json!(true));
@@ -1466,6 +1536,16 @@ async fn deepseek_sse_preserves_plaintext_output_and_uses_its_terminal() {
     assert_eq!(body["reasoning"]["effort"], json!("max"));
     assert!(body["reasoning"].get("summary").is_none());
     assert_eq!(server.requests()[0].path, "/responses");
+    let complete = provider
+        .complete(&scope, &request)
+        .await
+        .expect("complete DeepSeek Responses request");
+    assert_eq!(complete.usage.input_tokens, 3475);
+    assert_eq!(complete.usage.output_tokens, 54);
+    assert_eq!(complete.usage.measured.input_tokens, Some(3475));
+    assert_eq!(complete.usage.measured.output_tokens, Some(54));
+    assert_eq!(complete.usage.measured.cache_read_input_tokens, Some(512));
+    assert_eq!(complete.usage.measured.cache_write_input_tokens, None);
 }
 
 #[tokio::test]

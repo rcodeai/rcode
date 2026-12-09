@@ -576,6 +576,14 @@ async fn confirmed_close_deletes_live_and_stored_only_history_without_touching_s
         let sibling_history = store.inner.session_messages(&focused.session_id);
         let registry = harness.root.require_service::<CommandRegistry>().unwrap();
         let mut closed = harness.subscribe(&topics::SESSION_CLOSED);
+        let mut status_updates = harness
+            .root
+            .event_bus()
+            .subscribe(
+                &topics::STATUS_BAR_UPDATED,
+                rcode_core::ScopeFilter::Exact(harness.root.id()),
+            )
+            .unwrap();
 
         let output = registry
             .execute(
@@ -589,6 +597,13 @@ async fn confirmed_close_deletes_live_and_stored_only_history_without_touching_s
         assert_eq!(output.extra["session_closed"], true);
         assert_eq!(output.extra["session_deleted"], true);
         assert_eq!(closed.recv().await.unwrap().payload.session_id, target.session_id);
+        let status_update = status_updates.recv().await.expect("live-close invalidation");
+        assert_eq!(status_update.scope_id, harness.root.id());
+        assert_eq!(status_update.payload.session_id, None);
+        assert_eq!(
+            status_update.payload.key.as_deref(),
+            Some("live_session_count")
+        );
         assert!(store.inner.session_messages(&target.session_id).is_empty());
         assert_eq!(store.inner.session_messages(&focused.session_id), sibling_history);
         assert!(!store.list_sessions().await.unwrap().iter().any(|meta| meta.session_id == target.session_id));
@@ -615,6 +630,11 @@ async fn confirmed_close_deletes_live_and_stored_only_history_without_touching_s
             _ = closed.recv() => panic!("stored-only deletion emitted session.closed"),
             _ = tokio::task::yield_now() => {}
         }
+        tokio::select! {
+            biased;
+            _ = status_updates.recv() => panic!("stored-only deletion emitted a status invalidation"),
+            _ = tokio::task::yield_now() => {}
+        }
         harness.stop().await;
     })
     .await;
@@ -635,6 +655,14 @@ async fn failed_delete_reports_partial_close_without_erasing_history() {
         let history = store.inner.session_messages(&target.session_id);
         let registry = harness.root.require_service::<CommandRegistry>().unwrap();
         let mut closed = harness.subscribe(&topics::SESSION_CLOSED);
+        let mut status_updates = harness
+            .root
+            .event_bus()
+            .subscribe(
+                &topics::STATUS_BAR_UPDATED,
+                rcode_core::ScopeFilter::Exact(harness.root.id()),
+            )
+            .unwrap();
         store.fail_delete.store(true, Ordering::SeqCst);
 
         let output = registry
@@ -648,6 +676,13 @@ async fn failed_delete_reports_partial_close_without_erasing_history() {
         assert!(output.content.contains("could not be deleted"));
         assert!(!output.content.contains("private-store-details"));
         assert_eq!(closed.recv().await.unwrap().payload.session_id, target.session_id);
+        let status_update = status_updates.recv().await.expect("live-close invalidation");
+        assert_eq!(status_update.scope_id, harness.root.id());
+        assert_eq!(status_update.payload.session_id, None);
+        assert_eq!(
+            status_update.payload.key.as_deref(),
+            Some("live_session_count")
+        );
         assert_eq!(harness.controller.list_active_sessions().await.unwrap(), vec![sibling.clone()]);
         assert_eq!(store.inner.session_messages(&target.session_id), history);
         assert!(store.list_sessions().await.unwrap().iter().any(|meta| meta.session_id == target.session_id));
@@ -665,6 +700,11 @@ async fn failed_delete_reports_partial_close_without_erasing_history() {
         tokio::select! {
             biased;
             _ = closed.recv() => panic!("failed stored-only deletion emitted session.closed"),
+            _ = tokio::task::yield_now() => {}
+        }
+        tokio::select! {
+            biased;
+            _ = status_updates.recv() => panic!("stored-only deletion emitted a status invalidation"),
             _ = tokio::task::yield_now() => {}
         }
         harness.stop().await;

@@ -11,9 +11,11 @@ use crate::{
     lock_or_recover, next_turn_id, AdmittedWork, DaemonInner, MonotonicClock, EXTENSION_NAME,
     SOURCE_FRONTEND,
 };
+use crate::status_api::{self, Bar};
+use crate::transport::ConnectionOrigin;
 use rcode_core::{
-    ConfigReloadedEvent, ConfigReloader, CoreError, CoreResult, DeliveryMode, EventBus, EventReceiver,
-    EventTopic, Scope, ScopeFilter, TOPIC_CONFIG_RELOADED,
+    ConfigReloadedEvent, ConfigReloader, CoreError, CoreResult, DeliveryMode, EventBus,
+    EventEnvelope, EventReceiver, EventTopic, Scope, ScopeFilter, ScopeId, TOPIC_CONFIG_RELOADED,
 };
 use rcode_protocol::{
     complete_input, topics, AgentMetrics, CommandContext, CommandRegistry, CommandSpec,
@@ -38,6 +40,7 @@ const JSONRPC_VERSION: &str = "2.0";
 const WRITE_QUEUE_CAPACITY: usize = 256;
 const SESSION_CONTROL_CAPACITY: usize = 16;
 const CREATE_WINDOW_CAPACITY: usize = 16;
+const STATUS_WATCH_CAPACITY: usize = 64;
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct SessionSubscriptionFence;
@@ -84,6 +87,7 @@ pub(crate) async fn serve_connection<R, W>(
     reader: R,
     writer: W,
     setup_work: AdmittedWork,
+    origin: ConnectionOrigin,
 ) -> CoreResult<()>
 where
     R: AsyncRead + Unpin + Send + 'static,
@@ -235,10 +239,11 @@ where
                                 continue;
                             }
                             let request_scope = scope.fork();
-                            if request.id.is_none() {
-                                // Notifications are completed before the next frame is read, so
-                                // their side effects (and over-budget drops) are deterministically
-                                // ordered with following requests (`DMN-ACC-05`).
+                            let offload_notification = request.id.is_none()
+                                && requires_async_local_status(&request.method);
+                            if request.id.is_none() && !offload_notification {
+                                // Existing notifications are completed before the next frame is
+                                // read, preserving their deterministic side-effect ordering.
                                 tokio::select! {
                                     biased;
                                     _ = scope.cancellation().cancelled() => break,
@@ -247,6 +252,7 @@ where
                                         Arc::clone(&state),
                                         request_scope,
                                         work,
+                                        origin,
                                     ) => {}
                                 }
                             } else {
@@ -264,8 +270,14 @@ where
                                     if let Some(gate) = handler_inner.handler_dispatch_gate() {
                                         gate.park().await;
                                     }
-                                    handle_request(request, handler_state, request_scope, work)
-                                        .await;
+                                    handle_request(
+                                        request,
+                                        handler_state,
+                                        request_scope,
+                                        work,
+                                        origin,
+                                    )
+                                    .await;
                                 });
                             }
                         }
@@ -298,6 +310,15 @@ where
         writer_task.abort();
     }
     Ok(())
+}
+fn requires_async_local_status(method: &str) -> bool {
+    matches!(
+        method,
+        "session.stored.list"
+            | "session.attach"
+            | "status.top.get"
+            | "status.bottom.get"
+    )
 }
 
 async fn write_loop<W>(mut writer: W, mut rx: mpsc::Receiver<Outbound>)
@@ -365,9 +386,23 @@ enum SessionControl {
         window_id: u64,
         ack: oneshot::Sender<()>,
     },
-    /// Drain queued lifecycle/status observer notifications through bounded forwarders, then
+    /// Drain queued lifecycle and status observer notifications through bounded forwarders, then
     /// acknowledge (`DMN-API-05` `DrainObservers`).
     DrainObservers { ack: oneshot::Sender<()> },
+    /// Install a live-incarnation status watch and enqueue its response on the forwarder FIFO.
+    WatchStatus {
+        bar: Bar,
+        session_id: SessionId,
+        request_id: Value,
+        ack: oneshot::Sender<Result<(), RpcError>>,
+    },
+    /// Remove one logical status watch and enqueue its response on the forwarder FIFO.
+    UnwatchStatus {
+        bar: Bar,
+        session_id: SessionId,
+        request_id: Value,
+        ack: oneshot::Sender<Result<(), RpcError>>,
+    },
 }
 
 /// One `SESSION_CREATED` envelope captured by an open creator window.
@@ -380,6 +415,28 @@ struct ObservedSessionCreated {
 struct CreateWindow {
     id: u64,
     observed: mpsc::Sender<ObservedSessionCreated>,
+}
+#[derive(Clone, Copy)]
+struct StatusWatch {
+    scope_id: ScopeId,
+    cutoff: u64,
+}
+
+type StatusWatchTable = HashMap<(Bar, SessionId), StatusWatch>;
+
+enum ForwardStatusEvent {
+    SessionCreated(EventEnvelope<SessionCreatedEvent>),
+    SessionClosed(EventEnvelope<SessionClosedEvent>),
+    TurnCompleted(EventEnvelope<TurnCompletedEvent>),
+    SessionMetadataUpdated(EventEnvelope<SessionMetadataUpdatedEvent>),
+    TurnStarted(EventEnvelope<TurnStartedEvent>),
+    StatusBarUpdated(EventEnvelope<StatusBarUpdatedEvent>),
+    ConfigReloaded(EventEnvelope<ConfigReloadedEvent>),
+}
+
+enum ForwardAction {
+    Control(SessionControl),
+    Status(ForwardStatusEvent),
 }
 
 /// Per-connection routing state: implicit session subscriptions and deferred turn responses.
@@ -545,6 +602,48 @@ impl ConnectionState {
         }
         let _ = ack_rx.await;
     }
+    async fn watch_status(
+        &self,
+        bar: Bar,
+        session_id: SessionId,
+        request_id: Value,
+    ) -> Result<(), RpcError> {
+        let (ack, ack_rx) = oneshot::channel();
+        self.session_control
+            .send(SessionControl::WatchStatus {
+                bar,
+                session_id,
+                request_id,
+                ack,
+            })
+            .await
+            .map_err(|_| RpcError::local_operation_failed())?;
+        ack_rx
+            .await
+            .map_err(|_| RpcError::local_operation_failed())?
+    }
+
+    async fn unwatch_status(
+        &self,
+        bar: Bar,
+        session_id: SessionId,
+        request_id: Value,
+    ) -> Result<(), RpcError> {
+        let (ack, ack_rx) = oneshot::channel();
+        self.session_control
+            .send(SessionControl::UnwatchStatus {
+                bar,
+                session_id,
+                request_id,
+                ack,
+            })
+            .await
+            .map_err(|_| RpcError::local_operation_failed())?;
+        ack_rx
+            .await
+            .map_err(|_| RpcError::local_operation_failed())?
+    }
+
 }
 
 /// All event streams a sealed connection must observe.
@@ -606,45 +705,24 @@ async fn forward_events(
 ) {
     let mut create_windows: Vec<CreateWindow> = Vec::new();
     let mut next_create_window_id = 1u64;
-    loop {
+    let mut status_watches = StatusWatchTable::new();
+    'forwarding: loop {
         // The control message is returned out of `select!` so observer receivers can be drained
         // after their branch futures are dropped (no replay, no borrow overlap).
-        let control = tokio::select! {
+        let action = tokio::select! {
             biased;
             _ = scope.cancellation().cancelled() => break,
             control = session_control_rx.recv() => match control {
-                Some(control) => Some(control),
+                Some(control) => Some(ForwardAction::Control(control)),
                 None => break,
             },
             event = subscriptions.session_created.recv() => {
                 let Some(event) = event else { break; };
-                capture_session_created(
-                    &mut create_windows,
-                    event.id,
-                    &event.payload.meta.session_id,
-                );
-                if !forward_session_created(&state, event.id, event.payload.as_ref()) {
-                    break;
-                }
-                if !forward_status_updated(
-                    &state,
-                    event.id,
-                    Some(&event.payload.meta.session_id),
-                    None,
-                ) {
-                    break;
-                }
-                None
+                Some(ForwardAction::Status(ForwardStatusEvent::SessionCreated(event)))
             },
             event = subscriptions.session_closed.recv() => {
                 let Some(event) = event else { break; };
-                if !forward_session_closed(&state, event.id, event.payload.as_ref()) {
-                    break;
-                }
-                if !forward_status_updated(&state, event.id, Some(&event.payload.session_id), None) {
-                    break;
-                }
-                None
+                Some(ForwardAction::Status(ForwardStatusEvent::SessionClosed(event)))
             },
             event = subscriptions.chunks.recv() => {
                 let Some(event) = event else { break; };
@@ -693,61 +771,160 @@ async fn forward_events(
             },
             event = subscriptions.turn_completed.recv() => {
                 let Some(event) = event else { break; };
-                let payload = event.payload.as_ref();
-                if !send_completion(&state, &scope, payload).await {
-                    break;
-                }
-                if !forward_status_updated(&state, event.id, Some(&payload.session_id), None) {
-                    break;
-                }
-                None
+                Some(ForwardAction::Status(ForwardStatusEvent::TurnCompleted(event)))
             },
             event = subscriptions.session_metadata_updated.recv() => {
                 let Some(event) = event else { break; };
-                if !forward_status_updated(
-                    &state,
-                    event.id,
-                    Some(&event.payload.meta.session_id),
-                    None,
-                ) {
-                    break;
-                }
-                None
+                Some(ForwardAction::Status(
+                    ForwardStatusEvent::SessionMetadataUpdated(event)
+                ))
             },
             event = subscriptions.turn_started.recv() => {
                 let Some(event) = event else { break; };
-                if !forward_status_updated(&state, event.id, Some(&event.payload.session_id), None) {
-                    break;
-                }
-                None
+                Some(ForwardAction::Status(ForwardStatusEvent::TurnStarted(event)))
             },
             event = subscriptions.status_bar_updated.recv() => {
                 let Some(event) = event else { break; };
-                if !forward_status_updated(
-                    &state,
-                    event.id,
-                    event.payload.session_id.as_ref(),
-                    event.payload.key.as_deref(),
-                ) {
-                    break;
-                }
-                None
+                Some(ForwardAction::Status(ForwardStatusEvent::StatusBarUpdated(event)))
             },
             event = subscriptions.config_reloaded.recv() => {
                 let Some(event) = event else { break; };
-                if !forward_status_updated(&state, event.id, None, None) {
-                    break;
-                }
-                None
+                Some(ForwardAction::Status(ForwardStatusEvent::ConfigReloaded(event)))
             }
         };
 
-        if let Some(control) = control {
-            match control {
+        let Some(action) = action else {
+            continue;
+        };
+        match action {
+            ForwardAction::Status(event) => {
+                let forwarded = match event {
+                    ForwardStatusEvent::SessionCreated(event) => {
+                        capture_session_created(
+                            &mut create_windows,
+                            event.id,
+                            &event.payload.meta.session_id,
+                        );
+                        forward_session_created(&state, event.id, event.payload.as_ref())
+                            && forward_status_event(
+                                &state,
+                                &scope,
+                                &mut status_watches,
+                                event.id,
+                                Some(&event.payload.meta.session_id),
+                                None,
+                                Some(event.scope_id),
+                                Some(event.scope_lineage.as_ref()),
+                                false,
+                            )
+                            .await
+                    }
+                    ForwardStatusEvent::SessionClosed(event) => {
+                        forward_session_closed(&state, event.id, event.payload.as_ref())
+                            && forward_status_event(
+                                &state,
+                                &scope,
+                                &mut status_watches,
+                                event.id,
+                                Some(&event.payload.session_id),
+                                None,
+                                Some(event.scope_id),
+                                Some(event.scope_lineage.as_ref()),
+                                true,
+                            )
+                            .await
+                    }
+                    ForwardStatusEvent::TurnCompleted(event) => {
+                        if !send_completion(&state, &scope, event.payload.as_ref()).await {
+                            false
+                        } else {
+                            forward_status_event(
+                                &state,
+                                &scope,
+                                &mut status_watches,
+                                event.id,
+                                Some(&event.payload.session_id),
+                                None,
+                                Some(event.scope_id),
+                                Some(event.scope_lineage.as_ref()),
+                                false,
+                            )
+                            .await
+                        }
+                    }
+                    ForwardStatusEvent::SessionMetadataUpdated(event) => {
+                        forward_status_event(
+                            &state,
+                            &scope,
+                            &mut status_watches,
+                            event.id,
+                            Some(&event.payload.meta.session_id),
+                            None,
+                            Some(event.scope_id),
+                            Some(event.scope_lineage.as_ref()),
+                            false,
+                        )
+                        .await
+                    }
+                    ForwardStatusEvent::TurnStarted(event) => {
+                        forward_status_event(
+                            &state,
+                            &scope,
+                            &mut status_watches,
+                            event.id,
+                            Some(&event.payload.session_id),
+                            None,
+                            Some(event.scope_id),
+                            Some(event.scope_lineage.as_ref()),
+                            false,
+                        )
+                        .await
+                    }
+                    ForwardStatusEvent::StatusBarUpdated(event) => {
+                        forward_status_event(
+                            &state,
+                            &scope,
+                            &mut status_watches,
+                            event.id,
+                            event.payload.session_id.as_ref(),
+                            event.payload.key.as_deref(),
+                            Some(event.scope_id),
+                            Some(event.scope_lineage.as_ref()),
+                            false,
+                        )
+                        .await
+                    }
+                    ForwardStatusEvent::ConfigReloaded(event) => {
+                        forward_status_event(
+                            &state,
+                            &scope,
+                            &mut status_watches,
+                            event.id,
+                            None,
+                            None,
+                            Some(event.scope_id),
+                            Some(event.scope_lineage.as_ref()),
+                            false,
+                        )
+                        .await
+                    }
+                };
+                if !forwarded {
+                    break 'forwarding;
+                }
+            }
+            ForwardAction::Control(control) => match control {
                 SessionControl::Subscribe { session_id, ack } => {
                     // Drain queued lifecycle/status observers, then publish a monotonic marker.
                     // Its ID excludes publications racing between the drain and map insertion.
-                    drain_session_events(&mut subscriptions, &state, &mut create_windows).await;
+                    drain_session_events(
+                        &mut subscriptions,
+                        &state,
+                        &mut create_windows,
+                        &scope,
+                        &mut status_watches,
+                    )
+                    .await;
                     let result = scope
                         .event_bus()
                         .publish(
@@ -764,7 +941,14 @@ async fn forward_events(
                 SessionControl::OpenCreateWindow { observed, ack } => {
                     // The window is enrolled only after the pre-window drain, so drained
                     // envelopes are never eligible for creator attribution.
-                    drain_session_events(&mut subscriptions, &state, &mut create_windows).await;
+                    drain_session_events(
+                        &mut subscriptions,
+                        &state,
+                        &mut create_windows,
+                        &scope,
+                        &mut status_watches,
+                    )
+                    .await;
                     let window_id = next_create_window_id;
                     next_create_window_id += 1;
                     create_windows.push(CreateWindow {
@@ -776,17 +960,81 @@ async fn forward_events(
                 SessionControl::CloseCreateWindow { window_id, ack } => {
                     // Flush events observed up to the close into every still-open window,
                     // including this one, then drop the window.
-                    drain_session_events(&mut subscriptions, &state, &mut create_windows).await;
+                    drain_session_events(
+                        &mut subscriptions,
+                        &state,
+                        &mut create_windows,
+                        &scope,
+                        &mut status_watches,
+                    )
+                    .await;
                     create_windows.retain(|window| window.id != window_id);
                     let _ = ack.send(());
                 }
                 SessionControl::DrainObservers { ack } => {
                     // Spec: DMN-API-05 DrainObservers. Drain queued lifecycle and status observer
                     // envelopes through bounded forwarders; never fabricate, replay, or close.
-                    drain_session_events(&mut subscriptions, &state, &mut create_windows).await;
+                    drain_session_events(
+                        &mut subscriptions,
+                        &state,
+                        &mut create_windows,
+                        &scope,
+                        &mut status_watches,
+                    )
+                    .await;
                     let _ = ack.send(());
                 }
-            }
+                SessionControl::WatchStatus {
+                    bar,
+                    session_id,
+                    request_id,
+                    ack,
+                } => {
+                    match install_status_watch(&scope, &mut status_watches, bar, &session_id)
+                        .await
+                    {
+                        Ok(()) => {
+                            let sent = send_result_frame(
+                                &state.tx,
+                                request_id,
+                                json!({"watching": true}),
+                                &scope,
+                            )
+                            .await;
+                            if sent {
+                                let _ = ack.send(Ok(()));
+                            } else {
+                                let _ = ack.send(Err(RpcError::local_operation_failed()));
+                                break 'forwarding;
+                            }
+                        }
+                        Err(error) => {
+                            let _ = ack.send(Err(error));
+                        }
+                    }
+                }
+                SessionControl::UnwatchStatus {
+                    bar,
+                    session_id,
+                    request_id,
+                    ack,
+                } => {
+                    status_watches.remove(&(bar, session_id));
+                    let sent = send_result_frame(
+                        &state.tx,
+                        request_id,
+                        json!({"watching": false}),
+                        &scope,
+                    )
+                    .await;
+                    if sent {
+                        let _ = ack.send(Ok(()));
+                    } else {
+                        let _ = ack.send(Err(RpcError::local_operation_failed()));
+                        break 'forwarding;
+                    }
+                }
+            },
         }
     }
     fail_pending(&state);
@@ -852,6 +1100,8 @@ async fn drain_session_events(
     subscriptions: &mut ConnectionSubscriptions,
     state: &ConnectionState,
     create_windows: &mut Vec<CreateWindow>,
+    scope: &Scope,
+    status_watches: &mut StatusWatchTable,
 ) {
     while let Ok(Some(event)) =
         timeout(Duration::ZERO, subscriptions.session_created.recv()).await
@@ -860,12 +1110,19 @@ async fn drain_session_events(
         if !forward_session_created(state, event.id, event.payload.as_ref()) {
             return;
         }
-        if !forward_status_updated(
+        if !forward_status_event(
             state,
+            scope,
+            status_watches,
             event.id,
             Some(&event.payload.meta.session_id),
             None,
-        ) {
+            Some(event.scope_id),
+            Some(event.scope_lineage.as_ref()),
+            false,
+        )
+        .await
+        {
             return;
         }
     }
@@ -875,52 +1132,104 @@ async fn drain_session_events(
         if !forward_session_closed(state, event.id, event.payload.as_ref()) {
             return;
         }
-        if !forward_status_updated(state, event.id, Some(&event.payload.session_id), None) {
+        if !forward_status_event(
+            state,
+            scope,
+            status_watches,
+            event.id,
+            Some(&event.payload.session_id),
+            None,
+            Some(event.scope_id),
+            Some(event.scope_lineage.as_ref()),
+            true,
+        )
+        .await
+        {
             return;
         }
     }
-    drain_status_events(subscriptions, state).await;
+    drain_status_events(subscriptions, state, scope, status_watches).await;
 }
 
 async fn drain_status_events(
     subscriptions: &mut ConnectionSubscriptions,
     state: &ConnectionState,
+    scope: &Scope,
+    status_watches: &mut StatusWatchTable,
 ) {
     while let Ok(Some(event)) =
         timeout(Duration::ZERO, subscriptions.session_metadata_updated.recv()).await
     {
-        if !forward_status_updated(
+        if !forward_status_event(
             state,
+            scope,
+            status_watches,
             event.id,
             Some(&event.payload.meta.session_id),
             None,
-        ) {
+            Some(event.scope_id),
+            Some(event.scope_lineage.as_ref()),
+            false,
+        )
+        .await
+        {
             return;
         }
     }
     while let Ok(Some(event)) =
         timeout(Duration::ZERO, subscriptions.turn_started.recv()).await
     {
-        if !forward_status_updated(state, event.id, Some(&event.payload.session_id), None) {
+        if !forward_status_event(
+            state,
+            scope,
+            status_watches,
+            event.id,
+            Some(&event.payload.session_id),
+            None,
+            Some(event.scope_id),
+            Some(event.scope_lineage.as_ref()),
+            false,
+        )
+        .await
+        {
             return;
         }
     }
     while let Ok(Some(event)) =
         timeout(Duration::ZERO, subscriptions.status_bar_updated.recv()).await
     {
-        if !forward_status_updated(
+        if !forward_status_event(
             state,
+            scope,
+            status_watches,
             event.id,
             event.payload.session_id.as_ref(),
             event.payload.key.as_deref(),
-        ) {
+            Some(event.scope_id),
+            Some(event.scope_lineage.as_ref()),
+            false,
+        )
+        .await
+        {
             return;
         }
     }
     while let Ok(Some(event)) =
         timeout(Duration::ZERO, subscriptions.config_reloaded.recv()).await
     {
-        if !forward_status_updated(state, event.id, None, None) {
+        if !forward_status_event(
+            state,
+            scope,
+            status_watches,
+            event.id,
+            None,
+            None,
+            Some(event.scope_id),
+            Some(event.scope_lineage.as_ref()),
+            false,
+        )
+        .await
+        {
             return;
         }
     }
@@ -989,6 +1298,384 @@ fn try_send_status_notification(
         }
     }
 }
+async fn install_status_watch(
+    scope: &Scope,
+    watches: &mut StatusWatchTable,
+    bar: Bar,
+    session_id: &SessionId,
+) -> Result<(), RpcError> {
+    let current_scope_id = status_api::live_scope(scope, session_id)
+        .await
+        .map_err(|_| RpcError::local_operation_failed())?
+        .ok_or_else(RpcError::local_operation_failed)?;
+    let key = (bar, session_id.clone());
+    if watches
+        .get(&key)
+        .is_some_and(|watch| watch.scope_id == current_scope_id)
+    {
+        return Ok(());
+    }
+
+    if !watches.contains_key(&key) && watches.len() >= STATUS_WATCH_CAPACITY {
+        let candidates: Vec<((Bar, SessionId), ScopeId)> = watches
+            .iter()
+            .map(|(key, watch)| (key.clone(), watch.scope_id))
+            .collect();
+        for (stale_key, expected_scope_id) in candidates {
+            match status_api::live_scope(scope, &stale_key.1).await {
+                Ok(Some(live_scope_id)) if live_scope_id == expected_scope_id => {}
+                Ok(_) => {
+                    watches.remove(&stale_key);
+                }
+                Err(_) => {}
+            }
+        }
+        if watches.len() >= STATUS_WATCH_CAPACITY {
+            return Err(RpcError::watch_capacity_reached());
+        }
+    }
+
+    let cutoff = scope
+        .event_bus()
+        .publish(
+            &SESSION_SUBSCRIPTION_FENCE,
+            scope,
+            SOURCE_FRONTEND,
+            None,
+            SessionSubscriptionFence,
+        )
+        .await
+        .map_err(|_| RpcError::local_operation_failed())?;
+    let rechecked_scope_id = status_api::live_scope(scope, session_id)
+        .await
+        .map_err(|_| RpcError::local_operation_failed())?;
+    if rechecked_scope_id != Some(current_scope_id) {
+        return Err(RpcError::local_operation_failed());
+    }
+    watches.insert(
+        key,
+        StatusWatch {
+            scope_id: current_scope_id,
+            cutoff,
+        },
+    );
+    Ok(())
+}
+
+fn event_identifies_scope(
+    expected_scope_id: ScopeId,
+    event_scope_id: Option<ScopeId>,
+    scope_lineage: Option<&[ScopeId]>,
+) -> bool {
+    event_scope_id == Some(expected_scope_id)
+        || scope_lineage.is_some_and(|lineage| lineage.contains(&expected_scope_id))
+}
+
+async fn forward_status_event(
+    state: &ConnectionState,
+    scope: &Scope,
+    watches: &mut StatusWatchTable,
+    event_id: u64,
+    session_id: Option<&SessionId>,
+    key: Option<&str>,
+    event_scope_id: Option<ScopeId>,
+    scope_lineage: Option<&[ScopeId]>,
+    closes_session: bool,
+) -> bool {
+    if !forward_status_updated(state, event_id, session_id, key) {
+        return false;
+    }
+    if let Some(session_id) = session_id {
+        if !forward_scoped_bar_hints(
+            state,
+            scope,
+            watches,
+            event_id,
+            session_id,
+            event_scope_id,
+            scope_lineage,
+            closes_session,
+        )
+        .await
+        {
+            return false;
+        }
+        if (closes_session || key == Some("session_state"))
+            && !forward_background_busy_refreshes(
+                state,
+                scope,
+                watches,
+                event_id,
+                session_id,
+                event_scope_id,
+                scope_lineage,
+                closes_session,
+            )
+            .await
+        {
+            return false;
+        }
+    } else if key != Some("live_session_count")
+        && !forward_global_bar_hints(state, scope, watches, event_id).await
+    {
+        return false;
+    }
+    true
+}
+
+async fn forward_scoped_bar_hints(
+    state: &ConnectionState,
+    scope: &Scope,
+    watches: &mut StatusWatchTable,
+    event_id: u64,
+    session_id: &SessionId,
+    event_scope_id: Option<ScopeId>,
+    scope_lineage: Option<&[ScopeId]>,
+    closes_session: bool,
+) -> bool {
+    let candidates: Vec<(Bar, ScopeId)> = watches
+        .iter()
+        .filter_map(|((bar, watched_session_id), watch)| {
+            (watched_session_id == session_id
+                && event_id > watch.cutoff
+                && event_identifies_scope(watch.scope_id, event_scope_id, scope_lineage))
+            .then_some((*bar, watch.scope_id))
+        })
+        .collect();
+    if candidates.is_empty() {
+        return true;
+    }
+
+    if closes_session {
+        let current_scope = status_api::live_scope(scope, session_id).await;
+        for (bar, scope_id) in candidates {
+            let watch_key = (bar, session_id.clone());
+            if !watches
+                .get(&watch_key)
+                .is_some_and(|watch| watch.scope_id == scope_id)
+            {
+                continue;
+            }
+            let target_is_current = match &current_scope {
+                Ok(Some(current_scope_id)) => *current_scope_id == scope_id,
+                Ok(None) => true,
+                Err(_) => false,
+            };
+            if target_is_current
+                && !try_send_bar_status_notification(&state.tx, bar, Some(session_id))
+            {
+                return false;
+            }
+            watches.remove(&watch_key);
+        }
+        return true;
+    }
+
+    let current_scope_id = match status_api::live_scope(scope, session_id).await {
+        Ok(Some(current_scope_id)) => current_scope_id,
+        Ok(None) => {
+            for (bar, scope_id) in candidates {
+                let watch_key = (bar, session_id.clone());
+                if watches
+                    .get(&watch_key)
+                    .is_some_and(|watch| watch.scope_id == scope_id)
+                {
+                    watches.remove(&watch_key);
+                }
+            }
+            return true;
+        }
+        Err(_) => return true,
+    };
+    for (bar, expected_scope_id) in candidates {
+        let watch_key = (bar, session_id.clone());
+        if current_scope_id == expected_scope_id {
+            if !try_send_bar_status_notification(&state.tx, bar, Some(session_id)) {
+                return false;
+            }
+        } else if watches
+            .get(&watch_key)
+            .is_some_and(|watch| watch.scope_id == expected_scope_id)
+        {
+            watches.remove(&watch_key);
+        }
+    }
+    true
+}
+
+async fn forward_global_bar_hints(
+    state: &ConnectionState,
+    scope: &Scope,
+    watches: &mut StatusWatchTable,
+    event_id: u64,
+) -> bool {
+    for bar in [Bar::Top, Bar::Bottom] {
+        let candidates: Vec<(SessionId, StatusWatch)> = watches
+            .iter()
+            .filter_map(|((watch_bar, session_id), watch)| {
+                (*watch_bar == bar).then_some((session_id.clone(), *watch))
+            })
+            .collect();
+        if candidates.is_empty() {
+            continue;
+        }
+
+        let mut active = false;
+        let mut after_every_cutoff = true;
+        let mut uncertain = false;
+        let mut stale = Vec::new();
+        for (session_id, watch) in candidates {
+            match status_api::live_scope(scope, &session_id).await {
+                Ok(Some(current_scope_id)) if current_scope_id == watch.scope_id => {
+                    active = true;
+                    after_every_cutoff &= event_id > watch.cutoff;
+                }
+                Ok(_) => stale.push(session_id),
+                Err(_) => uncertain = true,
+            }
+        }
+        for session_id in stale {
+            watches.remove(&(bar, session_id));
+        }
+        if active && after_every_cutoff && !uncertain {
+            if !try_send_bar_status_notification(&state.tx, bar, None) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+async fn forward_background_busy_refreshes(
+    state: &ConnectionState,
+    scope: &Scope,
+    watches: &mut StatusWatchTable,
+    event_id: u64,
+    source_session_id: &SessionId,
+    event_scope_id: Option<ScopeId>,
+    scope_lineage: Option<&[ScopeId]>,
+    closes_source: bool,
+) -> bool {
+    let subscribed_targets: Vec<SessionId> = {
+        let sessions = lock_or_recover(&state.sessions);
+        sessions
+            .iter()
+            .filter_map(|(session_id, cutoff)| {
+                (session_id != source_session_id && event_id > *cutoff)
+                    .then(|| session_id.clone())
+            })
+            .collect()
+    };
+    let watched_candidates: Vec<(Bar, SessionId, StatusWatch)> = watches
+        .iter()
+        .filter_map(|((bar, session_id), watch)| {
+            (session_id != source_session_id && event_id > watch.cutoff)
+                .then(|| (*bar, session_id.clone(), *watch))
+        })
+        .collect();
+    if subscribed_targets.is_empty() && watched_candidates.is_empty() {
+        return true;
+    }
+
+    let (top_demand, bottom_demand) = if watched_candidates.is_empty() {
+        (false, false)
+    } else {
+        (
+            status_api::mentions_background_busy(scope, Bar::Top),
+            status_api::mentions_background_busy(scope, Bar::Bottom),
+        )
+    };
+    let watched_targets: Vec<(Bar, SessionId, StatusWatch)> = watched_candidates
+        .into_iter()
+        .filter(|(bar, _, _)| match bar {
+            Bar::Top => top_demand,
+            Bar::Bottom => bottom_demand,
+        })
+        .collect();
+    if subscribed_targets.is_empty() && watched_targets.is_empty() {
+        return true;
+    }
+
+    if !closes_source {
+        let source_is_current = match status_api::live_scope(scope, source_session_id).await {
+            Ok(Some(source_scope_id)) => {
+                event_identifies_scope(source_scope_id, event_scope_id, scope_lineage)
+            }
+            _ => false,
+        };
+        if !source_is_current {
+            return true;
+        }
+    }
+
+    for session_id in subscribed_targets {
+        if !forward_status_updated(state, event_id, Some(&session_id), None) {
+            return false;
+        }
+    }
+
+    if closes_source && !watched_targets.is_empty() {
+        let source_allows_hints = match status_api::live_scope(scope, source_session_id).await {
+            Ok(None) => true,
+            Ok(Some(current_scope_id)) => {
+                event_identifies_scope(current_scope_id, event_scope_id, scope_lineage)
+            }
+            Err(_) => false,
+        };
+        if !source_allows_hints {
+            return true;
+        }
+    }
+
+    for (bar, session_id, watch) in watched_targets {
+        match status_api::live_scope(scope, &session_id).await {
+            Ok(Some(current_scope_id)) if current_scope_id == watch.scope_id => {
+                if !try_send_bar_status_notification(&state.tx, bar, Some(&session_id)) {
+                    return false;
+                }
+            }
+            Ok(_) => {
+                let watch_key = (bar, session_id);
+                if watches
+                    .get(&watch_key)
+                    .is_some_and(|current| current.scope_id == watch.scope_id)
+                {
+                    watches.remove(&watch_key);
+                }
+            }
+            Err(_) => {}
+        }
+    }
+    true
+}
+
+fn try_send_bar_status_notification(
+    tx: &mpsc::Sender<Outbound>,
+    bar: Bar,
+    session_id: Option<&SessionId>,
+) -> bool {
+    let params = StatusNotificationParams {
+        session_id,
+        key: None,
+    };
+    let frame = NotificationFrame {
+        jsonrpc: JSONRPC_VERSION,
+        method: bar.updated_method(),
+        params: &params,
+    };
+    match serde_json::to_vec(&frame) {
+        Ok(bytes) => match tx.try_send(Outbound::Frame(bytes)) {
+            Ok(()) => true,
+            Err(TrySendError::Full(_)) => true,
+            Err(TrySendError::Closed(_)) => false,
+        },
+        Err(error) => {
+            tracing::error!(%error, "failed to serialize daemon status hint");
+            true
+        }
+    }
+}
+
 
 async fn forward_tool_event<P>(
     state: &ConnectionState,
@@ -1108,9 +1795,10 @@ async fn handle_request(
     state: Arc<ConnectionState>,
     scope: Scope,
     work: AdmittedWork,
+    origin: ConnectionOrigin,
 ) {
     let RpcRequest { id, method, params } = request;
-    let outcome = dispatch(&method, id.as_ref(), params, &state, &scope, &work).await;
+    let outcome = dispatch(&method, id.as_ref(), params, &state, &scope, &work, origin).await;
     match id {
         Some(id) => match outcome {
             Ok(Dispatch::Value(value)) => {
@@ -1168,12 +1856,68 @@ async fn dispatch(
     state: &ConnectionState,
     scope: &Scope,
     work: &AdmittedWork,
+    origin: ConnectionOrigin,
 ) -> Result<Dispatch, RpcError> {
+    if requires_local_status_origin(method) && !origin.allows_local_status() {
+        return Err(RpcError::local_transport_required());
+    }
     match method {
         "health" => health(scope).map(Dispatch::Value),
         "status.get" => status_get(scope, params).map(Dispatch::Value),
         "session.create" => session_create(state, scope, params).await,
         "session.list" => session_list(scope).await.map(Dispatch::Value),
+        "session.stored.list" => {
+            let _: EmptyLocalParams = parse_local_params(params)?;
+            status_api::list_stored(scope)
+                .await
+                .map(Dispatch::Value)
+                .map_err(|_| RpcError::local_operation_failed())
+        }
+        "session.attach" => {
+            let SessionLocalParams { session_id } = parse_local_params(params)?;
+            status_api::attach(scope, &session_id)
+                .await
+                .map(Dispatch::Value)
+                .map_err(|_| RpcError::local_operation_failed())
+        }
+        "status.top.get" | "status.bottom.get" => {
+            let SessionLocalParams { session_id } = parse_local_params(params)?;
+            let bar = if method == "status.top.get" {
+                Bar::Top
+            } else {
+                Bar::Bottom
+            };
+            status_api::read(scope, bar, &session_id)
+                .await
+                .map(Dispatch::Value)
+                .map_err(|_| RpcError::local_operation_failed())
+        }
+        "status.top.watch" | "status.bottom.watch" => {
+            let Some(request_id) = id.cloned() else {
+                return Ok(Dispatch::Value(Value::Null));
+            };
+            let SessionLocalParams { session_id } = parse_local_params(params)?;
+            let bar = if method == "status.top.watch" {
+                Bar::Top
+            } else {
+                Bar::Bottom
+            };
+            state.watch_status(bar, session_id, request_id).await?;
+            Ok(Dispatch::Deferred)
+        }
+        "status.top.unwatch" | "status.bottom.unwatch" => {
+            let Some(request_id) = id.cloned() else {
+                return Ok(Dispatch::Value(Value::Null));
+            };
+            let SessionLocalParams { session_id } = parse_local_params(params)?;
+            let bar = if method == "status.top.unwatch" {
+                Bar::Top
+            } else {
+                Bar::Bottom
+            };
+            state.unwatch_status(bar, session_id, request_id).await?;
+            Ok(Dispatch::Deferred)
+        }
         // Spec: DMN-ACC-13.
         "session.update_model" => session_update_model(scope, params).await.map(Dispatch::Value),
         "session.close" => session_close(scope, params).await.map(Dispatch::Value),
@@ -1570,6 +2314,33 @@ fn session_controller(scope: &Scope) -> Result<Arc<dyn SessionController>, RpcEr
         .ok_or_else(|| RpcError::service_missing("SessionController"))
 }
 
+fn requires_local_status_origin(method: &str) -> bool {
+    matches!(
+        method,
+        "session.stored.list"
+            | "session.attach"
+            | "status.top.get"
+            | "status.top.watch"
+            | "status.top.unwatch"
+            | "status.bottom.get"
+            | "status.bottom.watch"
+            | "status.bottom.unwatch"
+    )
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EmptyLocalParams {}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SessionLocalParams {
+    session_id: SessionId,
+}
+
+fn parse_local_params<T: DeserializeOwned>(params: Value) -> Result<T, RpcError> {
+    serde_json::from_value(params).map_err(|_| RpcError::fixed_invalid_params())
+}
 fn parse_params<T: DeserializeOwned>(params: Value) -> Result<T, RpcError> {
     serde_json::from_value(params).map_err(|error| RpcError::invalid_params(error.to_string()))
 }
@@ -1783,6 +2554,22 @@ impl RpcError {
     fn invalid_params(detail: impl Into<String>) -> Self {
         Self::new(INVALID_PARAMS, detail)
     }
+    fn fixed_invalid_params() -> Self {
+        Self::new(INVALID_PARAMS, "invalid params")
+    }
+
+    fn local_transport_required() -> Self {
+        Self::new(SERVER_ERROR, "official local transport required")
+    }
+
+    fn local_operation_failed() -> Self {
+        Self::new(SERVER_ERROR, "local daemon operation failed")
+    }
+
+    fn watch_capacity_reached() -> Self {
+        Self::new(SERVER_ERROR, "status watch capacity reached")
+    }
+
 
     fn service_missing(service: &str) -> Self {
         Self::new(

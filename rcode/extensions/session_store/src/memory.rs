@@ -17,7 +17,10 @@ use crate::id;
 use crate::locks::KeyedLocks;
 use crate::runtime::StoreRuntime;
 use rcode_core::CoreResult;
-use rcode_protocol::{AgentId, DialogMessage, SessionId, SessionLease, SessionMeta};
+use rcode_protocol::{
+    child_history_prefix, AgentId, ChildConversation, DialogMessage, SessionId, SessionLease,
+    SessionMeta, TurnMetricsRecord, TurnMetricsSummary, TurnMetricsTotals,
+};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{OwnedMutexGuard, RwLock};
@@ -31,13 +34,16 @@ pub(crate) struct MemorySessionStore {
 
 /// Complete checkpointed state of one in-memory session (`STR-API-06`).
 ///
-/// The metadata is the authoritative leased record and every context is an exact ordered
-/// history; the checkpoint participant owns no other memory-backed session state.
+/// The metadata is authoritative, agent histories preserve their exact order, and turn metrics
+/// and child registrations are independent session-owned state.
 // Spec: STR-API-06
 pub(crate) struct MemorySessionState {
     pub(crate) meta: SessionMeta,
     /// Sorted ascending by `AgentId` and unique.
     pub(crate) agents: Vec<MemoryAgentState>,
+    pub(crate) turn_metrics: Vec<TurnMetricsRecord>,
+    /// Sorted ascending by child `AgentId` and unique.
+    pub(crate) child_conversations: Vec<ChildConversation>,
 }
 
 /// One agent context inside a [`MemorySessionState`] (`STR-API-06`).
@@ -50,11 +56,18 @@ pub(crate) struct MemoryAgentState {
 struct MemorySession {
     meta: Mutex<SessionMeta>,
     contexts: Mutex<HashMap<AgentId, Arc<Mutex<Vec<DialogMessage>>>>>,
+    turn_metrics: Mutex<Vec<TurnMetricsRecord>>,
+    child_conversations: Mutex<HashMap<AgentId, ChildConversation>>,
 }
 
 impl MemorySession {
     fn new(meta: SessionMeta) -> Self {
-        Self { meta: Mutex::new(meta), contexts: Mutex::new(HashMap::new()) }
+        Self {
+            meta: Mutex::new(meta),
+            contexts: Mutex::new(HashMap::new()),
+            turn_metrics: Mutex::new(Vec::new()),
+            child_conversations: Mutex::new(HashMap::new()),
+        }
     }
 
     fn from_state(state: MemorySessionState) -> Self {
@@ -62,14 +75,24 @@ impl MemorySession {
         for agent in state.agents {
             contexts.insert(agent.agent_id, Arc::new(Mutex::new(agent.messages)));
         }
-        Self { meta: Mutex::new(state.meta), contexts: Mutex::new(contexts) }
+        let child_conversations = state
+            .child_conversations
+            .into_iter()
+            .map(|conversation| (conversation.child_agent_id.clone(), conversation))
+            .collect();
+        Self {
+            meta: Mutex::new(state.meta),
+            contexts: Mutex::new(contexts),
+            turn_metrics: Mutex::new(state.turn_metrics),
+            child_conversations: Mutex::new(child_conversations),
+        }
     }
 
     fn meta(&self) -> SessionMeta {
         crate::locks::lock_or_recover(&self.meta).clone()
     }
 
-    /// Captures the complete leased session state with deterministic agent ordering
+    /// Captures the complete leased session state with deterministic ordering
     /// (`STR-API-06`). Callers must hold the session lease.
     fn state(&self) -> MemorySessionState {
         let mut agents = crate::locks::lock_or_recover(&self.contexts)
@@ -80,7 +103,19 @@ impl MemorySession {
             })
             .collect::<Vec<_>>();
         agents.sort_by(|left, right| left.agent_id.0.cmp(&right.agent_id.0));
-        MemorySessionState { meta: self.meta(), agents }
+        let mut child_conversations = crate::locks::lock_or_recover(&self.child_conversations)
+            .values()
+            .cloned()
+            .collect::<Vec<_>>();
+        child_conversations.sort_by(|left, right| {
+            left.child_agent_id.0.cmp(&right.child_agent_id.0)
+        });
+        MemorySessionState {
+            meta: self.meta(),
+            agents,
+            turn_metrics: crate::locks::lock_or_recover(&self.turn_metrics).clone(),
+            child_conversations,
+        }
     }
 
     /// Returns the context for `agent_id`, creating an empty one on first use.
@@ -342,6 +377,91 @@ impl SessionLease for MemorySessionLease {
         Ok(())
     }
 
+
+    async fn fork_child_messages(
+        &self,
+        source_agent: &AgentId,
+        target_agent: &AgentId,
+        active_call_ids: Option<Arc<[String]>>,
+    ) -> CoreResult<()> {
+        let _state = self.open().await?;
+        id::validate_agent_id(source_agent)?;
+        id::validate_agent_id(target_agent)?;
+        let session = self.store.session(&self.session_id)?;
+        if source_agent == target_agent {
+            return Err(crate::common::data_error(
+                "child fork source and target must differ",
+            ));
+        }
+        fork_child_contexts(
+            &session,
+            source_agent,
+            target_agent,
+            active_call_ids.as_deref(),
+        )
+    }
+
+
+    async fn record_turn_metrics(&self, record: &TurnMetricsRecord) -> CoreResult<bool> {
+        let _state = self.open().await?;
+        id::validate_agent_id(&record.agent_id)?;
+        let session = self.store.session(&self.session_id)?;
+        let mut records = crate::locks::lock_or_recover(&session.turn_metrics);
+        if records.iter().any(|existing| existing.record_id == record.record_id) {
+            return Ok(true);
+        }
+        records.push(record.clone());
+        Ok(true)
+    }
+
+    async fn summarize_turn_metrics(&self) -> CoreResult<Option<TurnMetricsSummary>> {
+        let _state = self.open().await?;
+        let session = self.store.session(&self.session_id)?;
+        let records = crate::locks::lock_or_recover(&session.turn_metrics);
+        let mut summary = TurnMetricsSummary {
+            subagent_totals: Some(TurnMetricsTotals::default()),
+            ..TurnMetricsSummary::default()
+        };
+        for record in records.iter() {
+            summary.push(record);
+        }
+        Ok(Some(summary))
+    }
+
+    async fn register_child_conversation(
+        &self,
+        conversation: &ChildConversation,
+    ) -> CoreResult<bool> {
+        let _state = self.open().await?;
+        id::validate_agent_id(&conversation.child_agent_id)?;
+        id::validate_agent_id(&conversation.parent_agent_id)?;
+        let session = self.store.session(&self.session_id)?;
+        let mut conversations = crate::locks::lock_or_recover(&session.child_conversations);
+        match conversations.get(&conversation.child_agent_id) {
+            Some(existing) if existing == conversation => Ok(true),
+            Some(_) => Err(crate::common::data_error(format!(
+                "conflicting child conversation registration for '{}'",
+                conversation.child_agent_id.0
+            ))),
+            None => {
+                conversations.insert(conversation.child_agent_id.clone(), conversation.clone());
+                Ok(true)
+            }
+        }
+    }
+
+    async fn load_child_conversation(
+        &self,
+        child_agent_id: &AgentId,
+    ) -> CoreResult<Option<ChildConversation>> {
+        let _state = self.open().await?;
+        id::validate_agent_id(child_agent_id)?;
+        let session = self.store.session(&self.session_id)?;
+        let conversation = crate::locks::lock_or_recover(&session.child_conversations)
+            .get(child_agent_id)
+            .cloned();
+        Ok(conversation)
+    }
     async fn release(&self) -> CoreResult<()> {
         let mut state = self.state.write().await;
         if state.released {
@@ -352,5 +472,153 @@ impl SessionLease for MemorySessionLease {
             Some(hold) => hold.release(),
             None => Ok(()),
         }
+    }
+}
+
+fn fork_child_contexts(
+    session: &MemorySession,
+    source_agent: &AgentId,
+    target_agent: &AgentId,
+    active_call_ids: Option<&[String]>,
+) -> CoreResult<()> {
+    let mut contexts = crate::locks::lock_or_recover(&session.contexts);
+    let source = contexts.get(source_agent).cloned();
+    let target = contexts.get(target_agent).cloned();
+    match (source, target) {
+        (Some(source), Some(target)) => {
+            drop(contexts);
+            fork_child_context_pair_with_lock_seam(
+                source_agent,
+                &source,
+                target_agent,
+                &target,
+                active_call_ids,
+                || {},
+                || {},
+            )
+        }
+        (Some(source), None) => {
+            let source_messages = crate::locks::lock_or_recover(&source);
+            let prefix = child_history_prefix(&source_messages, active_call_ids)
+                .map_err(crate::common::data_error)?;
+            contexts.insert(
+                target_agent.clone(),
+                Arc::new(Mutex::new(prefix.to_vec())),
+            );
+            Ok(())
+        }
+        (None, Some(target)) => {
+            let mut target_messages = crate::locks::lock_or_recover(&target);
+            let prefix =
+                child_history_prefix(&[], active_call_ids).map_err(crate::common::data_error)?;
+            *target_messages = prefix.to_vec();
+            Ok(())
+        }
+        (None, None) => {
+            let prefix =
+                child_history_prefix(&[], active_call_ids).map_err(crate::common::data_error)?;
+            contexts.insert(
+                target_agent.clone(),
+                Arc::new(Mutex::new(prefix.to_vec())),
+            );
+            Ok(())
+        }
+    }
+}
+
+fn fork_child_context_pair_with_lock_seam<F, G>(
+    source_agent: &AgentId,
+    source: &Arc<Mutex<Vec<DialogMessage>>>,
+    target_agent: &AgentId,
+    target: &Arc<Mutex<Vec<DialogMessage>>>,
+    active_call_ids: Option<&[String]>,
+    after_first_lock: F,
+    after_both_locks: G,
+) -> CoreResult<()>
+where
+    F: FnOnce(),
+    G: FnOnce(),
+{
+    let (source_messages, mut target_messages) =
+        if source_agent.0.as_str() < target_agent.0.as_str() {
+            let source_messages = crate::locks::lock_or_recover(source);
+            after_first_lock();
+            let target_messages = crate::locks::lock_or_recover(target);
+            (source_messages, target_messages)
+        } else {
+            let target_messages = crate::locks::lock_or_recover(target);
+            after_first_lock();
+            let source_messages = crate::locks::lock_or_recover(source);
+            (source_messages, target_messages)
+        };
+    after_both_locks();
+    let prefix = child_history_prefix(&source_messages, active_call_ids)
+        .map_err(crate::common::data_error)?;
+    *target_messages = prefix.to_vec();
+    Ok(())
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::sync::TryLockError;
+
+    /// The controlled seam forces a source append before snapshot acquisition and proves the
+    /// source remains locked through child-history validation and target installation.
+    #[test]
+    fn child_fork_keeps_source_locked_until_target_installation() {
+        let source_agent = AgentId::new("z-source");
+        let target_agent = AgentId::new("a-target");
+        let initial_message = DialogMessage::user("before fork", 1);
+        let appended_message = DialogMessage::user("raced append", 2);
+        let expected = vec![initial_message.clone(), appended_message.clone()];
+        let source = Arc::new(Mutex::new(vec![initial_message]));
+        let target = Arc::new(Mutex::new(Vec::new()));
+
+        let (first_locked_tx, first_locked_rx) = mpsc::channel();
+        let (continue_tx, continue_rx) = mpsc::channel();
+        let (both_locked_tx, both_locked_rx) = mpsc::channel();
+        let (finish_tx, finish_rx) = mpsc::channel();
+        let worker_source = Arc::clone(&source);
+        let worker_target = Arc::clone(&target);
+        let worker = std::thread::spawn(move || {
+            fork_child_context_pair_with_lock_seam(
+                &source_agent,
+                &worker_source,
+                &target_agent,
+                &worker_target,
+                None,
+                || {
+                    first_locked_tx.send(()).expect("signal first context lock");
+                    continue_rx.recv().expect("continue after racing append");
+                },
+                || {
+                    both_locked_tx.send(()).expect("signal both context locks");
+                    finish_rx.recv().expect("continue to target installation");
+                },
+            )
+        });
+
+        first_locked_rx.recv().expect("wait for first context lock");
+        let append_succeeded = match source.try_lock() {
+            Ok(mut messages) => {
+                messages.push(appended_message);
+                true
+            }
+            Err(_) => false,
+        };
+        continue_tx.send(()).expect("resume child fork");
+
+        both_locked_rx.recv().expect("wait for both context locks");
+        let source_remained_locked =
+            matches!(source.try_lock(), Err(TryLockError::WouldBlock));
+        finish_tx.send(()).expect("resume target installation");
+
+        worker.join().expect("join child fork").expect("fork valid history");
+        assert!(append_succeeded, "source must remain writable before its snapshot is locked");
+        assert!(source_remained_locked, "source must stay locked through target installation");
+        assert_eq!(*crate::locks::lock_or_recover(&target), expected);
     }
 }

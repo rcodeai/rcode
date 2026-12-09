@@ -17,16 +17,18 @@ use rcode_core::{
 };
 use rcode_protocol::keys;
 use rcode_protocol::{
+    ChildConversation,
     AgentContextState, AgentId, AgentMailbox, AgentMailboxMessage, ArtifactEntry, ArtifactStore,
     ContextMode, DialogMessage, SessionId, SessionLease, SessionMeta, SessionStore,
+    TurnMetricsRecord,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 
 /// Payload schema version emitted by this participant (`AGT-API-08`).
-pub const AGENT_RUNTIME_CHECKPOINT_SCHEMA_VERSION: u32 = 1;
+pub const AGENT_RUNTIME_CHECKPOINT_SCHEMA_VERSION: u32 = 2;
 
 /// Shared extension runtime slot, resolved after `init`; samples are structural.
 pub(crate) type RuntimeSlot = Arc<Mutex<Option<Arc<RuntimeCore>>>>;
@@ -89,9 +91,59 @@ struct AgentMessagesV1 {
     messages: Vec<DialogMessage>,
 }
 
+/// Current checkpoint payload; v2 adds the ordered fallback turn journal and child conversations.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AgentRuntimeCheckpointV2 {
+    store_mode: CapturedStoreMode,
+    /// Sorted ascending by `SessionId` and unique.
+    sessions: Vec<LiveSessionV1>,
+    /// `Some` iff `store_mode == Fallback`; the sole owner of fallback state.
+    fallback: Option<FallbackStoreV2>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FallbackStoreV2 {
+    /// Sorted ascending by session ID and unique.
+    sessions: Vec<FallbackSessionV2>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FallbackSessionV2 {
+    meta: SessionMeta,
+    /// Sorted ascending by agent ID and unique.
+    agents: Vec<AgentMessagesV1>,
+    /// Ordered terminal execution journal.
+    turn_metrics: Vec<TurnMetricsRecord>,
+    /// Registered child conversations, in deterministic child-ID order.
+    #[serde(default)]
+    child_conversations: Vec<ChildConversation>,
+}
+
+fn upgrade_v1_checkpoint(snapshot: AgentRuntimeCheckpointV1) -> AgentRuntimeCheckpointV2 {
+    AgentRuntimeCheckpointV2 {
+        store_mode: snapshot.store_mode,
+        sessions: snapshot.sessions,
+        fallback: snapshot.fallback.map(|fallback| FallbackStoreV2 {
+            sessions: fallback
+                .sessions
+                .into_iter()
+                .map(|session| FallbackSessionV2 {
+                    meta: session.meta,
+                    agents: session.agents,
+                    turn_metrics: Vec::new(),
+                    child_conversations: Vec::new(),
+                })
+                .collect(),
+        }),
+    }
+}
+
 /// Validated, side-effect-free restore state consumed by `apply_restore`.
 pub(crate) struct PreparedRuntimeRestore {
-    snapshot: AgentRuntimeCheckpointV1,
+    snapshot: AgentRuntimeCheckpointV2,
     fallback_sessions: Vec<FallbackSessionSnapshot>,
 }
 
@@ -129,13 +181,13 @@ impl CheckpointParticipant for AgentRuntimeParticipant {
         schema_version: u32,
         payload: &[u8],
     ) -> CoreResult<PreparedRestore> {
-        if schema_version != AGENT_RUNTIME_CHECKPOINT_SCHEMA_VERSION {
+        if schema_version != 1 && schema_version != AGENT_RUNTIME_CHECKPOINT_SCHEMA_VERSION {
             return Err(checkpoint_error(
                 "unsupported agent_runtime checkpoint schema version",
             ));
         }
         let runtime = self.runtime()?;
-        let prepared = runtime.prepare_checkpoint_restore(payload)?;
+        let prepared = runtime.prepare_checkpoint_restore(payload, schema_version)?;
         Ok(Box::new(prepared))
     }
 
@@ -406,7 +458,7 @@ impl RuntimeCore {
             ));
         }
 
-        serde_json::to_vec(&AgentRuntimeCheckpointV1 {
+        serde_json::to_vec(&AgentRuntimeCheckpointV2 {
             store_mode,
             sessions: live,
             fallback,
@@ -423,7 +475,7 @@ impl RuntimeCore {
     }
 
     /// Captures the complete fallback store under its process-local leases (`AGT-API-08`).
-    async fn capture_fallback_store(&self) -> CoreResult<FallbackStoreV1> {
+    async fn capture_fallback_store(&self) -> CoreResult<FallbackStoreV2> {
         let store = &self.fallback_store;
         let mut session_ids: Vec<SessionId> = store
             .list_sessions()
@@ -481,9 +533,25 @@ impl RuntimeCore {
                         }
                     }
                 }
-                sessions.push(FallbackSessionV1 {
+                let turn_metrics = match store.turn_metric_records(session_id) {
+                    Ok(records) => records,
+                    Err(error) => {
+                        failure = Some(error);
+                        break 'sessions;
+                    }
+                };
+                let child_conversations = match store.child_conversations(session_id) {
+                    Ok(child_conversations) => child_conversations,
+                    Err(error) => {
+                        failure = Some(error);
+                        break 'sessions;
+                    }
+                };
+                sessions.push(FallbackSessionV2 {
                     meta,
                     agents: captured,
+                    turn_metrics,
+                    child_conversations,
                 });
             }
             // Compare the live handle metadata against the fallback store's own authoritative
@@ -522,16 +590,31 @@ impl RuntimeCore {
         if let Some(error) = failure {
             return Err(error);
         }
-        Ok(FallbackStoreV1 { sessions })
+        Ok(FallbackStoreV2 { sessions })
     }
 
-    /// Decodes, validates, and prepares a version-1 payload without touching live state or I/O.
+    /// Decodes, validates, and prepares an accepted payload without touching live state or I/O.
     pub(crate) fn prepare_checkpoint_restore(
         &self,
         payload: &[u8],
+        schema_version: u32,
     ) -> CoreResult<PreparedRuntimeRestore> {
-        let snapshot: AgentRuntimeCheckpointV1 = serde_json::from_slice(payload)
-            .map_err(|_| checkpoint_error("invalid agent_runtime checkpoint payload"))?;
+        let snapshot = match schema_version {
+            1 => {
+                let legacy: AgentRuntimeCheckpointV1 = serde_json::from_slice(payload)
+                    .map_err(|_| checkpoint_error("invalid agent_runtime checkpoint payload"))?;
+                upgrade_v1_checkpoint(legacy)
+            }
+            AGENT_RUNTIME_CHECKPOINT_SCHEMA_VERSION => {
+                serde_json::from_slice::<AgentRuntimeCheckpointV2>(payload)
+                    .map_err(|_| checkpoint_error("invalid agent_runtime checkpoint payload"))?
+            }
+            _ => {
+                return Err(checkpoint_error(
+                    "unsupported agent_runtime checkpoint schema version",
+                ));
+            }
+        };
         validate_snapshot(&snapshot, self.current_store_mode())?;
 
         let fallback_sessions = match &snapshot.fallback {
@@ -545,6 +628,8 @@ impl RuntimeCore {
                         .iter()
                         .map(|agent| (agent.agent_id.clone(), agent.messages.clone()))
                         .collect(),
+                    turn_metrics: session.turn_metrics.clone(),
+                    child_conversations: session.child_conversations.clone(),
                 })
                 .collect(),
             None => Vec::new(),
@@ -692,6 +777,7 @@ impl RuntimeCore {
             queue,
             worker: Mutex::new(None),
             activity: Mutex::new(Default::default()),
+            active_children: Mutex::new(HashSet::new()),
             active_turn: Mutex::new(None),
         });
         (handle, queue_rx)
@@ -715,7 +801,7 @@ fn checkpoint_error(message: &str) -> CoreError {
 }
 
 fn validate_snapshot(
-    snapshot: &AgentRuntimeCheckpointV1,
+    snapshot: &AgentRuntimeCheckpointV2,
     current_mode: CapturedStoreMode,
 ) -> CoreResult<()> {
     if snapshot.store_mode != current_mode {
@@ -835,6 +921,71 @@ mod tests {
         (runtime, meta)
     }
 
+    #[tokio::test]
+    async fn legacy_checkpoint_upgrade_defaults_child_registry_to_empty() {
+        let (runtime, meta) = runtime_with_session().await;
+        let upgraded = upgrade_v1_checkpoint(AgentRuntimeCheckpointV1 {
+            store_mode: CapturedStoreMode::Fallback,
+            sessions: Vec::new(),
+            fallback: Some(FallbackStoreV1 {
+                sessions: vec![FallbackSessionV1 {
+                    meta,
+                    agents: Vec::new(),
+                }],
+            }),
+        });
+        assert!(
+            upgraded
+                .fallback
+                .expect("fallback snapshot")
+                .sessions[0]
+                .child_conversations
+                .is_empty()
+        );
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn fallback_checkpoint_round_trips_child_conversations_without_history() {
+        let (runtime, meta) = runtime_with_session().await;
+        let parent_agent_id = root_agent_id(&meta.session_id);
+        let child = ChildConversation {
+            child_agent_id: AgentId::new(format!("{}.child-1", parent_agent_id.0)),
+            parent_agent_id,
+            role: Some("worker".to_string()),
+            context_mode: ContextMode::Isolated,
+        };
+        runtime.fallback_store.replace_all(vec![FallbackSessionSnapshot {
+            meta: meta.clone(),
+            agents: Vec::new(),
+            turn_metrics: Vec::new(),
+            child_conversations: vec![child.clone()],
+        }]);
+        runtime.drain_producers().await.expect("drain producers");
+        runtime.drain_observers().await.expect("drain observers");
+        let payload = runtime
+            .capture_checkpoint()
+            .await
+            .expect("capture child registry");
+
+        let restored = RuntimeCore::new(Scope::new_root(ConfigDocument::new()));
+        let prepared = restored
+            .prepare_checkpoint_restore(&payload, AGENT_RUNTIME_CHECKPOINT_SCHEMA_VERSION)
+            .expect("prepare child registry restore");
+        restored
+            .apply_checkpoint_restore(prepared)
+            .expect("apply child registry restore");
+        assert_eq!(
+            restored
+                .fallback_store
+                .child_conversations(&meta.session_id)
+                .expect("restored child registry"),
+            vec![child],
+        );
+        runtime.shutdown().await;
+        restored.shutdown().await;
+    }
+
     /// `AGT-ACC-13`: the fallback store owns an authoritative metadata copy; a diverged live
     /// handle fails capture while fallback leases are retained.
     #[tokio::test]
@@ -845,8 +996,9 @@ mod tests {
         runtime.fallback_store.replace_all(vec![FallbackSessionSnapshot {
             meta: diverged,
             agents: Vec::new(),
+            turn_metrics: Vec::new(),
+            child_conversations: Vec::new(),
         }]);
-
         runtime.drain_producers().await.expect("drain producers");
         runtime.drain_observers().await.expect("drain observers");
         let error = runtime
@@ -884,7 +1036,7 @@ mod tests {
     }
 }
 
-fn validate_fallback(fallback: &FallbackStoreV1) -> CoreResult<()> {
+fn validate_fallback(fallback: &FallbackStoreV2) -> CoreResult<()> {
     for pair in fallback.sessions.windows(2) {
         if pair[0].meta.session_id.0 >= pair[1].meta.session_id.0 {
             return Err(checkpoint_error(
@@ -904,6 +1056,58 @@ fn validate_fallback(fallback: &FallbackStoreV1) -> CoreResult<()> {
             if agent.agent_id.0.is_empty() {
                 return Err(checkpoint_error(
                     "restored fallback agent history has an empty agent ID",
+                ));
+            }
+        }
+        for pair in session.child_conversations.windows(2) {
+            if pair[0].child_agent_id.0 >= pair[1].child_agent_id.0 {
+                return Err(checkpoint_error(
+                    "restored fallback child conversations must be sorted by unique child agent ID",
+                ));
+            }
+        }
+        let root_agent = root_agent_id(&session.meta.session_id);
+        let mut child_parents = HashMap::with_capacity(session.child_conversations.len());
+        for child in &session.child_conversations {
+            if child.child_agent_id.0.is_empty()
+                || child.parent_agent_id.0.is_empty()
+                || child.child_agent_id == child.parent_agent_id
+                || child.child_agent_id == root_agent
+                || matches!(child.role.as_deref(), Some(""))
+            {
+                return Err(checkpoint_error(
+                    "restored fallback child conversation identity is invalid",
+                ));
+            }
+            child_parents.insert(
+                child.child_agent_id.0.as_str(),
+                child.parent_agent_id.0.as_str(),
+            );
+        }
+        for child in &session.child_conversations {
+            let mut ancestor = child.parent_agent_id.0.as_str();
+            let mut visited = HashSet::new();
+            while ancestor != root_agent.0 {
+                if !visited.insert(ancestor) {
+                    return Err(checkpoint_error(
+                        "restored fallback child conversations contain a parent cycle",
+                    ));
+                }
+                ancestor = child_parents
+                    .get(ancestor)
+                    .copied()
+                    .ok_or_else(|| {
+                        checkpoint_error(
+                            "restored fallback child conversation has an unknown parent",
+                        )
+                    })?;
+            }
+        }
+        let mut record_ids = HashSet::with_capacity(session.turn_metrics.len());
+        for record in &session.turn_metrics {
+            if !record_ids.insert(record.record_id.as_str()) {
+                return Err(checkpoint_error(
+                    "restored fallback turn metrics contain duplicate record IDs",
                 ));
             }
         }

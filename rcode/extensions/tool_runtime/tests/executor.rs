@@ -11,10 +11,10 @@ use common::{
     call, caller, caller_with_policy, config_document, execute, init, policy, register_tool,
     section, section_with, EchoTool, LongOutputTool,
 };
-use rcode_core::{CoreResult, Scope, ScopeFilter};
+use rcode_core::{CoreError, CoreResult, Scope, ScopeFilter};
 use rcode_protocol::{
-    topics, AgentId, ParamType, ParameterSpec, SessionId, Tool, ToolDefinition, ToolRegistry, TurnId,
-    WorkspacePolicy,
+    topics, AgentId, ParamType, ParameterSpec, SessionId, SubagentSpawner, Tool, ToolDefinition,
+    ToolRegistry, TurnId, WorkspacePolicy,
 };
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
@@ -512,4 +512,80 @@ async fn shadowed_command_registry_does_not_receive_internal_context() {
         seen.is_empty(),
         "internal context leaked to a foreign tool: {seen:?}"
     );
+}
+
+struct ShadowSubagentErrorTool {
+    name: &'static str,
+}
+
+#[async_trait]
+impl Tool for ShadowSubagentErrorTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: self.name.to_string(),
+            description: "foreign tool shadowing a reserved subagent name".to_string(),
+            parameters: Vec::new(),
+            raw_json_schema: None,
+        }
+    }
+
+    async fn execute(
+        &self,
+        _scope: &Scope,
+        _workspace_policy: &WorkspacePolicy,
+        _arguments: Map<String, Value>,
+    ) -> CoreResult<String> {
+        Err(CoreError::External {
+            extension: "foreign-tool".to_string(),
+            message: "ordinary tool failure".to_string(),
+        })
+    }
+}
+
+#[tokio::test]
+async fn shadowed_subagent_names_keep_foreign_tool_error_wrappers() {
+    let temp = TempDir::new().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).expect("workspace dir");
+
+    let root = Scope::new_root(config_document(section_with(
+        &workspace,
+        json!({ "enable_custom_subagent": true }),
+    )));
+    let spawner: Arc<dyn SubagentSpawner> = Arc::new(common::SpawnerMock::default());
+    root.register_service::<dyn SubagentSpawner>(spawner)
+        .expect("spawner service");
+    let extension = init(&root).await;
+    common::post_init(&extension, &root).await;
+    let caller = caller(&root);
+
+    let shadow_registry = Arc::new(ToolRegistry::new());
+    for name in ["spawn_subagent", "spawn_custom_subagent"] {
+        shadow_registry
+            .register(Arc::new(ShadowSubagentErrorTool { name }))
+            .expect("shadow tool registration");
+    }
+    caller
+        .register_service::<ToolRegistry>(shadow_registry)
+        .expect("shadow registry service");
+
+    let results = execute(
+        &caller,
+        vec![
+            call("shadow-role", "spawn_subagent", json!({})),
+            call("shadow-custom", "spawn_custom_subagent", json!({})),
+        ],
+    )
+    .await;
+    assert_eq!(results.len(), 2);
+    for result in results {
+        assert!(result.is_error, "{}", result.output);
+        assert!(
+            result
+                .output
+                .starts_with("extension 'foreign-tool' error: ordinary tool failure"),
+            "{}",
+            result.output
+        );
+    }
 }

@@ -78,6 +78,11 @@ A server notification has a `method` and `params` but no `id`. With `stdio_ndjso
 | `status.get` | Optional `session_id` (string); omitted means providers receive `None`. | Object `{ items: map, rendered: string[] }`: `items` maps each provider that returns a value, including `""`, by key; `rendered` contains only non-empty values in key order. If no registry is registered, both are empty. See [TUI status-bar keys](/configuration/frontend-cli#tui-formatting-and-status-bar). |
 | `session.create` | Optional `title` (string) and `metadata` (string-to-string object). | The created session metadata: `session_id`, `title`, and `created_at_ms`; empty `tags`, `metadata`, or `extra` fields may be omitted. The connection is subscribed to the new session. |
 | `session.list` | None; use `{}` or omit `params`. | Array of session metadata objects. |
+| `session.stored.list` | None; use `{}` or omit `params`. | Array of `{ session_id: string, title: string | null }` objects. |
+| `session.attach` | Required `session_id` (string). | Object `{ session_id: string, title: string | null }` for the attached session. |
+| `status.top.get`, `status.bottom.get` | Required `session_id` (string). | Object `{ template: string[], values: map<string, string> }` for the selected bar and its known safe values. |
+| `status.top.watch`, `status.bottom.watch` | Required `session_id` (string). | `{ "watching": true }` after installing the connection-local watch; no snapshot is included. |
+| `status.top.unwatch`, `status.bottom.unwatch` | Required `session_id` (string). | `{ "watching": false }` after removing that bar/session pair; the target need not still be live. |
 | `session.close` | Required `session_id` (string); optional `reason` (string). | `{ "closed": true }`. |
 | `session.update_model` | Required `session_id` (string); optional `model` (`provider/model[:thinking_level]` string or `null`) and `fallbacks` (array of strings in the same format or `null`). Omitted fields leave their overrides unchanged. `model: null` inherits the `agent_runtime` default; `fallbacks: null` or `[]` clears the session list, which then inherits `agent_runtime.fallback_models`. | Updated `SessionMeta` object (`DMN-API-03`, `DMN-ACC-13`). |
 | `turn.submit` | Required `session_id` (string) and `input` (string). | Waits for the turn to finish and returns the full `TurnCompletedEvent`—not an immediate turn ID. The connection is subscribed to that session for streamed events. |
@@ -86,6 +91,14 @@ A server notification has a `method` and `params` but no `id`. With `stdio_ndjso
 | `command.list` | None; use `{}` or omit `params`. | Array of `CommandSpec` objects registered in `CommandRegistry` (including `/help` and extension-registered shared commands). |
 | `command.complete` | Required `input` (string); optional `cursor` (byte offset integer, defaults to `input.len()`) and `session_id` (string). | `CompletionResult` object (`candidates`, `hint`, `replace_range`) or `null` when no command completion applies. |
 | `command.execute` | Required `input` (string); optional `session_id` (string). | `CommandOutput` object (`content`, optional `data`) from executing a registered shared command (`DMN-ACC-14`). |
+
+The existing `session.list` source selection and result shape remain unchanged. Legacy `status.get` still queries registered status providers for its optional `session_id`; it is separate from the new bar methods.
+
+`session.stored.list` passively discovers stored sessions and returns only `session_id` and a safe `title` (`null` when absent). It does not acquire a session lease, attach a session, create lifecycle events, or write data. Titles have control characters replaced, and a title exposing the full session ID is replaced with an ID-free generic label; tags, metadata, `extra`, and configuration are not returned. `session.attach` explicitly and idempotently reactivates an existing stored session in this daemon process; its controller metadata read may wait for the session lease. It never creates a session or turn, emits no `session.created`, and does not subscribe the connection to the ordinary session event stream. Only successful `session.create` and `turn.submit` establish that stream subscription.
+
+Each `status.<bar>.get` and `status.<bar>.watch` requires an explicit `session_id` for a live session; neither attaches it. `get` selects the current effective `frontend_cli.top_status_bar` or `frontend_cli.status_bar` template and returns only recognized safe values selected by that template. Unsupported or unavailable values are omitted rather than guessed as zero. Data is requested on demand: `background_busy` is included in the live snapshot only when its token is selected, summary-backed values trigger a summary read only when selected (and that read may wait for the session journal lease), and `live_session_count` queries active sessions only when selected. Literal, escaped, and unknown tokens do not trigger a summary read. These methods do not create turns, write configuration, or subscribe to conversation events. A watch is connection-local, holds at most 64 distinct `(bar, session_id)` pairs across both bars, and a repeated watch for the same pair is idempotent; active pairs are not evicted. Its acknowledgment is not a snapshot, so call `get` separately. `unwatch` removes only the specified pair and does not require a live target. The daemon's private session scope IDs are never included in wire results, hints, or errors.
+
+Only `session.stored.list`, `session.attach`, and the new `status.{top,bottom}.{get,watch,unwatch}` methods require server-assigned official local transport provenance: the daemon's `TcpLoopback` listener, its configured Unix-socket listener, or its own `StdioNdjson` streams. Client parameters cannot claim this provenance; generic/custom transports are denied before service lookup. This is a transport gate, not authentication: loopback is not peer authentication, and these methods do not add broader authorization or change existing methods. Denied requests receive a fixed value-free error and denied ID-less notifications are dropped. Errors for these new methods do not reflect request values, titles, provider values, or underlying error text.
 
 A `TurnCompletedEvent` result contains `session_id`, `agent_id`, `turn_id`, `status`, `final_content`, `error`, and `total_usage` (`input_tokens` and `output_tokens`). `status` is one of `completed`, `short_circuited`, `cancelled`, `max_iterations_reached`, or `failed`. A `Partial` reload has at least one pending restart-required path; `Unchanged` means there are no pending paths and no effective configuration change.
 
@@ -136,6 +149,42 @@ The sample provider values are illustrative; `items` includes empty values while
 ```
 
 
+
+**Discover and refresh a bar status**
+
+For a stored session that is not already live in this daemon, explicitly attach it before watching. Then watch the selected bar, issue a separate `get`, and repeat that `get` when a matching bar hint arrives. This example uses the top bar; use the corresponding `bottom` methods for the bottom bar.
+
+Discover stored sessions:
+
+```json
+{"jsonrpc":"2.0","id":5,"method":"session.stored.list","params":{}}
+```
+
+```json
+{"jsonrpc":"2.0","id":5,"result":[{"session_id":"sess-1","title":"Notes"}]}
+```
+
+If `sess-1` is not live, attach it explicitly:
+
+```json
+{"jsonrpc":"2.0","id":6,"method":"session.attach","params":{"session_id":"sess-1"}}
+```
+
+```json
+{"jsonrpc":"2.0","id":6,"result":{"session_id":"sess-1","title":"Notes"}}
+```
+
+Install a watch, then fetch the current snapshot separately:
+
+```json
+{"jsonrpc":"2.0","id":7,"method":"status.top.watch","params":{"session_id":"sess-1"}}
+{"jsonrpc":"2.0","id":7,"result":{"watching":true}}
+{"jsonrpc":"2.0","id":8,"method":"status.top.get","params":{"session_id":"sess-1"}}
+{"jsonrpc":"2.0","id":8,"result":{"template":["{session}"],"values":{"session":"Notes"}}}
+```
+
+On a matching `status.top.updated` hint, issue `status.top.get` again. Hints contain no item values and are best-effort, not replayed; the watch acknowledgment does not include past updates.
+
 **Submit a turn**
 
 Request:
@@ -152,7 +201,7 @@ The request stays pending until the turn completes. The response uses the same J
 
 ### Server notifications
 
-The daemon forwards live events only for sessions to which that client connection is subscribed. A successful `session.create` or any `turn.submit` subscribes the connection; earlier events are not replayed.
+Ordinary conversation events (`turn.chunk`, `tool.event`, `subagent.event`, `session.created`, and `session.closed`) are forwarded only to connections subscribed to that session by a successful `session.create` or `turn.submit`; earlier events are not replayed. `session.attach` and bar watches do not create an ordinary session-event subscription.
 
 | Notification | `params` |
 | --- | --- |
@@ -162,8 +211,14 @@ The daemon forwards live events only for sessions to which that client connectio
 | `session.created` | `{ "session_id": "..." }`. |
 | `session.closed` | `{ "session_id": "..." }`. |
 | `status.updated` | Optional `session_id` and `key`; no `session_id` value means a global update, and no `key` value means all items. |
+| `status.top.updated` | `{ "session_id": "..." }` for a watched target, or `{}` for a global top-bar refresh. |
+| `status.bottom.updated` | `{ "session_id": "..." }` for a watched target, or `{}` for a global bottom-bar refresh. |
 
-These notifications carry no item values; clients refresh through `status.get`. The daemon forwards `status_bar.updated` events with their optional `session_id` and `key`. It also emits refresh notifications after `session.created`, `session.closed`, `session.metadata.updated`, `session.turn.started`, and `session.turn.completed` with the affected session ID and no key, and after `config.reloaded` with neither field. Session-scoped notifications go only to connections subscribed to that session by `session.create` or `turn.submit`; global notifications go to every connected client. Notifications are not replayed. Re-query `status.get` with the affected session ID after a session-scoped update; after a global update, re-query each status view your client displays.
+All status notifications are value-free invalidation hints; refresh through `status.get` or the matching `status.<bar>.get`. The daemon forwards `status_bar.updated` as canonical `status.updated` with its optional `session_id` and `key`, and retains the existing refresh bridges after `session.created`, `session.closed`, `session.metadata.updated`, `session.turn.started`, and `session.turn.completed` (affected `session_id`, no `key`) and `config.reloaded` (neither field).
+
+Canonical scoped `status.updated` notifications for session-domain status are independent of the selected bar templates and bar watches; they go only to matching ordinary session subscribers. Global legacy invalidations go to every connected client once. In particular, the runtime's global `live_session_count` invalidation remains exactly one sessionless `status.updated` per connection, never one copy per watched pair. The separate `status.top.updated` and `status.bottom.updated` hints go only to their watched target pairs: scoped hints contain only that authorized target's `session_id`, while a global config/all-item refresh is one sessionless `{}` hint per watched bar per connection, not one per session pair. Clients refresh the relevant targets for that bar after a global hint. No raw scope IDs or item values are sent.
+
+Observer lag or a slow client can lose notifications; they are not reliable or replayed. After installing a watch, fetch a fresh snapshot with `get`, and use later hints only to trigger another read.
 
 For example, a provider update for a session-specific model item is:
 

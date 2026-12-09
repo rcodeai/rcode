@@ -1,9 +1,11 @@
 mod checkpoint;
 mod commands;
 mod config;
+mod execution_metrics;
 mod lease;
 mod memory;
 mod runtime;
+mod settlement;
 mod subagent;
 mod turn;
 mod util;
@@ -741,6 +743,7 @@ mod tests {
             usage: TokenUsage {
                 input_tokens: 1,
                 output_tokens: 1,
+                measured: Default::default(),
             },
             extra: serde_json::Map::new(),
         }
@@ -753,6 +756,7 @@ mod tests {
             usage: TokenUsage {
                 input_tokens: 1,
                 output_tokens: 1,
+                measured: Default::default(),
             },
             extra: serde_json::Map::new(),
         }
@@ -785,6 +789,7 @@ mod tests {
                         name: None,
                         role: None,
                         task: "child task".to_string(),
+                        resume_agent_id: None,
                         context_mode: ContextMode::Isolated,
                         system_prompt_override: None,
                         provider_override: None,

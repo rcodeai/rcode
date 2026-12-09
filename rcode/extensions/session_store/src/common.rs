@@ -3,6 +3,7 @@
 use rcode_core::{CoreError, CoreResult};
 use rcode_protocol::{DialogMessage, Role, SessionId, SessionMeta};
 
+
 /// Stable error for message operations on a session that was never created (or was deleted).
 pub(crate) fn unknown_session(session_id: &SessionId) -> CoreError {
     CoreError::External {
@@ -20,8 +21,8 @@ pub(crate) fn duplicate_session(session_id: &SessionId) -> CoreError {
 }
 
 /// Stable error for malformed or unencodable persisted data.
-pub(crate) fn data_error(message: String) -> CoreError {
-    CoreError::External { extension: "session_store".to_string(), message }
+pub(crate) fn data_error(message: impl Into<String>) -> CoreError {
+    CoreError::External { extension: "session_store".to_string(), message: message.into() }
 }
 
 /// Stable error for an operation attempted through an already-released lease (`STR-API-05`).

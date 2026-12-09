@@ -10,22 +10,33 @@
 //! └── <session_id>/
 //!     └── data/
 //!         ├── meta.json
-//!         └── agents/<agent_id>.jsonl
+//!         ├── turns.jsonl
+//!         ├── children.jsonl
+//!         └── agents/
+//!             ├── <agent_id>.jsonl
+//!             └── <agent_id>.jsonl.pending  # unresolved append barrier
 //!
 //! # Explicit data_dir:
 //! <data_dir>/sessions/
 //! ├── <session_id>.lock            # stable sibling lease lock; never unlinked
 //! └── <session_id>/
 //!     ├── meta.json
-//!     └── agents/<agent_id>.jsonl
+//!     ├── turns.jsonl
+//!     ├── children.jsonl
+//!     └── agents/
+//!         ├── <agent_id>.jsonl
+//!         └── <agent_id>.jsonl.pending  # unresolved append barrier
 //! ```
 //!
-//! Every `(SessionId, AgentId)` owns one append-only file plus one async write lock, so
-//! concurrent sessions and parallel subagents never interleave partial JSON lines
-//! (`STR-API-03`, `STR-EXC-04`). Normal appends never rewrite existing records; retention
-//! pruning is the only sanctioned rewrite and compacts through a unique same-directory
-//! temporary file plus atomic rename. Forks atomically replace the target file with a
-//! point-in-time snapshot of the source history.
+//! Every JSONL history path is protected by an async write lock, with the internal agent key
+//! ASCII-folded solely for synchronization; caller-supplied IDs and their on-disk path spelling
+//! remain unchanged. Concurrent contexts never interleave partial JSON lines (`STR-API-03`,
+//! `STR-EXC-04`). Session turn metrics and immutable child registrations use separate
+//! append-only journals serialized by the lease. Their writes share a fail-closed append
+//! boundary; retention pruning and forks affect message histories only. Normal appends never
+//! rewrite existing records; retention pruning is the only sanctioned history rewrite and
+//! compacts through a unique same-directory temporary file plus atomic rename. Forks atomically
+//! replace the target history with a point-in-time snapshot of the source.
 //!
 //! Every session operation runs under one exclusive kernel file lock on the stable sibling
 //! `<sessions_root>/<session_id>.lock` file (`STR-API-05`, `STR-DEC-05`). Lock files are
@@ -50,11 +61,12 @@ use crate::locks::{shared_session_gate, KeyedLocks};
 use crate::runtime::{HotSettings, JsonlLayout, StoreRuntime};
 use rcode_core::{CoreError, CoreResult};
 use rcode_protocol::{
-    AgentId, DialogMessage, SessionId, SessionLease, SessionMeta,
+    child_history_prefix, AgentId, ChildConversation, DialogMessage, SessionId, SessionLease,
+    SessionMeta, TurnMetricsRecord, TurnMetricsSummary, TurnMetricsTotals,
 };
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
-use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
+use std::collections::{BTreeMap, HashSet};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -80,11 +92,43 @@ pub(crate) struct JsonlSessionStore {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct ContextKey {
     session: SessionId,
+    // This key is internal to JSONL synchronization; history paths keep the original AgentId.
     agent: AgentId,
+}
+
+enum ForkHistory {
+    Exact,
+    Child(Option<Arc<[String]>>),
+}
+
+fn context_lock_key(session_id: &SessionId, agent_id: &AgentId) -> ContextKey {
+    ContextKey { session: session_id.clone(), agent: AgentId::new(agent_id.0.to_ascii_lowercase()) }
 }
 
 fn lock_order(key: &ContextKey) -> (&str, &str) {
     (key.session.0.as_str(), key.agent.0.as_str())
+}
+
+#[cfg(test)]
+mod context_lock_key_tests {
+    use super::*;
+
+    // Spec: STR-API-03, STR-API-05
+    #[test]
+    fn jsonl_context_keys_ascii_fold_only_agent_ids() {
+        let session = SessionId::new("Session");
+        let source = AgentId::new("Worker.A");
+        let alias = AgentId::new("wORKER.a");
+        let other = AgentId::new("worker.b");
+
+        let source_key = context_lock_key(&session, &source);
+        assert_eq!(source_key, context_lock_key(&session, &alias));
+        assert_ne!(source_key, context_lock_key(&session, &other));
+        assert_eq!(source_key.session, session);
+        assert_eq!(source_key.agent, AgentId::new("worker.a"));
+        assert_eq!(source.0, "Worker.A");
+        assert_eq!(alias.0, "wORKER.a");
+    }
 }
 
 impl JsonlSessionStore {
@@ -150,6 +194,14 @@ impl JsonlSessionStore {
     fn agent_path(&self, session_id: &SessionId, agent_id: &AgentId) -> PathBuf {
         self.layout.agent_path(session_id, agent_id)
     }
+    fn turn_metrics_path(&self, session_id: &SessionId) -> PathBuf {
+        self.layout.session_dir(session_id).join("turns.jsonl")
+    }
+
+    fn child_conversations_path(&self, session_id: &SessionId) -> PathBuf {
+        self.layout.session_dir(session_id).join("children.jsonl")
+    }
+
 
     /// Stable sibling lock file for one session (`STR-API-05`, `STR-EXC-05`).
     fn lock_path(&self, session_id: &SessionId) -> PathBuf {
@@ -525,13 +577,16 @@ where
 
 /// Exact leased state of one JSONL session for checkpoint capture/preflight (`STR-API-06`).
 ///
-/// Agents and files are sorted ascending by `AgentId` / `relative_path`; the byte lengths and
+/// Turn metrics preserve append order; child registrations, agents, and files are sorted
+/// ascending by child `AgentId`, `AgentId`, and relative path respectively. File lengths and
 /// SHA-256 digests cover the exact on-disk bytes read under the lease.
 // Spec: STR-API-06
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CapturedJsonlSession {
     pub(crate) meta: SessionMeta,
     pub(crate) agents: Vec<CapturedJsonlAgent>,
+    pub(crate) turn_metrics: Vec<TurnMetricsRecord>,
+    pub(crate) child_conversations: Vec<ChildConversation>,
     pub(crate) files: Vec<CapturedJsonlFile>,
 }
 
@@ -553,6 +608,7 @@ pub(crate) struct JsonlSessionLease {
     session_id: SessionId,
     store: Arc<JsonlSessionStore>,
     state: RwLock<JsonlLeaseState>,
+    journal_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 struct JsonlLeaseState {
@@ -570,6 +626,7 @@ impl JsonlSessionLease {
             session_id,
             store,
             state: RwLock::new(JsonlLeaseState { released: false, hold: Some(hold) }),
+            journal_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
@@ -587,7 +644,94 @@ impl JsonlSessionLease {
     }
 
     fn context_key(&self, agent_id: &AgentId) -> ContextKey {
-        ContextKey { session: self.session_id.clone(), agent: agent_id.clone() }
+        context_lock_key(&self.session_id, agent_id)
+    }
+
+
+    async fn fork_history(
+        &self,
+        source_agent: &AgentId,
+        target_agent: &AgentId,
+        history: ForkHistory,
+    ) -> CoreResult<()> {
+        let operation = self.begin_operation().await?;
+        id::validate_agent_id(source_agent)?;
+        id::validate_agent_id(target_agent)?;
+        let store = Arc::clone(&self.store);
+        let source_key = self.context_key(source_agent);
+        let target_key = self.context_key(target_agent);
+        if source_key == target_key {
+            let context_lock = store.context_locks.lock(&source_key);
+            let context_guard = context_lock.lock_owned().await;
+            let source_path = store.agent_path(&self.session_id, source_agent);
+            let target_path = store.agent_path(&self.session_id, target_agent);
+            let source_agent = source_agent.clone();
+            let target_agent = target_agent.clone();
+            let fsync = store.runtime.hot().fsync_on_append;
+            #[cfg(test)]
+            let pause = store.test_pause();
+            return run_blocking(operation, move || {
+                let _context_guard = context_guard;
+                #[cfg(test)]
+                let replaced = replace_folded_history_sync(
+                    &source_path,
+                    &target_path,
+                    &source_agent,
+                    &target_agent,
+                    fsync,
+                    history,
+                    &pause,
+                );
+                #[cfg(not(test))]
+                let replaced = replace_folded_history_sync(
+                    &source_path,
+                    &target_path,
+                    &source_agent,
+                    &target_agent,
+                    fsync,
+                    history,
+                );
+                replaced
+            })
+            .await;
+        }
+        let source_lock = store.context_locks.lock(&source_key);
+        let target_lock = store.context_locks.lock(&target_key);
+        let source_path = store.agent_path(&self.session_id, source_agent);
+        let target_path = store.agent_path(&self.session_id, target_agent);
+        let fsync = store.runtime.hot().fsync_on_append;
+        #[cfg(test)]
+        let pause = store.test_pause();
+
+        if lock_order(&source_key) < lock_order(&target_key) {
+            let source_guard = source_lock.lock_owned().await;
+            let target_guard = target_lock.lock_owned().await;
+            run_blocking(operation, move || {
+                let _source_guard = source_guard;
+                let _target_guard = target_guard;
+                #[cfg(test)]
+                let replaced =
+                    replace_history_sync(&source_path, &target_path, fsync, history, &pause);
+                #[cfg(not(test))]
+                let replaced = replace_history_sync(&source_path, &target_path, fsync, history);
+                replaced
+            })
+            .await
+        } else {
+            let target_guard = target_lock.lock_owned().await;
+            let source_guard = source_lock.lock_owned().await;
+            run_blocking(operation, move || {
+                let _target_guard = target_guard;
+                let _source_guard = source_guard;
+                #[cfg(test)]
+                let replaced =
+                    replace_history_sync(&source_path, &target_path, fsync, history, &pause);
+                #[cfg(not(test))]
+                let replaced = replace_history_sync(&source_path, &target_path, fsync, history);
+                replaced
+            })
+            .await
+        }
     }
 
     /// Reads and fingerprints the complete authoritative session state under this lease
@@ -595,11 +739,21 @@ impl JsonlSessionLease {
     // Spec: STR-API-06
     pub(crate) async fn capture_checkpoint(&self) -> CoreResult<CapturedJsonlSession> {
         let operation = self.begin_operation().await?;
+        let journal_guard = Arc::clone(&self.journal_lock).lock_owned().await;
         let session_id = self.session_id.clone();
         let meta_path = self.store.meta_path(&session_id);
         let agents_dir = self.store.agents_dir(&session_id);
+        let turn_metrics_path = self.store.turn_metrics_path(&session_id);
+        let child_conversations_path = self.store.child_conversations_path(&session_id);
         run_blocking(operation, move || {
-            capture_checkpoint_sync(&session_id, &meta_path, &agents_dir)
+            let _journal_guard = journal_guard;
+            capture_checkpoint_sync(
+                &session_id,
+                &meta_path,
+                &agents_dir,
+                &turn_metrics_path,
+                &child_conversations_path,
+            )
         })
         .await
     }
@@ -632,7 +786,7 @@ impl SessionLease for JsonlSessionLease {
         run_blocking(operation, move || {
             let _context_guard = context_guard;
             #[cfg(test)]
-            let appended = append_message_sync(&path, &agents_dir, &encoded, hot, &pause);
+            let appended = append_message_sync(&path, &agents_dir, &encoded, hot, &pause, None);
             #[cfg(not(test))]
             let appended = append_message_sync(&path, &agents_dir, &encoded, hot);
             appended
@@ -661,55 +815,109 @@ impl SessionLease for JsonlSessionLease {
         source_agent: &AgentId,
         target_agent: &AgentId,
     ) -> CoreResult<()> {
-        let operation = self.begin_operation().await?;
-        id::validate_agent_id(source_agent)?;
-        id::validate_agent_id(target_agent)?;
-        let store = Arc::clone(&self.store);
-        let source_key = self.context_key(source_agent);
-        let target_key = self.context_key(target_agent);
-        if source_key == target_key {
-            return Ok(());
-        }
-        let source_lock = store.context_locks.lock(&source_key);
-        let target_lock = store.context_locks.lock(&target_key);
-        let source_path = store.agent_path(&self.session_id, source_agent);
-        let target_path = store.agent_path(&self.session_id, target_agent);
-        let fsync = store.runtime.hot().fsync_on_append;
-        #[cfg(test)]
-        let pause = store.test_pause();
-
-        // Acquire both context locks in a deterministic key order so two opposite forks can
-        // never deadlock; the source read then happens under the same locks as the replace.
-        if lock_order(&source_key) < lock_order(&target_key) {
-            let source_guard = source_lock.lock_owned().await;
-            let target_guard = target_lock.lock_owned().await;
-            run_blocking(operation, move || {
-                let _source_guard = source_guard;
-                let _target_guard = target_guard;
-                #[cfg(test)]
-                let replaced =
-                    replace_history_sync(&source_path, &target_path, fsync, &pause);
-                #[cfg(not(test))]
-                let replaced = replace_history_sync(&source_path, &target_path, fsync);
-                replaced
-            })
-            .await
-        } else {
-            let target_guard = target_lock.lock_owned().await;
-            let source_guard = source_lock.lock_owned().await;
-            run_blocking(operation, move || {
-                let _target_guard = target_guard;
-                let _source_guard = source_guard;
-                #[cfg(test)]
-                let replaced =
-                    replace_history_sync(&source_path, &target_path, fsync, &pause);
-                #[cfg(not(test))]
-                let replaced = replace_history_sync(&source_path, &target_path, fsync);
-                replaced
-            })
-            .await
-        }
+        self.fork_history(source_agent, target_agent, ForkHistory::Exact).await
     }
+
+    async fn fork_child_messages(
+        &self,
+        source_agent: &AgentId,
+        target_agent: &AgentId,
+        active_call_ids: Option<Arc<[String]>>,
+    ) -> CoreResult<()> {
+        self.fork_history(
+            source_agent,
+            target_agent,
+            ForkHistory::Child(active_call_ids),
+        )
+        .await
+    }
+    async fn record_turn_metrics(&self, record: &TurnMetricsRecord) -> CoreResult<bool> {
+        let operation = self.begin_operation().await?;
+        id::validate_agent_id(&record.agent_id)?;
+        let journal_guard = Arc::clone(&self.journal_lock).lock_owned().await;
+        let path = self.store.turn_metrics_path(&self.session_id);
+        let encoded = serde_json::to_vec(record)
+            .map_err(|error| data_error(format!("failed to encode turn metrics: {error}")))?;
+        let record_id = record.record_id.clone();
+        let fsync = self.store.runtime.hot().fsync_on_append;
+        run_blocking(operation, move || {
+            let _journal_guard = journal_guard;
+            #[cfg(test)]
+            let result = append_turn_metrics_sync(&path, &encoded, &record_id, fsync, None);
+            #[cfg(not(test))]
+            let result = append_turn_metrics_sync(&path, &encoded, &record_id, fsync);
+            result
+        })
+        .await
+    }
+
+    async fn summarize_turn_metrics(&self) -> CoreResult<Option<TurnMetricsSummary>> {
+        let operation = self.begin_operation().await?;
+        let journal_guard = Arc::clone(&self.journal_lock).lock_owned().await;
+        let path = self.store.turn_metrics_path(&self.session_id);
+        run_blocking(operation, move || {
+            let _journal_guard = journal_guard;
+            let mut summary = TurnMetricsSummary {
+                subagent_totals: Some(TurnMetricsTotals::default()),
+                ..TurnMetricsSummary::default()
+            };
+            scan_turn_metrics_sync(&path, false, |record| {
+                summary.push(&record);
+                Ok(())
+            })?;
+            Ok(Some(summary))
+        })
+        .await
+    }
+
+    async fn register_child_conversation(
+        &self,
+        conversation: &ChildConversation,
+    ) -> CoreResult<bool> {
+        let operation = self.begin_operation().await?;
+        id::validate_agent_id(&conversation.child_agent_id)?;
+        id::validate_agent_id(&conversation.parent_agent_id)?;
+        let journal_guard = Arc::clone(&self.journal_lock).lock_owned().await;
+        let path = self.store.child_conversations_path(&self.session_id);
+        let encoded = serde_json::to_vec(conversation)
+            .map_err(|error| data_error(format!("failed to encode child conversation: {error}")))?;
+        let conversation = conversation.clone();
+        let fsync = self.store.runtime.hot().fsync_on_append;
+        run_blocking(operation, move || {
+            let _journal_guard = journal_guard;
+            #[cfg(test)]
+            let appended =
+                append_child_conversation_sync(&path, &encoded, &conversation, fsync, None);
+            #[cfg(not(test))]
+            let appended = append_child_conversation_sync(&path, &encoded, &conversation, fsync);
+            appended
+        })
+        .await
+    }
+
+    async fn load_child_conversation(
+        &self,
+        child_agent_id: &AgentId,
+    ) -> CoreResult<Option<ChildConversation>> {
+        let operation = self.begin_operation().await?;
+        id::validate_agent_id(child_agent_id)?;
+        let journal_guard = Arc::clone(&self.journal_lock).lock_owned().await;
+        let path = self.store.child_conversations_path(&self.session_id);
+        let child_agent_id = child_agent_id.clone();
+        run_blocking(operation, move || {
+            let _journal_guard = journal_guard;
+            let mut found = None;
+            scan_child_conversations_sync(&path, false, |conversation| {
+                if conversation.child_agent_id == child_agent_id {
+                    found = Some(conversation);
+                }
+                Ok(())
+            })?;
+            Ok(found)
+        })
+        .await
+    }
+
 
     async fn release(&self) -> CoreResult<()> {
         // Mark the lease closed while holding the state write lock, then wait for the
@@ -815,6 +1023,11 @@ fn session_exists_sync(meta_path: &Path) -> CoreResult<bool> {
 }
 
 fn read_messages_sync(path: &Path) -> CoreResult<Vec<DialogMessage>> {
+    ensure_no_history_pending(path)?;
+    read_messages_contents_sync(path)
+}
+
+fn read_messages_contents_sync(path: &Path) -> CoreResult<Vec<DialogMessage>> {
     let encoded = match std::fs::read(path) {
         Ok(encoded) => encoded,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
@@ -825,14 +1038,16 @@ fn read_messages_sync(path: &Path) -> CoreResult<Vec<DialogMessage>> {
 
 /// Reads the exact durable session state under the held lease (`STR-API-06`).
 ///
-/// The managed set is `meta.json` plus every valid `agents/<agent_id>.jsonl` entry. Other
-/// entries under `agents/` are not part of the managed namespace and are ignored. Every
-/// captured file is fingerprinted over the exact bytes parsed here; corrupt history is an
-/// error and is never repaired.
+/// The managed set is `meta.json`, every valid `agents/<agent_id>.jsonl` entry, and
+/// `turns.jsonl` or `children.jsonl` when present. Other entries under `agents/` are ignored.
+/// Every captured file is fingerprinted over the exact bytes parsed here; corrupt histories,
+/// journals, or registrations are errors and are never repaired.
 fn capture_checkpoint_sync(
     session_id: &SessionId,
     meta_path: &Path,
     agents_dir: &Path,
+    turn_metrics_path: &Path,
+    child_conversations_path: &Path,
 ) -> CoreResult<CapturedJsonlSession> {
     let meta_bytes = match std::fs::read(meta_path) {
         Ok(bytes) => bytes,
@@ -853,6 +1068,7 @@ fn capture_checkpoint_sync(
     }
 
     let mut agents = Vec::new();
+    let mut turn_metrics = Vec::new();
     let mut files = vec![checkpoint_file("meta.json".to_string(), &meta_bytes)];
     match std::fs::read_dir(agents_dir) {
         Ok(entries) => {
@@ -862,6 +1078,23 @@ fn capture_checkpoint_sync(
                 let Some(file_name) = file_name.to_str() else {
                     continue;
                 };
+                if file_name.ends_with(".jsonl.pending") {
+                    let agent_name = file_name
+                        .strip_suffix(".jsonl.pending")
+                        .expect("suffix checked above");
+                    let agent_id = AgentId::new(agent_name);
+                    id::validate_agent_id(&agent_id).map_err(|_| {
+                        data_error(format!(
+                            "invalid pending history marker in {}: {:?}",
+                            agents_dir.display(),
+                            file_name
+                        ))
+                    })?;
+                    return Err(data_error(format!(
+                        "agent history {}.jsonl: append transaction is pending",
+                        agent_name
+                    )));
+                }
                 let Some(agent_name) = file_name.strip_suffix(".jsonl") else {
                     continue;
                 };
@@ -874,6 +1107,7 @@ fn capture_checkpoint_sync(
                     ))
                 })?;
                 let path = entry.path();
+                ensure_no_history_pending(&path)?;
                 let encoded = std::fs::read(&path).map_err(|error| {
                     data_error(format!("failed to read {}: {error}", path.display()))
                 })?;
@@ -888,14 +1122,815 @@ fn capture_checkpoint_sync(
         Err(error) if error.kind() == ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
+    let journal = scan_turn_metrics_sync(turn_metrics_path, true, |record| {
+        turn_metrics.push(record);
+        Ok(())
+    })?;
+    if let Some(file) = journal.fingerprint {
+        files.push(file);
+    }
+    let mut child_conversations = Vec::new();
+    if let Some(file) = scan_child_conversations_sync(
+        child_conversations_path,
+        true,
+        |conversation| {
+            child_conversations.push(conversation);
+            Ok(())
+        },
+    )? {
+        files.push(file);
+    }
     agents.sort_by(|left, right| left.agent_id.0.cmp(&right.agent_id.0));
+    child_conversations.sort_by(|left, right| {
+        left.child_agent_id.0.cmp(&right.child_agent_id.0)
+    });
     files.sort_by(|left, right| left.relative_path.cmp(&right.relative_path));
-    Ok(CapturedJsonlSession { meta, agents, files })
+    Ok(CapturedJsonlSession { meta, agents, turn_metrics, child_conversations, files })
 }
+
+const CHILD_CONVERSATIONS_PENDING_FILE: &str = ".children.jsonl.pending";
+
+
+fn scan_child_conversations_sync<F>(
+    path: &Path,
+    fingerprint: bool,
+    observe: F,
+) -> CoreResult<Option<CapturedJsonlFile>>
+where
+    F: FnMut(ChildConversation) -> CoreResult<()>,
+{
+    ensure_no_journal_pending(path, CHILD_CONVERSATIONS_PENDING_FILE, "children.jsonl")?;
+    scan_child_conversations_contents_sync(path, fingerprint, observe)
+}
+
+fn scan_child_conversations_contents_sync<F>(
+    path: &Path,
+    fingerprint: bool,
+    mut observe: F,
+) -> CoreResult<Option<CapturedJsonlFile>>
+where
+    F: FnMut(ChildConversation) -> CoreResult<()>,
+{
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(data_error("children.jsonl: cannot open registry")),
+    };
+    let mut reader = BufReader::new(file);
+    let mut child_ids = HashSet::new();
+    let mut line = Vec::new();
+    let mut byte_len = 0u64;
+    let mut digest = fingerprint.then(Sha256::new);
+
+    loop {
+        line.clear();
+        let read = reader
+            .read_until(b'\n', &mut line)
+            .map_err(|_| data_error("children.jsonl: cannot read registry"))?;
+        if read == 0 {
+            break;
+        }
+        byte_len += read as u64;
+        if let Some(digest) = &mut digest {
+            digest.update(&line);
+        }
+        if line.last() != Some(&b'\n') {
+            return Err(data_error("children.jsonl: incomplete trailing record"));
+        }
+        line.pop();
+        if line.is_empty() {
+            return Err(data_error("children.jsonl: empty record"));
+        }
+        let conversation = serde_json::from_slice::<ChildConversation>(&line)
+            .map_err(|_| data_error("children.jsonl: invalid record"))?;
+        id::validate_agent_id(&conversation.child_agent_id)
+            .map_err(|_| data_error("children.jsonl: invalid child agent id"))?;
+        id::validate_agent_id(&conversation.parent_agent_id)
+            .map_err(|_| data_error("children.jsonl: invalid parent agent id"))?;
+        if !child_ids.insert(conversation.child_agent_id.clone()) {
+            return Err(data_error("children.jsonl: duplicate child agent id"));
+        }
+        observe(conversation)?;
+    }
+
+    Ok(digest.map(|digest| CapturedJsonlFile {
+        relative_path: "children.jsonl".to_string(),
+        byte_len,
+        sha256: digest.finalize().into(),
+    }))
+}
+
+fn append_child_conversation_sync(
+    path: &Path,
+    encoded: &[u8],
+    conversation: &ChildConversation,
+    fsync: bool,
+    #[cfg(test)] failure: Option<TurnMetricsAppendFailure>,
+) -> CoreResult<bool> {
+    let mut existing = None;
+    let original = scan_child_conversations_sync(path, true, |registered| {
+        if registered.child_agent_id == conversation.child_agent_id {
+            existing = Some(registered);
+        }
+        Ok(())
+    })?;
+    if let Some(existing) = existing {
+        return if existing == *conversation {
+            Ok(true)
+        } else {
+            Err(data_error(format!(
+                "conflicting child conversation registration for '{}'",
+                conversation.child_agent_id.0
+            )))
+        };
+    }
+    let scan_contents = |path: &Path| {
+        scan_child_conversations_contents_sync(path, true, |_| Ok(()))
+    };
+    #[cfg(test)]
+    let appended = append_journal_record_sync(
+        path,
+        CHILD_CONVERSATIONS_PENDING_FILE,
+        "children.jsonl",
+        "registry",
+        encoded,
+        fsync,
+        original,
+        scan_contents,
+        failure,
+    );
+    #[cfg(not(test))]
+    let appended = append_journal_record_sync(
+        path,
+        CHILD_CONVERSATIONS_PENDING_FILE,
+        "children.jsonl",
+        "registry",
+        encoded,
+        fsync,
+        original,
+        scan_contents,
+    );
+    appended
+}
+
+#[derive(Default)]
+struct TurnMetricsScan {
+    fingerprint: Option<CapturedJsonlFile>,
+}
+
+const TURN_METRICS_PENDING_FILE: &str = ".turns.jsonl.pending";
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TurnMetricsAppendFailure {
+    PartialWrite,
+    Flush,
+    Sync,
+    DirectorySync,
+    Rollback,
+    MarkerCleanup,
+}
+#[cfg(test)]
+fn turn_metrics_pending_path(path: &Path) -> PathBuf {
+    journal_pending_path(path, TURN_METRICS_PENDING_FILE)
+}
+
+
+
+fn ensure_no_turn_metrics_pending(path: &Path) -> CoreResult<()> {
+    ensure_no_journal_pending(path, TURN_METRICS_PENDING_FILE, "turns.jsonl")
+}
+
+
+#[cfg(unix)]
+fn sync_append_transaction_parent_directory_sync(path: &Path) -> std::io::Result<()> {
+    match path.parent() {
+        Some(parent) => std::fs::File::open(parent)?.sync_all(),
+        None => Ok(()),
+    }
+}
+
+#[cfg(windows)]
+fn sync_append_transaction_parent_directory_sync(_path: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
+fn sync_append_transaction_parent_directory_sync(_path: &Path) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        ErrorKind::Unsupported,
+        "directory sync is unavailable",
+    ))
+}
+fn journal_pending_path(path: &Path, pending_file: &str) -> PathBuf {
+    path.with_file_name(pending_file)
+}
+fn history_pending_path(path: &Path) -> PathBuf {
+    let mut marker_path = path.as_os_str().to_os_string();
+    marker_path.push(".pending");
+    PathBuf::from(marker_path)
+}
+
+fn ensure_no_history_pending(path: &Path) -> CoreResult<()> {
+    match std::fs::symlink_metadata(history_pending_path(path)) {
+        Ok(_) => Err(data_error("agent history: append transaction is pending")),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(_) => Err(data_error("agent history: cannot inspect append state")),
+    }
+}
+
+fn create_history_pending_sync(path: &Path, fsync: bool) -> CoreResult<()> {
+    let marker_path = history_pending_path(path);
+    let marker = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&marker_path)
+        .map_err(|_| data_error("agent history: cannot create pending append marker"))?;
+    if fsync {
+        marker
+            .sync_all()
+            .map_err(|_| data_error("agent history: cannot sync pending append marker"))?;
+        drop(marker);
+        sync_append_transaction_parent_directory_sync(path)
+            .map_err(|_| data_error("agent history: cannot sync pending append marker"))?;
+    }
+    Ok(())
+}
+
+fn clear_history_pending_sync(path: &Path) -> CoreResult<()> {
+    std::fs::remove_file(history_pending_path(path))
+        .map_err(|_| data_error("agent history: cannot remove pending append marker"))
+}
+
+fn ensure_no_journal_pending(
+    path: &Path,
+    pending_file: &str,
+    journal_name: &str,
+) -> CoreResult<()> {
+    match std::fs::symlink_metadata(journal_pending_path(path, pending_file)) {
+        Ok(_) => Err(data_error(format!("{journal_name}: append transaction is pending"))),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(_) => Err(data_error(format!("{journal_name}: cannot inspect append state"))),
+    }
+}
+
+fn create_journal_pending_sync(
+    path: &Path,
+    pending_file: &str,
+    journal_name: &str,
+    fsync: bool,
+) -> CoreResult<()> {
+    let marker_path = journal_pending_path(path, pending_file);
+    let marker = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&marker_path)
+        .map_err(|_| {
+            data_error(format!("{journal_name}: cannot create pending append marker"))
+        })?;
+    if fsync {
+        if marker.sync_all().is_err() {
+            drop(marker);
+            let _ = std::fs::remove_file(&marker_path);
+            return Err(data_error(format!("{journal_name}: cannot sync pending append marker")));
+        }
+        if sync_append_transaction_parent_directory_sync(path).is_err() {
+            drop(marker);
+            let _ = std::fs::remove_file(&marker_path);
+            return Err(data_error(format!("{journal_name}: cannot sync pending append marker")));
+        }
+    }
+    Ok(())
+}
+
+fn clear_journal_pending_sync(
+    path: &Path,
+    pending_file: &str,
+    journal_name: &str,
+) -> CoreResult<()> {
+    std::fs::remove_file(journal_pending_path(path, pending_file))
+        .map_err(|_| data_error(format!("{journal_name}: cannot remove pending append marker")))
+}
+
+fn append_journal_record_sync<F>(
+    path: &Path,
+    pending_file: &str,
+    journal_name: &str,
+    state_name: &str,
+    encoded: &[u8],
+    fsync: bool,
+    original: Option<CapturedJsonlFile>,
+    scan_contents: F,
+    #[cfg(test)] failure: Option<TurnMetricsAppendFailure>,
+) -> CoreResult<bool>
+where
+    F: Fn(&Path) -> CoreResult<Option<CapturedJsonlFile>>,
+{
+    create_journal_pending_sync(path, pending_file, journal_name, fsync)?;
+    let write_result = (|| -> std::io::Result<()> {
+        let mut writer = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+        #[cfg(test)]
+        if failure == Some(TurnMetricsAppendFailure::PartialWrite) {
+            writer.write_all(&encoded[..encoded.len().min(1)])?;
+            return Err(std::io::Error::new(ErrorKind::Other, "injected append failure"));
+        }
+        #[cfg(test)]
+        if failure == Some(TurnMetricsAppendFailure::Rollback) {
+            writer.write_all(encoded)?;
+            writer.write_all(b"\n")?;
+            return Err(std::io::Error::new(ErrorKind::Other, "injected append failure"));
+        }
+        writer.write_all(encoded)?;
+        writer.write_all(b"\n")?;
+        #[cfg(test)]
+        if failure == Some(TurnMetricsAppendFailure::Flush) {
+            return Err(std::io::Error::new(ErrorKind::Other, "injected flush failure"));
+        }
+        writer.flush()?;
+        if fsync {
+            #[cfg(test)]
+            if failure == Some(TurnMetricsAppendFailure::Sync) {
+                return Err(std::io::Error::new(ErrorKind::Other, "injected sync failure"));
+            }
+            writer.sync_data()?;
+            #[cfg(test)]
+            if failure == Some(TurnMetricsAppendFailure::DirectorySync) {
+                return Err(std::io::Error::new(ErrorKind::Other, "injected directory sync failure"));
+            }
+            sync_append_transaction_parent_directory_sync(path)?;
+        }
+        Ok(())
+    })();
+    if write_result.is_err() {
+        #[cfg(test)]
+        let rollback_failure = failure == Some(TurnMetricsAppendFailure::Rollback);
+        #[cfg(test)]
+        let rolled_back = rollback_journal_sync(
+            path,
+            journal_name,
+            original.as_ref(),
+            fsync,
+            &scan_contents,
+            rollback_failure,
+        );
+        #[cfg(not(test))]
+        let rolled_back = rollback_journal_sync(
+            path,
+            journal_name,
+            original.as_ref(),
+            fsync,
+            &scan_contents,
+        );
+        if !rolled_back {
+            return Err(data_error(format!(
+                "{journal_name}: append failed; {state_name} state unresolved"
+            )));
+        }
+        return match clear_journal_pending_sync(path, pending_file, journal_name) {
+            Ok(()) => Err(data_error(format!(
+                "{journal_name}: append failed; original {state_name} restored"
+            ))),
+            Err(_) => Err(data_error(format!(
+                "{journal_name}: append failed; marker cleanup failed"
+            ))),
+        };
+    }
+
+    #[cfg(test)]
+    if failure == Some(TurnMetricsAppendFailure::MarkerCleanup) {
+        return Err(data_error(format!(
+            "{journal_name}: append committed; marker cleanup failed"
+        )));
+    }
+    // Successful unlink is the commit point; no fallible append work follows it.
+    clear_journal_pending_sync(path, pending_file, journal_name)
+        .map_err(|_| {
+            data_error(format!("{journal_name}: append committed; marker cleanup failed"))
+        })?;
+    Ok(true)
+}
+
+fn rollback_journal_sync<F>(
+    path: &Path,
+    journal_name: &str,
+    original: Option<&CapturedJsonlFile>,
+    fsync: bool,
+    scan_contents: &F,
+    #[cfg(test)] failure: bool,
+) -> bool
+where
+    F: Fn(&Path) -> CoreResult<Option<CapturedJsonlFile>>,
+{
+    #[cfg(test)]
+    if failure {
+        return false;
+    }
+    let rollback = (|| -> CoreResult<Option<CapturedJsonlFile>> {
+        match original {
+            Some(original) => {
+                let mut file = std::fs::OpenOptions::new().write(true).open(path)?;
+                file.set_len(original.byte_len)?;
+                file.flush()?;
+                if fsync {
+                    file.sync_data()?;
+                }
+            }
+            None => {
+                match std::fs::remove_file(path) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == ErrorKind::NotFound => {}
+                    Err(_) => {
+                        return Err(data_error(format!(
+                            "{journal_name}: cannot remove failed append"
+                        )))
+                    }
+                }
+                if fsync {
+                    sync_append_transaction_parent_directory_sync(path)
+                        .map_err(|_| data_error(format!("{journal_name}: cannot sync rollback")))?;
+                }
+            }
+        }
+        scan_contents(path)
+    })();
+    match rollback {
+        Ok(restored) => restored.as_ref() == original,
+        Err(_) => false,
+    }
+}
+
+/// Streams the terminal journal once, rejecting pending appends, incomplete records, and
+/// duplicate IDs. When requested, the digest covers the exact bytes without buffering the file.
+fn scan_turn_metrics_sync<F>(
+    path: &Path,
+    fingerprint: bool,
+    observe: F,
+) -> CoreResult<TurnMetricsScan>
+where
+    F: FnMut(TurnMetricsRecord) -> CoreResult<()>,
+{
+    ensure_no_turn_metrics_pending(path)?;
+    scan_turn_metrics_contents_sync(path, fingerprint, observe)
+}
+
+/// Reads journal contents without checking the sentinel; only rollback verification may call
+/// this while its own append marker is held.
+fn scan_turn_metrics_contents_sync<F>(
+    path: &Path,
+    fingerprint: bool,
+    mut observe: F,
+) -> CoreResult<TurnMetricsScan>
+where
+    F: FnMut(TurnMetricsRecord) -> CoreResult<()>,
+{
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            return Ok(TurnMetricsScan::default())
+        }
+        Err(_) => return Err(data_error("turns.jsonl: cannot open journal")),
+    };
+    let mut reader = BufReader::new(file);
+    let mut record_ids = HashSet::new();
+    let mut line = Vec::new();
+    let mut byte_len = 0u64;
+    let mut digest = fingerprint.then(Sha256::new);
+
+    loop {
+        line.clear();
+        let read = reader
+            .read_until(b'\n', &mut line)
+            .map_err(|_| data_error("turns.jsonl: cannot read journal"))?;
+        if read == 0 {
+            break;
+        }
+        byte_len += read as u64;
+        if let Some(digest) = &mut digest {
+            digest.update(&line);
+        }
+        if line.last() != Some(&b'\n') {
+            return Err(data_error("turns.jsonl: incomplete trailing record"));
+        }
+        line.pop();
+        if line.is_empty() {
+            return Err(data_error("turns.jsonl: empty record"));
+        }
+        let record = serde_json::from_slice::<TurnMetricsRecord>(&line)
+            .map_err(|_| data_error("turns.jsonl: invalid record"))?;
+        id::validate_agent_id(&record.agent_id)
+            .map_err(|_| data_error("turns.jsonl: invalid agent id"))?;
+        if !record_ids.insert(record.record_id.clone()) {
+            return Err(data_error("turns.jsonl: duplicate execution record ID"));
+        }
+        observe(record)?;
+    }
+
+    let fingerprint = digest.map(|digest| CapturedJsonlFile {
+        relative_path: "turns.jsonl".to_string(),
+        byte_len,
+        sha256: digest.finalize().into(),
+    });
+    Ok(TurnMetricsScan { fingerprint })
+}
+
+/// Appends one terminal execution under the lease's journal lock. A private marker blocks
+/// readers until commit or an exact rollback is confirmed.
+fn append_turn_metrics_sync(
+    path: &Path,
+    encoded: &[u8],
+    record_id: &str,
+    fsync: bool,
+    #[cfg(test)] failure: Option<TurnMetricsAppendFailure>,
+) -> CoreResult<bool> {
+    let mut duplicate = false;
+    let scan = scan_turn_metrics_sync(path, true, |existing| {
+        duplicate |= existing.record_id.as_str() == record_id;
+        Ok(())
+    })?;
+    if duplicate {
+        return Ok(true);
+    }
+
+    let scan_contents = |path: &Path| {
+        Ok(scan_turn_metrics_contents_sync(path, true, |_| Ok(()))?.fingerprint)
+    };
+    #[cfg(test)]
+    let appended = append_journal_record_sync(
+        path,
+        TURN_METRICS_PENDING_FILE,
+        "turns.jsonl",
+        "journal",
+        encoded,
+        fsync,
+        scan.fingerprint,
+        scan_contents,
+        failure,
+    );
+    #[cfg(not(test))]
+    let appended = append_journal_record_sync(
+        path,
+        TURN_METRICS_PENDING_FILE,
+        "turns.jsonl",
+        "journal",
+        encoded,
+        fsync,
+        scan.fingerprint,
+        scan_contents,
+    );
+    appended
+}
+
+#[cfg(test)]
+mod turn_metrics_append_tests {
+    use super::*;
+    use rcode_protocol::{TurnCompletionStatus, TurnId, TurnMetricsTotals};
+
+    fn record(record_id: &str) -> TurnMetricsRecord {
+        TurnMetricsRecord {
+            record_id: record_id.to_string(),
+            parent_record_id: None,
+            agent_id: AgentId::new("metrics-root"),
+            turn_id: TurnId::new(format!("turn-{record_id}")),
+            status: TurnCompletionStatus::Completed,
+            completed_at_ms: 100,
+            duration_ms: 5,
+            totals: TurnMetricsTotals::default(),
+        }
+    }
+
+    #[test]
+    fn failed_appends_restore_exact_bytes_or_leave_readers_blocked() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let session_dir = temp.path().join("rollback-session");
+        std::fs::create_dir_all(&session_dir).expect("session dir");
+        let path = session_dir.join("turns.jsonl");
+        let initial = record("initial");
+        let encoded = serde_json::to_vec(&initial).expect("encode initial record");
+        assert!(append_turn_metrics_sync(
+            &path,
+            &encoded,
+            &initial.record_id,
+            false,
+            None,
+        )
+        .expect("append initial record"));
+        let before = std::fs::read(&path).expect("read initial journal");
+        assert!(!turn_metrics_pending_path(&path).exists());
+        assert!(append_turn_metrics_sync(
+            &path,
+            &encoded,
+            &initial.record_id,
+            false,
+            None,
+        )
+        .expect("deduplicate initial record"));
+        assert_eq!(std::fs::read(&path).expect("read deduplicated journal"), before);
+
+        let partial = record("partial");
+        let encoded = serde_json::to_vec(&partial).expect("encode partial record");
+        assert!(
+            append_turn_metrics_sync(
+                &path,
+                &encoded,
+                &partial.record_id,
+                false,
+                Some(TurnMetricsAppendFailure::PartialWrite),
+            )
+            .is_err()
+        );
+        assert_eq!(
+            std::fs::read(&path).expect("read rolled-back journal"),
+            before,
+            "a failed partial append restores the exact prior bytes"
+        );
+        assert!(!turn_metrics_pending_path(&path).exists());
+        let flush_failure = record("flush-failure");
+        let encoded = serde_json::to_vec(&flush_failure).expect("encode flush failure record");
+        assert!(
+            append_turn_metrics_sync(
+                &path,
+                &encoded,
+                &flush_failure.record_id,
+                false,
+                Some(TurnMetricsAppendFailure::Flush),
+            )
+            .is_err()
+        );
+        assert_eq!(
+            std::fs::read(&path).expect("read after flush failure"),
+            before,
+            "a flush failure restores the exact prior bytes"
+        );
+        assert!(!turn_metrics_pending_path(&path).exists());
+
+        let sync_failure = record("sync-failure");
+        let encoded = serde_json::to_vec(&sync_failure).expect("encode sync failure record");
+        assert!(
+            append_turn_metrics_sync(
+                &path,
+                &encoded,
+                &sync_failure.record_id,
+                true,
+                Some(TurnMetricsAppendFailure::Sync),
+            )
+            .is_err()
+        );
+        assert_eq!(
+            std::fs::read(&path).expect("read after sync failure"),
+            before,
+            "a sync failure restores the exact prior bytes"
+        );
+        assert!(!turn_metrics_pending_path(&path).exists());
+        let directory_sync_failure = record("directory-sync-failure");
+        let encoded = serde_json::to_vec(&directory_sync_failure)
+            .expect("encode directory sync failure record");
+        assert!(
+            append_turn_metrics_sync(
+                &path,
+                &encoded,
+                &directory_sync_failure.record_id,
+                true,
+                Some(TurnMetricsAppendFailure::DirectorySync),
+            )
+            .is_err()
+        );
+        assert_eq!(
+            std::fs::read(&path).expect("read after directory sync failure"),
+            before,
+            "a precommit directory sync failure restores the original journal"
+        );
+        assert!(!turn_metrics_pending_path(&path).exists());
+
+        let unresolved = record("unresolved");
+        let encoded = serde_json::to_vec(&unresolved).expect("encode unresolved record");
+        assert!(
+            append_turn_metrics_sync(
+                &path,
+                &encoded,
+                &unresolved.record_id,
+                false,
+                Some(TurnMetricsAppendFailure::Rollback),
+            )
+            .is_err()
+        );
+        assert!(turn_metrics_pending_path(&path).exists());
+        assert!(
+            scan_turn_metrics_sync(&path, false, |_| Ok(())).is_err(),
+            "an unresolved append marker blocks journal readers"
+        );
+        let mut observed = 0;
+        assert!(
+            scan_turn_metrics_contents_sync(&path, false, |_| {
+                observed += 1;
+                Ok(())
+            })
+            .is_ok()
+        );
+        assert_eq!(observed, 2, "the uncommitted append is otherwise parseable");
+
+        let cleanup_dir = temp.path().join("cleanup-session");
+        std::fs::create_dir_all(&cleanup_dir).expect("cleanup session dir");
+        let cleanup_path = cleanup_dir.join("turns.jsonl");
+        let committed = record("committed");
+        let encoded = serde_json::to_vec(&committed).expect("encode committed record");
+        assert!(
+            append_turn_metrics_sync(
+                &cleanup_path,
+                &encoded,
+                &committed.record_id,
+                false,
+                Some(TurnMetricsAppendFailure::MarkerCleanup),
+            )
+            .is_err()
+        );
+        assert!(turn_metrics_pending_path(&cleanup_path).exists());
+        assert!(
+            scan_turn_metrics_sync(&cleanup_path, false, |_| Ok(())).is_err(),
+            "a committed journal with unconfirmed marker cleanup remains unreadable"
+        );
+    }
+    #[test]
+    fn child_registry_append_uses_the_fail_closed_journal_boundary() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let session_dir = temp.path().join("child-registry");
+        std::fs::create_dir_all(&session_dir).expect("session dir");
+        let path = session_dir.join("children.jsonl");
+        let initial = ChildConversation {
+            child_agent_id: AgentId::new("child-one"),
+            parent_agent_id: AgentId::new("root-agent"),
+            role: Some("worker".to_string()),
+            context_mode: rcode_protocol::ContextMode::Isolated,
+        };
+        let encoded = serde_json::to_vec(&initial).expect("encode initial child");
+        assert!(append_child_conversation_sync(&path, &encoded, &initial, false, None)
+            .expect("append initial child"));
+        let before = std::fs::read(&path).expect("read initial registry");
+
+        let partial = ChildConversation {
+            child_agent_id: AgentId::new("child-two"),
+            ..initial.clone()
+        };
+        let encoded = serde_json::to_vec(&partial).expect("encode partial child");
+        assert!(
+            append_child_conversation_sync(
+                &path,
+                &encoded,
+                &partial,
+                false,
+                Some(TurnMetricsAppendFailure::PartialWrite),
+            )
+            .is_err()
+        );
+        assert_eq!(
+            std::fs::read(&path).expect("read rolled-back registry"),
+            before,
+            "a failed child append restores the exact prior bytes"
+        );
+        assert!(
+            !journal_pending_path(&path, CHILD_CONVERSATIONS_PENDING_FILE).exists(),
+            "a confirmed rollback clears the child sentinel"
+        );
+
+        let unresolved = ChildConversation {
+            child_agent_id: AgentId::new("child-three"),
+            ..initial
+        };
+        let encoded = serde_json::to_vec(&unresolved).expect("encode unresolved child");
+        assert!(
+            append_child_conversation_sync(
+                &path,
+                &encoded,
+                &unresolved,
+                false,
+                Some(TurnMetricsAppendFailure::Rollback),
+            )
+            .is_err()
+        );
+        assert!(
+            journal_pending_path(&path, CHILD_CONVERSATIONS_PENDING_FILE).exists(),
+            "an unresolved child rollback retains the sentinel"
+        );
+        assert!(
+            scan_child_conversations_sync(&path, false, |_| Ok(())).is_err(),
+            "the unresolved append blocks child readers"
+        );
+    }
+
+}
+
 
 fn checkpoint_file(relative_path: String, bytes: &[u8]) -> CapturedJsonlFile {
     let sha256: [u8; 32] = Sha256::digest(bytes).into();
     CapturedJsonlFile { relative_path, byte_len: bytes.len() as u64, sha256 }
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MessageAppendFailure {
+    AfterWrite,
+    Sync,
+    Compaction,
+    MarkerCleanup,
 }
 
 /// Complete synchronous append transaction: boundary validation, fresh handle, separator,
@@ -906,9 +1941,12 @@ fn append_message_sync(
     encoded: &[u8],
     hot: HotSettings,
     #[cfg(test)] pause: &TestPause,
+    #[cfg(test)] failure: Option<MessageAppendFailure>,
 ) -> CoreResult<()> {
+    ensure_no_history_pending(path)?;
     std::fs::create_dir_all(agents_dir)?;
     let needs_separator = append_boundary_sync(path)?;
+    create_history_pending_sync(path, hot.fsync_on_append)?;
     let mut writer =
         std::fs::OpenOptions::new().create(true).append(true).open(path)?;
     if needs_separator {
@@ -917,15 +1955,27 @@ fn append_message_sync(
     writer.write_all(encoded)?;
     #[cfg(test)]
     pause.point();
+    #[cfg(test)]
+    if failure == Some(MessageAppendFailure::AfterWrite) {
+        return Err(std::io::Error::new(ErrorKind::Other, "injected history append failure").into());
+    }
     writer.flush()?;
     if hot.fsync_on_append {
+        #[cfg(test)]
+        if failure == Some(MessageAppendFailure::Sync) {
+            return Err(std::io::Error::new(ErrorKind::Other, "injected history sync failure").into());
+        }
         writer.sync_data()?;
     }
     drop(writer);
 
     if let Some(max_messages) = hot.max_messages_per_context {
-        let mut messages = read_messages_sync(path)?;
+        let mut messages = read_messages_contents_sync(path)?;
         if prune_messages(&mut messages, Some(max_messages)) {
+            #[cfg(test)]
+            if failure == Some(MessageAppendFailure::Compaction) {
+                return Err(data_error("injected history retention failure"));
+            }
             let encoded = serialize_messages(&messages)?;
             #[cfg(test)]
             write_atomic_sync(path, &encoded, hot.fsync_on_append, pause)?;
@@ -933,7 +1983,14 @@ fn append_message_sync(
             write_atomic_sync(path, &encoded, hot.fsync_on_append)?;
         }
     }
-    Ok(())
+    if hot.fsync_on_append {
+        sync_append_transaction_parent_directory_sync(path)?;
+    }
+    #[cfg(test)]
+    if failure == Some(MessageAppendFailure::MarkerCleanup) {
+        return Err(data_error("injected history marker cleanup failure"));
+    }
+    clear_history_pending_sync(path)
 }
 
 /// Complete synchronous point-in-time history replace used by `fork_messages`.
@@ -941,13 +1998,128 @@ fn replace_history_sync(
     source_path: &Path,
     target_path: &Path,
     fsync: bool,
+    history: ForkHistory,
     #[cfg(test)] pause: &TestPause,
 ) -> CoreResult<()> {
-    let messages = read_messages_sync(source_path)?;
+    ensure_no_history_pending(source_path)?;
+    ensure_no_history_pending(target_path)?;
+    #[cfg(test)]
+    let replaced = replace_history_contents_sync(source_path, target_path, fsync, history, pause);
+    #[cfg(not(test))]
+    let replaced = replace_history_contents_sync(source_path, target_path, fsync, history);
+    replaced
+}
+
+/// Applies exact self-fork and ASCII-case-alias rules while holding the single folded context
+/// lock. Both marker paths are checked before self/alias classification or history inspection.
+fn replace_folded_history_sync(
+    source_path: &Path,
+    target_path: &Path,
+    source_agent: &AgentId,
+    target_agent: &AgentId,
+    fsync: bool,
+    history: ForkHistory,
+    #[cfg(test)] pause: &TestPause,
+) -> CoreResult<()> {
+    ensure_no_history_pending(source_path)?;
+    ensure_no_history_pending(target_path)?;
+
+    if source_agent == target_agent {
+        return same_history_fork_result(history);
+    }
+
+    let source_metadata = history_metadata_sync(source_path)?;
+    let target_metadata = history_metadata_sync(target_path)?;
+    if source_metadata.is_none() && target_metadata.is_none() {
+        return Err(data_error("case-variant agent histories are both missing"));
+    }
+    if let (Some(source_metadata), Some(target_metadata)) =
+        (source_metadata.as_ref(), target_metadata.as_ref())
+    {
+        if same_history_entry_sync(
+            source_path,
+            target_path,
+            source_metadata,
+            target_metadata,
+        )? {
+            return same_history_fork_result(history);
+        }
+    }
+
+    #[cfg(test)]
+    let replaced = replace_history_contents_sync(source_path, target_path, fsync, history, pause);
+    #[cfg(not(test))]
+    let replaced = replace_history_contents_sync(source_path, target_path, fsync, history);
+    replaced
+}
+
+fn same_history_fork_result(history: ForkHistory) -> CoreResult<()> {
+    match history {
+        ForkHistory::Exact => Ok(()),
+        ForkHistory::Child(_) => Err(data_error("child history cannot be forked onto itself")),
+    }
+}
+
+fn history_metadata_sync(path: &Path) -> CoreResult<Option<std::fs::Metadata>> {
+    match std::fs::metadata(path) {
+        Ok(metadata) => Ok(Some(metadata)),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn same_history_entry_sync(
+    _source_path: &Path,
+    _target_path: &Path,
+    _source_metadata: &std::fs::Metadata,
+    _target_metadata: &std::fs::Metadata,
+) -> CoreResult<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(_source_metadata.dev() == _target_metadata.dev()
+            && _source_metadata.ino() == _target_metadata.ino())
+    }
+
+    #[cfg(windows)]
+    {
+        // canonicalize uses Windows' normalized name, preserving the on-disk spelling. Do not
+        // ASCII-fold these paths: a case-sensitive directory may contain distinct histories.
+        let source_canonical = std::fs::canonicalize(_source_path)?;
+        let target_canonical = std::fs::canonicalize(_target_path)?;
+        Ok(source_canonical.as_os_str() == target_canonical.as_os_str())
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (_source_path, _target_path, _source_metadata, _target_metadata);
+        Err(std::io::Error::new(
+            ErrorKind::Unsupported,
+            "cannot establish agent history identity on this platform",
+        )
+        .into())
+    }
+}
+
+fn replace_history_contents_sync(
+    source_path: &Path,
+    target_path: &Path,
+    fsync: bool,
+    history: ForkHistory,
+    #[cfg(test)] pause: &TestPause,
+) -> CoreResult<()> {
+    let messages = read_messages_contents_sync(source_path)?;
+    let retained = match history {
+        ForkHistory::Exact => messages.as_slice(),
+        ForkHistory::Child(active_call_ids) => {
+            child_history_prefix(&messages, active_call_ids.as_deref())
+                .map_err(data_error)?
+        }
+    };
     if let Some(parent) = target_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let encoded = serialize_messages(&messages)?;
+    let encoded = serialize_messages(retained)?;
     #[cfg(test)]
     let replaced = write_atomic_sync(target_path, &encoded, fsync, pause);
     #[cfg(not(test))]
@@ -1064,6 +2236,138 @@ impl TestPause {
         if let Some(gate) = &self.gate {
             gate.enter();
         }
+    }
+}
+#[cfg(test)]
+mod message_history_pending_tests {
+    use super::*;
+
+    fn message(content: &str, timestamp_ms: u64) -> DialogMessage {
+        DialogMessage::user(content, timestamp_ms)
+    }
+
+    fn append(
+        path: &Path,
+        message: DialogMessage,
+        hot: HotSettings,
+        failure: Option<MessageAppendFailure>,
+    ) -> CoreResult<()> {
+        let encoded = serialize_messages(std::slice::from_ref(&message))?;
+        append_message_sync(
+            path,
+            path.parent().expect("history parent"),
+            &encoded,
+            hot,
+            &TestPause { gate: None },
+            failure,
+        )
+    }
+
+    #[test]
+    fn failed_message_appends_leave_agent_barriers() {
+        let cases = [
+            (
+                MessageAppendFailure::AfterWrite,
+                HotSettings { max_messages_per_context: None, fsync_on_append: false },
+            ),
+            (
+                MessageAppendFailure::Sync,
+                HotSettings { max_messages_per_context: None, fsync_on_append: true },
+            ),
+            (
+                MessageAppendFailure::Compaction,
+                HotSettings { max_messages_per_context: Some(1), fsync_on_append: false },
+            ),
+            (
+                MessageAppendFailure::MarkerCleanup,
+                HotSettings { max_messages_per_context: None, fsync_on_append: true },
+            ),
+        ];
+        let temp = tempfile::tempdir().expect("history temp dir");
+        for (index, (failure, hot)) in cases.into_iter().enumerate() {
+            let path = temp.path().join(format!("agent-{index}.jsonl"));
+            append(&path, message("committed", 1), hot, None)
+                .expect("commit initial history");
+            assert!(
+                !history_pending_path(&path).exists(),
+                "a successful append clears its marker"
+            );
+            let previously_committed = std::fs::read(&path).expect("read committed history");
+
+            assert!(
+                append(&path, message("unresolved", 2), hot, Some(failure)).is_err(),
+                "injected failure {failure:?} must fail the append"
+            );
+            assert!(history_pending_path(&path).exists());
+            let raw = std::fs::read(&path).expect("read unresolved history");
+            assert!(
+                raw.starts_with(&previously_committed),
+                "failed append preserves the previously successful record"
+            );
+            assert!(read_messages_sync(&path).is_err());
+
+            assert!(
+                append(&path, message("must not append", 3), hot, None).is_err(),
+                "a subsequent append must be blocked"
+            );
+            assert_eq!(std::fs::read(&path).expect("history after blocked append"), raw);
+        }
+    }
+
+    #[test]
+    fn invalid_trailing_history_is_rejected_before_marker_creation() {
+        let temp = tempfile::tempdir().expect("history temp dir");
+        let path = temp.path().join("invalid.jsonl");
+        let original = b"{\"invalid\":\n".to_vec();
+        std::fs::write(&path, &original).expect("write invalid history");
+
+        assert!(
+            append(
+                &path,
+                message("must not append", 1),
+                HotSettings { max_messages_per_context: None, fsync_on_append: false },
+                None,
+            )
+            .is_err()
+        );
+        assert_eq!(std::fs::read(&path).expect("read invalid history"), original);
+        assert!(!history_pending_path(&path).exists());
+    }
+
+    #[test]
+    fn history_pending_markers_block_forks_as_source_or_target() {
+        let temp = tempfile::tempdir().expect("history temp dir");
+        let source = temp.path().join("source.jsonl");
+        let target = temp.path().join("target.jsonl");
+        append(
+            &source,
+            message("source", 1),
+            HotSettings { max_messages_per_context: None, fsync_on_append: false },
+            None,
+        )
+        .expect("commit source history");
+        std::fs::write(history_pending_path(&target), b"").expect("create target-only marker");
+        assert!(replace_history_sync(
+            &source,
+            &target,
+            false,
+            ForkHistory::Exact,
+            &TestPause { gate: None },
+        )
+        .is_err());
+        assert!(!target.exists(), "a pending target is never created or replaced");
+
+        std::fs::remove_file(history_pending_path(&target)).expect("remove test marker");
+        std::fs::write(history_pending_path(&source), b"").expect("create source marker");
+        assert!(replace_history_sync(
+            &source,
+            &target,
+            false,
+            ForkHistory::Child(None),
+            &TestPause { gate: None },
+        )
+        .is_err());
+        assert!(!target.exists(), "a pending source is never forked");
     }
 }
 

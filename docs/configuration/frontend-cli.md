@@ -16,8 +16,9 @@ Use `[frontend_cli]` to adjust the interactive chatbot prompt, local history, an
 | `show_tool_output` | Boolean; `true` | Shows tool start/completion notices and raw tool output chunks. Set it to `false` to reduce terminal noise. |
 | `enable_mouse_scroll` | Boolean; `false` | Enables mouse-wheel transcript scrolling in the TUI when true. Hot-reloadable. |
 | `show_thinking` | Boolean; `false` | TUI-only display preference. When true, expands provider-supplied thinking text in the live and replayed transcript instead of one `thinking` hint per turn. Display-only and hot-reloadable; see [Thinking display](#thinking-display). |
-| `status_bar` | Array of strings; `["{turn_status}", "{background_busy}", "{model}", "config v{config_version}"]` | TUI status-bar templates. Each string supports `{key}` substitutions and formatting tags; see [TUI formatting and status bar](#tui-formatting-and-status-bar). |
-| `divider_color` | String; `"dark_gray"` | TUI divider color, drawn immediately above the status bar. |
+| `top_status_bar` | Array of strings; `["{session}"]` | TUI top status-bar templates, replacing the former top session-list/header display. Uses the same template syntax as `status_bar`. An empty array hides the top bar and its divider; the bottom bar remains visible. |
+| `status_bar` | Array of strings; `["{turn_status}", "{background_busy}", "{model}", "config v{config_version}"]` | TUI bottom status-bar templates; each string supports `{key}` substitutions and formatting tags. |
+| `divider_color` | String; `"dark_gray"` | TUI divider color, drawn immediately below the top status bar and hidden with it when `top_status_bar = []`. |
 
 ## TUI keybindings
 
@@ -89,7 +90,7 @@ The `/thinking` choice is temporary. Whenever rcode applies a newer effective co
 
 ## TUI formatting and status bar
 
-These settings apply to builds compiled with `--features tui`. The TUI prompt and each `status_bar` template accept `{bold}`, `{italic}`, `{dim}`, `{underline}`, `{rust}` (foreground `#CE412B`), `{#RRGGBB}` (foreground), `{bg:#RRGGBB}` (background), and `{reset}`. <span v-pre>Use `{{` and `}}` for literal braces: `{{ready}}` renders as `{ready}`.</span> When `prompt` is omitted, the default `"rcode> "` receives an implicit `{rust}` tag; an explicitly configured prompt does not. The formatted prompt appears in the input bar, the submitted-input echo, and replayed user messages, but styling applies only to the prompt prefix, never to the message text; continuation lines align with the prefix's visible width. Rendered output keeps the same spacing live and in replay: a submitted-input echo, each completed turn output block, and each notice end with one trailing blank line, and adjacent block boundaries do not add a second. Replay does not add notices absent from the stored messages.
+These settings apply to builds compiled with `--features tui`. The TUI prompt and both status-bar template fields, `top_status_bar` and `status_bar`, accept `{bold}`, `{italic}`, `{dim}`, `{underline}`, `{rust}` (foreground `#CE412B`), `{#RRGGBB}` (foreground), `{bg:#RRGGBB}` (background), and `{reset}`. Both fields use the same template syntax. <span v-pre>Use `{{` and `}}` for literal braces: `{{ready}}` renders as `{ready}`.</span> When `prompt` is omitted, the default `"rcode> "` receives an implicit `{rust}` tag; an explicitly configured prompt does not. The formatted prompt appears in the input bar, the submitted-input echo, and replayed user messages, but styling applies only to the prompt prefix, never to the message text; continuation lines align with the prefix's visible width. Rendered output keeps the same spacing live and in replay: a submitted-input echo, each completed turn output block, and each notice end with one trailing blank line, and adjacent block boundaries do not add a second. Replay does not add notices absent from the stored messages.
 
 ```toml
 [frontend_cli]
@@ -103,7 +104,7 @@ status_bar = [
 divider_color = "rust"
 ```
 
-`divider_color` sets the one-row separator directly above the status bar. Accepted values are `dark_gray` (default), `gray`, `black`, `white`, `red`, `green`, `yellow`, `blue`, `magenta`, `cyan`, `rust` (`#CE412B`), and `#RRGGBB`.
+`divider_color` sets the one-row separator immediately below the top status bar. Accepted values are `dark_gray` (default), `gray`, `black`, `white`, `red`, `green`, `yellow`, `blue`, `magenta`, `cyan`, `rust` (`#CE412B`), and `#RRGGBB`. The layout reserves space for the input and transcript; when there is not room for the top bar and divider as a pair, it omits both and favors keeping the bottom `status_bar`.
 
 ## TUI code syntax highlighting
 
@@ -122,17 +123,43 @@ Unknown or missing labels and indented code are not guessed or syntax-highlighte
 
 Token styles use the existing foreground-only palette: keywords and storage are magenta; comments are dim dark gray; strings are green; numbers and constants are yellow; functions are bold cyan; types are light cyan; tags are blue; attributes are yellow; and variables are blue. Markdown and code rendering add no background color or reverse video. Explicit formatting such as `{bg:#202020}` remains available for the prompt and status bar.
 
-Each status-bar template uses `{key}` substitutions from the shared root `StatusBarRegistry`; the TUI passes the focused session ID to every provider. Built-in keys are:
+Both templates use `{key}` substitutions: provider-backed values come from the root `StatusBarRegistry`, and the TUI also supplies the session and metrics placeholders below. The TUI passes the focused session ID to status-bar providers.
 
-| Key | Owner | Value |
+| Key | Source | Value |
 | --- | --- | --- |
-| `turn_status` | `rcode-agent-runtime` | Active-turn status for the focused session; empty when no turn is active. |
-| `model` | `rcode-agent-runtime` | Active model specification for the focused session; empty when unavailable. |
-| `session` | `rcode-agent-runtime` | Session title, or its ID when untitled; empty when no session applies. |
-| `background_busy` | `rcode-agent-runtime` | Busy background-session count; empty when none are busy. |
-| `config_version` | `rcode-config-loader` | Effective configuration version as a decimal string. |
+| `turn_status` | `rcode-agent-runtime` provider | Active-turn status for the focused session; empty when idle. |
+| `model` | `rcode-agent-runtime` provider | Active model specification for the focused session; empty when unavailable. |
+| `session` | `rcode-agent-runtime` provider | Focused session title, or its ID when untitled; empty when no session applies. |
+| `background_busy` | `rcode-agent-runtime` provider | Busy background-session count; empty when none are busy. |
+| `config_version` | `rcode-config-loader` provider | Effective configuration version as a decimal string. |
+| `session_state` | CLI focused-session state | `busy`, `idle`, or `unknown`. |
+| `session_created_at_ms` | Focused `SessionMeta` | `created_at_ms` in Unix milliseconds. |
+| `last_root_turn_status` | `TurnMetricsSummary` | Last root turn's `TurnCompletionStatus` in snake_case. |
+| `last_root_turn_completed_at_ms` | `TurnMetricsSummary` | Last root turn completion time in Unix milliseconds. |
+| `last_root_turn_duration_ms` | `TurnMetricsSummary` | Last root turn duration in milliseconds. |
+| `live_session_count` | `SessionController` | Active session count for this process; stored-only sessions are excluded. |
+| `recorded_root_turns` | `TurnMetricsSummary` | Recorded root-turn count. |
+| `recorded_subagent_turns` | `TurnMetricsSummary` | Recorded subagent-turn count. |
+| `provider_completed_responses` | `TurnMetricsSummary` | Completed provider responses across root and subagent turns. |
+| `tool_successes` | `TurnMetricsSummary` | Recorded tool successes across root and subagent turns. |
+| `tool_failures` | `TurnMetricsSummary` | Recorded tool failures across root and subagent turns. |
+| `input_tokens` | `TurnMetricsSummary` | Recorded input-token total across root and subagent turns. |
+| `output_tokens` | `TurnMetricsSummary` | Recorded output-token total across root and subagent turns. |
+| `cache_read_input_tokens` | `TurnMetricsSummary` | Recorded cache-read input-token total across root and subagent turns. |
+| `cache_write_input_tokens` | `TurnMetricsSummary` | Recorded cache-write input-token total across root and subagent turns. |
+| `subagent_provider_completed_responses` | `TurnMetricsSummary.subagent_totals` | Completed provider responses for subagent turns only. |
+| `subagent_tool_successes` | `TurnMetricsSummary.subagent_totals` | Recorded tool successes for subagent turns only. |
+| `subagent_tool_failures` | `TurnMetricsSummary.subagent_totals` | Recorded tool failures for subagent turns only. |
+| `subagent_input_tokens` | `TurnMetricsSummary.subagent_totals` | Recorded input-token total for subagent turns only. |
+| `subagent_output_tokens` | `TurnMetricsSummary.subagent_totals` | Recorded output-token total for subagent turns only. |
+| `subagent_cache_read_input_tokens` | `TurnMetricsSummary.subagent_totals` | Recorded cache-read input-token total for subagent turns only. |
+| `subagent_cache_write_input_tokens` | `TurnMetricsSummary.subagent_totals` | Recorded cache-write input-token total for subagent turns only. |
 
-User extensions can register additional keys. A missing registry, missing provider, or provider result of `None` substitutes as empty; empty rendered items are filtered out, and the remaining items are joined with ` · `. The TUI refreshes the status bar after `status_bar.updated` and relevant session, turn, metadata, or configuration changes without appending transcript content. Turn status is available in the status bar (`turn_status`), with no duplicate badge in the input bar. A busy focused session still blocks normal turn submission until its active turn completes.
+Missing providers, `None` results, or a missing registry substitute as empty; empty rendered items are filtered out, and the remaining items are joined with ` · `. Unavailable summaries or reads, absent last-root records, unsupported child-only totals, and unreported token dimensions are unknown and render empty, never as zero. Token sums are exact only when every completed response reported that dimension and no overflow occurred; otherwise they render as `≥<known_sum>`. Saturated `u64` counters render as `≥<value>`. These are recorded lower bounds, not billing totals.
+
+Provider values and TUI display values are distinct. For TUI display, `{session}` uses the focused title only when it does not contain the full `SessionId`; otherwise it shows a generic ID-free label. `{turn_status}` shows only the focused session's active-turn status and never includes a full session ID. Both are empty without a focused session, and `{turn_status}` is empty when that session is idle. These display rules do not change provider return values, other substitutions (including `{background_busy}`), or the daemon's `status.get`.
+
+User extensions can register additional keys. The TUI refreshes both bars after `status_bar.updated` and relevant session, turn, metadata, or configuration changes without appending transcript content. Turn status is available in either bar, with no duplicate badge in the input bar. A busy focused session still blocks normal turn submission until its active turn completes.
 
 
 

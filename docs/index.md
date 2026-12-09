@@ -4,7 +4,7 @@ layout: home
 hero:
   name: rcode
   text: Spec-driven AI coding agent in Rust
-  tagline: A domain-free async microkernel with compile-time extension discovery, crash-safe JSONL sessions, and standalone presets.
+  tagline: A domain-free async microkernel with compile-time extension discovery, JSONL session persistence, and standalone presets.
   image:
     src: /hero-diagram.svg
     alt: rcode microkernel and extension topology
@@ -30,8 +30,8 @@ features:
     title: Pure-Rust networking and TLS
     details: HTTP and TLS run on reqwest with rustls, ring, and bundled WebPKI roots, keeping builds free of openssl-sys and native-tls.
   - icon: '<svg xmlns="http://www.w3.org/2000/svg" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v6c0 1.66 3.58 3 8 3s8-1.34 8-3V5"/><path d="M4 11v6c0 1.66 3.58 3 8 3s8-1.34 8-3v-6"/></svg>'
-    title: Crash-safe persistence and checkpoints
-    details: Append-only JSONL session storage with fsync_on_append enabled in presets and cross-process leases, paired with generational file-backed checkpoints.
+    title: Session persistence and checkpoints
+    details: Append-only JSONL session storage with fsync_on_append enabled in presets and cross-process leases, paired with generational file-backed checkpoints. See the [session-store configuration](/configuration/session-store) page for platform durability limits.
   - icon: '<svg xmlns="http://www.w3.org/2000/svg" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>'
     title: Standalone runnable presets
     details: Pick rcode-chatbot for interactive CLI or opt-in TUI, rcode-daemon for headless JSON-RPC 2.0, or rcode-minimal as a clean composition starter.

@@ -4,11 +4,11 @@ use rcode_core::{ConfigDocument, ScopeFilter};
 use rcode_protocol::{
     AgentId, CommandArgKind, CommandOutput, DialogMessage, LlmResponseChunkEvent,
     SessionClosedEvent, SessionCreatedEvent, SessionLease, SessionMeta, SharedCommand,
-    StatusBarItemProvider,
+    StatusBarItemProvider, StatusBarUpdatedEvent, TurnMetricsSummary, TurnMetricsTotals,
 };
 use serde_json::{json, Map, Value};
 use std::time::Duration;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 const WAIT: Duration = Duration::from_secs(5);
@@ -31,16 +31,31 @@ fn fixture_error() -> CoreError {
     }
 }
 
+fn metric_summary(root_turns: u64, subagent_turns: u64) -> TurnMetricsSummary {
+    TurnMetricsSummary {
+        root_turns,
+        subagent_turns,
+        subagent_totals: Some(TurnMetricsTotals::default()),
+        ..TurnMetricsSummary::default()
+    }
+}
+
 struct TestController {
     live: Mutex<Vec<SessionMeta>>,
     stored: Vec<SessionMeta>,
     attached: Mutex<Vec<SessionId>>,
     loaded: Mutex<Vec<SessionId>>,
     created: Mutex<usize>,
+    active_list_calls: Mutex<usize>,
+    metric_reads: Mutex<Vec<SessionId>>,
+    metrics: Mutex<HashMap<SessionId, TurnMetricsSummary>>,
+    metric_gates: Mutex<VecDeque<(SessionId, oneshot::Receiver<Option<TurnMetricsSummary>>)>>,
+    history_gates: Mutex<VecDeque<(SessionId, oneshot::Receiver<Vec<DialogMessage>>)>>,
+    session_lease: Arc<tokio::sync::Mutex<()>>,
+    close_waiting: Mutex<Option<oneshot::Sender<()>>>,
     fail_attach: Option<SessionId>,
     fail_seed: Option<SessionId>,
 }
-
 #[async_trait]
 impl SessionController for TestController {
     async fn create_session(
@@ -60,6 +75,7 @@ impl SessionController for TestController {
     }
 
     async fn list_active_sessions(&self) -> CoreResult<Vec<SessionMeta>> {
+        *self.active_list_calls.lock().expect("active list lock") += 1;
         Ok(self.live.lock().expect("live lock").clone())
     }
 
@@ -81,6 +97,10 @@ impl SessionController for TestController {
     }
 
     async fn close_session(&self, session_id: &SessionId, _reason: String) -> CoreResult<()> {
+        if let Some(waiting) = self.close_waiting.lock().expect("close waiter lock").take() {
+            let _ = waiting.send(());
+        }
+        let _lease = Arc::clone(&self.session_lease).lock_owned().await;
         self.live.lock().expect("live lock").retain(|meta| &meta.session_id != session_id);
         Ok(())
     }
@@ -98,7 +118,41 @@ impl SessionController for TestController {
         if self.fail_seed.as_ref() == Some(session_id) {
             return Err(fixture_error());
         }
+        let gate = {
+            let mut gates = self.history_gates.lock().expect("history gates lock");
+            gates.iter().position(|(id, _)| id == session_id)
+                .and_then(|index| gates.remove(index).map(|(_, receiver)| receiver))
+        };
+        if let Some(gate) = gate {
+            return Ok(gate.await.unwrap_or_default());
+        }
         Ok(vec![DialogMessage::user(format!("history for {}", session_id.0), 1)])
+    }
+    async fn load_turn_metrics_summary(
+        &self,
+        session_id: &SessionId,
+    ) -> CoreResult<Option<TurnMetricsSummary>> {
+        let _lease = Arc::clone(&self.session_lease).lock_owned().await;
+        self.metric_reads
+            .lock()
+            .expect("metric reads lock")
+            .push(session_id.clone());
+        let gate = {
+            let mut gates = self.metric_gates.lock().expect("metric gates lock");
+            gates
+                .iter()
+                .position(|(id, _)| id == session_id)
+                .and_then(|index| gates.remove(index).map(|(_, receiver)| receiver))
+        };
+        if let Some(gate) = gate {
+            return Ok(gate.await.unwrap_or(None));
+        }
+        Ok(self
+            .metrics
+            .lock()
+            .expect("metrics lock")
+            .get(session_id)
+            .cloned())
     }
 }
 
@@ -138,6 +192,9 @@ struct ViewSnapshot {
     sessions: Vec<SessionId>,
     local_state_dir: PathBuf,
     status: BTreeMap<String, String>,
+    top_status_bar: Vec<String>,
+    bottom_status_bar: Vec<String>,
+    sync_count: usize,
 }
 
 #[derive(Default)]
@@ -146,6 +203,8 @@ struct SurfaceLog {
     forgotten: Vec<SessionId>,
     writes: Vec<String>,
     prompt_explicit_at_seed: Vec<bool>,
+    timeline: Vec<String>,
+    sync_count: usize,
 }
 
 struct TestSurface {
@@ -153,16 +212,19 @@ struct TestSurface {
     views: mpsc::UnboundedSender<ViewSnapshot>,
     log: Arc<Mutex<SurfaceLog>>,
     prompt_explicit: bool,
+    status_bar: bool,
 }
 
 #[async_trait]
 impl Surface for TestSurface {
     fn accepts_input_while_busy(&self) -> bool { true }
     fn isolates_session_transcripts(&self) -> bool { true }
-    fn supports_status_bar(&self) -> bool { true }
+    fn supports_status_bar(&self) -> bool { self.status_bar }
 
     async fn write(&mut self, _kind: OutputKind, content: &str, _chunk: bool) -> CoreResult<()> {
-        self.log.lock().expect("surface lock").writes.push(content.to_string());
+        let mut log = self.log.lock().expect("surface lock");
+        log.writes.push(content.to_string());
+        log.timeline.push(format!("write:{content}"));
         Ok(())
     }
 
@@ -174,11 +236,14 @@ impl Surface for TestSurface {
         let mut log = self.log.lock().expect("surface lock");
         log.seeded.push((session_id.clone(), messages.to_vec()));
         log.prompt_explicit_at_seed.push(self.prompt_explicit);
+        log.timeline.push(format!("seed:{}", session_id.0));
         Ok(())
     }
 
     async fn forget_session(&mut self, session_id: &SessionId) -> CoreResult<()> {
-        self.log.lock().expect("surface lock").forgotten.push(session_id.clone());
+        let mut log = self.log.lock().expect("surface lock");
+        log.forgotten.push(session_id.clone());
+        log.timeline.push(format!("forget:{}", session_id.0));
         Ok(())
     }
 
@@ -188,11 +253,23 @@ impl Surface for TestSurface {
 
     fn sync(&mut self, view: &UiView<'_>) -> CoreResult<()> {
         self.prompt_explicit = view.prompt_explicit;
+        let sync_count = {
+            let mut log = self.log.lock().expect("surface lock");
+            log.sync_count += 1;
+            log.timeline.push(format!(
+                "sync:{}",
+                view.focused.map_or("none", |session_id| session_id.0.as_str())
+            ));
+            log.sync_count
+        };
         let _ = self.views.send(ViewSnapshot {
             focused: view.focused.cloned(),
             sessions: view.sessions.iter().map(|meta| meta.session_id.clone()).collect(),
             local_state_dir: view.config.local_state_dir.clone(),
             status: (*view.status_items).clone(),
+            top_status_bar: view.config.top_status_bar.clone(),
+            bottom_status_bar: view.config.status_bar.clone(),
+            sync_count,
         });
         Ok(())
     }
@@ -306,6 +383,7 @@ struct Harness {
     views: mpsc::UnboundedReceiver<ViewSnapshot>,
     task: JoinHandle<CoreResult<()>>,
     initial: ViewSnapshot,
+    config_frozen: bool,
 }
 
 impl Harness {
@@ -317,6 +395,29 @@ impl Harness {
         fail_seed: Option<&str>,
         registry: Option<Arc<CommandRegistry>>,
         status: Option<Arc<StatusBarRegistry>>,
+    ) -> Self {
+        Self::start_with_status_bar(
+            directory,
+            live,
+            stored,
+            fail_attach,
+            fail_seed,
+            registry,
+            status,
+            true,
+        )
+        .await
+    }
+
+    async fn start_with_status_bar(
+        directory: &Path,
+        live: Vec<SessionMeta>,
+        stored: Vec<SessionMeta>,
+        fail_attach: Option<&str>,
+        fail_seed: Option<&str>,
+        registry: Option<Arc<CommandRegistry>>,
+        status: Option<Arc<StatusBarRegistry>>,
+        status_bar: bool,
     ) -> Self {
         let expected_session_ids = live.iter().chain(&stored)
             .map(|meta| meta.session_id.clone())
@@ -335,6 +436,13 @@ impl Harness {
             attached: Mutex::new(Vec::new()),
             loaded: Mutex::new(Vec::new()),
             created: Mutex::new(0),
+            active_list_calls: Mutex::new(0),
+            metric_reads: Mutex::new(Vec::new()),
+            metrics: Mutex::new(HashMap::new()),
+            metric_gates: Mutex::new(VecDeque::new()),
+            history_gates: Mutex::new(VecDeque::new()),
+            session_lease: Arc::new(tokio::sync::Mutex::new(())),
+            close_waiting: Mutex::new(None),
             fail_attach: fail_attach.map(SessionId::new),
             fail_seed: fail_seed.map(SessionId::new),
         });
@@ -362,6 +470,7 @@ impl Harness {
                 views: views_tx,
                 log: Arc::clone(&log),
                 prompt_explicit: false,
+                status_bar,
             }),
             events,
             Arc::new(ConfigResolutionContext::new(None)),
@@ -374,11 +483,118 @@ impl Harness {
                 break view;
             }
         };
-        Self { scope, state, controller, log, input, views, task, initial }
+        Self { scope, state, controller, log, input, views, task, initial, config_frozen: false }
     }
 
     fn send(&self, input: &str) {
         self.input.send(InputEvent::Line(input.to_string())).expect("surface accepts input");
+    }
+    fn gate_metrics(
+        &self,
+        session_id: &str,
+    ) -> oneshot::Sender<Option<TurnMetricsSummary>> {
+        let (sender, receiver) = oneshot::channel();
+        self.controller
+            .metric_gates
+            .lock()
+            .expect("metric gates lock")
+            .push_back((SessionId::new(session_id), receiver));
+        sender
+    }
+
+    fn gate_history(&self, session_id: &str) -> oneshot::Sender<Vec<DialogMessage>> {
+        let (sender, receiver) = oneshot::channel();
+        self.controller
+            .history_gates
+            .lock()
+            .expect("history gates lock")
+            .push_back((SessionId::new(session_id), receiver));
+        sender
+    }
+
+    fn wait_for_close(&self) -> oneshot::Receiver<()> {
+        let (sender, receiver) = oneshot::channel();
+        *self.controller.close_waiting.lock().expect("close waiter lock") = Some(sender);
+        receiver
+    }
+
+    fn set_metrics(&self, session_id: &str, summary: TurnMetricsSummary) {
+        self.controller
+            .metrics
+            .lock()
+            .expect("metrics lock")
+            .insert(SessionId::new(session_id), summary);
+    }
+
+    fn metric_reads(&self) -> Vec<SessionId> {
+        self.controller
+            .metric_reads
+            .lock()
+            .expect("metric reads lock")
+            .clone()
+    }
+
+    fn active_list_calls(&self) -> usize {
+        *self
+            .controller
+            .active_list_calls
+            .lock()
+            .expect("active list lock")
+    }
+
+    async fn wait_for_metric_reads(&self, expected: usize) {
+        tokio::time::timeout(WAIT, async {
+            loop {
+                if self.metric_reads().len() >= expected {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("metric query starts");
+    }
+
+    async fn wait_for_session_load(&self, session_id: &SessionId) {
+        tokio::time::timeout(WAIT, async {
+            loop {
+                let loaded = self
+                    .controller
+                    .loaded
+                    .lock()
+                    .expect("loaded lock")
+                    .contains(session_id);
+                if loaded {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("survivor history load starts");
+    }
+
+    async fn set_templates(&mut self, top: Vec<String>, bottom: Vec<String>) {
+        if !self.config_frozen {
+            self.scope
+                .config_store()
+                .freeze_startup()
+                .expect("configuration freezes before template reload");
+            self.config_frozen = true;
+        }
+        let mut config = lock(&self.state).config.clone();
+        config.top_status_bar = top;
+        config.status_bar = bottom;
+        let mut document = ConfigDocument::new();
+        document.insert(
+            CONFIG_NAMESPACE.to_string(),
+            serde_json::to_value(config).expect("config serializes"),
+        );
+        self.scope
+            .config_store()
+            .propose_reload(&self.scope, document)
+            .await
+            .expect("status templates reload");
     }
 
     async fn next_view(&mut self, predicate: impl Fn(&ViewSnapshot) -> bool) -> ViewSnapshot {
@@ -518,6 +734,33 @@ async fn stale_corrupt_and_failed_restore_use_normal_focus_without_creating_sess
         assert!(!notices.contains("session-b"));
         failed.finish().await;
     }
+    std::fs::write(state_file(directory.path()), br#"{"last_focused_session":"session-a"}"#)
+        .expect("fixture writes");
+    let failed_switch = Harness::start(
+        directory.path(),
+        vec![a.clone()],
+        vec![a.clone(), b.clone()],
+        Some("session-b"),
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(failed_switch.initial.focused, Some(a.session_id.clone()));
+    let state = Arc::clone(&failed_switch.state);
+    let log = Arc::clone(&failed_switch.log);
+    failed_switch.send("/switch session-b");
+    failed_switch.finish().await;
+    assert_eq!(lock(&state).focused, Some(a.session_id.clone()));
+    assert_eq!(read_state(directory.path())["last_focused_session"], "session-a");
+    let log = log.lock().expect("surface lock");
+    let notice = log
+        .timeline
+        .iter()
+        .position(|entry| entry.starts_with("write:failed to focus session session-b"))
+        .expect("attach failure is reported");
+    assert!(log.timeline[..notice].iter().any(|entry| entry == "sync:session-a"));
+    assert!(!log.timeline.iter().any(|entry| entry == "sync:session-b"));
 }
 
 #[tokio::test]
@@ -557,7 +800,8 @@ async fn tui_status_projection_hides_ids_and_preserves_shared_values() {
     }
     let mut harness = Harness::start(directory.path(), vec![a.clone(), b.clone()], vec![a.clone(), b.clone()], None, None, None, Some(registry.clone())).await;
     assert_eq!(harness.initial.status.get("session").map(String::as_str), Some("session"));
-    assert_eq!(harness.initial.status.get("turn_status").map(String::as_str), Some("turn running"));
+    assert_eq!(harness.initial.status.get("turn_status").map(String::as_str), Some(""));
+    assert_eq!(harness.initial.status.get("session_state").map(String::as_str), Some("idle"));
     assert!(!harness.initial.status.values().any(|value| value.contains(a.session_id.0.as_str())));
     let shared = registry.items(&harness.scope, Some(&a.session_id));
     assert_eq!(shared.get("session").map(String::as_str), Some("session-full-a"));
@@ -566,6 +810,7 @@ async fn tui_status_projection_hides_ids_and_preserves_shared_values() {
     let idle = harness.next_view(|view| view.focused.as_ref() == Some(&b.session_id)).await;
     assert_eq!(idle.status.get("session").map(String::as_str), Some("friendly title"));
     assert_eq!(idle.status.get("turn_status").map(String::as_str), Some(""));
+    assert_eq!(idle.status.get("session_state").map(String::as_str), Some("idle"));
     assert_eq!(idle.status.get("background_busy").map(String::as_str), Some("1 background session(s) busy"));
     harness.finish().await;
 }
@@ -632,6 +877,83 @@ async fn confirmed_deletion_updates_focus_and_partial_close_preserves_history() 
     assert_eq!(lock(&state).focused, Some(b.session_id));
     assert!(lock(&state).sessions.iter().any(|meta| meta.session_id == a.session_id));
     assert!(log.lock().expect("surface lock").forgotten.is_empty());
+}
+
+#[tokio::test]
+async fn close_releases_summary_lease_and_clears_before_deferred_survivor_commit() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let a = meta("session-a", None);
+    let b = meta("session-b", None);
+    let mut harness = Harness::start(
+        directory.path(),
+        vec![a.clone(), b.clone()],
+        vec![a.clone(), b.clone()],
+        None,
+        None,
+        Some(close_registry(CloseResult::Deleted)),
+        None,
+    )
+    .await;
+    let release_summary = harness.gate_metrics(&a.session_id.0);
+    harness
+        .set_templates(vec!["{recorded_root_turns}".to_string()], Vec::new())
+        .await;
+    harness.wait_for_metric_reads(1).await;
+    let release_history = harness.gate_history(&b.session_id.0);
+    let close_waiting = harness.wait_for_close();
+    let timeline_start = harness.log.lock().expect("surface lock").timeline.len();
+    let state = Arc::clone(&harness.state);
+    let log = Arc::clone(&harness.log);
+
+    harness.send("/close confirm");
+    tokio::time::timeout(WAIT, close_waiting)
+        .await
+        .expect("close starts while summary owns its lease")
+        .expect("close wait signal arrives");
+    release_summary
+        .send(Some(metric_summary(3, 0)))
+        .expect("held summary completes");
+    harness.wait_for_session_load(&b.session_id).await;
+
+    let (before_survivor, sync_count_before_survivor) = {
+        let log = log.lock().expect("surface lock");
+        (log.timeline.clone(), log.sync_count)
+    };
+    let neutral = before_survivor[timeline_start..]
+        .iter()
+        .position(|entry| entry == "sync:none")
+        .map(|index| index + timeline_start)
+        .expect("no-focus view clears the closed transcript");
+    let forgotten = before_survivor
+        .iter()
+        .position(|entry| entry == "forget:session-a")
+        .expect("closed transcript is forgotten");
+    assert!(neutral < forgotten);
+    assert!(!before_survivor[timeline_start..]
+        .iter()
+        .any(|entry| entry == "sync:session-b"));
+
+    release_history
+        .send(vec![DialogMessage::user("survivor history", 2)])
+        .expect("survivor history is released");
+    let committed = harness
+        .next_view(|view| view.focused.as_ref() == Some(&b.session_id))
+        .await;
+    assert!(committed.sync_count > sync_count_before_survivor);
+    let final_timeline = log.lock().expect("surface lock").timeline.clone();
+    let target_sync = final_timeline
+        .iter()
+        .position(|entry| entry == "sync:session-b")
+        .expect("survivor view commits");
+    let seed = final_timeline
+        .iter()
+        .position(|entry| entry == "seed:session-b")
+        .expect("survivor history is seeded");
+    assert!(neutral < forgotten && forgotten < seed && seed < target_sync);
+
+    harness.finish().await;
+    assert_eq!(lock(&state).focused, Some(b.session_id.clone()));
+    assert_eq!(read_state(directory.path())["last_focused_session"], "session-b");
 }
 
 #[tokio::test]
@@ -738,6 +1060,416 @@ async fn bare_and_invalid_close_results_do_not_change_frontend_focus() {
     assert!(controller.live.lock().expect("live lock").iter().any(|meta| meta.session_id == a.session_id));
     assert!(log.lock().expect("surface lock").forgotten.is_empty());
     assert_eq!(read_state(directory.path())["last_focused_session"], "session-a");
+}
+
+#[tokio::test]
+async fn status_hydration_is_demand_driven_and_refreshes_only_requested_data() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let a = meta("session-metrics-a", None);
+    let b = meta("session-metrics-b", None);
+    let mut harness = Harness::start(
+        directory.path(),
+        vec![a.clone(), b.clone()],
+        vec![a.clone(), b.clone()],
+        None,
+        None,
+        None,
+        None,
+    )
+    .await;
+    let active_list_calls = harness.active_list_calls();
+    harness.set_metrics(&a.session_id.0, metric_summary(4, 2));
+
+    harness
+        .set_templates(vec!["{{recorded_root_turns}}".to_string()], Vec::new())
+        .await;
+    harness
+        .next_view(|view| view.top_status_bar == vec!["{{recorded_root_turns}}"])
+        .await;
+    assert!(harness.metric_reads().is_empty());
+    assert_eq!(harness.active_list_calls(), active_list_calls);
+
+    harness
+        .set_templates(
+            vec!["{session}".to_string()],
+            vec!["{recorded_root_turns}".to_string()],
+        )
+        .await;
+    harness.wait_for_metric_reads(1).await;
+    let fetched = harness
+        .next_view(|view| {
+            view.bottom_status_bar == vec!["{recorded_root_turns}"]
+                && view.status.get("recorded_root_turns").map(String::as_str) == Some("4")
+        })
+        .await;
+    assert_eq!(harness.metric_reads(), vec![a.session_id.clone()]);
+    assert_eq!(harness.active_list_calls(), active_list_calls);
+
+    harness
+        .scope
+        .event_bus()
+        .publish(
+            &topics::STATUS_BAR_UPDATED,
+            &harness.scope,
+            "frontend_cli_test",
+            None,
+            StatusBarUpdatedEvent {
+                session_id: Some(a.session_id.clone()),
+                key: Some("model".to_string()),
+            },
+        )
+        .await
+        .expect("status refresh publishes");
+    harness
+        .next_view(|view| view.sync_count > fetched.sync_count)
+        .await;
+    assert_eq!(harness.metric_reads(), vec![a.session_id.clone()]);
+
+    harness
+        .set_templates(vec!["{live_session_count}".to_string()], Vec::new())
+        .await;
+    let live_count = harness
+        .next_view(|view| {
+            view.top_status_bar == vec!["{live_session_count}"]
+                && view.status.get("live_session_count").map(String::as_str) == Some("2")
+        })
+        .await;
+    assert!(live_count.sync_count > fetched.sync_count);
+    assert_eq!(harness.metric_reads(), vec![a.session_id.clone()]);
+    assert_eq!(harness.active_list_calls(), active_list_calls + 1);
+    harness.finish().await;
+}
+
+#[tokio::test]
+async fn status_hydration_cancels_stale_a_to_b_to_a_results() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let a = meta("session-hydrate-a", None);
+    let b = meta("session-hydrate-b", None);
+    let mut harness = Harness::start(
+        directory.path(),
+        vec![a.clone(), b.clone()],
+        vec![a.clone(), b.clone()],
+        None,
+        None,
+        None,
+        None,
+    )
+    .await;
+    let stale = harness.gate_metrics(&a.session_id.0);
+    harness.set_metrics(&a.session_id.0, metric_summary(22, 0));
+    harness
+        .set_templates(vec!["{recorded_root_turns}".to_string()], Vec::new())
+        .await;
+    harness
+        .next_view(|view| view.top_status_bar == vec!["{recorded_root_turns}"])
+        .await;
+    harness.wait_for_metric_reads(1).await;
+
+    harness.send("/switch session-hydrate-b");
+    harness.send("/switch session-hydrate-a");
+    let returned_to_a = harness
+        .next_view(|view| {
+            view.focused.as_ref() == Some(&a.session_id)
+                && view.status.get("recorded_root_turns").map(String::as_str) == Some("22")
+        })
+        .await;
+    assert!(returned_to_a.sync_count > 0);
+    assert!(stale.send(Some(metric_summary(99, 0))).is_err());
+    assert_eq!(
+        harness.metric_reads(),
+        vec![a.session_id.clone(), a.session_id.clone()]
+    );
+    harness.finish().await;
+}
+
+#[tokio::test]
+async fn status_template_change_cancels_the_previous_hydration() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let a = meta("session-template", None);
+    let mut harness = Harness::start(
+        directory.path(),
+        vec![a.clone()],
+        vec![a.clone()],
+        None,
+        None,
+        None,
+        None,
+    )
+    .await;
+    let stale = harness.gate_metrics(&a.session_id.0);
+    harness.set_metrics(&a.session_id.0, metric_summary(4, 0));
+    harness
+        .set_templates(vec!["{recorded_root_turns}".to_string()], Vec::new())
+        .await;
+    harness
+        .next_view(|view| view.top_status_bar == vec!["{recorded_root_turns}"])
+        .await;
+    harness.wait_for_metric_reads(1).await;
+
+    harness.set_metrics(&a.session_id.0, metric_summary(0, 8));
+    harness
+        .set_templates(vec!["{recorded_subagent_turns}".to_string()], Vec::new())
+        .await;
+    harness.wait_for_metric_reads(2).await;
+    harness
+        .next_view(|view| {
+            view.top_status_bar == vec!["{recorded_subagent_turns}"]
+                && view.status.get("recorded_subagent_turns").map(String::as_str) == Some("8")
+        })
+        .await;
+    assert!(stale.send(Some(metric_summary(99, 0))).is_err());
+    assert_eq!(
+        harness.metric_reads(),
+        vec![a.session_id.clone(), a.session_id.clone()]
+    );
+    harness.finish().await;
+}
+
+#[tokio::test]
+async fn plain_surface_does_not_hydrate_status_placeholders() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let a = meta("session-plain-status", None);
+    let mut harness = Harness::start_with_status_bar(
+        directory.path(),
+        vec![a.clone()],
+        vec![a.clone()],
+        None,
+        None,
+        None,
+        None,
+        false,
+    )
+    .await;
+    let active_list_calls = harness.active_list_calls();
+    harness.set_metrics(&a.session_id.0, metric_summary(3, 0));
+    harness
+        .set_templates(
+            vec!["{recorded_root_turns}".to_string()],
+            vec!["{live_session_count}".to_string()],
+        )
+        .await;
+    harness
+        .next_view(|view| view.top_status_bar == vec!["{recorded_root_turns}"])
+        .await;
+    tokio::task::yield_now().await;
+    assert!(harness.metric_reads().is_empty());
+    assert_eq!(harness.active_list_calls(), active_list_calls);
+    harness.finish().await;
+}
+
+#[tokio::test]
+async fn focus_switch_commits_seeded_transcript_and_projected_status_before_notice() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let a = meta("focus-a", Some("Alpha"));
+    let b = meta("focus-b", Some("Bravo"));
+    let registry = Arc::new(StatusBarRegistry::new());
+    registry.register(Arc::new(TestStatus("session"))).expect("status provider registers");
+    let mut harness = Harness::start(
+        directory.path(),
+        vec![a.clone(), b.clone()],
+        vec![a.clone(), b.clone()],
+        None,
+        None,
+        None,
+        Some(registry),
+    )
+    .await;
+    harness.set_metrics(&a.session_id.0, metric_summary(7, 0));
+    harness
+        .set_templates(vec!["{session}".to_string()], vec!["{recorded_root_turns}".to_string()])
+        .await;
+    harness.wait_for_metric_reads(1).await;
+    harness
+        .next_view(|view| view.status.get("recorded_root_turns").map(String::as_str) == Some("7"))
+        .await;
+
+    harness.send("/switch focus-b");
+    let committed = harness
+        .next_view(|view| view.focused.as_ref() == Some(&b.session_id))
+        .await;
+    assert_eq!(committed.status.get("session").map(String::as_str), Some("Bravo"));
+    assert_eq!(committed.status.get("recorded_root_turns").map(String::as_str), Some(""));
+    harness
+        .next_view(|view| {
+            view.focused.as_ref() == Some(&b.session_id)
+                && view.sync_count > committed.sync_count
+        })
+        .await;
+    let log = harness.log.lock().expect("surface lock");
+    let seeded = log.timeline.iter().position(|entry| entry == "seed:focus-b")
+        .expect("target history is seeded");
+    let focused = log.timeline.iter().position(|entry| entry == "sync:focus-b")
+        .filter(|index| *index > seeded)
+        .expect("target view commits after history seeding");
+    let notice = log.timeline.iter().position(|entry| entry == "write:focused session focus-b")
+        .expect("focus notice is written");
+    assert!(focused < notice, "the focused view commits before its notice");
+    drop(log);
+    harness.finish().await;
+}
+
+#[tokio::test]
+async fn live_count_hydrates_without_focus_and_displays_supported_empty() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let mut harness = Harness::start(
+        directory.path(),
+        Vec::new(),
+        Vec::new(),
+        None,
+        None,
+        None,
+        None,
+    )
+    .await;
+    let startup_sync = harness.initial.sync_count;
+    harness.next_view(|view| view.sync_count > startup_sync).await;
+    let active_list_calls = harness.active_list_calls();
+    harness
+        .set_templates(vec!["{live_session_count}".to_string()], Vec::new())
+        .await;
+    let empty = harness
+        .next_view(|view| {
+            view.focused.is_none()
+                && view.status.get("live_session_count").map(String::as_str) == Some("0")
+        })
+        .await;
+    assert!(empty.sync_count > startup_sync);
+    assert_eq!(harness.active_list_calls(), active_list_calls + 1);
+    assert!(harness.metric_reads().is_empty());
+    harness.finish().await;
+}
+
+#[tokio::test]
+async fn live_count_completes_while_focused_summary_read_is_held() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let a = meta("held-summary", None);
+    let mut harness = Harness::start(
+        directory.path(),
+        vec![a.clone()],
+        vec![a.clone()],
+        None,
+        None,
+        None,
+        None,
+    )
+    .await;
+    let startup_sync = harness.initial.sync_count;
+    harness.next_view(|view| view.sync_count > startup_sync).await;
+    let active_list_calls = harness.active_list_calls();
+    let release_summary = harness.gate_metrics(&a.session_id.0);
+    harness
+        .set_templates(
+            vec!["{recorded_root_turns}".to_string()],
+            vec!["{live_session_count}".to_string()],
+        )
+        .await;
+    let count_view = harness
+        .next_view(|view| {
+            view.top_status_bar == vec!["{recorded_root_turns}"]
+                && view.status.get("live_session_count").map(String::as_str) == Some("1")
+        })
+        .await;
+    assert_eq!(count_view.status.get("recorded_root_turns").map(String::as_str), Some(""));
+    assert_eq!(harness.metric_reads(), vec![a.session_id.clone()]);
+    assert_eq!(harness.active_list_calls(), active_list_calls + 1);
+
+    release_summary
+        .send(Some(metric_summary(5, 0)))
+        .expect("held summary is still requested");
+    let hydrated = harness
+        .next_view(|view| {
+            view.status.get("recorded_root_turns").map(String::as_str) == Some("5")
+                && view.status.get("live_session_count").map(String::as_str) == Some("1")
+        })
+        .await;
+    assert!(hydrated.sync_count > count_view.sync_count);
+    assert_eq!(harness.active_list_calls(), active_list_calls + 1);
+    harness.finish().await;
+}
+
+#[tokio::test]
+async fn only_exact_root_global_count_hint_requeries_live_sessions() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let a = meta("status-hints", None);
+    let mut harness = Harness::start(
+        directory.path(),
+        vec![a.clone()],
+        vec![a],
+        None,
+        None,
+        None,
+        None,
+    )
+    .await;
+    let startup_sync = harness.initial.sync_count;
+    harness.next_view(|view| view.sync_count > startup_sync).await;
+    harness
+        .set_templates(vec!["{live_session_count}".to_string()], Vec::new())
+        .await;
+    let counted = harness
+        .next_view(|view| view.status.get("live_session_count").map(String::as_str) == Some("1"))
+        .await;
+    let baseline_calls = harness.active_list_calls();
+    harness.controller.live.lock().expect("live session lock")
+        .push(meta("status-hints-second", None));
+
+    let publish = |scope: &Scope, session_id: Option<SessionId>, key: Option<&str>| {
+        let scope = scope.clone();
+        let key = key.map(str::to_string);
+        async move {
+            scope
+                .event_bus()
+                .publish(
+                    &topics::STATUS_BAR_UPDATED,
+                    &scope,
+                    "frontend_cli_test",
+                    None,
+                    StatusBarUpdatedEvent { session_id, key },
+                )
+                .await
+                .expect("status hint publishes");
+        }
+    };
+    publish(&harness.scope, None, Some("model")).await;
+    let unrelated = harness
+        .next_view(|view| view.sync_count > counted.sync_count)
+        .await;
+    assert_eq!(harness.active_list_calls(), baseline_calls);
+    assert_eq!(unrelated.status.get("live_session_count").map(String::as_str), Some("1"));
+
+    publish(
+        &harness.scope,
+        Some(SessionId::new("status-hints")),
+        Some("live_session_count"),
+    )
+    .await;
+    let scoped = harness
+        .next_view(|view| view.sync_count > unrelated.sync_count)
+        .await;
+    assert_eq!(harness.active_list_calls(), baseline_calls);
+    assert_eq!(scoped.status.get("live_session_count").map(String::as_str), Some("1"));
+
+    publish(&harness.scope, None, None).await;
+    let no_key = harness
+        .next_view(|view| view.sync_count > scoped.sync_count)
+        .await;
+    assert_eq!(harness.active_list_calls(), baseline_calls);
+
+    let child = harness.scope.fork();
+    publish(&child, None, Some("live_session_count")).await;
+    let child_hint = harness
+        .next_view(|view| view.sync_count > no_key.sync_count)
+        .await;
+    assert_eq!(harness.active_list_calls(), baseline_calls);
+    assert_eq!(child_hint.status.get("live_session_count").map(String::as_str), Some("1"));
+
+    publish(&harness.scope, None, Some("live_session_count")).await;
+    let refreshed = harness
+        .next_view(|view| view.status.get("live_session_count").map(String::as_str) == Some("2"))
+        .await;
+    assert!(refreshed.sync_count > child_hint.sync_count);
+    assert_eq!(harness.active_list_calls(), baseline_calls + 1);
+    harness.finish().await;
 }
 
 #[test]

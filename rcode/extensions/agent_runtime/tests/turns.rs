@@ -12,12 +12,14 @@ use rcode_core::{
     BoxFuture, CoreError, CoreResult, HookOutcome, Scope, ScopeFilter, StateKey,
 };
 use rcode_protocol::{
-    hooks, keys, topics, AgentId, AgentMailboxMessage, DialogMessage, LlmErrorHookPayload,
-    LlmEventStream, LlmProvider, LlmRequest, LlmRequestHookPayload, LlmResponse,
-    LlmResponseHookPayload, LlmStreamEvent, NativeContinuationCapability,
-    NativeContinuationDialect, ProviderContinuation, Role, SessionStore, ThinkingDisplay,
-    ToolCallRequest, ToolCallResult, TurnCompleteHookPayload, TurnCompletionStatus, TurnId,
-    TurnInputHookPayload, WorkspacePolicy, PROVIDER_CONTINUATION_KEY, THINKING_DISPLAY_KEY,
+    hooks, keys, topics, AgentId, AgentMailboxMessage, ContextMode, DialogMessage,
+    LlmErrorHookPayload, LlmEventStream, LlmProvider, LlmRequest, LlmRequestHookPayload,
+    LlmResponse, LlmResponseHookPayload, LlmStreamEvent, NativeContinuationCapability,
+    NativeContinuationDialect, ProviderContinuation, Role, SessionStore, SubagentSpawner,
+    ThinkingDisplay, TokenMeasurements, ToolCallRequest, ToolCallResult, ToolExecutor,
+    TurnCompleteHookPayload,
+    TurnCompletionStatus, TurnId, TurnInputHookPayload, TurnMetricsTotals, WorkspacePolicy,
+    PROVIDER_CONTINUATION_KEY, THINKING_DISPLAY_KEY,
 };
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
@@ -926,8 +928,13 @@ async fn missing_tool_executor_records_error_results_and_continues() {
             },
         );
         let provider = FakeProvider::new("fake", responder);
-        let harness = Harness::start(&config, |_root, providers, _tools| {
-            providers.register(as_provider(Arc::clone(&provider))).unwrap();
+        let store = MemoryStore::new();
+        let provider_for_setup = Arc::clone(&provider);
+        let store_for_setup = Arc::clone(&store);
+        let harness = Harness::start(&config, move |root, providers, _tools| {
+            providers.register(as_provider(provider_for_setup)).unwrap();
+            root.register_service::<dyn SessionStore>(as_store(store_for_setup))
+                .unwrap();
         })
         .await;
         let meta = harness.create_session().await;
@@ -935,6 +942,10 @@ async fn missing_tool_executor_records_error_results_and_continues() {
         harness.submit(&meta.session_id, "no-exec", "go").await;
         let done = Harness::next_completion(&mut completed, &TurnId::new("no-exec")).await;
         assert_eq!(done.status, TurnCompletionStatus::Completed);
+        let records = store.turn_metrics(&meta.session_id);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].totals.tool_successes, 0);
+        assert_eq!(records[0].totals.tool_failures, 0);
         let requests = provider.requests();
         let tool_message = requests[1]
             .messages
@@ -1164,6 +1175,10 @@ async fn llm_before_request_short_circuit_persists_the_cached_response() {
         assert_eq!(done.status, TurnCompletionStatus::Completed);
         assert_eq!(done.final_content.as_deref(), Some("cached-llm"));
         assert_eq!(provider.call_count(), 0);
+        let records = store.turn_metrics(&meta.session_id);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].totals.completed_responses, 0);
+        assert_eq!(records[0].totals.input_tokens.reported_responses, 0);
         let event = responses.recv().await.expect("cached response event");
         assert_eq!(event.payload.message.content, "cached-llm");
         let entries = store.session_messages(&meta.session_id);
@@ -1204,8 +1219,13 @@ async fn llm_errors_retry_then_succeed_and_fail_with_events_and_hooks() {
             },
         );
         let provider = FakeProvider::new("fake", responder);
-        let harness = Harness::start(&config, |_root, providers, _tools| {
-            providers.register(as_provider(Arc::clone(&provider))).unwrap();
+        let store = MemoryStore::new();
+        let provider_for_setup = Arc::clone(&provider);
+        let store_for_setup = Arc::clone(&store);
+        let harness = Harness::start(&config, move |root, providers, _tools| {
+            providers.register(as_provider(provider_for_setup)).unwrap();
+            root.register_service::<dyn SessionStore>(as_store(store_for_setup))
+                .unwrap();
         })
         .await;
         let meta = harness.create_session().await;
@@ -1215,6 +1235,9 @@ async fn llm_errors_retry_then_succeed_and_fail_with_events_and_hooks() {
         assert_eq!(done.status, TurnCompletionStatus::Completed);
         assert_eq!(done.final_content.as_deref(), Some("recovered"));
         assert_eq!(provider.call_count(), 2);
+        let records = store.turn_metrics(&meta.session_id);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].totals.completed_responses, 1);
         let request = provider.request(0);
         assert_eq!(request.timeout_ms, Some(config.request_timeout_ms));
         assert_eq!(request.max_retries, Some(1));
@@ -1242,8 +1265,13 @@ async fn llm_errors_retry_then_succeed_and_fail_with_events_and_hooks() {
             },
         );
         let provider = FakeProvider::new("fake", responder);
-        let harness = Harness::start(&config, |_root, providers, _tools| {
-            providers.register(as_provider(Arc::clone(&provider))).unwrap();
+        let store = MemoryStore::new();
+        let provider_for_setup = Arc::clone(&provider);
+        let store_for_setup = Arc::clone(&store);
+        let harness = Harness::start(&config, move |root, providers, _tools| {
+            providers.register(as_provider(provider_for_setup)).unwrap();
+            root.register_service::<dyn SessionStore>(as_store(store_for_setup))
+                .unwrap();
         })
         .await;
         let log = Arc::new(Mutex::new(Vec::new()));
@@ -1268,6 +1296,9 @@ async fn llm_errors_retry_then_succeed_and_fail_with_events_and_hooks() {
             done.error
         );
         assert_eq!(provider.call_count(), 1);
+        let records = store.turn_metrics(&meta.session_id);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].totals.completed_responses, 0);
         let request = provider.request(0);
         assert_eq!(request.timeout_ms, Some(config.request_timeout_ms));
         assert_eq!(
@@ -2645,6 +2676,11 @@ async fn incomplete_executor_results_fail_without_partial_append_or_tool_rerun()
             Harness::next_completion(&mut completed, &TurnId::new("partial-results")).await;
         assert_eq!(done.status, TurnCompletionStatus::Failed);
         assert_eq!(provider.call_count(), 1);
+        let records = store.turn_metrics(&meta.session_id);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].totals.completed_responses, 1);
+        assert_eq!(records[0].totals.tool_successes, 0);
+        assert_eq!(records[0].totals.tool_failures, 0);
         assert_eq!(executor.batches().len(), 1);
         let agent_id = AgentId::new(format!("{}.agent-0", meta.session_id.0));
         let history = store.messages(&meta.session_id, &agent_id);
@@ -2899,6 +2935,355 @@ async fn malformed_hook_tool_history_skips_candidate_and_rebuilds_fallback_reque
             fallback_request.messages[1].tool_call_id.as_deref(),
             Some("persisted-call")
         );
+        harness.stop().await;
+    })
+    .await;
+}
+#[tokio::test]
+async fn root_and_child_metrics_are_exclusive_and_summarized() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "fake".to_string(),
+            default_model: "m".to_string(),
+            ..AgentRuntimeConfig::default()
+        };
+        let responder: Respond = Arc::new(
+            |_scope: Scope, _request: LlmRequest, index: usize| -> BoxFuture<
+                'static,
+                CoreResult<LlmResponse>,
+            > {
+                Box::pin(async move {
+                    let mut response = match index {
+                        0 => common::tool_response(
+                            "delegating",
+                            vec![
+                                common::tool_call("spawn-child", "spawn-child", &[]),
+                                common::tool_call("reported-failure", "fake", &[]),
+                            ],
+                        ),
+                        1 => common::text_response("child-result"),
+                        _ => common::text_response("root-result"),
+                    };
+                    response.usage.measured = match index {
+                        0 => TokenMeasurements {
+                            input_tokens: Some(2),
+                            output_tokens: Some(1),
+                            cache_read_input_tokens: Some(3),
+                            cache_write_input_tokens: None,
+                        },
+                        1 => TokenMeasurements {
+                            input_tokens: Some(5),
+                            output_tokens: Some(4),
+                            cache_read_input_tokens: None,
+                            cache_write_input_tokens: Some(2),
+                        },
+                        _ => TokenMeasurements {
+                            input_tokens: None,
+                            output_tokens: Some(6),
+                            cache_read_input_tokens: Some(0),
+                            cache_write_input_tokens: None,
+                        },
+                    };
+                    Ok(response)
+                })
+            },
+        );
+        let provider = FakeProvider::new("fake", responder);
+        let executor = FakeExecutor::new(Arc::new(
+            |scope: Scope, _batch_id: String, calls: Vec<ToolCallRequest>| -> BoxFuture<
+                'static,
+                CoreResult<Vec<ToolCallResult>>,
+            > {
+                Box::pin(async move {
+                    let spawner = scope.require_service::<dyn SubagentSpawner>()?;
+                    let result = spawner
+                        .run_subagent(
+                            &scope,
+                            None,
+                            common::subagent_spec("child-task", ContextMode::Isolated),
+                        )
+                        .await?;
+                    assert_eq!(result.status, TurnCompletionStatus::Completed);
+                    assert_eq!(result.output, "child-result");
+                    let mut results = common::ok_results(&calls);
+                    results[1].is_error = true;
+                    Ok(results)
+                })
+            },
+        ));
+        let store = MemoryStore::new();
+        let provider_for_setup = Arc::clone(&provider);
+        let executor_for_setup = Arc::clone(&executor);
+        let store_for_setup = Arc::clone(&store);
+        let harness = Harness::start(&config, move |root, providers, _tools| {
+            providers
+                .register(as_provider(provider_for_setup))
+                .expect("register provider");
+            root.register_service::<dyn ToolExecutor>(as_executor(executor_for_setup))
+                .expect("register executor");
+            root.register_service::<dyn SessionStore>(as_store(store_for_setup))
+                .expect("register store");
+        })
+        .await;
+
+        let session = harness.create_session().await;
+        let caller_turn_id = TurnId::new("reused-caller-id");
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        harness
+            .submit(
+                &session.session_id,
+                &caller_turn_id.0,
+                "root-task",
+            )
+            .await;
+        let outcome = Harness::next_completion(&mut completed, &caller_turn_id).await;
+        assert_eq!(outcome.status, TurnCompletionStatus::Completed);
+        assert_eq!(outcome.final_content.as_deref(), Some("root-result"));
+
+        let records = store.turn_metrics(&session.session_id);
+        assert_eq!(records.len(), 2);
+        let root = records
+            .iter()
+            .find(|record| record.parent_record_id.is_none())
+            .expect("root metrics record");
+        let child = records
+            .iter()
+            .find(|record| record.parent_record_id.is_some())
+            .expect("child metrics record");
+        assert_ne!(root.record_id, child.record_id);
+        assert_eq!(root.turn_id, caller_turn_id);
+        assert_eq!(
+            child.parent_record_id.as_deref(),
+            Some(root.record_id.as_str())
+        );
+        assert_eq!(root.totals.completed_responses, 2);
+        assert_eq!(root.totals.input_tokens.known_sum, 2);
+        assert_eq!(root.totals.input_tokens.reported_responses, 1);
+        assert_eq!(child.totals.completed_responses, 1);
+        assert_eq!(child.totals.tool_successes, 0);
+        assert_eq!(root.totals.tool_successes, 1);
+        assert_eq!(root.totals.tool_failures, 1);
+
+        harness
+            .controller
+            .close_session(&session.session_id, "settle metrics test".to_string())
+            .await
+            .expect("settle session");
+        assert!(
+            harness
+                .controller
+                .list_active_sessions()
+                .await
+                .expect("active sessions")
+                .is_empty()
+        );
+        let summary = harness
+            .controller
+            .load_turn_metrics_summary(&session.session_id)
+            .await
+            .expect("standalone metrics summary")
+            .expect("recorded summary");
+        let subagent_totals = summary
+            .subagent_totals
+            .as_ref()
+            .expect("recorded subagent totals");
+        assert_eq!(subagent_totals.completed_responses, 1);
+        assert_eq!(subagent_totals.input_tokens.known_sum, 5);
+        assert_eq!(subagent_totals.input_tokens.reported_responses, 1);
+        assert_eq!(subagent_totals.output_tokens.known_sum, 4);
+        assert_eq!(subagent_totals.tool_successes, 0);
+        assert_eq!(summary.root_turns, 1);
+        assert_eq!(summary.subagent_turns, 1);
+        assert_eq!(summary.totals.completed_responses, 3);
+        assert_eq!(summary.totals.tool_successes, 1);
+        assert_eq!(summary.totals.tool_failures, 1);
+        assert_eq!(summary.totals.input_tokens.known_sum, 7);
+        assert_eq!(summary.totals.input_tokens.reported_responses, 2);
+        assert_eq!(summary.totals.output_tokens.known_sum, 11);
+        assert_eq!(summary.totals.output_tokens.reported_responses, 3);
+        assert_eq!(summary.totals.cache_read_input_tokens.known_sum, 3);
+        assert_eq!(summary.totals.cache_read_input_tokens.reported_responses, 2);
+        assert_eq!(summary.totals.cache_write_input_tokens.known_sum, 2);
+        assert_eq!(summary.totals.cache_write_input_tokens.reported_responses, 1);
+        assert_eq!(
+            summary
+                .last_root_turn
+                .as_ref()
+                .map(|record| record.record_id.as_str()),
+            Some(root.record_id.as_str())
+        );
+        assert_eq!(store.active_lease_count(), 0);
+        assert!(
+            harness
+                .controller
+                .list_active_sessions()
+                .await
+                .expect("active sessions after summary")
+                .is_empty(),
+            "reading metrics must not attach the stored session"
+        );
+        harness.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn duplicate_caller_turn_ids_get_distinct_metric_records() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "fake".to_string(),
+            ..AgentRuntimeConfig::default()
+        };
+        let provider = FakeProvider::new("fake", text_responder("reply:"));
+        let store = MemoryStore::new();
+        let provider_for_setup = Arc::clone(&provider);
+        let store_for_setup = Arc::clone(&store);
+        let harness = Harness::start(&config, move |root, providers, _tools| {
+            providers
+                .register(as_provider(provider_for_setup))
+                .expect("register provider");
+            root.register_service::<dyn SessionStore>(as_store(store_for_setup))
+                .expect("register store");
+        })
+        .await;
+        let session = harness.create_session().await;
+        let caller_turn_id = TurnId::new("reused-id");
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        for input in ["first", "second"] {
+            harness
+                .submit(&session.session_id, &caller_turn_id.0, input)
+                .await;
+            let outcome = Harness::next_completion(&mut completed, &caller_turn_id).await;
+            assert_eq!(outcome.status, TurnCompletionStatus::Completed);
+        }
+        let records = store.turn_metrics(&session.session_id);
+        assert_eq!(records.len(), 2);
+        assert!(records.iter().all(|record| record.turn_id == caller_turn_id));
+        assert_ne!(records[0].record_id, records[1].record_id);
+        let summary = harness
+            .controller
+            .load_turn_metrics_summary(&session.session_id)
+            .await
+            .expect("load summary")
+            .expect("summary exists");
+        assert_eq!(summary.root_turns, 2);
+        harness.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn metric_write_failure_and_unsupported_store_preserve_turn_outcomes() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "fake".to_string(),
+            ..AgentRuntimeConfig::default()
+        };
+        let failed_store = MemoryStore::new();
+        failed_store.fail_metric_records("metrics journal unavailable");
+        let provider = FakeProvider::new("fake", text_responder("reply:"));
+        let provider_for_setup = Arc::clone(&provider);
+        let failed_store_for_setup = Arc::clone(&failed_store);
+        let harness = Harness::start(&config, move |root, providers, _tools| {
+            providers
+                .register(as_provider(provider_for_setup))
+                .expect("register provider");
+            root.register_service::<dyn SessionStore>(as_store(failed_store_for_setup))
+                .expect("register store");
+        })
+        .await;
+        let session = harness.create_session().await;
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        harness.submit(&session.session_id, "journal-failure", "input").await;
+        let outcome =
+            Harness::next_completion(&mut completed, &TurnId::new("journal-failure")).await;
+        assert_eq!(outcome.status, TurnCompletionStatus::Completed);
+        assert_eq!(failed_store.turn_metrics(&session.session_id).len(), 0);
+        let messages = failed_store.session_messages(&session.session_id);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].1.len(), 2);
+        let summary = harness
+            .controller
+            .load_turn_metrics_summary(&session.session_id)
+            .await
+            .expect("read after failed append")
+            .expect("supported store reports an empty summary");
+        assert_eq!(summary.root_turns, 0);
+        assert_eq!(summary.subagent_turns, 0);
+        assert_eq!(summary.totals.completed_responses, 0);
+        assert_eq!(
+            summary.subagent_totals,
+            Some(TurnMetricsTotals::default())
+        );
+        failed_store.fail_metric_summaries("metrics summary unavailable");
+        assert!(
+            harness
+                .controller
+                .load_turn_metrics_summary(&session.session_id)
+                .await
+                .is_err(),
+            "summary read errors must be propagated"
+        );
+        harness.stop().await;
+
+        let unsupported_store = MemoryStore::new();
+        unsupported_store.set_metrics_unsupported(true);
+        let provider = FakeProvider::new("fake", text_responder("reply:"));
+        let provider_for_setup = Arc::clone(&provider);
+        let store_for_setup = Arc::clone(&unsupported_store);
+        let harness = Harness::start(&config, move |root, providers, _tools| {
+            providers
+                .register(as_provider(provider_for_setup))
+                .expect("register provider");
+            root.register_service::<dyn SessionStore>(as_store(store_for_setup))
+                .expect("register store");
+        })
+        .await;
+        let session = harness.create_session().await;
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        harness
+            .submit(&session.session_id, "unsupported-journal", "input")
+            .await;
+        let outcome =
+            Harness::next_completion(&mut completed, &TurnId::new("unsupported-journal")).await;
+        assert_eq!(outcome.status, TurnCompletionStatus::Completed);
+        assert_eq!(
+            unsupported_store.session_messages(&session.session_id)[0]
+                .1
+                .len(),
+            2
+        );
+        assert!(unsupported_store
+            .turn_metrics(&session.session_id)
+            .is_empty());
+        harness
+            .controller
+            .close_session(&session.session_id, "settle unsupported metrics test".to_string())
+            .await
+            .expect("settle session");
+        assert!(harness
+            .controller
+            .list_active_sessions()
+            .await
+            .expect("active sessions")
+            .is_empty());
+        let lease_calls = unsupported_store.lease_session_calls();
+        assert_eq!(
+            harness
+                .controller
+                .load_turn_metrics_summary(&session.session_id)
+                .await
+                .expect("unsupported summary read"),
+            None
+        );
+        assert_eq!(unsupported_store.lease_session_calls(), lease_calls + 1);
+        assert_eq!(unsupported_store.active_lease_count(), 0);
+        assert!(harness
+            .controller
+            .list_active_sessions()
+            .await
+            .expect("active sessions after read")
+            .is_empty());
         harness.stop().await;
     })
     .await;

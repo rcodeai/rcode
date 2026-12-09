@@ -232,6 +232,7 @@ impl TurnUsage {
         self.total = Some(TokenUsage {
             input_tokens: previous.input_tokens.max(usage.input_tokens),
             output_tokens: previous.output_tokens.max(usage.output_tokens),
+            ..TokenUsage::default()
         });
     }
 
@@ -240,10 +241,12 @@ impl TurnUsage {
         let target = TokenUsage {
             input_tokens: total.input_tokens.max(self.observed.input_tokens),
             output_tokens: total.output_tokens.max(self.observed.output_tokens),
+            ..TokenUsage::default()
         };
         let delta = TokenUsage {
             input_tokens: target.input_tokens.saturating_sub(self.added.input_tokens),
             output_tokens: target.output_tokens.saturating_sub(self.added.output_tokens),
+            ..TokenUsage::default()
         };
         self.added.input_tokens = self.added.input_tokens.saturating_add(delta.input_tokens);
         self.added.output_tokens = self.added.output_tokens.saturating_add(delta.output_tokens);
@@ -436,6 +439,7 @@ pub(crate) fn prepare_collector_state(
                     .unwrap_or_default()
                     .output_tokens
                     .max(turn.observed.output_tokens),
+                ..TokenUsage::default()
             };
             if turn.added.input_tokens > target.input_tokens
                 || turn.added.output_tokens > target.output_tokens
@@ -865,7 +869,7 @@ mod tests {
             &first,
             &agent("agent-a"),
             &turn,
-            TokenUsage { input_tokens: 10, output_tokens: 4 },
+            TokenUsage { input_tokens: 10, output_tokens: 4, ..TokenUsage::default() },
         );
         metrics.record_turn_completed(
             enabled(),
@@ -873,7 +877,7 @@ mod tests {
             &agent("agent-a"),
             &turn,
             TurnCompletionStatus::Completed,
-            TokenUsage { input_tokens: 10, output_tokens: 4 },
+            TokenUsage { input_tokens: 10, output_tokens: 4, ..TokenUsage::default() },
         );
         metrics.record_tool_completed(enabled(), &first, false, 12);
         metrics.record_tool_completed(enabled(), &first, true, 1_200);
@@ -889,7 +893,7 @@ mod tests {
             &first,
             &agent("agent-a-1"),
             TurnCompletionStatus::Completed,
-            TokenUsage { input_tokens: 3, output_tokens: 2 },
+            TokenUsage { input_tokens: 3, output_tokens: 2, ..TokenUsage::default() },
         );
         metrics.record_config_reload_succeeded();
         metrics.record_config_reload_failed();
@@ -951,7 +955,7 @@ mod tests {
             &session_id,
             &agent_id,
             &reconciled,
-            TokenUsage { input_tokens: 5, output_tokens: 2 },
+            TokenUsage { input_tokens: 5, output_tokens: 2, ..TokenUsage::default() },
         );
         metrics.record_turn_completed(
             enabled(),
@@ -959,7 +963,7 @@ mod tests {
             &agent_id,
             &reconciled,
             TurnCompletionStatus::Completed,
-            TokenUsage { input_tokens: 8, output_tokens: 3 },
+            TokenUsage { input_tokens: 8, output_tokens: 3, ..TokenUsage::default() },
         );
 
         let unreported = TurnId("turn-unreported".to_string());
@@ -969,7 +973,7 @@ mod tests {
             &agent_id,
             &unreported,
             TurnCompletionStatus::ShortCircuited,
-            TokenUsage { input_tokens: 4, output_tokens: 1 },
+            TokenUsage { input_tokens: 4, output_tokens: 1, ..TokenUsage::default() },
         );
 
         let snapshot = metrics.session_snapshot(&session_id).expect("metrics");
@@ -986,7 +990,7 @@ mod tests {
         let session_id = session("session-order");
         let agent_id = agent("agent-order");
         let turn_id = TurnId("turn-order".to_string());
-        let usage = TokenUsage { input_tokens: 10, output_tokens: 5 };
+        let usage = TokenUsage { input_tokens: 10, output_tokens: 5, ..TokenUsage::default() };
 
         // Observer drains are per-topic, so the turn completion may be processed before the
         // LLM usage that belongs to it.
@@ -1023,7 +1027,7 @@ mod tests {
             &agent_id,
             &turn_id,
             TurnCompletionStatus::Completed,
-            TokenUsage { input_tokens: 10, output_tokens: 5 },
+            TokenUsage { input_tokens: 10, output_tokens: 5, ..TokenUsage::default() },
         );
         // LLM-first in session B. If reconciliation state were keyed only by `(AgentId, TurnId)`
         // across the collector, session A's already-added total would suppress this usage.
@@ -1032,7 +1036,7 @@ mod tests {
             &second,
             &agent_id,
             &turn_id,
-            TokenUsage { input_tokens: 4, output_tokens: 2 },
+            TokenUsage { input_tokens: 4, output_tokens: 2, ..TokenUsage::default() },
         );
         metrics.record_turn_completed(
             enabled(),
@@ -1040,7 +1044,7 @@ mod tests {
             &agent_id,
             &turn_id,
             TurnCompletionStatus::Completed,
-            TokenUsage { input_tokens: 4, output_tokens: 2 },
+            TokenUsage { input_tokens: 4, output_tokens: 2, ..TokenUsage::default() },
         );
 
         let first_snapshot = metrics.session_snapshot(&first).expect("first session");
@@ -1073,7 +1077,7 @@ mod tests {
             &session_id,
             &agent_id,
             &TurnId("turn-c".to_string()),
-            TokenUsage { input_tokens: 99, output_tokens: 1 },
+            TokenUsage { input_tokens: 99, output_tokens: 1, ..TokenUsage::default() },
         );
         metrics.record_tool_completed(tracking, &session_id, true, 42);
         metrics.record_subagent_spawned(

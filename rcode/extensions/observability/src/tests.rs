@@ -283,7 +283,7 @@ async fn publish_turn_completed(
                 status: TurnCompletionStatus::Completed,
                 final_content: Some("gate".to_string()),
                 error: None,
-                total_usage: TokenUsage { input_tokens, output_tokens },
+                total_usage: TokenUsage { input_tokens, output_tokens, ..TokenUsage::default() },
             },
         )
         .await
@@ -616,7 +616,7 @@ async fn observed_events_are_queryable_through_the_metrics_reader_service() {
             turn_id: turn_id.clone(),
             message: DialogMessage::assistant("ok", Vec::new(), 2),
             finish_reason: FinishReason::Stop,
-            usage: TokenUsage { input_tokens: 10, output_tokens: 5 },
+            usage: TokenUsage { input_tokens: 10, output_tokens: 5, ..TokenUsage::default() },
         },
     )
     .await
@@ -719,7 +719,7 @@ async fn observed_events_are_queryable_through_the_metrics_reader_service() {
             child_agent_id: agent("agent-1-1"),
             status: TurnCompletionStatus::Completed,
             output: "done".to_string(),
-            total_usage: TokenUsage { input_tokens: 3, output_tokens: 2 },
+            total_usage: TokenUsage { input_tokens: 3, output_tokens: 2, ..TokenUsage::default() },
         },
     )
     .await
@@ -737,7 +737,7 @@ async fn observed_events_are_queryable_through_the_metrics_reader_service() {
             status: TurnCompletionStatus::Completed,
             final_content: Some("done".to_string()),
             error: None,
-            total_usage: TokenUsage { input_tokens: 10, output_tokens: 5 },
+            total_usage: TokenUsage { input_tokens: 10, output_tokens: 5, ..TokenUsage::default() },
         },
     )
     .await
@@ -852,7 +852,7 @@ async fn observer_subscriptions_never_backpressure_reliable_producers() {
                 status: TurnCompletionStatus::Completed,
                 final_content: None,
                 error: None,
-                total_usage: TokenUsage { input_tokens: index, output_tokens: index },
+                total_usage: TokenUsage { input_tokens: index, output_tokens: index, ..TokenUsage::default() },
             };
             root.event_bus()
                 .publish(&topics::SESSION_TURN_COMPLETED, &root, "test", None, event)
@@ -1043,7 +1043,7 @@ async fn partial_reload_keeps_output_settings_pending_and_applies_live_fields() 
             turn_id: probe_turn.clone(),
             message: DialogMessage::assistant("partial-live", Vec::new(), 1),
             finish_reason: FinishReason::Stop,
-            usage: TokenUsage { input_tokens: 7, output_tokens: 3 },
+            usage: TokenUsage { input_tokens: 7, output_tokens: 3, ..TokenUsage::default() },
         },
     )
     .await
@@ -1060,7 +1060,7 @@ async fn partial_reload_keeps_output_settings_pending_and_applies_live_fields() 
             status: TurnCompletionStatus::Completed,
             final_content: Some("partial-live".to_string()),
             error: None,
-            total_usage: TokenUsage { input_tokens: 7, output_tokens: 3 },
+            total_usage: TokenUsage { input_tokens: 7, output_tokens: 3, ..TokenUsage::default() },
         },
     )
     .await
@@ -1593,7 +1593,7 @@ async fn publish_llm_usage(
                 turn_id: turn_id.clone(),
                 message: DialogMessage::assistant("ok", Vec::new(), 2),
                 finish_reason: FinishReason::Stop,
-                usage: TokenUsage { input_tokens, output_tokens },
+                usage: TokenUsage { input_tokens, output_tokens, ..TokenUsage::default() },
             },
         )
         .await
@@ -1665,7 +1665,7 @@ async fn checkpoint_drains_queued_observers_and_restores_the_complete_metrics_st
                 child_agent_id: child.clone(),
                 status: TurnCompletionStatus::Completed,
                 output: "done".to_string(),
-                total_usage: TokenUsage { input_tokens: 3, output_tokens: 2 },
+                total_usage: TokenUsage { input_tokens: 3, output_tokens: 2, ..TokenUsage::default() },
             },
         )
         .await
@@ -1685,7 +1685,7 @@ async fn checkpoint_drains_queued_observers_and_restores_the_complete_metrics_st
         &closed_agent,
         &turn("turn-closed"),
         TurnCompletionStatus::Completed,
-        TokenUsage { input_tokens: 4, output_tokens: 1 },
+        TokenUsage { input_tokens: 4, output_tokens: 1, ..TokenUsage::default() },
     );
     publish_session_closed(&root, &closed).await;
 
@@ -1751,9 +1751,9 @@ async fn checkpoint_drains_queued_observers_and_restores_the_complete_metrics_st
     assert_eq!(live_row.turns.len(), 1);
     assert_eq!(live_row.turns[0].agent_id, live_agent);
     assert_eq!(live_row.turns[0].turn_id, straddling_turn);
-    assert_eq!(live_row.turns[0].observed, TokenUsage { input_tokens: 10, output_tokens: 5 });
+    assert_eq!(live_row.turns[0].observed, TokenUsage { input_tokens: 10, output_tokens: 5, ..TokenUsage::default() });
     assert_eq!(live_row.turns[0].total, None);
-    assert_eq!(live_row.turns[0].added, TokenUsage { input_tokens: 10, output_tokens: 5 });
+    assert_eq!(live_row.turns[0].added, TokenUsage { input_tokens: 10, output_tokens: 5, ..TokenUsage::default() });
 
     let closed_row = captured
         .sessions
@@ -1832,7 +1832,7 @@ async fn checkpoint_drains_queued_observers_and_restores_the_complete_metrics_st
         &live_agent,
         &straddling_turn,
         TurnCompletionStatus::Completed,
-        TokenUsage { input_tokens: 10, output_tokens: 5 },
+        TokenUsage { input_tokens: 10, output_tokens: 5, ..TokenUsage::default() },
     );
     let live_after = restored.metrics.session_snapshot(&live).expect("live snapshot");
     assert_eq!(live_after.total_turns, 1);
@@ -1908,9 +1908,9 @@ fn valid_checkpoint_state() -> CollectorState {
             turns: vec![StoredTurnUsage {
                 agent_id: agent("agent-restore"),
                 turn_id: turn("turn-restore"),
-                observed: TokenUsage { input_tokens: 10, output_tokens: 5 },
+                observed: TokenUsage { input_tokens: 10, output_tokens: 5, ..TokenUsage::default() },
                 total: None,
-                added: TokenUsage { input_tokens: 10, output_tokens: 5 },
+                added: TokenUsage { input_tokens: 10, output_tokens: 5, ..TokenUsage::default() },
             }],
         }],
     }

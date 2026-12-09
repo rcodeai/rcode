@@ -7,9 +7,13 @@
 //! Spec: AGT-API-05, AGT-ACC-03, AGT-EXC-05, AGT-DEC-03, PROTO-API-06
 
 use crate::config::{read_config_snapshot, AgentRuntimeConfig};
+use crate::execution_metrics::{ExecutionMetrics, EXECUTION_METRICS};
 use crate::lease::SESSION_LEASE;
 use crate::runtime::RuntimeCore;
-use crate::turn::TurnOutcome;
+use crate::settlement::{
+    current_batch_call_ids, install_execution_state, SettlementRegistry,
+};
+use crate::turn::{apply_settlement_failure, continuation_error, TurnOutcome};
 use crate::util::{lock_or_recover, now_ms};
 use async_trait::async_trait;
 use rcode_core::{CoreError, CoreResult, HookOutcome, Scope};
@@ -17,10 +21,11 @@ use rcode_protocol::hooks;
 use rcode_protocol::keys;
 use rcode_protocol::topics;
 use rcode_protocol::{
-    AgentContextState, AgentId, AgentMailbox, ContextMode, ModelSpec, SessionModelConfig,
-    SubagentCompletedEvent, SubagentResult, SubagentResultHookPayload, SubagentRoleInfo,
-    SubagentSpawnHookPayload, SubagentSpawner, SubagentSpec, TurnCompletionStatus, TurnId,
-    TurnState, WorkspacePolicy,
+    AgentContextState, AgentId, AgentMailbox, ChildConversation, ContextMode, ModelSpec,
+    SessionId, SessionModelConfig, SubagentCompletedEvent, SubagentResult,
+    SubagentResultHookPayload, SubagentRoleInfo, SubagentSpawnHookPayload, SubagentSpawner,
+    SubagentSpec, TurnCompletionStatus, TurnId, TurnState, WorkspacePolicy,
+    validate_tool_history,
 };
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -117,6 +122,14 @@ impl RuntimeCore {
                 )
             })?;
 
+        if let Some(child_agent_id) = spec.resume_agent_id.as_ref() {
+            if child_agent_id == &session.agent_id || child_agent_id == &parent.agent_id {
+                return Err(CoreError::Config(
+                    "subagent resume target cannot be the root or invoking agent".to_string(),
+                ));
+            }
+        }
+
         let child_depth = parent.depth.checked_add(1).ok_or(CoreError::LimitExceeded {
             resource: "subagent_depth".to_string(),
             limit: config.max_subagent_depth as usize,
@@ -129,6 +142,7 @@ impl RuntimeCore {
         }
 
         // FailFast gate: hooks may narrow the request or deny the spawn cleanly.
+        let requested_resume_id = spec.resume_agent_id.clone();
         let mut spawn_payload = SubagentSpawnHookPayload {
             request: spec,
             deny_reason: None,
@@ -151,6 +165,7 @@ impl RuntimeCore {
             }
             Err(error) => return Err(error),
         };
+        spec.resume_agent_id = requested_resume_id.clone();
         // Spec: AGT-API-05, AGT-ACC-16
         let role_config = match spec.role.as_deref() {
             None => None,
@@ -164,6 +179,38 @@ impl RuntimeCore {
                 CoreError::Config(format!("unknown subagent role '{role_name}'"))
             })?),
         };
+        if let Some(child_agent_id) = &requested_resume_id {
+            let child = lease
+                .load_child_conversation(child_agent_id)
+                .await?
+                .ok_or_else(|| CoreError::Config("subagent is not registered".to_string()))?;
+            if child.child_agent_id != *child_agent_id
+                || child.parent_agent_id != parent.agent_id
+                || child.role != spec.role
+                || child.context_mode != spec.context_mode
+            {
+                return Err(CoreError::Config(
+                    "subagent resume authorization failed".to_string(),
+                ));
+            }
+        }
+        let child_agent_id = requested_resume_id
+            .clone()
+            .unwrap_or_else(|| AgentId::new(format!("agent-{}", Uuid::new_v4())));
+        let claim = ChildExecutionClaim::acquire(&session, child_agent_id.clone())?;
+
+        let settlement = parent_scope
+            .service::<SettlementRegistry>()
+            .ok_or_else(|| {
+                CoreError::Config(
+                    "subagent spawn requires the turn's settlement registry".to_string(),
+                )
+            })?;
+        settlement.settle_agent(&child_agent_id).await?;
+        if requested_resume_id.is_some() {
+            let retained_history = lease.load_messages(&child_agent_id).await?;
+            validate_tool_history(&retained_history).map_err(continuation_error)?;
+        }
         let inherits_session_model =
             spec.role.as_deref() == Some("task") && config.subagent_roles.is_empty();
         let session_model = if inherits_session_model {
@@ -277,8 +324,9 @@ impl RuntimeCore {
                         return Err(CoreError::Cancelled)
                     }
                     changed = wakeup.changed() => {
-                        if changed.is_err() {
-                            return Err(CoreError::Cancelled);
+                        match changed {
+                            Ok(()) => {}
+                            Err(_) => return Err(CoreError::Cancelled),
                         }
                     }
                 }
@@ -291,7 +339,6 @@ impl RuntimeCore {
             })?
         };
 
-        let child_agent_id = AgentId::new(format!("agent-{}", Uuid::new_v4()));
         let child_scope = parent_scope.fork();
         let child_mailbox = Arc::new(AgentMailbox::new(config.mailbox_capacity));
         let child_context = AgentContextState {
@@ -314,13 +361,31 @@ impl RuntimeCore {
             child_scope.set_local(&keys::SHARED_ARTIFACTS, artifacts);
         }
 
-        if matches!(spec.context_mode, ContextMode::ForkedSnapshot) {
+        if requested_resume_id.is_none() && matches!(spec.context_mode, ContextMode::ForkedSnapshot) {
+            let call_ids = current_batch_call_ids(parent_scope, &parent.agent_id);
             lease
-                .fork_messages(&parent.agent_id, &child_agent_id)
+                .fork_child_messages(&parent.agent_id, &child_agent_id, call_ids)
+                .await?;
+        }
+        if requested_resume_id.is_none() {
+            let _ = lease
+                .register_child_conversation(&ChildConversation {
+                    child_agent_id: child_agent_id.clone(),
+                    parent_agent_id: parent.agent_id.clone(),
+                    role: spec.role.clone(),
+                    context_mode: spec.context_mode,
+                })
                 .await?;
         }
 
         self.register_agent_mailbox(&parent.session_id, &child_agent_id, &child_mailbox);
+
+        let mut mailbox_guard = AgentMailboxGuard {
+            runtime: self,
+            session_id: parent.session_id.clone(),
+            agent_id: child_agent_id.clone(),
+            registered: true,
+        };
         self.publish_logged(
             &child_scope,
             &topics::AGENT_SUBAGENT_SPAWNED,
@@ -336,7 +401,14 @@ impl RuntimeCore {
         .await;
 
         let turn_scope = child_scope.fork_pinned();
+        install_execution_state(&turn_scope)?;
         let turn_id = TurnId::new(format!("turn-{}", Uuid::new_v4()));
+        let execution_metrics = ExecutionMetrics::child(
+            child_agent_id.clone(),
+            turn_id.clone(),
+            parent_scope.get_inherited(&EXECUTION_METRICS)?.as_ref(),
+        );
+        turn_scope.set_local(&EXECUTION_METRICS, execution_metrics.clone());
         turn_scope.set_local(
             &keys::TURN_STATE,
             TurnState {
@@ -363,8 +435,9 @@ impl RuntimeCore {
             max_tokens,
             system_prompt,
             &lease,
+            &execution_metrics,
         );
-        let outcome = match spec.timeout_ms {
+        let mut outcome = match spec.timeout_ms {
             Some(timeout_ms) => {
                 match tokio::time::timeout(Duration::from_millis(timeout_ms), run).await {
                     Ok(outcome) => outcome,
@@ -375,11 +448,26 @@ impl RuntimeCore {
             }
             None => run.await,
         };
+        if let Err(error) = settlement.settle_scope_tree(&turn_scope).await {
+            apply_settlement_failure(
+                &mut outcome.status,
+                &mut outcome.final_content,
+                &mut outcome.error,
+                error,
+            );
+        }
+        if let Some(record) = execution_metrics.record(outcome.status) {
+            if lease.record_turn_metrics(&record).await.is_err() {
+                tracing::warn!("failed to record turn metrics");
+            }
+        }
 
-        self.unregister_agent_mailbox(&parent.session_id, &child_agent_id);
+        mailbox_guard.unregister();
+        drop(permit);
 
+        let actual_child_agent_id = child_agent_id.clone();
         let mut result = SubagentResult {
-            child_agent_id: child_agent_id.clone(),
+            child_agent_id: actual_child_agent_id.clone(),
             status: outcome.status,
             output: subagent_output(&outcome),
             total_usage: outcome.total_usage,
@@ -399,6 +487,7 @@ impl RuntimeCore {
             tracing::warn!(%error, "agent.after_subagent_complete hook chain failed");
         }
         result = payload.result;
+        result.child_agent_id = actual_child_agent_id.clone();
 
         self.publish_logged(
             &child_scope,
@@ -406,7 +495,7 @@ impl RuntimeCore {
             SubagentCompletedEvent {
                 session_id: parent.session_id.clone(),
                 parent_agent_id: parent.agent_id.clone(),
-                child_agent_id,
+                child_agent_id: actual_child_agent_id,
                 status: result.status,
                 output: result.output.clone(),
                 total_usage: result.total_usage,
@@ -414,8 +503,60 @@ impl RuntimeCore {
         )
         .await;
 
-        drop(permit);
+        drop(claim);
         Ok(result)
+    }
+}
+
+struct ChildExecutionClaim<'a> {
+    session: &'a crate::runtime::SessionHandle,
+    child_agent_id: AgentId,
+}
+
+impl<'a> ChildExecutionClaim<'a> {
+    fn acquire(
+        session: &'a crate::runtime::SessionHandle,
+        child_agent_id: AgentId,
+    ) -> CoreResult<Self> {
+        let mut active = lock_or_recover(&session.active_children);
+        if !active.insert(child_agent_id.clone()) {
+            return Err(CoreError::Config(
+                "subagent is already executing".to_string(),
+            ));
+        }
+        Ok(Self {
+            session,
+            child_agent_id,
+        })
+    }
+}
+
+impl Drop for ChildExecutionClaim<'_> {
+    fn drop(&mut self) {
+        lock_or_recover(&self.session.active_children).remove(&self.child_agent_id);
+    }
+}
+
+struct AgentMailboxGuard<'a> {
+    runtime: &'a RuntimeCore,
+    session_id: SessionId,
+    agent_id: AgentId,
+    registered: bool,
+}
+
+impl AgentMailboxGuard<'_> {
+    fn unregister(&mut self) {
+        if self.registered {
+            self.runtime
+                .unregister_agent_mailbox(&self.session_id, &self.agent_id);
+            self.registered = false;
+        }
+    }
+}
+
+impl Drop for AgentMailboxGuard<'_> {
+    fn drop(&mut self) {
+        self.unregister();
     }
 }
 

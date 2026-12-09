@@ -63,8 +63,6 @@ pub(crate) trait Surface: Send {
         false
     }
 
-
-
     /// Writes user-visible content for the focused session; `stream_chunk` content is appended without a newline.
     async fn write(&mut self, kind: OutputKind, content: &str, stream_chunk: bool) -> CoreResult<()>;
 
@@ -135,10 +133,6 @@ pub(crate) trait Surface: Send {
         Ok(())
     }
 
-    /// Switches surface focus to the given session (updating active transcript on TUI).
-    async fn focus_session(&mut self, _session_id: Option<&SessionId>) -> CoreResult<()> {
-        Ok(())
-    }
 
     /// Discards a transcript after its session has been successfully deleted.
     async fn forget_session(&mut self, _session_id: &SessionId) -> CoreResult<()> {

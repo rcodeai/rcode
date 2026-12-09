@@ -173,6 +173,25 @@ impl DialogMessage {
             extra,
         }
     }
+    /// Builds a tool-result message stating that no execution outcome was observed and side
+    /// effects may have occurred.
+    pub fn tool_outcome_unknown(call_id: String, timestamp_ms: u64) -> Self {
+        let mut extra = serde_json::Map::new();
+        extra.insert(TOOL_RESULT_IS_ERROR_KEY.to_string(), Value::Bool(true));
+        extra.insert(
+            TOOL_RESULT_OUTCOME_KEY.to_string(),
+            Value::String(TOOL_RESULT_OUTCOME_UNKNOWN.to_string()),
+        );
+        Self {
+            role: Role::Tool,
+            content: "No tool outcome was observed; side effects may have occurred.".to_string(),
+            tool_calls: Vec::new(),
+            tool_call_id: Some(call_id),
+            timestamp_ms,
+            extra,
+        }
+    }
+
 }
 
 /// Reserved `DialogMessage.extra` key for persisted display-only thinking.
@@ -187,6 +206,16 @@ pub const THINKING_DISPLAY_KEY: &str = "thinking_display";
 ///
 /// Spec: PROTO-API-01
 pub const TOOL_RESULT_IS_ERROR_KEY: &str = "tool_result_is_error";
+/// Reserved `DialogMessage.extra` key for an explicit unknown tool-execution outcome.
+///
+/// Spec: PROTO-API-01
+pub const TOOL_RESULT_OUTCOME_KEY: &str = "tool_result_outcome";
+
+/// The only defined value for `TOOL_RESULT_OUTCOME_KEY`.
+///
+/// Spec: PROTO-API-01
+pub const TOOL_RESULT_OUTCOME_UNKNOWN: &str = "outcome_unknown";
+
 
 /// Reserved `DialogMessage.extra` key for an assistant-only provider-native continuation envelope.
 ///
@@ -226,6 +255,29 @@ pub struct ThinkingDisplay {
 pub struct TokenUsage {
     pub input_tokens: u64,
     pub output_tokens: u64,
+    /// Optional normalized provider-reported measurements; `Some(0)` is a measured zero.
+    #[serde(default, skip_serializing_if = "TokenMeasurements::is_empty")]
+    pub measured: TokenMeasurements,
+}
+
+/// Optional normalized provider token measurements.
+///
+/// Spec: PROTO-API-01
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenMeasurements {
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub cache_read_input_tokens: Option<u64>,
+    pub cache_write_input_tokens: Option<u64>,
+}
+
+impl TokenMeasurements {
+    pub fn is_empty(&self) -> bool {
+        self.input_tokens.is_none()
+            && self.output_tokens.is_none()
+            && self.cache_read_input_tokens.is_none()
+            && self.cache_write_input_tokens.is_none()
+    }
 }
 
 /// Why an LLM call stopped producing output.

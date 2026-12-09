@@ -7,11 +7,13 @@
 
 use async_trait::async_trait;
 use rcode_core::{CoreError, CoreResult};
+use rcode_protocol::child_history_prefix;
 use rcode_protocol::{
-    AgentId, DialogMessage, SessionId, SessionLease, SessionMeta, SessionStore,
+    AgentId, ChildConversation, DialogMessage, SessionId, SessionLease, SessionMeta, SessionStore,
+    TurnMetricsRecord, TurnMetricsSummary, TurnMetricsTotals,
 };
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::util::lock_or_recover;
@@ -27,10 +29,13 @@ fn external(message: String) -> CoreError {
     }
 }
 
-/// One process-local session: mutable committed metadata, message maps, and its lease lock.
+/// One process-local session: mutable committed metadata, message maps, child registry, and its
+/// lease lock.
 struct SessionSlot {
     meta: Mutex<SessionMeta>,
     messages: Mutex<HashMap<AgentId, Vec<DialogMessage>>>,
+    turn_metrics: Mutex<Vec<TurnMetricsRecord>>,
+    child_conversations: Mutex<HashMap<AgentId, ChildConversation>>,
     lock: Arc<Semaphore>,
 }
 
@@ -38,6 +43,8 @@ struct SessionSlot {
 pub(crate) struct FallbackSessionSnapshot {
     pub(crate) meta: SessionMeta,
     pub(crate) agents: Vec<(AgentId, Vec<DialogMessage>)>,
+    pub(crate) turn_metrics: Vec<TurnMetricsRecord>,
+    pub(crate) child_conversations: Vec<ChildConversation>,
 }
 
 /// Bounded, process-local session/message store used when no sibling storage extension exists.
@@ -77,8 +84,30 @@ impl InMemorySessionStore {
         ids.sort_by(|left, right| left.0.cmp(&right.0));
         Ok(ids)
     }
+    /// Ordered terminal execution journal, read while the caller retains this session's lease.
+    pub(crate) fn turn_metric_records(
+        &self,
+        session_id: &SessionId,
+    ) -> CoreResult<Vec<TurnMetricsRecord>> {
+        Ok(lock_or_recover(&self.slot(session_id)?.turn_metrics).clone())
+    }
 
-    /// Atomically replaces the complete fallback session/message state (`AGT-API-08` restore).
+    /// Immutable child registrations sorted by child ID, read while the caller retains the
+    /// fallback session lease.
+    pub(crate) fn child_conversations(
+        &self,
+        session_id: &SessionId,
+    ) -> CoreResult<Vec<ChildConversation>> {
+        let slot = self.slot(session_id)?;
+        let mut children: Vec<ChildConversation> = lock_or_recover(&slot.child_conversations)
+            .values()
+            .cloned()
+            .collect();
+        children.sort_by(|left, right| left.child_agent_id.0.cmp(&right.child_agent_id.0));
+        Ok(children)
+    }
+
+    /// Atomically replaces the complete fallback session/message state (`AGT-API-08`).
     ///
     /// Each installed slot receives fresh message/lock state; no lease is acquired or held.
     pub(crate) fn replace_all(&self, sessions: Vec<FallbackSessionSnapshot>) {
@@ -88,11 +117,18 @@ impl InMemorySessionStore {
             for (agent_id, history) in snapshot.agents {
                 messages.insert(agent_id, history);
             }
+            let mut child_conversations =
+                HashMap::with_capacity(snapshot.child_conversations.len());
+            for child in snapshot.child_conversations {
+                child_conversations.insert(child.child_agent_id.clone(), child);
+            }
             installed.insert(
                 snapshot.meta.session_id.clone(),
                 Arc::new(SessionSlot {
                     meta: Mutex::new(snapshot.meta),
                     messages: Mutex::new(messages),
+                    turn_metrics: Mutex::new(snapshot.turn_metrics),
+                    child_conversations: Mutex::new(child_conversations),
                     lock: Arc::new(Semaphore::new(1)),
                 }),
             );
@@ -117,6 +153,8 @@ impl SessionStore for InMemorySessionStore {
         let slot = Arc::new(SessionSlot {
             meta: Mutex::new(meta.clone()),
             messages: Mutex::new(HashMap::new()),
+            turn_metrics: Mutex::new(Vec::new()),
+            child_conversations: Mutex::new(HashMap::new()),
             lock: Arc::new(Semaphore::new(1)),
         });
         {
@@ -205,7 +243,7 @@ impl SessionStore for InMemorySessionStore {
             None => return Ok(()),
         };
         // Wait for the current holder before removing the session.
-        let permit = self.acquire_internal(&slot).await?;
+        let _permit = self.acquire_internal(&slot).await?;
         {
             let mut sessions = lock_or_recover(&self.sessions);
             if sessions
@@ -216,7 +254,8 @@ impl SessionStore for InMemorySessionStore {
             }
         }
         lock_or_recover(&slot.messages).clear();
-        drop(permit);
+        lock_or_recover(&slot.turn_metrics).clear();
+        lock_or_recover(&slot.child_conversations).clear();
         Ok(())
     }
 
@@ -253,14 +292,25 @@ struct InMemorySessionLease {
 }
 
 impl InMemorySessionLease {
-    fn ensure_active(&self) -> CoreResult<()> {
-        if lock_or_recover(&self.permit).is_none() {
+    fn ensure_active(
+        &self,
+    ) -> CoreResult<MutexGuard<'_, Option<OwnedSemaphorePermit>>> {
+        let permit = lock_or_recover(&self.permit);
+        if permit.is_none() {
             return Err(external(format!(
                 "session lease already released: {}",
                 self.session_id.0
             )));
         }
-        Ok(())
+        Ok(permit)
+    }
+
+    fn with_active<T>(
+        &self,
+        operation: impl FnOnce() -> CoreResult<T>,
+    ) -> CoreResult<T> {
+        let _active = self.ensure_active()?;
+        operation()
     }
 }
 
@@ -282,20 +332,22 @@ impl SessionLease for InMemorySessionLease {
         agent_id: &AgentId,
         message: DialogMessage,
     ) -> CoreResult<()> {
-        self.ensure_active()?;
-        lock_or_recover(&self.slot.messages)
-            .entry(agent_id.clone())
-            .or_default()
-            .push(message);
-        Ok(())
+        self.with_active(|| {
+            lock_or_recover(&self.slot.messages)
+                .entry(agent_id.clone())
+                .or_default()
+                .push(message);
+            Ok(())
+        })
     }
 
     async fn load_messages(&self, agent_id: &AgentId) -> CoreResult<Vec<DialogMessage>> {
-        self.ensure_active()?;
-        Ok(lock_or_recover(&self.slot.messages)
-            .get(agent_id)
-            .cloned()
-            .unwrap_or_default())
+        self.with_active(|| {
+            Ok(lock_or_recover(&self.slot.messages)
+                .get(agent_id)
+                .cloned()
+                .unwrap_or_default())
+        })
     }
 
     async fn fork_messages(
@@ -303,13 +355,95 @@ impl SessionLease for InMemorySessionLease {
         source_agent: &AgentId,
         target_agent: &AgentId,
     ) -> CoreResult<()> {
-        self.ensure_active()?;
-        let mut messages = lock_or_recover(&self.slot.messages);
-        let snapshot = messages.get(source_agent).cloned().unwrap_or_default();
-        messages.insert(target_agent.clone(), snapshot);
-        Ok(())
+        self.with_active(|| {
+            let mut messages = lock_or_recover(&self.slot.messages);
+            let snapshot = messages.get(source_agent).cloned().unwrap_or_default();
+            messages.insert(target_agent.clone(), snapshot);
+            Ok(())
+        })
+    }
+    async fn fork_child_messages(
+        &self,
+        source_agent: &AgentId,
+        target_agent: &AgentId,
+        active_call_ids: Option<Arc<[String]>>,
+    ) -> CoreResult<()> {
+        self.with_active(|| {
+            if source_agent == target_agent {
+                return Err(external(
+                    "child fork source and target must differ".to_string(),
+                ));
+            }
+            let mut messages = lock_or_recover(&self.slot.messages);
+            let source_history = messages
+                .get(source_agent)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let child_history = child_history_prefix(source_history, active_call_ids.as_deref())
+                .map_err(external)?
+                .to_vec();
+            messages.insert(target_agent.clone(), child_history);
+            Ok(())
+        })
+    }
+    async fn record_turn_metrics(&self, record: &TurnMetricsRecord) -> CoreResult<bool> {
+        self.with_active(|| {
+            let mut records = lock_or_recover(&self.slot.turn_metrics);
+            if records
+                .iter()
+                .any(|existing| existing.record_id == record.record_id)
+            {
+                return Ok(true);
+            }
+            records.push(record.clone());
+            Ok(true)
+        })
     }
 
+    async fn summarize_turn_metrics(&self) -> CoreResult<Option<TurnMetricsSummary>> {
+        self.with_active(|| {
+            let records = lock_or_recover(&self.slot.turn_metrics);
+            let mut summary = TurnMetricsSummary {
+                subagent_totals: Some(TurnMetricsTotals::default()),
+                ..TurnMetricsSummary::default()
+            };
+            for record in records.iter() {
+                summary.push(record);
+            }
+            Ok(Some(summary))
+        })
+    }
+
+
+    async fn register_child_conversation(
+        &self,
+        child: &ChildConversation,
+    ) -> CoreResult<bool> {
+        self.with_active(|| {
+            let mut children = lock_or_recover(&self.slot.child_conversations);
+            match children.get(&child.child_agent_id) {
+                Some(existing) if existing == child => Ok(true),
+                Some(_) => Err(external(
+                    "child conversation registration conflicts".to_string(),
+                )),
+                None => {
+                    children.insert(child.child_agent_id.clone(), child.clone());
+                    Ok(true)
+                }
+            }
+        })
+    }
+
+    async fn load_child_conversation(
+        &self,
+        child_agent_id: &AgentId,
+    ) -> CoreResult<Option<ChildConversation>> {
+        self.with_active(|| {
+            Ok(lock_or_recover(&self.slot.child_conversations)
+                .get(child_agent_id)
+                .cloned())
+        })
+    }
     async fn release(&self) -> CoreResult<()> {
         let permit = lock_or_recover(&self.permit).take();
         drop(permit);
@@ -321,6 +455,10 @@ impl SessionLease for InMemorySessionLease {
 mod tests {
     use super::*;
     use rcode_core::CoreError;
+    use rcode_protocol::{
+        ToolCallRequest, ToolCallResult, TurnCompletionStatus, TurnId, TurnMetricCount,
+        TurnMetricsTotals,
+    };
 
     fn session_meta(id: &str) -> SessionMeta {
         SessionMeta {
@@ -333,6 +471,31 @@ mod tests {
         }
     }
 
+    fn turn_metrics_record(agent_id: AgentId) -> TurnMetricsRecord {
+        let empty_count = TurnMetricCount {
+            known_sum: 0,
+            reported_responses: 0,
+            overflowed: false,
+        };
+        TurnMetricsRecord {
+            record_id: "record-1".to_string(),
+            parent_record_id: None,
+            agent_id,
+            turn_id: TurnId::new("turn-1"),
+            status: TurnCompletionStatus::Completed,
+            completed_at_ms: 2,
+            duration_ms: 1,
+            totals: TurnMetricsTotals {
+                completed_responses: 0,
+                tool_successes: 0,
+                tool_failures: 0,
+                input_tokens: empty_count,
+                output_tokens: empty_count,
+                cache_read_input_tokens: empty_count,
+                cache_write_input_tokens: empty_count,
+            },
+        }
+    }
     fn external_identity(error: &CoreError) -> &str {
         match error {
             CoreError::External { extension, .. } => extension.as_str(),
@@ -449,6 +612,143 @@ mod tests {
         lease.release().await.expect("release lease");
     }
 
+    #[tokio::test]
+    async fn deleting_a_session_drops_its_fallback_metrics() {
+        let store = InMemorySessionStore::new();
+        let meta = session_meta("s1");
+        let session_id = meta.session_id.clone();
+        store.create_session(meta).await.expect("create session");
+
+        let lease = store
+            .lease_session(&session_id)
+            .await
+            .expect("lease session");
+        let record = turn_metrics_record(AgentId::new("agent-a"));
+        assert!(lease
+            .record_turn_metrics(&record)
+            .await
+            .expect("record metrics"));
+        assert!(lease
+            .record_turn_metrics(&record)
+            .await
+            .expect("duplicate record is idempotent"));
+        assert_eq!(
+            lease
+                .summarize_turn_metrics()
+                .await
+                .expect("summary")
+                .expect("supported journal")
+                .root_turns,
+            1
+        );
+        lease.release().await.expect("release lease");
+
+        store
+            .delete_session(&session_id)
+            .await
+            .expect("delete session");
+        store
+            .create_session(session_meta("s1"))
+            .await
+            .expect("recreate session");
+        let lease = store
+            .lease_session(&session_id)
+            .await
+            .expect("lease recreated session");
+        assert_eq!(
+            lease
+                .summarize_turn_metrics()
+                .await
+                .expect("summary")
+                .expect("supported empty journal")
+                .root_turns,
+            0
+        );
+        lease.release().await.expect("release lease");
+    }
+
+    #[tokio::test]
+    async fn released_lease_rejects_turn_metrics_operations() {
+        let store = InMemorySessionStore::new();
+        let meta = session_meta("s1");
+        let session_id = meta.session_id.clone();
+        store.create_session(meta).await.expect("create session");
+
+        let lease = store
+            .lease_session(&session_id)
+            .await
+            .expect("lease session");
+        lease.release().await.expect("release lease");
+
+        let error = lease
+            .record_turn_metrics(&turn_metrics_record(AgentId::new("agent-a")))
+            .await
+            .expect_err("released lease must reject metric writes");
+        assert_eq!(external_identity(&error), EXTENSION_IDENTITY);
+        let error = lease
+            .summarize_turn_metrics()
+            .await
+            .expect_err("released lease must reject metric summaries");
+        assert_eq!(external_identity(&error), EXTENSION_IDENTITY);
+
+        let lease = store
+            .lease_session(&session_id)
+            .await
+            .expect("lease unchanged session");
+        assert_eq!(
+            lease
+                .summarize_turn_metrics()
+                .await
+                .expect("summary")
+                .expect("supported empty journal")
+                .root_turns,
+            0
+        );
+        lease.release().await.expect("release lease");
+    }
+
+    #[test]
+    fn in_flight_journal_work_holds_the_release_guard() {
+        let session_id = SessionId::new("s1");
+        let lock = Arc::new(Semaphore::new(1));
+        let permit = Arc::clone(&lock)
+            .try_acquire_owned()
+            .expect("acquire test lease");
+        let slot = Arc::new(SessionSlot {
+            meta: Mutex::new(session_meta("s1")),
+            messages: Mutex::new(HashMap::new()),
+            turn_metrics: Mutex::new(Vec::new()),
+            child_conversations: Mutex::new(HashMap::new()),
+            lock,
+        });
+        let lease = Arc::new(InMemorySessionLease {
+            session_id,
+            slot,
+            permit: Mutex::new(Some(permit)),
+        });
+        let operation_lease = Arc::clone(&lease);
+        let record = turn_metrics_record(AgentId::new("agent-a"));
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (finish_tx, finish_rx) = std::sync::mpsc::channel();
+        let operation = std::thread::spawn(move || {
+            operation_lease.with_active(|| {
+                lock_or_recover(&operation_lease.slot.turn_metrics).push(record);
+                entered_tx.send(()).expect("signal in-flight journal write");
+                finish_rx.recv().expect("finish in-flight journal write");
+                Ok(true)
+            })
+        });
+
+        entered_rx.recv().expect("journal operation entered guard");
+        assert!(matches!(
+            lease.permit.try_lock(),
+            Err(std::sync::TryLockError::WouldBlock)
+        ));
+        finish_tx.send(()).expect("finish journal operation");
+        assert!(operation.join().expect("journal operation thread").is_ok());
+        assert!(lease.permit.try_lock().is_ok());
+    }
+
     /// `PROTO-API-06`: missing-session operations are external errors carrying the store identity.
     #[tokio::test]
     async fn missing_session_operations_return_external_with_store_identity() {
@@ -562,6 +862,163 @@ mod tests {
                 .await
                 .expect("load target history"),
             expected
+        );
+        lease.release().await.expect("release lease");
+    }
+
+    /// `AGT-API-05`, `PROTO-API-05`, `PROTO-API-06`: child forks validate before replacing a
+    /// target and preserve every retained message exactly.
+    #[tokio::test]
+    async fn child_fork_excludes_only_the_matching_active_batch() {
+        let store = InMemorySessionStore::new();
+        let created = session_meta("s1");
+        let session_id = created.session_id.clone();
+        let source = AgentId::new("source");
+        let exact_target = AgentId::new("exact-target");
+        let child_target = AgentId::new("child-target");
+        let complete_target = AgentId::new("complete-target");
+        store.create_session(created).await.expect("create session");
+        let lease = store
+            .lease_session(&session_id)
+            .await
+            .expect("lease session");
+
+        let tool_call = |id: &str| ToolCallRequest {
+            id: id.to_string(),
+            name: "test_tool".to_string(),
+            arguments: serde_json::Map::new(),
+        };
+        let mut user = DialogMessage::user("earlier task", 1);
+        user.extra
+            .insert("opaque".to_string(), serde_json::json!({"preserve": true}));
+        let mut earlier_assistant =
+            DialogMessage::assistant("earlier batch", vec![tool_call("call-reused")], 2);
+        earlier_assistant.extra.insert(
+            "opaque".to_string(),
+            serde_json::json!({"earlier": "metadata"}),
+        );
+        let mut earlier_result = DialogMessage::tool_result(
+            &ToolCallResult {
+                call_id: "call-reused".to_string(),
+                name: "test_tool".to_string(),
+                output: "earlier result".to_string(),
+                is_error: false,
+                truncated: false,
+            },
+            3,
+        );
+        earlier_result
+            .extra
+            .insert("opaque".to_string(), serde_json::json!({"kept": 1}));
+        let mut active_assistant = DialogMessage::assistant(
+            "active batch",
+            vec![tool_call("call-reused"), tool_call("call-two")],
+            4,
+        );
+        active_assistant
+            .extra
+            .insert("opaque".to_string(), serde_json::json!({"active": true}));
+        let source_history = vec![user, earlier_assistant, earlier_result, active_assistant];
+        for message in &source_history {
+            lease
+                .append_message(&source, message.clone())
+                .await
+                .expect("append source history");
+        }
+
+        lease
+            .fork_messages(&source, &exact_target)
+            .await
+            .expect("ordinary fork copies the exact snapshot");
+        assert_eq!(
+            lease
+                .load_messages(&exact_target)
+                .await
+                .expect("load exact fork"),
+            source_history
+        );
+
+        let active_call_ids: Arc<[String]> =
+            vec!["call-reused".to_string(), "call-two".to_string()].into();
+        let expected_child_history = source_history[..3].to_vec();
+        lease
+            .fork_child_messages(&source, &child_target, Some(Arc::clone(&active_call_ids)))
+            .await
+            .expect("fork the valid retained prefix");
+        assert_eq!(
+            lease
+                .load_messages(&child_target)
+                .await
+                .expect("load child fork"),
+            expected_child_history
+        );
+        assert_eq!(
+            lease
+                .load_messages(&source)
+                .await
+                .expect("source remains unchanged"),
+            source_history
+        );
+
+        let self_fork_error = lease
+            .fork_child_messages(&source, &source, Some(Arc::clone(&active_call_ids)))
+            .await
+            .expect_err("child fork must reject its source as target");
+        assert_eq!(external_identity(&self_fork_error), EXTENSION_IDENTITY);
+        assert_eq!(
+            lease
+                .load_messages(&source)
+                .await
+                .expect("source remains readable after rejected self-fork"),
+            source_history
+        );
+        let mismatched_call_ids: Arc<[String]> =
+            vec!["call-two".to_string(), "call-reused".to_string()].into();
+        let error = lease
+            .fork_child_messages(&source, &child_target, Some(mismatched_call_ids))
+            .await
+            .expect_err("out-of-order active IDs must fail");
+        assert_eq!(external_identity(&error), EXTENSION_IDENTITY);
+        assert_eq!(
+            lease
+                .load_messages(&child_target)
+                .await
+                .expect("failed fork leaves target unchanged"),
+            expected_child_history
+        );
+
+        for (call_id, timestamp_ms) in [("call-reused", 5), ("call-two", 6)] {
+            lease
+                .append_message(
+                    &source,
+                    DialogMessage::tool_result(
+                        &ToolCallResult {
+                            call_id: call_id.to_string(),
+                            name: "test_tool".to_string(),
+                            output: "active result".to_string(),
+                            is_error: false,
+                            truncated: false,
+                        },
+                        timestamp_ms,
+                    ),
+                )
+                .await
+                .expect("complete the source batch");
+        }
+        let complete_history = lease
+            .load_messages(&source)
+            .await
+            .expect("load complete source history");
+        lease
+            .fork_child_messages(&source, &complete_target, None)
+            .await
+            .expect("fork and validate complete history without an active batch");
+        assert_eq!(
+            lease
+                .load_messages(&complete_target)
+                .await
+                .expect("load complete child fork"),
+            complete_history
         );
         lease.release().await.expect("release lease");
     }

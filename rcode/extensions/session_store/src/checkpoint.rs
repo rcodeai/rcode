@@ -1,14 +1,15 @@
-//! Stateful checkpoint participation for session metadata and message histories.
+//! Stateful checkpoint participation for session metadata, message histories, turn journals,
+//! and immutable child registrations.
 //!
-//! `Memory` capture owns the complete process-local store: every session, including
-//! stored-only sessions, with full `SessionMeta` and every agent's ordered
-//! `DialogMessage` history. JSONL capture owns only the process-local live-opened set,
-//! reading exact `meta.json`/`agents/*.jsonl` bytes under every selected session lease and
-//! recording SHA-256 fingerprints. Both paths acquire leases in ascending `SessionId`
-//! order, retain all handles through the active-handle metadata cross-check, and release
-//! each exactly once. Restore validates a v1 payload without live mutation; Memory swaps in
-//! a complete in-memory replacement, while JSONL performs a read-only leased preflight and
-//! never rewrites newer durable data.
+//! `Memory` capture owns the complete process-local store: every session, including stored-only
+//! sessions, with full `SessionMeta`, every agent's ordered `DialogMessage` history, its ordered
+//! terminal journal, and child registrations. JSONL capture owns only the process-local
+//! live-opened set, reading exact `meta.json`/`agents/*.jsonl` plus optional `turns.jsonl` and
+//! `children.jsonl` bytes under each selected lease and recording SHA-256 fingerprints. Both
+//! paths acquire leases in ascending `SessionId` order, retain all handles through the
+//! active-handle metadata cross-check, and release each exactly once. Restore accepts legacy v1
+//! and current v2 payloads; Memory installs complete state, while JSONL performs a read-only
+//! leased preflight and never rewrites newer durable data.
 //!
 //! Spec: STR-API-06, STR-INV-01, STR-ACC-12..15, STR-DEC-07
 
@@ -25,19 +26,29 @@ use crate::{
 use async_trait::async_trait;
 use rcode_core::{CheckpointParticipant, CoreError, CoreResult, PreparedRestore, Scope};
 use rcode_protocol::{
-    AgentId, DialogMessage, SessionController, SessionId, SessionLease, SessionMeta,
+    AgentId, ChildConversation, DialogMessage, SessionController, SessionId, SessionLease,
+    SessionMeta, TurnMetricsRecord,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-/// Opaque v1 participant payload (`STR-API-06`); private to this crate and never a protocol type.
+/// Opaque legacy v1 participant payload; private to this crate and never a protocol type.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SessionStoreCheckpointV1 {
     backend: CapturedBackend,
     /// Sorted ascending by `SessionMeta.session_id` and unique.
     sessions: Vec<SessionSnapshotV1>,
+}
+
+/// Current v2 participant payload; private to this crate and never a protocol type.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SessionStoreCheckpointV2 {
+    backend: CapturedBackend,
+    /// Sorted ascending by `SessionMeta.session_id` and unique.
+    sessions: Vec<SessionSnapshotV2>,
 }
 
 /// Backend discriminator recorded in the payload and checked against the active backend.
@@ -67,7 +78,22 @@ struct SessionSnapshotV1 {
     meta: SessionMeta,
     /// Sorted ascending by `AgentId` and unique.
     agents: Vec<AgentHistoryV1>,
-    /// JSONL-only field in the v1 schema; Memory payloads always carry an empty vector.
+    /// JSONL-only v1 fingerprints; Memory payloads always carry an empty vector.
+    files: Vec<FileFingerprintV1>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SessionSnapshotV2 {
+    meta: SessionMeta,
+    /// Sorted ascending by `AgentId` and unique.
+    agents: Vec<AgentHistoryV1>,
+    /// Ordered terminal execution records in append order.
+    turn_metrics: Vec<TurnMetricsRecord>,
+    /// Sorted ascending by child `AgentId` and unique.
+    #[serde(default)]
+    child_conversations: Vec<ChildConversation>,
+    /// JSONL-only fingerprints of the exact managed files.
     files: Vec<FileFingerprintV1>,
 }
 
@@ -84,6 +110,58 @@ struct FileFingerprintV1 {
     relative_path: String,
     byte_len: u64,
     sha256: [u8; 32],
+}
+
+trait SnapshotView {
+    fn meta(&self) -> &SessionMeta;
+    fn agents(&self) -> &[AgentHistoryV1];
+    fn turn_metrics(&self) -> Option<&[TurnMetricsRecord]>;
+    fn child_conversations(&self) -> Option<&[ChildConversation]>;
+    fn files(&self) -> &[FileFingerprintV1];
+}
+
+impl SnapshotView for SessionSnapshotV1 {
+    fn meta(&self) -> &SessionMeta {
+        &self.meta
+    }
+
+    fn agents(&self) -> &[AgentHistoryV1] {
+        &self.agents
+    }
+
+    fn turn_metrics(&self) -> Option<&[TurnMetricsRecord]> {
+        None
+    }
+
+    fn child_conversations(&self) -> Option<&[ChildConversation]> {
+        None
+    }
+
+    fn files(&self) -> &[FileFingerprintV1] {
+        &self.files
+    }
+}
+
+impl SnapshotView for SessionSnapshotV2 {
+    fn meta(&self) -> &SessionMeta {
+        &self.meta
+    }
+
+    fn agents(&self) -> &[AgentHistoryV1] {
+        &self.agents
+    }
+
+    fn turn_metrics(&self) -> Option<&[TurnMetricsRecord]> {
+        Some(&self.turn_metrics)
+    }
+
+    fn child_conversations(&self) -> Option<&[ChildConversation]> {
+        Some(&self.child_conversations)
+    }
+
+    fn files(&self) -> &[FileFingerprintV1] {
+        &self.files
+    }
 }
 
 /// Validated restore state produced by `prepare_restore`; apply performs no I/O.
@@ -136,40 +214,71 @@ impl CheckpointParticipant for SessionStoreCheckpointParticipant {
         }
     }
 
-    /// Decodes and validates a v1 payload without mutating live state.
+    /// Explicitly accepts legacy v1 payloads and current v2 payloads without mutating live state.
     ///
     /// JSONL additionally acquires every captured session lease in ascending order, verifies
-    /// the exact managed files/metadata/history against the payload, and releases every held
-    /// lease before returning (`STR-API-06`).
+    /// the exact managed files/metadata/history/journal against the payload, and releases every
+    /// held lease before returning (`STR-API-06`).
     async fn prepare_restore(
         &self,
         _scope: &Scope,
         schema_version: u32,
         payload: &[u8],
     ) -> CoreResult<PreparedRestore> {
-        if schema_version != SESSION_STORE_CHECKPOINT_SCHEMA_VERSION {
+        if !matches!(schema_version, 1 | 2) {
             return Err(checkpoint_error("unsupported payload schema version"));
         }
         let (runtime, backend) = self.resolve()?;
-        let payload: SessionStoreCheckpointV1 = serde_json::from_slice(payload)
-            .map_err(|_| checkpoint_error("payload is malformed"))?;
-        if !payload.backend.matches(runtime.backend()) {
-            return Err(checkpoint_error(
-                "captured backend does not match the active backend",
-            ));
-        }
-        validate_payload(&payload)?;
-        let prepared = match (&payload.backend, &*backend) {
-            (CapturedBackend::Memory, BackendStore::Memory(_)) => prepare_memory(&payload),
-            (CapturedBackend::Jsonl, BackendStore::Jsonl(store)) => {
-                prepare_jsonl(Arc::clone(store), &payload).await?;
-                PreparedStoreRestore::Jsonl
+        let prepared = match schema_version {
+            1 => {
+                let payload: SessionStoreCheckpointV1 = serde_json::from_slice(payload)
+                    .map_err(|_| checkpoint_error("payload is malformed"))?;
+                if !payload.backend.matches(runtime.backend()) {
+                    return Err(checkpoint_error(
+                        "captured backend does not match the active backend",
+                    ));
+                }
+                validate_payload(payload.backend, &payload.sessions)?;
+                match (&payload.backend, &*backend) {
+                    (CapturedBackend::Memory, BackendStore::Memory(_)) => {
+                        prepare_memory(&payload.sessions)
+                    }
+                    (CapturedBackend::Jsonl, BackendStore::Jsonl(store)) => {
+                        prepare_jsonl(Arc::clone(store), &payload.sessions).await?;
+                        PreparedStoreRestore::Jsonl
+                    }
+                    _ => {
+                        return Err(checkpoint_error(
+                            "captured backend does not match the active backend",
+                        ))
+                    }
+                }
             }
-            _ => {
-                return Err(checkpoint_error(
-                    "captured backend does not match the active backend",
-                ))
+            2 => {
+                let payload: SessionStoreCheckpointV2 = serde_json::from_slice(payload)
+                    .map_err(|_| checkpoint_error("payload is malformed"))?;
+                if !payload.backend.matches(runtime.backend()) {
+                    return Err(checkpoint_error(
+                        "captured backend does not match the active backend",
+                    ));
+                }
+                validate_payload(payload.backend, &payload.sessions)?;
+                match (&payload.backend, &*backend) {
+                    (CapturedBackend::Memory, BackendStore::Memory(_)) => {
+                        prepare_memory(&payload.sessions)
+                    }
+                    (CapturedBackend::Jsonl, BackendStore::Jsonl(store)) => {
+                        prepare_jsonl(Arc::clone(store), &payload.sessions).await?;
+                        PreparedStoreRestore::Jsonl
+                    }
+                    _ => {
+                        return Err(checkpoint_error(
+                            "captured backend does not match the active backend",
+                        ))
+                    }
+                }
             }
+            _ => unreachable!("schema version was validated above"),
         };
         let prepared: PreparedRestore = Box::new(prepared);
         Ok(prepared)
@@ -282,36 +391,39 @@ async fn capture_memory_locked(
                 messages: agent.messages,
             })
             .collect();
-        sessions.push(SessionSnapshotV1 {
+        sessions.push(SessionSnapshotV2 {
             meta: state.meta,
             agents,
+            turn_metrics: state.turn_metrics,
+            child_conversations: state.child_conversations,
             files: Vec::new(),
         });
     }
     require_no_unmatched_active(&active_by_id)?;
 
-    let payload = SessionStoreCheckpointV1 {
+    let payload = SessionStoreCheckpointV2 {
         backend: CapturedBackend::Memory,
         sessions,
     };
-    validate_payload(&payload)?;
+    validate_payload(payload.backend, &payload.sessions)?;
     serialize_payload(&payload)
 }
 
-fn prepare_memory(payload: &SessionStoreCheckpointV1) -> PreparedStoreRestore {
-    let sessions = payload
-        .sessions
+fn prepare_memory<S: SnapshotView>(snapshots: &[S]) -> PreparedStoreRestore {
+    let sessions = snapshots
         .iter()
         .map(|snapshot| MemorySessionState {
-            meta: snapshot.meta.clone(),
+            meta: snapshot.meta().clone(),
             agents: snapshot
-                .agents
+                .agents()
                 .iter()
                 .map(|agent| MemoryAgentState {
                     agent_id: agent.agent_id.clone(),
                     messages: agent.messages.clone(),
                 })
                 .collect(),
+            turn_metrics: snapshot.turn_metrics().unwrap_or(&[]).to_vec(),
+            child_conversations: snapshot.child_conversations().unwrap_or(&[]).to_vec(),
         })
         .collect();
     PreparedStoreRestore::Memory(sessions)
@@ -399,6 +511,8 @@ async fn capture_jsonl_locked(
                 messages: agent.messages,
             })
             .collect();
+        let turn_metrics = captured.turn_metrics;
+        let child_conversations = captured.child_conversations;
         let files = captured
             .files
             .into_iter()
@@ -408,32 +522,34 @@ async fn capture_jsonl_locked(
                 sha256: file.sha256,
             })
             .collect();
-        sessions.push(SessionSnapshotV1 {
+        sessions.push(SessionSnapshotV2 {
             meta: captured.meta,
             agents,
+            turn_metrics,
+            child_conversations,
             files,
         });
     }
     require_no_unmatched_active(&active_by_id)?;
 
-    let payload = SessionStoreCheckpointV1 {
+    let payload = SessionStoreCheckpointV2 {
         backend: CapturedBackend::Jsonl,
         sessions,
     };
-    validate_payload(&payload)?;
+    validate_payload(payload.backend, &payload.sessions)?;
     serialize_payload(&payload)
 }
 
-async fn prepare_jsonl(
+async fn prepare_jsonl<S: SnapshotView + Sync>(
     store: Arc<JsonlSessionStore>,
-    payload: &SessionStoreCheckpointV1,
+    snapshots: &[S],
 ) -> CoreResult<()> {
     // Acquire every captured session lease in ascending order and retain all of them until
     // every captured session has been verified (`STR-API-06`).
-    let mut leases = Vec::with_capacity(payload.sessions.len());
+    let mut leases = Vec::with_capacity(snapshots.len());
     let mut acquisition_error = None;
-    for snapshot in &payload.sessions {
-        let session_id = &snapshot.meta.session_id;
+    for snapshot in snapshots {
+        let session_id = &snapshot.meta().session_id;
         match store.existing_lease(session_id).await {
             Ok(lease) => leases.push(lease),
             Err(_) => {
@@ -448,48 +564,57 @@ async fn prepare_jsonl(
 
     let operation = match acquisition_error {
         Some(error) => Err(error),
-        None => verify_jsonl_snapshots(&leases, &payload.sessions).await,
+        None => verify_jsonl_snapshots(&leases, snapshots).await,
     };
     let cleanup = release_jsonl_leases(&mut leases).await;
     combine(operation, cleanup)
 }
 
-async fn verify_jsonl_snapshots(
+async fn verify_jsonl_snapshots<S: SnapshotView + Sync>(
     leases: &[JsonlSessionLease],
-    snapshots: &[SessionSnapshotV1],
+    snapshots: &[S],
 ) -> CoreResult<()> {
     debug_assert_eq!(leases.len(), snapshots.len());
     for (lease, snapshot) in leases.iter().zip(snapshots) {
         let current = lease.capture_checkpoint().await.map_err(|_| {
             checkpoint_error(format!(
                 "captured session '{}' is missing, corrupt, or unreadable during restore preflight",
-                snapshot.meta.session_id.0
+                snapshot.meta().session_id.0
             ))
         })?;
         if !jsonl_snapshot_matches(&current, snapshot) {
             return Err(checkpoint_error(format!(
                 "captured session '{}' changed since the checkpoint was taken",
-                snapshot.meta.session_id.0
+                snapshot.meta().session_id.0
             )));
         }
     }
     Ok(())
 }
 
-fn jsonl_snapshot_matches(
+fn jsonl_snapshot_matches<S: SnapshotView>(
     current: &CapturedJsonlSession,
-    expected: &SessionSnapshotV1,
+    expected: &S,
 ) -> bool {
-    if current.meta != expected.meta
-        || current.agents.len() != expected.agents.len()
-        || current.files.len() != expected.files.len()
+    if &current.meta != expected.meta()
+        || current.agents.len() != expected.agents().len()
+        || current.child_conversations.as_slice()
+            != expected.child_conversations().unwrap_or(&[])
+        || current.files.len() != expected.files().len()
     {
         return false;
     }
-    let agents_match = current.agents.iter().zip(&expected.agents).all(|(current, expected)| {
+    if let Some(turn_metrics) = expected.turn_metrics() {
+        if current.turn_metrics.as_slice() != turn_metrics {
+            return false;
+        }
+    } else if !current.turn_metrics.is_empty() {
+        return false;
+    }
+    let agents_match = current.agents.iter().zip(expected.agents()).all(|(current, expected)| {
         current.agent_id == expected.agent_id && current.messages == expected.messages
     });
-    let files_match = current.files.iter().zip(&expected.files).all(|(current, expected)| {
+    let files_match = current.files.iter().zip(expected.files()).all(|(current, expected)| {
         current.relative_path == expected.relative_path
             && current.byte_len == expected.byte_len
             && current.sha256 == expected.sha256
@@ -601,7 +726,7 @@ fn combine<T>(operation: CoreResult<T>, cleanup: CoreResult<()>) -> CoreResult<T
     }
 }
 
-fn serialize_payload(payload: &SessionStoreCheckpointV1) -> CoreResult<Vec<u8>> {
+fn serialize_payload(payload: &SessionStoreCheckpointV2) -> CoreResult<Vec<u8>> {
     serde_json::to_vec(payload)
         .map_err(|_| checkpoint_error("payload could not be encoded"))
 }
@@ -610,10 +735,14 @@ fn serialize_payload(payload: &SessionStoreCheckpointV1) -> CoreResult<Vec<u8>> 
 // Payload validation
 // ---------------------------------------------------------------------------
 
-fn validate_payload(payload: &SessionStoreCheckpointV1) -> CoreResult<()> {
+fn validate_payload<S: SnapshotView>(
+    backend: CapturedBackend,
+    snapshots: &[S],
+) -> CoreResult<()> {
+    let mut record_ids = BTreeSet::new();
     let mut previous_session: Option<&str> = None;
-    for snapshot in &payload.sessions {
-        let session_id = &snapshot.meta.session_id;
+    for snapshot in snapshots {
+        let session_id = &snapshot.meta().session_id;
         validate_session_id(session_id)?;
         if previous_session.is_some_and(|previous| previous >= session_id.0.as_str()) {
             return Err(checkpoint_error(
@@ -623,9 +752,13 @@ fn validate_payload(payload: &SessionStoreCheckpointV1) -> CoreResult<()> {
         previous_session = Some(session_id.0.as_str());
 
         validate_agents(snapshot)?;
-        match payload.backend {
+        validate_child_conversations(snapshot)?;
+        if let Some(turn_metrics) = snapshot.turn_metrics() {
+            validate_turn_metrics(turn_metrics, &mut record_ids)?;
+        }
+        match backend {
             CapturedBackend::Memory => {
-                if !snapshot.files.is_empty() {
+                if !snapshot.files().is_empty() {
                     return Err(checkpoint_error(
                         "Memory payload sessions must not contain file fingerprints",
                     ));
@@ -637,21 +770,72 @@ fn validate_payload(payload: &SessionStoreCheckpointV1) -> CoreResult<()> {
     Ok(())
 }
 
-/// Validates the JSONL fingerprint set: safe managed paths, ascending unique relative
-/// paths, and exact one-to-one correspondence with `meta.json` plus every captured agent.
-fn validate_jsonl_files(snapshot: &SessionSnapshotV1) -> CoreResult<()> {
+fn validate_turn_metrics(
+    records: &[TurnMetricsRecord],
+    record_ids: &mut BTreeSet<String>,
+) -> CoreResult<()> {
+    for record in records {
+        validate_agent_id(&record.agent_id)?;
+        if !record_ids.insert(record.record_id.clone()) {
+            return Err(checkpoint_error(
+                "payload turn metrics must have unique execution record IDs",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_child_conversations<S: SnapshotView>(snapshot: &S) -> CoreResult<()> {
+    let Some(conversations) = snapshot.child_conversations() else {
+        return Ok(());
+    };
+    let mut previous: Option<&str> = None;
+    for conversation in conversations {
+        validate_agent_id(&conversation.child_agent_id)?;
+        validate_agent_id(&conversation.parent_agent_id)?;
+        if previous.is_some_and(|previous| previous >= conversation.child_agent_id.0.as_str()) {
+            return Err(checkpoint_error(
+                "payload child conversations must be sorted by unique child AgentId",
+            ));
+        }
+        previous = Some(conversation.child_agent_id.0.as_str());
+    }
+    Ok(())
+}
+
+/// Validates the JSONL fingerprint set: safe managed paths, ascending unique relative paths,
+/// and exact correspondence with metadata, histories, journals, and child registrations.
+fn validate_jsonl_files<S: SnapshotView>(snapshot: &S) -> CoreResult<()> {
     let mut expected = BTreeSet::new();
     expected.insert("meta.json".to_string());
-    for agent in &snapshot.agents {
+    for agent in snapshot.agents() {
         expected.insert(format!("agents/{}.jsonl", agent.agent_id.0));
     }
-    if snapshot.files.len() != expected.len() {
+    let supports_journal = snapshot.turn_metrics().is_some();
+    let has_journal_fingerprint =
+        snapshot.files().iter().any(|file| file.relative_path == "turns.jsonl");
+    if snapshot.turn_metrics().is_some_and(|records| !records.is_empty())
+        && !has_journal_fingerprint
+    {
         return Err(checkpoint_error(
-            "JSONL payload fingerprints must cover meta.json and every captured agent",
+            "JSONL payload is missing the turn journal fingerprint",
         ));
     }
+    let supports_children = snapshot.child_conversations().is_some();
+    let has_child_fingerprint =
+        snapshot.files().iter().any(|file| file.relative_path == "children.jsonl");
+    if snapshot
+        .child_conversations()
+        .is_some_and(|conversations| !conversations.is_empty())
+        && !has_child_fingerprint
+    {
+        return Err(checkpoint_error(
+            "JSONL payload is missing the child registry fingerprint",
+        ));
+    }
+
     let mut previous: Option<&str> = None;
-    for file in &snapshot.files {
+    for file in snapshot.files() {
         if previous.is_some_and(|previous| previous >= file.relative_path.as_str()) {
             return Err(checkpoint_error(
                 "JSONL payload fingerprints must be sorted by unique relative path",
@@ -659,6 +843,12 @@ fn validate_jsonl_files(snapshot: &SessionSnapshotV1) -> CoreResult<()> {
         }
         previous = Some(file.relative_path.as_str());
         validate_managed_relative_path(&file.relative_path)?;
+        if file.relative_path == "turns.jsonl" && supports_journal {
+            continue;
+        }
+        if file.relative_path == "children.jsonl" && supports_children {
+            continue;
+        }
         if !expected.remove(&file.relative_path) {
             return Err(checkpoint_error(
                 "JSONL payload contains a fingerprint without a captured file",
@@ -673,10 +863,10 @@ fn validate_jsonl_files(snapshot: &SessionSnapshotV1) -> CoreResult<()> {
     Ok(())
 }
 
-/// Accepts only `meta.json` or `agents/<safe agent id>.jsonl`, never absolute or traversal
-/// paths.
+/// Accepts only managed paths: metadata, journals, child registry, or agent histories; never
+/// absolute or traversal paths.
 fn validate_managed_relative_path(path: &str) -> CoreResult<()> {
-    if path == "meta.json" {
+    if matches!(path, "meta.json" | "turns.jsonl" | "children.jsonl") {
         return Ok(());
     }
     let Some(agent_path) = path.strip_prefix("agents/") else {
@@ -697,9 +887,9 @@ fn validate_managed_relative_path(path: &str) -> CoreResult<()> {
     validate_agent_id(&AgentId::new(agent_name))
 }
 
-fn validate_agents(snapshot: &SessionSnapshotV1) -> CoreResult<()> {
+fn validate_agents<S: SnapshotView>(snapshot: &S) -> CoreResult<()> {
     let mut previous_agent: Option<&str> = None;
-    for agent in &snapshot.agents {
+    for agent in snapshot.agents() {
         validate_agent_id(&agent.agent_id)?;
         if previous_agent.is_some_and(|previous| previous >= agent.agent_id.0.as_str()) {
             return Err(checkpoint_error(

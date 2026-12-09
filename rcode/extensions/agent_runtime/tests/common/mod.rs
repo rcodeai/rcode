@@ -12,14 +12,15 @@ use rcode_core::{
     CoreResult, EventReceiver, EventTopic, Extension, QuiescePhase, Scope, ScopeFilter,
 };
 use rcode_protocol::{
-    keys, AgentId, DialogMessage, FinishReason, LlmEventStream, LlmProvider, LlmRequest,
-    LlmResponse, LlmStreamEvent, ProviderRegistry, SessionController, SessionId, SessionMeta,
-    SessionStore, SubagentSpawner, ToolCallRequest, ToolCallResult, ToolExecutor, ToolRegistry,
-    TokenUsage, TurnId, TurnSubmittedEvent,
+    keys, AgentId, ChildConversation, DialogMessage, FinishReason, LlmEventStream, LlmProvider,
+    LlmRequest, LlmResponse, LlmStreamEvent, ProviderRegistry, SessionController, SessionId,
+    SessionMeta, SessionStore, SubagentSpawner, ToolCallRequest, ToolCallResult, ToolExecutor,
+    ToolRegistry, TokenUsage, TurnId, TurnMetricsRecord, TurnMetricsSummary, TurnMetricsTotals,
+    TurnSubmittedEvent,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -190,6 +191,7 @@ pub fn text_response(content: &str) -> LlmResponse {
         usage: TokenUsage {
             input_tokens: 3,
             output_tokens: 5,
+            measured: Default::default(),
         },
         extra: serde_json::Map::new(),
     }
@@ -203,6 +205,7 @@ pub fn tool_response(content: &str, calls: Vec<ToolCallRequest>) -> LlmResponse 
         usage: TokenUsage {
             input_tokens: 2,
             output_tokens: 4,
+            measured: Default::default(),
         },
         extra: serde_json::Map::new(),
     }
@@ -256,9 +259,10 @@ pub fn subagent_spec(task: &str, context_mode: rcode_protocol::ContextMode) -> r
     rcode_protocol::SubagentSpec {
         name: None,
         task: task.to_string(),
+        system_prompt_override: None,
+        resume_agent_id: None,
         role: None,
         context_mode,
-        system_prompt_override: None,
         provider_override: None,
         model_override: None,
         allowed_tools: None,
@@ -361,6 +365,11 @@ pub struct LeaseOp {
 struct StoreInner {
     sessions: Mutex<HashMap<SessionId, SessionMeta>>,
     messages: Mutex<HashMap<(SessionId, AgentId), Vec<DialogMessage>>>,
+    children: Mutex<HashMap<(SessionId, AgentId), ChildConversation>>,
+    turn_metrics: Mutex<HashMap<SessionId, Vec<TurnMetricsRecord>>>,
+    metrics_unsupported: AtomicBool,
+    metrics_error: Mutex<Option<String>>,
+    metrics_read_error: Mutex<Option<String>>,
     forks: Mutex<Vec<(SessionId, AgentId, AgentId)>>,
     locks: Mutex<HashMap<SessionId, Arc<tokio::sync::Semaphore>>>,
     next_lease_id: AtomicUsize,
@@ -397,6 +406,25 @@ impl Default for MemoryStore {
 impl MemoryStore {
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
+    }
+    pub fn seed_child_conversation(&self, session: &SessionId, child: ChildConversation) {
+        self.inner
+            .children
+            .lock()
+            .unwrap()
+            .insert((session.clone(), child.child_agent_id.clone()), child);
+    }
+    pub fn seed_messages(
+        &self,
+        session: &SessionId,
+        agent: &AgentId,
+        messages: Vec<DialogMessage>,
+    ) {
+        self.inner
+            .messages
+            .lock()
+            .unwrap()
+            .insert((session.clone(), agent.clone()), messages);
     }
 
     pub fn messages(&self, session: &SessionId, agent: &AgentId) -> Vec<DialogMessage> {
@@ -462,6 +490,29 @@ impl MemoryStore {
 
     pub fn lease_ops(&self) -> Vec<LeaseOp> {
         self.inner.lease_ops.lock().unwrap().clone()
+    }
+    pub fn turn_metrics(&self, session: &SessionId) -> Vec<TurnMetricsRecord> {
+        self.inner
+            .turn_metrics
+            .lock()
+            .unwrap()
+            .get(session)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn set_metrics_unsupported(&self, unsupported: bool) {
+        self.inner
+            .metrics_unsupported
+            .store(unsupported, Ordering::SeqCst);
+    }
+
+    pub fn fail_metric_records(&self, message: &str) {
+        *self.inner.metrics_error.lock().unwrap() = Some(message.to_string());
+    }
+
+    pub fn fail_metric_summaries(&self, message: &str) {
+        *self.inner.metrics_read_error.lock().unwrap() = Some(message.to_string());
     }
 
     /// Blocks [`load_session`](SessionStore::load_session) inside the standalone read until the
@@ -631,6 +682,12 @@ impl SessionStore for MemoryStore {
                 .lock()
                 .unwrap()
                 .retain(|(stored_session, _), _| stored_session != session_id);
+            let _ = self
+                .inner
+                .turn_metrics
+                .lock()
+                .unwrap()
+                .remove(session_id);
         }
         self.release_internal(permit);
         Ok(())
@@ -803,6 +860,128 @@ impl rcode_protocol::SessionLease for MemoryLease {
             target_agent.clone(),
         ));
         Ok(())
+    }
+    async fn fork_child_messages(
+        &self,
+        source_agent: &AgentId,
+        target_agent: &AgentId,
+        active_call_ids: Option<Arc<[String]>>,
+    ) -> CoreResult<()> {
+        self.ensure_active()?;
+        self.record("fork-source", source_agent);
+        self.record("fork-target", target_agent);
+        if !self
+            .inner
+            .sessions
+            .lock()
+            .unwrap()
+            .contains_key(&self.session_id)
+        {
+            return Err(missing_session(&self.session_id));
+        }
+        let source = self
+            .inner
+            .messages
+            .lock()
+            .unwrap()
+            .get(&(self.session_id.clone(), source_agent.clone()))
+            .cloned()
+            .unwrap_or_default();
+        let prefix =
+            rcode_protocol::child_history_prefix(&source, active_call_ids.as_deref())
+                .map_err(store_external)?;
+        let snapshot = prefix.to_vec();
+        self.inner
+            .messages
+            .lock()
+            .unwrap()
+            .insert((self.session_id.clone(), target_agent.clone()), snapshot);
+        self.inner.forks.lock().unwrap().push((
+            self.session_id.clone(),
+            source_agent.clone(),
+            target_agent.clone(),
+        ));
+        Ok(())
+    }
+
+    async fn record_turn_metrics(&self, record: &TurnMetricsRecord) -> CoreResult<bool> {
+        self.ensure_active()?;
+        if self.inner.metrics_unsupported.load(Ordering::SeqCst) {
+            return Ok(false);
+        }
+        if let Some(message) = self.inner.metrics_error.lock().unwrap().clone() {
+            return Err(store_external(message));
+        }
+        let mut records = self.inner.turn_metrics.lock().unwrap();
+        let session_records = records.entry(self.session_id.clone()).or_default();
+        if session_records
+            .iter()
+            .any(|existing| existing.record_id == record.record_id)
+        {
+            return Ok(false);
+        }
+        session_records.push(record.clone());
+        Ok(true)
+    }
+
+    async fn summarize_turn_metrics(&self) -> CoreResult<Option<TurnMetricsSummary>> {
+        self.ensure_active()?;
+        if self.inner.metrics_unsupported.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
+        if let Some(message) = self.inner.metrics_read_error.lock().unwrap().clone() {
+            return Err(store_external(message));
+        }
+        let records = self
+            .inner
+            .turn_metrics
+            .lock()
+            .unwrap()
+            .get(&self.session_id)
+            .cloned()
+            .unwrap_or_default();
+        let mut summary = TurnMetricsSummary {
+            subagent_totals: Some(TurnMetricsTotals::default()),
+            ..TurnMetricsSummary::default()
+        };
+        if records.is_empty() {
+            return Ok(Some(summary));
+        }
+        for record in &records {
+            summary.push(record);
+        }
+        Ok(Some(summary))
+    }
+
+    async fn register_child_conversation(
+        &self,
+        child: &ChildConversation,
+    ) -> CoreResult<bool> {
+        self.ensure_active()?;
+        let key = (self.session_id.clone(), child.child_agent_id.clone());
+        let mut children = self.inner.children.lock().unwrap();
+        match children.get(&key) {
+            Some(existing) if existing == child => Ok(true),
+            Some(_) => Err(store_external("conflicting child registration".to_string())),
+            None => {
+                children.insert(key, child.clone());
+                Ok(true)
+            }
+        }
+    }
+
+    async fn load_child_conversation(
+        &self,
+        child_agent_id: &AgentId,
+    ) -> CoreResult<Option<ChildConversation>> {
+        self.ensure_active()?;
+        Ok(self
+            .inner
+            .children
+            .lock()
+            .unwrap()
+            .get(&(self.session_id.clone(), child_agent_id.clone()))
+            .cloned())
     }
 
     async fn release(&self) -> CoreResult<()> {

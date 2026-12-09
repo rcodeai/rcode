@@ -5,10 +5,12 @@
 mod common;
 
 use common::{call, caller, execute, init, section_with, SpawnerMock};
-use rcode_core::{BoxFuture, ConfigDocument, CoreResult, Extension, HookOutcome, Scope, StateKey};
+use rcode_core::{
+    BoxFuture, ConfigDocument, CoreResult, Extension, HookOutcome, Scope, ScopeFilter, StateKey,
+};
 use rcode_protocol::{
-    hooks, AgentId, ContextMode, SubagentResult, SubagentRoleInfo, SubagentSpawner, ThinkingLevel,
-    TokenUsage, ToolErrorHookPayload, TurnCompletionStatus,
+    hooks, topics, AgentId, ContextMode, ParamType, SubagentResult, SubagentRoleInfo,
+    SubagentSpawner, ThinkingLevel, TokenUsage, ToolErrorHookPayload, TurnCompletionStatus,
 };
 use serde_json::json;
 use std::path::PathBuf;
@@ -99,6 +101,13 @@ async fn spawn_subagent_defines_roles_and_rejects_missing_or_custom_arguments() 
         "researcher: Investigates questions and gathers evidence"
     ));
     assert!(role.description.contains("writer: Writes concise summaries"));
+    let resume_parameter = definition
+        .parameters
+        .iter()
+        .find(|parameter| parameter.name == "resume_agent_id")
+        .expect("resume_agent_id parameter");
+    assert!(!resume_parameter.required);
+    assert_eq!(resume_parameter.param_type, ParamType::String);
 
     let schema = definition.raw_json_schema.expect("role JSON Schema");
     assert_eq!(
@@ -107,7 +116,17 @@ async fn spawn_subagent_defines_roles_and_rejects_missing_or_custom_arguments() 
     );
     assert_eq!(schema["required"], json!(["role", "task"]));
     assert_eq!(schema["additionalProperties"], false);
-    for parameter in ["task", "context_mode", "allowed_tools", "name"] {
+    assert_eq!(
+        schema["properties"]["resume_agent_id"]["type"],
+        "string"
+    );
+    for parameter in [
+        "task",
+        "context_mode",
+        "allowed_tools",
+        "name",
+        "resume_agent_id",
+    ] {
         assert!(schema["properties"].get(parameter).is_some(), "{parameter}");
     }
 
@@ -134,6 +153,21 @@ async fn spawn_subagent_defines_roles_and_rejects_missing_or_custom_arguments() 
         .output
         .contains("unknown parameter 'unexpected'"));
 
+    let invalid_resume_id = execute(
+        &caller,
+        vec![call(
+            "invalid-resume-id",
+            "spawn_subagent",
+            json!({
+                "role": "researcher",
+                "task": "delegate",
+                "resume_agent_id": 7
+            }),
+        )],
+    )
+    .await;
+    assert!(invalid_resume_id[0].is_error);
+    assert!(invalid_resume_id[0].output.contains("resume_agent_id"));
     let model_override = execute(
         &caller,
         vec![call(
@@ -158,12 +192,16 @@ async fn spawn_subagent_defines_roles_and_rejects_missing_or_custom_arguments() 
                 "task": "delegate",
                 "context_mode": "forked_snapshot",
                 "allowed_tools": ["read_file"],
+                "resume_agent_id": "resume/agent:verbatim",
                 "name": "research child"
             }),
         )],
     )
     .await;
     assert!(!result[0].is_error, "{}", result[0].output);
+    assert!(result[0]
+        .output
+        .starts_with("child agent id: child-1\n"));
     let spec = spawner
         .last_spec
         .lock()
@@ -171,6 +209,10 @@ async fn spawn_subagent_defines_roles_and_rejects_missing_or_custom_arguments() 
         .clone()
         .expect("spawner invoked");
     assert_eq!(spec.role.as_deref(), Some("researcher"));
+    assert_eq!(
+        spec.resume_agent_id.as_ref().map(|id| id.0.as_str()),
+        Some("resume/agent:verbatim")
+    );
     assert_eq!(spec.context_mode, ContextMode::ForkedSnapshot);
     assert_eq!(spec.allowed_tools, Some(vec!["read_file".to_string()]));
     assert_eq!(spec.name.as_deref(), Some("research child"));
@@ -186,6 +228,17 @@ async fn spawn_custom_subagent_parses_model_and_forwards_overrides() {
     let caller = caller(&root);
     caller.set_local(&SUBAGENT_ERRORS, 0usize);
 
+    let definition = common::registry(&root)
+        .get("spawn_custom_subagent")
+        .expect("visible spawn_custom_subagent")
+        .definition();
+    let resume_parameter = definition
+        .parameters
+        .iter()
+        .find(|parameter| parameter.name == "resume_agent_id")
+        .expect("resume_agent_id parameter");
+    assert!(!resume_parameter.required);
+    assert_eq!(resume_parameter.param_type, ParamType::String);
     let result = execute(
         &caller,
         vec![call(
@@ -195,6 +248,7 @@ async fn spawn_custom_subagent_parses_model_and_forwards_overrides() {
                 "task": "delegate with a custom model",
                 "context_mode": "shared_workspace",
                 "allowed_tools": ["read_file", "write_file"],
+                "resume_agent_id": "custom/resume:id",
                 "name": "custom child",
                 "model": "openai/gpt-4.1:high",
                 "system_prompt": "Follow the custom prompt.",
@@ -213,6 +267,10 @@ async fn spawn_custom_subagent_parses_model_and_forwards_overrides() {
         .expect("spawner invoked");
     assert_eq!(spec.name.as_deref(), Some("custom child"));
     assert_eq!(spec.task, "delegate with a custom model");
+    assert_eq!(
+        spec.resume_agent_id.as_ref().map(|id| id.0.as_str()),
+        Some("custom/resume:id")
+    );
     assert_eq!(spec.context_mode, ContextMode::SharedWorkspace);
     assert_eq!(spec.role, None);
     assert_eq!(
@@ -255,6 +313,17 @@ async fn spawn_custom_subagent_parses_model_and_forwards_overrides() {
     assert!(invalid_max_iterations[0]
         .output
         .contains("greater than or equal to 1"));
+    let invalid_resume_id = execute(
+        &caller,
+        vec![call(
+            "invalid-custom-resume-id",
+            "spawn_custom_subagent",
+            json!({ "task": "invalid resume ID", "resume_agent_id": false }),
+        )],
+    )
+    .await;
+    assert!(invalid_resume_id[0].is_error);
+    assert!(invalid_resume_id[0].output.contains("resume_agent_id"));
 }
 
 #[tokio::test]
@@ -358,6 +427,11 @@ async fn subagent_statuses_map_to_success_or_error_and_preserve_the_status() {
 
         let result = &results[0];
         assert_eq!(result.is_error, expects_error, "{}", result.output);
+        let message = result.output.as_str();
+        assert!(
+            message.starts_with("child agent id: child-1\n"),
+            "{message}"
+        );
         assert!(!result.truncated, "{}", result.output);
         assert!(
             result.output.contains(&format!("subagent status: {label}")),
@@ -408,6 +482,13 @@ async fn oversized_subagent_output_is_truncated_for_success_and_error() {
     assert!(result.truncated, "{}", result.output);
     assert_eq!(result.output.len(), 256);
     assert!(
+        result
+            .output
+            .starts_with("child agent id: child-1\nsubagent status: completed\n"),
+        "{}",
+        result.output
+    );
+    assert!(
         result.output.contains("subagent status: completed"),
         "{}",
         result.output
@@ -435,6 +516,13 @@ async fn oversized_subagent_output_is_truncated_for_success_and_error() {
     assert!(result.truncated, "{}", result.output);
     assert_eq!(result.output.len(), 256);
     assert!(
+        result
+            .output
+            .starts_with("child agent id: child-1\nsubagent status: failed\n"),
+        "{}",
+        result.output
+    );
+    assert!(
         result.output.contains("subagent status: failed"),
         "{}",
         result.output
@@ -446,4 +534,90 @@ async fn oversized_subagent_output_is_truncated_for_success_and_error() {
             .expect("error state recorded"),
         1
     );
+}
+
+#[tokio::test]
+async fn failed_child_results_preserve_actual_id_with_minimum_budget_for_both_bridges() {
+    let (_temp, root, spawner, _extension) = setup_with_custom(256, true).await;
+    let caller = caller(&root);
+    caller.set_local(&SUBAGENT_ERRORS, 0usize);
+    let mut completed = caller
+        .event_bus()
+        .subscribe_observer(&topics::TOOL_CALL_COMPLETED, ScopeFilter::All)
+        .expect("call completed subscription");
+
+    let actual_id = format!("actual-{}", "x".repeat(203));
+    assert_eq!(actual_id.len(), 210);
+    let actual_id_line = format!("child agent id: {actual_id}\n");
+    let cases = [
+        (
+            "role-call",
+            "spawn_subagent",
+            json!({
+                "role": "general",
+                "task": "role bridge failure",
+                "resume_agent_id": "requested-target",
+            }),
+            TurnCompletionStatus::Failed,
+            "failed",
+        ),
+        (
+            "custom-call",
+            "spawn_custom_subagent",
+            json!({
+                "task": "custom bridge failure",
+                "resume_agent_id": "requested-target",
+            }),
+            TurnCompletionStatus::Cancelled,
+            "cancelled",
+        ),
+    ];
+
+    for (index, (call_id, name, arguments, status, status_label)) in cases.into_iter().enumerate() {
+        *spawner.result.lock().expect("spawner result lock") = Some(SubagentResult {
+            child_agent_id: AgentId::new(actual_id.clone()),
+            status,
+            output: "child failure details".to_string(),
+            total_usage: TokenUsage::default(),
+        });
+
+        let results = execute(&caller, vec![call(call_id, name, arguments)]).await;
+        let result = &results[0];
+        assert!(result.is_error, "{}", result.output);
+        assert!(result.truncated, "{}", result.output);
+        assert_eq!(result.output.len(), 256);
+        assert!(
+            result.output.starts_with(&actual_id_line),
+            "{}",
+            result.output
+        );
+        assert!(
+            result.output.contains(&format!("subagent status: {status_label}")),
+            "{}",
+            result.output
+        );
+        assert_ne!(actual_id, "requested-target");
+        assert_eq!(
+            spawner
+                .last_spec
+                .lock()
+                .expect("last spec lock")
+                .as_ref()
+                .expect("spawner invocation")
+                .resume_agent_id,
+            Some(AgentId::new("requested-target"))
+        );
+        assert_eq!(
+            caller
+                .get_local(&SUBAGENT_ERRORS)
+                .expect("error state type")
+                .expect("error state recorded"),
+            index + 1
+        );
+
+        let event = completed.recv().await.expect("call completed event");
+        assert_eq!(event.payload.result, *result);
+        assert!(event.payload.result.is_error);
+        assert_eq!(event.payload.result.call_id, call_id);
+    }
 }

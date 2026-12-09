@@ -29,6 +29,7 @@ use rcode_protocol::{
     CompletionSession, LlmThinkingChunkEvent, SessionId, ThinkingDisplay, TurnId,
     THINKING_DISPLAY_KEY,
 };
+use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::IsTerminal;
@@ -113,31 +114,48 @@ fn ratatui_color(color: TuiColor) -> Color {
     }
 }
 
-fn apply_format_tag(tag: &str, style: &mut Style) -> bool {
-    match tag {
-        "bold" => *style = style.add_modifier(Modifier::BOLD),
-        "italic" => *style = style.add_modifier(Modifier::ITALIC),
-        "dim" => *style = style.add_modifier(Modifier::DIM),
-        "underline" => *style = style.add_modifier(Modifier::UNDERLINED),
-        "rust" => *style = style.fg(ratatui_color(TuiColor::Rust)),
-        "reset" => *style = Style::default(),
-        _ => {
-            if let Some(hex) = tag.strip_prefix("bg:").filter(|hex| hex.starts_with('#')) {
-                if let Some(color) = parse_tui_color(hex) {
-                    *style = style.bg(ratatui_color(color));
-                    return true;
-                }
-            }
-            if tag.starts_with('#') {
-                if let Some(color) = parse_tui_color(tag) {
-                    *style = style.fg(ratatui_color(color));
-                    return true;
-                }
-            }
-            return false;
+fn apply_status_template_style(style_tag: rcode_protocol::StatusTemplateStyle, style: &mut Style) {
+    match style_tag {
+        rcode_protocol::StatusTemplateStyle::Bold => {
+            *style = style.add_modifier(Modifier::BOLD)
         }
+        rcode_protocol::StatusTemplateStyle::Italic => {
+            *style = style.add_modifier(Modifier::ITALIC)
+        }
+        rcode_protocol::StatusTemplateStyle::Dim => *style = style.add_modifier(Modifier::DIM),
+        rcode_protocol::StatusTemplateStyle::Underline => {
+            *style = style.add_modifier(Modifier::UNDERLINED)
+        }
+        rcode_protocol::StatusTemplateStyle::Rust => {
+            *style = style.fg(ratatui_color(TuiColor::Rust))
+        }
+        rcode_protocol::StatusTemplateStyle::ForegroundRgb(red, green, blue) => {
+            *style = style.fg(Color::Rgb(red, green, blue))
+        }
+        rcode_protocol::StatusTemplateStyle::BackgroundRgb(red, green, blue) => {
+            *style = style.bg(Color::Rgb(red, green, blue))
+        }
+        rcode_protocol::StatusTemplateStyle::Reset => *style = Style::default(),
     }
-    true
+}
+
+fn safe_status_value(value: &str) -> Cow<'_, str> {
+    if value.chars().any(|character| character.is_control()) {
+        Cow::Owned(
+            value
+                .chars()
+                .map(|character| {
+                    if character.is_control() {
+                        ' '
+                    } else {
+                        character
+                    }
+                })
+                .collect(),
+        )
+    } else {
+        Cow::Borrowed(value)
+    }
 }
 
 fn parse_styled_text(
@@ -147,51 +165,57 @@ fn parse_styled_text(
 ) -> StyledText {
     let mut rendered = StyledText::default();
     let mut style = initial_style;
-    let mut cursor = 0;
-    while cursor < template.len() {
-        let remaining = &template[cursor..];
-        if remaining.starts_with("{{") {
-            rendered.push("{", style);
-            cursor += 2;
-            continue;
-        }
-        if remaining.starts_with("}}") {
-            rendered.push("}", style);
-            cursor += 2;
-            continue;
-        }
-        if remaining.starts_with('{') {
-            if let Some(close) = remaining[1..].find('}') {
-                let end = cursor + 1 + close;
-                let tag = &template[cursor + 1..end];
-                if apply_format_tag(tag, &mut style) {
-                    cursor = end + 1;
-                    continue;
-                }
-                if let Some(items) = substitutions {
-                    if let Some(value) = items.get(tag) {
-                        rendered.push(value, style);
+    for token in rcode_protocol::scan_status_template(template) {
+        match token {
+            rcode_protocol::StatusTemplateToken::Literal(text) => rendered.push(text, style),
+            rcode_protocol::StatusTemplateToken::EscapedBrace(brace) => {
+                let mut encoded = [0; 4];
+                rendered.push(brace.encode_utf8(&mut encoded), style);
+            }
+            rcode_protocol::StatusTemplateToken::Placeholder(key) => {
+                if let Some(substitutions) = substitutions {
+                    if let Some(value) = substitutions.get(key) {
+                        rendered.push(safe_status_value(value).as_ref(), style);
                     }
                 } else {
-                    rendered.push(&template[cursor..=end], style);
+                    rendered.push("{", style);
+                    rendered.push(key, style);
+                    rendered.push("}", style);
                 }
-                cursor = end + 1;
-                continue;
             }
-        }
-
-        let next_special = remaining.find(|ch| ch == '{' || ch == '}');
-        let text_end = next_special.unwrap_or(remaining.len());
-        if text_end > 0 {
-            rendered.push(&remaining[..text_end], style);
-            cursor += text_end;
-        } else {
-            rendered.push(&remaining[..1], style);
-            cursor += 1;
+            rcode_protocol::StatusTemplateToken::Style(style_tag) => {
+                apply_status_template_style(style_tag, &mut style);
+            }
         }
     }
     rendered.width = str_display_width(&rendered.text);
     rendered
+}
+
+pub(crate) fn status_template_mentions(template: &[String], keys: &[&str]) -> bool {
+    template.iter().any(|template| {
+        rcode_protocol::scan_status_template(template).any(|token| {
+            matches!(
+                token,
+                rcode_protocol::StatusTemplateToken::Placeholder(key) if keys.contains(&key)
+            )
+        })
+    })
+}
+
+fn format_status_templates(
+    templates: &[String],
+    status_items: &BTreeMap<String, String>,
+    rendered: &mut Vec<StyledText>,
+) {
+    let base_style = Style::default().fg(Color::DarkGray);
+    rendered.clear();
+    for template in templates {
+        let item = parse_styled_text(template, Some(status_items), base_style);
+        if !item.text.is_empty() {
+            rendered.push(item);
+        }
+    }
 }
 
 fn parse_prompt(prompt: &str, prompt_explicit: bool) -> StyledText {
@@ -201,6 +225,7 @@ fn parse_prompt(prompt: &str, prompt_explicit: bool) -> StyledText {
     }
     parse_styled_text(prompt, None, style)
 }
+
 
 fn validated_divider_color(config: &CliConfig) -> Color {
     ratatui_color(
@@ -1249,8 +1274,10 @@ struct TuiModel {
     history_index: Option<usize>,
     history_draft: Option<String>,
     history_file: Option<PathBuf>,
+    top_status_bar: Vec<String>,
     status_bar: Vec<String>,
     status_items: BTreeMap<String, String>,
+    rendered_top_status: Vec<StyledText>,
     rendered_status: Vec<StyledText>,
     divider_color: Color,
     input_blocked: bool,
@@ -1287,8 +1314,10 @@ impl TuiModel {
             history_index: None,
             history_draft: None,
             history_file: config.history_file.clone(),
+            top_status_bar: Vec::new(),
             status_bar: Vec::new(),
             status_items: BTreeMap::new(),
+            rendered_top_status: Vec::new(),
             rendered_status: Vec::new(),
             divider_color: validated_divider_color(config),
             input_blocked: false,
@@ -1297,7 +1326,7 @@ impl TuiModel {
             popup_dismissed: false,
         };
         model.set_config(config, false);
-        model.refresh_status_bar();
+        model.refresh_status_bars();
         model
     }
 
@@ -1306,6 +1335,10 @@ impl TuiModel {
         let highlight_changed = self.highlight != config.enable_syntax_highlighting;
         self.highlight = config.enable_syntax_highlighting;
         self.mouse_scroll_enabled = config.enable_mouse_scroll;
+        let top_status_bar_changed = self.top_status_bar != config.top_status_bar;
+        if top_status_bar_changed {
+            self.top_status_bar.clone_from(&config.top_status_bar);
+        }
         let status_bar_changed = self.status_bar != config.status_bar;
         if status_bar_changed {
             self.status_bar.clone_from(&config.status_bar);
@@ -1318,7 +1351,7 @@ impl TuiModel {
         if highlight_changed {
             self.refresh_projection_highlight();
         }
-        status_bar_changed
+        top_status_bar_changed || status_bar_changed
     }
 
     fn refresh_projection_highlight(&mut self) {
@@ -1330,15 +1363,17 @@ impl TuiModel {
         }
     }
 
-    fn refresh_status_bar(&mut self) {
-        let base_style = Style::default().fg(Color::DarkGray);
-        self.rendered_status.clear();
-        for template in &self.status_bar {
-            let item = parse_styled_text(template, Some(&self.status_items), base_style);
-            if !item.text.is_empty() {
-                self.rendered_status.push(item);
-            }
-        }
+    fn refresh_status_bars(&mut self) {
+        format_status_templates(
+            &self.top_status_bar,
+            &self.status_items,
+            &mut self.rendered_top_status,
+        );
+        format_status_templates(
+            &self.status_bar,
+            &self.status_items,
+            &mut self.rendered_status,
+        );
     }
 
     fn set_prompt(&mut self, prompt: &str, prompt_explicit: bool) {
@@ -1395,9 +1430,9 @@ impl TuiModel {
             view.active_turns.contains_key(session_id) || view.busy.contains(session_id)
         });
         self.show_thinking = view.show_thinking;
-        let status_bar_changed = self.set_config(view.config, view.prompt_explicit);
-        if status_items_changed || status_bar_changed {
-            self.refresh_status_bar();
+        let status_bars_changed = self.set_config(view.config, view.prompt_explicit);
+        if status_items_changed || status_bars_changed {
+            self.refresh_status_bars();
         }
         if self.focused_session_id.as_deref()
             != view.focused.map(|session_id| session_id.0.as_str())
@@ -2306,75 +2341,53 @@ impl TuiModel {
             .layout_input(usize::from(area.width))
             .len()
             .clamp(1, MAX_INPUT_LINES) as u16;
-        // CLI-API-06: retain the prompt while giving compact terminals a safe layout.
-        let (header_height, body_height, divider_height, status_height, input_height) =
-            if area.height >= 5 {
-                let input_height = desired_input_height
-                    .min(area.height.saturating_sub(4))
-                    .max(1);
-                let body_height = area.height.saturating_sub(3).saturating_sub(input_height);
-                (1, body_height, 1, 1, input_height)
-            } else {
-                match area.height {
-                    4 => (1, 2, 0, 0, 1),
-                    3 => (1, 1, 0, 0, 1),
-                    2 => (1, 0, 0, 0, 1),
-                    _ => (0, 0, 0, 0, 1),
-                }
-            };
+        let input_height = if area.height >= 5 {
+            desired_input_height
+                .min(area.height.saturating_sub(4))
+                .max(1)
+        } else {
+            1
+        };
+        let mut body_height = if area.height >= 5 {
+            area.height
+                .saturating_sub(input_height)
+                .saturating_sub(3)
+        } else {
+            area.height.saturating_sub(2)
+        };
+        let mut unallocated_height = area
+            .height
+            .saturating_sub(body_height)
+            .saturating_sub(input_height);
+        let status_height = if unallocated_height > 0 { 1 } else { 0 };
+        unallocated_height = unallocated_height.saturating_sub(status_height);
+        let show_top = !self.top_status_bar.is_empty() && unallocated_height >= 2;
+        let header_height = if show_top { 1 } else { 0 };
+        let divider_height = if show_top { 1 } else { 0 };
+        if show_top {
+            unallocated_height = unallocated_height.saturating_sub(2);
+        }
+        body_height = body_height.saturating_add(unallocated_height);
+
         let chunks = Layout::vertical([
             Constraint::Length(header_height),
-            Constraint::Length(body_height),
             Constraint::Length(divider_height),
+            Constraint::Length(body_height),
             Constraint::Length(status_height),
             Constraint::Length(input_height),
         ])
         .split(area);
         let header_area = chunks[0];
-        let body_area = chunks[1];
-        let divider_area = chunks[2];
+        let divider_area = chunks[1];
+        let body_area = chunks[2];
         let status_area = chunks[3];
         let input_area = chunks[4];
-        self.render_header(frame, header_area);
-        self.render_transcript(frame, body_area);
+        self.render_status_items(frame, header_area, &self.rendered_top_status);
         self.render_divider(frame, divider_area);
-        self.render_status(frame, status_area);
+        self.render_transcript(frame, body_area);
+        self.render_status_items(frame, status_area, &self.rendered_status);
         self.render_input(frame, input_area);
-        self.render_popup(frame, area, input_area);
-    }
-
-    fn render_header(&self, frame: &mut Frame, area: ratatui::layout::Rect) {
-        let mut spans: Vec<Span<'static>> = Vec::with_capacity(self.sessions.len() * 2 + 1);
-        if self.sessions.is_empty() {
-            spans.push(Span::styled(
-                "rcode",
-                Style::default().add_modifier(Modifier::BOLD),
-            ));
-        } else {
-            for (index, session) in self.sessions.iter().enumerate() {
-                if index > 0 {
-                    spans.push(Span::raw(" | "));
-                }
-                let mut label = String::new();
-                if session.focused {
-                    label.push('*');
-                }
-                if session.busy {
-                    label.push('~');
-                }
-                if !label.is_empty() {
-                    label.push(' ');
-                }
-                label.push_str(session.title.as_deref().unwrap_or(session.id.0.as_str()));
-                let style = if session.focused {
-                    Style::default().add_modifier(Modifier::BOLD | Modifier::REVERSED)
-                } else {
-                    Style::default()
-                };
-                spans.push(Span::styled(label, style));
-            }
-        }
-        frame.render_widget(Paragraph::new(Line::from(spans)), area);
+        self.render_popup(frame, body_area);
     }
 
     /// Wrapping and scrolling use the visible projection; retained thinking shares the bound.
@@ -2596,19 +2609,23 @@ impl TuiModel {
         );
     }
 
-    fn render_status(&self, frame: &mut Frame, area: ratatui::layout::Rect) {
+    fn render_status_items(
+        &self,
+        frame: &mut Frame,
+        area: ratatui::layout::Rect,
+        items: &[StyledText],
+    ) {
         if area.width == 0 || area.height == 0 {
             return;
         }
         let base_style = Style::default().fg(Color::DarkGray);
-        let span_count = self
-            .rendered_status
+        let span_count = items
             .iter()
             .map(|item| item.spans.len())
             .sum::<usize>()
-            + self.rendered_status.len().saturating_sub(1);
+            + items.len().saturating_sub(1);
         let mut spans = Vec::with_capacity(span_count);
-        for (index, item) in self.rendered_status.iter().enumerate() {
+        for (index, item) in items.iter().enumerate() {
             if index > 0 {
                 spans.push(Span::styled(" · ", base_style));
             }
@@ -2772,8 +2789,7 @@ impl TuiModel {
     fn render_popup(
         &self,
         frame: &mut Frame,
-        area: ratatui::layout::Rect,
-        input_area: ratatui::layout::Rect,
+        transcript_area: ratatui::layout::Rect,
     ) {
         if self.popup_dismissed {
             return;
@@ -2781,20 +2797,16 @@ impl TuiModel {
         let Some(popup) = self.completion_popup() else {
             return;
         };
-        let max_height = area.height.saturating_sub(2);
-        let available = input_area
-            .y
-            .saturating_sub(area.y)
-            .min(max_height);
-        if available == 0 || area.width == 0 {
+        let available = transcript_area.height;
+        if available == 0 || transcript_area.width == 0 {
             return;
         }
 
         let bordered = available >= 3;
         let inner_width = if bordered {
-            usize::from(area.width.saturating_sub(2))
+            usize::from(transcript_area.width.saturating_sub(2))
         } else {
-            usize::from(area.width)
+            usize::from(transcript_area.width)
         };
         let wrap_width = inner_width.max(1);
         let hint_lines = wrap_str_words(&popup.hint, wrap_width);
@@ -2864,9 +2876,11 @@ impl TuiModel {
         };
         let height = (desired_height.min(usize::from(available)) as u16).max(1);
         let popup_area = ratatui::layout::Rect::new(
-            area.x,
-            input_area.y.saturating_sub(height),
-            area.width,
+            transcript_area.x,
+            transcript_area
+                .y
+                .saturating_add(transcript_area.height.saturating_sub(height)),
+            transcript_area.width,
             height,
         );
         frame.render_widget(Clear, popup_area);
@@ -3049,10 +3063,6 @@ impl<B: Backend + Send> Surface for TuiSurface<B> {
         self.draw()
     }
 
-    async fn focus_session(&mut self, session_id: Option<&SessionId>) -> CoreResult<()> {
-        self.model.focus_session(session_id);
-        self.draw()
-    }
 
     async fn forget_session(&mut self, session_id: &SessionId) -> CoreResult<()> {
         self.model.forget_session(session_id);
@@ -3571,7 +3581,7 @@ mod tests {
     async fn newline_terminated_answer_completion_closes_its_parser_block() {
         let mut config = CliConfig::default();
         config.enable_syntax_highlighting = true;
-        let session = SessionId::new("completed-stream");
+        let focused_session = SessionId::new("completed-stream");
         let turn = TurnId::new("completed-turn");
         let terminal = Terminal::new(TestBackend::new(80, 12)).expect("test terminal");
         let (_sender, keys) = mpsc::unbounded_channel();
@@ -3583,22 +3593,39 @@ mod tests {
             mouse_capture_enabled: false,
             _guard: None,
         };
-        surface.focus_session(Some(&session)).await.unwrap();
-        surface.write_session_turn(Some(&session), &turn, OutputKind::Content, "<plain-text>literal\n", true)
+        let sessions = vec![session("completed-stream", None)];
+        let active_turns = HashMap::new();
+        let busy = HashSet::new();
+        let status_items = BTreeMap::new();
+        let command_specs = shared_test_command_specs();
+        let view = UiView {
+            config: &config,
+            command_specs: &command_specs,
+            sessions: &sessions,
+            focused: Some(&focused_session),
+            history: &[],
+            active_turns: &active_turns,
+            busy: &busy,
+            prompt_explicit: false,
+            status_items: &status_items,
+            show_thinking: false,
+        };
+        surface.sync(&view).unwrap();
+        surface.write_session_turn(Some(&focused_session), &turn, OutputKind::Content, "<plain-text>literal\n", true)
             .await.unwrap();
-        surface.finish_turn_stream(Some(&session), &turn).await.unwrap();
-        surface.write_session_turn(Some(&session), &turn, OutputKind::Content, "**fresh**", true)
+        surface.finish_turn_stream(Some(&focused_session), &turn).await.unwrap();
+        surface.write_session_turn(Some(&focused_session), &turn, OutputKind::Content, "**fresh**", true)
             .await.unwrap();
         assert_eq!(transcript_text(&surface.model, 80), vec!["literal", "fresh"]);
         let lines = surface.model.transcript_visual_lines(80);
         let fresh = lines.iter().flat_map(|line| &line.spans)
             .find(|span| span.content.as_ref() == "fresh").unwrap();
         assert!(fresh.style.add_modifier.contains(Modifier::BOLD));
-        surface.finish_turn_stream(Some(&session), &turn).await.unwrap();
-        surface.write_session_turn(Some(&session), &turn, OutputKind::Content, "```rust\ncode\n", true)
+        surface.finish_turn_stream(Some(&focused_session), &turn).await.unwrap();
+        surface.write_session_turn(Some(&focused_session), &turn, OutputKind::Content, "```rust\ncode\n", true)
             .await.unwrap();
-        surface.finish_turn_stream(Some(&session), &turn).await.unwrap();
-        surface.write_session_turn(Some(&session), &turn, OutputKind::Content, "**after fence**", false)
+        surface.finish_turn_stream(Some(&focused_session), &turn).await.unwrap();
+        surface.write_session_turn(Some(&focused_session), &turn, OutputKind::Content, "**after fence**", false)
             .await.unwrap();
         assert_eq!(transcript_text(&surface.model, 80), vec!["literal", "fresh", "code", "after fence"]);
         let lines = surface.model.transcript_visual_lines(80);
@@ -4764,10 +4791,17 @@ mod tests {
         let defaults: CliConfig = serde_json::from_value(serde_json::json!({}))
             .expect("omitted TUI settings use their defaults");
         assert_eq!(defaults.divider_color, "dark_gray");
+        assert_eq!(
+            defaults.top_status_bar,
+            rcode_protocol::DEFAULT_TOP_STATUS_TEMPLATE
+                .iter()
+                .map(|template| (*template).to_string())
+                .collect::<Vec<_>>()
+        );
 
         let mut default_model = TuiModel::new(&defaults);
         let default_buffer = render_buffer_at(&mut default_model, 40, 8);
-        assert!(buffer_row_has_color(&default_buffer, 5, Color::DarkGray));
+        assert!(buffer_row_has_color(&default_buffer, 1, Color::DarkGray));
         assert_eq!(
             defaults.status_bar,
             vec![
@@ -4800,7 +4834,7 @@ mod tests {
             let mut model = TuiModel::new(&config);
             let buffer = render_buffer_at(&mut model, 40, 8);
             assert!(
-                buffer_row_has_color(&buffer, 5, color),
+                buffer_row_has_color(&buffer, 1, color),
                 "divider uses configured color {name}"
             );
         }
@@ -4820,11 +4854,17 @@ mod tests {
             "{{literal}}".to_string(),
             "{bold}styled{reset}".to_string(),
             "{empty}".to_string(),
+            "{control}".to_string(),
         ];
+        config.top_status_bar.clone_from(&config.status_bar);
         let status_items = BTreeMap::from([
             ("config_version".to_string(), "42".to_string()),
             ("model".to_string(), "{rust}{bold} literal".to_string()),
             ("empty".to_string(), String::new()),
+            (
+                "control".to_string(),
+                "first\r\nsecond\u{0085}\tend".to_string(),
+            ),
         ]);
         let mut model = TuiModel::new(&config);
         apply_test_view_with_status(
@@ -4837,25 +4877,25 @@ mod tests {
         );
 
         let buffer = render_buffer_at(&mut model, 80, 8);
-        let status_row = 6;
-        let status = buffer_row_text(&buffer, status_row);
-        assert_eq!(
-            status.trim_end(),
-            "config v42 · {rust}{bold} literal · {literal} · styled"
-        );
-        let provider_start = status.find("{rust}").expect("provider value is literal") as u16;
-        let provider_cell = buffer.cell((provider_start, status_row)).unwrap();
-        assert_eq!(provider_cell.fg, Color::DarkGray);
-        assert!(!provider_cell.modifier.contains(Modifier::BOLD));
-        let styled_start = status.find("styled").expect("format tags style template text") as u16;
-        assert!(buffer
-            .cell((styled_start, status_row))
-            .unwrap()
-            .modifier
-            .contains(Modifier::BOLD));
+        let expected = "config v42 · {rust}{bold} literal · {literal} · styled · first  second  end";
+        for row in [0, 6] {
+            let status = buffer_row_text(&buffer, row);
+            assert_eq!(status.trim_end(), expected);
+            let provider_start = status.find("{rust}").expect("provider value is literal") as u16;
+            let provider_cell = buffer.cell((provider_start, row)).unwrap();
+            assert_eq!(provider_cell.fg, Color::DarkGray);
+            assert!(!provider_cell.modifier.contains(Modifier::BOLD));
+            let styled_start = status.find("styled").expect("format tags style template text") as u16;
+            assert!(buffer
+                .cell((styled_start, row))
+                .unwrap()
+                .modifier
+                .contains(Modifier::BOLD));
+        }
 
         let mut updated_config = config.clone();
         updated_config.status_bar = vec!["{model}".to_string()];
+        updated_config.top_status_bar = vec!["top: {model}".to_string()];
         let updated_items = BTreeMap::from([("model".to_string(), "updated".to_string())]);
         apply_test_view_with_status(
             &mut model,
@@ -4866,7 +4906,73 @@ mod tests {
             &updated_items,
         );
         let updated_buffer = render_buffer_at(&mut model, 80, 8);
+        assert_eq!(buffer_row_text(&updated_buffer, 0).trim_end(), "top: updated");
         assert_eq!(buffer_row_text(&updated_buffer, 6).trim_end(), "updated");
+    }
+    #[test]
+    fn status_template_mentions_only_unescaped_placeholders() {
+        let templates = vec![
+            "{{session}}".to_string(),
+            "{bold}{#12aBcD}formatted{reset}".to_string(),
+            "{live_session_count}".to_string(),
+            "{#invalid}".to_string(),
+        ];
+        assert!(status_template_mentions(
+            &templates,
+            &["live_session_count", "#invalid"]
+        ));
+        assert!(!status_template_mentions(&templates, &["session", "bold", "#12aBcD"]));
+    }
+
+    #[test]
+    fn compact_layout_preserves_bottom_before_top_and_divider() {
+        let mut config = CliConfig::default();
+        config.top_status_bar = vec!["TOP".to_string()];
+        config.status_bar = vec!["BOTTOM".to_string()];
+
+        let mut normal_model = TuiModel::new(&config);
+        let normal = render_buffer_at(&mut normal_model, 40, 8);
+        assert_eq!(buffer_row_text(&normal, 0).trim_end(), "TOP");
+        assert!(buffer_row_text(&normal, 1).contains('─'));
+        assert_eq!(buffer_row_text(&normal, 6).trim_end(), "BOTTOM");
+
+        for (height, status_row) in [(4, 2), (3, 1), (2, 0)] {
+            let mut model = TuiModel::new(&config);
+            let buffer = render_buffer_at(&mut model, 40, height);
+            assert_eq!(
+                buffer_row_text(&buffer, status_row).trim_end(),
+                "BOTTOM",
+                "bottom status remains visible at height {height}"
+            );
+            assert!(
+                (0..height).all(|row| !buffer_row_text(&buffer, row).contains("TOP")),
+                "top status is omitted at height {height}"
+            );
+            assert!(
+                (0..height).all(|row| !buffer_row_text(&buffer, row).contains('─')),
+                "divider is omitted with the top status at height {height}"
+            );
+            assert!(
+                buffer_row_text(&buffer, height - 1).contains("rcode> "),
+                "input remains visible at height {height}"
+            );
+        }
+
+        let mut one_row_model = TuiModel::new(&config);
+        let one_row = render_buffer_at(&mut one_row_model, 40, 1);
+        assert!(buffer_row_text(&one_row, 0).contains("rcode> "));
+        assert!(!buffer_row_text(&one_row, 0).contains("BOTTOM"));
+        assert!(!buffer_row_text(&one_row, 0).contains('─'));
+
+        let mut hidden_top_config = config.clone();
+        hidden_top_config.top_status_bar.clear();
+        let mut hidden_top_model = TuiModel::new(&hidden_top_config);
+        let hidden_top = render_buffer_at(&mut hidden_top_model, 40, 8);
+        assert_eq!(buffer_row_text(&hidden_top, 6).trim_end(), "BOTTOM");
+        assert!(
+            (0..hidden_top.area.height)
+                .all(|row| !buffer_row_text(&hidden_top, row).contains('─'))
+        );
     }
 
     #[test]
@@ -4895,32 +5001,32 @@ mod tests {
         assert!(!model.stream_open);
 
         let buffer = render_buffer_at(&mut model, 40, 12);
-        assert_eq!(buffer.cell((0, 1)).unwrap().fg, Color::Rgb(206, 65, 43));
+        assert_eq!(buffer.cell((0, 2)).unwrap().fg, Color::Rgb(206, 65, 43));
         assert!(buffer
-            .cell((0, 1))
+            .cell((0, 2))
             .unwrap()
             .modifier
             .contains(Modifier::BOLD));
-        assert_eq!(buffer.cell((7, 1)).unwrap().symbol(), "f");
-        assert_ne!(buffer.cell((7, 1)).unwrap().fg, Color::Rgb(206, 65, 43));
-        assert!(!buffer
-            .cell((7, 1))
-            .unwrap()
-            .modifier
-            .contains(Modifier::BOLD));
+        assert_eq!(buffer.cell((7, 2)).unwrap().symbol(), "f");
+        assert_ne!(buffer.cell((7, 2)).unwrap().fg, Color::Rgb(206, 65, 43));
         assert!(!buffer
             .cell((7, 2))
             .unwrap()
             .modifier
             .contains(Modifier::BOLD));
-        assert!(buffer_row_text(&buffer, 3).trim().is_empty());
-        assert!(buffer_row_text(&buffer, 5).trim().is_empty());
-        assert!(buffer_row_text(&buffer, 7).trim().is_empty());
+        assert!(!buffer
+            .cell((7, 3))
+            .unwrap()
+            .modifier
+            .contains(Modifier::BOLD));
+        assert!(buffer_row_text(&buffer, 4).trim().is_empty());
+        assert!(buffer_row_text(&buffer, 6).trim().is_empty());
+        assert!(buffer_row_text(&buffer, 8).trim().is_empty());
 
         model.set_prompt("next> ", true);
         let retained = render_buffer_at(&mut model, 40, 12);
-        assert_eq!(retained.cell((0, 1)).unwrap().fg, Color::Rgb(206, 65, 43));
-        assert!(buffer_row_text(&retained, 1).contains("rcode> first"));
+        assert_eq!(retained.cell((0, 2)).unwrap().fg, Color::Rgb(206, 65, 43));
+        assert!(buffer_row_text(&retained, 2).contains("rcode> first"));
 
         let mut wrapped_config = CliConfig::default();
         wrapped_config.prompt = "{bold}AB界CD界> {reset}".to_string();
@@ -5133,6 +5239,27 @@ mod tests {
             assert!((0..buffer.area.height).any(|y| buffer_row_text(&buffer, y).contains(line)));
         }
     }
+    #[test]
+    fn completion_popup_at_compact_height_preserves_bottom_status_and_input() {
+        let mut config = CliConfig::default();
+        config.top_status_bar = vec!["TOP".to_string()];
+        config.status_bar = vec!["BOTTOM".to_string()];
+        let mut model = TuiModel::new(&config);
+        type_input(&mut model, "/help");
+        let hint = model.completion_popup().expect("command completion hint").hint;
+
+        let buffer = render_buffer_at(&mut model, 40, 4);
+        assert_eq!(buffer_row_text(&buffer, 2).trim_end(), "BOTTOM");
+        assert!(buffer_row_text(&buffer, 3).contains("rcode> /help"));
+        let hint_lines = wrap_str_words(&hint, 40);
+        assert!(hint_lines
+            .iter()
+            .any(|line| (0..2).any(|row| buffer_row_text(&buffer, row).contains(line))));
+
+        let no_transcript = render_buffer_at(&mut model, 40, 2);
+        assert_eq!(buffer_row_text(&no_transcript, 0).trim_end(), "BOTTOM");
+        assert!(buffer_row_text(&no_transcript, 1).contains("rcode> /help"));
+    }
 
     #[test]
     fn terminal_resize_events_redraw_at_the_new_backend_size() {
@@ -5179,19 +5306,22 @@ mod tests {
             > old_visual_lines);
         let buffer = surface.terminal.backend().buffer();
         assert_eq!((buffer.area.width, buffer.area.height), (8, 6));
-        assert!(buffer_row_text(buffer, 1).contains("45678901"));
-        assert!(buffer_row_text(buffer, 2).contains("23456789"));
+        assert!(buffer_row_text(buffer, 2).contains("45678901"));
+        assert!(buffer_row_text(buffer, 3).contains("23456789"));
     }
 
     #[test]
-    fn renders_sessions_transcript_and_prompt() {
+    fn renders_status_transcript_and_prompt_without_session_ids() {
         let config = CliConfig::default();
         let mut model = TuiModel::new(&config);
         let sessions = vec![session("session-1", Some("alpha")), session("session-2", None)];
         let focused = Some(&sessions[0].session_id);
         let active_turns = HashMap::new();
         let busy = HashSet::new();
-        let status_items = BTreeMap::from([("config_version".to_string(), "4".to_string())]);
+        let status_items = BTreeMap::from([
+            ("config_version".to_string(), "4".to_string()),
+            ("session".to_string(), "alpha".to_string()),
+        ]);
         let view = UiView {
             config: &config,
             command_specs: &[],
@@ -5209,8 +5339,10 @@ mod tests {
 
         let rendered = render_text(&mut model);
         assert!(rendered.contains("hello world"), "transcript is visible");
-        assert!(rendered.contains("alpha"), "focused session tab is visible");
-        assert!(rendered.contains("session-2"), "background tab is visible");
+        assert!(rendered.contains("alpha"), "focused status label is visible");
+        assert!(!rendered.contains("session-1"), "full session IDs stay hidden");
+        assert!(!rendered.contains("session-2"), "background session IDs stay hidden");
+        assert_eq!(model.sessions.len(), 2, "session navigation data is retained");
         assert!(rendered.contains("rcode> "), "prompt is visible");
         assert!(rendered.contains("config v4"), "config version is visible");
     }

@@ -4,11 +4,12 @@
 //! Spec: TOOL-API-04, TOOL-ACC-04, TOOL-DEC-03, TOOL-EXC-04
 
 use crate::policy;
+use crate::executor::SubagentToolOutcome;
 use crate::tools::{optional_string_argument, optional_string_array_argument, string_argument};
 use async_trait::async_trait;
 use rcode_core::{CoreResult, Scope};
 use rcode_protocol::{
-    ContextMode, ModelSpec, ParamType, ParameterSpec, SubagentSpawner, SubagentSpec, Tool,
+    AgentId, ContextMode, ModelSpec, ParamType, ParameterSpec, SubagentSpawner, SubagentSpec, Tool,
     ToolDefinition, TurnCompletionStatus, WorkspacePolicy,
 };
 use serde_json::{json, Map, Value};
@@ -21,9 +22,49 @@ pub(crate) struct SpawnSubagentTool {
     spawner: Arc<dyn SubagentSpawner>,
 }
 
+
 impl SpawnSubagentTool {
     pub(crate) fn new(spawner: Arc<dyn SubagentSpawner>) -> Self {
         Self { spawner }
+    }
+}
+
+impl SpawnSubagentTool {
+    pub(crate) async fn execute_for_runtime(
+        &self,
+        scope: &Scope,
+        workspace_policy: &WorkspacePolicy,
+        arguments: Map<String, Value>,
+    ) -> CoreResult<SubagentToolOutcome> {
+        let task = string_argument(&arguments, "task")?;
+        let role = string_argument(&arguments, "role")?.to_string();
+        let context_mode = context_mode_argument(&arguments)?;
+        let allowed_tools = optional_string_array_argument(&arguments, "allowed_tools")?;
+        let name = optional_string_argument(&arguments, "name")?.map(str::to_owned);
+        let resume_agent_id = optional_string_argument(&arguments, "resume_agent_id")?
+            .map(|id| AgentId::new(id.to_owned()));
+
+        run_subagent(
+            scope,
+            workspace_policy,
+            self.spawner.as_ref(),
+            SubagentSpec {
+                name,
+                task: task.to_string(),
+                context_mode,
+                role: Some(role),
+                resume_agent_id,
+                system_prompt_override: None,
+                provider_override: None,
+                model_override: None,
+                thinking_level: None,
+                allowed_tools,
+                max_iterations: None,
+                timeout_ms: None,
+                extra: Map::new(),
+            },
+        )
+        .await
     }
 }
 
@@ -80,6 +121,10 @@ impl Tool for SpawnSubagentTool {
                     "type": "string",
                     "description": "Optional display name for the child subagent",
                 },
+                "resume_agent_id": {
+                    "type": "string",
+                    "description": "Optional existing child agent ID to resume",
+                },
             },
             "required": ["role", "task"],
             "additionalProperties": false,
@@ -126,6 +171,13 @@ impl Tool for SpawnSubagentTool {
                     required: false,
                     default: None,
                 },
+                ParameterSpec {
+                    name: "resume_agent_id".to_string(),
+                    description: "Optional existing child agent ID to resume".to_string(),
+                    param_type: ParamType::String,
+                    required: false,
+                    default: None,
+                },
             ],
             raw_json_schema: Some(raw_json_schema),
         }
@@ -137,32 +189,9 @@ impl Tool for SpawnSubagentTool {
         workspace_policy: &WorkspacePolicy,
         arguments: Map<String, Value>,
     ) -> CoreResult<String> {
-        let task = string_argument(&arguments, "task")?;
-        let role = string_argument(&arguments, "role")?.to_string();
-        let context_mode = context_mode_argument(&arguments)?;
-        let allowed_tools = optional_string_array_argument(&arguments, "allowed_tools")?;
-        let name = optional_string_argument(&arguments, "name")?.map(str::to_owned);
-
-        run_subagent(
-            scope,
-            workspace_policy,
-            self.spawner.as_ref(),
-            SubagentSpec {
-                name,
-                task: task.to_string(),
-                context_mode,
-                role: Some(role),
-                system_prompt_override: None,
-                provider_override: None,
-                model_override: None,
-                thinking_level: None,
-                allowed_tools,
-                max_iterations: None,
-                timeout_ms: None,
-                extra: Map::new(),
-            },
-        )
-        .await
+        self.execute_for_runtime(scope, workspace_policy, arguments)
+            .await?
+            .into_tool_result()
     }
 }
 
@@ -170,6 +199,60 @@ impl Tool for SpawnSubagentTool {
 ///
 /// Spec: TOOL-API-04
 pub(crate) struct SpawnCustomSubagentTool;
+
+impl SpawnCustomSubagentTool {
+    pub(crate) async fn execute_for_runtime(
+        &self,
+        scope: &Scope,
+        workspace_policy: &WorkspacePolicy,
+        arguments: Map<String, Value>,
+    ) -> CoreResult<SubagentToolOutcome> {
+        let task = string_argument(&arguments, "task")?;
+        let context_mode = context_mode_argument(&arguments)?;
+        let resume_agent_id = optional_string_argument(&arguments, "resume_agent_id")?
+            .map(|id| AgentId::new(id.to_owned()));
+        let allowed_tools = optional_string_array_argument(&arguments, "allowed_tools")?;
+        let name = optional_string_argument(&arguments, "name")?.map(str::to_owned);
+        let system_prompt_override =
+            optional_string_argument(&arguments, "system_prompt")?.map(str::to_owned);
+        let model = optional_string_argument(&arguments, "model")?
+            .map(ModelSpec::parse)
+            .transpose()
+            .map_err(|error| policy::tool_error(error.to_string()))?;
+        let (provider_override, model_override, thinking_level) = match model {
+            Some(model) => (Some(model.provider), Some(model.model), model.thinking_level),
+            None => (None, None, None),
+        };
+        let max_iterations = max_iterations_argument(&arguments)?;
+        let spawner = scope
+            .require_service::<dyn SubagentSpawner>()
+            .map_err(|error| {
+                policy::tool_error(format!("subagent spawner is unavailable: {error}"))
+            })?;
+
+        run_subagent(
+            scope,
+            workspace_policy,
+            spawner.as_ref(),
+            SubagentSpec {
+                name,
+                task: task.to_string(),
+                context_mode,
+                role: None,
+                resume_agent_id,
+                system_prompt_override,
+                provider_override,
+                model_override,
+                thinking_level,
+                allowed_tools,
+                max_iterations,
+                timeout_ms: None,
+                extra: Map::new(),
+            },
+        )
+        .await
+    }
+}
 
 #[async_trait]
 impl Tool for SpawnCustomSubagentTool {
@@ -184,6 +267,13 @@ impl Tool for SpawnCustomSubagentTool {
                     description: "Task prompt for the child subagent".to_string(),
                     param_type: ParamType::String,
                     required: true,
+                    default: None,
+                },
+                ParameterSpec {
+                    name: "resume_agent_id".to_string(),
+                    description: "Optional existing child agent ID to resume".to_string(),
+                    param_type: ParamType::String,
+                    required: false,
                     default: None,
                 },
                 ParameterSpec {
@@ -244,47 +334,9 @@ impl Tool for SpawnCustomSubagentTool {
         workspace_policy: &WorkspacePolicy,
         arguments: Map<String, Value>,
     ) -> CoreResult<String> {
-        let task = string_argument(&arguments, "task")?;
-        let context_mode = context_mode_argument(&arguments)?;
-        let allowed_tools = optional_string_array_argument(&arguments, "allowed_tools")?;
-        let name = optional_string_argument(&arguments, "name")?.map(str::to_owned);
-        let system_prompt_override =
-            optional_string_argument(&arguments, "system_prompt")?.map(str::to_owned);
-        let model = optional_string_argument(&arguments, "model")?
-            .map(ModelSpec::parse)
-            .transpose()
-            .map_err(|error| policy::tool_error(error.to_string()))?;
-        let (provider_override, model_override, thinking_level) = match model {
-            Some(model) => (Some(model.provider), Some(model.model), model.thinking_level),
-            None => (None, None, None),
-        };
-        let max_iterations = max_iterations_argument(&arguments)?;
-        let spawner = scope
-            .require_service::<dyn SubagentSpawner>()
-            .map_err(|error| {
-                policy::tool_error(format!("subagent spawner is unavailable: {error}"))
-            })?;
-
-        run_subagent(
-            scope,
-            workspace_policy,
-            spawner.as_ref(),
-            SubagentSpec {
-                name,
-                task: task.to_string(),
-                context_mode,
-                role: None,
-                system_prompt_override,
-                provider_override,
-                model_override,
-                thinking_level,
-                allowed_tools,
-                max_iterations,
-                timeout_ms: None,
-                extra: Map::new(),
-            },
-        )
-        .await
+        self.execute_for_runtime(scope, workspace_policy, arguments)
+            .await?
+            .into_tool_result()
     }
 }
 
@@ -320,7 +372,7 @@ async fn run_subagent(
     workspace_policy: &WorkspacePolicy,
     spawner: &dyn SubagentSpawner,
     spec: SubagentSpec,
-) -> CoreResult<String> {
+) -> CoreResult<SubagentToolOutcome> {
     // Every built-in operation enforces the effective policy's canonical ancestry chain.
     policy::resolve_boundaries(workspace_policy).await?;
     let result = spawner
@@ -329,16 +381,22 @@ async fn run_subagent(
     // TOOL-API-04 / TOOL-ACC-04: preserve the child status alongside its output. Completed
     // and ShortCircuited are successful tool calls; the remaining terminal states are tool
     // errors so the caller and normal error hooks can observe the failure.
-    let output = format!(
-        "subagent status: {}\n{}",
+    let body = format!(
+        "child agent id: {}\nsubagent status: {}\n{}",
+        result.child_agent_id.0,
         status_label(result.status),
         result.output
     );
     match result.status {
-        TurnCompletionStatus::Completed | TurnCompletionStatus::ShortCircuited => Ok(output),
+        TurnCompletionStatus::Completed | TurnCompletionStatus::ShortCircuited => {
+            Ok(SubagentToolOutcome::Output(body))
+        }
         TurnCompletionStatus::Cancelled
         | TurnCompletionStatus::Failed
-        | TurnCompletionStatus::MaxIterationsReached => Err(policy::tool_error(output)),
+        | TurnCompletionStatus::MaxIterationsReached => {
+            let diagnostic = policy::tool_error(body.clone());
+            Ok(SubagentToolOutcome::ChildFailure { body, diagnostic })
+        }
     }
 }
 

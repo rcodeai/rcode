@@ -414,7 +414,12 @@ async fn streams_text_then_completed_with_tool_use_and_usage() {
                     "model": "claude-test",
                     "content": [],
                     "stop_reason": null,
-                    "usage": {"input_tokens": 9, "output_tokens": 1},
+                    "usage": {
+                        "input_tokens": 9,
+                        "output_tokens": 1,
+                        "cache_read_input_tokens": 2,
+                        "cache_creation_input_tokens": 3,
+                    },
                 },
             }),
         ),
@@ -472,7 +477,11 @@ async fn streams_text_then_completed_with_tool_use_and_usage() {
             json!({
                 "type": "message_delta",
                 "delta": {"stop_reason": "tool_use", "stop_sequence": null},
-                "usage": {"output_tokens": 6},
+                "usage": {
+                    "output_tokens": 6,
+                    "cache_read_input_tokens": 2,
+                    "cache_creation_input_tokens": 3,
+                },
             }),
         ),
         frame("message_stop", json!({"type": "message_stop"})),
@@ -509,6 +518,10 @@ async fn streams_text_then_completed_with_tool_use_and_usage() {
     assert_eq!(response.finish_reason, FinishReason::ToolCalls);
     assert_eq!(response.usage.input_tokens, 9);
     assert_eq!(response.usage.output_tokens, 6);
+    assert_eq!(response.usage.measured.input_tokens, Some(14));
+    assert_eq!(response.usage.measured.output_tokens, Some(6));
+    assert_eq!(response.usage.measured.cache_read_input_tokens, Some(2));
+    assert_eq!(response.usage.measured.cache_write_input_tokens, Some(3));
     assert_eq!(response.extra["id"], json!("msg_1"));
     assert_eq!(response.extra["model"], json!("claude-test"));
 
@@ -581,7 +594,12 @@ async fn complete_decodes_thinking_blocks_without_answer_or_signature_leakage() 
                 {"type": "thinking", "thinking": " more", "signature": "sig-2"},
             ],
             "stop_reason": "end_turn",
-            "usage": {"input_tokens": 4, "output_tokens": 5},
+            "usage": {
+                "input_tokens": 4,
+                "output_tokens": 5,
+                "cache_read_input_tokens": 2,
+                "cache_creation_input_tokens": 3,
+            },
         })),
         Reply::json(json!({
             "content": [{"type": "text", "text": "plain"}],
@@ -607,6 +625,10 @@ async fn complete_decodes_thinking_blocks_without_answer_or_signature_leakage() 
     assert_eq!(response.extra["thinking"], json!("plan more"));
     assert_eq!(response.usage.input_tokens, 4);
     assert_eq!(response.usage.output_tokens, 5);
+    assert_eq!(response.usage.measured.input_tokens, Some(9));
+    assert_eq!(response.usage.measured.output_tokens, Some(5));
+    assert_eq!(response.usage.measured.cache_read_input_tokens, Some(2));
+    assert_eq!(response.usage.measured.cache_write_input_tokens, Some(3));
     assert!(!response.message.content.contains("sig-1"));
     assert!(!response.message.content.contains("opaque-secret"));
 
@@ -624,6 +646,72 @@ async fn complete_decodes_thinking_blocks_without_answer_or_signature_leakage() 
     assert_eq!(response.message.content, "");
     assert!(response.extra.get("thinking").is_none());
     assert_eq!(server.request_count(), 3);
+}
+#[tokio::test]
+async fn malformed_anthropic_cache_usage_stays_unknown_and_inclusive_input_is_checked() {
+    let server = MockServer::start(vec![
+        Reply::json(json!({
+            "content": [{"type": "text", "text": "answer"}],
+            "stop_reason": "end_turn",
+            "usage": {
+                "input_tokens": 4,
+                "output_tokens": 0,
+                "cache_read_input_tokens": "malformed",
+                "cache_creation_input_tokens": 0,
+            },
+        })),
+        Reply::json(json!({
+            "content": [{"type": "text", "text": "answer"}],
+            "stop_reason": "end_turn",
+            "usage": {
+                "input_tokens": 4,
+                "output_tokens": 0,
+                "cache_creation_input_tokens": 0,
+            },
+        })),
+        Reply::json(json!({
+            "content": [{"type": "text", "text": "answer"}],
+            "stop_reason": "end_turn",
+            "usage": {
+                "input_tokens": u64::MAX,
+                "output_tokens": 0,
+                "cache_read_input_tokens": 1,
+                "cache_creation_input_tokens": 0,
+            },
+        })),
+    ])
+    .await;
+    let env = env();
+    let provider = provider(&server, &env);
+    let scope = Scope::new_root(ConfigDocument::new());
+
+    let malformed = provider
+        .complete(&scope, &request(0))
+        .await
+        .expect("malformed optional cache usage does not fail completion");
+    assert_eq!(malformed.usage.input_tokens, 4);
+    assert_eq!(malformed.usage.output_tokens, 0);
+    assert_eq!(malformed.usage.measured.input_tokens, None);
+    assert_eq!(malformed.usage.measured.output_tokens, Some(0));
+    assert_eq!(malformed.usage.measured.cache_read_input_tokens, None);
+    assert_eq!(malformed.usage.measured.cache_write_input_tokens, Some(0));
+
+    let missing = provider
+        .complete(&scope, &request(0))
+        .await
+        .expect("missing optional cache usage does not fail completion");
+    assert_eq!(missing.usage.measured.input_tokens, None);
+    assert_eq!(missing.usage.measured.cache_read_input_tokens, None);
+    assert_eq!(missing.usage.measured.cache_write_input_tokens, Some(0));
+
+    let overflow = provider
+        .complete(&scope, &request(0))
+        .await
+        .expect("overflowing inclusive input does not fail completion");
+    assert_eq!(overflow.usage.input_tokens, u64::MAX);
+    assert_eq!(overflow.usage.measured.input_tokens, None);
+    assert_eq!(overflow.usage.measured.cache_read_input_tokens, Some(1));
+    assert_eq!(overflow.usage.measured.cache_write_input_tokens, Some(0));
 }
 
 #[tokio::test]

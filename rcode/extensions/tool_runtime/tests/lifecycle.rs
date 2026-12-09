@@ -210,7 +210,7 @@ async fn spawn_subagent_bridge_passes_the_caller_scope() {
     assert!(!results[0].truncated);
     assert_eq!(
         results[0].output,
-        "subagent status: completed\nsubagent output"
+        "child agent id: child-1\nsubagent status: completed\nsubagent output"
     );
 
     assert_eq!(*spawner.parent_scope.lock().unwrap(), Some(caller.id()));

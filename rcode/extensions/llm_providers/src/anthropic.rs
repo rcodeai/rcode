@@ -12,7 +12,8 @@ use rcode_core::{CoreResult, Scope};
 use rcode_protocol::{
     native_continuation_prefix_bytes, DialogMessage, LlmEventStream, LlmProvider, LlmRequest,
     LlmResponse, NativeContinuationCapability, NativeContinuationDialect, Role, ThinkingLevel,
-    TokenUsage, ToolCallRequest, PROVIDER_CONTINUATION_KEY, TOOL_RESULT_IS_ERROR_KEY,
+    TokenMeasurements, TokenUsage, ToolCallRequest, PROVIDER_CONTINUATION_KEY,
+    TOOL_RESULT_IS_ERROR_KEY,
 };
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -786,12 +787,68 @@ struct AnthropicMessage {
     usage: Option<AnthropicUsage>,
 }
 
-#[derive(Deserialize, Default, Clone, Copy)]
+#[derive(Deserialize, Default)]
 struct AnthropicUsage {
     #[serde(default)]
-    input_tokens: u64,
+    input_tokens: ReportedTokenCount,
     #[serde(default)]
-    output_tokens: u64,
+    output_tokens: ReportedTokenCount,
+    #[serde(default)]
+    cache_read_input_tokens: Option<Value>,
+    #[serde(default)]
+    cache_creation_input_tokens: Option<Value>,
+}
+
+impl AnthropicUsage {
+    fn to_usage(self) -> TokenUsage {
+        let cache_read_input_tokens = self
+            .cache_read_input_tokens
+            .as_ref()
+            .and_then(Value::as_u64);
+        let cache_write_input_tokens = self
+            .cache_creation_input_tokens
+            .as_ref()
+            .and_then(Value::as_u64);
+        let input_tokens = self
+            .input_tokens
+            .reported
+            .then_some(self.input_tokens.value)
+            .zip(cache_read_input_tokens)
+            .and_then(|(input_tokens, cache_read)| input_tokens.checked_add(cache_read))
+            .zip(cache_write_input_tokens)
+            .and_then(|(input_tokens, cache_write)| input_tokens.checked_add(cache_write));
+        TokenUsage {
+            input_tokens: self.input_tokens.value,
+            output_tokens: self.output_tokens.value,
+            measured: TokenMeasurements {
+                input_tokens,
+                output_tokens: self
+                    .output_tokens
+                    .reported
+                    .then_some(self.output_tokens.value),
+                cache_read_input_tokens,
+                cache_write_input_tokens,
+            },
+        }
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+struct ReportedTokenCount {
+    value: u64,
+    reported: bool,
+}
+
+impl<'de> Deserialize<'de> for ReportedTokenCount {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        u64::deserialize(deserializer).map(|value| Self {
+            value,
+            reported: true,
+        })
+    }
 }
 
 fn is_truncated_stop_reason(reason: Option<&str>) -> bool {
@@ -824,10 +881,7 @@ fn parse_message(
     let finish_reason = map_finish_reason(message.stop_reason.as_deref(), !tool_calls.is_empty());
     let usage = message
         .usage
-        .map_or_else(TokenUsage::default, |usage| TokenUsage {
-            input_tokens: usage.input_tokens,
-            output_tokens: usage.output_tokens,
-        });
+        .map_or_else(TokenUsage::default, AnthropicUsage::to_usage);
     let mut extra = Map::new();
     if let Some(id) = message.id {
         extra.insert("id".to_string(), Value::String(id));
@@ -887,6 +941,9 @@ struct AnthropicAssembler {
     unsupported_native_block_mutation: bool,
     stop_reason: Option<String>,
     usage: TokenUsage,
+    input_tokens: Option<u64>,
+    cache_read_input_tokens: Option<u64>,
+    cache_creation_input_tokens: Option<u64>,
     extra: Map<String, Value>,
     completed: bool,
 }
@@ -903,6 +960,9 @@ impl AnthropicAssembler {
             unsupported_native_block_mutation: false,
             stop_reason: None,
             usage: TokenUsage::default(),
+            input_tokens: None,
+            cache_read_input_tokens: None,
+            cache_creation_input_tokens: None,
             extra: Map::new(),
             completed: false,
         }
@@ -913,12 +973,32 @@ impl AnthropicAssembler {
             Some(usage) => usage,
             None => return,
         };
-        if let Some(input_tokens) = usage.get("input_tokens").and_then(Value::as_u64) {
-            self.usage.input_tokens = input_tokens;
+        if let Some(input_tokens) = usage.get("input_tokens") {
+            if let Some(input_tokens) = input_tokens.as_u64() {
+                self.usage.input_tokens = input_tokens;
+            }
+            self.input_tokens = input_tokens.as_u64();
         }
-        if let Some(output_tokens) = usage.get("output_tokens").and_then(Value::as_u64) {
-            self.usage.output_tokens = output_tokens;
+        if let Some(output_tokens) = usage.get("output_tokens") {
+            if let Some(output_tokens) = output_tokens.as_u64() {
+                self.usage.output_tokens = output_tokens;
+            }
+            self.usage.measured.output_tokens = output_tokens.as_u64();
         }
+        if let Some(cache_read_input_tokens) = usage.get("cache_read_input_tokens") {
+            self.cache_read_input_tokens = cache_read_input_tokens.as_u64();
+        }
+        if let Some(cache_creation_input_tokens) = usage.get("cache_creation_input_tokens") {
+            self.cache_creation_input_tokens = cache_creation_input_tokens.as_u64();
+        }
+        self.usage.measured.input_tokens = self
+            .input_tokens
+            .zip(self.cache_read_input_tokens)
+            .and_then(|(input_tokens, cache_read)| input_tokens.checked_add(cache_read))
+            .zip(self.cache_creation_input_tokens)
+            .and_then(|(input_tokens, cache_write)| input_tokens.checked_add(cache_write));
+        self.usage.measured.cache_read_input_tokens = self.cache_read_input_tokens;
+        self.usage.measured.cache_write_input_tokens = self.cache_creation_input_tokens;
     }
 
     fn record_metadata(&mut self, message: &Value) {

@@ -2,7 +2,7 @@
 
 use rcode_core::{
     ConfigReloadFailedEvent, ConfigReloadedEvent, CoreError, CoreResult, DeliveryMode,
-    EventReceiver, EventTopic, Scope, ScopeFilter,
+    EventReceiver, EventTopic, Scope, ScopeFilter, ScopeId,
 };
 #[cfg(feature = "tui")]
 use rcode_core::EventEnvelope;
@@ -10,8 +10,8 @@ use rcode_protocol::topics;
 use rcode_protocol::{
     FrontendOutputDisplayEvent, LlmErrorEvent, LlmResponseChunkEvent, LlmResponseCompletedEvent,
     SessionClosedEvent, SessionCreatedEvent, SessionMetadataUpdatedEvent, SessionMeta,
-    SubagentCompletedEvent, SubagentSpawnedEvent, ToolCallCompletedEvent, ToolCallStartedEvent,
-    ToolOutputChunkEvent, TurnCompletedEvent, TurnStartedEvent,
+    StatusBarUpdatedEvent, SubagentCompletedEvent, SubagentSpawnedEvent, ToolCallCompletedEvent,
+    ToolCallStartedEvent, ToolOutputChunkEvent, TurnCompletedEvent, TurnStartedEvent,
 };
 #[cfg(feature = "tui")]
 use rcode_protocol::LlmThinkingChunkEvent;
@@ -39,7 +39,10 @@ pub(crate) enum BusEvent {
     SessionMetadataUpdated(SessionMeta),
     TurnStarted(Arc<TurnStartedEvent>),
     TurnCompleted(Arc<TurnCompletedEvent>),
-    StatusBarUpdated,
+    StatusBarUpdated {
+        payload: Arc<StatusBarUpdatedEvent>,
+        scope_id: ScopeId,
+    },
     LlmChunk(Arc<LlmResponseChunkEvent>),
     /// Provider-supplied thinking fragment; TUI-only and never answer text (`CLI-API-07`).
     #[cfg(feature = "tui")]
@@ -76,7 +79,7 @@ impl BusEvent {
             Self::OutputDisplay(event, _) => event.session_id.as_ref(),
             Self::SessionCreated(event) => Some(&event.meta.session_id),
             Self::SessionClosed(event) => Some(&event.session_id),
-            Self::StatusBarUpdated | Self::ConfigReloaded(_) | Self::ConfigReloadFailed(_) => None,
+            Self::StatusBarUpdated { .. } | Self::ConfigReloaded(_) | Self::ConfigReloadFailed(_) => None,
         }
     }
 }
@@ -374,7 +377,15 @@ impl DomainStreams {
                 .map(|envelope| (envelope.id, BusEvent::TurnCompleted(envelope.payload)))
                 .ok_or_else(|| closed("session.turn.completed")),
             envelope = self.status_bar_updated.recv() => envelope
-                .map(|envelope| (envelope.id, BusEvent::StatusBarUpdated))
+                .map(|envelope| {
+                    (
+                        envelope.id,
+                        BusEvent::StatusBarUpdated {
+                            payload: envelope.payload,
+                            scope_id: envelope.scope_id,
+                        },
+                    )
+                })
                 .ok_or_else(|| closed("status_bar.updated")),
             envelope = self.output_display.recv() => envelope
                 .map(|envelope| {
@@ -505,6 +516,27 @@ mod tests {
             .publish(topic, scope, "bus-test", None, payload)
             .await
             .expect("event publishes");
+    }
+    #[tokio::test]
+    async fn status_update_preserves_payload_and_publishing_scope() {
+        let (scope, mut events) = streams();
+        let payload = StatusBarUpdatedEvent {
+            session_id: None,
+            key: Some("live_session_count".to_string()),
+        };
+        publish(&scope, &topics::STATUS_BAR_UPDATED, payload.clone()).await;
+        let received = events.next().await.expect("stream is open")
+            .expect("status update is delivered");
+        match received.event {
+            BusEvent::StatusBarUpdated {
+                payload: received,
+                scope_id,
+            } => {
+                assert_eq!(*received, payload);
+                assert_eq!(scope_id, scope.id());
+            }
+            _ => panic!("status update preserves its event type"),
+        }
     }
 
     fn label(event: BusEvent) -> String {

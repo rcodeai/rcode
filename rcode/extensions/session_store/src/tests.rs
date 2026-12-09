@@ -21,9 +21,12 @@ use rcode_core::{
     TOPIC_CONFIG_RELOADED, TOPIC_CONFIG_RESTART_REQUIRED,
 };
 use rcode_protocol::{
-    AgentId, DialogMessage, NativeContinuationDialect, ProviderContinuation, Role, SessionId,
-    SessionMeta, SessionStore, ThinkingDisplay, ToolCallRequest, ToolCallResult, TurnId,
-    PROVIDER_CONTINUATION_KEY, THINKING_DISPLAY_KEY, TOOL_RESULT_IS_ERROR_KEY,
+    AgentId, ChildConversation, ContextMode, DialogMessage, NativeContinuationDialect,
+    ProviderContinuation, Role, SessionId, SessionMeta, SessionStore, ThinkingDisplay,
+    TokenMeasurements, ToolCallRequest, ToolCallResult, TurnCompletionStatus, TurnId,
+    TurnMetricsRecord, TurnMetricsSummary, TurnMetricsTotals, PROVIDER_CONTINUATION_KEY,
+    THINKING_DISPLAY_KEY, TOOL_RESULT_IS_ERROR_KEY, TOOL_RESULT_OUTCOME_KEY,
+    TOOL_RESULT_OUTCOME_UNKNOWN,
 };
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
@@ -185,6 +188,183 @@ fn rich_meta(session_id: &SessionId, created_at_ms: u64) -> SessionMeta {
     }
 }
 
+fn turn_metrics_record(
+    record_id: &str,
+    parent_record_id: Option<&str>,
+    agent_id: &AgentId,
+) -> TurnMetricsRecord {
+    let mut totals = TurnMetricsTotals::default();
+    totals.observe_provider(TokenMeasurements {
+        input_tokens: Some(10),
+        output_tokens: Some(4),
+        cache_read_input_tokens: Some(2),
+        cache_write_input_tokens: None,
+    });
+    totals.tool_successes = 1;
+    TurnMetricsRecord {
+        record_id: record_id.to_string(),
+        parent_record_id: parent_record_id.map(str::to_string),
+        agent_id: agent_id.clone(),
+        turn_id: TurnId::new(format!("turn-{record_id}")),
+        status: TurnCompletionStatus::Completed,
+        completed_at_ms: 100,
+        duration_ms: 25,
+        totals,
+    }
+}
+
+async fn exercise_turn_journal(
+    store: &dyn SessionStore,
+    session_id: &SessionId,
+) -> TurnMetricsSummary {
+    store
+        .create_session(rich_meta(session_id, 100))
+        .await
+        .expect("create metrics session");
+    let root_agent = AgentId::new("metrics-root");
+    let child_agent = AgentId::new("metrics-child");
+    let lease = store.lease_session(session_id).await.expect("metrics lease");
+
+    let root = turn_metrics_record("root-record", None, &root_agent);
+    assert!(lease.record_turn_metrics(&root).await.expect("record root turn"));
+    assert!(lease.record_turn_metrics(&root).await.expect("deduplicate root turn"));
+
+    let child = turn_metrics_record("child-record", Some("root-record"), &child_agent);
+    let sibling_a = turn_metrics_record("sibling-a", Some("root-record"), &child_agent);
+    let sibling_b = turn_metrics_record("sibling-b", Some("root-record"), &child_agent);
+    let (child_recorded, sibling_a_recorded, sibling_b_recorded) = tokio::join!(
+        lease.record_turn_metrics(&child),
+        lease.record_turn_metrics(&sibling_a),
+        lease.record_turn_metrics(&sibling_b),
+    );
+    assert!(child_recorded.expect("record child turn"));
+    assert!(sibling_a_recorded.expect("record first sibling turn"));
+    assert!(sibling_b_recorded.expect("record second sibling turn"));
+
+    let summary = lease
+        .summarize_turn_metrics()
+        .await
+        .expect("summarize metrics")
+        .expect("official stores support turn metrics");
+    assert_eq!(summary.root_turns, 1);
+    assert_eq!(summary.subagent_turns, 3);
+    assert_eq!(summary.totals.completed_responses, 4);
+    assert_eq!(summary.totals.input_tokens.known_sum, 40);
+    assert_eq!(summary.totals.input_tokens.reported_responses, 4);
+    assert_eq!(
+        summary.last_root_turn.as_ref().map(|record| record.record_id.as_str()),
+        Some("root-record")
+    );
+
+    lease
+        .append_message(&root_agent, DialogMessage::user("old", 1))
+        .await
+        .expect("append old retained message");
+    lease
+        .append_message(&root_agent, DialogMessage::user("new", 2))
+        .await
+        .expect("append new retained message");
+    assert_eq!(
+        lease.load_messages(&root_agent).await.expect("load retained message"),
+        vec![DialogMessage::user("new", 2)]
+    );
+    lease
+        .fork_messages(&root_agent, &child_agent)
+        .await
+        .expect("fork retained messages");
+    assert_eq!(
+        lease.load_messages(&child_agent).await.expect("load forked message"),
+        vec![DialogMessage::user("new", 2)]
+    );
+    assert_eq!(
+        lease.summarize_turn_metrics().await.expect("summary after fork"),
+        Some(summary.clone()),
+        "message retention and forks do not copy or prune session metrics"
+    );
+    lease.release().await.expect("release metrics lease");
+    summary
+}
+async fn exercise_child_registry(
+    store: &dyn SessionStore,
+    first_session: &SessionId,
+    second_session: &SessionId,
+) -> (ChildConversation, ChildConversation) {
+    store
+        .create_session(rich_meta(first_session, 100))
+        .await
+        .expect("create first child registry session");
+    store
+        .create_session(rich_meta(second_session, 200))
+        .await
+        .expect("create second child registry session");
+
+    let first = ChildConversation {
+        child_agent_id: AgentId::new("child-agent"),
+        parent_agent_id: AgentId::new("parent-agent"),
+        role: Some("worker".to_string()),
+        context_mode: ContextMode::ForkedSnapshot,
+    };
+    let second = ChildConversation {
+        child_agent_id: first.child_agent_id.clone(),
+        parent_agent_id: AgentId::new("other-parent"),
+        role: Some("reviewer".to_string()),
+        context_mode: ContextMode::SharedWorkspace,
+    };
+    let lease = store.lease_session(first_session).await.expect("first registry lease");
+    assert_eq!(
+        lease
+            .load_child_conversation(&first.child_agent_id)
+            .await
+            .expect("load unregistered first child"),
+        None
+    );
+    let (registered, duplicate) = tokio::join!(
+        lease.register_child_conversation(&first),
+        lease.register_child_conversation(&first),
+    );
+    assert!(registered.expect("register first child"));
+    assert!(duplicate.expect("idempotent sibling registration"));
+    let conflicting = ChildConversation {
+        role: Some("different-role".to_string()),
+        ..first.clone()
+    };
+    assert!(
+        lease.register_child_conversation(&conflicting).await.is_err(),
+        "an immutable registration cannot be replaced"
+    );
+    assert_eq!(
+        lease
+            .load_child_conversation(&first.child_agent_id)
+            .await
+            .expect("load registered first child"),
+        Some(first.clone())
+    );
+    lease.release().await.expect("release first registry lease");
+
+    let lease = store.lease_session(second_session).await.expect("second registry lease");
+    assert_eq!(
+        lease
+            .load_child_conversation(&second.child_agent_id)
+            .await
+            .expect("same child ID is isolated by session"),
+        None
+    );
+    assert!(lease
+        .register_child_conversation(&second)
+        .await
+        .expect("register same child ID in other session"));
+    assert_eq!(
+        lease
+            .load_child_conversation(&second.child_agent_id)
+            .await
+            .expect("load other session child"),
+        Some(second.clone())
+    );
+    lease.release().await.expect("release second registry lease");
+    (first, second)
+}
+
+
 fn rich_messages() -> Vec<DialogMessage> {
     let mut user = DialogMessage::user("hello", 11);
     user.extra.insert("request_id".to_string(), json!("req-1"));
@@ -280,6 +460,13 @@ trait StandaloneMessageOps {
         source_agent: &AgentId,
         target_agent: &AgentId,
     ) -> CoreResult<()>;
+    async fn fork_child_messages(
+        &self,
+        session_id: &SessionId,
+        source_agent: &AgentId,
+        target_agent: &AgentId,
+        active_call_ids: Option<&[String]>,
+    ) -> CoreResult<()>;
 }
 
 #[async_trait::async_trait]
@@ -313,6 +500,25 @@ impl<T: SessionStore + ?Sized> StandaloneMessageOps for T {
     ) -> CoreResult<()> {
         let lease = self.lease_session(session_id).await?;
         let result = lease.fork_messages(source_agent, target_agent).await;
+        crate::common::released(result, lease.release().await)
+    }
+
+    async fn fork_child_messages(
+        &self,
+        session_id: &SessionId,
+        source_agent: &AgentId,
+        target_agent: &AgentId,
+        active_call_ids: Option<&[String]>,
+    ) -> CoreResult<()> {
+        let lease = self.lease_session(session_id).await?;
+        let result =
+            lease
+                .fork_child_messages(
+                    source_agent,
+                    target_agent,
+                    active_call_ids.map(Arc::<[String]>::from),
+                )
+                .await;
         crate::common::released(result, lease.release().await)
     }
 }
@@ -405,6 +611,152 @@ async fn exercise_contract(store: &dyn SessionStore) -> Snapshot {
         .await
         .expect("unknown agent history")
         .is_empty());
+
+
+    // Child forks validate and retain the full history or strip only the exact trailing active
+    // batch, preserving all earlier message data (`STR-ACC-03`).
+    let child_source = AgentId::new("child-history-source");
+    let child_target = AgentId::new("child-history-target");
+    let exact_malformed_target = AgentId::new("child-exact-malformed");
+    let validated_target = AgentId::new("child-validated");
+    let active_call_ids = vec!["active-a".to_string(), "active-b".to_string()];
+    let mut historical_user = DialogMessage::user("prior request", 21);
+    historical_user.extra.insert(
+        "historical_user_metadata".to_string(),
+        json!({"opaque": ["retained", 17], "nested": {"future": true}}),
+    );
+    let mut historical_assistant = DialogMessage::assistant(
+        "",
+        vec![ToolCallRequest {
+            id: "prior-call".to_string(),
+            name: "shell".to_string(),
+            arguments: json_map(&[("command", json!("echo prior"))]),
+        }],
+        22,
+    );
+    historical_assistant.extra.insert(
+        PROVIDER_CONTINUATION_KEY.to_string(),
+        json!({"version": 93, "opaque_native": {"items": [3, {"future": true}]}}),
+    );
+    historical_assistant.extra.insert(
+        "historical_assistant_metadata".to_string(),
+        json!({"provider_specific": [false, "keep"]}),
+    );
+    let mut historical_result =
+        DialogMessage::tool_outcome_unknown("prior-call".to_string(), 23);
+    historical_result.extra.insert(
+        "historical_result_metadata".to_string(),
+        json!({"opaque_result": {"reason": "retained"}}),
+    );
+    let child_source_messages = vec![
+        DialogMessage::system("preserve this prefix", 20),
+        historical_user,
+        historical_assistant,
+        historical_result,
+        DialogMessage::assistant(
+            "",
+            vec![
+                ToolCallRequest {
+                    id: active_call_ids[0].clone(),
+                    name: "shell".to_string(),
+                    arguments: json_map(&[("command", json!("echo active-a"))]),
+                },
+                ToolCallRequest {
+                    id: active_call_ids[1].clone(),
+                    name: "shell".to_string(),
+                    arguments: json_map(&[("command", json!("echo active-b"))]),
+                },
+            ],
+            24,
+        ),
+    ];
+    for message in &child_source_messages {
+        store
+            .append_message(&main, &child_source, message.clone())
+            .await
+            .expect("append child-fork source");
+    }
+    let target_before = vec![DialogMessage::user("existing target history", 25)];
+    for message in &target_before {
+        store
+            .append_message(&main, &child_target, message.clone())
+            .await
+            .expect("append existing child-fork target");
+    }
+    let target_exact = child_source_messages[..child_source_messages.len() - 1].to_vec();
+    store
+        .fork_child_messages(&main, &child_source, &child_target, Some(&active_call_ids))
+        .await
+        .expect("fork matching active batch");
+    assert_eq!(
+        store.load_messages(&main, &child_target).await.expect("load child prefix"),
+        target_exact
+    );
+    assert_eq!(
+        target_exact[2].extra[PROVIDER_CONTINUATION_KEY],
+        json!({"version": 93, "opaque_native": {"items": [3, {"future": true}]}})
+    );
+    assert_eq!(
+        target_exact[3].extra[TOOL_RESULT_OUTCOME_KEY],
+        json!(TOOL_RESULT_OUTCOME_UNKNOWN)
+    );
+    assert_eq!(
+        target_exact[3].extra["historical_result_metadata"],
+        json!({"opaque_result": {"reason": "retained"}})
+    );
+
+    let mismatched_order =
+        vec![active_call_ids[1].clone(), active_call_ids[0].clone()];
+    assert!(store
+        .fork_child_messages(&main, &child_source, &child_target, Some(&mismatched_order))
+        .await
+        .is_err());
+    assert_eq!(
+        store.load_messages(&main, &child_target).await.expect("target after order mismatch"),
+        target_exact
+    );
+    assert!(store
+        .fork_child_messages(&main, &child_source, &child_target, None)
+        .await
+        .is_err());
+    assert_eq!(
+        store.load_messages(&main, &child_target).await.expect("target after invalid full fork"),
+        target_exact
+    );
+    store
+        .fork_messages(&main, &child_source, &exact_malformed_target)
+        .await
+        .expect("ordinary fork preserves malformed source history");
+    assert_eq!(
+        store.load_messages(&main, &exact_malformed_target).await.expect("exact malformed fork"),
+        child_source_messages
+    );
+    assert_external_session_error(
+        store
+            .fork_child_messages(&main, &child_source, &child_source, Some(&active_call_ids))
+            .await,
+        "child fork onto its source",
+    );
+    assert_eq!(
+        store.load_messages(&main, &child_source).await.expect("self-fork source unchanged"),
+        child_source_messages
+    );
+    store
+        .fork_messages(&main, &child_source, &child_source)
+        .await
+        .expect("same-agent exact fork is a no-op");
+    assert_eq!(
+        store.load_messages(&main, &child_source).await.expect("same-agent fork source"),
+        child_source_messages
+    );
+    store
+        .fork_child_messages(&main, &main_agent, &validated_target, None)
+        .await
+        .expect("fork valid complete history");
+    assert_eq!(
+        store.load_messages(&main, &validated_target).await.expect("validated full history"),
+        messages
+    );
 
     // Point-in-time fork, then strict divergence (`STR-ACC-03`, `STR-EXC-04`).
     store
@@ -731,6 +1083,112 @@ async fn jsonl_explicit_layout_contract_survives_reopen() {
     }
 }
 
+#[tokio::test]
+async fn jsonl_case_variant_forks_reject_absent_histories_without_creating_files() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let store = Arc::new(direct_jsonl_store(temp.path()).await);
+    let session = SessionId::new("case-variant-absent");
+    let source = AgentId::new("AbsentAgent");
+    let target = AgentId::new("aBSENTaGENT");
+    store.create_session(rich_meta(&session, 1)).await.expect("create session");
+
+    let agents_dir =
+        temp.path().join("sessions").join(session.0.as_str()).join("agents");
+    let source_path = agents_dir.join(format!("{}.jsonl", source.0));
+    let target_path = agents_dir.join(format!("{}.jsonl", target.0));
+    let lease = store.lease_session(&session).await.expect("lease session");
+
+    assert!(lease.fork_messages(&source, &target).await.is_err());
+    assert!(lease.fork_child_messages(&source, &target, None).await.is_err());
+    assert!(!source_path.exists(), "absent source history must stay absent");
+    assert!(!target_path.exists(), "absent target history must stay absent");
+    assert!(
+        std::fs::read_dir(&agents_dir).expect("agents directory").next().is_none(),
+        "case-variant both-absent forks must not create history, marker, or probe files"
+    );
+
+    lease.release().await.expect("release lease");
+}
+
+#[tokio::test]
+async fn jsonl_case_variant_forks_check_markers_and_respect_observed_path_identity() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let store = Arc::new(direct_jsonl_store(temp.path()).await);
+    let session = SessionId::new("case-variant-identity");
+    let source = AgentId::new("CaseAlias");
+    let target = AgentId::new("cASEaLIAS");
+    store.create_session(rich_meta(&session, 1)).await.expect("create session");
+
+    let agents_dir =
+        temp.path().join("sessions").join(session.0.as_str()).join("agents");
+    let source_path = agents_dir.join(format!("{}.jsonl", source.0));
+    let target_path = agents_dir.join(format!("{}.jsonl", target.0));
+    let pending_path = |path: &Path| {
+        let mut marker = path.as_os_str().to_os_string();
+        marker.push(".pending");
+        PathBuf::from(marker)
+    };
+    let lease = store.lease_session(&session).await.expect("lease session");
+    let source_history = vec![DialogMessage::user("source", 2)];
+    lease
+        .append_message(&source, source_history[0].clone())
+        .await
+        .expect("append source history");
+    let source_bytes = std::fs::read(&source_path).expect("read source bytes");
+
+    // The target spelling addresses the same entry on a case-insensitive directory and a
+    // different, absent entry on a case-sensitive directory.
+    let aliases_same_entry = target_path.exists();
+
+    let target_marker = pending_path(&target_path);
+    std::fs::write(&target_marker, b"").expect("create target pending marker");
+    assert!(lease.fork_messages(&source, &target).await.is_err());
+    assert!(lease.fork_child_messages(&source, &target, None).await.is_err());
+    assert_eq!(std::fs::read(&source_path).expect("source after target marker"), source_bytes);
+    assert!(target_marker.exists(), "forks must not clear a pending marker");
+    if !aliases_same_entry {
+        assert!(!target_path.exists(), "a pending target marker must not create its history");
+    }
+    std::fs::remove_file(&target_marker).expect("remove test target marker");
+
+    let source_marker = pending_path(&source_path);
+    std::fs::write(&source_marker, b"").expect("create source pending marker");
+    assert!(lease.fork_messages(&source, &target).await.is_err());
+    assert!(lease.fork_child_messages(&source, &target, None).await.is_err());
+    assert_eq!(std::fs::read(&source_path).expect("source after source marker"), source_bytes);
+    assert!(source_marker.exists(), "forks must not clear a pending marker");
+    std::fs::remove_file(&source_marker).expect("remove test source marker");
+
+    if aliases_same_entry {
+        assert!(lease.fork_messages(&source, &target).await.is_ok());
+        assert_eq!(std::fs::read(&source_path).expect("source after alias no-op"), source_bytes);
+        assert!(lease.fork_child_messages(&source, &target, None).await.is_err());
+        assert_eq!(
+            std::fs::read(&source_path).expect("source after rejected child alias"),
+            source_bytes
+        );
+    } else {
+        assert!(lease.fork_messages(&source, &target).await.is_ok());
+        assert_eq!(std::fs::read(&source_path).expect("source after fork"), source_bytes);
+        assert!(target_path.exists(), "a distinct case-variant target must be created");
+        assert_eq!(
+            lease.load_messages(&target).await.expect("load ordinary fork"),
+            source_history
+        );
+        lease
+            .fork_child_messages(&source, &target, None)
+            .await
+            .expect("distinct case-variant histories remain forkable");
+        assert_eq!(std::fs::read(&source_path).expect("source after child fork"), source_bytes);
+        assert_eq!(
+            lease.load_messages(&target).await.expect("load child fork"),
+            source_history
+        );
+    }
+
+    lease.release().await.expect("release lease");
+}
+
 /// Opaque native assistant state and tool-result errors remain exact through JSONL append/load,
 /// fork, and close/reopen (`STR-API-03`).
 #[tokio::test]
@@ -888,6 +1346,350 @@ async fn jsonl_home_default_layout_round_trips() {
             history
         );
     }
+}
+
+#[tokio::test]
+async fn memory_turn_journal_survives_message_retention_and_is_deleted_with_session() {
+    let mut config = memory_config();
+    config.max_messages_per_context = Some(1);
+    let harness = setup(config).await;
+    let session = SessionId::new("memory-turn-journal");
+    let expected = exercise_turn_journal(&*harness.store, &session).await;
+
+    let lease = harness.store.lease_session(&session).await.expect("reacquire metrics lease");
+    assert_eq!(
+        lease.summarize_turn_metrics().await.expect("reloaded summary"),
+        Some(expected)
+    );
+    lease.release().await.expect("release metrics lease");
+    harness.store.delete_session(&session).await.expect("delete metrics session");
+    harness
+        .store
+        .create_session(rich_meta(&session, 200))
+        .await
+        .expect("recreate metrics session");
+    let lease = harness.store.lease_session(&session).await.expect("lease recreated session");
+    assert_eq!(
+        lease.summarize_turn_metrics().await.expect("empty recreated summary"),
+        Some(TurnMetricsSummary {
+            subagent_totals: Some(TurnMetricsTotals::default()),
+            ..TurnMetricsSummary::default()
+        })
+    );
+    lease.release().await.expect("release recreated lease");
+}
+
+#[tokio::test]
+async fn jsonl_turn_journal_round_trips_and_is_deleted_with_session() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let mut config = jsonl_config(temp.path());
+    config.max_messages_per_context = Some(1);
+    config.fsync_on_append = true;
+    let harness = setup(config.clone()).await;
+    let session = SessionId::new("jsonl-turn-journal");
+    let expected = exercise_turn_journal(&*harness.store, &session).await;
+    let child = ChildConversation {
+        child_agent_id: AgentId::new("metrics-child"),
+        parent_agent_id: AgentId::new("metrics-root"),
+        role: Some("worker".to_string()),
+        context_mode: ContextMode::SharedWorkspace,
+    };
+    let lease = harness.store.lease_session(&session).await.expect("metrics child lease");
+    assert!(lease.register_child_conversation(&child).await.expect("register child"));
+    lease.release().await.expect("release metrics child lease");
+    let journal_path = temp
+        .path()
+        .join("sessions")
+        .join(&session.0)
+        .join("turns.jsonl");
+    let journal = std::fs::read_to_string(&journal_path).expect("read durable turn journal");
+    assert_eq!(journal.lines().count(), 4);
+    let mut record_ids: Vec<String> = journal
+        .lines()
+        .map(|line| {
+            serde_json::from_str::<TurnMetricsRecord>(line)
+                .expect("parse durable journal record")
+                .record_id
+        })
+        .collect();
+    record_ids.sort();
+    assert_eq!(
+        record_ids,
+        vec![
+            "child-record".to_string(),
+            "root-record".to_string(),
+            "sibling-a".to_string(),
+            "sibling-b".to_string(),
+        ],
+        "the duplicate execution is not appended"
+    );
+    assert!(!journal_path.with_file_name(".turns.jsonl.pending").exists());
+    drop(harness);
+
+    let reopened = setup(config).await;
+    let lease = reopened.store.lease_session(&session).await.expect("reopen metrics lease");
+    assert_eq!(
+        lease.summarize_turn_metrics().await.expect("reopened summary"),
+        Some(expected)
+    );
+    assert_eq!(
+        lease
+            .load_messages(&AgentId::new("metrics-root"))
+            .await
+            .expect("reopened retained history"),
+        vec![DialogMessage::user("new", 2)]
+    );
+    assert_eq!(
+        lease
+            .load_child_conversation(&child.child_agent_id)
+            .await
+            .expect("reopened child registration"),
+        Some(child)
+    );
+    lease.release().await.expect("release reopened lease");
+    let unterminated = journal.strip_suffix('\n').expect("journal terminator").to_string();
+    std::fs::write(&journal_path, unterminated.as_bytes())
+        .expect("remove final record terminator");
+    let lease = reopened.store.lease_session(&session).await.expect("lease unterminated journal");
+    assert!(
+        lease.summarize_turn_metrics().await.is_err(),
+        "a parseable record without its JSONL boundary is rejected"
+    );
+    assert!(
+        lease
+            .record_turn_metrics(&turn_metrics_record(
+                "rejected-after-unterminated",
+                None,
+                &AgentId::new("metrics-root"),
+            ))
+            .await
+            .is_err(),
+        "append does not repair an unterminated tail"
+    );
+    lease.release().await.expect("release unterminated journal lease");
+    assert_eq!(
+        std::fs::read(&journal_path).expect("reread unterminated journal"),
+        unterminated.as_bytes(),
+        "the unterminated tail remains byte-identical"
+    );
+    std::fs::write(&journal_path, journal.as_bytes()).expect("restore terminated journal");
+    let mut corrupt = journal.as_bytes().to_vec();
+    corrupt.extend_from_slice(b"{\"record_id\":");
+    std::fs::write(&journal_path, &corrupt).expect("write invalid trailing record");
+    let lease = reopened.store.lease_session(&session).await.expect("lease corrupt journal");
+    assert!(
+        lease.summarize_turn_metrics().await.is_err(),
+        "an invalid trailing record is never silently counted"
+    );
+    assert!(
+        lease
+            .record_turn_metrics(&turn_metrics_record(
+                "rejected-after-corruption",
+                None,
+                &AgentId::new("metrics-root"),
+            ))
+            .await
+            .is_err(),
+        "an append never hides an invalid trailing record"
+    );
+    lease.release().await.expect("release corrupt journal lease");
+    assert_eq!(
+        std::fs::read(&journal_path).expect("reread corrupt journal"),
+        corrupt,
+        "invalid journal operations do not repair or truncate bytes"
+    );
+    std::fs::write(&journal_path, journal.as_bytes()).expect("restore valid journal bytes");
+    reopened.store.delete_session(&session).await.expect("delete metrics session");
+    assert!(!journal_path.exists(), "session deletion removes its turn journal");
+    reopened
+        .store
+        .create_session(rich_meta(&session, 200))
+        .await
+        .expect("recreate metrics session");
+    let lease = reopened.store.lease_session(&session).await.expect("lease recreated session");
+    assert_eq!(
+        lease.summarize_turn_metrics().await.expect("empty recreated summary"),
+        Some(TurnMetricsSummary {
+            subagent_totals: Some(TurnMetricsTotals::default()),
+            ..TurnMetricsSummary::default()
+        })
+    );
+    lease.release().await.expect("release recreated lease");
+}
+
+#[tokio::test]
+async fn memory_child_conversation_registry_is_session_scoped_and_deleted() {
+    let harness = setup(memory_config()).await;
+    let session = SessionId::new("memory-child-registry");
+    let other_session = SessionId::new("memory-child-registry-other");
+    let (conversation, other_conversation) =
+        exercise_child_registry(&*harness.store, &session, &other_session).await;
+
+    harness.store.delete_session(&session).await.expect("delete child registry session");
+    harness
+        .store
+        .create_session(rich_meta(&session, 300))
+        .await
+        .expect("recreate child registry session");
+    let lease = harness.store.lease_session(&session).await.expect("lease recreated session");
+    assert_eq!(
+        lease
+            .load_child_conversation(&conversation.child_agent_id)
+            .await
+            .expect("load after registry deletion"),
+        None
+    );
+    lease.release().await.expect("release recreated registry lease");
+
+    let lease = harness.store.lease_session(&other_session).await.expect("lease other session");
+    assert_eq!(
+        lease
+            .load_child_conversation(&other_conversation.child_agent_id)
+            .await
+            .expect("load untouched other session registration"),
+        Some(other_conversation)
+    );
+    lease.release().await.expect("release other registry lease");
+}
+
+#[tokio::test]
+async fn jsonl_child_conversation_registry_is_durable_and_fail_closed() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let mut config = jsonl_config(temp.path());
+    config.fsync_on_append = true;
+    let harness = setup(config.clone()).await;
+    let session = SessionId::new("jsonl-child-registry");
+    let other_session = SessionId::new("jsonl-child-registry-other");
+    let (conversation, other_conversation) =
+        exercise_child_registry(&*harness.store, &session, &other_session).await;
+    let conflicting = ChildConversation {
+        role: Some("different-role".to_string()),
+        ..conversation.clone()
+    };
+
+    let registry_path = temp
+        .path()
+        .join("sessions")
+        .join(&session.0)
+        .join("children.jsonl");
+    let original = std::fs::read(&registry_path).expect("read durable child registry");
+    assert!(original.ends_with(b"\n"), "registry records are newline terminated");
+    assert_eq!(std::str::from_utf8(&original).unwrap().lines().count(), 1);
+
+    let reopened = setup(config).await;
+    let lease = reopened
+        .store
+        .lease_session(&session)
+        .await
+        .expect("lease reopened registry session");
+    assert_eq!(
+        lease
+            .load_child_conversation(&conversation.child_agent_id)
+            .await
+            .expect("load reopened child registration"),
+        Some(conversation)
+    );
+    lease.release().await.expect("release reopened registry lease");
+
+    let lease = reopened
+        .store
+        .lease_session(&other_session)
+        .await
+        .expect("lease other registry session");
+    assert_eq!(
+        lease
+            .load_child_conversation(&other_conversation.child_agent_id)
+            .await
+            .expect("load other session child after reopen"),
+        Some(other_conversation)
+    );
+    lease.release().await.expect("release other registry lease");
+
+    let unterminated = original[..original.len() - 1].to_vec();
+    std::fs::write(&registry_path, &unterminated).expect("remove registry record terminator");
+    let lease = reopened
+        .store
+        .lease_session(&session)
+        .await
+        .expect("lease unterminated registry");
+    assert!(
+        lease
+            .load_child_conversation(&AgentId::new("child-agent"))
+            .await
+            .is_err(),
+        "an incomplete child record is rejected"
+    );
+    assert!(
+        lease.register_child_conversation(&conflicting).await.is_err(),
+        "registration never repairs an incomplete child record"
+    );
+    lease.release().await.expect("release unterminated registry lease");
+    assert_eq!(
+        std::fs::read(&registry_path).expect("reread unterminated registry"),
+        unterminated,
+        "invalid registry operations preserve existing bytes"
+    );
+
+    let mut conflicting_records = original.clone();
+    conflicting_records.extend_from_slice(
+        &serde_json::to_vec(&conflicting).expect("encode conflicting registry record"),
+    );
+    conflicting_records.push(b'\n');
+    for (invalid_records, context) in [
+        (b"{invalid}\n".to_vec(), "invalid JSON record"),
+        (conflicting_records, "conflicting persisted child identity"),
+    ] {
+        std::fs::write(&registry_path, &invalid_records).expect("write invalid registry records");
+        let lease = reopened
+            .store
+            .lease_session(&session)
+            .await
+            .expect("lease invalid child registry");
+        assert!(
+            lease
+                .load_child_conversation(&AgentId::new("child-agent"))
+                .await
+                .is_err(),
+            "{context} is rejected"
+        );
+        assert!(
+            lease.register_child_conversation(&conflicting).await.is_err(),
+            "{context} is not overwritten by registration"
+        );
+        lease.release().await.expect("release invalid child registry lease");
+        assert_eq!(
+            std::fs::read(&registry_path).expect("reread invalid registry"),
+            invalid_records,
+            "{context} remains byte-intact"
+        );
+    }
+
+    std::fs::write(&registry_path, &original).expect("restore valid child registry");
+    reopened
+        .store
+        .delete_session(&session)
+        .await
+        .expect("delete child registry session");
+    assert!(!registry_path.exists(), "session deletion removes child registrations");
+    reopened
+        .store
+        .create_session(rich_meta(&session, 300))
+        .await
+        .expect("recreate deleted registry session");
+    assert!(!registry_path.exists(), "recreated session has no registry file");
+    let lease = reopened
+        .store
+        .lease_session(&session)
+        .await
+        .expect("lease recreated registry session");
+    assert_eq!(
+        lease
+            .load_child_conversation(&AgentId::new("child-agent"))
+            .await
+            .expect("load child registry after deletion"),
+        None
+    );
+    lease.release().await.expect("release recreated registry lease");
 }
 
 #[tokio::test]

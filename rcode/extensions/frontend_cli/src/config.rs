@@ -6,6 +6,9 @@
 use rcode_core::{
     ConfigResolutionContext, ConfigValueError, PathExpansion, PathResolver,
 };
+use rcode_protocol::{
+    status_template_from_raw, DEFAULT_BOTTOM_STATUS_TEMPLATE, DEFAULT_TOP_STATUS_TEMPLATE,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fmt;
@@ -86,10 +89,30 @@ pub(crate) fn read_section(
     section: Option<&Value>,
     context: &ConfigResolutionContext,
 ) -> Result<CliConfig, ConfigReadError> {
+    let status_templates = section
+        .map(|section| {
+            let object = section.as_object();
+            let top_status_bar = status_template_from_raw(
+                object.and_then(|object| object.get("top_status_bar")),
+                DEFAULT_TOP_STATUS_TEMPLATE,
+            )
+            .map_err(|_| ConfigReadError::Section)?;
+            let status_bar = status_template_from_raw(
+                object.and_then(|object| object.get("status_bar")),
+                DEFAULT_BOTTOM_STATUS_TEMPLATE,
+            )
+            .map_err(|_| ConfigReadError::Section)?;
+            Ok::<_, ConfigReadError>((top_status_bar, status_bar))
+        })
+        .transpose()?;
     let mut config = match section {
         Some(section) => CliConfig::deserialize(section.clone()).map_err(|_| ConfigReadError::Section)?,
         None => CliConfig::default(),
     };
+    if let Some((top_status_bar, status_bar)) = status_templates {
+        config.top_status_bar = top_status_bar;
+        config.status_bar = status_bar;
+    }
     if let Some(section) = section {
         config.history_file = resolve_history_file(section, context).map_err(ConfigReadError::Value)?;
     }
@@ -189,6 +212,8 @@ pub struct CliConfig {
     pub show_tool_output: bool,
     /// Expands retained provider thinking in TUI mode (`CLI-API-07`).
     pub show_thinking: bool,
+    /// Top status-bar templates resolved by the TUI (`CLI-API-07`).
+    pub top_status_bar: Vec<String>,
     /// Status-bar templates resolved by the TUI (`CLI-API-07`).
     pub status_bar: Vec<String>,
     /// Named or hexadecimal divider color (`CLI-API-07`).
@@ -209,12 +234,14 @@ impl Default for CliConfig {
             show_subagent_tree: true,
             show_tool_output: true,
             show_thinking: false,
-            status_bar: vec![
-                "{turn_status}".to_string(),
-                "{background_busy}".to_string(),
-                "{model}".to_string(),
-                "config v{config_version}".to_string(),
-            ],
+            top_status_bar: DEFAULT_TOP_STATUS_TEMPLATE
+                .iter()
+                .map(|template| (*template).to_string())
+                .collect(),
+            status_bar: DEFAULT_BOTTOM_STATUS_TEMPLATE
+                .iter()
+                .map(|template| (*template).to_string())
+                .collect(),
             divider_color: "dark_gray".to_string(),
             #[cfg(feature = "tui")]
             keybindings: TuiKeybindings::default(),
@@ -355,6 +382,51 @@ mod tests {
         .expect("explicit false deserializes");
         assert!(!disabled.enable_syntax_highlighting);
     }
+    #[test]
+    fn status_templates_use_shared_defaults_and_allow_empty_overrides() {
+        let defaults =
+            read_section(None, &context(Some("/home/user"))).expect("defaults resolve");
+        assert_eq!(
+            defaults.top_status_bar,
+            DEFAULT_TOP_STATUS_TEMPLATE
+                .iter()
+                .map(|template| (*template).to_string())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            defaults.status_bar,
+            DEFAULT_BOTTOM_STATUS_TEMPLATE
+                .iter()
+                .map(|template| (*template).to_string())
+                .collect::<Vec<_>>()
+        );
+
+        let configured = read(
+            json!({ "top_status_bar": [], "status_bar": ["custom"] }),
+            Some("/home/user"),
+        )
+        .expect("empty top template is valid");
+        assert!(configured.top_status_bar.is_empty());
+        assert_eq!(configured.status_bar, vec!["custom"]);
+    }
+
+    #[test]
+    fn malformed_status_templates_are_rejected_value_free() {
+        for field in ["top_status_bar", "status_bar"] {
+            for value in [json!(null), json!(["safe", 7]), json!(false)] {
+                let mut raw = serde_json::Map::new();
+                raw.insert(field.to_string(), value);
+                let error = read(Value::Object(raw), Some("/home/user"))
+                    .expect_err("invalid status template rejects");
+                assert!(matches!(error, ConfigReadError::Section));
+                assert_eq!(
+                    error.to_string(),
+                    "invalid 'frontend_cli' configuration section"
+                );
+            }
+        }
+    }
+
 
 
     #[test]

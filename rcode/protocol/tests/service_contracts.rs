@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use futures_core::Stream;
 use rcode_core::{CoreError, CoreResult, EventBus, Scope, ScopeFilter, ScopeId};
 use rcode_protocol::*;
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
@@ -73,6 +73,7 @@ fn spec(task: &str) -> SubagentSpec {
     SubagentSpec {
         name: None,
         task: task.to_string(),
+        resume_agent_id: None,
         context_mode: ContextMode::Isolated,
         role: None,
         system_prompt_override: None,
@@ -210,6 +211,7 @@ impl LlmProvider for StubProvider {
             usage: TokenUsage {
                 input_tokens: 4,
                 output_tokens: 2,
+                measured: TokenMeasurements::default(),
             },
             extra: Map::new(),
         })
@@ -265,6 +267,7 @@ fn llm_provider_complete_returns_an_assembled_response() {
         TokenUsage {
             input_tokens: 4,
             output_tokens: 2,
+            measured: TokenMeasurements::default(),
         }
     );
 }
@@ -507,6 +510,33 @@ fn session_store_leases_and_forks_point_in_time_snapshots() {
 }
 
 #[test]
+fn session_lease_child_conversation_methods_default_to_unsupported() {
+    let store: Arc<dyn SessionStore> = Arc::new(MemoryStore::default());
+    let session_id = SessionId::new("session-1");
+    poll_ready(store.create_session(meta(&session_id))).expect("create session");
+    let lease = poll_ready(store.lease_session(&session_id)).expect("lease session");
+    let child = ChildConversation {
+        child_agent_id: AgentId::new("agent-child"),
+        parent_agent_id: AgentId::new("agent-parent"),
+        role: Some("writer".to_string()),
+        context_mode: ContextMode::ForkedSnapshot,
+    };
+
+    assert!(
+        !poll_ready(lease.register_child_conversation(&child))
+            .expect("default child registration result"),
+        "the default method reports unsupported registration"
+    );
+    assert_eq!(
+        poll_ready(lease.load_child_conversation(&child.child_agent_id))
+            .expect("default child registration lookup"),
+        None,
+        "the default method reports no supported or registered child"
+    );
+    poll_ready(lease.release()).expect("release lease");
+}
+
+#[test]
 fn session_store_metadata_update_is_unsupported_by_default() {
     let store: Arc<dyn SessionStore> = Arc::new(MemoryStore::default());
     let session_id = SessionId::new("session-1");
@@ -647,6 +677,38 @@ fn session_controller_attaches_stored_sessions_without_creating() {
         0,
         "attach must not create a new session"
     );
+}
+
+
+#[test]
+fn session_controller_stored_listing_and_live_status_are_unsupported_by_default() {
+    let controller: Arc<dyn SessionController> = Arc::new(RecordingController::default());
+    assert!(
+        poll_ready(controller.list_active_sessions())
+            .expect("empty active-session listing")
+            .is_empty(),
+        "an empty active listing does not mean stored-session discovery is supported"
+    );
+
+    let stored_error = poll_ready(controller.list_stored_sessions())
+        .expect_err("default stored-session listing is unsupported");
+    assert!(matches!(
+        stored_error,
+        CoreError::External { extension, message }
+            if extension == "session_controller"
+                && message == "list_stored_sessions is unsupported"
+    ));
+
+    let session_id = SessionId::new("session-not-live");
+    let status_error =
+        poll_ready(controller.read_live_session_status(&session_id, false))
+            .expect_err("default live-session status is unsupported, not not-live");
+    assert!(matches!(
+        status_error,
+        CoreError::External { extension, message }
+            if extension == "session_controller"
+                && message == "read_live_session_status is unsupported"
+    ));
 }
 
 #[test]
@@ -1002,4 +1064,70 @@ fn status_bar_registry_provider_can_register_another_item_during_lookup() {
         subsequent_items.get("added").map(String::as_str),
         Some("visible")
     );
+}
+
+#[test]
+fn turn_metrics_service_methods_default_to_unsupported() {
+    let session_id = SessionId::new("session-metrics");
+    let store: Arc<dyn SessionStore> = Arc::new(MemoryStore::default());
+    poll_ready(store.create_session(meta(&session_id))).expect("create session");
+    let lease = poll_ready(store.lease_session(&session_id)).expect("lease session");
+    let record = TurnMetricsRecord {
+        record_id: "record-1".to_string(),
+        parent_record_id: None,
+        agent_id: AgentId::new("agent-root"),
+        turn_id: TurnId::new("turn-1"),
+        status: TurnCompletionStatus::Completed,
+        completed_at_ms: 10,
+        duration_ms: 1,
+        totals: TurnMetricsTotals::default(),
+    };
+
+    assert!(
+        !poll_ready(lease.record_turn_metrics(&record))
+            .expect("unsupported record returns false")
+    );
+    assert_eq!(
+        poll_ready(lease.summarize_turn_metrics())
+            .expect("unsupported lease summary returns none"),
+        None
+    );
+
+    let controller: Arc<dyn SessionController> = Arc::new(RecordingController::default());
+    assert_eq!(
+        poll_ready(controller.load_turn_metrics_summary(&session_id))
+            .expect("unsupported controller summary returns none"),
+        None
+    );
+}
+
+#[test]
+fn status_templates_use_defaults_only_for_missing_fields() {
+    let defaults = &["{session}", "config v{config_version}"];
+    assert_eq!(DEFAULT_TOP_STATUS_TEMPLATE, &["{session}"][..]);
+    assert_eq!(
+        DEFAULT_BOTTOM_STATUS_TEMPLATE,
+        &["{turn_status}", "{background_busy}", "{model}", "config v{config_version}"][..]
+    );
+    assert_eq!(
+        status_template_from_raw(None, defaults).expect("missing template uses defaults"),
+        vec!["{session}".to_string(), "config v{config_version}".to_string()]
+    );
+    assert_eq!(
+        status_template_from_raw(Some(&json!([])), defaults)
+            .expect("an explicit empty template remains empty"),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        status_template_from_raw(Some(&json!(["", "{model}"])), defaults)
+            .expect("string arrays are accepted"),
+        vec!["".to_string(), "{model}".to_string()]
+    );
+
+    for raw in [json!("private value"), json!(["valid", 42]), json!(null)] {
+        let error = status_template_from_raw(Some(&raw), defaults)
+            .expect_err("invalid template shapes return the stable error");
+        assert_eq!(error, StatusTemplateError::ExpectedStringArray);
+        assert_eq!(format!("{error:?}"), "ExpectedStringArray");
+    }
 }

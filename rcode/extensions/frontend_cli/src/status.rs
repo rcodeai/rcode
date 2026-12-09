@@ -1,44 +1,84 @@
 //! TUI-only projections of shared status-provider values (`CLI-API-07`).
 
 use crate::state::CliState;
+use rcode_protocol::{project_status_value, StatusDisplayInput, TurnMetricsSummary};
 use std::collections::BTreeMap;
 
-/// Keeps the shared registry untouched while presenting focused, ID-free TUI labels.
-pub(crate) fn project_tui_status(items: &mut BTreeMap<String, String>, state: &CliState) {
-    if let Some(label) = items.get_mut("session") {
-        match state.focused.as_ref() {
-            Some(focused) if !label.is_empty() => {
-                let title = state.sessions.iter()
-                    .find(|meta| &meta.session_id == focused)
-                    .and_then(|meta| meta.title.as_deref())
-                    .filter(|title| {
-                        !title.trim().is_empty() && !state.sessions.iter().any(|meta| {
-                            !meta.session_id.0.is_empty() && title.contains(meta.session_id.0.as_str())
-                        })
-                    })
-                    .unwrap_or("session");
-                if label.as_str() != title {
-                    label.clear();
-                    label.push_str(title);
-                }
-            }
-            _ => label.clear(),
-        }
-    }
-    if let Some(status) = items.get_mut("turn_status") {
-        if state.focused.is_none() || status.is_empty() {
-            status.clear();
-        } else if status.as_str() != "turn running" {
-            status.clear();
-            status.push_str("turn running");
-        }
+pub(crate) const LIVE_SESSION_COUNT_STATUS_KEYS: &[&str] = &["live_session_count"];
+
+/// Keeps the shared registry untouched while projecting focused, ID-free TUI values.
+pub(crate) fn project_tui_status(
+    items: &mut BTreeMap<String, String>,
+    state: &CliState,
+    summary: Option<&TurnMetricsSummary>,
+    live_session_count: Option<usize>,
+) {
+    let focused_meta = state.focused.as_ref().and_then(|focused| {
+        state.sessions.iter().find(|meta| &meta.session_id == focused)
+    });
+    let input = StatusDisplayInput {
+        session_id: state.focused.as_ref(),
+        title: focused_meta.and_then(|meta| meta.title.as_deref()),
+        created_at_ms: focused_meta.map(|meta| meta.created_at_ms),
+        busy: state
+            .focused
+            .as_ref()
+            .map(|focused| state.busy.contains(focused)),
+        turn_active: state
+            .focused
+            .as_ref()
+            .map(|focused| state.active_turns.contains_key(focused)),
+        primary_model: None,
+        config_version: None,
+        background_busy_count: None,
+        summary,
+        live_session_count,
+    };
+
+    for key in [
+        "session",
+        "turn_status",
+        "session_state",
+        "session_created_at_ms",
+        "live_session_count",
+        "last_root_turn_status",
+        "last_root_turn_completed_at_ms",
+        "last_root_turn_duration_ms",
+        "recorded_root_turns",
+        "recorded_subagent_turns",
+        "provider_completed_responses",
+        "tool_successes",
+        "tool_failures",
+        "input_tokens",
+        "output_tokens",
+        "cache_read_input_tokens",
+        "cache_write_input_tokens",
+        "subagent_provider_completed_responses",
+        "subagent_tool_successes",
+        "subagent_tool_failures",
+        "subagent_input_tokens",
+        "subagent_output_tokens",
+        "subagent_cache_read_input_tokens",
+        "subagent_cache_write_input_tokens",
+    ] {
+        let value = project_status_value(
+            &input,
+            key,
+            state.sessions.iter().map(|meta| &meta.session_id),
+        )
+        .map_or_else(String::new, |value| value.into_owned());
+        items.insert(key.to_string(), value);
     }
 }
+
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rcode_protocol::{SessionId, SessionMeta};
+    use rcode_protocol::{
+        AgentId, SessionId, SessionMeta, TurnCompletionStatus, TurnId, TurnMetricCount,
+        TurnMetricsRecord, TurnMetricsTotals,
+    };
 
     fn meta(id: &str, title: Option<&str>) -> SessionMeta {
         SessionMeta {
@@ -57,32 +97,162 @@ mod tests {
         let mut state = CliState::default();
         state.sessions = vec![meta(&id.0, None)];
         state.focused = Some(id.clone());
+        state.busy.insert(id.clone());
         let shared = BTreeMap::from([
             ("session".to_string(), id.0.clone()),
             ("turn_status".to_string(), format!("turn running in {}", id.0)),
             ("background_busy".to_string(), "2 background session(s) busy".to_string()),
         ]);
         let mut display = shared.clone();
-        project_tui_status(&mut display, &state);
+        project_tui_status(&mut display, &state, None, None);
         assert_eq!(display["session"], "session");
         assert_eq!(display["turn_status"], "turn running");
+        assert_eq!(display["session_state"], "busy");
         assert_eq!(display["background_busy"], "2 background session(s) busy");
         assert_eq!(shared["session"], id.0);
 
         state.sessions[0].title = Some("friendly title".to_string());
         display = shared.clone();
-        project_tui_status(&mut display, &state);
+        project_tui_status(&mut display, &state, None, None);
         assert_eq!(display["session"], "friendly title");
         state.sessions[0].title = Some(format!("title with {}", id.0));
         display = shared.clone();
-        project_tui_status(&mut display, &state);
+        project_tui_status(&mut display, &state, None, None);
         assert_eq!(display["session"], "session");
 
         state.focused = None;
         display = shared;
-        project_tui_status(&mut display, &state);
+        project_tui_status(&mut display, &state, None, None);
         assert_eq!(display["session"], "");
         assert_eq!(display["turn_status"], "");
+        assert_eq!(display["session_state"], "unknown");
         assert_eq!(display["background_busy"], "2 background session(s) busy");
+    }
+
+    #[test]
+    fn metric_placeholders_preserve_coverage_and_lower_bounds() {
+        let id = SessionId::new("session-metrics");
+        let mut state = CliState::default();
+        let mut focused_meta = meta(&id.0, Some("safe title"));
+        focused_meta.created_at_ms = 1234;
+        state.sessions = vec![focused_meta];
+        state.focused = Some(id.clone());
+        state.active_turns.insert(id.clone(), TurnId::new("turn-active"));
+
+        let mut totals = TurnMetricsTotals {
+            completed_responses: 4,
+            tool_successes: 5,
+            tool_failures: 6,
+            input_tokens: TurnMetricCount {
+                known_sum: 10,
+                reported_responses: 4,
+                overflowed: false,
+            },
+            output_tokens: TurnMetricCount {
+                known_sum: 20,
+                reported_responses: 3,
+                overflowed: false,
+            },
+            cache_read_input_tokens: TurnMetricCount {
+                known_sum: 0,
+                reported_responses: 4,
+                overflowed: false,
+            },
+            cache_write_input_tokens: TurnMetricCount {
+                known_sum: 8,
+                reported_responses: 0,
+                overflowed: false,
+            },
+        };
+        let child_totals = TurnMetricsTotals {
+            completed_responses: 2,
+            tool_successes: u64::MAX,
+            tool_failures: 1,
+            input_tokens: TurnMetricCount {
+                known_sum: 3,
+                reported_responses: 2,
+                overflowed: false,
+            },
+            output_tokens: TurnMetricCount {
+                known_sum: 4,
+                reported_responses: 1,
+                overflowed: false,
+            },
+            cache_read_input_tokens: TurnMetricCount {
+                known_sum: 0,
+                reported_responses: 2,
+                overflowed: false,
+            },
+            cache_write_input_tokens: TurnMetricCount {
+                known_sum: 9,
+                reported_responses: 2,
+                overflowed: true,
+            },
+        };
+        let mut summary = TurnMetricsSummary {
+            root_turns: 2,
+            subagent_turns: 3,
+            totals,
+            subagent_totals: Some(child_totals),
+            last_root_turn: Some(TurnMetricsRecord {
+                record_id: "root-record".to_string(),
+                parent_record_id: None,
+                agent_id: AgentId::new("root"),
+                turn_id: TurnId::new("turn-root"),
+                status: TurnCompletionStatus::MaxIterationsReached,
+                completed_at_ms: 9876,
+                duration_ms: 42,
+                totals: TurnMetricsTotals::default(),
+            }),
+        };
+        let mut items = BTreeMap::new();
+        project_tui_status(&mut items, &state, Some(&summary), Some(7));
+
+        assert_eq!(items["session"], "safe title");
+        assert_eq!(items["session_state"], "busy");
+        assert_eq!(items["session_created_at_ms"], "1234");
+        assert_eq!(items["live_session_count"], "7");
+        assert_eq!(items["last_root_turn_status"], "max_iterations_reached");
+        assert_eq!(items["last_root_turn_completed_at_ms"], "9876");
+        assert_eq!(items["last_root_turn_duration_ms"], "42");
+        assert_eq!(items["recorded_root_turns"], "2");
+        assert_eq!(items["recorded_subagent_turns"], "3");
+        assert_eq!(items["provider_completed_responses"], "4");
+        assert_eq!(items["tool_successes"], "5");
+        assert_eq!(items["tool_failures"], "6");
+        assert_eq!(items["input_tokens"], "10");
+        assert_eq!(items["output_tokens"], "≥20");
+        assert_eq!(items["cache_read_input_tokens"], "0");
+        assert_eq!(items["cache_write_input_tokens"], "");
+        assert_eq!(items["subagent_provider_completed_responses"], "2");
+        assert_eq!(
+            items["subagent_tool_successes"],
+            format!("≥{}", u64::MAX)
+        );
+        assert_eq!(items["subagent_tool_failures"], "1");
+        assert_eq!(items["subagent_input_tokens"], "3");
+        assert_eq!(items["subagent_output_tokens"], "≥4");
+        assert_eq!(items["subagent_cache_read_input_tokens"], "0");
+        assert_eq!(items["subagent_cache_write_input_tokens"], "≥9");
+
+        totals.completed_responses = u64::MAX;
+        summary.root_turns = u64::MAX;
+        summary.totals = totals;
+        summary.subagent_totals = None;
+        summary.last_root_turn = None;
+        project_tui_status(&mut items, &state, Some(&summary), None);
+        assert_eq!(items["recorded_root_turns"], format!("≥{}", u64::MAX));
+        assert_eq!(items["input_tokens"], format!("≥{}", 10));
+        assert_eq!(items["live_session_count"], "");
+        assert_eq!(items["last_root_turn_status"], "");
+        assert_eq!(items["last_root_turn_completed_at_ms"], "");
+        assert_eq!(items["last_root_turn_duration_ms"], "");
+        assert_eq!(items["subagent_provider_completed_responses"], "");
+        assert_eq!(items["subagent_input_tokens"], "");
+
+        project_tui_status(&mut items, &state, None, None);
+        assert_eq!(items["recorded_root_turns"], "");
+        assert_eq!(items["provider_completed_responses"], "");
+        assert_eq!(items["input_tokens"], "");
     }
 }

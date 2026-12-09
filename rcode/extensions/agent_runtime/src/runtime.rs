@@ -18,10 +18,11 @@ use rcode_protocol::{keys, session_metadata_keys};
 use rcode_protocol::topics;
 use rcode_protocol::{
     AgentContextState, AgentId, AgentMailbox, AgentMailboxMessage, ArtifactStore, ContextMode,
-    DialogMessage, ModelSpec, SessionClosedEvent, SessionController, SessionCreatedEvent,
+    DialogMessage, LiveSessionStatus, ModelSpec, SessionClosedEvent, SessionController,
+    SessionCreatedEvent,
     SessionId, SessionMeta, SessionMetadataUpdatedEvent, SessionModelConfig, SessionStore,
-    StatusBarItemProvider, StatusBarRegistry, SubagentSpawner, TokenUsage, TurnCompletedEvent,
-    TurnCompletionStatus, TurnId, TurnSubmittedEvent,
+    StatusBarItemProvider, StatusBarRegistry, StatusBarUpdatedEvent, SubagentSpawner, TokenUsage,
+    TurnCompletedEvent, TurnCompletionStatus, TurnId, TurnMetricsSummary, TurnSubmittedEvent,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::{poll_fn, Future};
@@ -228,11 +229,36 @@ impl Drop for AdmissionGuard {
     }
 }
 
-/// One worker's queued/running turn state, used to prove a completed producer drain.
+/// Per-worker turn activity and final idle-publication fence for producer quiescence.
 #[derive(Default)]
 pub(crate) struct WorkerActivity {
     pub(crate) queued: usize,
     pub(crate) running: bool,
+    /// Display is idle while the final scoped status invalidation is still pending.
+    pub(crate) idle_publication_pending: bool,
+}
+impl WorkerActivity {
+    fn is_busy(&self) -> bool {
+        self.queued > 0 || self.running
+    }
+
+    fn finish_running_job(&mut self) -> bool {
+        let was_busy = self.is_busy();
+        self.running = false;
+        let became_idle = was_busy && !self.is_busy();
+        if became_idle {
+            self.idle_publication_pending = true;
+        }
+        became_idle
+    }
+
+    fn finish_idle_publication(&mut self) {
+        self.idle_publication_pending = false;
+    }
+
+    fn is_drained(&self) -> bool {
+        self.queued == 0 && !self.running && !self.idle_publication_pending
+    }
 }
 
 /// The two reliable receivers this extension consumes, owned by whichever task drains them.
@@ -324,6 +350,8 @@ pub(crate) struct SessionHandle {
     /// One shared per-session subagent permit pool; active permits survive limit changes.
     pub(crate) quota: Arc<SessionQuota>,
     pub(crate) queue: mpsc::UnboundedSender<Arc<TurnSubmittedEvent>>,
+    /// Child IDs currently executing, shared by every turn in this session.
+    pub(crate) active_children: Mutex<HashSet<AgentId>>,
     pub(crate) worker: Mutex<Option<JoinHandle<()>>>,
     /// Queued/running producer state for the graceful drain fence.
     pub(crate) activity: Mutex<WorkerActivity>,
@@ -660,6 +688,33 @@ impl RuntimeCore {
         }
     }
 
+    async fn publish_live_session_count_updated(&self) {
+        self.publish_logged(
+            &self.root,
+            &topics::STATUS_BAR_UPDATED,
+            StatusBarUpdatedEvent {
+                session_id: None,
+                key: Some("live_session_count".to_string()),
+            },
+        )
+        .await;
+    }
+    async fn publish_session_status_updated(
+        &self,
+        handle: &SessionHandle,
+        key: Option<&'static str>,
+    ) {
+        self.publish_logged(
+            &handle.scope,
+            &topics::STATUS_BAR_UPDATED,
+            StatusBarUpdatedEvent {
+                session_id: Some(handle.session_id.clone()),
+                key: key.map(str::to_string),
+            },
+        )
+        .await;
+    }
+
     pub(crate) fn register_agent_mailbox(
         &self,
         session_id: &SessionId,
@@ -692,7 +747,7 @@ impl RuntimeCore {
                         Some(job) => {
                             runtime.begin_job(&worker_handle);
                             runtime.run_turn(&worker_handle, &job).await;
-                            runtime.end_job(&worker_handle);
+                            runtime.end_job(&worker_handle).await;
                         }
                         None => break,
                     },
@@ -869,6 +924,7 @@ impl RuntimeCore {
                 Ok(handle) => handle,
                 Err(_) => return CloseDeleteOutcome::CloseFailed { live_closed: false },
             };
+            self.publish_live_session_count_updated().await;
             self.publish_session_closed(&handle, "closed via command".to_string())
                 .await;
             if self.settle_closed_session(&handle).await.is_err() {
@@ -883,27 +939,30 @@ impl RuntimeCore {
     }
 
     /// Records one accepted turn submission before it is offered to the session worker.
-    pub(crate) fn enqueue_turn(
+    pub(crate) async fn enqueue_turn(
         &self,
         handle: &Arc<SessionHandle>,
         job: Arc<TurnSubmittedEvent>,
     ) -> bool {
-        {
+        let (accepted, became_busy) = {
             let mut activity = lock_or_recover(&handle.activity);
+            let was_busy = activity.is_busy();
             activity.queued += 1;
-        }
-        self.wake_producers();
-        match handle.queue.send(job) {
-            Ok(()) => true,
-            Err(_) => {
-                {
-                    let mut activity = lock_or_recover(&handle.activity);
+            self.wake_producers();
+            match handle.queue.send(job) {
+                Ok(()) => (true, !was_busy),
+                Err(_) => {
                     activity.queued = activity.queued.saturating_sub(1);
+                    self.wake_producers();
+                    (false, false)
                 }
-                self.wake_producers();
-                false
             }
+        };
+        if became_busy {
+            self.publish_session_status_updated(handle, Some("session_state"))
+                .await;
         }
+        accepted
     }
 
     fn begin_job(&self, handle: &SessionHandle) {
@@ -919,9 +978,23 @@ impl RuntimeCore {
         self.wake_producers();
     }
 
-    fn end_job(&self, handle: &SessionHandle) {
-        lock_or_recover(&handle.activity).running = false;
+    fn mark_job_finished(&self, handle: &SessionHandle) -> bool {
+        let became_idle = lock_or_recover(&handle.activity).finish_running_job();
         self.wake_producers();
+        became_idle
+    }
+
+    async fn publish_idle_status(&self, handle: &SessionHandle) {
+        self.publish_session_status_updated(handle, Some("session_state"))
+            .await;
+        lock_or_recover(&handle.activity).finish_idle_publication();
+        self.wake_producers();
+    }
+
+    async fn end_job(&self, handle: &SessionHandle) {
+        if self.mark_job_finished(handle) {
+            self.publish_idle_status(handle).await;
+        }
     }
 
     pub(crate) fn wake_producers(&self) {
@@ -929,14 +1002,12 @@ impl RuntimeCore {
             .send_modify(|version| *version = version.wrapping_add(1));
     }
 
-    /// Every live session worker is idle: no active turn and no queued job.
+    /// Every live session worker is drained, including its final idle-state invalidation.
     pub(crate) fn workers_idle(&self) -> bool {
-        lock_or_recover(&self.sessions).values().all(|handle| {
-            let activity = lock_or_recover(&handle.activity);
-            activity.queued == 0 && !activity.running
-        })
+        lock_or_recover(&self.sessions)
+            .values()
+            .all(|handle| lock_or_recover(&handle.activity).is_drained())
     }
-
     pub(crate) async fn wait_workers_idle(&self) -> CoreResult<()> {
         let mut wakeup = self.producer_wakeup.subscribe();
         loop {
@@ -1245,6 +1316,7 @@ impl RuntimeCore {
             mailbox_capacity: config.mailbox_capacity,
             store,
             quota: SessionQuota::new(config.max_concurrent_subagents),
+            active_children: Mutex::new(HashSet::new()),
             queue,
             worker: Mutex::new(None),
             activity: Mutex::new(WorkerActivity::default()),
@@ -1312,6 +1384,8 @@ impl RuntimeCore {
             self.register_agent_mailbox(&session_id, &handle.agent_id, &handle.root_mailbox);
         }
 
+
+        self.publish_live_session_count_updated().await;
         // The receipt is exactly this publication's bus-local ID, never a derived value.
         match self
             .publish(
@@ -1326,9 +1400,12 @@ impl RuntimeCore {
         {
             Ok(event_id) => Ok((handle, event_id)),
             Err(error) => {
-                lock_or_recover(&self.sessions).remove(&session_id);
+                let removed = lock_or_recover(&self.sessions).remove(&session_id).is_some();
                 self.unregister_agent_mailbox(&session_id, &handle.agent_id);
                 handle.scope.cancel();
+                if removed {
+                    self.publish_live_session_count_updated().await;
+                }
                 Err(error)
             }
         }
@@ -1365,6 +1442,9 @@ impl RuntimeCore {
             sessions.insert(session_id.clone(), Arc::clone(&handle));
             self.register_agent_mailbox(session_id, &handle.agent_id, &handle.root_mailbox);
         }
+
+        self.publish_live_session_count_updated().await;
+        self.publish_session_status_updated(&handle, None).await;
         Ok(meta)
     }
 
@@ -1428,7 +1508,7 @@ impl RuntimeCore {
             }
         };
 
-        if !self.enqueue_turn(&session, Arc::clone(&event)) {
+        if !self.enqueue_turn(&session, Arc::clone(&event)).await {
             self.fail_unknown_turn(&event, "session worker is no longer running".to_string())
                 .await;
         }
@@ -1479,6 +1559,9 @@ impl RuntimeCore {
             let mut sessions = lock_or_recover(&self.sessions);
             sessions.drain().map(|(_, handle)| handle).collect()
         };
+        if !sessions.is_empty() {
+            self.publish_live_session_count_updated().await;
+        }
         for handle in &sessions {
             handle.scope.cancel();
             self.publish_logged(
@@ -1573,6 +1656,65 @@ impl SessionController for RuntimeCore {
         metas.sort_by(|left, right| left.session_id.0.cmp(&right.session_id.0));
         Ok(metas)
     }
+    async fn list_stored_sessions(&self) -> CoreResult<Vec<SessionMeta>> {
+        let store = self.resolve_store();
+        store.list_sessions().await
+    }
+
+    async fn read_live_session_status(
+        &self,
+        session_id: &SessionId,
+        include_background_busy: bool,
+    ) -> CoreResult<Option<LiveSessionStatus>> {
+        let Some(handle) = live_session(self, session_id) else {
+            return Ok(None);
+        };
+        let (title, created_at_ms, session_model) = {
+            let meta = lock_or_recover(&handle.meta);
+            (
+                meta.title.clone(),
+                meta.created_at_ms,
+                SessionModelConfig::from_metadata(&meta.metadata).ok(),
+            )
+        };
+        let primary_model = match session_model {
+            Some(session_model) => match session_model.primary {
+                Some(primary) => Some(primary),
+                None => read_config(&self.root).ok().and_then(|config| {
+                    let configured = ModelSpec {
+                        provider: config.default_provider,
+                        model: config.default_model,
+                        thinking_level: None,
+                    };
+                    ModelSpec::parse(&configured.to_string())
+                        .ok()
+                        .filter(|parsed| parsed == &configured)
+                }),
+            },
+            None => None,
+        };
+        let busy = lock_or_recover(&handle.activity).is_busy();
+        let turn_active = lock_or_recover(&handle.active_turn).is_some();
+        let background_busy_count = include_background_busy.then(|| {
+            let sessions = lock_or_recover(&self.sessions);
+            sessions.iter().fold(0, |count, (id, handle)| {
+                if id != session_id && lock_or_recover(&handle.activity).is_busy() {
+                    count + 1
+                } else {
+                    count
+                }
+            })
+        });
+        Ok(Some(LiveSessionStatus {
+            scope_id: handle.scope.id(),
+            title,
+            created_at_ms,
+            busy,
+            turn_active,
+            primary_model,
+            background_busy_count,
+        }))
+    }
 
     async fn close_session(&self, session_id: &SessionId, reason: String) -> CoreResult<()> {
         let admission = self.admit_lifecycle()?;
@@ -1583,6 +1725,7 @@ impl SessionController for RuntimeCore {
         tokio::spawn(async move {
             let _admission = admission;
             let _gate = gate;
+            runtime.publish_live_session_count_updated().await;
             runtime.publish_session_closed(&handle, reason).await;
             let _ = published.send(());
             if let Err(error) = runtime.settle_closed_session(&handle).await {
@@ -1613,6 +1756,32 @@ impl SessionController for RuntimeCore {
                 Ok(true)
             }
             _ => Ok(false),
+        }
+    }
+
+    /// Loads committed turn metrics with a standalone lease, without attaching the session.
+    /// Spec: AGT-API-03, PROTO-API-06.
+    async fn load_turn_metrics_summary(
+        &self,
+        session_id: &SessionId,
+    ) -> CoreResult<Option<TurnMetricsSummary>> {
+        let _admission = self.admit_lifecycle()?;
+        let store = self.resolve_store();
+        let lease = tokio::select! {
+            biased;
+            _ = self.root.cancellation().cancelled() => return Err(CoreError::Cancelled),
+            result = store.lease_session(session_id) => result?,
+        };
+        let summary = tokio::select! {
+            biased;
+            _ = self.root.cancellation().cancelled() => Err(CoreError::Cancelled),
+            result = lease.summarize_turn_metrics() => result,
+        };
+        let release = lease.release().await;
+        match (summary, release) {
+            (Ok(summary), Ok(())) => Ok(summary),
+            (Err(error), _) => Err(error),
+            (Ok(_), Err(error)) => Err(error),
         }
     }
 
@@ -1682,5 +1851,85 @@ mod quota_tests {
             .expect("the released slot is reusable");
         assert!(quota.try_acquire().is_none());
         drop(third);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn drain_producers_waits_for_pending_idle_status_publication() {
+        let root = Scope::new_root(rcode_core::ConfigDocument::new());
+        let runtime = RuntimeCore::new(root.clone());
+        let config = AgentRuntimeConfig::default();
+        let session_id = SessionId::new("pending-idle-status");
+        let meta = SessionMeta {
+            session_id: session_id.clone(),
+            title: None,
+            created_at_ms: 0,
+            tags: Vec::new(),
+            metadata: BTreeMap::new(),
+            extra: serde_json::Map::new(),
+        };
+        let store: Arc<dyn SessionStore> = runtime.fallback_store.clone();
+        let (handle, _queue) = runtime.build_live_handle(meta, store, &config);
+        lock_or_recover(&runtime.sessions).insert(session_id.clone(), Arc::clone(&handle));
+        lock_or_recover(&handle.activity).running = true;
+
+        assert!(runtime.mark_job_finished(&handle));
+        let status = SessionController::read_live_session_status(
+            runtime.as_ref(),
+            &session_id,
+            false,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(!status.busy);
+        assert!(!runtime.workers_idle());
+
+        let mut status_updates = root
+            .event_bus()
+            .subscribe(
+                &topics::STATUS_BAR_UPDATED,
+                rcode_core::ScopeFilter::Exact(handle.scope.id()),
+            )
+            .unwrap();
+        let receivers_before = runtime.producer_wakeup.receiver_count();
+        let draining_runtime = Arc::clone(&runtime);
+        let drain = tokio::spawn(async move { draining_runtime.drain_producers().await });
+        let mut drain_waiting = false;
+        for _ in 0..100_000 {
+            assert!(
+                !drain.is_finished(),
+                "DrainProducers passed a pending idle publication"
+            );
+            if runtime.producer_wakeup.receiver_count() > receivers_before {
+                drain_waiting = true;
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(drain_waiting, "DrainProducers did not wait for worker idle");
+        assert!(!drain.is_finished());
+
+        runtime.publish_idle_status(&handle).await;
+        let update = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            status_updates.recv(),
+        )
+        .await
+        .expect("final idle-state invalidation was not published")
+        .expect("status receiver closed");
+        assert_eq!(update.scope_id, handle.scope.id());
+        assert_eq!(update.payload.session_id, Some(session_id));
+        assert_eq!(update.payload.key.as_deref(), Some("session_state"));
+        tokio::time::timeout(std::time::Duration::from_secs(1), drain)
+            .await
+            .expect("DrainProducers remained blocked after publication")
+            .unwrap()
+            .unwrap();
+        assert!(runtime.workers_idle());
     }
 }

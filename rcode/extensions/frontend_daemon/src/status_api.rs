@@ -1,0 +1,280 @@
+//! Narrow daemon projections for stored-session and status-bar RPCs.
+//!
+//! Spec: `DMN-API-03`, `PROTO-API-09`
+
+use rcode_core::{CoreError, CoreResult, ConfigSnapshot, Scope, ScopeId};
+use rcode_protocol::{
+    project_status_value, safe_status_title, scan_status_template, status_template_from_raw,
+    status_value_needs_summary, LiveSessionStatus, SessionController, SessionId,
+    SessionMeta, StatusDisplayInput, StatusTemplateError, StatusTemplateToken,
+    TurnMetricsSummary, DEFAULT_BOTTOM_STATUS_TEMPLATE, DEFAULT_TOP_STATUS_TEMPLATE,
+};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
+
+const SESSION_CONTROLLER_UNAVAILABLE: &str = "session controller unavailable";
+const STORED_SESSIONS_UNAVAILABLE: &str = "stored sessions unavailable";
+const SESSION_ATTACH_FAILED: &str = "session attachment failed";
+const STATUS_TEMPLATE_UNAVAILABLE: &str = "status template unavailable";
+const STATUS_TARGET_NOT_LIVE: &str = "status target is not live";
+const LIVE_STATUS_UNAVAILABLE: &str = "live status unavailable";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Bar {
+    Top,
+    Bottom,
+}
+
+impl Bar {
+    pub(crate) fn updated_method(self) -> &'static str {
+        match self {
+            Self::Top => "status.top.updated",
+            Self::Bottom => "status.bottom.updated",
+        }
+    }
+
+    fn field(self) -> &'static str {
+        match self {
+            Self::Top => "top_status_bar",
+            Self::Bottom => "status_bar",
+        }
+    }
+
+    fn default_template(self) -> &'static [&'static str] {
+        match self {
+            Self::Top => DEFAULT_TOP_STATUS_TEMPLATE,
+            Self::Bottom => DEFAULT_BOTTOM_STATUS_TEMPLATE,
+        }
+    }
+}
+
+pub(crate) async fn read(
+    scope: &Scope,
+    bar: Bar,
+    session_id: &SessionId,
+) -> CoreResult<Value> {
+    let config = scope.config();
+    let template = selected_template(&config, bar).map_err(|_| fixed_error(STATUS_TEMPLATE_UNAVAILABLE))?;
+    let selected_keys = selected_placeholders(&template);
+    let include_background_busy = selected_keys.contains("background_busy");
+    let include_summary = selected_keys
+        .iter()
+        .any(|key| status_value_needs_summary(key));
+    let include_live_session_count = selected_keys.contains("live_session_count");
+
+    let controller = scope
+        .service::<dyn SessionController>()
+        .ok_or_else(|| fixed_error(SESSION_CONTROLLER_UNAVAILABLE))?;
+    let status = controller
+        .read_live_session_status(session_id, include_background_busy)
+        .await
+        .map_err(|_| fixed_error(LIVE_STATUS_UNAVAILABLE))?
+        .ok_or_else(|| fixed_error(STATUS_TARGET_NOT_LIVE))?;
+
+    let summary = if include_summary {
+        controller
+            .load_turn_metrics_summary(session_id)
+            .await
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+    let active_sessions = if include_live_session_count {
+        controller.list_active_sessions().await.ok()
+    } else {
+        None
+    };
+    if include_summary || include_live_session_count {
+        ensure_same_scope(&*controller, session_id, status.scope_id).await?;
+    }
+    let live_session_count = active_sessions.as_ref().map(|sessions| sessions.len());
+
+    let input = display_input(
+        session_id,
+        &status,
+        config.version(),
+        summary.as_ref(),
+        live_session_count,
+    );
+    let mut values = BTreeMap::new();
+    for key in selected_keys {
+        let value = match active_sessions.as_ref() {
+            Some(active_sessions) => project_status_value(
+                &input,
+                key,
+                active_sessions
+                    .iter()
+                    .map(|session| &session.session_id)
+                    .chain(std::iter::once(session_id)),
+            ),
+            None => project_status_value(&input, key, std::iter::once(session_id)),
+        };
+        if let Some(value) = value {
+            values.insert(key.to_owned(), value.into_owned());
+        }
+    }
+
+    Ok(json!({"template": template, "values": values}))
+}
+
+pub(crate) async fn list_stored(scope: &Scope) -> CoreResult<Value> {
+    let controller = scope
+        .service::<dyn SessionController>()
+        .ok_or_else(|| fixed_error(SESSION_CONTROLLER_UNAVAILABLE))?;
+    let sessions = controller
+        .list_stored_sessions()
+        .await
+        .map_err(|_| fixed_error(STORED_SESSIONS_UNAVAILABLE))?;
+    let known_ids: Vec<&SessionId> = sessions
+        .iter()
+        .map(|session| &session.session_id)
+        .collect();
+    let result = sessions
+        .iter()
+        .map(|session| session_projection(session, known_ids.iter().copied()))
+        .collect::<Vec<_>>();
+    Ok(Value::Array(result))
+}
+
+pub(crate) async fn attach(scope: &Scope, session_id: &SessionId) -> CoreResult<Value> {
+    let controller = scope
+        .service::<dyn SessionController>()
+        .ok_or_else(|| fixed_error(SESSION_CONTROLLER_UNAVAILABLE))?;
+    let session = controller
+        .attach_session(session_id)
+        .await
+        .map_err(|_| fixed_error(SESSION_ATTACH_FAILED))?;
+    Ok(session_projection(&session, std::iter::once(&session.session_id)))
+}
+
+pub(crate) async fn live_scope(
+    scope: &Scope,
+    session_id: &SessionId,
+) -> CoreResult<Option<ScopeId>> {
+    let controller = scope
+        .service::<dyn SessionController>()
+        .ok_or_else(|| fixed_error(SESSION_CONTROLLER_UNAVAILABLE))?;
+    controller
+        .read_live_session_status(session_id, false)
+        .await
+        .map(|status| status.map(|status| status.scope_id))
+        .map_err(|_| fixed_error(LIVE_STATUS_UNAVAILABLE))
+}
+
+pub(crate) fn mentions_background_busy(scope: &Scope, bar: Bar) -> bool {
+    let config = scope.config();
+    let raw = match status_template_raw(&config, bar) {
+        Ok(Some(Value::Array(items))) => items,
+        Ok(None) => {
+            return bar
+                .default_template()
+                .iter()
+                .any(|item| template_mentions_background_busy(item));
+        }
+        Ok(Some(_)) | Err(_) => return false,
+    };
+
+    let mut found = false;
+    for item in raw {
+        let Some(template) = item.as_str() else {
+            return false;
+        };
+        found |= template_mentions_background_busy(template);
+    }
+    found
+}
+
+fn selected_template(
+    config: &ConfigSnapshot,
+    bar: Bar,
+) -> Result<Vec<String>, StatusTemplateError> {
+    status_template_from_raw(status_template_raw(config, bar)?, bar.default_template())
+}
+
+fn status_template_raw<'a>(
+    config: &'a ConfigSnapshot,
+    bar: Bar,
+) -> Result<Option<&'a Value>, StatusTemplateError> {
+    match config.raw_section("frontend_cli") {
+        None => Ok(None),
+        Some(Value::Object(section)) => Ok(section.get(bar.field())),
+        Some(_) => Err(StatusTemplateError::ExpectedStringArray),
+    }
+}
+
+fn selected_placeholders(template: &[String]) -> BTreeSet<&str> {
+    let mut selected = BTreeSet::new();
+    for item in template {
+        for token in scan_status_template(item) {
+            if let StatusTemplateToken::Placeholder(key) = token {
+                selected.insert(key);
+            }
+        }
+    }
+    selected
+}
+
+fn template_mentions_background_busy(template: &str) -> bool {
+    scan_status_template(template).any(|token| {
+        matches!(token, StatusTemplateToken::Placeholder("background_busy"))
+    })
+}
+
+fn display_input<'a>(
+    session_id: &'a SessionId,
+    status: &'a LiveSessionStatus,
+    config_version: u64,
+    summary: Option<&'a TurnMetricsSummary>,
+    live_session_count: Option<usize>,
+) -> StatusDisplayInput<'a> {
+    StatusDisplayInput {
+        session_id: Some(session_id),
+        title: status.title.as_deref(),
+        created_at_ms: Some(status.created_at_ms),
+        busy: Some(status.busy),
+        turn_active: Some(status.turn_active),
+        primary_model: status.primary_model.as_ref(),
+        config_version: Some(config_version),
+        background_busy_count: status.background_busy_count,
+        summary,
+        live_session_count,
+    }
+}
+
+fn session_projection<'a>(
+    session: &'a SessionMeta,
+    known_ids: impl IntoIterator<Item = &'a SessionId>,
+) -> Value {
+    let title = match session.title.as_deref() {
+        Some(title) => Some(
+            safe_status_title(title, known_ids)
+                .map(|title| title.into_owned())
+                .unwrap_or_else(|| "session".to_owned()),
+        ),
+        None => None,
+    };
+    json!({"session_id": session.session_id, "title": title})
+}
+
+async fn ensure_same_scope(
+    controller: &dyn SessionController,
+    session_id: &SessionId,
+    expected_scope_id: ScopeId,
+) -> CoreResult<()> {
+    let current = controller
+        .read_live_session_status(session_id, false)
+        .await
+        .map_err(|_| fixed_error(LIVE_STATUS_UNAVAILABLE))?;
+    match current {
+        Some(status) if status.scope_id == expected_scope_id => Ok(()),
+        Some(_) | None => Err(fixed_error(STATUS_TARGET_NOT_LIVE)),
+    }
+}
+
+fn fixed_error(message: &'static str) -> CoreError {
+    CoreError::External {
+        extension: "rcode-frontend-daemon".to_owned(),
+        message: message.to_owned(),
+    }
+}

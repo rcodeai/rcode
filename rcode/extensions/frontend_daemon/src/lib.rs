@@ -12,6 +12,7 @@
 
 mod codec;
 mod rpc;
+mod status_api;
 mod schedule;
 mod transport;
 #[cfg(test)]
@@ -645,7 +646,15 @@ impl FrontendDaemonExtension {
             scope.cancellation().cancelled().await;
             return Ok(());
         };
-        rpc::serve_connection(Arc::clone(&self.inner), scope, reader, writer, setup_work).await
+        rpc::serve_connection(
+            Arc::clone(&self.inner),
+            scope,
+            reader,
+            writer,
+            setup_work,
+            crate::transport::ConnectionOrigin::Unknown,
+        )
+        .await
     }
 }
 

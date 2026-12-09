@@ -14,7 +14,8 @@
 //! lease internally; `list_sessions` is the only passive lease-free read.
 //!
 //! `SessionMeta` (`tags`, `metadata`, `extra`) and `DialogMessage::extra` round-trip losslessly
-//! through both backends (`PROTO-API-01`, `DIR-INV-04`).
+//! through both backends (`PROTO-API-01`, `DIR-INV-04`). Terminal turn metrics are kept in an
+//! independent per-session journal, not copied or pruned with agent histories (`STR-API-03`).
 //!
 //! Spec: STR-API-01..06, STR-EXC-01..07
 
@@ -61,9 +62,9 @@ const DATA_DIR_COMPARATOR_ID: &str = "session_store.data_dir";
 
 /// Structural checkpoint payload schema version (`STR-API-06`).
 ///
-/// Version `1` is the only accepted schema; no migration or downgrade exists.
+/// Version `2` adds the session turn journal while restore explicitly accepts legacy v1 data.
 // Spec: STR-API-06
-pub const SESSION_STORE_CHECKPOINT_SCHEMA_VERSION: u32 = 1;
+pub const SESSION_STORE_CHECKPOINT_SCHEMA_VERSION: u32 = 2;
 
 /// Storage backend selector (`STR-API-02`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

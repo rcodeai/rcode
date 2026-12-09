@@ -17,7 +17,7 @@ use rcode_core::{CoreResult, Scope};
 use rcode_protocol::{
     native_continuation_prefix_bytes, DialogMessage, LlmEventStream, LlmProvider, LlmRequest,
     LlmResponse, NativeContinuationCapability, NativeContinuationDialect, ProviderContinuation,
-    Role, ThinkingLevel, TokenUsage, ToolCallRequest, PROVIDER_CONTINUATION_KEY,
+    Role, ThinkingLevel, TokenMeasurements, TokenUsage, ToolCallRequest, PROVIDER_CONTINUATION_KEY,
     TOOL_RESULT_IS_ERROR_KEY,
 };
 use reqwest::Client;
@@ -973,7 +973,7 @@ fn parse_terminal_response(
         )));
     }
     let model = optional_string(provider_id, &response, "model", "Responses terminal payload")?;
-    let usage = parse_usage(provider_id, &response)?;
+    let usage = parse_usage(provider_id, &response, dialect)?;
 
     let (finish_reason, parse_calls, save_continuation) = match status {
         "completed" => (None, true, true),
@@ -1086,7 +1086,11 @@ fn parse_terminal_response(
     })
 }
 
-fn parse_usage(provider_id: &str, response: &Value) -> CoreResult<TokenUsage> {
+fn parse_usage(
+    provider_id: &str,
+    response: &Value,
+    dialect: ResponsesDialect,
+) -> CoreResult<TokenUsage> {
     let Some(usage) = response.get("usage") else {
         return Ok(TokenUsage::default());
     };
@@ -1098,9 +1102,34 @@ fn parse_usage(provider_id: &str, response: &Value) -> CoreResult<TokenUsage> {
             "{provider_id} returned Responses usage that is not an object"
         )));
     }
+    let input_tokens = optional_usage_counter(provider_id, usage, "input_tokens")?;
+    let output_tokens = optional_usage_counter(provider_id, usage, "output_tokens")?;
+    let input_tokens_details = usage.get("input_tokens_details");
+    let mut measured = TokenMeasurements {
+        input_tokens: usage.get("input_tokens").and_then(Value::as_u64),
+        output_tokens: usage.get("output_tokens").and_then(Value::as_u64),
+        cache_read_input_tokens: None,
+        cache_write_input_tokens: None,
+    };
+    match dialect {
+        ResponsesDialect::Openai => {
+            measured.cache_read_input_tokens = input_tokens_details
+                .and_then(|details| details.get("cached_tokens"))
+                .and_then(Value::as_u64);
+            measured.cache_write_input_tokens = usage
+                .get("cache_write_tokens")
+                .and_then(Value::as_u64);
+        }
+        ResponsesDialect::Deepseek => {
+            measured.cache_read_input_tokens = input_tokens_details
+                .and_then(|details| details.get("cached_tokens"))
+                .and_then(Value::as_u64);
+        }
+    }
     Ok(TokenUsage {
-        input_tokens: optional_usage_counter(provider_id, usage, "input_tokens")?,
-        output_tokens: optional_usage_counter(provider_id, usage, "output_tokens")?,
+        input_tokens,
+        output_tokens,
+        measured,
     })
 }
 

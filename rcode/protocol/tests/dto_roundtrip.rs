@@ -239,6 +239,7 @@ fn conversation_dtos_roundtrip() {
     assert_roundtrip(TokenUsage {
         input_tokens: 128,
         output_tokens: 59,
+        measured: TokenMeasurements::default(),
     });
     assert_roundtrip(TokenUsage::default());
     assert_roundtrip(sample_call());
@@ -420,6 +421,7 @@ fn all_event_payloads_roundtrip() {
     let usage = TokenUsage {
         input_tokens: 100,
         output_tokens: 25,
+        measured: TokenMeasurements::default(),
     };
 
     assert_roundtrip(SessionCreatedEvent {
@@ -684,6 +686,7 @@ fn tool_llm_subagent_and_metrics_dtos_roundtrip() {
         usage: TokenUsage {
             input_tokens: 10,
             output_tokens: 4,
+            measured: TokenMeasurements::default(),
         },
         extra: args(&[("provider_request_id", json!("req-7"))]),
     });
@@ -691,6 +694,7 @@ fn tool_llm_subagent_and_metrics_dtos_roundtrip() {
     let subagent_spec = SubagentSpec {
         name: Some("writer".to_string()),
         task: "document the protocol crate".to_string(),
+        resume_agent_id: None,
         context_mode: ContextMode::SharedWorkspace,
         role: Some("writer".to_string()),
         system_prompt_override: None,
@@ -706,6 +710,33 @@ fn tool_llm_subagent_and_metrics_dtos_roundtrip() {
     assert_eq!(encoded_subagent_spec["role"], json!("writer"));
     assert_eq!(encoded_subagent_spec["thinking_level"], json!("high"));
     assert_roundtrip(subagent_spec.clone());
+    assert!(
+        encoded_subagent_spec.get("resume_agent_id").is_none(),
+        "a missing resume target is omitted from the serialized DTO"
+    );
+    let legacy_subagent_spec: SubagentSpec =
+        serde_json::from_value(encoded_subagent_spec.clone())
+            .expect("legacy spec without a resume target must deserialize");
+    assert_eq!(legacy_subagent_spec, subagent_spec);
+
+    let resumable_subagent_spec = SubagentSpec {
+        resume_agent_id: Some(AgentId::new("agent-resume")),
+        ..subagent_spec.clone()
+    };
+    let encoded_resumable_subagent_spec =
+        serde_json::to_value(&resumable_subagent_spec).expect("serialize");
+    assert_eq!(
+        encoded_resumable_subagent_spec["resume_agent_id"],
+        json!("agent-resume")
+    );
+    assert_roundtrip(resumable_subagent_spec);
+
+    assert_roundtrip(ChildConversation {
+        child_agent_id: AgentId::new("agent-child"),
+        parent_agent_id: AgentId::new("agent-parent"),
+        role: Some("writer".to_string()),
+        context_mode: ContextMode::ForkedSnapshot,
+    });
 
     let subagent_spec_without_role_and_thinking = SubagentSpec {
         role: None,
@@ -810,4 +841,259 @@ fn llm_request_timeout_and_retry_overrides_roundtrip_as_options() {
     let decoded: LlmRequest = serde_json::from_value(encoded).expect("LlmRequest must deserialize");
     assert_eq!(decoded.timeout_ms, Some(30_000));
     assert_eq!(decoded.max_retries, Some(5));
+}
+
+#[test]
+fn token_usage_keeps_legacy_shape_and_measured_zero() {
+    let legacy: TokenUsage = serde_json::from_value(json!({
+        "input_tokens": 12,
+        "output_tokens": 3,
+    }))
+    .expect("legacy token usage without measurements remains readable");
+    assert_eq!(legacy.measured, TokenMeasurements::default());
+
+    let encoded = serde_json::to_value(TokenUsage::default()).expect("serialize default usage");
+    assert!(encoded.get("measured").is_none());
+
+    let measured = TokenUsage {
+        input_tokens: 0,
+        output_tokens: 0,
+        measured: TokenMeasurements {
+            input_tokens: Some(0),
+            output_tokens: None,
+            cache_read_input_tokens: None,
+            cache_write_input_tokens: Some(0),
+        },
+    };
+    let encoded = serde_json::to_value(measured).expect("serialize measured usage");
+    assert_eq!(encoded["measured"]["input_tokens"], json!(0));
+    assert_eq!(encoded["measured"]["cache_write_input_tokens"], json!(0));
+    assert_eq!(
+        serde_json::from_value::<TokenUsage>(encoded).expect("deserialize measured usage"),
+        measured
+    );
+
+    let empty_measurements: TokenMeasurements =
+        serde_json::from_value(json!({})).expect("missing optional dimensions default to unknown");
+    assert_eq!(empty_measurements, TokenMeasurements::default());
+}
+
+#[test]
+fn turn_metrics_track_partial_coverage_and_measured_zero() {
+    let mut totals = TurnMetricsTotals::default();
+    totals.observe_provider(TokenMeasurements {
+        input_tokens: None,
+        output_tokens: Some(0),
+        cache_read_input_tokens: None,
+        cache_write_input_tokens: None,
+    });
+    totals.observe_provider(TokenMeasurements {
+        input_tokens: Some(7),
+        output_tokens: None,
+        cache_read_input_tokens: Some(2),
+        cache_write_input_tokens: None,
+    });
+
+    assert_eq!(totals.completed_responses, 2);
+    assert_eq!(
+        totals.input_tokens,
+        TurnMetricCount {
+            known_sum: 7,
+            reported_responses: 1,
+            overflowed: false,
+        }
+    );
+    assert_eq!(
+        totals.output_tokens,
+        TurnMetricCount {
+            known_sum: 0,
+            reported_responses: 1,
+            overflowed: false,
+        }
+    );
+    assert_eq!(totals.cache_read_input_tokens.known_sum, 2);
+    assert_eq!(totals.cache_read_input_tokens.reported_responses, 1);
+    assert_eq!(totals.cache_write_input_tokens.reported_responses, 0);
+}
+
+#[test]
+fn turn_metrics_saturate_token_sums_and_mark_overflow() {
+    let mut totals = TurnMetricsTotals::default();
+    totals.observe_provider(TokenMeasurements {
+        input_tokens: Some(u64::MAX),
+        ..TokenMeasurements::default()
+    });
+    totals.observe_provider(TokenMeasurements {
+        input_tokens: Some(1),
+        ..TokenMeasurements::default()
+    });
+
+    assert_eq!(totals.input_tokens.known_sum, u64::MAX);
+    assert_eq!(totals.input_tokens.reported_responses, 2);
+    assert!(totals.input_tokens.overflowed);
+}
+
+#[test]
+fn turn_metrics_summary_preserves_unknown_and_known_zero_subagent_totals() {
+    let legacy = serde_json::to_value(TurnMetricsSummary::default())
+        .expect("serialize legacy-compatible summary");
+    assert!(legacy.get("subagent_totals").is_none());
+    let mut legacy: TurnMetricsSummary =
+        serde_json::from_value(legacy).expect("deserialize summary without subagent totals");
+    assert_eq!(legacy.subagent_totals, None);
+
+    let child = TurnMetricsRecord {
+        record_id: "child".to_string(),
+        parent_record_id: Some("root".to_string()),
+        agent_id: AgentId::new("agent-child"),
+        turn_id: TurnId::new("turn-child"),
+        status: TurnCompletionStatus::Completed,
+        completed_at_ms: 0,
+        duration_ms: 0,
+        totals: TurnMetricsTotals::default(),
+    };
+    legacy.push(&child);
+    assert_eq!(legacy.subagent_totals, None);
+
+    let known_zero = TurnMetricsSummary {
+        subagent_totals: Some(TurnMetricsTotals::default()),
+        ..TurnMetricsSummary::default()
+    };
+    let encoded = serde_json::to_value(&known_zero).expect("serialize known-zero summary");
+    assert_eq!(encoded["subagent_totals"]["completed_responses"], json!(0));
+    assert_eq!(
+        serde_json::from_value::<TurnMetricsSummary>(encoded)
+            .expect("deserialize known-zero summary"),
+        known_zero
+    );
+}
+
+#[test]
+fn turn_metrics_summary_merges_nested_subagents_with_partial_overflow() {
+    let mut child_totals = TurnMetricsTotals::default();
+    child_totals.observe_provider(TokenMeasurements {
+        input_tokens: Some(u64::MAX),
+        ..TokenMeasurements::default()
+    });
+    let child = TurnMetricsRecord {
+        record_id: "child".to_string(),
+        parent_record_id: Some("root".to_string()),
+        agent_id: AgentId::new("agent-child"),
+        turn_id: TurnId::new("turn-child"),
+        status: TurnCompletionStatus::Completed,
+        completed_at_ms: 0,
+        duration_ms: 0,
+        totals: child_totals,
+    };
+
+    let mut nested_totals = TurnMetricsTotals::default();
+    nested_totals.observe_provider(TokenMeasurements {
+        input_tokens: Some(1),
+        output_tokens: Some(0),
+        ..TokenMeasurements::default()
+    });
+    let nested = TurnMetricsRecord {
+        record_id: "nested".to_string(),
+        parent_record_id: Some("child".to_string()),
+        agent_id: AgentId::new("agent-nested"),
+        turn_id: TurnId::new("turn-nested"),
+        status: TurnCompletionStatus::Completed,
+        completed_at_ms: 0,
+        duration_ms: 0,
+        totals: nested_totals,
+    };
+
+    let mut summary = TurnMetricsSummary {
+        subagent_totals: Some(TurnMetricsTotals::default()),
+        ..TurnMetricsSummary::default()
+    };
+    summary.push(&child);
+    summary.push(&nested);
+
+    assert_eq!(summary.subagent_turns, 2);
+    let subagent_totals = summary.subagent_totals.expect("fresh aggregate stays known");
+    assert_eq!(subagent_totals.completed_responses, 2);
+    assert_eq!(subagent_totals.input_tokens.known_sum, u64::MAX);
+    assert_eq!(subagent_totals.input_tokens.reported_responses, 2);
+    assert!(subagent_totals.input_tokens.overflowed);
+    assert_eq!(subagent_totals.output_tokens.known_sum, 0);
+    assert_eq!(subagent_totals.output_tokens.reported_responses, 1);
+    assert_eq!(summary.totals, subagent_totals);
+}
+
+#[test]
+fn turn_metrics_summary_merges_children_and_tracks_last_root_in_append_order() {
+    let mut root_totals = TurnMetricsTotals::default();
+    root_totals.observe_provider(TokenMeasurements {
+        input_tokens: Some(2),
+        ..TokenMeasurements::default()
+    });
+    root_totals.tool_successes = 1;
+    let root = TurnMetricsRecord {
+        record_id: "root-1".to_string(),
+        parent_record_id: None,
+        agent_id: AgentId::new("agent-root"),
+        turn_id: TurnId::new("turn-1"),
+        status: TurnCompletionStatus::Completed,
+        completed_at_ms: 50,
+        duration_ms: 10,
+        totals: root_totals,
+    };
+
+    let mut child_totals = TurnMetricsTotals::default();
+    child_totals.observe_provider(TokenMeasurements {
+        input_tokens: Some(3),
+        ..TokenMeasurements::default()
+    });
+    child_totals.tool_failures = 1;
+    let child = TurnMetricsRecord {
+        record_id: "child-1".to_string(),
+        parent_record_id: Some("root-1".to_string()),
+        agent_id: AgentId::new("agent-child"),
+        turn_id: TurnId::new("turn-child"),
+        status: TurnCompletionStatus::Failed,
+        completed_at_ms: 60,
+        duration_ms: 20,
+        totals: child_totals,
+    };
+
+    let mut later_root_totals = TurnMetricsTotals::default();
+    later_root_totals.observe_provider(TokenMeasurements {
+        input_tokens: Some(5),
+        ..TokenMeasurements::default()
+    });
+    later_root_totals.tool_successes = 2;
+    let later_root = TurnMetricsRecord {
+        record_id: "root-2".to_string(),
+        parent_record_id: None,
+        agent_id: AgentId::new("agent-root"),
+        turn_id: TurnId::new("turn-2"),
+        status: TurnCompletionStatus::Completed,
+        completed_at_ms: 40,
+        duration_ms: 30,
+        totals: later_root_totals,
+    };
+
+    let mut summary = TurnMetricsSummary {
+        subagent_totals: Some(TurnMetricsTotals::default()),
+        ..TurnMetricsSummary::default()
+    };
+    summary.push(&root);
+    summary.push(&child);
+    summary.push(&later_root);
+
+    assert_eq!(summary.root_turns, 2);
+    assert_eq!(summary.subagent_turns, 1);
+    assert_eq!(summary.totals.completed_responses, 3);
+    assert_eq!(summary.totals.tool_successes, 3);
+    assert_eq!(summary.totals.tool_failures, 1);
+    assert_eq!(summary.totals.input_tokens.known_sum, 10);
+    assert_eq!(summary.totals.input_tokens.reported_responses, 3);
+    assert_eq!(summary.subagent_totals, Some(child_totals));
+    assert_eq!(
+        summary.last_root_turn.as_ref().map(|record| record.record_id.as_str()),
+        Some("root-2"),
+        "append order wins over completion timestamps"
+    );
+    assert_roundtrip(summary);
 }

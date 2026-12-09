@@ -306,7 +306,15 @@ async fn streams_text_then_completed_with_tool_calls_and_usage() {
         })),
         frame(json!({
             "choices": [],
-            "usage": {"prompt_tokens": 12, "completion_tokens": 7},
+            "usage": {
+                "prompt_tokens": 12,
+                "completion_tokens": 7,
+                "prompt_tokens_details": {"cached_tokens": 2},
+            },
+        })),
+        frame(json!({
+            "choices": [],
+            "usage": {"completion_tokens": 9},
         })),
         "data: [DONE]\n\n".to_string(),
     ];
@@ -337,8 +345,12 @@ async fn streams_text_then_completed_with_tool_calls_and_usage() {
     assert_eq!(call.name, "fs_read");
     assert_eq!(call.arguments["path"], json!("a.txt"));
     assert_eq!(response.finish_reason, FinishReason::ToolCalls);
-    assert_eq!(response.usage.input_tokens, 12);
-    assert_eq!(response.usage.output_tokens, 7);
+    assert_eq!(response.usage.input_tokens, 0);
+    assert_eq!(response.usage.output_tokens, 9);
+    assert_eq!(response.usage.measured.input_tokens, Some(12));
+    assert_eq!(response.usage.measured.output_tokens, Some(9));
+    assert_eq!(response.usage.measured.cache_read_input_tokens, Some(2));
+    assert_eq!(response.usage.measured.cache_write_input_tokens, None);
     assert_eq!(response.extra["id"], json!("chatcmpl-1"));
     assert_eq!(response.extra["model"], json!("gpt-test"));
 
@@ -526,7 +538,11 @@ async fn complete_parses_non_streaming_tool_calls() {
             },
             "finish_reason": "tool_calls",
         }],
-        "usage": {"prompt_tokens": 5, "completion_tokens": 6},
+        "usage": {
+            "prompt_tokens": 5,
+            "completion_tokens": 6,
+            "prompt_tokens_details": {"cached_tokens": 0},
+        },
     }))])
     .await;
     let env = env();
@@ -546,10 +562,43 @@ async fn complete_parses_non_streaming_tool_calls() {
     );
     assert_eq!(response.usage.input_tokens, 5);
     assert_eq!(response.usage.output_tokens, 6);
+    assert_eq!(response.usage.measured.input_tokens, Some(5));
+    assert_eq!(response.usage.measured.output_tokens, Some(6));
+    assert_eq!(response.usage.measured.cache_read_input_tokens, Some(0));
+    assert_eq!(response.usage.measured.cache_write_input_tokens, None);
 
     let body = server.requests()[0].json();
     assert_eq!(body["stream"], json!(false));
     assert!(body.get("stream_options").is_none());
+}
+#[tokio::test]
+async fn malformed_chat_measurements_are_unknown_without_failing_completion() {
+    let server = MockServer::start(vec![Reply::json(json!({
+        "choices": [{
+            "message": {"role": "assistant", "content": "answer"},
+            "finish_reason": "stop",
+        }],
+        "usage": {
+            "prompt_tokens": 5,
+            "completion_tokens": 0,
+            "prompt_tokens_details": {"cached_tokens": "malformed"},
+        },
+    }))])
+    .await;
+    let env = env();
+    let provider = provider(&server, &env);
+    let scope = Scope::new_root(ConfigDocument::new());
+
+    let response = provider
+        .complete(&scope, &request(0))
+        .await
+        .expect("malformed optional cache usage does not fail completion");
+    assert_eq!(response.usage.input_tokens, 5);
+    assert_eq!(response.usage.output_tokens, 0);
+    assert_eq!(response.usage.measured.input_tokens, Some(5));
+    assert_eq!(response.usage.measured.output_tokens, Some(0));
+    assert_eq!(response.usage.measured.cache_read_input_tokens, None);
+    assert_eq!(response.usage.measured.cache_write_input_tokens, None);
 }
 
 #[tokio::test]
@@ -1259,6 +1308,16 @@ async fn deepseek_native_payloads_preserve_complete_and_sse_reasoning_and_tools(
                 "message": {"role": "assistant", "content": "answer", "reasoning_content": ""},
                 "finish_reason": "stop",
             }],
+        "usage": {
+            "prompt_tokens": 10,
+            "completion_tokens": 2,
+            "prompt_cache_hit_tokens": 4,
+            "prompt_cache_miss_tokens": 6,
+            "prompt_tokens_details": {
+                "cached_tokens": 99,
+                "cache_write_tokens": 88,
+            },
+        },
         })),
         Reply::json(json!({
             "choices": [{
@@ -1273,6 +1332,13 @@ async fn deepseek_native_payloads_preserve_complete_and_sse_reasoning_and_tools(
         })),
         Reply::sse(vec![
             frame(json!({"choices": [{"index": 0, "delta": {"reasoning_content": "stream trace"}}]})),
+            frame(json!({"choices": [], "usage": {
+                "prompt_tokens": 10,
+                "completion_tokens": 2,
+                "prompt_cache_hit_tokens": 4,
+                "prompt_cache_miss_tokens": 6,
+                "prompt_tokens_details": {"cached_tokens": 99, "cache_write_tokens": 88},
+            }})),
             "data: [DONE]\n\n".to_string(),
         ]),
         Reply::sse(vec![
@@ -1294,6 +1360,12 @@ async fn deepseek_native_payloads_preserve_complete_and_sse_reasoning_and_tools(
     let continuation = native_payload(&response);
     assert_eq!(continuation.dialect, NativeContinuationDialect::DeepseekChat);
     assert_eq!(continuation.payload["reasoning_content"], "");
+    assert_eq!(response.usage.input_tokens, 10);
+    assert_eq!(response.usage.output_tokens, 2);
+    assert_eq!(response.usage.measured.input_tokens, Some(10));
+    assert_eq!(response.usage.measured.output_tokens, Some(2));
+    assert_eq!(response.usage.measured.cache_read_input_tokens, Some(4));
+    assert_eq!(response.usage.measured.cache_write_input_tokens, None);
 
     let response = provider.complete(&scope, &request(0)).await.expect("complete with tools");
     let continuation = native_payload(&response);
@@ -1303,6 +1375,10 @@ async fn deepseek_native_payloads_preserve_complete_and_sse_reasoning_and_tools(
     let response = completed_stream(&provider, &scope, &no_tools).await;
     let continuation = native_payload(&response);
     assert_eq!(continuation.payload["reasoning_content"], "stream trace");
+    assert_eq!(response.usage.measured.input_tokens, Some(10));
+    assert_eq!(response.usage.measured.output_tokens, Some(2));
+    assert_eq!(response.usage.measured.cache_read_input_tokens, Some(4));
+    assert_eq!(response.usage.measured.cache_write_input_tokens, None);
     assert!(continuation.payload.get("tool_calls").is_none());
 
     let response = completed_stream(&provider, &scope, &request(0)).await;
@@ -1321,8 +1397,32 @@ async fn kimi_complete_message_is_preserved_and_replayed() {
         "tool_calls": [],
     });
     let server = MockServer::start(vec![
-        Reply::json(json!({"choices": [{"message": original_message.clone(), "finish_reason": "stop"}]})),
+        Reply::json(json!({
+            "choices": [{
+                "message": original_message.clone(),
+                "finish_reason": "stop",
+            }],
+            "usage": {
+                "prompt_tokens": 309,
+                "completion_tokens": 82,
+                "prompt_tokens_details": {
+                    "cached_tokens": 0,
+                    "cache_write_tokens": 256,
+                },
+            },
+        })),
         Reply::json(json!({"choices": [{"message": {"role": "assistant", "content": "continued"}, "finish_reason": "stop"}]})),
+        Reply::sse(vec![
+            frame(json!({"choices": [], "usage": {
+                "prompt_tokens": 309,
+                "completion_tokens": 82,
+                "prompt_tokens_details": {
+                    "cached_tokens": 8,
+                    "cache_write_tokens": 0,
+                },
+            }})),
+            "data: [DONE]\n\n".to_string(),
+        ]),
     ])
     .await;
     let env = env();
@@ -1333,11 +1433,22 @@ async fn kimi_complete_message_is_preserved_and_replayed() {
     let continuation = native_payload(&first_response);
     assert_eq!(continuation.dialect, NativeContinuationDialect::KimiChat);
     assert_eq!(continuation.payload, original_message);
+    assert_eq!(first_response.usage.input_tokens, 309);
+    assert_eq!(first_response.usage.output_tokens, 82);
+    assert_eq!(first_response.usage.measured.input_tokens, Some(309));
+    assert_eq!(first_response.usage.measured.output_tokens, Some(82));
+    assert_eq!(first_response.usage.measured.cache_read_input_tokens, Some(0));
+    assert_eq!(first_response.usage.measured.cache_write_input_tokens, Some(256));
 
     let mut followup = first_request;
     followup.messages.push(first_response.message);
     followup.messages.push(DialogMessage::user("continue", 4));
     provider.complete(&scope, &followup).await.expect("replay Kimi continuation");
+    let stream_response = completed_stream(&provider, &scope, &request(0)).await;
+    assert_eq!(stream_response.usage.measured.input_tokens, Some(309));
+    assert_eq!(stream_response.usage.measured.output_tokens, Some(82));
+    assert_eq!(stream_response.usage.measured.cache_read_input_tokens, Some(8));
+    assert_eq!(stream_response.usage.measured.cache_write_input_tokens, Some(0));
     let body: Value = serde_json::from_slice(&server.requests()[1].body).expect("request JSON");
     assert_eq!(body["messages"][4], original_message);
 }

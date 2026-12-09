@@ -8,16 +8,20 @@
 //! Session metadata selects main-agent models; candidates fall back only before streamed output.
 
 use crate::config::{read_config_snapshot, AgentRuntimeConfig};
+use crate::execution_metrics::ExecutionMetrics;
 use crate::lease::SESSION_LEASE;
 use crate::runtime::{ActiveTurn, RuntimeCore, SessionHandle};
 use crate::util::{lock_or_recover, now_ms};
+use crate::settlement::{
+    install_root_state, ActiveToolBatchState, SettlementRegistry, ToolBatch,
+};
 use futures_util::StreamExt;
 use rcode_core::{CoreError, CoreResult, HookOutcome, Scope};
 use rcode_protocol::hooks;
 use rcode_protocol::keys;
 use rcode_protocol::topics;
 use rcode_protocol::{
-    AgentContextState, DialogMessage, FinishReason, LlmErrorEvent, LlmErrorHookPayload,
+    AgentContextState, AgentId, DialogMessage, FinishReason, LlmErrorEvent, LlmErrorHookPayload,
     LlmProvider, LlmRequest, LlmRequestHookPayload, LlmRequestSentEvent, LlmResponse,
     LlmResponseChunkEvent, LlmResponseCompletedEvent, LlmResponseHookPayload, LlmStreamEvent,
     LlmThinkingChunkEvent, ModelSpec, NativeContinuationCapability, NativeContinuationDialect,
@@ -25,11 +29,13 @@ use rcode_protocol::{
     TokenUsage, ToolCallRequest, ToolCallResult, ToolDefinition, ToolExecutor, ToolRegistry,
     TurnCompleteHookPayload, TurnCompletionStatus, TurnId, TurnInputHookPayload,
     TurnStartedEvent, TurnState, TurnSubmittedEvent, PROVIDER_CONTINUATION_KEY,
-    THINKING_DISPLAY_KEY, TOOL_RESULT_IS_ERROR_KEY,
+    THINKING_DISPLAY_KEY, validate_tool_history,
 };
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
+use std::future::Future;
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::Duration;
 
 /// Terminal result of one homogeneous agent turn.
@@ -68,6 +74,24 @@ impl TurnOutcome {
             total_usage: TokenUsage::default(),
         }
     }
+}
+
+pub(crate) fn apply_settlement_failure(
+    status: &mut TurnCompletionStatus,
+    final_content: &mut Option<String>,
+    error: &mut Option<String>,
+    settlement_error: CoreError,
+) {
+    tracing::error!(%settlement_error, "failed to settle an abandoned tool batch");
+    if *status != TurnCompletionStatus::Cancelled {
+        *status = TurnCompletionStatus::Failed;
+        *final_content = None;
+    }
+    let message = format!("tool batch settlement failed: {settlement_error}");
+    *error = Some(match error.take() {
+        Some(previous) => format!("{previous}; {message}"),
+        None => message,
+    });
 }
 
 enum LlmFailure {
@@ -150,10 +174,25 @@ impl Drop for ActiveTurnGuard<'_> {
     }
 }
 
-fn continuation_error(message: impl Into<String>) -> CoreError {
+pub(crate) fn continuation_error(message: impl Into<String>) -> CoreError {
     CoreError::External {
         extension: "rcode-agent-runtime".to_string(),
         message: message.into(),
+    }
+}
+
+async fn append_history_message(
+    turn_scope: &Scope,
+    agent_id: &AgentId,
+    lease: &Arc<dyn SessionLease>,
+    message: DialogMessage,
+) -> CoreResult<()> {
+    if let Some(settlement) = turn_scope.service::<SettlementRegistry>() {
+        settlement
+            .append_message(turn_scope, agent_id, lease, message)
+            .await
+    } else {
+        lease.append_message(agent_id, message).await
     }
 }
 
@@ -175,67 +214,6 @@ fn validate_tool_calls(calls: &[ToolCallRequest]) -> CoreResult<()> {
     Ok(())
 }
 
-fn validate_tool_history(messages: &[DialogMessage]) -> CoreResult<()> {
-    let mut index = 0usize;
-    while index < messages.len() {
-        let message = &messages[index];
-        if message.role != Role::Tool && message.extra.contains_key(TOOL_RESULT_IS_ERROR_KEY) {
-            return Err(continuation_error(format!(
-                "'{TOOL_RESULT_IS_ERROR_KEY}' is reserved for tool-result history messages"
-            )));
-        }
-        if message.role == Role::Tool {
-            return Err(continuation_error(format!(
-                "unmatched tool result at history message {index}"
-            )));
-        }
-        if message.tool_calls.is_empty() {
-            index += 1;
-            continue;
-        }
-        if message.role != Role::Assistant {
-            return Err(continuation_error(format!(
-                "non-assistant history message {index} contains tool calls"
-            )));
-        }
-        validate_tool_calls(&message.tool_calls)?;
-        for (call_index, call) in message.tool_calls.iter().enumerate() {
-            let result_index = index + call_index + 1;
-            let Some(result) = messages.get(result_index) else {
-                return Err(continuation_error(format!(
-                    "tool-call batch from history message {index} is missing ordered results"
-                )));
-            };
-            if result.role != Role::Tool {
-                return Err(continuation_error(format!(
-                    "tool-call batch from history message {index} is missing its ordered result before history message {result_index}"
-                )));
-            }
-            if result
-                .extra
-                .get(TOOL_RESULT_IS_ERROR_KEY)
-                .map_or(false, |value| !value.is_boolean())
-            {
-                return Err(continuation_error(format!(
-                    "tool result at history message {result_index} has a malformed '{TOOL_RESULT_IS_ERROR_KEY}' marker"
-                )));
-            }
-            if !result.tool_calls.is_empty() {
-                return Err(continuation_error(format!(
-                    "tool result at history message {result_index} contains tool calls"
-                )));
-            }
-            if result.tool_call_id.as_deref() != Some(call.id.as_str()) {
-                return Err(continuation_error(format!(
-                    "tool result at history message {result_index} does not match call '{}' from history message {index}",
-                    call.id
-                )));
-            }
-        }
-        index += message.tool_calls.len() + 1;
-    }
-    Ok(())
-}
 
 fn validate_tool_results(calls: &[ToolCallRequest], results: &[ToolCallResult]) -> CoreResult<()> {
     validate_tool_calls(calls)?;
@@ -258,7 +236,7 @@ fn validate_tool_results(calls: &[ToolCallRequest], results: &[ToolCallResult]) 
 }
 
 fn snapshot_native_history(messages: &[DialogMessage]) -> CoreResult<Vec<NativeHistoryEntry>> {
-    validate_tool_history(messages)?;
+    validate_tool_history(messages).map_err(continuation_error)?;
     let mut continuations = Vec::new();
     for (index, message) in messages.iter().enumerate() {
         let Some(value) = message.extra.get(PROVIDER_CONTINUATION_KEY) else {
@@ -620,19 +598,55 @@ impl RuntimeCore {
 
         // Acquire exactly one lease before any store access and carry it through the whole turn
         // (`AGT-API-07`, `PROTO-INV-04`). Acquisition is cancellation-safe.
-        let (outcome, lease) = match self.acquire_turn_lease(&turn_scope, session).await {
-            LeaseAcquisition::Acquired(lease) => {
-                turn_scope.set_local(&SESSION_LEASE, Arc::clone(&lease));
-                let outcome = self
-                    .execute_session_turn(&turn_scope, session, &agent, &config, job, &lease)
-                    .await;
-                (outcome, Some(lease))
-            }
-            LeaseAcquisition::Cancelled => {
-                (TurnOutcome::cancelled(TokenUsage::default()), None)
-            }
-            LeaseAcquisition::Failed(error) => (TurnOutcome::failed(error), None),
-        };
+        let (outcome, lease, settlement) =
+            match self.acquire_turn_lease(&turn_scope, session).await {
+                LeaseAcquisition::Acquired(lease) => {
+                    turn_scope.set_local(&SESSION_LEASE, Arc::clone(&lease));
+                    let execution_metrics =
+                        ExecutionMetrics::root(agent.agent_id.clone(), job.turn_id.clone());
+                    turn_scope.set_local(
+                        &crate::execution_metrics::EXECUTION_METRICS,
+                        execution_metrics.clone(),
+                    );
+                    let (outcome, settlement) = match install_root_state(&turn_scope) {
+                        Ok(settlement) => {
+                            let mut outcome = self
+                                .execute_session_turn(
+                                    &turn_scope,
+                                    session,
+                                    &agent,
+                                    &config,
+                                    job,
+                                    &lease,
+                                    &execution_metrics,
+                                )
+                                .await;
+                            if let Err(error) = settlement.settle_all().await {
+                                apply_settlement_failure(
+                                    &mut outcome.status,
+                                    &mut outcome.final_content,
+                                    &mut outcome.error,
+                                    error,
+                                );
+                            }
+                            (outcome, Some(settlement))
+                        }
+                        Err(error) => (TurnOutcome::failed(error), None),
+                    };
+                    if let Some(record) = execution_metrics.record(outcome.status) {
+                        if lease.record_turn_metrics(&record).await.is_err() {
+                            tracing::warn!("failed to record turn metrics");
+                        }
+                    }
+                    (outcome, Some(lease), settlement)
+                }
+                LeaseAcquisition::Cancelled => (
+                    TurnOutcome::cancelled(TokenUsage::default()),
+                    None,
+                    None,
+                ),
+                LeaseAcquisition::Failed(error) => (TurnOutcome::failed(error), None, None),
+            };
 
         let event = rcode_protocol::TurnCompletedEvent {
             session_id: session.session_id.clone(),
@@ -650,6 +664,17 @@ impl RuntimeCore {
             .await
         {
             tracing::warn!(%error, "session.after_turn hook chain failed");
+        }
+
+        if let Some(settlement) = settlement {
+            if let Err(error) = settlement.settle_all().await {
+                apply_settlement_failure(
+                    &mut payload.event.status,
+                    &mut payload.event.final_content,
+                    &mut payload.event.error,
+                    error,
+                );
+            }
         }
         // Let the existing completion event refresh status after the active-turn pointer clears.
         active_turn_guard.clear();
@@ -719,6 +744,7 @@ impl RuntimeCore {
         config: &AgentRuntimeConfig,
         job: &TurnSubmittedEvent,
         lease: &Arc<dyn SessionLease>,
+        execution_metrics: &ExecutionMetrics,
     ) -> TurnOutcome {
         // Spec: AGT-ACC-15
         let session_meta = session.meta();
@@ -777,7 +803,8 @@ impl RuntimeCore {
         }
 
         let user_message = DialogMessage::user(hook_payload.input, now_ms());
-        if let Err(error) = lease.append_message(&agent.agent_id, user_message).await {
+        if let Err(error) =
+            append_history_message(turn_scope, &agent.agent_id, lease, user_message).await {
             return TurnOutcome::failed(error);
         }
 
@@ -793,6 +820,7 @@ impl RuntimeCore {
             config.temperature,
             config.max_tokens,
             lease,
+            execution_metrics,
         )
         .await
     }
@@ -813,9 +841,11 @@ impl RuntimeCore {
         max_tokens: Option<u32>,
         system_prompt: Option<String>,
         lease: &Arc<dyn SessionLease>,
+        execution_metrics: &ExecutionMetrics,
     ) -> TurnOutcome {
         let task_message = DialogMessage::user(task.to_string(), now_ms());
-        if let Err(error) = lease.append_message(&agent.agent_id, task_message).await {
+        if let Err(error) =
+            append_history_message(turn_scope, &agent.agent_id, lease, task_message).await {
             return TurnOutcome::failed(error);
         }
         self.execute_loop(
@@ -830,6 +860,7 @@ impl RuntimeCore {
             temperature,
             max_tokens,
             lease,
+            execution_metrics,
         )
         .await
     }
@@ -848,6 +879,7 @@ impl RuntimeCore {
         temperature: Option<f32>,
         max_tokens: Option<u32>,
         lease: &Arc<dyn SessionLease>,
+        execution_metrics: &ExecutionMetrics,
     ) -> TurnOutcome {
         let Some(initial_candidate) = candidates.first() else {
             return TurnOutcome::failed("no model candidates are configured");
@@ -897,7 +929,8 @@ impl RuntimeCore {
                 notice
                     .extra
                     .insert("mailbox_to".to_string(), message.to.0.clone().into());
-                if let Err(error) = lease.append_message(&agent.agent_id, notice).await {
+                if let Err(error) =
+                    append_history_message(turn_scope, &agent.agent_id, lease, notice).await {
                     return TurnOutcome::failed(error);
                 }
             }
@@ -1057,6 +1090,7 @@ impl RuntimeCore {
                 }
 
                 let continuation_validation = validate_tool_history(&request.messages)
+                    .map_err(continuation_error)
                     .and_then(|()| {
                         attach_native_history(
                             &mut request,
@@ -1204,6 +1238,9 @@ impl RuntimeCore {
                 Ok(native) => native,
                 Err(error) => return TurnOutcome::failed(error),
             };
+            if attempt.is_some() {
+                execution_metrics.observe_provider(response.usage.measured);
+            }
 
             let mut response_payload = LlmResponseHookPayload {
                 session_id: session.session_id.clone(),
@@ -1278,9 +1315,37 @@ impl RuntimeCore {
             let content = assistant.content.clone();
             let has_tool_calls = !assistant.tool_calls.is_empty();
             let tool_calls = assistant.tool_calls.clone();
-            if let Err(error) = lease
-                .append_message(&agent.agent_id, assistant.clone())
-                .await
+            let batch = if has_tool_calls {
+                let batch_id = format!("{}:batch-{}", turn_id.0, iteration);
+                let registry = match turn_scope.service::<SettlementRegistry>() {
+                    Some(registry) => registry,
+                    None => {
+                        return TurnOutcome::failed(
+                            "tool batch settlement registry is missing from the execution scope",
+                        )
+                    }
+                };
+                let batch = match registry.enroll(
+                    turn_scope,
+                    &agent.agent_id,
+                    batch_id.clone(),
+                    tool_calls.clone(),
+                    Arc::clone(lease),
+                    assistant.clone(),
+                ) {
+                    Ok(batch) => batch,
+                    Err(error) => return TurnOutcome::failed(error),
+                };
+                Some((batch_id, batch))
+            } else {
+                None
+            };
+            if let Some((_, batch)) = batch.as_ref() {
+                if let Err(error) = batch.flush_assistant().await {
+                    return TurnOutcome::failed(error);
+                }
+            } else if let Err(error) =
+                append_history_message(turn_scope, &agent.agent_id, lease, assistant.clone()).await
             {
                 return TurnOutcome::failed(error);
             }
@@ -1326,29 +1391,37 @@ impl RuntimeCore {
             }
             last_content = Some(content);
 
-            let batch_id = format!("{}:batch-{}", turn_id.0, iteration);
-            match self
-                .invoke_tools(turn_scope, batch_id, &tool_calls, config)
+            let (batch_id, batch) = match batch {
+                Some(batch) => batch,
+                None => return TurnOutcome::failed("tool batch settlement state is missing"),
+            };
+            let tool_results = match self
+                .invoke_tools(
+                    turn_scope,
+                    batch_id,
+                    &agent.agent_id,
+                    &batch,
+                    &tool_calls,
+                    config,
+                )
                 .await
             {
-                Ok(results) => {
-                    if let Err(error) = self
-                        .append_tool_results(lease, agent, &tool_calls, &results)
-                        .await
-                    {
-                        return TurnOutcome::failed(error);
-                    }
-                }
+                Ok(results) => (results, true),
                 Err(ToolFailure::Cancelled) => return TurnOutcome::cancelled(total_usage),
-                Err(ToolFailure::Error(error)) => {
-                    let results = error_results(&tool_calls, &error);
-                    if let Err(error) = self
-                        .append_tool_results(lease, agent, &tool_calls, &results)
-                        .await
-                    {
-                        return TurnOutcome::failed(error);
-                    }
-                }
+                Err(ToolFailure::Error(error)) => (error_results(&tool_calls, &error), false),
+            };
+            let (results, record_metrics) = tool_results;
+            if let Err(error) = validate_tool_results(&tool_calls, &results) {
+                batch.discard_malformed_results();
+                return TurnOutcome::failed(error);
+            }
+            if let Err(error) =
+                batch.record_results(&results, lease, execution_metrics, record_metrics)
+            {
+                return TurnOutcome::failed(error);
+            }
+            if let Err(error) = batch.flush_results().await {
+                return TurnOutcome::failed(error);
             }
         }
 
@@ -1360,20 +1433,6 @@ impl RuntimeCore {
         }
     }
 
-    async fn append_tool_results(
-        &self,
-        lease: &Arc<dyn SessionLease>,
-        agent: &AgentContextState,
-        calls: &[ToolCallRequest],
-        results: &[ToolCallResult],
-    ) -> CoreResult<()> {
-        validate_tool_results(calls, results)?;
-        for result in results {
-            let message = DialogMessage::tool_result(result, now_ms());
-            lease.append_message(&agent.agent_id, message).await?;
-        }
-        Ok(())
-    }
 
     fn resolve_provider(
         &self,
@@ -1599,6 +1658,8 @@ impl RuntimeCore {
         &self,
         turn_scope: &Scope,
         batch_id: String,
+        agent_id: &AgentId,
+        batch: &ToolBatch,
         calls: &[ToolCallRequest],
         config: &AgentRuntimeConfig,
     ) -> Result<Vec<ToolCallResult>, ToolFailure> {
@@ -1609,13 +1670,42 @@ impl RuntimeCore {
             .ok_or(ToolFailure::Error(CoreError::ServiceMissing(
                 "rcode_protocol::ToolExecutor",
             )))?;
+        let active_state = match turn_scope.service::<ActiveToolBatchState>() {
+            Some(state) => state,
+            None => {
+                return Err(ToolFailure::Error(CoreError::Config(
+                    "active tool-batch state is missing from the execution scope".to_string(),
+                )))
+            }
+        };
+        let scope_id = turn_scope.id();
+        let agent_id = agent_id.clone();
+        let mut execution = Box::pin(executor.execute_batch(turn_scope, batch_id, calls.to_vec()));
+        let call_ids = batch.call_ids();
+        let mut active_guard = None;
+        let mut dispatched = false;
+        let execution = std::future::poll_fn(move |cx| {
+            if active_guard.is_none() {
+                match active_state.activate(scope_id, agent_id.clone(), Arc::clone(&call_ids)) {
+                    Ok(guard) => active_guard = Some(guard),
+                    Err(error) => return Poll::Ready(Err(error)),
+                }
+            }
+            if !dispatched {
+                if let Err(error) = batch.mark_dispatched() {
+                    return Poll::Ready(Err(error));
+                }
+                dispatched = true;
+            }
+            execution.as_mut().poll(cx)
+        });
         let timeout_ms = config.tool_batch_timeout_ms;
         tokio::select! {
             biased;
             _ = turn_scope.cancellation().cancelled() => Err(ToolFailure::Cancelled),
             result = tokio::time::timeout(
                 Duration::from_millis(timeout_ms),
-                executor.execute_batch(turn_scope, batch_id, calls.to_vec()),
+                execution,
             ) => match result {
                 Ok(results) => results.map_err(ToolFailure::Error),
                 Err(_) => Err(ToolFailure::Error(CoreError::Timeout {

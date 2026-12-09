@@ -4,7 +4,9 @@
 //! ephemeral TCP ports) and only converted to tokio handles inside `run`. Only
 //! `127.0.0.1` is ever bound (`DMN-EXC-01`).
 
-use crate::{rpc, try_acquire_connection, AdmittedWork, BoundEndpoint, DaemonInner, DaemonTransport};
+use crate::{
+    rpc, try_acquire_connection, AdmittedWork, BoundEndpoint, DaemonInner, DaemonTransport,
+};
 #[cfg(unix)]
 use crate::remove_unix_socket;
 use rcode_core::{CoreError, CoreResult, Scope};
@@ -13,6 +15,22 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::task::JoinSet;
 use tokio::time::{timeout_at, Duration, Instant};
+
+
+/// Provenance of a connection accepted by an official daemon transport.
+#[derive(Clone, Copy)]
+pub(crate) enum ConnectionOrigin {
+    Unknown,
+    TcpLoopback,
+    UnixSocket,
+    Stdio,
+}
+
+impl ConnectionOrigin {
+    pub(crate) const fn allows_local_status(self) -> bool {
+        matches!(self, Self::TcpLoopback | Self::UnixSocket | Self::Stdio)
+    }
+}
 
 /// A listener bound during `init` but not yet driven.
 pub(crate) enum PreparedListener {
@@ -76,6 +94,7 @@ pub(crate) async fn serve_transport(
                 tokio::io::stdin(),
                 tokio::io::stdout(),
                 setup_work,
+                ConnectionOrigin::Stdio,
             )
             .await
         }
@@ -106,16 +125,21 @@ enum Listener {
 }
 
 impl Listener {
-    async fn accept(&self) -> std::io::Result<TransportStream> {
+    async fn accept(&self) -> std::io::Result<(TransportStream, ConnectionOrigin)> {
         match self {
             Listener::Tcp(listener) => {
-                let (stream, _) = listener.accept().await?;
-                Ok(TransportStream::Tcp(stream))
+                let (stream, peer) = listener.accept().await?;
+                let origin = if peer.ip().is_loopback() {
+                    ConnectionOrigin::TcpLoopback
+                } else {
+                    ConnectionOrigin::Unknown
+                };
+                Ok((TransportStream::Tcp(stream), origin))
             }
             #[cfg(unix)]
             Listener::Unix(listener) => {
                 let (stream, _) = listener.accept().await?;
-                Ok(TransportStream::Unix(stream))
+                Ok((TransportStream::Unix(stream), ConnectionOrigin::UnixSocket))
             }
         }
     }
@@ -133,12 +157,13 @@ impl TransportStream {
         inner: Arc<DaemonInner>,
         scope: Scope,
         setup_work: AdmittedWork,
+        origin: ConnectionOrigin,
     ) {
         match self {
             TransportStream::Tcp(stream) => {
                 let (reader, writer) = tokio::io::split(stream);
                 if let Err(error) =
-                    rpc::serve_connection(inner, scope, reader, writer, setup_work).await
+                    rpc::serve_connection(inner, scope, reader, writer, setup_work, origin).await
                 {
                     tracing::debug!(%error, "daemon TCP client ended with an error");
                 }
@@ -147,7 +172,7 @@ impl TransportStream {
             TransportStream::Unix(stream) => {
                 let (reader, writer) = tokio::io::split(stream);
                 if let Err(error) =
-                    rpc::serve_connection(inner, scope, reader, writer, setup_work).await
+                    rpc::serve_connection(inner, scope, reader, writer, setup_work, origin).await
                 {
                     tracing::debug!(%error, "daemon Unix client ended with an error");
                 }
@@ -203,10 +228,11 @@ async fn serve_listener(
                     };
                     let connection_scope = scope.fork();
                     let connection_inner = Arc::clone(&inner);
+                    let (stream, origin) = stream;
                     connections.spawn(async move {
                         let _permit = permit;
                         stream
-                            .serve(connection_inner, connection_scope, setup_work)
+                            .serve(connection_inner, connection_scope, setup_work, origin)
                             .await;
                     });
                 }

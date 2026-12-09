@@ -159,7 +159,7 @@ async fn participation_is_structural_and_capture_requires_completed_quiescence()
     within(async {
         let extension = create_extension().expect("factory");
         let participant = participant_of(&extension);
-        assert_eq!(participant.schema_version(), 1);
+        assert_eq!(participant.schema_version(), 2);
 
         let root = Scope::new_root(ConfigDocument::new());
         let error = participant
@@ -1532,6 +1532,21 @@ async fn fallback_round_trip_restores_complete_store_and_stored_only_sessions() 
         let completion =
             common::Harness::next_completion(&mut completed, &TurnId::new("stored-turn")).await;
         assert_eq!(completion.status, TurnCompletionStatus::Completed);
+
+        let live_summary = harness
+            .controller
+            .load_turn_metrics_summary(&live.session_id)
+            .await
+            .expect("live metrics summary")
+            .expect("supported live journal");
+        let stored_summary = harness
+            .controller
+            .load_turn_metrics_summary(&stored_only.session_id)
+            .await
+            .expect("stored-only metrics summary")
+            .expect("supported stored-only journal");
+        assert_eq!(live_summary.root_turns, 1);
+        assert_eq!(stored_summary.root_turns, 1);
         harness
             .controller
             .close_session(&stored_only.session_id, "keep-stored".to_string())
@@ -1572,6 +1587,18 @@ async fn fallback_round_trip_restores_complete_store_and_stored_only_sessions() 
             ids,
             expected_fallback_ids.iter().map(String::as_str).collect::<Vec<_>>()
         );
+        let captured_turn_metrics: Vec<(String, serde_json::Value)> = fallback_sessions
+            .iter()
+            .map(|session| {
+                (
+                    session["meta"]["session_id"]
+                        .as_str()
+                        .expect("session ID")
+                        .to_string(),
+                    session["turn_metrics"].clone(),
+                )
+            })
+            .collect();
         for session in fallback_sessions {
             let agents = session["agents"].as_array().expect("agent histories");
             assert_eq!(agents.len(), 1, "one root agent history per session");
@@ -1579,6 +1606,12 @@ async fn fallback_round_trip_restores_complete_store_and_stored_only_sessions() 
                 format!("{}.agent-0", session["meta"]["session_id"].as_str().unwrap());
             assert_eq!(agents[0]["agent_id"].as_str(), Some(expected_agent.as_str()));
             assert!(agents[0]["messages"].as_array().unwrap().len() >= 2);
+            assert_eq!(session["turn_metrics"].as_array().unwrap().len(), 1);
+            assert_eq!(
+                session["child_conversations"].as_array().unwrap().len(),
+                0,
+                "sessions without child registrations capture an empty registry"
+            );
         }
         let captured_live_meta = fallback_sessions
             .iter()
@@ -1618,7 +1651,7 @@ async fn fallback_round_trip_restores_complete_store_and_stored_only_sessions() 
             .expect("freeze startup configuration");
         let restored_participant = participant_of(&extension);
         let prepared = restored_participant
-            .prepare_restore(&root, 1, &payload)
+            .prepare_restore(&root, 2, &payload)
             .await
             .expect("prepare restore");
         restored_participant
@@ -1649,6 +1682,22 @@ async fn fallback_round_trip_restores_complete_store_and_stored_only_sessions() 
                 .expect("active sessions")
                 .len(),
             2
+        );
+        assert_eq!(
+            controller
+                .load_turn_metrics_summary(&live.session_id)
+                .await
+                .expect("restored live metrics summary")
+                .expect("supported live journal"),
+            live_summary
+        );
+        assert_eq!(
+            controller
+                .load_turn_metrics_summary(&stored_only.session_id)
+                .await
+                .expect("restored stored-only metrics summary")
+                .expect("supported stored-only journal"),
+            stored_summary
         );
 
         let mut completed = root
@@ -1691,8 +1740,440 @@ async fn fallback_round_trip_restores_complete_store_and_stored_only_sessions() 
         assert!(stored_contents.contains(&"stored-question"));
         assert!(stored_contents.contains(&"echo:stored-question"));
 
+        extension
+            .quiesce(&root, QuiescePhase::StopIngress)
+            .await
+            .expect("stop restored fallback ingress");
+        extension
+            .quiesce(&root, QuiescePhase::DrainProducers)
+            .await
+            .expect("drain restored fallback producers");
+        extension
+            .quiesce(&root, QuiescePhase::DrainObservers)
+            .await
+            .expect("drain restored fallback observers");
+        let second_payload = restored_participant
+            .capture(&root)
+            .await
+            .expect("capture restored fallback journal");
+        let second_value: serde_json::Value =
+            serde_json::from_slice(&second_payload).expect("second payload json");
+        let fallback_sessions2 = second_value["fallback"]["sessions"]
+            .as_array()
+            .expect("recaptured fallback sessions");
+        for (session_id, captured_metrics) in &captured_turn_metrics {
+            let recaptured = fallback_sessions2
+                .iter()
+                .find(|session| {
+                    session["meta"]["session_id"].as_str() == Some(session_id.as_str())
+                })
+                .expect("recaptured fallback session");
+            let records = recaptured["turn_metrics"]
+                .as_array()
+                .expect("recaptured turn journal");
+            let captured_records = captured_metrics.as_array().expect("captured turn journal");
+            assert_eq!(records.len(), captured_records.len() + 1);
+            assert_eq!(
+                &records[..captured_records.len()],
+                captured_records,
+                "restored journal records remain in their original order"
+            );
+        }
+
         root.cancel();
         run.await.expect("run join").expect("run result");
+        extension.shutdown(&root).await.expect("shutdown");
+    })
+    .await;
+}
+
+/// A fallback checkpoint restores child authorization and history so a fresh runtime parent can
+/// resume the same child without inheriting a stale active-execution claim.
+#[tokio::test]
+async fn fallback_checkpoint_restore_resumes_registered_child_with_history() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "fake".to_string(),
+            default_model: "m".to_string(),
+            ..AgentRuntimeConfig::default()
+        };
+        let responder: Respond = Arc::new(|_scope, request, _index| {
+            let last_user = request
+                .messages
+                .iter()
+                .rev()
+                .find(|message| message.role == Role::User)
+                .map(|message| message.content.clone())
+                .unwrap_or_default();
+            if request
+                .messages
+                .last()
+                .is_some_and(|message| message.role == Role::Tool)
+            {
+                let response = text_response("parent complete");
+                Box::pin(async move { Ok(response) })
+            } else if matches!(last_user.as_str(), "parent-first" | "parent-after-restore") {
+                let response = tool_response(
+                    "delegating",
+                    vec![tool_call("delegate-call", "delegate", &[])],
+                );
+                Box::pin(async move { Ok(response) })
+            } else {
+                let response = text_response(&format!("child answer: {last_user}"));
+                Box::pin(async move { Ok(response) })
+            }
+        });
+        let provider = FakeProvider::new("fake", Arc::clone(&responder));
+        let provider_restore = FakeProvider::new("fake", responder);
+        let resume_id = Arc::new(std::sync::Mutex::new(None::<AgentId>));
+        let child_task = Arc::new(std::sync::Mutex::new("child first task".to_string()));
+        let outcomes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let executor = FakeExecutor::new(Arc::new({
+            let resume_id = Arc::clone(&resume_id);
+            let child_task = Arc::clone(&child_task);
+            let outcomes = Arc::clone(&outcomes);
+            move |scope, _batch_id, calls| {
+                let resume_id = Arc::clone(&resume_id);
+                let child_task = Arc::clone(&child_task);
+                let outcomes = Arc::clone(&outcomes);
+                Box::pin(async move {
+                    let spawner = scope
+                        .require_service::<dyn SubagentSpawner>()
+                        .expect("subagent spawner service");
+                    let task = child_task.lock().unwrap().clone();
+                    let mut spec = subagent_spec(&task, ContextMode::Isolated);
+                    spec.resume_agent_id = resume_id.lock().unwrap().clone();
+                    let outcome = spawner.run_subagent(&scope, None, spec).await;
+                    outcomes.lock().unwrap().push(outcome);
+                    Ok(ok_results(&calls))
+                })
+            }
+        }));
+        let executor_for_setup = Arc::clone(&executor);
+        let harness = common::Harness::start(&config, move |root, providers, _tools| {
+            providers
+                .register(as_provider(Arc::clone(&provider)))
+                .expect("provider registration");
+            root.register_service::<dyn rcode_protocol::ToolExecutor>(as_executor(
+                executor_for_setup,
+            ))
+                .expect("tool executor service");
+        })
+        .await;
+
+        let session = harness.create_session().await;
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        harness.submit(&session.session_id, "first", "parent-first").await;
+        let completion =
+            common::Harness::next_completion(&mut completed, &TurnId::new("first")).await;
+        assert_eq!(completion.status, TurnCompletionStatus::Completed);
+        let child_agent_id = {
+            let outcomes = outcomes.lock().unwrap();
+            let result = outcomes[0]
+                .as_ref()
+                .expect("initial child run succeeds");
+            assert_eq!(result.status, TurnCompletionStatus::Completed);
+            assert_eq!(result.output, "child answer: child first task");
+            result.child_agent_id.clone()
+        };
+
+        harness.quiesce(QuiescePhase::StopIngress).await;
+        harness.quiesce(QuiescePhase::DrainProducers).await;
+        harness.quiesce(QuiescePhase::DrainObservers).await;
+        let payload = harness
+            .checkpoint_participant()
+            .capture(&harness.root)
+            .await
+            .expect("capture fallback checkpoint");
+        let value: serde_json::Value = serde_json::from_slice(&payload).expect("payload json");
+        assert_eq!(value["store_mode"], "fallback");
+        let fallback_session = value["fallback"]["sessions"]
+            .as_array()
+            .expect("fallback sessions")
+            .iter()
+            .find(|stored| stored["meta"]["session_id"] == session.session_id.0)
+            .expect("captured fallback session");
+        assert!(fallback_session["child_conversations"]
+            .as_array()
+            .expect("captured child registry")
+            .iter()
+            .any(|child| child["child_agent_id"] == child_agent_id.0));
+        *resume_id.lock().unwrap() = Some(child_agent_id.clone());
+        *child_task.lock().unwrap() = "child resumed task".to_string();
+        harness.stop().await;
+
+        let root = Scope::new_root(config_document(&config));
+        let providers = Arc::new(ProviderRegistry::new());
+        providers
+            .register(as_provider(Arc::clone(&provider_restore)))
+            .expect("restored provider registration");
+        root.register_service::<ProviderRegistry>(providers)
+            .expect("provider registry service");
+        root.register_service::<ToolRegistry>(Arc::new(ToolRegistry::new()))
+            .expect("tool registry service");
+        root.register_service::<dyn rcode_protocol::ToolExecutor>(as_executor(executor))
+            .expect("restored tool executor service");
+        let extension = create_extension().expect("agent runtime factory");
+        extension.init(&root).await.expect("restore init");
+        root.config_store()
+            .freeze_startup()
+            .expect("freeze startup configuration");
+        let participant = participant_of(&extension);
+        let prepared = participant
+            .prepare_restore(&root, 2, &payload)
+            .await
+            .expect("prepare fallback restore");
+        participant
+            .apply_restore(&root, prepared)
+            .await
+            .expect("apply fallback restore");
+
+        let mut completed = root
+            .event_bus()
+            .subscribe(&topics::SESSION_TURN_COMPLETED, ScopeFilter::All)
+            .expect("completed subscription");
+        let run_extension = Arc::clone(&extension);
+        let run_scope = root.clone();
+        let run = tokio::spawn(async move { run_extension.run(run_scope).await });
+        submit(&root, &session.session_id, "resumed", "parent-after-restore").await;
+        let completion =
+            common::Harness::next_completion(&mut completed, &TurnId::new("resumed")).await;
+        assert_eq!(completion.status, TurnCompletionStatus::Completed);
+
+        let outcomes = outcomes.lock().unwrap();
+        assert_eq!(outcomes.len(), 2);
+        let resumed = outcomes[1]
+            .as_ref()
+            .expect("restored child resume succeeds without an active claim");
+        assert_eq!(resumed.status, TurnCompletionStatus::Completed);
+        assert_eq!(resumed.child_agent_id, child_agent_id);
+        assert_eq!(resumed.output, "child answer: child resumed task");
+
+        let requests = provider_restore.requests();
+        let child_request_index = requests
+            .iter()
+            .position(|request| {
+                request.messages.iter().any(|message| {
+                    message.role == Role::User && message.content == "child resumed task"
+                })
+            })
+            .expect("restored child provider request");
+        let child_request = &requests[child_request_index];
+        let child_contents: Vec<&str> = child_request
+            .messages
+            .iter()
+            .map(|message| message.content.as_str())
+            .collect();
+        assert!(child_contents.contains(&"child first task"));
+        assert!(child_contents.contains(&"child answer: child first task"));
+        assert!(child_contents.contains(&"child resumed task"));
+        let child_context = provider_restore
+            .scope(child_request_index)
+            .get_inherited(&keys::AGENT_CONTEXT)
+            .expect("restored child context lookup")
+            .expect("restored child context");
+        assert_eq!(child_context.agent_id, child_agent_id);
+        assert_eq!(
+            child_context.parent_agent_id,
+            Some(AgentId::new(format!("{}.agent-0", session.session_id.0)))
+        );
+
+        root.cancel();
+        run.await.expect("run join").expect("run result");
+        extension.shutdown(&root).await.expect("shutdown");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn legacy_fallback_checkpoint_restores_history_without_metrics() {
+    within(async {
+        let mut legacy = valid_fallback_payload("s1");
+        legacy["fallback"]["sessions"][0]
+            .as_object_mut()
+            .expect("fallback session object")
+            .remove("turn_metrics");
+        legacy["fallback"]["sessions"][0]
+            .as_object_mut()
+            .expect("fallback session object")
+            .remove("child_conversations");
+        legacy["fallback"]["sessions"][0]["agents"] = serde_json::json!([{
+            "agent_id": "s1.agent-0",
+            "messages": [
+                rcode_protocol::DialogMessage::user("legacy-history", 1),
+            ],
+        }]);
+        let payload = serde_json::to_vec(&legacy).expect("legacy payload");
+
+        let root = Scope::new_root(ConfigDocument::new());
+        let extension = create_extension().expect("factory");
+        extension.init(&root).await.expect("init");
+        root.config_store()
+            .freeze_startup()
+            .expect("freeze startup configuration");
+        let participant = participant_of(&extension);
+        let prepared = participant
+            .prepare_restore(&root, 1, &payload)
+            .await
+            .expect("prepare legacy checkpoint");
+        participant
+            .apply_restore(&root, prepared)
+            .await
+            .expect("apply legacy checkpoint");
+
+        let controller = root
+            .require_service::<dyn SessionController>()
+            .expect("controller");
+        let session_id = rcode_protocol::SessionId::new("s1");
+        assert_eq!(
+            controller
+                .load_session_messages(&session_id)
+                .await
+                .expect("load legacy history"),
+            vec![rcode_protocol::DialogMessage::user("legacy-history", 1)]
+        );
+        let summary = controller
+            .load_turn_metrics_summary(&session_id)
+            .await
+            .expect("load legacy metrics summary")
+            .expect("fallback journal is supported");
+        assert_eq!(summary.root_turns, 0);
+        assert_eq!(summary.totals.input_tokens.reported_responses, 0);
+        extension.shutdown(&root).await.expect("shutdown");
+    })
+    .await;
+}
+
+/// Older v2 payloads include the turn journal but predate child conversation registrations.
+#[tokio::test]
+async fn legacy_v2_checkpoint_restores_history_and_metrics_without_child_registration() {
+    within(async {
+        let mut old_v2 = valid_fallback_payload("s1");
+        let root_history = vec![rcode_protocol::DialogMessage::user("old-v2-root-history", 1)];
+        let child_history = vec![rcode_protocol::DialogMessage::user("old-v2-child-history", 2)];
+        let expected_agents = serde_json::json!([
+            {
+                "agent_id": "s1.agent-0",
+                "messages": root_history,
+            },
+            {
+                "agent_id": "s1.agent-0.child-1",
+                "messages": child_history,
+            },
+        ]);
+        let expected_turn_metrics = serde_json::json!([{
+            "record_id": "old-v2-record",
+            "parent_record_id": null,
+            "agent_id": "s1.agent-0",
+            "turn_id": "old-v2-turn",
+            "status": "completed",
+            "completed_at_ms": 123,
+            "duration_ms": 45,
+            "totals": {
+                "completed_responses": 2,
+                "tool_successes": 3,
+                "tool_failures": 1,
+                "input_tokens": {
+                    "known_sum": 37,
+                    "reported_responses": 2,
+                    "overflowed": false,
+                },
+                "output_tokens": {
+                    "known_sum": 11,
+                    "reported_responses": 1,
+                    "overflowed": false,
+                },
+                "cache_read_input_tokens": {
+                    "known_sum": 5,
+                    "reported_responses": 1,
+                    "overflowed": false,
+                },
+                "cache_write_input_tokens": {
+                    "known_sum": 2,
+                    "reported_responses": 1,
+                    "overflowed": false,
+                },
+            },
+        }]);
+        let fallback_session = old_v2["fallback"]["sessions"][0]
+            .as_object_mut()
+            .expect("fallback session object");
+        fallback_session.insert("agents".to_string(), expected_agents.clone());
+        fallback_session.insert("turn_metrics".to_string(), expected_turn_metrics.clone());
+        // The journal existed in v2; only child_conversations is absent from this old payload.
+        fallback_session.remove("child_conversations");
+        let payload = serde_json::to_vec(&old_v2).expect("old v2 payload");
+
+        let root = Scope::new_root(ConfigDocument::new());
+        let extension = create_extension().expect("factory");
+        extension.init(&root).await.expect("init");
+        root.config_store()
+            .freeze_startup()
+            .expect("freeze startup configuration");
+        let participant = participant_of(&extension);
+        let prepared = participant
+            .prepare_restore(&root, 2, &payload)
+            .await
+            .expect("prepare old v2 checkpoint");
+        participant
+            .apply_restore(&root, prepared)
+            .await
+            .expect("apply old v2 checkpoint");
+
+        let controller = root
+            .require_service::<dyn SessionController>()
+            .expect("controller");
+        let session_id = SessionId::new("s1");
+        assert_eq!(
+            controller
+                .load_session_messages(&session_id)
+                .await
+                .expect("load old v2 root history"),
+            root_history
+        );
+        let summary = controller
+            .load_turn_metrics_summary(&session_id)
+            .await
+            .expect("load old v2 metrics")
+            .expect("fallback journal is supported");
+        assert_eq!(summary.root_turns, 1);
+        assert_eq!(summary.subagent_turns, 0);
+        assert_eq!(summary.totals.completed_responses, 2);
+        assert_eq!(summary.totals.tool_successes, 3);
+        assert_eq!(summary.totals.tool_failures, 1);
+        assert_eq!(summary.totals.input_tokens.known_sum, 37);
+        assert_eq!(summary.totals.input_tokens.reported_responses, 2);
+        assert_eq!(summary.totals.output_tokens.known_sum, 11);
+        assert_eq!(summary.totals.cache_read_input_tokens.known_sum, 5);
+        assert_eq!(summary.totals.cache_write_input_tokens.known_sum, 2);
+
+        extension
+            .quiesce(&root, QuiescePhase::StopIngress)
+            .await
+            .expect("stop ingress");
+        extension
+            .quiesce(&root, QuiescePhase::DrainProducers)
+            .await
+            .expect("drain producers");
+        extension
+            .quiesce(&root, QuiescePhase::DrainObservers)
+            .await
+            .expect("drain observers");
+        let round_trip = participant
+            .capture(&root)
+            .await
+            .expect("capture restored old v2 checkpoint");
+        let round_trip: serde_json::Value =
+            serde_json::from_slice(&round_trip).expect("round-trip payload json");
+        let round_trip_session = &round_trip["fallback"]["sessions"][0];
+        assert_eq!(round_trip_session["agents"], expected_agents);
+        assert_eq!(round_trip_session["turn_metrics"], expected_turn_metrics);
+        assert_eq!(
+            round_trip_session["child_conversations"],
+            serde_json::json!([]),
+            "history must not manufacture a child registration"
+        );
+
         extension.shutdown(&root).await.expect("shutdown");
     })
     .await;
@@ -1715,10 +2196,23 @@ async fn prepare_restore_rejects_incompatible_payloads_without_mutating_state() 
         let valid = valid_fallback_payload("s1");
         let valid_bytes = serde_json::to_vec(&valid).expect("valid payload");
         participant
-            .prepare_restore(&root, 1, &valid_bytes)
+            .prepare_restore(&root, 2, &valid_bytes)
             .await
-            .expect("valid payload prepares");
-
+            .expect("valid v2 payload prepares");
+        let mut legacy = valid.clone();
+        legacy["fallback"]["sessions"][0]
+            .as_object_mut()
+            .expect("fallback session object")
+            .remove("turn_metrics");
+        legacy["fallback"]["sessions"][0]
+            .as_object_mut()
+            .expect("fallback session object")
+            .remove("child_conversations");
+        let legacy_bytes = serde_json::to_vec(&legacy).expect("legacy payload");
+        participant
+            .prepare_restore(&root, 1, &legacy_bytes)
+            .await
+            .expect("valid v1 payload prepares without recorded metrics");
         let mut external = valid.clone();
         external["store_mode"] = serde_json::json!("external");
         let mut unsorted = valid.clone();
@@ -1735,6 +2229,56 @@ async fn prepare_restore_rejects_incompatible_payloads_without_mutating_state() 
             live_session_json("s1"),
             live_session_json("s1"),
         ]);
+        let metric_record = serde_json::json!({
+            "record_id": "record-1",
+            "parent_record_id": null,
+            "agent_id": "s1.agent-0",
+            "turn_id": "turn-1",
+            "status": "completed",
+            "completed_at_ms": 1,
+            "duration_ms": 2,
+            "totals": {
+                "completed_responses": 0,
+                "tool_successes": 0,
+                "tool_failures": 0,
+                "input_tokens": {
+                    "known_sum": 0,
+                    "reported_responses": 0,
+                    "overflowed": false,
+                },
+                "output_tokens": {
+                    "known_sum": 0,
+                    "reported_responses": 0,
+                    "overflowed": false,
+                },
+                "cache_read_input_tokens": {
+                    "known_sum": 0,
+                    "reported_responses": 0,
+                    "overflowed": false,
+                },
+                "cache_write_input_tokens": {
+                    "known_sum": 0,
+                    "reported_responses": 0,
+                    "overflowed": false,
+                },
+            },
+        });
+        let mut duplicate_metrics = valid.clone();
+        duplicate_metrics["fallback"]["sessions"][0]["turn_metrics"] =
+            serde_json::json!([metric_record.clone(), metric_record]);
+        let mut missing_metrics = valid.clone();
+        missing_metrics["fallback"]["sessions"][0]
+            .as_object_mut()
+            .expect("fallback session object")
+            .remove("turn_metrics");
+        let mut duplicate_child_conversations = valid.clone();
+        let child_conversation =
+            valid["fallback"]["sessions"][0]["child_conversations"][0].clone();
+        duplicate_child_conversations["fallback"]["sessions"][0]["child_conversations"] =
+            serde_json::json!([child_conversation.clone(), child_conversation]);
+        let mut wrong_child_parent = valid.clone();
+        wrong_child_parent["fallback"]["sessions"][0]["child_conversations"][0]
+            ["parent_agent_id"] = serde_json::json!("unknown-parent");
         let mut wrong_root = valid.clone();
         wrong_root["sessions"][0]["root_agent_id"] = serde_json::json!("s1.agent-9");
         let mut zero_capacity = valid.clone();
@@ -1759,42 +2303,71 @@ async fn prepare_restore_rejects_incompatible_payloads_without_mutating_state() 
         missing_live["fallback"]["sessions"] = serde_json::json!([]);
 
         let cases = [
-            ("invalid json", b"{not-json".to_vec(), 1u32),
+            ("invalid json", b"{not-json".to_vec(), 2u32),
             (
                 "schema version",
                 serde_json::to_vec(&valid).expect("valid json"),
-                2u32,
+                1u32,
             ),
-            ("store mode", serde_json::to_vec(&external).unwrap(), 1),
-            ("unsorted sessions", serde_json::to_vec(&unsorted).unwrap(), 1),
-            ("duplicate sessions", serde_json::to_vec(&duplicate).unwrap(), 1),
-            ("wrong root", serde_json::to_vec(&wrong_root).unwrap(), 1),
+            (
+                "unknown schema version",
+                serde_json::to_vec(&valid).expect("valid json"),
+                3u32,
+            ),
+            ("store mode", serde_json::to_vec(&external).unwrap(), 2),
+            ("unsorted sessions", serde_json::to_vec(&unsorted).unwrap(), 2),
+            ("duplicate sessions", serde_json::to_vec(&duplicate).unwrap(), 2),
+            (
+                "duplicate turn metric record IDs",
+                serde_json::to_vec(&duplicate_metrics).unwrap(),
+                2,
+            ),
+            (
+                "missing v2 turn journal",
+                serde_json::to_vec(&missing_metrics).unwrap(),
+                2,
+            ),
+            (
+                "duplicate child conversation IDs",
+                serde_json::to_vec(&duplicate_child_conversations).unwrap(),
+                2,
+            ),
+            (
+                "child conversation has unknown parent",
+                serde_json::to_vec(&wrong_child_parent).unwrap(),
+                2,
+            ),
+            ("wrong root", serde_json::to_vec(&wrong_root).unwrap(), 2),
             (
                 "zero capacity",
                 serde_json::to_vec(&zero_capacity).unwrap(),
-                1,
+                2,
             ),
             (
                 "capacity overflow",
                 serde_json::to_vec(&overflowing).unwrap(),
-                1,
+                2,
             ),
             (
                 "wrong mailbox target",
                 serde_json::to_vec(&wrong_target).unwrap(),
-                1,
+                2,
             ),
             (
                 "artifact order",
                 serde_json::to_vec(&unsorted_artifacts).unwrap(),
-                1,
+                2,
             ),
             (
                 "missing fallback",
                 serde_json::to_vec(&missing_fallback).unwrap(),
-                1,
+                2,
             ),
-            ("missing live session", serde_json::to_vec(&missing_live).unwrap(), 1),
+            (
+                "missing live session",
+                serde_json::to_vec(&missing_live).unwrap(),
+                2,
+            ),
         ];
         for (case, payload, version) in cases {
             let error = participant
@@ -2058,6 +2631,13 @@ fn fallback_session_json(session_id: &str) -> serde_json::Value {
             "extra": {},
         },
         "agents": [],
+        "child_conversations": [{
+            "child_agent_id": format!("{session_id}.agent-0.child-1"),
+            "parent_agent_id": format!("{session_id}.agent-0"),
+            "role": "worker",
+            "context_mode": "isolated",
+        }],
+        "turn_metrics": [],
     })
 }
 

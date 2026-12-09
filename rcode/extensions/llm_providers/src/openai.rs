@@ -15,7 +15,7 @@ use rcode_core::{CoreResult, Scope};
 use rcode_protocol::{
     native_continuation_prefix_bytes, DialogMessage, LlmEventStream, LlmProvider, LlmRequest,
     LlmResponse, NativeContinuationCapability, NativeContinuationDialect, ProviderContinuation,
-    Role, ThinkingLevel, TokenUsage, ToolCallRequest, PROVIDER_CONTINUATION_KEY,
+    Role, ThinkingLevel, TokenMeasurements, TokenUsage, ToolCallRequest, PROVIDER_CONTINUATION_KEY,
     TOOL_RESULT_IS_ERROR_KEY,
 };
 use serde::Deserialize;
@@ -647,19 +647,119 @@ where
     Value::deserialize(deserializer).map(Some)
 }
 
-#[derive(Deserialize, Default, Clone, Copy)]
+#[derive(Deserialize, Default)]
 struct ChatUsage {
     #[serde(default)]
-    prompt_tokens: u64,
+    prompt_tokens: ReportedTokenCount,
     #[serde(default)]
-    completion_tokens: u64,
+    completion_tokens: ReportedTokenCount,
+    #[serde(default, deserialize_with = "deserialize_present_value")]
+    prompt_tokens_details: Option<Value>,
+    #[serde(default, deserialize_with = "deserialize_present_value")]
+    prompt_cache_hit_tokens: Option<Value>,
+}
+
+#[derive(Default, Clone, Copy)]
+struct ReportedTokenCount {
+    value: u64,
+    reported: bool,
+}
+
+impl<'de> Deserialize<'de> for ReportedTokenCount {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        u64::deserialize(deserializer).map(|value| Self {
+            value,
+            reported: true,
+        })
+    }
 }
 
 impl ChatUsage {
-    fn to_usage(self) -> TokenUsage {
+    fn to_usage(&self, chat_protocol: ChatProtocol) -> TokenUsage {
+        let prompt_details = self.prompt_tokens_details.as_ref();
+        let cache_read_input_tokens = match chat_protocol {
+            ChatProtocol::Generic => prompt_details
+                .and_then(|details| details.get("cached_tokens"))
+                .and_then(Value::as_u64),
+            ChatProtocol::Deepseek => self
+                .prompt_cache_hit_tokens
+                .as_ref()
+                .and_then(Value::as_u64),
+            ChatProtocol::Kimi => prompt_details
+                .and_then(|details| details.get("cached_tokens"))
+                .and_then(Value::as_u64),
+        };
+        let cache_write_input_tokens = match chat_protocol {
+            ChatProtocol::Kimi => prompt_details
+                .and_then(|details| details.get("cache_write_tokens"))
+                .and_then(Value::as_u64),
+            ChatProtocol::Generic | ChatProtocol::Deepseek => None,
+        };
         TokenUsage {
-            input_tokens: self.prompt_tokens,
-            output_tokens: self.completion_tokens,
+            input_tokens: self.prompt_tokens.value,
+            output_tokens: self.completion_tokens.value,
+            measured: TokenMeasurements {
+                input_tokens: self
+                    .prompt_tokens
+                    .reported
+                    .then_some(self.prompt_tokens.value),
+                output_tokens: self
+                    .completion_tokens
+                    .reported
+                    .then_some(self.completion_tokens.value),
+                cache_read_input_tokens,
+                cache_write_input_tokens,
+            },
+        }
+    }
+    fn merge_into(&self, chat_protocol: ChatProtocol, usage: &mut TokenUsage) {
+        let next = self.to_usage(chat_protocol);
+        usage.input_tokens = next.input_tokens;
+        usage.output_tokens = next.output_tokens;
+        if self.prompt_tokens.reported {
+            usage.measured.input_tokens = next.measured.input_tokens;
+        }
+        if self.completion_tokens.reported {
+            usage.measured.output_tokens = next.measured.output_tokens;
+        }
+
+        let prompt_details = self.prompt_tokens_details.as_ref();
+        match chat_protocol {
+            ChatProtocol::Generic => {
+                if let Some(details) = prompt_details {
+                    if details.is_object() {
+                        if let Some(cached_tokens) = details.get("cached_tokens") {
+                            usage.measured.cache_read_input_tokens = cached_tokens.as_u64();
+                        }
+                    } else {
+                        usage.measured.cache_read_input_tokens = None;
+                    }
+                }
+            }
+            ChatProtocol::Deepseek => {
+                if let Some(cache_hit_tokens) = self.prompt_cache_hit_tokens.as_ref() {
+                    usage.measured.cache_read_input_tokens = cache_hit_tokens.as_u64();
+                }
+            }
+            ChatProtocol::Kimi => {
+                if let Some(details) = prompt_details {
+                    if details.is_object() {
+                        if let Some(cached_tokens) = details.get("cached_tokens") {
+                            usage.measured.cache_read_input_tokens = cached_tokens.as_u64();
+                        }
+                        if let Some(cache_write_tokens) = details.get("cache_write_tokens") {
+                            usage.measured.cache_write_input_tokens =
+                                cache_write_tokens.as_u64();
+                        }
+                    } else {
+                        usage.measured.cache_read_input_tokens = None;
+                        usage.measured.cache_write_input_tokens = None;
+                    }
+                }
+            }
         }
     }
 }
@@ -712,7 +812,9 @@ fn parse_completion(
             &mut message,
         )?;
     }
-    let usage = completion.usage.unwrap_or_default().to_usage();
+    let usage = completion
+        .usage
+        .map_or_else(TokenUsage::default, |usage| usage.to_usage(chat_protocol));
     Ok(LlmResponse {
         message,
         finish_reason,
@@ -1078,7 +1180,7 @@ impl SseAssembler for OpenAiAssembler {
             }
         }
         if let Some(usage) = chunk.usage {
-            self.usage = usage.to_usage();
+            usage.merge_into(self.chat_protocol, &mut self.usage);
         }
 
         let mut deltas = Vec::new();

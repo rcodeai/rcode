@@ -10,15 +10,17 @@ use common::{
 };
 use rcode_agent_runtime::{create_extension, AgentRuntimeConfig};
 use rcode_core::{
-    CheckpointBackend, CheckpointParticipation, ConfigDocument, CoreError, EngineBuilder,
-    InMemoryCheckpointBackend, Scope, ScopeFilter,
+    CheckpointBackend, CheckpointParticipation, ConfigDocument, CoreError, DeliveryMode,
+    EngineBuilder, EventReceiver, EventTopic, InMemoryCheckpointBackend, Scope, ScopeFilter,
 };
 use rcode_protocol::{
-    keys, session_metadata_keys, topics, AgentId, DialogMessage, ProviderRegistry, Role,
-    SessionController, SessionId, SessionMeta, SessionStore, StatusBarRegistry, SubagentSpawner,
-    ToolRegistry, TurnCompletionStatus, TurnId, TurnSubmittedEvent,
+    keys, session_metadata_keys, topics, AgentId, DialogMessage, ModelSpec, ProviderRegistry, Role,
+    SessionController, SessionId, SessionMeta, SessionStore, StatusBarRegistry,
+    StatusBarUpdatedEvent, SubagentSpawner, ToolRegistry, TurnCompletionStatus, TurnId,
+    TurnSubmittedEvent,
 };
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 #[tokio::test]
@@ -171,6 +173,11 @@ async fn engine_lifecycle_runs_a_turn_and_closes_sessions() {
             .subscribe(&topics::SESSION_CLOSED, ScopeFilter::All)
             .unwrap();
 
+        let mut status_updates = root
+            .event_bus()
+            .subscribe(&topics::STATUS_BAR_UPDATED, ScopeFilter::Exact(root.id()))
+            .unwrap();
+
         let engine_task = tokio::spawn(async move { engine.run().await });
         let meta = controller
             .create_session(None, Vec::new(), BTreeMap::new())
@@ -178,6 +185,7 @@ async fn engine_lifecycle_runs_a_turn_and_closes_sessions() {
             .expect("create session");
         let created_event = created.recv().await.expect("session created event");
         assert_eq!(created_event.payload.meta.session_id, meta.session_id);
+        assert_live_count_updated(&mut status_updates, &root).await;
 
         root.event_bus()
             .publish(
@@ -204,6 +212,8 @@ async fn engine_lifecycle_runs_a_turn_and_closes_sessions() {
             .expect("engine task join")
             .expect("engine lifecycle result");
 
+        assert_live_count_updated(&mut status_updates, &root).await;
+        assert_no_live_count_update(&mut status_updates).await;
         let closed_event = closed.recv().await.expect("session closed event");
         assert_eq!(closed_event.payload.session_id, meta.session_id);
         assert_eq!(provider.call_count(), 1);
@@ -362,6 +372,7 @@ async fn concurrent_session_creation_limit_is_enforced_and_released_on_close() {
         }
 
         let mut closed = harness.subscribe(&topics::SESSION_CLOSED);
+        let mut status_updates = subscribe_root_status_updates(&harness);
         harness
             .controller
             .close_session(&first.session_id, "done".to_string())
@@ -369,6 +380,7 @@ async fn concurrent_session_creation_limit_is_enforced_and_released_on_close() {
             .expect("close session");
         let closed_event = closed.recv().await.expect("closed event");
         assert_eq!(closed_event.payload.session_id, first.session_id);
+        assert_live_count_updated(&mut status_updates, &harness.root).await;
 
         let second = harness
             .controller
@@ -376,6 +388,7 @@ async fn concurrent_session_creation_limit_is_enforced_and_released_on_close() {
             .await
             .expect("limit slot must be released");
         assert_ne!(second.session_id, first.session_id);
+        assert_live_count_updated(&mut status_updates, &harness.root).await;
         assert_eq!(harness.controller.list_active_sessions().await.unwrap().len(), 1);
         harness.stop().await;
     })
@@ -453,6 +466,7 @@ async fn create_session_with_receipt_returns_the_actual_publication_id() {
         };
         let harness = Harness::start(&config, |_root, _providers, _tools| {}).await;
         let mut created = harness.subscribe(&topics::SESSION_CREATED);
+        let mut status_updates = subscribe_root_status_updates(&harness);
 
         let (meta, receipt) = harness
             .controller
@@ -460,6 +474,7 @@ async fn create_session_with_receipt_returns_the_actual_publication_id() {
             .await
             .expect("create with receipt");
         let envelope = created.recv().await.expect("session created event");
+        assert_live_count_updated(&mut status_updates, &harness.root).await;
         assert_eq!(envelope.payload.meta.session_id, meta.session_id);
         assert_eq!(
             receipt,
@@ -474,6 +489,7 @@ async fn create_session_with_receipt_returns_the_actual_publication_id() {
             .await
             .expect("second create with receipt");
         let second_envelope = created.recv().await.expect("second session created event");
+        assert_live_count_updated(&mut status_updates, &harness.root).await;
         assert_eq!(
             second_envelope.payload.meta.session_id,
             second_meta.session_id
@@ -485,15 +501,41 @@ async fn create_session_with_receipt_returns_the_actual_publication_id() {
     .await;
 }
 
-fn stored_meta(session_id: &str) -> SessionMeta {
-    SessionMeta {
-        session_id: SessionId::new(session_id),
-        title: Some("stored title".to_string()),
-        created_at_ms: 7,
-        tags: vec!["stored".to_string()],
-        metadata: BTreeMap::from([("origin".to_string(), "other-process".to_string())]),
-        extra: serde_json::Map::new(),
-    }
+#[tokio::test]
+async fn failed_session_created_publication_invalidates_insert_and_rollback() {
+    within(async {
+        let config = AgentRuntimeConfig::default();
+        let harness = Harness::start(&config, |root, _providers, _tools| {
+            let conflicting_topic =
+                EventTopic::<StatusBarUpdatedEvent>::new("session.created", DeliveryMode::Broadcast);
+            root.event_bus()
+                .subscribe(&conflicting_topic, ScopeFilter::All)
+                .expect("register conflicting typed topic");
+        })
+        .await;
+        let mut status_updates = subscribe_root_status_updates(&harness);
+
+        let error = harness
+            .controller
+            .create_session(None, Vec::new(), BTreeMap::new())
+            .await
+            .expect_err("the conflicting session.created topic must fail publication");
+        assert!(matches!(error, CoreError::EventTypeMismatch { .. }));
+        assert!(
+            harness
+                .controller
+                .list_active_sessions()
+                .await
+                .unwrap()
+                .is_empty(),
+            "failed creation must roll back the live handle"
+        );
+        assert_live_count_updated(&mut status_updates, &harness.root).await;
+        assert_live_count_updated(&mut status_updates, &harness.root).await;
+        assert_no_live_count_update(&mut status_updates).await;
+        harness.stop().await;
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -539,6 +581,7 @@ async fn attach_session_admits_a_stored_session_via_a_standalone_leased_read() {
         let released_before = store.internal_lease_releases();
         let lease_calls_before = store.lease_session_calls();
         let mut created = harness.subscribe(&topics::SESSION_CREATED);
+        let mut status_updates = harness.subscribe(&topics::STATUS_BAR_UPDATED);
 
         let attached = harness
             .controller
@@ -546,6 +589,21 @@ async fn attach_session_admits_a_stored_session_via_a_standalone_leased_read() {
             .await
             .expect("attach stored session");
         assert_eq!(attached, stored);
+        assert_live_count_updated(&mut status_updates, &harness.root).await;
+        let attached_update = status_updates.recv().await.expect("scoped attach invalidation");
+        let attached_status = harness
+            .controller
+            .read_live_session_status(&stored.session_id, false)
+            .await
+            .unwrap()
+            .expect("attached live status");
+        assert_eq!(attached_update.scope_id, attached_status.scope_id);
+        assert_eq!(
+            attached_update.payload.session_id,
+            Some(stored.session_id.clone())
+        );
+        assert_eq!(attached_update.payload.key, None);
+        let first_scope_id = attached_status.scope_id;
         assert_eq!(store.create_session_calls(), created_before);
         assert_eq!(store.load_session_calls(), load_before + 1);
         assert_eq!(
@@ -586,8 +644,9 @@ async fn attach_session_admits_a_stored_session_via_a_standalone_leased_read() {
             next_event.payload.meta.session_id, new_meta.session_id,
             "attach_session must not publish a session.created event"
         );
+        assert_live_count_updated(&mut status_updates, &harness.root).await;
 
-        // A second attach is an idempotent no-op with no store read and no new lease.
+        // A second attach is an idempotent no-op with no store read, lease, or invalidation.
         let load_before = store.load_session_calls();
         let acquired_before = store.internal_lease_acquisitions();
         let lease_calls_before = store.lease_session_calls();
@@ -600,6 +659,7 @@ async fn attach_session_admits_a_stored_session_via_a_standalone_leased_read() {
         assert_eq!(store.load_session_calls(), load_before);
         assert_eq!(store.internal_lease_acquisitions(), acquired_before);
         assert_eq!(store.lease_session_calls(), lease_calls_before);
+        assert_no_live_count_update(&mut status_updates).await;
 
         let mut active: Vec<String> = harness
             .controller
@@ -624,10 +684,107 @@ async fn attach_session_admits_a_stored_session_via_a_standalone_leased_read() {
             CoreError::External { extension, .. } => assert_eq!(extension, STORE_IDENTITY),
             other => panic!("unexpected attach error: {other:?}"),
         }
+        assert_no_live_count_update(&mut status_updates).await;
+        let closed = harness
+            .controller
+            .close_session(&stored.session_id, "test close".to_string())
+            .await;
+        assert!(closed.is_ok());
+        assert_live_count_updated(&mut status_updates, &harness.root).await;
+        assert!(
+            harness
+                .controller
+                .read_live_session_status(&stored.session_id, false)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let load_before = store.load_session_calls();
+        let reattached = harness
+            .controller
+            .attach_session(&stored.session_id)
+            .await
+            .expect("reattach the same stored session");
+        assert_eq!(reattached, stored);
+        assert_eq!(store.load_session_calls(), load_before + 1);
+        assert_live_count_updated(&mut status_updates, &harness.root).await;
+        let reattached_update = status_updates
+            .recv()
+            .await
+            .expect("reattach scoped invalidation");
+        let reattached_status = harness
+            .controller
+            .read_live_session_status(&stored.session_id, false)
+            .await
+            .unwrap()
+            .expect("reattached live status");
+        assert_eq!(reattached_update.scope_id, reattached_status.scope_id);
+        assert_eq!(
+            reattached_update.payload.session_id,
+            Some(stored.session_id.clone())
+        );
+        assert_eq!(reattached_update.payload.key, None);
+        assert_ne!(reattached_status.scope_id, first_scope_id);
+        tokio::select! {
+            biased;
+            _ = created.recv() => panic!("reattach published a session.created event"),
+            _ = tokio::task::yield_now() => {}
+        }
+
         harness.stop().await;
     })
     .await;
 }
+
+fn stored_meta(session_id: &str) -> SessionMeta {
+    SessionMeta {
+        session_id: SessionId::new(session_id),
+        title: Some("stored title".to_string()),
+        created_at_ms: 7,
+        tags: vec!["stored".to_string()],
+        metadata: BTreeMap::from([("origin".to_string(), "other-process".to_string())]),
+        extra: serde_json::Map::new(),
+    }
+}
+fn subscribe_root_status_updates(
+    harness: &Harness,
+) -> EventReceiver<StatusBarUpdatedEvent> {
+    harness
+        .root
+        .event_bus()
+        .subscribe(
+            &topics::STATUS_BAR_UPDATED,
+            ScopeFilter::Exact(harness.root.id()),
+        )
+        .expect("root status subscription")
+}
+
+
+async fn assert_live_count_updated(
+    receiver: &mut EventReceiver<StatusBarUpdatedEvent>,
+    root: &Scope,
+) {
+    let event = receiver
+        .recv()
+        .await
+        .expect("live-session count invalidation");
+    assert_eq!(event.scope_id, root.id());
+    assert_eq!(event.payload.session_id, None);
+    assert_eq!(
+        event.payload.key.as_deref(),
+        Some("live_session_count")
+    );
+}
+
+async fn assert_no_live_count_update(receiver: &mut EventReceiver<StatusBarUpdatedEvent>) {
+    tokio::select! {
+        biased;
+        _ = receiver.recv() => panic!("unexpected live-session count invalidation"),
+        _ = tokio::task::yield_now() => {}
+    }
+}
+
 
 #[tokio::test]
 async fn concurrent_attaches_yield_one_live_handle_and_one_store_read() {
@@ -660,6 +817,7 @@ async fn concurrent_attaches_yield_one_live_handle_and_one_store_read() {
             entered.wait().await;
             hold.open();
         });
+        let mut status_updates = harness.subscribe(&topics::STATUS_BAR_UPDATED);
         let (first, second) = tokio::join!(
             harness.controller.attach_session(&stored.session_id),
             harness.controller.attach_session(&stored.session_id),
@@ -667,6 +825,22 @@ async fn concurrent_attaches_yield_one_live_handle_and_one_store_read() {
         opener.await.expect("opener task joins");
         assert_eq!(first.expect("first attach"), stored);
         assert_eq!(second.expect("second attach"), stored);
+        assert_live_count_updated(&mut status_updates, &harness.root).await;
+        let scoped_update = status_updates.recv().await.expect("scoped attach invalidation");
+        let live_status = harness
+            .controller
+            .read_live_session_status(&stored.session_id, false)
+            .await
+            .unwrap()
+            .expect("attached live status");
+        assert_eq!(scoped_update.scope_id, live_status.scope_id);
+        assert_eq!(
+            scoped_update.payload.session_id,
+            Some(stored.session_id.clone())
+        );
+        assert_eq!(scoped_update.payload.key, None);
+
+        assert_no_live_count_update(&mut status_updates).await;
         assert_eq!(
             store.load_session_calls(),
             load_before + 1,
@@ -705,6 +879,7 @@ async fn submitting_for_a_stored_but_unattached_session_never_implies_attach() {
         let load_before = store.load_session_calls();
         let create_before = store.create_session_calls();
         let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        let mut status_updates = subscribe_root_status_updates(&harness);
 
         harness
             .submit(&stored.session_id, "implicit-attach", "hello")
@@ -739,6 +914,7 @@ async fn submitting_for_a_stored_but_unattached_session_never_implies_attach() {
                 .is_empty(),
             "a stored-but-unattached session must stay out of the live set"
         );
+        assert_no_live_count_update(&mut status_updates).await;
         harness.stop().await;
     })
     .await;
@@ -957,6 +1133,413 @@ async fn status_providers_reflect_live_session_context_and_completion() {
             Some("")
         );
 
+        harness.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn stored_session_discovery_uses_configured_and_fallback_stores() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "fake".to_string(),
+            ..AgentRuntimeConfig::default()
+        };
+        let store = MemoryStore::new();
+        let setup_store = Arc::clone(&store);
+        let harness = Harness::start(&config, move |root, _, _| {
+            root.register_service::<dyn SessionStore>(as_store(setup_store))
+                .unwrap();
+        })
+        .await;
+        for meta in [stored_meta("stored-b"), stored_meta("stored-a")] {
+            store.create_session(meta).await.unwrap();
+        }
+        let loads_before = store.load_session_calls();
+        let acquisitions_before = store.internal_lease_acquisitions();
+        let releases_before = store.internal_lease_releases();
+        let lease_calls_before = store.lease_session_calls();
+
+        let stored = harness
+            .controller
+            .list_stored_sessions()
+            .await
+            .expect("list configured store");
+        let stored_ids: Vec<_> = stored
+            .iter()
+            .map(|meta| meta.session_id.0.as_str())
+            .collect();
+        assert_eq!(stored_ids, vec!["stored-a", "stored-b"]);
+        assert!(
+            harness
+                .controller
+                .list_active_sessions()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            harness
+                .controller
+                .read_live_session_status(&SessionId::new("stored-a"), false)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(store.load_session_calls(), loads_before);
+        assert_eq!(store.internal_lease_acquisitions(), acquisitions_before);
+        assert_eq!(store.internal_lease_releases(), releases_before);
+        assert_eq!(store.lease_session_calls(), lease_calls_before);
+        harness.stop().await;
+
+        let fallback = Harness::start(&AgentRuntimeConfig::default(), |_, _, _| {}).await;
+        let first = fallback
+            .controller
+            .create_session(Some("First".to_string()), Vec::new(), BTreeMap::new())
+            .await
+            .unwrap();
+        let second = fallback
+            .controller
+            .create_session(Some("Second".to_string()), Vec::new(), BTreeMap::new())
+            .await
+            .unwrap();
+        fallback
+            .controller
+            .close_session(&first.session_id, "test close".to_string())
+            .await
+            .unwrap();
+        fallback
+            .controller
+            .close_session(&second.session_id, "test close".to_string())
+            .await
+            .unwrap();
+        let stored = fallback
+            .controller
+            .list_stored_sessions()
+            .await
+            .expect("list fallback store");
+        let stored_ids: Vec<_> = stored
+            .iter()
+            .map(|meta| meta.session_id.0.clone())
+            .collect();
+        let mut expected_ids = vec![first.session_id.0.clone(), second.session_id.0.clone()];
+        expected_ids.sort();
+        assert_eq!(stored_ids, expected_ids);
+        assert!(
+            fallback
+                .controller
+                .list_active_sessions()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            fallback
+                .controller
+                .read_live_session_status(&first.session_id, false)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        fallback.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn live_session_status_reports_typed_snapshots_and_busy_transitions() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "fake".to_string(),
+            default_model: "default-model".to_string(),
+            stream_responses: false,
+            ..AgentRuntimeConfig::default()
+        };
+        let started_count = Arc::new(AtomicUsize::new(0));
+        let both_started = Gate::new();
+        let request_gate = Gate::new();
+        let responder: Respond = Arc::new({
+            let started_count = Arc::clone(&started_count);
+            let both_started = both_started.clone();
+            let request_gate = request_gate.clone();
+            move |_scope: Scope,
+                  _request: rcode_protocol::LlmRequest,
+                  _index: usize|
+                  -> rcode_core::BoxFuture<
+                'static,
+                rcode_core::CoreResult<rcode_protocol::LlmResponse>,
+            > {
+                let started_count = Arc::clone(&started_count);
+                let both_started = both_started.clone();
+                let request_gate = request_gate.clone();
+                Box::pin(async move {
+                    if started_count.fetch_add(1, Ordering::SeqCst) + 1 == 2 {
+                        both_started.open();
+                    }
+                    request_gate.wait().await;
+                    Ok(text_response("response"))
+                })
+            }
+        });
+        let provider = FakeProvider::new("fake", responder);
+        let setup_provider = Arc::clone(&provider);
+        let store = MemoryStore::new();
+        let setup_store = Arc::clone(&store);
+        let harness = Harness::start(&config, move |root, providers, _tools| {
+            providers
+                .register(as_provider(setup_provider))
+                .expect("register fake provider");
+            root.register_service::<dyn SessionStore>(as_store(setup_store))
+                .unwrap();
+        })
+        .await;
+
+        let focused = harness
+            .controller
+            .create_session(
+                Some("Focused".to_string()),
+                Vec::new(),
+                BTreeMap::from([(
+                    session_metadata_keys::MODEL.to_string(),
+                    "fake/selected-model:high".to_string(),
+                )]),
+            )
+            .await
+            .unwrap();
+        let background = harness
+            .controller
+            .create_session(None, Vec::new(), BTreeMap::new())
+            .await
+            .unwrap();
+        let mut invalid = stored_meta("invalid-primary-model");
+        invalid.metadata.insert(
+            session_metadata_keys::MODEL.to_string(),
+            "not-a-valid-model".to_string(),
+        );
+        store.create_session(invalid.clone()).await.unwrap();
+        harness
+            .controller
+            .attach_session(&invalid.session_id)
+            .await
+            .expect("attach stored metadata with an invalid primary model");
+        let invalid_status = harness
+            .controller
+            .read_live_session_status(&invalid.session_id, false)
+            .await
+            .unwrap()
+            .expect("invalid-model live status");
+        assert!(invalid_status.primary_model.is_none());
+
+        let loads_before_status = store.load_session_calls();
+        let acquisitions_before_status = store.internal_lease_acquisitions();
+        let releases_before_status = store.internal_lease_releases();
+        let lease_calls_before_status = store.lease_session_calls();
+        let focused_idle = harness
+            .controller
+            .read_live_session_status(&focused.session_id, false)
+            .await
+            .unwrap()
+            .expect("focused live status");
+        assert_eq!(focused_idle.title.as_deref(), Some("Focused"));
+        assert_eq!(focused_idle.created_at_ms, focused.created_at_ms);
+        assert!(!focused_idle.busy);
+        assert!(!focused_idle.turn_active);
+        assert_eq!(
+            focused_idle.primary_model,
+            Some(ModelSpec::parse("fake/selected-model:high").unwrap())
+        );
+        assert_eq!(focused_idle.background_busy_count, None);
+        let focused_idle_with_count = harness
+            .controller
+            .read_live_session_status(&focused.session_id, true)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(focused_idle_with_count.background_busy_count, Some(0));
+
+        let background_idle = harness
+            .controller
+            .read_live_session_status(&background.session_id, false)
+            .await
+            .unwrap()
+            .expect("background live status");
+        assert_eq!(
+            background_idle.primary_model,
+            Some(ModelSpec::parse("fake/default-model").unwrap())
+        );
+        assert!(!background_idle.busy);
+        assert!(!background_idle.turn_active);
+        assert_eq!(background_idle.background_busy_count, None);
+        let background_idle_with_count = harness
+            .controller
+            .read_live_session_status(&background.session_id, true)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(background_idle_with_count.background_busy_count, Some(0));
+        assert_eq!(store.load_session_calls(), loads_before_status);
+        assert_eq!(
+            store.internal_lease_acquisitions(),
+            acquisitions_before_status
+        );
+        assert_eq!(store.internal_lease_releases(), releases_before_status);
+        assert_eq!(store.lease_session_calls(), lease_calls_before_status);
+
+        let mut focused_updates = harness
+            .root
+            .event_bus()
+            .subscribe(
+                &topics::STATUS_BAR_UPDATED,
+                ScopeFilter::Exact(focused_idle.scope_id),
+            )
+            .expect("focused status subscription");
+        let mut background_updates = harness
+            .root
+            .event_bus()
+            .subscribe(
+                &topics::STATUS_BAR_UPDATED,
+                ScopeFilter::Exact(background_idle.scope_id),
+            )
+            .expect("background status subscription");
+        let focused_turn = TurnId::new("status-focused");
+        let background_turn = TurnId::new("status-background");
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        harness
+            .submit(&focused.session_id, &focused_turn.0, "hello")
+            .await;
+        harness
+            .submit(&background.session_id, &background_turn.0, "hello")
+            .await;
+        both_started.wait().await;
+
+        let focused_busy_update = focused_updates
+            .recv()
+            .await
+            .expect("focused busy invalidation");
+        let background_busy_update = background_updates
+            .recv()
+            .await
+            .expect("background busy invalidation");
+        for (event, session_id, scope_id) in [
+            (
+                &focused_busy_update,
+                &focused.session_id,
+                focused_idle.scope_id,
+            ),
+            (
+                &background_busy_update,
+                &background.session_id,
+                background_idle.scope_id,
+            ),
+        ] {
+            assert_eq!(event.scope_id, scope_id);
+            assert_eq!(event.payload.session_id.as_ref(), Some(session_id));
+            assert_eq!(event.payload.key.as_deref(), Some("session_state"));
+        }
+        let focused_busy = harness
+            .controller
+            .read_live_session_status(&focused.session_id, true)
+            .await
+            .unwrap()
+            .unwrap();
+        let background_busy = harness
+            .controller
+            .read_live_session_status(&background.session_id, true)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(focused_busy.busy);
+        assert!(focused_busy.turn_active);
+        assert_eq!(focused_busy.background_busy_count, Some(1));
+        assert!(background_busy.busy);
+        assert!(background_busy.turn_active);
+        assert_eq!(background_busy.background_busy_count, Some(1));
+        tokio::select! {
+            biased;
+            _ = focused_updates.recv() => panic!("duplicate focused busy invalidation"),
+            _ = tokio::task::yield_now() => {}
+        }
+        tokio::select! {
+            biased;
+            _ = background_updates.recv() => panic!("duplicate background busy invalidation"),
+            _ = tokio::task::yield_now() => {}
+        }
+
+        request_gate.open();
+        let first_completion = completed.recv().await.expect("first turn completion");
+        let second_completion = completed.recv().await.expect("second turn completion");
+        let (focused_completion, background_completion) =
+            if first_completion.payload.turn_id == focused_turn {
+                (&first_completion, &second_completion)
+            } else {
+                (&second_completion, &first_completion)
+            };
+        assert_eq!(focused_completion.payload.turn_id, focused_turn);
+        assert_eq!(
+            focused_completion.payload.status,
+            TurnCompletionStatus::Completed
+        );
+        assert_eq!(background_completion.payload.turn_id, background_turn);
+        assert_eq!(
+            background_completion.payload.status,
+            TurnCompletionStatus::Completed
+        );
+
+        let focused_idle_update = focused_updates
+            .recv()
+            .await
+            .expect("focused idle invalidation");
+        let background_idle_update = background_updates
+            .recv()
+            .await
+            .expect("background idle invalidation");
+        assert!(focused_idle_update.id > focused_completion.id);
+        assert!(background_idle_update.id > background_completion.id);
+        assert_eq!(
+            focused_idle_update.payload.session_id.as_ref(),
+            Some(&focused.session_id)
+        );
+        assert_eq!(
+            focused_idle_update.payload.key.as_deref(),
+            Some("session_state")
+        );
+        assert_eq!(
+            background_idle_update.payload.session_id.as_ref(),
+            Some(&background.session_id)
+        );
+        assert_eq!(
+            background_idle_update.payload.key.as_deref(),
+            Some("session_state")
+        );
+
+        let focused_idle_after = harness
+            .controller
+            .read_live_session_status(&focused.session_id, true)
+            .await
+            .unwrap()
+            .unwrap();
+        let background_idle_after = harness
+            .controller
+            .read_live_session_status(&background.session_id, true)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!focused_idle_after.busy);
+        assert!(!focused_idle_after.turn_active);
+        assert_eq!(focused_idle_after.background_busy_count, Some(0));
+        assert!(!background_idle_after.busy);
+        assert!(!background_idle_after.turn_active);
+        assert_eq!(background_idle_after.background_busy_count, Some(0));
+        tokio::select! {
+            biased;
+            _ = focused_updates.recv() => panic!("duplicate focused idle invalidation"),
+            _ = tokio::task::yield_now() => {}
+        }
+        tokio::select! {
+            biased;
+            _ = background_updates.recv() => panic!("duplicate background idle invalidation"),
+            _ = tokio::task::yield_now() => {}
+        }
         harness.stop().await;
     })
     .await;

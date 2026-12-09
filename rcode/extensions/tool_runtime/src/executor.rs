@@ -7,7 +7,7 @@
 use crate::events::{self, Identity};
 use crate::output;
 use crate::policy;
-use crate::tools::CALL_ID_ARGUMENT;
+use crate::tools::{SpawnCustomSubagentTool, SpawnSubagentTool, CALL_ID_ARGUMENT};
 use crate::validation;
 use futures_util::future::{self, Either};
 use futures_util::stream::{self, StreamExt};
@@ -21,7 +21,7 @@ use rcode_protocol::{
 };
 use serde_json::Value;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 /// Immutable identity and effective tool allowlist captured once per batch.
@@ -50,6 +50,84 @@ impl CallerContext {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct SubagentToolBindings {
+    inner: Mutex<SubagentToolBindingsInner>,
+}
+
+#[derive(Default)]
+struct SubagentToolBindingsInner {
+    spawn_subagent: Option<(Arc<dyn Tool>, Arc<SpawnSubagentTool>)>,
+    spawn_custom_subagent: Option<(Arc<dyn Tool>, Arc<SpawnCustomSubagentTool>)>,
+}
+
+enum SubagentToolDispatch {
+    SpawnSubagent(Arc<SpawnSubagentTool>),
+    SpawnCustomSubagent(Arc<SpawnCustomSubagentTool>),
+}
+
+enum ExecutionOutcome {
+    Output(String),
+    Subagent(SubagentToolOutcome),
+}
+
+pub(crate) enum SubagentToolOutcome {
+    Output(String),
+    ChildFailure { body: String, diagnostic: CoreError },
+}
+
+impl SubagentToolOutcome {
+    pub(crate) fn into_tool_result(self) -> CoreResult<String> {
+        match self {
+            Self::Output(output) => Ok(output),
+            Self::ChildFailure { diagnostic, .. } => Err(diagnostic),
+        }
+    }
+}
+
+impl SubagentToolBindings {
+    pub(crate) fn bind_spawn_subagent(
+        &self,
+        tool: Arc<dyn Tool>,
+        implementation: Arc<SpawnSubagentTool>,
+    ) {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .spawn_subagent = Some((tool, implementation));
+    }
+
+    pub(crate) fn bind_spawn_custom_subagent(
+        &self,
+        tool: Arc<dyn Tool>,
+        implementation: Arc<SpawnCustomSubagentTool>,
+    ) {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .spawn_custom_subagent = Some((tool, implementation));
+    }
+
+    fn dispatch_for(&self, tool: &Arc<dyn Tool>) -> Option<SubagentToolDispatch> {
+        let bindings = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((bound_tool, implementation)) = &bindings.spawn_subagent {
+            if Arc::ptr_eq(tool, bound_tool) {
+                return Some(SubagentToolDispatch::SpawnSubagent(Arc::clone(
+                    implementation,
+                )));
+            }
+        }
+        if let Some((bound_tool, implementation)) = &bindings.spawn_custom_subagent {
+            if Arc::ptr_eq(tool, bound_tool) {
+                return Some(SubagentToolDispatch::SpawnCustomSubagent(Arc::clone(
+                    implementation,
+                )));
+            }
+        }
+        None
+    }
+}
+
 /// Executes tool batches directly under the caller's scope while preserving narrowed policy,
 /// per-agent allowlists, turn cancellation, and subagent ancestry.
 ///
@@ -57,6 +135,7 @@ impl CallerContext {
 pub(crate) struct ToolRuntimeExecutor {
     registry: Arc<ToolRegistry>,
     command_tool: Arc<dyn Tool>,
+    subagent_tools: Arc<SubagentToolBindings>,
     max_parallel_calls: Arc<AtomicUsize>,
 }
 
@@ -64,9 +143,10 @@ impl ToolRuntimeExecutor {
     pub(crate) fn new(
         registry: Arc<ToolRegistry>,
         command_tool: Arc<dyn Tool>,
+        subagent_tools: Arc<SubagentToolBindings>,
         max_parallel_calls: Arc<AtomicUsize>,
     ) -> Self {
-        Self { registry, command_tool, max_parallel_calls }
+        Self { registry, command_tool, subagent_tools, max_parallel_calls }
     }
 }
 
@@ -289,6 +369,7 @@ impl ToolRuntimeExecutor {
                 .await;
         }
 
+        let subagent_dispatch = self.subagent_tools.dispatch_for(&tool);
         let mut arguments = call.arguments;
         // Internal context for the resolved bound streaming built-in: keying on the resolved
         // tool identity (not the mutable post-hook name) keeps the per-call call id available
@@ -302,8 +383,24 @@ impl ToolRuntimeExecutor {
             );
         }
 
+        let policy = &workspace_policy;
         let executed = {
-            let invocation = tool.execute(scope, &workspace_policy, arguments);
+            let invocation = async move {
+                match subagent_dispatch {
+                    Some(SubagentToolDispatch::SpawnSubagent(bridge)) => bridge
+                        .execute_for_runtime(scope, policy, arguments)
+                        .await
+                        .map(ExecutionOutcome::Subagent),
+                    Some(SubagentToolDispatch::SpawnCustomSubagent(bridge)) => bridge
+                        .execute_for_runtime(scope, policy, arguments)
+                        .await
+                        .map(ExecutionOutcome::Subagent),
+                    None => tool
+                        .execute(scope, policy, arguments)
+                        .await
+                        .map(ExecutionOutcome::Output),
+                }
+            };
             let timed = tokio::time::timeout(
                 Duration::from_millis(workspace_policy.default_timeout_ms),
                 invocation,
@@ -322,7 +419,21 @@ impl ToolRuntimeExecutor {
         };
 
         let output = match executed {
-            Ok(output) => output,
+            Ok(ExecutionOutcome::Output(output))
+            | Ok(ExecutionOutcome::Subagent(SubagentToolOutcome::Output(output))) => output,
+            Ok(ExecutionOutcome::Subagent(SubagentToolOutcome::ChildFailure { body, .. })) => {
+                return self
+                    .reject_post_capture(
+                        scope,
+                        caller,
+                        &call.id,
+                        &call.name,
+                        body,
+                        started,
+                        workspace_policy.max_output_bytes,
+                    )
+                    .await;
+            }
             Err(error) => {
                 return self
                     .reject_post_capture(

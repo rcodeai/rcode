@@ -16,11 +16,21 @@ The effective configuration must contain `backend` and `fsync_on_append`. The sh
 | `backend` | Required: `"memory"` or `"jsonl"`; chatbot/daemon preset value is `"jsonl"`. | `memory` keeps session metadata and history in process memory and does not persist them across a process restart. `jsonl` stores them in per-session files. Changing the backend requires a process restart. |
 | `data_dir` | Optional path; omitted by default. | Used only by `jsonl`. With no explicit base directory, each session uses `~/.rcode/local/sessions/<id>/data/`. With an explicit `data_dir`, each session uses `<data_dir>/sessions/<id>/`. Ignored by `memory`. Changing it requires a process restart. |
 | `max_messages_per_context` | Optional non-negative integer; omitted (`None`) means unlimited. | Maximum retained messages for each agent's history. When trimming is needed, the oldest non-system messages are removed first; system messages are never pruned and can make the history exceed the limit. Hot-reloadable. |
-| `fsync_on_append` | Required boolean; chatbot/daemon preset value is `true`. | For JSONL, `true` asks the store to sync appended data to the filesystem on every append, favoring durability over write speed. `false` avoids that sync for faster writes with weaker protection against a sudden system failure. Hot-reloadable for later appends. It has no disk-sync effect with `memory`. |
+| `fsync_on_append` | Required boolean; chatbot/daemon preset value is `true`. | For JSONL, `true` requires syncing appended file contents on every append, favoring durability over write speed. `false` skips that sync and provides weaker protection against sudden system failure. See the Windows durability notes below. Hot-reloadable for later appends. It has no disk-sync effect with `memory`. |
 
 For JSONL, the default session directory contains `meta.json` and an `agents/` directory with one history file per agent. With an explicit `data_dir`, those files are directly under `<data_dir>/sessions/<id>/`; the default home layout includes the extra `data/` directory shown above.
 
 `max_messages_per_context` is per agent, not a single cap shared across all agents in a session. Pruning happens as messages are appended, not immediately just because the configured limit changed. Lowering the limit therefore does not rewrite every stored history at reload time; a later append applies the new limit to that agent's history. System messages are retained even if they alone exceed the limit.
+
+## Platform durability
+
+### Windows append behavior
+
+For JSONL agent-history, turn-metrics, and child-registration append transactions on Windows, parent-directory sync calls are not made. With `fsync_on_append = true`, required file-content syncs remain in force. Directory entries are not guaranteed to persist or remain ordered across an OS crash or power loss. A pending marker may be absent or lost, a first-created or latest-replaced history file may not be reachable, acknowledged turn-metrics or child-registration data may not be reachable, and stale markers may remain. An absent marker after such an event cannot be relied on to establish the history outcome.
+
+History appends establish the physical per-agent pending marker before mutation and inspect markers for affected history operations. If a history append fails, its marker is retained; on success, marker removal is the final fallible step. A visible marker, including one left by an earlier failed write, blocks operations on that agent's history without affecting unrelated agents. Lease behavior, raw JSONL bytes, and record layout are unchanged. Unix directory-sync requirements and the shipped `fsync_on_append = true` preset values are unchanged.
+
+Turn-metrics and child-registration appends use their journal-specific rollback and error paths, including their rollback steps; Windows parent-directory sync calls are waived there as well. Their rollback and marker treatment differ from history appends.
 
 ## TOML examples
 

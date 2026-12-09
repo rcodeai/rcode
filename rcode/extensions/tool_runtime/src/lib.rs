@@ -42,6 +42,7 @@ struct BuiltinBindings {
     execute_command: ToolReservation,
     spawn_subagent: ToolReservation,
     spawn_custom_subagent: ToolReservation,
+    subagent_tools: Arc<executor::SubagentToolBindings>,
     /// Set once `post_init` found the spawner service and registered both subagent bridges.
     spawner_bound: bool,
 }
@@ -195,6 +196,8 @@ impl Extension for ToolRuntimeExtension {
             visibility(configuration.enable_builtin_command),
         )?;
 
+        let subagent_tools = Arc::new(executor::SubagentToolBindings::default());
+
         *self.builtins.lock().unwrap_or_else(PoisonError::into_inner) = Some(BuiltinBindings {
             registry: Arc::clone(&registry),
             read_file,
@@ -202,12 +205,14 @@ impl Extension for ToolRuntimeExtension {
             execute_command,
             spawn_subagent,
             spawn_custom_subagent,
+            subagent_tools: Arc::clone(&subagent_tools),
             spawner_bound: false,
         });
 
         let executor: Arc<dyn ToolExecutor> = Arc::new(executor::ToolRuntimeExecutor::new(
             Arc::clone(&registry),
             Arc::clone(&execute_command_tool),
+            Arc::clone(&subagent_tools),
             Arc::clone(&self.max_parallel_calls),
         ));
         scope.register_service::<dyn ToolExecutor>(executor)?;
@@ -235,16 +240,30 @@ impl Extension for ToolRuntimeExtension {
         if bindings.spawner_bound {
             return Ok(());
         }
+        let spawn_subagent_implementation =
+            Arc::new(tools::SpawnSubagentTool::new(Arc::clone(&spawner)));
+        let spawn_subagent_tool: Arc<dyn Tool> = spawn_subagent_implementation.clone();
         bindings.registry.register_reserved(
             &bindings.spawn_subagent,
-            Arc::new(tools::SpawnSubagentTool::new(Arc::clone(&spawner))),
+            Arc::clone(&spawn_subagent_tool),
             visibility(configuration.enable_builtin_subagent_tool),
         )?;
+        bindings.subagent_tools.bind_spawn_subagent(
+            spawn_subagent_tool,
+            spawn_subagent_implementation,
+        );
+
+        let spawn_custom_implementation = Arc::new(tools::SpawnCustomSubagentTool);
+        let spawn_custom_tool: Arc<dyn Tool> = spawn_custom_implementation.clone();
         bindings.registry.register_reserved(
             &bindings.spawn_custom_subagent,
-            Arc::new(tools::SpawnCustomSubagentTool),
+            Arc::clone(&spawn_custom_tool),
             visibility(configuration.enable_custom_subagent),
         )?;
+        bindings.subagent_tools.bind_spawn_custom_subagent(
+            spawn_custom_tool,
+            spawn_custom_implementation,
+        );
         bindings.spawner_bound = true;
         Ok(())
     }
