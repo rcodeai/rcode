@@ -13,9 +13,10 @@ use rcode_llm_providers::{
     ApiKeySource, EnvSource, LlmProvidersExtension, OpenAiCompatProvider, ProviderSettings,
 };
 use rcode_protocol::{
-    DialogMessage, FinishReason, LlmProvider, LlmRequest, LlmStreamEvent, NativeContinuationDialect,
-    ParamType, ParameterSpec, ProviderContinuation, Role, ThinkingLevel, ToolCallRequest,
-    ToolCallResult, ToolDefinition, ProviderRegistry, PROVIDER_CONTINUATION_KEY,
+    DialogMessage, FinishReason, LlmProvider, LlmRequest, LlmStreamEvent,
+    NativeContinuationDialect, ParamType, ParameterSpec, PromptCacheCandidate, PromptCacheContext,
+    PromptCacheStreamCandidate, PromptCacheStrategy, ProviderContinuation, ProviderRegistry, Role,
+    ThinkingLevel, ToolCallRequest, ToolCallResult, ToolDefinition, PROVIDER_CONTINUATION_KEY,
 };
 use secrecy::SecretString;
 use serde_json::{json, Map, Value};
@@ -1479,4 +1480,346 @@ async fn upstream_sse_error_details_are_not_exposed() {
         }
         other => panic!("expected CoreError::External, got {other:?}"),
     }
+}
+fn prompt_cache_chat_usage(protocol: &str) -> Value {
+    match protocol {
+        "deepseek" => json!({
+            "prompt_tokens": 10,
+            "completion_tokens": 2,
+            "prompt_cache_hit_tokens": 4,
+        }),
+        "generic" => json!({
+            "prompt_tokens": 10,
+            "completion_tokens": 2,
+            "prompt_tokens_details": {"cached_tokens": 4},
+        }),
+        "kimi" => json!({
+            "prompt_tokens": 10,
+            "completion_tokens": 2,
+            "prompt_tokens_details": {
+                "cached_tokens": 4,
+                "cache_write_tokens": 5,
+            },
+        }),
+        other => panic!("unexpected Chat protocol {other}"),
+    }
+}
+
+fn prompt_cache_chat_complete(protocol: &str) -> Reply {
+    Reply::json(json!({
+        "id": "chatcmpl-prompt-cache",
+        "model": "gpt-test",
+        "choices": [{
+            "message": {"role": "assistant", "content": "complete"},
+            "finish_reason": "stop",
+        }],
+        "usage": prompt_cache_chat_usage(protocol),
+    }))
+}
+
+fn prompt_cache_chat_stream(protocol: &str) -> Reply {
+    Reply::sse(vec![
+        frame(json!({"choices": [{"index": 0, "delta": {"content": "stream"}}]})),
+        frame(json!({
+            "choices": [{
+                "index": 0,
+                "delta": {},
+                "finish_reason": "stop",
+            }],
+        })),
+        frame(json!({
+            "choices": [],
+            "usage": prompt_cache_chat_usage(protocol),
+        })),
+        "data: [DONE]\n\n".to_string(),
+    ])
+}
+
+fn assert_prompt_cache_implicit(candidate: Option<PromptCacheCandidate>) {
+    let candidate = candidate.expect("configured Chat provider returns a cache candidate");
+    assert_eq!(candidate.version, 1);
+    assert_eq!(candidate.strategy, PromptCacheStrategy::Implicit);
+    assert_eq!(candidate.binding.version, 1);
+    assert_eq!(candidate.binding.digest.len(), 64);
+    assert!(candidate
+        .binding
+        .digest
+        .bytes()
+        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)));
+}
+fn assert_prompt_cache_stream_implicit(
+    candidate: Option<PromptCacheStreamCandidate>,
+) {
+    assert_prompt_cache_implicit(candidate.and_then(PromptCacheStreamCandidate::into_approved));
+}
+
+
+fn assert_prompt_cache_chat_usage(usage: &rcode_protocol::TokenUsage, protocol: &str) {
+    assert_eq!(usage.measured.input_tokens, Some(10));
+    assert_eq!(usage.measured.output_tokens, Some(2));
+    assert_eq!(usage.measured.cache_read_input_tokens, Some(4));
+    assert_eq!(
+        usage.measured.cache_write_input_tokens,
+        (protocol == "kimi").then_some(5)
+    );
+}
+
+async fn prompt_cache_completed_stream(
+    mut stream: rcode_protocol::LlmEventStream,
+) -> rcode_protocol::LlmResponse {
+    while let Some(event) = stream.next().await {
+        if let LlmStreamEvent::Completed(response) = event.expect("valid Chat stream event") {
+            return response;
+        }
+    }
+    panic!("Chat stream ended without a completed response");
+}
+
+#[tokio::test]
+async fn prompt_cache_chat_dialects_keep_wire_and_measurements_unchanged() {
+    let protocols = [("generic", "generic"), ("deepseek", "deepseek"), ("kimi", "kimi")];
+    let mut replies = Vec::new();
+    for (_, protocol) in protocols {
+        replies.push(prompt_cache_chat_complete(protocol));
+        replies.push(prompt_cache_chat_stream(protocol));
+        replies.push(prompt_cache_chat_complete(protocol));
+        replies.push(prompt_cache_chat_stream(protocol));
+    }
+    let server = MockServer::start(replies).await;
+    let env = env();
+    let base_url = format!("{}/v1", server.base_url());
+    let entries = protocols
+        .iter()
+        .map(|(provider_id, protocol)| {
+            (
+                (*provider_id).to_string(),
+                json!({
+                    "kind": "openai_compat",
+                    "chat_protocol": protocol,
+                    "base_url": base_url,
+                    "api_key_env": "MOCK_OPENAI_KEY",
+                    "prompt_cache": {
+                        "scope": format!("account-{provider_id}"),
+                        "explicit_writes": true,
+                    },
+                }),
+            )
+        })
+        .collect::<Map<String, Value>>();
+    let extension = LlmProvidersExtension::with_env(env.clone()).expect("build extension");
+    let mut document = ConfigDocument::new();
+    document.insert(
+        rcode_llm_providers::CONFIG_NAMESPACE.to_string(),
+        json!({"providers": entries}),
+    );
+    let scope = Scope::new_root(document);
+    extension.init(&scope).await.expect("initialize extension");
+    let registry = scope
+        .service::<ProviderRegistry>()
+        .expect("provider registry service");
+    let cache = PromptCacheContext::new(Vec::new(), [7; 32]);
+
+    for (index, (provider_id, protocol)) in protocols.iter().enumerate() {
+        let cached_provider = registry.get(provider_id).expect("configured provider");
+        let mut request = request(0);
+        request.provider = (*provider_id).to_string();
+
+        let complete = cached_provider
+            .complete_with_cache(&scope, &request, &cache)
+            .await
+            .expect("complete Chat request with cache metadata");
+        assert_prompt_cache_implicit(complete.candidate);
+        assert_prompt_cache_chat_usage(&complete.response.usage, protocol);
+
+        let stream = cached_provider
+            .stream_with_cache(&scope, &request, &cache)
+            .await
+            .expect("start Chat stream with cache metadata");
+        assert_prompt_cache_stream_implicit(stream.candidate);
+        let streamed = prompt_cache_completed_stream(stream.stream).await;
+        assert_prompt_cache_chat_usage(&streamed.usage, protocol);
+
+        let mut plain_settings = settings(&base_url);
+        plain_settings.chat_protocol = Some((*protocol).to_string());
+        let plain_provider = OpenAiCompatProvider::new(
+            format!("plain-{provider_id}"),
+            plain_settings,
+            env.clone(),
+        )
+        .expect("build provider without cache policy");
+        let plain_complete = plain_provider
+            .complete(&scope, &request)
+            .await
+            .expect("complete ordinary Chat request");
+        assert_prompt_cache_chat_usage(&plain_complete.usage, protocol);
+        let plain_stream = plain_provider
+            .stream(&scope, &request)
+            .await
+            .expect("start ordinary Chat stream");
+        let plain_streamed = prompt_cache_completed_stream(plain_stream).await;
+        assert_prompt_cache_chat_usage(&plain_streamed.usage, protocol);
+
+        let requests = server.requests();
+        let offset = index * 4;
+        assert_eq!(requests[offset].json(), requests[offset + 2].json());
+        assert_eq!(requests[offset + 1].json(), requests[offset + 3].json());
+        for request in &requests[offset..offset + 2] {
+            let body = request.json();
+            assert!(body.get("cache_control").is_none());
+            assert!(body.get("prompt_cache_options").is_none());
+            assert!(body.get("prompt_cache_key").is_none());
+        }
+    }
+
+    extension.shutdown(&scope).await.expect("shutdown extension");
+}
+#[tokio::test]
+async fn prompt_cache_chat_suppresses_redirect_observation_without_losing_usage() {
+    let redirected_server = MockServer::start(vec![
+        prompt_cache_chat_complete("generic"),
+        prompt_cache_chat_stream("generic"),
+    ])
+    .await;
+    let redirect_target = format!("{}/v1/chat/completions", redirected_server.base_url());
+    let redirect_reply = || {
+        Reply::json_with_headers(
+            307,
+            json!({}),
+            vec![("location".to_string(), redirect_target.clone())],
+        )
+    };
+    let server = MockServer::start(vec![
+        redirect_reply(),
+        prompt_cache_chat_complete("generic"),
+        redirect_reply(),
+        prompt_cache_chat_stream("generic"),
+    ])
+    .await;
+    let env = env();
+    let extension = LlmProvidersExtension::with_env(env.clone()).expect("build extension");
+    let mut document = ConfigDocument::new();
+    document.insert(
+        rcode_llm_providers::CONFIG_NAMESPACE.to_string(),
+        json!({
+            "providers": {
+                "configured": {
+                    "kind": "openai_compat",
+                    "base_url": format!("{}/v1", server.base_url()),
+                    "api_key_env": "MOCK_OPENAI_KEY",
+                    "prompt_cache": {
+                        "scope": "chat-account",
+                        "explicit_writes": true,
+                    },
+                }
+            }
+        }),
+    );
+    let scope = Scope::new_root(document);
+    extension.init(&scope).await.expect("initialize extension");
+    let provider = scope
+        .service::<ProviderRegistry>()
+        .expect("provider registry service")
+        .get("configured")
+        .expect("configured Chat provider");
+    let mut request = request(0);
+    request.provider = "configured".to_string();
+    let cache = PromptCacheContext::new(Vec::new(), [11; 32]);
+
+    let redirected_complete = provider
+        .complete_with_cache(&scope, &request, &cache)
+        .await
+        .expect("complete redirected Chat request");
+    assert!(redirected_complete.candidate.is_none());
+    assert_eq!(redirected_complete.response.message.content, "complete");
+    assert_prompt_cache_chat_usage(&redirected_complete.response.usage, "generic");
+
+    let direct_complete = provider
+        .complete_with_cache(&scope, &request, &cache)
+        .await
+        .expect("complete direct Chat request");
+    assert_prompt_cache_implicit(direct_complete.candidate);
+    assert_eq!(direct_complete.response.message.content, "complete");
+    assert_prompt_cache_chat_usage(&direct_complete.response.usage, "generic");
+
+    let redirected_stream = provider
+        .stream_with_cache(&scope, &request, &cache)
+        .await
+        .expect("start redirected Chat stream");
+    assert!(redirected_stream.candidate.is_none());
+    let redirected_stream_response =
+        prompt_cache_completed_stream(redirected_stream.stream).await;
+    assert_prompt_cache_chat_usage(&redirected_stream_response.usage, "generic");
+
+    let direct_stream = provider
+        .stream_with_cache(&scope, &request, &cache)
+        .await
+        .expect("start direct Chat stream");
+    assert_prompt_cache_stream_implicit(direct_stream.candidate);
+    let direct_stream_response = prompt_cache_completed_stream(direct_stream.stream).await;
+    assert_prompt_cache_chat_usage(&direct_stream_response.usage, "generic");
+
+    let requests = server.requests();
+    let redirected_requests = redirected_server.requests();
+    assert_eq!(requests.len(), 4);
+    assert_eq!(redirected_requests.len(), 2);
+    assert!(requests
+        .iter()
+        .chain(redirected_requests.iter())
+        .all(|recorded| {
+            let body = recorded.json();
+            body.get("cache_control").is_none()
+                && body.get("prompt_cache_options").is_none()
+                && body.get("prompt_cache_key").is_none()
+        }));
+    extension.shutdown(&scope).await.expect("shutdown extension");
+}
+
+#[tokio::test]
+async fn prompt_cache_chat_keeps_native_continuation_validation() {
+    let server = MockServer::start(vec![Reply::status(500), Reply::status(500)]).await;
+    let env = env();
+    let extension = LlmProvidersExtension::with_env(env).expect("build extension");
+    let mut document = ConfigDocument::new();
+    document.insert(
+        rcode_llm_providers::CONFIG_NAMESPACE.to_string(),
+        json!({
+            "providers": {
+                "deepseek": {
+                    "kind": "openai_compat",
+                    "chat_protocol": "deepseek",
+                    "native_context_scope": "native-account",
+                    "base_url": format!("{}/v1", server.base_url()),
+                    "api_key_env": "MOCK_OPENAI_KEY",
+                    "prompt_cache": {
+                        "scope": "cache-account",
+                        "explicit_writes": true,
+                    },
+                }
+            }
+        }),
+    );
+    let scope = Scope::new_root(document);
+    extension.init(&scope).await.expect("initialize extension");
+    let provider = scope
+        .service::<ProviderRegistry>()
+        .expect("provider registry service")
+        .get("deepseek")
+        .expect("configured provider");
+    let mut request = request(0);
+    request.provider = "deepseek".to_string();
+    request.messages[1]
+        .extra
+        .insert(PROVIDER_CONTINUATION_KEY.to_string(), json!({}));
+    let cache = PromptCacheContext::new(Vec::new(), [9; 32]);
+
+    assert!(provider
+        .complete_with_cache(&scope, &request, &cache)
+        .await
+        .is_err());
+    assert!(provider
+        .stream_with_cache(&scope, &request, &cache)
+        .await
+        .is_err());
+    assert_eq!(server.request_count(), 0);
+    extension.shutdown(&scope).await.expect("shutdown extension");
 }

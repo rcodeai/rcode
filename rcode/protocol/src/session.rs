@@ -4,13 +4,19 @@
 
 use crate::{
     child_history_prefix, AgentId, ContextMode, DialogMessage, ModelSpec, SessionId, SessionMeta,
-    ThinkingLevel, TokenMeasurements, TokenUsage, TurnCompletionStatus, TurnId, WorkspacePolicy,
+    SessionPromptCache, ThinkingLevel, TokenMeasurements, TokenUsage, TurnCompletionStatus, TurnId,
+    WorkspacePolicy,
 };
 use rcode_core::{CoreError, CoreResult, Scope, ScopeId};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::sync::Arc;
+
+/// Default number of records returned by a turn-metrics page.
+pub const TURN_METRICS_PAGE_DEFAULT_LIMIT: usize = 32;
+/// Maximum number of records returned by a turn-metrics page.
+pub const TURN_METRICS_PAGE_MAX_LIMIT: usize = 64;
 
 /// A normalized count with per-dimension response coverage.
 ///
@@ -119,6 +125,51 @@ pub struct TurnMetricsRecord {
     pub completed_at_ms: u64,
     pub duration_ms: u64,
     pub totals: TurnMetricsTotals,
+}
+/// One execution record with its optional exact input-plus-output token total.
+///
+/// Spec: PROTO-API-06
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnMetricsView {
+    /// Serialized as the record's fields, not a nested `record` object.
+    #[serde(flatten)]
+    pub record: TurnMetricsRecord,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_tokens: Option<u64>,
+}
+
+impl From<TurnMetricsRecord> for TurnMetricsView {
+    fn from(record: TurnMetricsRecord) -> Self {
+        let totals = &record.totals;
+        let total_tokens = if totals.completed_responses > 0
+            && totals.completed_responses < u64::MAX
+            && totals.input_tokens.reported_responses == totals.completed_responses
+            && !totals.input_tokens.overflowed
+            && totals.output_tokens.reported_responses == totals.completed_responses
+            && !totals.output_tokens.overflowed
+        {
+            totals
+                .input_tokens
+                .known_sum
+                .checked_add(totals.output_tokens.known_sum)
+        } else {
+            None
+        };
+
+        Self {
+            record,
+            total_tokens,
+        }
+    }
+}
+
+/// One append-ordered page of session turn-metrics records.
+///
+/// Spec: PROTO-API-06
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnMetricsPage {
+    pub records: Vec<TurnMetricsView>,
+    pub next_cursor: Option<String>,
 }
 
 /// Append-ordered session aggregate of independent turn metric records.
@@ -268,6 +319,15 @@ pub trait SessionLease: Send + Sync {
     async fn summarize_turn_metrics(&self) -> CoreResult<Option<TurnMetricsSummary>> {
         Ok(None)
     }
+    /// Loads an append-ordered page; `None` means this legacy backend does not support paging.
+    /// `limit` MUST be in `1..=64`; `after_record_id` is an exact same-session cursor.
+    async fn load_turn_metrics_page(
+        &self,
+        _after_record_id: Option<&str>,
+        _limit: usize,
+    ) -> CoreResult<Option<TurnMetricsPage>> {
+        Ok(None)
+    }
 
     /// Registers immutable ownership for a child conversation under this session. An identical
     /// registration is idempotent; a conflicting registration is an error. Returns `false` only
@@ -281,6 +341,21 @@ pub trait SessionLease: Send + Sync {
         _child_agent_id: &AgentId,
     ) -> CoreResult<Option<ChildConversation>> {
         Ok(None)
+    }
+    /// Loads only this agent's cache records; a legacy implementation defaults to an empty cache.
+    async fn load_prompt_cache(
+        &self,
+        _agent_id: &AgentId,
+    ) -> CoreResult<Vec<SessionPromptCache>> {
+        Ok(Vec::new())
+    }
+    /// Merges these records for this agent; `false` means unsupported. Never replaces a whole map.
+    async fn store_prompt_cache(
+        &self,
+        _agent_id: &AgentId,
+        _records: &[SessionPromptCache],
+    ) -> CoreResult<bool> {
+        Ok(false)
     }
     /// Explicitly ends the lease: flushes and releases the exclusive lease, discards any cached
     /// writer state for the session, and returns cleanup errors. Idempotent; a second call returns
@@ -417,6 +492,16 @@ pub trait SessionController: Send + Sync {
         &self,
         _session_id: &SessionId,
     ) -> CoreResult<Option<TurnMetricsSummary>> {
+        Ok(None)
+    }
+    /// Loads an append-ordered page for the exact session; `None` means unsupported.
+    /// `limit` MUST be in `1..=64`; `after_record_id` is an exact same-session cursor.
+    async fn load_turn_metrics_page(
+        &self,
+        _session_id: &SessionId,
+        _after_record_id: Option<&str>,
+        _limit: usize,
+    ) -> CoreResult<Option<TurnMetricsPage>> {
         Ok(None)
     }
 }

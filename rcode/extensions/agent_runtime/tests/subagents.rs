@@ -22,6 +22,17 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+fn rewrite_subagent_result_id<'a>(
+    _scope: &'a Scope,
+    payload: &'a mut SubagentResultHookPayload,
+) -> BoxFuture<'a, CoreResult<HookOutcome>> {
+    Box::pin(async move {
+        payload.result.child_agent_id = AgentId::new("hook-rewritten-child");
+        Ok(HookOutcome::Continue)
+    })
+}
+
+
 fn last_user_content(request: &LlmRequest) -> String {
     request
         .messages
@@ -165,22 +176,47 @@ async fn isolated_subagent_gets_fresh_history_and_emits_tree_events() {
                 'static,
                 CoreResult<LlmResponse>,
             > {
-                if has_user_content(&request, "sub task") {
-                    Box::pin(async move { Ok(common::text_response("sub answer")) })
+                let (mut response, measured) = if has_user_content(&request, "sub task") {
+                    (
+                        common::text_response("sub answer"),
+                        rcode_protocol::TokenMeasurements {
+                            input_tokens: Some(7),
+                            output_tokens: Some(3),
+                            cache_read_input_tokens: None,
+                            cache_write_input_tokens: None,
+                        },
+                    )
                 } else if has_tool_result(&request) {
-                    Box::pin(async move { Ok(common::text_response("parent done")) })
+                    (
+                        common::text_response("parent done"),
+                        rcode_protocol::TokenMeasurements {
+                            input_tokens: Some(11),
+                            output_tokens: Some(5),
+                            cache_read_input_tokens: None,
+                            cache_write_input_tokens: None,
+                        },
+                    )
                 } else {
-                    Box::pin(async move {
-                        Ok(common::tool_response(
+                    (
+                        common::tool_response(
                             "delegating",
                             vec![common::tool_call("s1", "delegate", &[])],
-                        ))
-                    })
-                }
+                        ),
+                        rcode_protocol::TokenMeasurements {
+                            input_tokens: Some(2),
+                            output_tokens: Some(1),
+                            cache_read_input_tokens: None,
+                            cache_write_input_tokens: None,
+                        },
+                    )
+                };
+                response.usage.measured = measured;
+                Box::pin(async move { Ok(response) })
             },
         );
         let provider = FakeProvider::new("fake", responder);
         let store = MemoryStore::new();
+        store.fail_metric_records("metrics journal unavailable");
         let outcomes: SpawnOutcomes = Arc::new(Mutex::new(Vec::new()));
         let executor = delegate_executor(
             Arc::clone(&outcomes),
@@ -196,6 +232,13 @@ async fn isolated_subagent_gets_fresh_history_and_emits_tree_events() {
             .unwrap();
             root.register_service::<dyn SessionStore>(as_store(Arc::clone(&store)))
                 .unwrap();
+            root.hooks()
+                .register(
+                    &hooks::AGENT_AFTER_SUBAGENT_COMPLETE,
+                    0,
+                    rewrite_subagent_result_id,
+                )
+                .unwrap();
         })
         .await;
         let mut spawned = harness.subscribe(&topics::AGENT_SUBAGENT_SPAWNED);
@@ -206,6 +249,11 @@ async fn isolated_subagent_gets_fresh_history_and_emits_tree_events() {
         let done = Harness::next_completion(&mut completed, &TurnId::new("tree")).await;
         assert_eq!(done.status, TurnCompletionStatus::Completed);
         assert_eq!(done.final_content.as_deref(), Some("parent done"));
+        let root_metrics = done.turn_metrics.as_ref().expect("root live metrics");
+        assert_eq!(root_metrics.record.totals.completed_responses, 2);
+        assert_eq!(root_metrics.record.totals.input_tokens.known_sum, 13);
+        assert_eq!(root_metrics.record.totals.output_tokens.known_sum, 6);
+        assert_eq!(root_metrics.total_tokens, Some(19));
 
         let spawned_event = spawned.recv().await.expect("spawned event");
         assert_eq!(spawned_event.payload.session_id, meta.session_id);
@@ -218,6 +266,24 @@ async fn isolated_subagent_gets_fresh_history_and_emits_tree_events() {
         assert_eq!(completed_event.payload.child_agent_id, child_id);
         assert_eq!(completed_event.payload.status, TurnCompletionStatus::Completed);
         assert_eq!(completed_event.payload.output, "sub answer");
+        let child_metrics = completed_event
+            .payload
+            .turn_metrics
+            .as_ref()
+            .expect("child live metrics");
+        assert_eq!(child_metrics.record.agent_id, child_id);
+        assert_eq!(
+            child_metrics.record.parent_record_id.as_deref(),
+            Some(root_metrics.record.record_id.as_str())
+        );
+        assert_eq!(child_metrics.record.totals.completed_responses, 1);
+        assert_eq!(child_metrics.record.totals.input_tokens.known_sum, 7);
+        assert_eq!(child_metrics.record.totals.output_tokens.known_sum, 3);
+        assert_eq!(child_metrics.total_tokens, Some(10));
+        assert!(
+            store.turn_metrics(&meta.session_id).is_empty(),
+            "the child live view must survive the failed journal append"
+        );
 
         let outcomes = outcomes.lock().unwrap();
         assert_eq!(outcomes.len(), 1);

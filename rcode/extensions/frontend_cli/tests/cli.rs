@@ -651,6 +651,7 @@ fn completion(
         final_content: final_content.map(str::to_string),
         error: error.map(str::to_string),
         total_usage: TokenUsage::default(),
+        turn_metrics: None,
     }
 }
 
@@ -1358,6 +1359,7 @@ async fn submits_focused_turn_and_isolates_background_events() {
             status: TurnCompletionStatus::Completed,
             output: "done".to_string(),
             total_usage: TokenUsage::default(),
+            turn_metrics: None,
         },
     )
     .await;

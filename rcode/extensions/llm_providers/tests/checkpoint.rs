@@ -1,4 +1,4 @@
-//! `LLM-ACC-06`: stateless checkpoint participation, restart rebuild, and no-op quiescence.
+//! `LLM-ACC-06` and `LLM-ACC-12`: stateless checkpoint participation, rebuild, and no-op quiescence.
 //!
 //! Every composition explicitly registers `InMemoryCheckpointBackend`, declares root
 //! `Stateless` participation, and owns its loopback servers, channels, and scopes (`CTR-INV-07`).
@@ -7,7 +7,6 @@
 
 mod common;
 
-use async_trait::async_trait;
 use common::{MapEnv, MockServer, Reply};
 use futures_util::StreamExt;
 use rcode_core::{
@@ -17,7 +16,8 @@ use rcode_core::{
 use rcode_llm_providers::{ApiKeySource, LlmProvidersExtension, ProviderSettings};
 use rcode_protocol::{
     DialogMessage, LlmEventStream, LlmProvider, LlmRequest, LlmResponse, LlmStreamEvent,
-    ProviderRegistry,
+    PromptCacheBinding, PromptCacheContext, PromptCacheStrategy, ProviderRegistry,
+    SessionPromptCache, TokenMeasurements,
 };
 use secrecy::SecretString;
 use serde_json::{json, Map, Value};
@@ -167,7 +167,7 @@ struct FakeProvider {
     settings: ProviderSettings,
 }
 
-#[async_trait]
+#[async_trait::async_trait]
 impl LlmProvider for FakeProvider {
     fn id(&self) -> &str {
         &self.id
@@ -186,7 +186,7 @@ struct ThirdPartyExtension {
     provider: Arc<dyn LlmProvider>,
 }
 
-#[async_trait]
+#[async_trait::async_trait]
 impl Extension for ThirdPartyExtension {
     fn name(&self) -> &str {
         "third_party"
@@ -490,4 +490,141 @@ async fn post_checkpoint_work_cancellation_aborts_stream() {
     drop(gate_tx);
 
     engine.shutdown().await.expect("engine shutdown");
+}
+
+fn cache_provider_entry(base_url: &str, scope: &str) -> Value {
+    let mut entry = provider_entry(base_url);
+    entry["prompt_cache"] = json!({ "scope": scope });
+    entry
+}
+
+fn completed_response() -> Value {
+    json!({
+        "id": "resp_checkpoint",
+        "object": "response",
+        "status": "completed",
+        "model": "test-model",
+        "output": [{
+            "id": "msg_checkpoint",
+            "type": "message",
+            "status": "completed",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "checkpoint-cache-ok"}]
+        }],
+        "usage": {"input_tokens": 11, "output_tokens": 3}
+    })
+}
+
+#[tokio::test]
+async fn prompt_cache_provider_config_and_call_context_are_not_checkpointed() {
+    let first_server = MockServer::start(vec![Reply::json(completed_response())]).await;
+    let (_, first_erased) = make_extension(&[(ENV_SENTINEL, SECRET_SENTINEL)]);
+    let backend = Arc::new(InMemoryCheckpointBackend::new());
+    let first = build_engine(
+        document(json!({
+            "openai-main": cache_provider_entry(
+                &format!("{}/v1", first_server.base_url()),
+                "checkpoint-cache-scope-before"
+            )
+        })),
+        vec![first_erased],
+        &backend,
+    );
+    first.init().await.expect("first engine init");
+    let first_scope = first.root_scope();
+    let first_request = request("openai-main");
+    let provider = first_scope
+        .require_service::<ProviderRegistry>()
+        .expect("provider registry")
+        .get("openai-main")
+        .expect("configured OpenAI provider");
+    let binding_digest = "a".repeat(64);
+    let affinity = "b".repeat(64);
+    let cache = PromptCacheContext::new(
+        vec![SessionPromptCache {
+            version: 1,
+            binding: PromptCacheBinding {
+                version: 1,
+                digest: binding_digest.clone(),
+            },
+            strategy: PromptCacheStrategy::OpenaiResponses {
+                affinity: affinity.clone(),
+            },
+            usage: Some(TokenMeasurements {
+                input_tokens: Some(11),
+                output_tokens: Some(3),
+                cache_read_input_tokens: Some(5),
+                cache_write_input_tokens: Some(1),
+            }),
+        }],
+        [0x5a; 32],
+    );
+    let response = provider
+        .complete_with_cache(&first_scope, &first_request, &cache)
+        .await
+        .expect("cache-aware provider call");
+    assert_eq!(response.response.message.content, "checkpoint-cache-ok");
+    assert!(response.candidate.is_none());
+    let first_request = first_server.requests().pop().expect("captured first request");
+    assert!(first_request.json().get("prompt_cache_key").is_none());
+    assert!(first_request.json().get("prompt_cache_options").is_none());
+
+    first.root_scope().request_shutdown();
+    first.run().await.expect("first engine commits stateless generation");
+    let generation = backend
+        .load_latest()
+        .await
+        .expect("read in-memory generation")
+        .expect("generation is committed");
+    assert!(generation.participants.is_empty());
+    let rendered = format!("{generation:?}");
+    for cache_material in [
+        "checkpoint-cache-scope-before",
+        binding_digest.as_str(),
+        affinity.as_str(),
+    ] {
+        assert!(!rendered.contains(cache_material));
+    }
+
+    let second_server = MockServer::start(vec![Reply::json(completed_response())]).await;
+    let (_, second_erased) = make_extension(&[(ENV_SENTINEL, SECRET_SENTINEL)]);
+    let second = build_engine(
+        document(json!({
+            "openai-current": cache_provider_entry(
+                &format!("{}/v1", second_server.base_url()),
+                "checkpoint-cache-scope-after"
+            )
+        })),
+        vec![second_erased],
+        &backend,
+    );
+    second.init().await.expect("restore rebuilds current config");
+    let second_scope = second.root_scope();
+    let registry = second_scope
+        .require_service::<ProviderRegistry>()
+        .expect("restored provider registry");
+    assert_eq!(registry.list(), vec!["openai-current".to_string()]);
+    assert!(registry.get("openai-main").is_none());
+
+    let cold_cache = PromptCacheContext::new(Vec::new(), [0x3c; 32]);
+    let second_request = request("openai-current");
+    let restored_provider = registry
+        .get("openai-current")
+        .expect("current configured provider");
+    let restored_response = restored_provider
+        .complete_with_cache(&second_scope, &second_request, &cold_cache)
+        .await
+        .expect("restored cache-aware provider call");
+    assert_eq!(
+        restored_response.response.message.content,
+        "checkpoint-cache-ok"
+    );
+    assert!(restored_response.candidate.is_none());
+    let restored_request = second_server
+        .requests()
+        .pop()
+        .expect("captured restored request");
+    assert!(restored_request.json().get("prompt_cache_key").is_none());
+    assert!(restored_request.json().get("prompt_cache_options").is_none());
+    second.shutdown().await.expect("second engine shutdown");
 }

@@ -1,6 +1,8 @@
 //! Configuration redaction and serialization tests (`LLM-API-02`, `LLM-ACC-01`).
 
-use rcode_llm_providers::{ApiKeySource, LlmProvidersConfig, ProviderEntryConfig, ProviderSettings};
+use rcode_llm_providers::{
+    ApiKeySource, LlmProvidersConfig, PromptCacheConfig, ProviderEntryConfig, ProviderSettings,
+};
 use secrecy::SecretString;
 use serde_json::json;
 use std::collections::HashMap;
@@ -63,6 +65,10 @@ fn provider_entry_debug_redacts_inline_api_key() {
         kind: "openai".to_string(),
         chat_protocol: None,
         native_context_scope: Some("private-entry-scope".to_string()),
+        prompt_cache: Some(PromptCacheConfig {
+            scope: "private-prompt-cache-scope".to_string(),
+            explicit_writes: false,
+        }),
         base_url: None,
         api_key_env: None,
         api_key: Some(api_key.to_string()),
@@ -74,6 +80,7 @@ fn provider_entry_debug_redacts_inline_api_key() {
     assert!(rendered.contains("[REDACTED]"));
     assert!(!rendered.contains("private-entry-scope"));
     assert!(!rendered.contains(api_key));
+    assert!(!rendered.contains("private-prompt-cache-scope"));
 }
 
 #[test]
@@ -86,6 +93,7 @@ fn configuration_snapshots_store_env_names_not_plaintext_secrets() {
                     kind: "openai".to_string(),
                     chat_protocol: None,
                     native_context_scope: None,
+                    prompt_cache: None,
                     base_url: None,
                     api_key_env: Some("OPENAI_API_KEY".to_string()),
                     api_key: None,
@@ -103,6 +111,7 @@ fn configuration_snapshots_store_env_names_not_plaintext_secrets() {
                     kind: "openai_compat".to_string(),
                     chat_protocol: Some("generic".to_string()),
                     native_context_scope: Some("local-account-scope".to_string()),
+                    prompt_cache: None,
                     base_url: Some("http://127.0.0.1:11434/v1".to_string()),
                     api_key_env: None,
                     api_key: None,
@@ -165,3 +174,61 @@ fn provider_entry_defaults_missing_inline_api_key() {
     assert!(serialized.get("chat_protocol").is_none());
     assert!(serialized.get("native_context_scope").is_none());
 }
+#[test]
+fn prompt_cache_configuration_is_optional_strict_and_defaults_writes_off() {
+    let legacy: ProviderEntryConfig =
+        serde_json::from_value(json!({"kind": "openai"})).expect("deserialize old config");
+    assert!(legacy.prompt_cache.is_none());
+
+    let default_policy: ProviderEntryConfig = serde_json::from_value(json!({
+        "kind": "openai",
+        "base_url": "https://api.openai.com/v1",
+        "api_key_env": "OPENAI_API_KEY",
+        "extra_headers": { "x-client-name": "rcode" },
+        "prompt_cache": { "scope": "account-route-a" }
+    }))
+    .expect("deserialize prompt-cache config");
+    let policy = default_policy.prompt_cache.expect("configured policy");
+    assert_eq!(policy.scope, "account-route-a");
+    assert!(!policy.explicit_writes);
+    assert_eq!(
+        default_policy.base_url.as_deref(),
+        Some("https://api.openai.com/v1")
+    );
+    assert_eq!(
+        default_policy.api_key_env.as_deref(),
+        Some("OPENAI_API_KEY")
+    );
+    assert_eq!(
+        default_policy.extra_headers.get("x-client-name").map(String::as_str),
+        Some("rcode")
+    );
+
+    let explicit_policy: ProviderEntryConfig = serde_json::from_value(json!({
+        "kind": "anthropic",
+        "prompt_cache": { "scope": "account-route-b", "explicit_writes": true }
+    }))
+    .expect("deserialize explicit-write policy");
+    assert!(
+        explicit_policy
+            .prompt_cache
+            .expect("configured policy")
+            .explicit_writes
+    );
+
+    for invalid in [
+        json!({"kind": "openai", "prompt_cache": {}}),
+        json!({
+            "kind": "openai",
+            "prompt_cache": { "scope": "account-route-a", "unknown": true }
+        }),
+        json!({"kind": "openai", "prompt_cache": ["account-route-a"]}),
+        json!({"kind": "openai", "prompt_cache": ["account-route-a", true]}),
+    ] {
+        assert!(
+            serde_json::from_value::<ProviderEntryConfig>(invalid).is_err(),
+            "invalid prompt-cache config must be rejected"
+        );
+    }
+}
+

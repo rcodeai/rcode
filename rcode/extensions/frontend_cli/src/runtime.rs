@@ -3544,6 +3544,7 @@ mod transcript_isolation_tests {
                     final_content: None,
                     error: Some("provider failure".to_string()),
                     total_usage: TokenUsage::default(),
+                    turn_metrics: None,
                 })),
             )
             .await
@@ -3971,6 +3972,7 @@ mod transcript_isolation_tests {
                 final_content: Some("background chunk".to_string()),
                 error: None,
                 total_usage: TokenUsage::default(),
+                turn_metrics: None,
             })))
             .await
             .expect("background completion handles");
@@ -4278,6 +4280,7 @@ mod thinking_tests {
                 final_content: Some("answer".to_string()),
                 error: None,
                 total_usage: TokenUsage::default(),
+                turn_metrics: None,
             })))
             .await
             .expect("turn completion handles");
@@ -4321,6 +4324,7 @@ mod thinking_tests {
             final_content: Some(content.to_string()),
             error: None,
             total_usage: TokenUsage::default(),
+            turn_metrics: None,
         }))
     }
 

@@ -492,6 +492,7 @@ mod tests {
             final_content: Some("X".to_string()),
             error: None,
             total_usage: TokenUsage::default(),
+            turn_metrics: None,
         }
     }
 

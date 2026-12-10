@@ -7,8 +7,9 @@
 mod common;
 
 use common::{
-    as_executor, as_provider, as_store, config_document, ok_results, subagent_spec, text_response,
-    tool_call, tool_response, within, FakeExecutor, FakeProvider, Gate, MemoryStore, Respond,
+    as_cache_provider, as_executor, as_provider, as_store, config_document, ok_results,
+    subagent_spec, text_response, tool_call, tool_response, within, FakeExecutor, FakeProvider,
+    Gate, MemoryStore, PromptCacheOutcome, PromptCacheProvider, PromptCacheRespond, Respond,
 };
 use rcode_agent_runtime::{create_extension, AgentRuntimeConfig};
 use rcode_core::{
@@ -18,8 +19,9 @@ use rcode_core::{
 };
 use rcode_protocol::{
     hooks, keys, topics, AgentContextState, AgentId, AgentMailboxMessage, ArtifactEntry,
-    ArtifactStore, ContextMode, ProviderRegistry, Role, SessionController, SessionId, SessionMeta,
-    SessionLease, SessionStore, SubagentSpawner, ToolRegistry, TurnCompletionStatus, TurnId,
+    ArtifactStore, ContextMode, PromptCacheBinding, PromptCacheCandidate, PromptCacheStrategy,
+    ProviderRegistry, Role, SessionController, SessionId, SessionMeta, SessionLease, SessionStore,
+    SubagentSpawner, TokenMeasurements, ToolRegistry, TurnCompletionStatus, TurnId,
     TurnSubmittedEvent,
 };
 use std::collections::BTreeMap;
@@ -2880,6 +2882,193 @@ async fn drain_producers_waits_for_a_controller_call_admitted_during_the_phase()
             "the controller call admitted during DrainProducers is captured"
         );
         harness.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn prompt_cache_fallback_checkpoint_restores_without_cache_records() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "checkpoint-cache".to_string(),
+            default_model: "cache-model".to_string(),
+            stream_responses: false,
+            ..AgentRuntimeConfig::default()
+        };
+        let binding = PromptCacheBinding {
+            version: 1,
+            digest: "c".repeat(64),
+        };
+        let measured = rcode_protocol::TokenMeasurements {
+            input_tokens: Some(18),
+            output_tokens: Some(5),
+            cache_write_input_tokens: Some(2),
+            ..TokenMeasurements::default()
+        };
+        let responder: PromptCacheRespond = Arc::new({
+            let binding = binding.clone();
+            move |_scope, _invocation, _index| {
+                let binding = binding.clone();
+                Box::pin(async move {
+                    let mut response = text_response("fallback checkpoint response");
+                    response.usage.measured = measured;
+                    Ok(PromptCacheOutcome::Complete {
+                        response,
+                        candidate: Some(PromptCacheCandidate {
+                            version: 1,
+                            binding,
+                            strategy: PromptCacheStrategy::Implicit,
+                        }),
+                    })
+                })
+            }
+        });
+        let provider = PromptCacheProvider::new("checkpoint-cache", responder);
+        let backend = Arc::new(InMemoryCheckpointBackend::new());
+
+        let engine = EngineBuilder::new()
+            .register_arc(create_extension().expect("agent_runtime factory"))
+            .expect("register agent_runtime")
+            .with_initial_config(config_document(&config))
+            .with_root_checkpoint_participation(CheckpointParticipation::Stateless)
+            .with_checkpoint_preparation_timeout(Duration::from_secs(30))
+            .with_shutdown_timeout(Duration::from_secs(5))
+            .build()
+            .expect("build initial fallback engine");
+        let root = engine.root_scope();
+        let backend_service: Arc<dyn CheckpointBackend> = backend.clone();
+        root.register_service::<dyn CheckpointBackend>(backend_service)
+            .expect("register checkpoint backend");
+        let providers = Arc::new(ProviderRegistry::new());
+        providers
+            .register(as_cache_provider(Arc::clone(&provider)))
+            .expect("register prompt-cache provider");
+        root.register_service::<ProviderRegistry>(providers)
+            .expect("register provider registry");
+        root.register_service::<ToolRegistry>(Arc::new(ToolRegistry::new()))
+            .expect("register tool registry");
+
+        let engine = Arc::new(engine);
+        engine.init().await.expect("initialize initial fallback engine");
+        let controller = root
+            .require_service::<dyn SessionController>()
+            .expect("session controller");
+        let session = controller
+            .create_session(None, Vec::new(), BTreeMap::new())
+            .await
+            .expect("create fallback session");
+        let mut completed = root
+            .event_bus()
+            .subscribe(&topics::SESSION_TURN_COMPLETED, ScopeFilter::All)
+            .expect("subscribe to fallback completions");
+        let run_engine = Arc::clone(&engine);
+        let engine_task = tokio::spawn(async move {
+            let run_result = run_engine.run().await;
+            let shutdown_result = run_engine.shutdown().await;
+            run_result.and(shutdown_result)
+        });
+
+        submit(&root, &session.session_id, "cache-fallback-first", "first").await;
+        assert_eq!(
+            common::Harness::next_completion(
+                &mut completed,
+                &TurnId::new("cache-fallback-first"),
+            )
+            .await
+            .status,
+            TurnCompletionStatus::Completed
+        );
+        submit(&root, &session.session_id, "cache-fallback-hit", "second").await;
+        assert_eq!(
+            common::Harness::next_completion(
+                &mut completed,
+                &TurnId::new("cache-fallback-hit"),
+            )
+            .await
+            .status,
+            TurnCompletionStatus::Completed
+        );
+
+        root.request_shutdown();
+        tokio::time::timeout(Duration::from_secs(5), engine_task)
+            .await
+            .expect("initial fallback engine checkpoints")
+            .expect("initial fallback engine task joins")
+            .expect("initial fallback engine lifecycle succeeds");
+        let checkpoint = backend
+            .load_latest()
+            .await
+            .expect("load fallback checkpoint")
+            .expect("fallback checkpoint committed");
+        let payload = payload_of(&checkpoint, "agent_runtime");
+        let payload_value: serde_json::Value =
+            serde_json::from_slice(&payload).expect("parse fallback runtime checkpoint");
+        assert_eq!(payload_value["store_mode"], "fallback");
+        assert!(!payload_value.to_string().contains(&binding.digest));
+
+        let engine = EngineBuilder::new()
+            .register_arc(create_extension().expect("agent_runtime factory"))
+            .expect("register agent_runtime")
+            .with_initial_config(config_document(&config))
+            .with_root_checkpoint_participation(CheckpointParticipation::Stateless)
+            .with_checkpoint_preparation_timeout(Duration::from_secs(30))
+            .with_shutdown_timeout(Duration::from_secs(5))
+            .build()
+            .expect("build restored fallback engine");
+        let root = engine.root_scope();
+        let backend_service: Arc<dyn CheckpointBackend> = backend;
+        root.register_service::<dyn CheckpointBackend>(backend_service)
+            .expect("register checkpoint backend");
+        let providers = Arc::new(ProviderRegistry::new());
+        providers
+            .register(as_cache_provider(Arc::clone(&provider)))
+            .expect("register restored prompt-cache provider");
+        root.register_service::<ProviderRegistry>(providers)
+            .expect("register provider registry");
+        root.register_service::<ToolRegistry>(Arc::new(ToolRegistry::new()))
+            .expect("register tool registry");
+        let engine = Arc::new(engine);
+        engine.init().await.expect("restore fallback runtime checkpoint");
+        let mut completed = root
+            .event_bus()
+            .subscribe(&topics::SESSION_TURN_COMPLETED, ScopeFilter::All)
+            .expect("subscribe to restored fallback completions");
+        let run_engine = Arc::clone(&engine);
+        let engine_task = tokio::spawn(async move {
+            let run_result = run_engine.run().await;
+            let shutdown_result = run_engine.shutdown().await;
+            run_result.and(shutdown_result)
+        });
+        submit(
+            &root,
+            &session.session_id,
+            "cache-fallback-restored",
+            "after restore",
+        )
+        .await;
+        assert_eq!(
+            common::Harness::next_completion(
+                &mut completed,
+                &TurnId::new("cache-fallback-restored"),
+            )
+            .await
+            .status,
+            TurnCompletionStatus::Completed
+        );
+
+        let invocations = provider.invocations();
+        assert_eq!(invocations.len(), 3);
+        assert!(invocations[0].records.is_empty());
+        assert_eq!(invocations[1].records.len(), 1);
+        assert_eq!(invocations[1].records[0].binding, binding);
+        assert!(invocations[2].records.is_empty());
+
+        root.request_shutdown();
+        tokio::time::timeout(Duration::from_secs(5), engine_task)
+            .await
+            .expect("restored fallback engine checkpoints")
+            .expect("restored fallback engine task joins")
+            .expect("restored fallback engine lifecycle succeeds");
     })
     .await;
 }

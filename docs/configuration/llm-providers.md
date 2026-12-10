@@ -24,6 +24,7 @@ For `rcode-chatbot` and `rcode-daemon`, add provider entries to the default `~/.
 | `api_key_env` | Optional string. | Names the environment variable containing the API key. A non-empty value in that variable always overrides `api_key`. When omitted, `openai` reads `OPENAI_API_KEY`, `anthropic` reads `ANTHROPIC_API_KEY`, and `deepseek_responses` reads `DEEPSEEK_API_KEY`; `openai_compat` has no default key variable. A custom name must not be blank. |
 | `chat_protocol` | Optional string; valid only for `openai_compat`; defaults to `"generic"`. | Selects the Chat Completions dialect: `"generic"`, `"deepseek"`, or `"kimi"`. DeepSeek and Kimi Chat must be opted into explicitly; rcode does not infer them from provider ID, model, or URL. |
 | `native_context_scope` | Optional nonsecret string; unset by default. | Stable label for the configured endpoint, upstream account, or routing identity. For adapters that support native continuation, the label must be nonempty after trimming and must change whenever that identity changes. It must not contain credentials or raw secret routing material. When omitted, native continuation cannot be replayed; ordinary provider requests still work. |
+| `prompt_cache` | Optional strict object; no default. | Requires a nonempty, nonsecret `scope` label for the upstream account and route authority. `explicit_writes` is optional and defaults to `false`. See [Prompt caching](#prompt-caching). |
 | `default_timeout_ms` | Optional positive integer in milliseconds; no provider-level deadline if omitted. | Fallback deadline only when a request does not provide its own timeout. `0` is invalid here. |
 | `default_max_retries` | Optional unsigned integer; no retries if omitted. | Fallback retry count only when a request does not provide its own count. The value counts retries after the first attempt; `0` disables retries. The adapter retries eligible transient failures, not every API error. |
 | `extra_headers` | Map of header names to string values; defaults to `{}`. | Adds static HTTP request headers for this provider. Header names and values must be valid HTTP headers. Values are literal configuration text, so do not put secrets in a committed TOML file. |
@@ -62,6 +63,19 @@ Supported adapters may return native provider state as an opaque `provider_conti
 For Anthropic, a request with prior tool calls is eligible only when every prior assistant tool-call message has a matching native continuation envelope; the adapter requires a configured nonsecret `native_context_scope` and rejects missing envelopes—including those in legacy history—before HTTP, while history with no prior tool calls remains eligible.
 
 The complete native payload remains attached to the assistant message and is retained by session history, checkpoints, and completed-response events. Provider-returned payloads may contain sensitive data, so treat those stores and event consumers accordingly. Native continuation does not change existing history trimming or checkpoint retention behavior. `LLM_BEFORE_REQUEST` receives request-message copies with both `provider_continuation` and `thinking_display` removed; `LLM_AFTER_RESPONSE` does not receive the native envelope. Unrelated message and response data remains available to the hooks.
+
+## Prompt caching
+
+Prompt caching is optional and separate from `native_context_scope`. A `prompt_cache.scope` label must be nonsecret and stable for one upstream account and route authority; rotate it whenever that identity changes. It is used only in an opaque local binding and is never sent as a raw routing label.
+
+New cache controls are limited to the exact first-party endpoints:
+
+- **OpenAI Responses (`kind = "openai"`)** uses only an opaque `prompt_cache_key` for affinity when the exact `https://api.openai.com/v1/responses` HTTPS URL, default port, canonical path, and configured scope are verified. Affinity is independent of model names and does not rely on a model allowlist. OpenAI caching remains implicit; rcode does not add explicit breakpoints, TTL options, or paid-write overrides. `explicit_writes` does not add an OpenAI write directive.
+- **Anthropic Messages (`kind = "anthropic"`)** is eligible only at the exact `https://api.anthropic.com/v1/messages` URL, with the default HTTPS port and no userinfo, query, or fragment. `explicit_writes = true` opts into the provider's default ephemeral marker and five-minute lifetime.
+
+Configured headers that could alter authority, authentication, account selection, routing, or protocol suppress cache controls when their effective values cannot be verified. A recognized proxy environment setting also suppresses them; ordinary headers and reqwest's proxy behavior are preserved. Other dialects and custom or compatible endpoints receive no inferred cache controls.
+
+Anthropic's explicit prompt-cache writes may incur additional token charges and follow the provider's stated retention policy. Leaving `explicit_writes` off suppresses rcode's explicit write directives, but does not disable implicit caching or implicit writes the upstream performs by default. Requests that include new cache controls do not follow redirects.
 
 ## Examples
 

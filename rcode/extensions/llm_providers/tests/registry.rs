@@ -10,7 +10,8 @@ use rcode_core::{
     Extension, Scope,
 };
 use rcode_llm_providers::{
-    create_extension, LlmProvidersConfig, LlmProvidersExtension, ProviderEntryConfig,
+    create_extension, LlmProvidersConfig, LlmProvidersExtension, PromptCacheConfig,
+    ProviderEntryConfig,
 };
 use rcode_protocol::{
     LlmEventStream, LlmProvider, LlmRequest, LlmResponse, ProviderRegistry,
@@ -55,6 +56,7 @@ fn entry(kind: &str, base_url: &str) -> ProviderEntryConfig {
         kind: kind.to_string(),
         chat_protocol: None,
         native_context_scope: None,
+        prompt_cache: None,
         base_url: Some(base_url.to_string()),
         api_key_env: Some("MOCK_CONFIG_KEY".to_string()),
         api_key: None,
@@ -181,6 +183,7 @@ async fn init_preserves_third_party_providers_and_reload_upserts_and_removes() {
             kind: "openai".to_string(),
             chat_protocol: None,
             native_context_scope: None,
+            prompt_cache: None,
             base_url: Some("not a url".to_string()),
             api_key_env: Some("MOCK_CONFIG_KEY".to_string()),
             api_key: None,
@@ -322,6 +325,7 @@ async fn init_rejects_invalid_startup_configuration() {
             kind: "openai".to_string(),
             chat_protocol: None,
             native_context_scope: None,
+            prompt_cache: None,
             base_url: Some("not a url".to_string()),
             api_key_env: None,
             api_key: None,
@@ -363,6 +367,7 @@ async fn config_validate_rejects_unsupported_kinds_and_bad_timeouts() {
             kind: "mystery".to_string(),
             chat_protocol: None,
             native_context_scope: None,
+            prompt_cache: None,
             base_url: Some("http://127.0.0.1:9/v1".to_string()),
             api_key_env: None,
             api_key: None,
@@ -389,6 +394,7 @@ async fn config_validate_rejects_unsupported_kinds_and_bad_timeouts() {
             kind: "openai".to_string(),
             chat_protocol: None,
             native_context_scope: None,
+            prompt_cache: None,
             base_url: Some("http://127.0.0.1:9/v1".to_string()),
             api_key: None,
             api_key_env: None,
@@ -467,6 +473,29 @@ async fn config_validate_rejects_unsupported_kinds_and_bad_timeouts() {
         }
         other => panic!("expected ConfigReloadRejected, got {other:?}"),
     }
+    let empty_prompt_cache_scope = config(&[(
+        "openai",
+        ProviderEntryConfig {
+            prompt_cache: Some(PromptCacheConfig {
+                scope: " \t ".to_string(),
+                explicit_writes: true,
+            }),
+            ..entry("openai", "http://127.0.0.1:9/v1")
+        },
+    )]);
+    let error = scope
+        .config_store()
+        .propose_reload(&scope, empty_prompt_cache_scope)
+        .await
+        .expect_err("an empty prompt-cache scope is rejected");
+    match error {
+        CoreError::ConfigReloadRejected { reason } => {
+            assert!(reason.contains("prompt_cache.scope must not be empty"));
+            assert!(!reason.contains(" \t "));
+        }
+        other => panic!("expected ConfigReloadRejected, got {other:?}"),
+    }
+
 
     #[cfg(feature = "openai-compat")]
     {
@@ -476,6 +505,7 @@ async fn config_validate_rejects_unsupported_kinds_and_bad_timeouts() {
                 kind: "openai_compat".to_string(),
                 chat_protocol: None,
                 native_context_scope: None,
+                prompt_cache: None,
                 base_url: None,
                 api_key_env: None,
                 api_key: None,
@@ -546,4 +576,46 @@ async fn config_validate_rejects_unsupported_kinds_and_bad_timeouts() {
             .await
             .expect("deepseek_responses is a supported openai-compat kind");
     }
+}
+#[tokio::test]
+async fn reload_rejects_positional_prompt_cache_without_replacing_provider() {
+    let extension = LlmProvidersExtension::with_env(environment()).expect("extension");
+    let scope = Scope::new_root(config(&[(
+        "openai",
+        entry("openai", "https://api.openai.com/v1"),
+    )]));
+    extension.init(&scope).await.expect("initialize extension");
+    scope
+        .config_store()
+        .freeze_startup()
+        .expect("freeze startup configuration");
+
+    let registry = scope
+        .service::<ProviderRegistry>()
+        .expect("provider registry");
+    let original = registry.get("openai").expect("configured provider");
+    let mut malformed = ConfigDocument::new();
+    malformed.insert(
+        "llm_providers".to_string(),
+        json!({
+            "providers": {
+                "openai": {
+                    "kind": "openai",
+                    "base_url": "https://api.openai.com/v1",
+                    "prompt_cache": ["account-route", true]
+                }
+            }
+        }),
+    );
+
+    let error = scope
+        .config_store()
+        .propose_reload(&scope, malformed)
+        .await
+        .expect_err("positional prompt-cache config must be rejected");
+    assert!(matches!(error, CoreError::ConfigReloadRejected { .. }));
+    let current = registry
+        .get("openai")
+        .expect("invalid reload keeps the current provider");
+    assert!(Arc::ptr_eq(&current, &original));
 }

@@ -5,6 +5,7 @@
 use crate::CONFIG_NAMESPACE;
 use rcode_core::{CoreError, CoreResult, DurationResolver, DurationUnit};
 use secrecy::{ExposeSecret, SecretString};
+use serde::de::{self, MapAccess, Visitor};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fmt;
@@ -81,6 +82,78 @@ impl ApiKeySource {
     }
 }
 
+/// Optional provider-scoped prompt-cache policy.
+///
+/// The scope is a nonsecret label for one upstream account and route authority.
+#[derive(Clone, serde::Serialize)]
+pub struct PromptCacheConfig {
+    pub scope: String,
+    pub explicit_writes: bool,
+}
+
+impl<'de> serde::Deserialize<'de> for PromptCacheConfig {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct PromptCacheConfigVisitor;
+
+        impl<'de> Visitor<'de> for PromptCacheConfigVisitor {
+            type Value = PromptCacheConfig;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a prompt-cache object with named fields")
+            }
+
+            fn visit_map<M>(self, mut map: M) -> Result<Self::Value, M::Error>
+            where
+                M: MapAccess<'de>,
+            {
+                let mut scope = None;
+                let mut explicit_writes = None;
+                while let Some(field) = map.next_key::<String>()? {
+                    match field.as_str() {
+                        "scope" => {
+                            if scope.is_some() {
+                                return Err(de::Error::duplicate_field("scope"));
+                            }
+                            scope = Some(map.next_value()?);
+                        }
+                        "explicit_writes" => {
+                            if explicit_writes.is_some() {
+                                return Err(de::Error::duplicate_field("explicit_writes"));
+                            }
+                            explicit_writes = Some(map.next_value()?);
+                        }
+                        _ => {
+                            return Err(de::Error::unknown_field(
+                                &field,
+                                &["scope", "explicit_writes"],
+                            ));
+                        }
+                    }
+                }
+
+                Ok(PromptCacheConfig {
+                    scope: scope.ok_or_else(|| de::Error::missing_field("scope"))?,
+                    explicit_writes: explicit_writes.unwrap_or_default(),
+                })
+            }
+        }
+
+        deserializer.deserialize_map(PromptCacheConfigVisitor)
+    }
+}
+
+impl fmt::Debug for PromptCacheConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PromptCacheConfig")
+            .field("scope", &"[REDACTED]")
+            .field("explicit_writes", &self.explicit_writes)
+            .finish()
+    }
+}
+
 /// One provider registration entry inside the `"llm_providers"` namespace.
 ///
 /// Spec: LLM-API-02
@@ -95,6 +168,9 @@ pub struct ProviderEntryConfig {
     /// Omission disables native continuation; the label is intentionally absent from `Debug`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_context_scope: Option<String>,
+    /// Optional provider prompt-cache policy; omission keeps existing wire behavior.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_cache: Option<PromptCacheConfig>,
     /// Single canonical base URL (endpoint path is appended by the adapter). `None` uses the
     /// kind's built-in default; `"openai_compat"` requires an explicit value.
     #[serde(default)]
@@ -130,6 +206,7 @@ impl fmt::Debug for ProviderEntryConfig {
             .field("default_timeout_ms", &self.default_timeout_ms)
             .field("default_max_retries", &self.default_max_retries)
             .field("extra_header_names", &header_names)
+            .field("prompt_cache", &self.prompt_cache)
             .finish()
     }
 }
@@ -269,6 +346,16 @@ pub(crate) fn validate_config(config: &LlmProvidersConfig) -> Result<(), String>
                 "provider '{provider_id}': native_context_scope must not be empty"
             ));
         }
+        if entry
+            .prompt_cache
+            .as_ref()
+            .is_some_and(|policy| policy.scope.trim().is_empty())
+        {
+            return Err(format!(
+                "provider '{provider_id}': prompt_cache.scope must not be empty"
+            ));
+        }
+
         match &entry.base_url {
             Some(base_url) => validate_base_url(provider_id, base_url)?,
             None if kind == "openai_compat" => {

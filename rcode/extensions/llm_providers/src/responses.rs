@@ -6,27 +6,33 @@
 //!
 //! Spec: LLM-API-03, LLM-ACC-02
 
-use crate::config::{EnvSource, ProviderSettings};
+use crate::config::{EnvSource, PromptCacheConfig, ProviderSettings};
 use crate::schema::{
     arguments_from_value, parse_arguments_json, tool_json_schema, validate_tool_call_ids,
 };
 use crate::sse::{stream_response, Assembled, AssembledDelta, SseAssembler, SseEvent};
-use crate::transport::{AuthStyle, DiagnosticPolicy, WireClient};
+use crate::transport::{
+    AuthStyle, DiagnosticPolicy, ObservedHttpClient, RedirectMode, WireClient,
+};
 use crate::{external, now_ms};
 use rcode_core::{CoreResult, Scope};
 use rcode_protocol::{
-    native_continuation_prefix_bytes, DialogMessage, LlmEventStream, LlmProvider, LlmRequest,
-    LlmResponse, NativeContinuationCapability, NativeContinuationDialect, ProviderContinuation,
-    Role, ThinkingLevel, TokenMeasurements, TokenUsage, ToolCallRequest, PROVIDER_CONTINUATION_KEY,
-    TOOL_RESULT_IS_ERROR_KEY,
+    native_continuation_prefix_bytes, DialogMessage, LlmEventStream, LlmPromptCacheResponse,
+    LlmPromptCacheStream, LlmProvider, LlmRequest, LlmResponse, NativeContinuationCapability,
+    NativeContinuationDialect, PromptCacheBinding, PromptCacheCandidate, PromptCacheContext,
+    PromptCacheStrategy, PromptCacheStreamApproval, PromptCacheStreamCandidate,
+    ProviderContinuation, Role, ThinkingLevel, TokenMeasurements, TokenUsage, ToolCallRequest,
+    PROVIDER_CONTINUATION_KEY, TOOL_RESULT_IS_ERROR_KEY,
 };
-use reqwest::Client;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::ops::Range;
 use std::sync::Arc;
+
+const PROMPT_CACHE_VERSION: u32 = 1;
+const PROMPT_CACHE_AFFINITY_DOMAIN: &[u8] = b"rcode.openai-responses.affinity.v1\0";
 
 /// Responses API dialect selected by the provider kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,25 +71,23 @@ impl ResponsesProvider {
         dialect: ResponsesDialect,
         env: Arc<dyn EnvSource>,
     ) -> CoreResult<Self> {
-        let client = Client::builder()
-            .user_agent(crate::USER_AGENT)
-            .build()
-            .map_err(|error| {
-                external(format!(
-                    "failed to build HTTP client: {}",
-                    error.without_url()
-                ))
-            })?;
-        Self::with_client(client, provider_id, settings, dialect, env)
+        let client = ObservedHttpClient::build(crate::USER_AGENT).map_err(|error| {
+            external(format!(
+                "failed to build HTTP client: {}",
+                error.without_url()
+            ))
+        })?;
+        Self::with_client(client, provider_id, settings, dialect, env, None)
     }
 
     /// Builds a provider over the extension's shared HTTP client.
     pub(crate) fn with_client(
-        client: Client,
+        client: ObservedHttpClient,
         provider_id: impl Into<String>,
         settings: ProviderSettings,
         dialect: ResponsesDialect,
         env: Arc<dyn EnvSource>,
+        prompt_cache: Option<PromptCacheConfig>,
     ) -> CoreResult<Self> {
         let provider_id = provider_id.into();
         let continuation = match settings.native_context_scope.as_deref() {
@@ -112,12 +116,139 @@ impl ResponsesProvider {
             diagnostic_policy,
             env,
         )?;
+        let control_endpoint = match dialect {
+            ResponsesDialect::Openai => Some(("api.openai.com", "/v1/responses")),
+            ResponsesDialect::Deepseek => None,
+        };
+        let wire = wire.with_prompt_cache(prompt_cache, control_endpoint)?;
         Ok(Self {
             wire,
             dialect,
             continuation,
         })
     }
+
+    fn prepare_request(
+        &self,
+        req: &LlmRequest,
+        stream: bool,
+        cache: Option<&PromptCacheContext>,
+    ) -> CoreResult<PreparedResponsesRequest> {
+        let (mut body, continuation) = request_body(
+            self.wire.provider_id(),
+            self.dialect,
+            req,
+            stream,
+            self.continuation.as_ref(),
+        )?;
+        let (candidate, cache_controlled) = cache.map_or((None, false), |cache| {
+            apply_prompt_cache(&self.wire, self.dialect, &req.model, &mut body, cache)
+        });
+        Ok(PreparedResponsesRequest {
+            body,
+            continuation,
+            candidate,
+            redirect_mode: if cache_controlled {
+                RedirectMode::Disabled
+            } else {
+                RedirectMode::Normal
+            },
+        })
+    }
+
+    async fn complete_request(
+        &self,
+        scope: &Scope,
+        req: &LlmRequest,
+        cache: Option<&PromptCacheContext>,
+    ) -> CoreResult<(LlmResponse, Option<PromptCacheCandidate>)> {
+        let PreparedResponsesRequest {
+            body,
+            continuation,
+            candidate,
+            redirect_mode,
+        } = self.prepare_request(req, false, cache)?;
+        let provider_id = self.wire.provider_id();
+        let dialect = self.dialect;
+        let (response, cache_response_matches) = self
+            .wire
+            .send_json_with_redirect_mode(
+                scope,
+                req,
+                &body,
+                "Responses",
+                redirect_mode,
+                |bytes| {
+                    let response: Value = serde_json::from_slice(bytes).map_err(|_| {
+                        external(format!("{provider_id} returned invalid Responses JSON"))
+                    })?;
+                    parse_terminal_response(
+                        provider_id,
+                        dialect,
+                        continuation.as_ref(),
+                        response,
+                        None,
+                    )
+                    .map(|parsed| parsed.response)
+                },
+            )
+            .await?;
+        let candidate = if cache_response_matches
+            && response.finish_reason != rcode_protocol::FinishReason::MaxTokens
+        {
+            candidate
+        } else {
+            None
+        };
+        Ok((response, candidate))
+    }
+
+    async fn stream_request(
+        &self,
+        scope: &Scope,
+        req: &LlmRequest,
+        cache: Option<&PromptCacheContext>,
+    ) -> CoreResult<(LlmEventStream, Option<PromptCacheStreamCandidate>)> {
+        let PreparedResponsesRequest {
+            body,
+            continuation,
+            candidate,
+            redirect_mode,
+        } = self.prepare_request(req, true, cache)?;
+        let idle_timeout_ms = self.wire.effective_timeout_ms(req);
+        let response = self
+            .wire
+            .send_stream_with_redirect_mode(scope, req, &body, "Responses", redirect_mode)
+            .await?;
+        let candidate = candidate.filter(|_| self.wire.cache_response_matches(&response));
+        let (candidate, approval) = match candidate {
+            Some(candidate) => {
+                let (candidate, approval) = PromptCacheStreamCandidate::deferred(candidate);
+                (Some(candidate), Some(approval))
+            }
+            None => (None, None),
+        };
+        let stream = stream_response(
+            scope.clone(),
+            self.wire.provider_id().to_string(),
+            response,
+            idle_timeout_ms,
+            ResponsesAssembler::new(
+                self.wire.provider_id().to_string(),
+                self.dialect,
+                continuation,
+                approval,
+            ),
+        );
+        Ok((stream, candidate))
+    }
+}
+
+struct PreparedResponsesRequest {
+    body: Value,
+    continuation: Option<ContinuationContext>,
+    candidate: Option<PromptCacheCandidate>,
+    redirect_mode: RedirectMode,
 }
 
 impl fmt::Debug for ResponsesProvider {
@@ -141,56 +272,38 @@ impl LlmProvider for ResponsesProvider {
     }
 
     async fn complete(&self, scope: &Scope, req: &LlmRequest) -> CoreResult<LlmResponse> {
-        let (body, continuation) = request_body(
-            self.wire.provider_id(),
-            self.dialect,
-            req,
-            false,
-            self.continuation.as_ref(),
-        )?;
-        let provider_id = self.wire.provider_id();
-        let dialect = self.dialect;
-        self.wire
-            .send_json(scope, req, &body, "Responses", |bytes| {
-                let response: Value = serde_json::from_slice(bytes).map_err(|_| {
-                    external(format!("{provider_id} returned invalid Responses JSON"))
-                })?;
-                parse_terminal_response(
-                    provider_id,
-                    dialect,
-                    continuation.as_ref(),
-                    response,
-                    None,
-                )
-                .map(|parsed| parsed.response)
-            })
+        self.complete_request(scope, req, None)
             .await
+            .map(|(response, _)| response)
     }
 
     async fn stream(&self, scope: &Scope, req: &LlmRequest) -> CoreResult<LlmEventStream> {
-        let (body, continuation) = request_body(
-            self.wire.provider_id(),
-            self.dialect,
-            req,
-            true,
-            self.continuation.as_ref(),
-        )?;
-        let idle_timeout_ms = self.wire.effective_timeout_ms(req);
-        let response = self
-            .wire
-            .send_stream(scope, req, &body, "Responses")
-            .await?;
-        Ok(stream_response(
-            scope.clone(),
-            self.wire.provider_id().to_string(),
+        self.stream_request(scope, req, None)
+            .await
+            .map(|(stream, _)| stream)
+    }
+
+    async fn complete_with_cache(
+        &self,
+        scope: &Scope,
+        req: &LlmRequest,
+        cache: &PromptCacheContext,
+    ) -> CoreResult<LlmPromptCacheResponse> {
+        let (response, candidate) = self.complete_request(scope, req, Some(cache)).await?;
+        Ok(LlmPromptCacheResponse {
             response,
-            idle_timeout_ms,
-            ResponsesAssembler::new(
-                self.wire.provider_id().to_string(),
-                self.dialect,
-                continuation,
-            ),
-        ))
+            candidate,
+        })
+    }
+
+    async fn stream_with_cache(
+        &self,
+        scope: &Scope,
+        req: &LlmRequest,
+        cache: &PromptCacheContext,
+    ) -> CoreResult<LlmPromptCacheStream> {
+        let (stream, candidate) = self.stream_request(scope, req, Some(cache)).await?;
+        Ok(LlmPromptCacheStream { stream, candidate })
     }
 }
 
@@ -201,6 +314,89 @@ struct ContinuationContext {
     dialect: NativeContinuationDialect,
     scope: String,
     prefix: String,
+}
+
+
+fn apply_prompt_cache(
+    wire: &WireClient,
+    dialect: ResponsesDialect,
+    model: &str,
+    body: &mut Value,
+    cache: &PromptCacheContext,
+) -> (Option<PromptCacheCandidate>, bool) {
+    if dialect == ResponsesDialect::Openai && !wire.cache_control_enabled() {
+        return (None, false);
+    }
+    let binding_dialect = match dialect {
+        ResponsesDialect::Openai => "openai_responses",
+        ResponsesDialect::Deepseek => "deepseek_responses",
+    };
+    let Some(binding) = wire.prompt_cache_binding(model, binding_dialect) else {
+        return (None, false);
+    };
+
+    if dialect == ResponsesDialect::Deepseek {
+        return (
+            Some(PromptCacheCandidate {
+                version: PROMPT_CACHE_VERSION,
+                binding,
+                strategy: PromptCacheStrategy::Implicit,
+            }),
+            false,
+        );
+    }
+
+    let Some(affinity_binding) = wire.prompt_cache_affinity_binding(binding_dialect) else {
+        return (None, false);
+    };
+    let previous_affinity = cache.records().iter().find_map(|record| {
+        (record.version == PROMPT_CACHE_VERSION
+            && same_prompt_cache_binding(&record.binding, &binding))
+        .then_some(&record.strategy)
+        .and_then(|strategy| match strategy {
+            PromptCacheStrategy::OpenaiResponses { affinity }
+                if is_lowercase_sha256(affinity) =>
+            {
+                Some(affinity.as_str())
+            }
+            _ => None,
+        })
+    });
+    let affinity = previous_affinity
+        .map(str::to_owned)
+        .unwrap_or_else(|| derive_prompt_cache_affinity(cache, &affinity_binding));
+    let Some(body) = body.as_object_mut() else {
+        return (None, false);
+    };
+    body.insert(
+        "prompt_cache_key".to_string(),
+        Value::String(affinity.clone()),
+    );
+
+    (
+        Some(PromptCacheCandidate {
+            version: PROMPT_CACHE_VERSION,
+            binding,
+            strategy: PromptCacheStrategy::OpenaiResponses { affinity },
+        }),
+        true,
+    )
+}
+
+fn same_prompt_cache_binding(left: &PromptCacheBinding, right: &PromptCacheBinding) -> bool {
+    left.version == right.version && left.digest == right.digest
+}
+
+fn derive_prompt_cache_affinity(
+    cache: &PromptCacheContext,
+    binding: &PromptCacheBinding,
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(PROMPT_CACHE_AFFINITY_DOMAIN);
+    hasher.update(cache.opaque_seed());
+    hasher.update(binding.version.to_be_bytes());
+    hasher.update(binding.digest.as_bytes());
+    sha256_digest_hex(hasher.finalize())
 }
 
 fn request_body(
@@ -548,10 +744,13 @@ fn native_prefix_hash(provider_id: &str, req: &LlmRequest, prefix_len: usize) ->
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
+    sha256_digest_hex(Sha256::digest(bytes))
+}
+
+fn sha256_digest_hex(digest: impl AsRef<[u8]>) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    let digest = Sha256::digest(bytes);
     let mut encoded = String::with_capacity(64);
-    for &byte in digest.iter() {
+    for &byte in digest.as_ref() {
         encoded.push(HEX[(byte >> 4) as usize] as char);
         encoded.push(HEX[(byte & 0x0f) as usize] as char);
     }
@@ -1266,6 +1465,10 @@ struct ResponsesAssembler {
     model: Option<String>,
     last_sequence_number: Option<u64>,
     terminal_seen: bool,
+    terminal_response: Option<LlmResponse>,
+    terminal_completed: bool,
+    sentinel_seen: bool,
+    approval: Option<PromptCacheStreamApproval>,
 }
 
 impl ResponsesAssembler {
@@ -1273,6 +1476,7 @@ impl ResponsesAssembler {
         provider_id: String,
         dialect: ResponsesDialect,
         continuation: Option<ContinuationContext>,
+        approval: Option<PromptCacheStreamApproval>,
     ) -> Self {
         Self {
             provider_id,
@@ -1285,6 +1489,10 @@ impl ResponsesAssembler {
             model: None,
             last_sequence_number: None,
             terminal_seen: false,
+            terminal_response: None,
+            terminal_completed: false,
+            sentinel_seen: false,
+            approval,
         }
     }
 
@@ -2100,20 +2308,49 @@ impl ResponsesAssembler {
 }
 
 impl SseAssembler for ResponsesAssembler {
+    fn requires_eof(&self) -> bool {
+        true
+    }
+
+    fn on_eof(&mut self) -> CoreResult<Assembled> {
+        let response = self.terminal_response.take().ok_or_else(|| {
+            external(format!(
+                "{} Responses stream ended before a terminal event",
+                self.provider_id
+            ))
+        })?;
+        if self.terminal_completed
+            && response.finish_reason != rcode_protocol::FinishReason::MaxTokens
+        {
+            if let Some(approval) = &self.approval {
+                approval.approve();
+            }
+        }
+        Ok(Assembled::completed(response))
+    }
+
     fn handle(&mut self, event: SseEvent) -> CoreResult<Assembled> {
-        let data = event.data.trim();
         if self.terminal_seen {
+            if self.dialect.is_openai()
+                && !self.sentinel_seen
+                && event.event.is_none()
+                && event.data == "[DONE]"
+            {
+                self.sentinel_seen = true;
+                return Ok(Assembled::default());
+            }
             return Err(external(format!(
                 "{} returned data after a Responses terminal event",
                 self.provider_id
             )));
         }
+        let data = event.data.trim();
         if data.is_empty() {
             return Ok(Assembled::default());
         }
-        if data == "[DONE]" {
+        if event.data == "[DONE]" {
             return Err(external(format!(
-                "{} returned a Chat Completions [DONE] marker on a Responses stream",
+                "{} returned a Chat Completions [DONE] marker before a Responses terminal event",
                 self.provider_id
             )));
         }
@@ -2184,7 +2421,6 @@ impl SseAssembler for ResponsesAssembler {
                 self.annotation_added(&value)
             }
             "response.completed" | "response.incomplete" | "response.failed" => {
-                self.terminal_seen = true;
                 let response = value
                     .get("response")
                     .filter(|response| response.is_object())
@@ -2229,7 +2465,10 @@ impl SseAssembler for ResponsesAssembler {
                             .insert("model".to_string(), Value::String(model.clone()));
                     }
                 }
-                Ok(Assembled::completed(parsed.response))
+                self.terminal_seen = true;
+                self.terminal_completed = kind == "response.completed";
+                self.terminal_response = Some(parsed.response);
+                Ok(Assembled::default())
             }
             other => Err(external(format!(
                 "{} returned unsupported {:#?} Responses SSE event '{other}'",
@@ -2261,5 +2500,659 @@ impl ResponsesAssembler {
         let _ = self.items.get(&output_index).expect("inserted Responses item");
         let _ = annotation;
         Ok(Assembled::default())
+    }
+}
+#[cfg(test)]
+mod prompt_cache_tests {
+    use super::*;
+    use crate::sse::SseDecoder;
+    use rcode_protocol::SessionPromptCache;
+
+    const PROVIDER_ID: &str = "responses-prompt-cache-test";
+
+    fn provider(
+        dialect: ResponsesDialect,
+        base_url: &str,
+        explicit_writes: Option<bool>,
+    ) -> ResponsesProvider {
+        let client = ObservedHttpClient::build(crate::USER_AGENT)
+            .expect("build test HTTP client");
+        let settings = ProviderSettings {
+            base_url: base_url.to_string(),
+            api_key: Some(crate::config::ApiKeySource::Secret(
+                secrecy::SecretString::from("responses-cache-test-key".to_string()),
+            )),
+            ..ProviderSettings::default()
+        };
+        let cache = explicit_writes.map(|explicit_writes| PromptCacheConfig {
+            scope: "cache-test-account".to_string(),
+            explicit_writes,
+        });
+        let diagnostic_policy = match dialect {
+            ResponsesDialect::Openai => DiagnosticPolicy::OpenaiResponses,
+            ResponsesDialect::Deepseek => DiagnosticPolicy::StatusOnly,
+        };
+        let control_endpoint = match dialect {
+            ResponsesDialect::Openai => Some(("api.openai.com", "/v1/responses")),
+            ResponsesDialect::Deepseek => None,
+        };
+        let wire = WireClient::with_diagnostic_policy(
+            client,
+            PROVIDER_ID.to_string(),
+            settings,
+            &["responses"],
+            &[],
+            AuthStyle::Bearer,
+            diagnostic_policy,
+            Arc::new(crate::config::SystemEnv),
+        )
+        .expect("build test Responses wire")
+        .with_prompt_cache_for_test(cache, control_endpoint, false)
+        .expect("configure test prompt-cache route");
+        ResponsesProvider {
+            wire,
+            dialect,
+            continuation: None,
+        }
+    }
+
+    fn request(model: &str, messages: Vec<DialogMessage>) -> LlmRequest {
+        LlmRequest {
+            provider: PROVIDER_ID.to_string(),
+            model: model.to_string(),
+            system_prompt: Some("Follow the instructions.".to_string()),
+            messages,
+            tools: Vec::new(),
+            temperature: Some(0.2),
+            max_tokens: Some(64),
+            timeout_ms: Some(5_000),
+            max_retries: Some(0),
+            thinking_level: None,
+            extra: Map::new(),
+        }
+    }
+
+    fn record(candidate: &PromptCacheCandidate) -> SessionPromptCache {
+        SessionPromptCache {
+            version: candidate.version,
+            binding: candidate.binding.clone(),
+            strategy: candidate.strategy.clone(),
+            usage: None,
+        }
+    }
+
+    fn affinity(body: &Value) -> &str {
+        body["prompt_cache_key"]
+            .as_str()
+            .expect("OpenAI affinity key")
+    }
+
+    #[test]
+    fn prompt_cache_key_is_model_neutral_and_preserves_the_serialized_body() {
+        let provider = provider(
+            ResponsesDialect::Openai,
+            "https://api.openai.com/v1",
+            Some(false),
+        );
+        let req = request(
+            "future-model-with-no-local-capability-entry",
+            vec![
+                DialogMessage::user("first", 1),
+                DialogMessage::assistant("reply", Vec::new(), 2),
+                DialogMessage::user("current", 3),
+            ],
+        );
+        let ordinary = provider
+            .prepare_request(&req, false, None)
+            .expect("serialize ordinary Responses request");
+        let prepared = provider
+            .prepare_request(
+                &req,
+                false,
+                Some(&PromptCacheContext::new(Vec::new(), [1; 32])),
+            )
+            .expect("serialize affinity-enabled Responses request");
+
+        let key = affinity(&prepared.body);
+        assert_eq!(key.len(), 64);
+        assert!(key.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)));
+        assert!(!key.contains(&req.model));
+        assert_eq!(prepared.body["store"], json!(false));
+        assert!(prepared.body.get("previous_response_id").is_none());
+        assert!(prepared.body.get("conversation").is_none());
+        assert!(prepared.body.get("prompt_cache_options").is_none());
+        assert!(!prepared.body.to_string().contains("prompt_cache_breakpoint"));
+        assert_eq!(prepared.body["input"][0]["content"], json!("first"));
+        assert_eq!(prepared.body["input"][2]["content"], json!("current"));
+        assert!(matches!(prepared.redirect_mode, RedirectMode::Disabled));
+        assert!(matches!(
+            prepared
+                .candidate
+                .expect("arbitrary model on verified route yields a candidate")
+                .strategy,
+            PromptCacheStrategy::OpenaiResponses { .. }
+        ));
+
+        let mut cache_free = prepared.body;
+        cache_free
+            .as_object_mut()
+            .expect("Responses body object")
+            .remove("prompt_cache_key");
+        assert_eq!(cache_free.to_string(), ordinary.body.to_string());
+    }
+
+    #[test]
+    fn openai_explicit_write_policy_adds_no_breakpoint_or_ttl_controls() {
+        let provider = provider(
+            ResponsesDialect::Openai,
+            "https://api.openai.com/v1",
+            Some(true),
+        );
+        let req = request("future-model", vec![DialogMessage::user("question", 1)]);
+        let ordinary = provider
+            .prepare_request(&req, false, None)
+            .expect("serialize ordinary request");
+        let prepared = provider
+            .prepare_request(
+                &req,
+                false,
+                Some(&PromptCacheContext::new(Vec::new(), [10; 32])),
+            )
+            .expect("serialize affinity-enabled request");
+        assert!(prepared.body.get("prompt_cache_options").is_none());
+        assert!(!prepared.body.to_string().contains("prompt_cache_breakpoint"));
+        let mut cache_free = prepared.body;
+        cache_free
+            .as_object_mut()
+            .expect("Responses body object")
+            .remove("prompt_cache_key");
+        assert_eq!(cache_free.to_string(), ordinary.body.to_string());
+    }
+
+    #[test]
+    fn prompt_cache_affinity_reuses_only_a_valid_matching_binding() {
+        let provider = provider(
+            ResponsesDialect::Openai,
+            "https://api.openai.com/v1",
+            Some(false),
+        );
+        let req = request(
+            "future-model-a",
+            vec![DialogMessage::user("question", 1)],
+        );
+        let first = provider
+            .prepare_request(
+                &req,
+                false,
+                Some(&PromptCacheContext::new(Vec::new(), [2; 32])),
+            )
+            .expect("serialize initial request");
+        let first_candidate = first.candidate.expect("initial candidate");
+        let persisted = record(&first_candidate);
+        let first_key = affinity(&first.body).to_owned();
+
+        let matching = provider
+            .prepare_request(
+                &req,
+                false,
+                Some(&PromptCacheContext::new(vec![persisted.clone()], [3; 32])),
+            )
+            .expect("reuse matching record");
+        assert_eq!(affinity(&matching.body), first_key);
+
+        let mut wrong_binding = persisted.clone();
+        wrong_binding.binding.digest = "f".repeat(64);
+        wrong_binding.strategy = PromptCacheStrategy::OpenaiResponses {
+            affinity: "a".repeat(64),
+        };
+        let mismatched = provider
+            .prepare_request(
+                &req,
+                false,
+                Some(&PromptCacheContext::new(vec![wrong_binding], [4; 32])),
+            )
+            .expect("ignore mismatched record");
+        assert_ne!(affinity(&mismatched.body), "a".repeat(64));
+        assert_ne!(affinity(&mismatched.body), first_key);
+
+        let changed_model = request(
+            "future-model-b",
+            vec![DialogMessage::user("question", 1)],
+        );
+        let changed_model_same_seed = provider
+            .prepare_request(
+                &changed_model,
+                false,
+                Some(&PromptCacheContext::new(Vec::new(), [2; 32])),
+            )
+            .expect("derive model-neutral affinity with the same seed");
+        assert_eq!(affinity(&changed_model_same_seed.body), first_key);
+
+        let changed_model_fresh = provider
+            .prepare_request(
+                &changed_model,
+                false,
+                Some(&PromptCacheContext::new(Vec::new(), [4; 32])),
+            )
+            .expect("derive a fresh affinity for the changed model");
+        let changed_model_fresh_key = affinity(&changed_model_fresh.body).to_owned();
+        let changed_model_with_old_record = provider
+            .prepare_request(
+                &changed_model,
+                false,
+                Some(&PromptCacheContext::new(vec![persisted], [4; 32])),
+            )
+            .expect("reject a record bound to the previous model");
+        assert_eq!(
+            affinity(&changed_model_with_old_record.body),
+            changed_model_fresh_key
+        );
+        assert_ne!(changed_model_fresh_key, first_key);
+        assert_ne!(
+            changed_model_with_old_record
+                .candidate
+                .expect("changed model remains eligible")
+                .binding
+                .digest,
+            first_candidate.binding.digest
+        );
+    }
+
+    #[test]
+    fn prompt_cache_is_suppressed_for_unverified_openai_routes() {
+        let context = PromptCacheContext::new(Vec::new(), [5; 32]);
+        for endpoint in ["https://proxy.example/v1", "https://api.openai.com/v1?key=x"] {
+            let provider = provider(ResponsesDialect::Openai, endpoint, Some(false));
+            let req = request("future-model", vec![DialogMessage::user("question", 1)]);
+            let ordinary = provider
+                .prepare_request(&req, false, None)
+                .expect("serialize ordinary request");
+            let prepared = provider
+                .prepare_request(&req, false, Some(&context))
+                .expect("serialize request for unsupported route");
+            assert!(prepared.candidate.is_none());
+            assert!(prepared.body.get("prompt_cache_key").is_none());
+            assert!(matches!(prepared.redirect_mode, RedirectMode::Normal));
+            assert_eq!(prepared.body, ordinary.body);
+        }
+    }
+
+    #[test]
+    fn prompt_cache_deepseek_observation_never_adds_openai_controls() {
+        let provider = provider(
+            ResponsesDialect::Deepseek,
+            "https://api.deepseek.com",
+            Some(true),
+        );
+        let req = request(
+            "deepseek-chat",
+            vec![DialogMessage::user("question", 1)],
+        );
+        let prepared = provider
+            .prepare_request(
+                &req,
+                false,
+                Some(&PromptCacheContext::new(Vec::new(), [6; 32])),
+            )
+            .expect("serialize DeepSeek request");
+        assert!(matches!(
+            prepared.candidate.expect("implicit observation candidate").strategy,
+            PromptCacheStrategy::Implicit
+        ));
+        assert!(prepared.body.get("prompt_cache_key").is_none());
+        assert!(prepared.body.get("prompt_cache_options").is_none());
+        assert!(!prepared.body.to_string().contains("prompt_cache_breakpoint"));
+        assert!(prepared.body.get("store").is_none());
+        assert!(prepared.body.get("previous_response_id").is_none());
+        assert!(matches!(prepared.redirect_mode, RedirectMode::Normal));
+    }
+
+    fn stream_candidate(dialect: ResponsesDialect) -> PromptCacheCandidate {
+        PromptCacheCandidate {
+            version: PROMPT_CACHE_VERSION,
+            binding: PromptCacheBinding {
+                version: PROMPT_CACHE_VERSION,
+                digest: "b".repeat(64),
+            },
+            strategy: match dialect {
+                ResponsesDialect::Openai => PromptCacheStrategy::OpenaiResponses {
+                    affinity: "a".repeat(64),
+                },
+                ResponsesDialect::Deepseek => PromptCacheStrategy::Implicit,
+            },
+        }
+    }
+
+    fn terminal_fixture() -> Value {
+        json!({
+            "id": "resp_fixture",
+            "object": "response",
+            "status": "completed",
+            "model": "gpt-test",
+            "output": [{
+                "id": "msg_fixture",
+                "type": "message",
+                "status": "completed",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "Fixture answer."}],
+            }],
+            "usage": {"input_tokens": 12, "output_tokens": 3},
+        })
+    }
+
+    fn response_event(kind: &str, response: Value) -> SseEvent {
+        let mut value = json!({"response": response});
+        value["type"] = json!(kind);
+        SseEvent {
+            event: Some(kind.to_string()),
+            data: value.to_string(),
+        }
+    }
+
+    fn created_event() -> SseEvent {
+        response_event(
+            "response.created",
+            json!({
+                "id": "resp_fixture",
+                "model": "gpt-test",
+                "status": "in_progress",
+                "output": [],
+            }),
+        )
+    }
+
+    fn completed_event() -> SseEvent {
+        response_event("response.completed", terminal_fixture())
+    }
+
+    fn done_event() -> SseEvent {
+        SseEvent {
+            event: None,
+            data: "[DONE]".to_string(),
+        }
+    }
+
+    fn wire_frame(kind: &str, mut payload: Value) -> String {
+        payload["type"] = json!(kind);
+        format!("event: {kind}\ndata: {payload}\n\n")
+    }
+
+    fn assembler(
+        dialect: ResponsesDialect,
+        approval: Option<PromptCacheStreamApproval>,
+    ) -> ResponsesAssembler {
+        ResponsesAssembler::new(PROVIDER_ID.to_string(), dialect, None, approval)
+    }
+
+    #[test]
+    fn openai_first_party_fixture_defers_completion_and_approves_only_at_eof() {
+        for include_done in [false, true] {
+            let (candidate, approval) =
+                PromptCacheStreamCandidate::deferred(stream_candidate(ResponsesDialect::Openai));
+            let mut assembler = assembler(ResponsesDialect::Openai, Some(approval));
+            let mut decoder = SseDecoder::new();
+            let mut body = format!(
+                "{}{}",
+                wire_frame(
+                    "response.created",
+                    json!({"response": {
+                        "id": "resp_fixture",
+                        "model": "gpt-test",
+                        "status": "in_progress",
+                        "output": [],
+                    }}),
+                ),
+                wire_frame(
+                    "response.completed",
+                    json!({"response": terminal_fixture()}),
+                ),
+            );
+            if include_done {
+                body.push_str("data: [DONE]\n\n");
+            }
+            for chunk in body.as_bytes().chunks(17) {
+                for event in decoder.push(chunk).expect("decode fixture chunk") {
+                    let assembled = assembler.handle(event).expect("assemble fixture event");
+                    assert!(assembled.completed.is_none());
+                }
+            }
+            decoder.finish().expect("fixture reaches clean HTTP EOF");
+            let assembled = assembler.on_eof().expect("validate fixture at EOF");
+            assert_eq!(
+                assembled.completed.expect("terminal response").message.content,
+                "Fixture answer."
+            );
+            assert!(candidate.into_approved().is_some());
+        }
+    }
+
+    #[test]
+    fn deepseek_responses_approve_implicit_candidates_only_after_clean_eof() {
+        let (candidate, approval) =
+            PromptCacheStreamCandidate::deferred(stream_candidate(ResponsesDialect::Deepseek));
+        let mut assembler = assembler(ResponsesDialect::Deepseek, Some(approval));
+        let mut decoder = SseDecoder::new();
+        let body = format!(
+            "{}{}",
+            wire_frame(
+                "response.created",
+                json!({"response": {
+                    "id": "resp_fixture",
+                    "model": "gpt-test",
+                    "status": "in_progress",
+                    "output": [],
+                }}),
+            ),
+            wire_frame(
+                "response.completed",
+                json!({"response": terminal_fixture()}),
+            ),
+        );
+        for chunk in body.as_bytes().chunks(11) {
+            for event in decoder.push(chunk).expect("decode DeepSeek fixture chunk") {
+                assert!(assembler
+                    .handle(event)
+                    .expect("assemble DeepSeek fixture event")
+                    .completed
+                    .is_none());
+            }
+        }
+        decoder.finish().expect("DeepSeek fixture reaches clean EOF");
+        let assembled = assembler.on_eof().expect("approve after valid EOF");
+        assert_eq!(
+            assembled.completed.expect("terminal response").message.content,
+            "Fixture answer."
+        );
+        assert!(matches!(
+            candidate.into_approved().expect("approved DeepSeek candidate").strategy,
+            PromptCacheStrategy::Implicit
+        ));
+    }
+
+    #[test]
+    fn incomplete_max_tokens_streams_complete_without_approving_candidates() {
+        for dialect in [ResponsesDialect::Openai, ResponsesDialect::Deepseek] {
+            let (candidate, approval) =
+                PromptCacheStreamCandidate::deferred(stream_candidate(dialect));
+            let mut response = terminal_fixture();
+            response["status"] = json!("incomplete");
+            response["incomplete_details"] = json!({"reason": "max_output_tokens"});
+            let mut assembler = assembler(dialect, Some(approval));
+            let mut decoder = SseDecoder::new();
+            let frame = wire_frame(
+                "response.incomplete",
+                json!({"response": response}),
+            );
+            for event in decoder.push(frame.as_bytes()).expect("decode incomplete fixture") {
+                assert!(assembler
+                    .handle(event)
+                    .expect("accept max-token incomplete terminal")
+                    .completed
+                    .is_none());
+            }
+            decoder.finish().expect("incomplete fixture reaches clean EOF");
+            let assembled = assembler.on_eof().expect("finish incomplete response");
+            assert_eq!(
+                assembled.completed.expect("incomplete response").finish_reason,
+                rcode_protocol::FinishReason::MaxTokens
+            );
+            assert!(candidate.into_approved().is_none());
+        }
+    }
+
+
+    #[test]
+    fn responses_reject_preterminal_duplicate_and_cross_dialect_sentinels() {
+        let invalid_sequences = [
+            (
+                ResponsesDialect::Openai,
+                vec![done_event()],
+            ),
+            (
+                ResponsesDialect::Openai,
+                vec![completed_event(), done_event(), done_event()],
+            ),
+            (
+                ResponsesDialect::Openai,
+                vec![completed_event(), created_event()],
+            ),
+            (
+                ResponsesDialect::Deepseek,
+                vec![completed_event(), done_event()],
+            ),
+        ];
+        for (dialect, events) in invalid_sequences {
+            let (candidate, approval) =
+                PromptCacheStreamCandidate::deferred(stream_candidate(dialect));
+            let mut assembler = assembler(dialect, Some(approval));
+            let mut rejected = false;
+            for event in events {
+                if assembler.handle(event).is_err() {
+                    rejected = true;
+                    break;
+                }
+            }
+            assert!(rejected, "invalid {dialect:?} sentinel sequence was accepted");
+            assert!(candidate.into_approved().is_none());
+        }
+    }
+
+    #[test]
+    fn duplicate_terminal_events_fail_in_same_and_later_chunks() {
+        let terminal = wire_frame(
+            "response.completed",
+            json!({"response": terminal_fixture()}),
+        );
+        for same_chunk in [false, true] {
+            let chunks = if same_chunk {
+                vec![format!("{terminal}{terminal}")]
+            } else {
+                vec![terminal.clone(), terminal.clone()]
+            };
+            let mut decoder = SseDecoder::new();
+            let mut assembler = assembler(ResponsesDialect::Openai, None);
+            let mut rejected = false;
+            for chunk in chunks {
+                for event in decoder.push(chunk.as_bytes()).expect("decode terminal chunk") {
+                    if assembler.handle(event).is_err() {
+                        rejected = true;
+                        break;
+                    }
+                }
+                if rejected {
+                    break;
+                }
+            }
+            assert!(rejected, "duplicate terminal was accepted: same_chunk={same_chunk}");
+        }
+    }
+
+    #[test]
+    fn malformed_partial_tail_preserves_progress_and_withholds_approval() {
+        let (candidate, approval) =
+            PromptCacheStreamCandidate::deferred(stream_candidate(ResponsesDialect::Openai));
+        let mut assembler = assembler(ResponsesDialect::Openai, Some(approval));
+        let mut decoder = SseDecoder::new();
+        let head = format!(
+            "{}{}{}",
+            wire_frame(
+                "response.created",
+                json!({"response": {
+                    "id": "resp_fixture",
+                    "model": "gpt-test",
+                    "status": "in_progress",
+                    "output": [],
+                }}),
+            ),
+            wire_frame(
+                "response.output_item.added",
+                json!({"output_index": 0, "item": {
+                    "id": "msg_fixture",
+                    "type": "message",
+                    "status": "in_progress",
+                    "role": "assistant",
+                    "content": [],
+                }}),
+            ),
+            wire_frame(
+                "response.output_text.delta",
+                json!({
+                    "item_id": "msg_fixture",
+                    "output_index": 0,
+                    "content_index": 0,
+                    "delta": "Fixture answer.",
+                }),
+            ),
+        );
+        let mut progress = Vec::new();
+        for event in decoder.push(head.as_bytes()).expect("decode progress chunk") {
+            progress.extend(assembler.handle(event).expect("assemble progress").deltas);
+        }
+        assert_eq!(progress.len(), 1);
+        assert!(matches!(
+            progress.pop().expect("text progress"),
+            AssembledDelta::Text(text) if text == "Fixture answer."
+        ));
+
+        let terminal = wire_frame(
+            "response.completed",
+            json!({"response": terminal_fixture()}),
+        );
+        for event in decoder
+            .push(terminal.as_bytes())
+            .expect("decode later terminal chunk")
+        {
+            assert!(assembler.handle(event).expect("assemble terminal").completed.is_none());
+        }
+        assert!(decoder.push(b"data: [DONE").expect("buffer partial tail").is_empty());
+        assert!(decoder.finish().is_err());
+        assert!(candidate.into_approved().is_none());
+    }
+
+    #[test]
+    fn invalid_utf8_comment_after_terminal_withholds_approval() {
+        let (candidate, approval) =
+            PromptCacheStreamCandidate::deferred(stream_candidate(ResponsesDialect::Openai));
+        let mut assembler = assembler(ResponsesDialect::Openai, Some(approval));
+        let mut decoder = SseDecoder::new();
+        let mut body = wire_frame(
+            "response.completed",
+            json!({"response": terminal_fixture()}),
+        )
+        .into_bytes();
+        body.extend_from_slice(b":\xff\n");
+
+        let (events, error) = decoder.push_preserving_complete_frames(&body);
+        assert_eq!(events.len(), 1);
+        assert!(error.is_some());
+        for event in events {
+            assert!(assembler
+                .handle(event)
+                .expect("assemble valid terminal before invalid comment")
+                .completed
+                .is_none());
+        }
+        decoder.finish().expect("comment line ends cleanly at EOF");
+        assert!(candidate.into_approved().is_none());
     }
 }

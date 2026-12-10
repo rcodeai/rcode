@@ -14,8 +14,8 @@
 - **Typed `StateKey<T>` Constants, `ArtifactStore`, & `AgentMailbox` (`PROTO-API-02`)**: Canonical domain state keys matching `CTR-API-03`, thread-safe `ArtifactStore` for `ContextMode::SharedWorkspace` subagents, and bounded per-agent `AgentMailbox`.
 - **Typed `EventTopic<T>`, `HookKey<P>`, & Canonical Payloads (`PROTO-API-03`)**: Canonical compile-time typed topic/hook constants and payload structs matching `CTR-EVT-02` and `CTR-HOOK-02`.
 - **Tool Contract, Registry, & `ToolExecutor` (`PROTO-API-04`)**: Structured JSON `ParameterSchema`, `ToolDefinition`, async `Tool` trait taking the caller-captured `&WorkspacePolicy`, thread-safe `ToolRegistry` with generic registry-lifetime name reservations and per-registration visibility (supporting narrowed view filtering for subagents and ownership-safe dynamic enable/disable), and `ToolExecutor` service trait executing tool batches directly under the caller's `&Scope`.
-- **LLM Provider Contract & Registry (`PROTO-API-05`)**: `LlmRequest`, `LlmStreamEvent`, `LlmResponse`, async `LlmProvider` trait, and thread-safe `ProviderRegistry` (supporting registration, hot upsert, and removal).
-- **Session Store, Session Lease, Session Controller, & Subagent Spawner Traits (`PROTO-API-06`)**: Async `SessionStore`, `SessionLease`, `SessionController`, and `SubagentSpawner` traits so storage backends, frontends, and tools/user extensions never couple to `rcode-agent-runtime` or `rcode-session-store`. A shared multiwriter backend exposes per-session exclusive leases through a session-bound `SessionLease` handle, distinguishes passive stored-session listings from process-local active listings, admits already-stored sessions through explicit attach, and adds passive stored-session discovery plus an immediate typed snapshot for process-local live status without acquiring a store lease or attaching.
+- **LLM Provider Contract & Registry (`PROTO-API-05`)**: `LlmRequest`, ordinary LLM response/stream DTOs, optional out-of-band prompt-cache methods, async `LlmProvider` trait, and thread-safe `ProviderRegistry` (supporting registration, hot upsert, and removal).
+- **Session Store, Session Lease, Session Controller, & Subagent Spawner Traits (`PROTO-API-06`)**: Async `SessionStore`, `SessionLease`, `SessionController`, and `SubagentSpawner` traits so storage backends, frontends, and tools/user extensions never couple to `rcode-agent-runtime` or `rcode-session-store`. A shared multiwriter backend exposes per-session exclusive leases through a session-bound `SessionLease` handle, including optional per-agent prompt-cache operations, distinguishes passive stored-session listings from process-local active listings, admits already-stored sessions through explicit attach, and adds passive stored-session discovery plus an immediate typed snapshot for process-local live status without acquiring a store lease or attaching.
 - **Read-Only Metrics Contract (`PROTO-API-07`)**: `AgentMetrics` DTO and read-only `MetricsReader` service trait so frontends and user extensions can query live observability metrics without depending on `rcode-observability`.
 - **Shared Command Registry & Completion (`PROTO-API-08`)**: Serializable `CommandSpec` / `CommandArgKind`, `CommandContext`, `CommandOutput`, `SharedCommand` trait, thread-safe `CommandRegistry` (pre-registering only `/help`), and pure `complete_input` helper with `CompletionSession` / `CompletionCandidate` / `CompletionResult` so extensions register shared commands and both CLI/TUI and daemon frontends share one command/completion engine.
 - **Shared Status Bar Provider Registry, Token Scanner, Safe Projection, & Updates (`PROTO-API-09`)**: A shared zero-I/O registry of synchronous `StatusBarItemProvider`s, a borrowed token scanner and typed safe display projection for both frontends, and a typed `status_bar.updated` broadcast event for status changes.
@@ -145,6 +145,23 @@ pub struct TurnMetricsSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subagent_totals: Option<TurnMetricsTotals>,
     pub last_root_turn: Option<TurnMetricsRecord>,
+}
+
+/// One execution record plus an optional derived total across fully reported input and output tokens.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnMetricsView {
+    /// Serialized as the record's fields, not a nested `record` object.
+    #[serde(flatten)]
+    pub record: TurnMetricsRecord,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_tokens: Option<u64>,
+}
+
+/// One append-ordered page of session journal records.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnMetricsPage {
+    pub records: Vec<TurnMetricsView>,
+    pub next_cursor: Option<String>,
 }
 
 impl TurnMetricsSummary {
@@ -382,6 +399,8 @@ pub struct TurnCompletedEvent {
     pub final_content: Option<String>,
     pub error: Option<String>,
     pub total_usage: TokenUsage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_metrics: Option<TurnMetricsView>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -402,6 +421,8 @@ pub struct SubagentCompletedEvent {
     pub status: TurnCompletionStatus,
     pub output: String,
     pub total_usage: TokenUsage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_metrics: Option<TurnMetricsView>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -826,6 +847,108 @@ pub type LlmEventStream = std::pin::Pin<
     Box<dyn futures_core::Stream<Item = rcode_core::CoreResult<LlmStreamEvent>> + Send>,
 >;
 
+
+/// Versioned opaque cache-routing identity; `digest` is 64 lowercase hexadecimal SHA-256 digits.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PromptCacheBinding {
+    pub version: u32,
+    pub digest: String,
+}
+
+
+/// Closed cache behavior metadata. It contains no prompt, native payload, or remote cache ID.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum PromptCacheStrategy {
+    OpenaiResponses {
+        /// Opaque stable affinity value; 64 lowercase hexadecimal SHA-256 digits.
+        affinity: String,
+    },
+    AnthropicMessagesAuto,
+    Implicit,
+}
+
+/// A validated cache candidate returned out of band by a provider attempt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PromptCacheCandidate {
+    pub version: u32,
+    pub binding: PromptCacheBinding,
+    pub strategy: PromptCacheStrategy,
+}
+
+/// One per-agent cache record. `agent_id` is the lease-method key, not duplicated here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionPromptCache {
+    pub version: u32,
+    pub binding: PromptCacheBinding,
+    pub strategy: PromptCacheStrategy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<TokenMeasurements>,
+}
+
+/// Invocation-only provider context; fields are private and it is not a DTO.
+#[derive(Clone)]
+pub struct PromptCacheContext {
+    records: Vec<SessionPromptCache>,
+    seed: [u8; 32],
+}
+
+impl PromptCacheContext {
+    pub fn new(records: Vec<SessionPromptCache>, seed: [u8; 32]) -> Self;
+    pub fn records(&self) -> &[SessionPromptCache];
+    /// Recovers the owned records after a provider call without cloning them.
+    pub fn into_records(self) -> Vec<SessionPromptCache>;
+    /// Per-execution opaque random seed; never persisted or exposed to hooks/events.
+    pub fn opaque_seed(&self) -> &[u8; 32];
+}
+
+impl std::fmt::Debug for PromptCacheContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result;
+}
+
+/// A normal response and its separate optional cache candidate.
+pub struct LlmPromptCacheResponse {
+    pub response: LlmResponse,
+    pub candidate: Option<PromptCacheCandidate>,
+}
+/// A stream-scoped candidate with provider-side validation approval.
+/// This wrapper and its approval token are invocation-only and have no serde representation.
+pub struct PromptCacheStreamCandidate {
+    candidate: PromptCacheCandidate,
+    approved: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+pub struct PromptCacheStreamApproval {
+    approved: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl From<PromptCacheCandidate> for PromptCacheStreamCandidate {
+    /// Wraps an ordinary candidate already known valid by the provider as approved.
+    fn from(candidate: PromptCacheCandidate) -> Self;
+}
+
+impl PromptCacheStreamCandidate {
+    /// Creates a pending candidate and its stream-bound approval token, initially false.
+    pub fn deferred(candidate: PromptCacheCandidate) -> (Self, PromptCacheStreamApproval);
+    /// Returns the candidate only after provider-side approval.
+    pub fn into_approved(self) -> Option<PromptCacheCandidate>;
+}
+
+impl PromptCacheStreamApproval {
+    /// Approves the candidate after full stream and tail validation.
+    pub fn approve(&self);
+}
+
+
+/// The ordinary stream and its separate optional candidate; the candidate is usable only
+/// if that stream yields an accepted terminal `Completed` response.
+pub struct LlmPromptCacheStream {
+    pub stream: LlmEventStream,
+    pub candidate: Option<PromptCacheStreamCandidate>,
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NativeContinuationDialect {
@@ -899,6 +1022,24 @@ pub trait LlmProvider: Send + Sync {
     fn native_continuation(&self) -> Option<&NativeContinuationCapability> { None }
     async fn complete(&self, scope: &Scope, req: &LlmRequest) -> rcode_core::CoreResult<LlmResponse>;
     async fn stream(&self, scope: &Scope, req: &LlmRequest) -> rcode_core::CoreResult<LlmEventStream>;
+    /// Optional cache-aware path. The legacy default delegates unchanged and returns no candidate.
+    async fn complete_with_cache(
+        &self,
+        scope: &Scope,
+        req: &LlmRequest,
+        _cache: &PromptCacheContext,
+    ) -> rcode_core::CoreResult<LlmPromptCacheResponse> {
+        Ok(LlmPromptCacheResponse { response: self.complete(scope, req).await?, candidate: None })
+    }
+    /// Optional cache-aware path. The legacy default delegates unchanged and returns no candidate.
+    async fn stream_with_cache(
+        &self,
+        scope: &Scope,
+        req: &LlmRequest,
+        _cache: &PromptCacheContext,
+    ) -> rcode_core::CoreResult<LlmPromptCacheStream> {
+        Ok(LlmPromptCacheStream { stream: self.stream(scope, req).await?, candidate: None })
+    }
 }
 
 #[derive(Default)]
@@ -937,6 +1078,12 @@ The official `openai` provider kind uses `OpenaiResponses` for the OpenAI Respon
 `native_continuation()` is synchronous, performs no I/O, and reports what the resolved adapter accepts; its default is `None`. Runtime dispatch may attach native metadata only to the same resolved instance whose capability matched the final request. A capability is not a guarantee of upstream acceptance. If the applicable provider, model, dialect, or scope does not match exactly, the envelope is incompatible and cannot be replayed. Resolved credentials and custom routing details cannot be inferred from the nonsecret scope label; operators control its lifecycle (`LLM-API-02`).
 
 In `PROTO-API-03` LLM hooks, caller-authored data is not a trusted source of native envelopes. `LLM_BEFORE_REQUEST` receives message copies with only `PROVIDER_CONTINUATION_KEY` and `THINKING_DISPLAY_KEY` removed; ordinary and unrelated message data, including `TOOL_RESULT_IS_ERROR_KEY`, remains intact. `LLM_AFTER_RESPONSE` does not receive the native envelope, while unrelated response data remains intact. `AGT-API-04` governs reattachment from authoritative history and validation after hooks. The completed event carries the appended message, not a redacted projection; `LlmResponseCompletedEvent.message`, committed history, and checkpoint-visible history retain the full stored display and native metadata. Their readers may see sensitive provider output in the native payload; neither raw continuation nor its prefix is diagnostic data.
+
+Session prompt-cache records (`PROTO-API-05`, `PROTO-API-06`) are version 1, closed, nonsecret metadata. `SessionPromptCache.version`, `PromptCacheCandidate.version`, and `PromptCacheBinding.version` MUST equal `1`; unsupported versions, malformed digests, or unknown fields/strategies are invalid cache state. The binding digest is domain-separated SHA-256 over length-prefixed exact provider registration ID, requested model, closed provider dialect, exact resolved endpoint, configured nonsecret prompt-cache scope, and closed cache policy. Only its digest is stored: credentials, raw provider/model/dialect/scope/route labels, endpoint, prompt, native payload, and remote response/cache identifiers MUST NOT appear in a record. `SessionPromptCache.usage` is optional normalized `TokenMeasurements`; no raw usage payload is retained.
+
+`PromptCacheStrategy` has only `OpenaiResponses`, `AnthropicMessagesAuto`, and `Implicit`. OpenAI affinity is a separate opaque 64-character lowercase hexadecimal value bound to the session/agent cache record; it carries no prompt text or boundary descriptor. `AnthropicMessagesAuto` and `Implicit` carry no additional values. No cache field is added to `LlmRequest`, `LlmResponse`, `LlmStreamEvent`, hook/event payloads, `ProviderContinuation`, or `native_continuation_prefix_bytes`; prompt caching remains independent of native continuation and its fingerprint.
+
+`PromptCacheContext` is invocation-only and has no serde representation. The runtime keeps an owned current record vector and one fresh opaque 32-byte random seed per agent execution, constructs a context from the current records for each provider call, and passes it only by borrow. After the call returns, the runtime may consume the context with `into_records` to recover the owned records without cloning, upsert an accepted candidate, and use the resulting vector for the next call while reusing the same seed. Providers receive only the borrowed context and may read its records and seed through the existing accessors only to select or derive safe cache metadata. A stream candidate uses `PromptCacheStreamCandidate`: `From<PromptCacheCandidate>` wraps an already-known candidate as approved; `deferred` returns a pending candidate plus an initially-false `PromptCacheStreamApproval`, which the provider approves only after validating the full stream tail. Runtime calls `into_approved` only after the stream's terminal `Completed` response is accepted. Candidates remain separate from ordinary response/stream data and never enter hooks, events, or `LlmStreamEvent`.
 
 Shared tool-history validation (`PROTO-API-05`) is pure and available to protocol consumers:
 
@@ -1029,10 +1176,31 @@ pub trait SessionLease: Send + Sync {
     async fn record_turn_metrics(&self, record: &TurnMetricsRecord) -> rcode_core::CoreResult<bool>;
     /// Loads the session's summary; `None` means unsupported, not zero recorded turns.
     async fn summarize_turn_metrics(&self) -> rcode_core::CoreResult<Option<TurnMetricsSummary>>;
+    /// Loads an append-ordered page; `None` means this legacy backend does not support paging.
+    /// `limit` MUST be in `1..=64`; `after_record_id` is an exact same-session cursor.
+    async fn load_turn_metrics_page(
+        &self,
+        _after_record_id: Option<&str>,
+        _limit: usize,
+    ) -> rcode_core::CoreResult<Option<TurnMetricsPage>> {
+        Ok(None)
+    }
     /// Registers immutable ownership under the bound session; `false` means unsupported.
     async fn register_child_conversation(&self, child: &ChildConversation) -> rcode_core::CoreResult<bool>;
     /// Loads a registered identity in this session; missing and unsupported return `None`.
     async fn load_child_conversation(&self, child_agent_id: &AgentId) -> rcode_core::CoreResult<Option<ChildConversation>>;
+    /// Loads only this agent's cache records; a legacy implementation defaults to an empty cache.
+    async fn load_prompt_cache(&self, _agent_id: &AgentId) -> rcode_core::CoreResult<Vec<SessionPromptCache>> {
+        Ok(Vec::new())
+    }
+    /// Merges these records for this agent; `false` means unsupported. Never replaces a whole map.
+    async fn store_prompt_cache(
+        &self,
+        _agent_id: &AgentId,
+        _records: &[SessionPromptCache],
+    ) -> rcode_core::CoreResult<bool> {
+        Ok(false)
+    }
     /// Explicitly ends the lease: flushes and releases the exclusive lease, discards any cached
     /// writer state for the session, and returns cleanup errors. Idempotent; a second call returns
     /// `Ok(())`. Dropping the last handle releases the lease synchronously without an asynchronous
@@ -1152,6 +1320,16 @@ pub trait SessionController: Send + Sync {
     }
     /// Loads committed metrics with a standalone session read; returns `None` when unsupported.
     async fn load_turn_metrics_summary(&self, session_id: &SessionId) -> rcode_core::CoreResult<Option<TurnMetricsSummary>>;
+    /// Standalone session page read; `None` means unsupported, not an empty journal.
+    /// `limit` MUST be in `1..=64`; `after_record_id` is an exact same-session cursor.
+    async fn load_turn_metrics_page(
+        &self,
+        _session_id: &SessionId,
+        _after_record_id: Option<&str>,
+        _limit: usize,
+    ) -> rcode_core::CoreResult<Option<TurnMetricsPage>> {
+        Ok(None)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1237,6 +1415,8 @@ pub trait SubagentSpawner: Send + Sync {
 
 Child-history fork semantics (`PROTO-API-06`): Every successful `fork_messages` remains the exact compatibility operation: it copies the point-in-time source history without validation, filtering, or metadata interpretation. `fork_child_messages` is child-only and uses `child_history_prefix` (`PROTO-API-05`) on the source snapshot before any target-history mutation. With `None`, it retains and validates the entire source history. With `Some(active_call_ids)`, it excludes only the final assistant message whose complete ordered call-ID list matches the active batch, then validates the retained prefix. A validation or ID-mismatch error MUST leave the target history unchanged; the method does not register a child, and callers MUST NOT register one until this method succeeds. The backward-compatible trait default supports only `None`: while the parent history is paused, it loads and validates the source with `validate_tool_history` and delegates to exact `fork_messages` only on success. That default returns an existing `CoreError` without target mutation for invalid history; `Some` is explicitly unsupported by the default and returns an error without mutation. Official stores implement `Some`.
 
+Prompt-cache lease contract (`PROTO-API-06`): cache reads and merges address only the bound session and supplied `AgentId`; defaults preserve legacy implementations (`load_prompt_cache` returns empty and `store_prompt_cache` returns `false`). Cache reads and writes use the active lease, follow its cancellation/admission and released-handle rules, and do not reacquire a lease. Implementations merge only the supplied agent's records keyed by binding version and digest; callers cannot replace a session-wide map. Cache failures are optional and MUST NOT turn history, fork, restore, or turn operations into failures. The cache is not inherited by either fork method.
+
 Session-store error semantics (`PROTO-API-06`): a duplicate `create_session` MUST fail without overwriting existing metadata or history; `delete_session` for a nonexistent session MUST return `Ok(())`; any other operation addressing a missing session — including `load_session` and `lease_session` — MUST return the existing `CoreError::External` variant populated with the store implementation's extension identity (for `rcode-session-store`, `extension: "session_store"`) — no new `CoreError` variant is introduced (`CTR-ERR-01`). A missing agent is not a session error: `SessionLease::load_messages` returns an empty history, and `SessionLease::fork_messages` from a missing source agent creates an empty target snapshot except for the explicitly declared JSONL case-variant storage-identity failures in `STR-API-03`. Those failures do not alter missing-source `load_messages` behavior. An operation attempted through an already-released lease MUST fail with the same identity-populated `CoreError::External` and MUST NOT write, reuse a cached writer, or resurrect the lease; `SessionLease::release` itself is the exception and remains idempotently successful.
 
 Create receipts (`PROTO-API-06`): `SessionController::create_session_with_receipt` is additive — `create_session` stays callable with unchanged semantics. The receipt is the exact `EventBus::publish` ID for the single `session.created` event published by that create call for the returned session on the controller's bus, or `None` when the implementation cannot attest it (the default trait method delegates and returns `None`). Implementations and callers MUST NOT fabricate, predict, or reconstruct a receipt from envelope order, `SessionId` equality, or an event counter; a caller that receives `None` MUST fall back to unattributed behavior rather than claim an observed event. Because `EventBus` event IDs are bus-local monotonic values, a receipt is meaningful only against the same `EventBus` instance and MUST NOT cross a process boundary or a restart. A receipt attests publication only; it does not guarantee that any particular observer received the event, since observer lag and bounded loss still apply (`CTR-EVT-01`). A controller that publishes `session.created` SHOULD override the companion method and return `Some(actual_id)`.
@@ -1250,6 +1430,10 @@ Turn metrics (`PROTO-API-06`): an optional supported journal belongs to the boun
 `TurnMetricsTotals` contains `completed_responses`, `tool_successes`, `tool_failures`, and input, output, cache-read input and cache-write input `TurnMetricCount`s. A count carries a known sum, the number of responses reporting that dimension, and an overflow marker. Zero is measured only when at least one response reports it; missing dimensions remain unknown, partial coverage is distinguishable, and a saturated sum is not exact. `TurnMetricsSummary` folds each independent record exactly once into session-wide `root_turns`, `subagent_turns`, `totals`, and `last_root_turn` in append order. `totals` combines root and all non-root executions. `subagent_totals` folds only non-root records, each child's exclusive metrics exactly once even across nested children, preserving each token dimension's `known_sum`, `reported_responses`, and `overflowed`. `subagent_totals: None` means an older serialized summary did not record child-only totals; a newly computed journal summary returns `Some(TurnMetricsTotals::default())` even when it contains no child records. The summary is not a billing total and does not count calls without an accepted provider completion.
 
 Backward-compatible summary decoding (`PROTO-API-06`): adding `subagent_totals` is additive. Legacy serialized `TurnMetricsSummary` values that omit the field deserialize with `subagent_totals = None`; they MUST NOT be interpreted as a zero child aggregate. Serialization omits the field when `None`, and serializes the aggregate when `Some`, including a measured zero.
+
+`TurnMetricsView` serializes the fields of `record` at the top level and adds optional `total_tokens`. The combined value is `Some(u64)` equal to the checked sum of the normalized input and output known sums only when `completed_responses > 0` and `< u64::MAX`, both counts have `reported_responses == completed_responses` with `overflowed == false`, and the checked sum succeeds; otherwise it is `None`. Cache-read and cache-write input counts are subsets of input and MUST NOT be added again. `TurnCompletedEvent.turn_metrics` and `SubagentCompletedEvent.turn_metrics` are optional, default to absent when decoding legacy event JSON, and do not replace or change `total_usage` or the existing event topics.
+
+`TurnMetricsPage` contains `records` in the journal's append order, including independent root and child executions, plus `next_cursor`. A supported empty journal returns `Some` with an empty `records` vector and no cursor; unsupported implementations return `None`. Each page has a limit in `1..=64`; `after_record_id`, when supplied, MUST exactly identify a prior unique `record_id` in that same session, and an unknown cursor fails rather than restarting or returning an empty page. `next_cursor` is the last returned record ID only when more records exist. Lease and controller page reads use one non-frozen snapshot per call: later appends may appear on a subsequent page, and no multi-page snapshot token is implied. The controller method uses the exact supplied `SessionId` and its standalone lease read; neither method changes the existing summary semantics or journal/checkpoint format.
 
 Child conversations (`PROTO-API-06`): registration identifies the original owning parent and role/mode in the session already bound to the lease. It never stores a prompt, raw configuration, historical permissions or live state. Identical registration is idempotent; conflicting identity cannot replace an existing registration. Default lease methods report unsupported or missing without changing fresh spawn behavior. A history file alone neither proves ownership nor makes a legacy child resumable. `SubagentSpec.resume_agent_id` requests explicit continuation under the same parent session; the runtime verifies direct ownership and current authorization (`AGT-API-05`). The child retains its `AgentId`, creates a fresh `TurnId` and scope, and does not fork or replace prior history on resume.
 
@@ -1560,7 +1744,9 @@ Shared template defaults and raw-field parsing (`PROTO-API-09`): `DEFAULT_TOP_ST
   - `child_history_prefix(None)` validates and returns the entire original slice. `child_history_prefix(Some(ids))` strips only the final assistant batch whose full ordered IDs match, validates its retained prefix, and preserves all retained message fields and opaque metadata exactly; malformed prior history, malformed active batches, missing/non-trailing batches, and ID/order mismatches fail. A legacy `SessionLease` default validates before delegating exact `fork_messages` for `None`, leaves a pre-existing target unchanged on failure, and rejects `Some` as unsupported without mutation.
 - **`PROTO-ACC-14`**: Deterministic mock-based tests verify `SessionController::list_stored_sessions` uses the configured store or official internal fallback with the passive sorted, lease-free, non-atomic listing semantics; its legacy default reports unsupported rather than `Ok(Vec::new())`. Tests verify `read_live_session_status` defaults to unsupported rather than `Ok(None)` or an idle value, returns `Ok(None)` only for an actually non-live session, performs no store read/lease/attach, distinguishes queued busy from active root execution, exposes only a valid typed primary model, and omits the excluded-target background count unless requested.
 - **`PROTO-ACC-15`**: Deterministic tests verify the shared scanner emits borrowed literals/placeholders, one-brace escape tokens, and only the supported style tags/colors, while preserving unmatched/empty braces as literals without a token-vector allocation. They verify `status_value_needs_summary` is true exactly for every summary-backed display key (including all last-root and child-only keys) and false for `live_session_count` and every other key; demand is derived from actual placeholder tokens in selected templates only. Lazy per-key projection tests verify no-focus input, the `safe_status_title` `None` result for blank or complete known-ID titles, control replacement and borrowed unchanged titles, inclusion of the target and other known IDs in the safety check, and that only the `session` display key applies the exact `"session"` fallback. They also verify one requested key is computed, inserted braces/style tags remain inert, unknown metrics return `None` except the existing `"unknown"` session-state value, and typed model/journal/count values preserve measured-zero, partial, overflow/saturation lower-bound, and `subagent_totals` semantics; the default top template creates no journal demand.
+- **`PROTO-ACC-16`**: Deterministic protocol tests verify the closed version-1 prompt-cache binding, candidate, strategy, and record shapes; reject unknown versions/fields, malformed digests, and invalid strategy combinations; and round-trip normalized optional usage without raw prompts, endpoint/scope labels, credentials, native payloads, or remote IDs. Stream-candidate tests verify `From` yields an approved wrapper, `deferred` starts unapproved, `approve` enables `into_approved`, pending candidates return `None`, and wrapper/token types have no serde representation. Legacy `SessionLease` defaults return an empty load and unsupported `false` store. Legacy `LlmProvider` implementations called through `complete_with_cache` / `stream_with_cache` delegate exactly once to the original method and return no candidate; cache candidates remain outside `LlmResponse` and `LlmStreamEvent`.
 
+- **`PROTO-ACC-17`**: Protocol tests verify `TurnMetricsView` flattens `TurnMetricsRecord` fields, optional totals and optional event measurements round-trip, and legacy root/child event JSON without `turn_metrics` still decodes. Derivation returns a total only for non-saturated positive completed-response counts, fully reported non-overflowed input and output, and a successful checked sum; fully reported measured zero returns `Some(0)`. Missing, partial, overflowed, zero-completion, saturated-completion, and sum-overflow cases return `None`, while cache input subsets are not double-counted. Page tests verify exact cursor, append order, child records, bounds, next-cursor semantics, unsupported `None` versus supported empty `Some`, and unknown-cursor failure. Legacy lease/controller defaults return unsupported `None`.
 ## Decisions
 
 | ID | Choice | Rejected Alternatives | Rationale |

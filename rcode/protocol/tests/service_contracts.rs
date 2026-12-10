@@ -1092,11 +1092,25 @@ fn turn_metrics_service_methods_default_to_unsupported() {
             .expect("unsupported lease summary returns none"),
         None
     );
+    assert_eq!(
+        poll_ready(lease.load_turn_metrics_page(None, TURN_METRICS_PAGE_DEFAULT_LIMIT))
+            .expect("unsupported lease page returns none"),
+        None
+    );
 
     let controller: Arc<dyn SessionController> = Arc::new(RecordingController::default());
     assert_eq!(
         poll_ready(controller.load_turn_metrics_summary(&session_id))
             .expect("unsupported controller summary returns none"),
+        None
+    );
+    assert_eq!(
+        poll_ready(controller.load_turn_metrics_page(
+            &session_id,
+            None,
+            TURN_METRICS_PAGE_DEFAULT_LIMIT
+        ))
+        .expect("unsupported controller page returns none"),
         None
     );
 }

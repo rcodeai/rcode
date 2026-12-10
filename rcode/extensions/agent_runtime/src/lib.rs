@@ -4,6 +4,7 @@ mod config;
 mod execution_metrics;
 mod lease;
 mod memory;
+mod prompt_cache;
 mod runtime;
 mod settlement;
 mod subagent;

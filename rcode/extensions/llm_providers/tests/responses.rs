@@ -9,16 +9,24 @@ mod common;
 use common::{MapEnv, MockServer, Reply};
 use futures_util::StreamExt;
 use rcode_core::{ConfigDocument, Scope};
+#[cfg(feature = "openai-compat")]
+use rcode_core::Extension;
+use rcode_llm_providers::{ApiKeySource, ProviderSettings, ResponsesDialect, ResponsesProvider};
+#[cfg(feature = "openai-compat")]
 use rcode_llm_providers::{
-    ApiKeySource, ProviderSettings, ResponsesDialect, ResponsesProvider,
+    LlmProvidersConfig, LlmProvidersExtension, PromptCacheConfig, ProviderEntryConfig,
 };
 use rcode_protocol::{
-    DialogMessage, FinishReason, LlmProvider, LlmRequest, LlmStreamEvent, NativeContinuationDialect,
-    ProviderContinuation, ThinkingLevel, ToolCallResult, ToolDefinition, PROVIDER_CONTINUATION_KEY,
+    DialogMessage, FinishReason, LlmProvider, LlmRequest, LlmStreamEvent,
+    NativeContinuationDialect, ProviderContinuation, ThinkingLevel, ToolCallResult, ToolDefinition,
+    PROVIDER_CONTINUATION_KEY,
 };
+#[cfg(feature = "openai-compat")]
+use rcode_protocol::{PromptCacheContext, PromptCacheStrategy, ProviderRegistry};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::sync::Arc;
+use tokio::sync::oneshot;
 
 fn frame(kind: &str, mut value: Value) -> String {
     value["type"] = json!(kind);
@@ -2108,4 +2116,307 @@ async fn other_responses_modes_keep_status_and_fixed_hint_behavior() {
         assert!(!error.contains("other-mode-request-id"));
         assert_eq!(server.requests().len(), 1);
     }
+}
+
+#[cfg(feature = "openai-compat")]
+fn deepseek_cache_config(base_url: &str, provider_id: &str) -> ConfigDocument {
+    let mut providers = HashMap::new();
+    providers.insert(
+        provider_id.to_string(),
+        ProviderEntryConfig {
+            kind: "deepseek_responses".to_string(),
+            chat_protocol: None,
+            native_context_scope: None,
+            prompt_cache: Some(PromptCacheConfig {
+                scope: "deepseek-cache-test".to_string(),
+                explicit_writes: true,
+            }),
+            base_url: Some(base_url.to_string()),
+            api_key_env: None,
+            api_key: None,
+            default_timeout_ms: None,
+            default_max_retries: None,
+            extra_headers: HashMap::new(),
+        },
+    );
+    let mut document = ConfigDocument::new();
+    document.insert(
+        "llm_providers".to_string(),
+        serde_json::to_value(LlmProvidersConfig { providers }).expect("serialize provider config"),
+    );
+    document
+}
+
+#[cfg(feature = "openai-compat")]
+async fn deepseek_cache_provider(
+    server: &MockServer,
+    provider_id: &str,
+) -> (Scope, Arc<dyn LlmProvider>) {
+    let scope = Scope::new_root(deepseek_cache_config(&server.base_url(), provider_id));
+    let extension = LlmProvidersExtension::with_env(Arc::new(MapEnv::new(&[(
+        "DEEPSEEK_API_KEY",
+        "test-deepseek-key",
+    )])))
+        .expect("construct providers extension");
+    extension.init(&scope).await.expect("register configured provider");
+    let provider = scope
+        .service::<ProviderRegistry>()
+        .expect("provider registry")
+        .get(provider_id)
+        .expect("configured DeepSeek Responses provider");
+    (scope, provider)
+}
+
+#[cfg(feature = "openai-compat")]
+#[tokio::test]
+async fn deepseek_implicit_candidates_require_a_matching_effective_response_url() {
+    let mut response = terminal_response("deepseek-cache-response", "deepseek-chat", Vec::new());
+    response["usage"] = json!({
+        "input_tokens": 12,
+        "output_tokens": 3,
+        "input_tokens_details": {"cached_tokens": 4},
+    });
+    let server = MockServer::start(vec![Reply::json(response.clone())]).await;
+    let provider_id = "deepseek-cache-route";
+    let (scope, provider) = deepseek_cache_provider(&server, provider_id).await;
+    let mut req = request(
+        provider_id,
+        vec![DialogMessage::user("Use the cached prefix", 1)],
+        Vec::new(),
+    );
+    req.model = "deepseek-chat".to_string();
+    let result = provider
+        .complete_with_cache(
+            &scope,
+            &req,
+            &PromptCacheContext::new(Vec::new(), [7; 32]),
+        )
+        .await
+        .expect("complete DeepSeek response");
+    assert_eq!(result.response.usage.measured.cache_read_input_tokens, Some(4));
+    assert!(matches!(
+        result.candidate.expect("matching route candidate").strategy,
+        PromptCacheStrategy::Implicit
+    ));
+    let body = server.requests()[0].json();
+    assert!(body.get("prompt_cache_key").is_none());
+    assert!(body.get("prompt_cache_options").is_none());
+    assert!(body.get("store").is_none());
+    assert!(!body.to_string().contains("prompt_cache_breakpoint"));
+
+    let redirect_target = MockServer::start(vec![Reply::json(response)]).await;
+    let redirect = MockServer::start(vec![Reply::json_with_headers(
+        307,
+        json!({}),
+        vec![(
+            "Location".to_string(),
+            format!("{}/responses", redirect_target.base_url()),
+        )],
+    )])
+    .await;
+    let (scope, provider) = deepseek_cache_provider(&redirect, provider_id).await;
+    let redirected = provider
+        .complete_with_cache(
+            &scope,
+            &req,
+            &PromptCacheContext::new(Vec::new(), [8; 32]),
+        )
+        .await
+        .expect("follow ordinary DeepSeek redirect");
+    assert!(redirected.candidate.is_none());
+    assert_eq!(redirect.request_count(), 1);
+    assert_eq!(redirect_target.request_count(), 1);
+    assert_eq!(redirect_target.requests()[0].method, "POST");
+}
+
+#[cfg(feature = "openai-compat")]
+#[tokio::test]
+async fn deepseek_incomplete_max_tokens_responses_are_successful_without_candidates() {
+    let mut response = terminal_response("deepseek-cache-incomplete", "deepseek-chat", Vec::new());
+    response["status"] = json!("incomplete");
+    response["incomplete_details"] = json!({"reason": "max_output_tokens"});
+    response["usage"] = json!({
+        "input_tokens": 12,
+        "output_tokens": 64,
+        "input_tokens_details": {"cached_tokens": 4},
+    });
+    let server = MockServer::start(vec![Reply::json(response)]).await;
+    let provider_id = "deepseek-cache-incomplete";
+    let (scope, provider) = deepseek_cache_provider(&server, provider_id).await;
+    let mut req = request(
+        provider_id,
+        vec![DialogMessage::user("Use the cached prefix", 1)],
+        Vec::new(),
+    );
+    req.model = "deepseek-chat".to_string();
+    let result = provider
+        .complete_with_cache(
+            &scope,
+            &req,
+            &PromptCacheContext::new(Vec::new(), [9; 32]),
+        )
+        .await
+        .expect("max-output-token response remains successful");
+    assert_eq!(result.response.finish_reason, FinishReason::MaxTokens);
+    assert!(result.candidate.is_none());
+}
+
+#[tokio::test]
+async fn openai_sse_accepts_one_late_done_sentinel_after_a_valid_terminal() {
+    let output = vec![json!({
+        "id": "msg_eof_fixture",
+        "type": "message",
+        "status": "completed",
+        "role": "assistant",
+        "content": [{"type": "output_text", "text": "OpenAI fixture answer."}],
+    })];
+    let head = vec![
+        frame(
+            "response.created",
+            json!({"response": {
+                "id": "resp_eof_fixture",
+                "model": "gpt-test",
+                "status": "in_progress",
+                "output": [],
+            }}),
+        ),
+        frame(
+            "response.output_item.added",
+            json!({"output_index": 0, "item": {
+                "id": "msg_eof_fixture",
+                "type": "message",
+                "status": "in_progress",
+                "role": "assistant",
+                "content": [],
+            }}),
+        ),
+        frame(
+            "response.output_text.delta",
+            json!({
+                "item_id": "msg_eof_fixture",
+                "output_index": 0,
+                "content_index": 0,
+                "delta": "OpenAI fixture answer.",
+            }),
+        ),
+    ];
+    let terminal = terminal_response("resp_eof_fixture", "gpt-test", output);
+    let (release_tail, tail_gate) = oneshot::channel();
+    let server = MockServer::start(vec![Reply::sse_staged(
+        head,
+        vec![(
+            tail_gate,
+            vec![
+                frame("response.completed", json!({"response": terminal})),
+                "data: [DONE]\n\n".to_string(),
+            ],
+        )],
+    )])
+    .await;
+    let provider_id = "openai-eof-fixture";
+    let provider = provider(&server, provider_id, ResponsesDialect::Openai);
+    let scope = Scope::new_root(ConfigDocument::new());
+    let mut stream = provider
+        .stream(
+            &scope,
+            &request(
+                provider_id,
+                vec![DialogMessage::user("Answer briefly", 1)],
+                Vec::new(),
+            ),
+        )
+        .await
+        .expect("open Responses stream");
+    assert_eq!(
+        stream.next().await.expect("progress event").expect("valid progress"),
+        LlmStreamEvent::TextDelta("OpenAI fixture answer.".to_string())
+    );
+    release_tail.send(()).expect("release terminal and sentinel");
+    let events = stream.collect::<Vec<_>>().await;
+    assert_eq!(events.len(), 1);
+    match events.into_iter().next().expect("terminal event").expect("valid stream") {
+        LlmStreamEvent::Completed(response) => {
+            assert_eq!(response.message.content, "OpenAI fixture answer.")
+        }
+        other => panic!("expected Completed after EOF, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn openai_sse_yields_progress_before_rejecting_a_malformed_later_tail() {
+    let output = vec![json!({
+        "id": "msg_malformed_tail",
+        "type": "message",
+        "status": "completed",
+        "role": "assistant",
+        "content": [{"type": "output_text", "text": "Progress before tail."}],
+    })];
+    let head = vec![
+        frame(
+            "response.created",
+            json!({"response": {
+                "id": "resp_malformed_tail",
+                "model": "gpt-test",
+                "status": "in_progress",
+                "output": [],
+            }}),
+        ),
+        frame(
+            "response.output_item.added",
+            json!({"output_index": 0, "item": {
+                "id": "msg_malformed_tail",
+                "type": "message",
+                "status": "in_progress",
+                "role": "assistant",
+                "content": [],
+            }}),
+        ),
+        frame(
+            "response.output_text.delta",
+            json!({
+                "item_id": "msg_malformed_tail",
+                "output_index": 0,
+                "content_index": 0,
+                "delta": "Progress before tail.",
+            }),
+        ),
+    ];
+    let terminal = terminal_response("resp_malformed_tail", "gpt-test", output);
+    let (release_tail, tail_gate) = oneshot::channel();
+    let server = MockServer::start(vec![Reply::sse_staged(
+        head,
+        vec![(
+            tail_gate,
+            vec![
+                frame("response.completed", json!({"response": terminal})),
+                "data: {\"type\":".to_string(),
+            ],
+        )],
+    )])
+    .await;
+    let provider_id = "openai-malformed-tail";
+    let provider = provider(&server, provider_id, ResponsesDialect::Openai);
+    let scope = Scope::new_root(ConfigDocument::new());
+    let mut stream = provider
+        .stream(
+            &scope,
+            &request(
+                provider_id,
+                vec![DialogMessage::user("Answer briefly", 1)],
+                Vec::new(),
+            ),
+        )
+        .await
+        .expect("open Responses stream");
+    assert_eq!(
+        stream.next().await.expect("progress event").expect("valid progress"),
+        LlmStreamEvent::TextDelta("Progress before tail.".to_string())
+    );
+    release_tail.send(()).expect("release malformed terminal tail");
+    let events = stream.collect::<Vec<_>>().await;
+    assert_eq!(events.len(), 1);
+    assert!(events[0].is_err());
+    assert!(!events
+        .iter()
+        .any(|event| matches!(event, Ok(LlmStreamEvent::Completed(_)))));
 }

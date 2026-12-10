@@ -4,7 +4,7 @@
 
 use crate::{AgentId, DialogMessage, LlmRequest, LlmResponse};
 use crate::{FinishReason, SessionId, SessionMeta, SubagentResult, SubagentSpec, TokenUsage};
-use crate::{ContextMode, ToolCallRequest, ToolCallResult, TurnId};
+use crate::{ContextMode, ToolCallRequest, ToolCallResult, TurnId, TurnMetricsView};
 use rcode_core::{DeliveryMode, EventTopic, HookErrorPolicy, HookKey, ScopeId};
 use serde::{Deserialize, Serialize};
 
@@ -83,6 +83,8 @@ pub struct TurnCompletedEvent {
     pub final_content: Option<String>,
     pub error: Option<String>,
     pub total_usage: TokenUsage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_metrics: Option<TurnMetricsView>,
 }
 
 /// Published when a child subagent scope is forked under its parent.
@@ -109,6 +111,8 @@ pub struct SubagentCompletedEvent {
     pub status: TurnCompletionStatus,
     pub output: String,
     pub total_usage: TokenUsage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_metrics: Option<TurnMetricsView>,
 }
 
 /// Scoped asynchronous coordination message between agents.

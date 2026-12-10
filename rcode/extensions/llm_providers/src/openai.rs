@@ -2,20 +2,21 @@
 //!
 //! Spec: LLM-API-01, LLM-API-03, LLM-ACC-02, LLM-ACC-03
 
-use crate::config::{EnvSource, ProviderSettings};
+use crate::config::{EnvSource, PromptCacheConfig, ProviderSettings};
 use crate::schema::{
     arguments_from_value, map_finish_reason, parse_arguments_json, tool_json_schema,
     validate_tool_call_ids,
 };
 use crate::sse::{stream_response, Assembled, AssembledDelta, SseAssembler, SseEvent};
-use crate::transport::{AuthStyle, WireClient};
+use crate::transport::{AuthStyle, ObservedHttpClient, RedirectMode, WireClient};
 use crate::{external, now_ms};
-use reqwest::Client;
 use rcode_core::{CoreResult, Scope};
 use rcode_protocol::{
-    native_continuation_prefix_bytes, DialogMessage, LlmEventStream, LlmProvider, LlmRequest,
-    LlmResponse, NativeContinuationCapability, NativeContinuationDialect, ProviderContinuation,
-    Role, ThinkingLevel, TokenMeasurements, TokenUsage, ToolCallRequest, PROVIDER_CONTINUATION_KEY,
+    native_continuation_prefix_bytes, DialogMessage, LlmEventStream, LlmPromptCacheResponse,
+    LlmPromptCacheStream, LlmProvider, LlmRequest, LlmResponse, NativeContinuationCapability,
+    NativeContinuationDialect, PromptCacheCandidate, PromptCacheContext,
+    PromptCacheStreamCandidate, PromptCacheStrategy, ProviderContinuation, Role, ThinkingLevel,
+    TokenMeasurements, TokenUsage, ToolCallRequest, PROVIDER_CONTINUATION_KEY,
     TOOL_RESULT_IS_ERROR_KEY,
 };
 use serde::Deserialize;
@@ -67,19 +68,19 @@ impl OpenAiCompatProvider {
         settings: ProviderSettings,
         env: Arc<dyn EnvSource>,
     ) -> CoreResult<Self> {
-        let client = Client::builder()
-            .user_agent(crate::USER_AGENT)
-            .build()
-            .map_err(|error| external(format!("failed to build HTTP client: {}", error.without_url())))?;
-        Self::with_client(client, provider_id, settings, env)
+        let client = ObservedHttpClient::build(crate::USER_AGENT).map_err(|error| {
+            external(format!("failed to build HTTP client: {}", error.without_url()))
+        })?;
+        Self::with_client(client, provider_id, settings, env, None)
     }
 
     /// Builds a provider over an existing shared client (used by the extension).
     pub(crate) fn with_client(
-        client: Client,
+        client: ObservedHttpClient,
         provider_id: impl Into<String>,
         settings: ProviderSettings,
         env: Arc<dyn EnvSource>,
+        prompt_cache: Option<PromptCacheConfig>,
     ) -> CoreResult<Self> {
         let provider_id = provider_id.into();
         let chat_protocol =
@@ -106,12 +107,95 @@ impl OpenAiCompatProvider {
             &[],
             AuthStyle::Bearer,
             env,
-        )?;
+        )?
+        .with_prompt_cache(prompt_cache, None)?;
         Ok(Self {
             wire,
             chat_protocol,
             native_continuation,
         })
+    }
+
+    fn prompt_cache_candidate(&self, req: &LlmRequest) -> Option<PromptCacheCandidate> {
+        let dialect = match self.chat_protocol {
+            ChatProtocol::Generic => "openai_compat_generic",
+            ChatProtocol::Deepseek => "deepseek_chat",
+            ChatProtocol::Kimi => "kimi_chat",
+        };
+        Some(PromptCacheCandidate {
+            version: 1,
+            binding: self.wire.prompt_cache_binding(&req.model, dialect)?,
+            strategy: PromptCacheStrategy::Implicit,
+        })
+    }
+    async fn complete_request(
+        &self,
+        scope: &Scope,
+        req: &LlmRequest,
+    ) -> CoreResult<(LlmResponse, bool)> {
+        let prepared = prepare_request_body(
+            req,
+            false,
+            self.wire.provider_id(),
+            self.chat_protocol,
+            self.native_continuation.as_ref(),
+        )?;
+        let provider_id = self.wire.provider_id();
+        self.wire
+            .send_json_with_redirect_mode(
+                scope,
+                req,
+                &prepared.body,
+                "Chat Completions",
+                RedirectMode::Normal,
+                |bytes| {
+                    parse_completion(
+                        provider_id,
+                        self.chat_protocol,
+                        prepared.native_continuation.as_ref(),
+                        bytes,
+                    )
+                },
+            )
+            .await
+    }
+
+    async fn stream_request(
+        &self,
+        scope: &Scope,
+        req: &LlmRequest,
+    ) -> CoreResult<(LlmEventStream, bool)> {
+        let prepared = prepare_request_body(
+            req,
+            true,
+            self.wire.provider_id(),
+            self.chat_protocol,
+            self.native_continuation.as_ref(),
+        )?;
+        let idle_timeout_ms = self.wire.effective_timeout_ms(req);
+        let response = self
+            .wire
+            .send_stream_with_redirect_mode(
+                scope,
+                req,
+                &prepared.body,
+                "Chat Completions",
+                RedirectMode::Normal,
+            )
+            .await?;
+        let response_matches_endpoint = self.wire.cache_response_matches(&response);
+        let stream = stream_response(
+            scope.clone(),
+            self.wire.provider_id().to_string(),
+            response,
+            idle_timeout_ms,
+            OpenAiAssembler::new(
+                self.wire.provider_id().to_string(),
+                self.chat_protocol,
+                prepared.native_continuation,
+            ),
+        );
+        Ok((stream, response_matches_endpoint))
     }
 }
 
@@ -136,50 +220,49 @@ impl LlmProvider for OpenAiCompatProvider {
     }
 
     async fn complete(&self, scope: &Scope, req: &LlmRequest) -> CoreResult<LlmResponse> {
-        let prepared = prepare_request_body(
-            req,
-            false,
-            self.wire.provider_id(),
-            self.chat_protocol,
-            self.native_continuation.as_ref(),
-        )?;
-        let provider_id = self.wire.provider_id();
-        self.wire
-            .send_json(scope, req, &prepared.body, "Chat Completions", |bytes| {
-                parse_completion(
-                    provider_id,
-                    self.chat_protocol,
-                    prepared.native_continuation.as_ref(),
-                    bytes,
-                )
-            })
+        self.complete_request(scope, req)
             .await
+            .map(|(response, _)| response)
     }
 
     async fn stream(&self, scope: &Scope, req: &LlmRequest) -> CoreResult<LlmEventStream> {
-        let prepared = prepare_request_body(
-            req,
-            true,
-            self.wire.provider_id(),
-            self.chat_protocol,
-            self.native_continuation.as_ref(),
-        )?;
-        let idle_timeout_ms = self.wire.effective_timeout_ms(req);
-        let response = self
-            .wire
-            .send_stream(scope, req, &prepared.body, "Chat Completions")
-            .await?;
-        Ok(stream_response(
-            scope.clone(),
-            self.wire.provider_id().to_string(),
+        self.stream_request(scope, req)
+            .await
+            .map(|(stream, _)| stream)
+    }
+
+    async fn complete_with_cache(
+        &self,
+        scope: &Scope,
+        req: &LlmRequest,
+        _cache: &PromptCacheContext,
+    ) -> CoreResult<LlmPromptCacheResponse> {
+        let (response, response_matches_endpoint) = self.complete_request(scope, req).await?;
+        let candidate = if response_matches_endpoint {
+            self.prompt_cache_candidate(req)
+        } else {
+            None
+        };
+        Ok(LlmPromptCacheResponse {
             response,
-            idle_timeout_ms,
-            OpenAiAssembler::new(
-                self.wire.provider_id().to_string(),
-                self.chat_protocol,
-                prepared.native_continuation,
-            ),
-        ))
+            candidate,
+        })
+    }
+
+    async fn stream_with_cache(
+        &self,
+        scope: &Scope,
+        req: &LlmRequest,
+        _cache: &PromptCacheContext,
+    ) -> CoreResult<LlmPromptCacheStream> {
+        let (stream, response_matches_endpoint) = self.stream_request(scope, req).await?;
+        let candidate = if response_matches_endpoint {
+            self.prompt_cache_candidate(req)
+                .map(PromptCacheStreamCandidate::from)
+        } else {
+            None
+        };
+        Ok(LlmPromptCacheStream { stream, candidate })
     }
 }
 

@@ -284,6 +284,7 @@ async fn publish_turn_completed(
                 final_content: Some("gate".to_string()),
                 error: None,
                 total_usage: TokenUsage { input_tokens, output_tokens, ..TokenUsage::default() },
+                turn_metrics: None,
             },
         )
         .await
@@ -720,6 +721,7 @@ async fn observed_events_are_queryable_through_the_metrics_reader_service() {
             status: TurnCompletionStatus::Completed,
             output: "done".to_string(),
             total_usage: TokenUsage { input_tokens: 3, output_tokens: 2, ..TokenUsage::default() },
+            turn_metrics: None,
         },
     )
     .await
@@ -738,6 +740,7 @@ async fn observed_events_are_queryable_through_the_metrics_reader_service() {
             final_content: Some("done".to_string()),
             error: None,
             total_usage: TokenUsage { input_tokens: 10, output_tokens: 5, ..TokenUsage::default() },
+            turn_metrics: None,
         },
     )
     .await
@@ -853,6 +856,7 @@ async fn observer_subscriptions_never_backpressure_reliable_producers() {
                 final_content: None,
                 error: None,
                 total_usage: TokenUsage { input_tokens: index, output_tokens: index, ..TokenUsage::default() },
+                turn_metrics: None,
             };
             root.event_bus()
                 .publish(&topics::SESSION_TURN_COMPLETED, &root, "test", None, event)
@@ -1061,6 +1065,7 @@ async fn partial_reload_keeps_output_settings_pending_and_applies_live_fields() 
             final_content: Some("partial-live".to_string()),
             error: None,
             total_usage: TokenUsage { input_tokens: 7, output_tokens: 3, ..TokenUsage::default() },
+            turn_metrics: None,
         },
     )
     .await
@@ -1666,6 +1671,7 @@ async fn checkpoint_drains_queued_observers_and_restores_the_complete_metrics_st
                 status: TurnCompletionStatus::Completed,
                 output: "done".to_string(),
                 total_usage: TokenUsage { input_tokens: 3, output_tokens: 2, ..TokenUsage::default() },
+                turn_metrics: None,
             },
         )
         .await

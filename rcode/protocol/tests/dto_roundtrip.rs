@@ -68,6 +68,38 @@ fn sample_result() -> ToolCallResult {
     }
 }
 
+fn metric_count(known_sum: u64, reported_responses: u64, overflowed: bool) -> TurnMetricCount {
+    TurnMetricCount {
+        known_sum,
+        reported_responses,
+        overflowed,
+    }
+}
+
+fn turn_metrics_record(totals: TurnMetricsTotals) -> TurnMetricsRecord {
+    TurnMetricsRecord {
+        record_id: "record-1".to_string(),
+        parent_record_id: None,
+        agent_id: AgentId::new("agent-root"),
+        turn_id: TurnId::new("turn-1"),
+        status: TurnCompletionStatus::Completed,
+        completed_at_ms: 10,
+        duration_ms: 1,
+        totals,
+    }
+}
+
+fn sample_turn_metrics_view() -> TurnMetricsView {
+    TurnMetricsView::from(turn_metrics_record(TurnMetricsTotals {
+        completed_responses: 1,
+        input_tokens: metric_count(8, 1, false),
+        output_tokens: metric_count(3, 1, false),
+        cache_read_input_tokens: metric_count(5, 1, false),
+        cache_write_input_tokens: metric_count(2, 1, false),
+        ..TurnMetricsTotals::default()
+    }))
+}
+
 #[test]
 fn identifiers_roundtrip() {
     let session = SessionId::new("session-1");
@@ -424,6 +456,8 @@ fn all_event_payloads_roundtrip() {
         measured: TokenMeasurements::default(),
     };
 
+    let turn_metrics = sample_turn_metrics_view();
+
     assert_roundtrip(SessionCreatedEvent {
         meta: sample_meta(),
         scope_id: scope_id(42),
@@ -453,6 +487,7 @@ fn all_event_payloads_roundtrip() {
         final_content: Some("done".to_string()),
         error: None,
         total_usage: usage,
+        turn_metrics: Some(turn_metrics.clone()),
     });
     assert_roundtrip(SubagentSpawnedEvent {
         session_id: session_id.clone(),
@@ -469,6 +504,7 @@ fn all_event_payloads_roundtrip() {
         status: TurnCompletionStatus::Failed,
         output: "tool budget exhausted".to_string(),
         total_usage: usage,
+        turn_metrics: Some(turn_metrics),
     });
     assert_roundtrip(AgentMailboxMessage {
         session_id: session_id.clone(),
@@ -577,6 +613,42 @@ fn all_event_payloads_roundtrip() {
         key: Some("branch".to_string()),
     });
     assert_roundtrip(StatusBarUpdatedEvent { session_id: None, key: None });
+}
+
+#[test]
+fn completion_events_decode_legacy_payloads_without_turn_metrics() {
+    let root_json = json!({
+        "session_id": "session-1",
+        "agent_id": "agent-root",
+        "turn_id": "turn-1",
+        "status": "completed",
+        "final_content": "done",
+        "error": null,
+        "total_usage": {"input_tokens": 10, "output_tokens": 2}
+    });
+    let root: TurnCompletedEvent =
+        serde_json::from_value(root_json.clone()).expect("legacy root event deserializes");
+    assert_eq!(root.turn_metrics, None);
+    assert_eq!(
+        serde_json::to_value(root).expect("legacy root event reserializes"),
+        root_json
+    );
+
+    let child_json = json!({
+        "session_id": "session-1",
+        "parent_agent_id": "agent-root",
+        "child_agent_id": "agent-child",
+        "status": "failed",
+        "output": "failed",
+        "total_usage": {"input_tokens": 4, "output_tokens": 1}
+    });
+    let child: SubagentCompletedEvent =
+        serde_json::from_value(child_json.clone()).expect("legacy child event deserializes");
+    assert_eq!(child.turn_metrics, None);
+    assert_eq!(
+        serde_json::to_value(child).expect("legacy child event reserializes"),
+        child_json
+    );
 }
 
 #[test]
@@ -931,6 +1003,109 @@ fn turn_metrics_saturate_token_sums_and_mark_overflow() {
     assert_eq!(totals.input_tokens.known_sum, u64::MAX);
     assert_eq!(totals.input_tokens.reported_responses, 2);
     assert!(totals.input_tokens.overflowed);
+}
+
+#[test]
+fn turn_metrics_views_flatten_records_and_derive_only_exact_totals() {
+    let fully_measured = TurnMetricsTotals {
+        completed_responses: 2,
+        input_tokens: metric_count(10, 2, false),
+        output_tokens: metric_count(3, 2, false),
+        cache_read_input_tokens: metric_count(8, 2, false),
+        cache_write_input_tokens: metric_count(9, 2, false),
+        ..TurnMetricsTotals::default()
+    };
+    let view = TurnMetricsView::from(turn_metrics_record(fully_measured));
+    assert_eq!(view.total_tokens, Some(13), "cache input subsets are not added");
+    let encoded = serde_json::to_value(&view).expect("serialize flattened metrics view");
+    assert!(encoded.get("record").is_none());
+    assert_eq!(encoded["record_id"], json!("record-1"));
+    assert_eq!(encoded["total_tokens"], json!(13));
+    assert_eq!(
+        encoded["totals"]["cache_read_input_tokens"]["known_sum"],
+        json!(8)
+    );
+    assert_roundtrip(view.clone());
+
+    let mut child_record = turn_metrics_record(fully_measured);
+    child_record.record_id = "child-1".to_string();
+    child_record.parent_record_id = Some("record-1".to_string());
+    let page = TurnMetricsPage {
+        records: vec![view, TurnMetricsView::from(child_record)],
+        next_cursor: Some("child-1".to_string()),
+    };
+    assert_roundtrip(page);
+    assert_eq!(TURN_METRICS_PAGE_DEFAULT_LIMIT, 32);
+    assert_eq!(TURN_METRICS_PAGE_MAX_LIMIT, 64);
+
+    let measured_zero = TurnMetricsView::from(turn_metrics_record(TurnMetricsTotals {
+        completed_responses: 1,
+        input_tokens: metric_count(0, 1, false),
+        output_tokens: metric_count(0, 1, false),
+        ..TurnMetricsTotals::default()
+    }));
+    assert_eq!(measured_zero.total_tokens, Some(0));
+
+    let unknown = TurnMetricsView::from(turn_metrics_record(TurnMetricsTotals {
+        completed_responses: 1,
+        ..TurnMetricsTotals::default()
+    }));
+    assert_eq!(unknown.total_tokens, None);
+    assert!(serde_json::to_value(unknown)
+        .expect("serialize unknown total")
+        .get("total_tokens")
+        .is_none());
+
+    let no_responses = TurnMetricsView::from(turn_metrics_record(TurnMetricsTotals::default()));
+    assert_eq!(no_responses.total_tokens, None);
+
+    let partial = TurnMetricsView::from(turn_metrics_record(TurnMetricsTotals {
+        completed_responses: 2,
+        input_tokens: metric_count(10, 1, false),
+        output_tokens: metric_count(3, 2, false),
+        ..TurnMetricsTotals::default()
+    }));
+    assert_eq!(partial.total_tokens, None);
+
+    let partial_output = TurnMetricsView::from(turn_metrics_record(TurnMetricsTotals {
+        completed_responses: 2,
+        input_tokens: metric_count(10, 2, false),
+        output_tokens: metric_count(3, 1, false),
+        ..TurnMetricsTotals::default()
+    }));
+    assert_eq!(partial_output.total_tokens, None);
+
+    let overflowed = TurnMetricsView::from(turn_metrics_record(TurnMetricsTotals {
+        completed_responses: 1,
+        input_tokens: metric_count(10, 1, true),
+        output_tokens: metric_count(3, 1, false),
+        ..TurnMetricsTotals::default()
+    }));
+    assert_eq!(overflowed.total_tokens, None);
+
+    let overflowed_output = TurnMetricsView::from(turn_metrics_record(TurnMetricsTotals {
+        completed_responses: 1,
+        input_tokens: metric_count(10, 1, false),
+        output_tokens: metric_count(3, 1, true),
+        ..TurnMetricsTotals::default()
+    }));
+    assert_eq!(overflowed_output.total_tokens, None);
+
+    let saturated = TurnMetricsView::from(turn_metrics_record(TurnMetricsTotals {
+        completed_responses: u64::MAX,
+        input_tokens: metric_count(0, u64::MAX, false),
+        output_tokens: metric_count(0, u64::MAX, false),
+        ..TurnMetricsTotals::default()
+    }));
+    assert_eq!(saturated.total_tokens, None);
+
+    let sum_overflow = TurnMetricsView::from(turn_metrics_record(TurnMetricsTotals {
+        completed_responses: 1,
+        input_tokens: metric_count(u64::MAX, 1, false),
+        output_tokens: metric_count(1, 1, false),
+        ..TurnMetricsTotals::default()
+    }));
+    assert_eq!(sum_overflow.total_tokens, None);
 }
 
 #[test]

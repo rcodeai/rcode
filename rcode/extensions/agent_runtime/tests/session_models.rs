@@ -5,16 +5,19 @@
 mod common;
 
 use common::{
-    as_provider, config_document, text_response, within, FakeProvider, Gate, Harness, Respond,
+    as_cache_provider, as_provider, as_store, config_document, text_response, within, FakeProvider,
+    Gate, Harness, MemoryStore, PromptCacheOutcome, PromptCacheProvider, PromptCacheRespond, Respond,
 };
 use rcode_agent_runtime::AgentRuntimeConfig;
 use rcode_core::{BoxFuture, ConfigReloadStatus, CoreError, CoreResult, Scope};
 use rcode_protocol::{
     keys, topics, LlmEventStream, LlmProvider, LlmRequest, LlmResponse, LlmStreamEvent,
-    SessionMeta, ThinkingLevel, TurnCompletionStatus, TurnId, TurnState,
+    PromptCacheBinding, PromptCacheCandidate, PromptCacheStrategy, SessionMeta, SessionStore,
+    ThinkingLevel, TokenMeasurements, TurnCompletionStatus, TurnId, TurnState,
 };
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
+use sha2::Digest;
 
 fn successful_responder() -> Respond {
     Arc::new(
@@ -476,6 +479,119 @@ async fn pre_stream_failure_uses_fallback_but_mid_stream_failure_stops_routing()
         assert_eq!(partial.payload.delta, "partial output");
         let error = llm_errors.recv().await.expect("mid-stream LLM error event");
         assert_eq!(error.payload.provider, "mid-stream");
+        harness.stop().await;
+    })
+    .await;
+}
+
+fn prompt_cache_candidate(identity: &str) -> PromptCacheCandidate {
+    let digest = sha2::Sha256::digest(identity.as_bytes());
+    let mut digest_hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write as _;
+        write!(digest_hex, "{byte:02x}").expect("write test cache binding");
+    }
+    PromptCacheCandidate {
+        version: 1,
+        binding: PromptCacheBinding {
+            version: 1,
+            digest: digest_hex,
+        },
+        strategy: PromptCacheStrategy::Implicit,
+    }
+}
+
+#[tokio::test]
+async fn prompt_cache_pre_stream_fallback_accepts_only_final_provider_candidate() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "cache-primary".to_string(),
+            default_model: "primary-model".to_string(),
+            fallback_models: vec!["cache-fallback/fallback-model:low".to_string()],
+            max_retries: 0,
+            stream_responses: true,
+            ..AgentRuntimeConfig::default()
+        };
+        let primary_candidate = prompt_cache_candidate("primary-failed-candidate");
+        let primary_responder: PromptCacheRespond = Arc::new({
+            let candidate = primary_candidate.clone();
+            move |_scope, _invocation, _index| {
+                let candidate = candidate.clone();
+                Box::pin(async move {
+                    Ok(PromptCacheOutcome::Stream {
+                        events: vec![Err(CoreError::External {
+                            extension: "prompt-cache-tests".to_string(),
+                            message: "primary failed before stream progress".to_string(),
+                        })],
+                        candidate: Some(candidate.into()),
+                    })
+                })
+            }
+        });
+        let fallback_candidate = prompt_cache_candidate("fallback-candidate");
+        let fallback_measured = TokenMeasurements {
+            input_tokens: Some(17),
+            output_tokens: Some(4),
+            cache_write_input_tokens: Some(1),
+            ..TokenMeasurements::default()
+        };
+        let fallback_responder: PromptCacheRespond = Arc::new({
+            let candidate = fallback_candidate.clone();
+            move |_scope, _invocation, _index| {
+                let candidate = candidate.clone();
+                Box::pin(async move {
+                    let mut response = text_response("fallback response");
+                    response.usage.measured = fallback_measured;
+                    Ok(PromptCacheOutcome::Stream {
+                        events: vec![Ok(LlmStreamEvent::Completed(response))],
+                        candidate: Some(candidate.into()),
+                    })
+                })
+            }
+        });
+        let primary = PromptCacheProvider::new("cache-primary", primary_responder);
+        let fallback = PromptCacheProvider::new("cache-fallback", fallback_responder);
+        let store = MemoryStore::new();
+        let primary_setup = Arc::clone(&primary);
+        let fallback_setup = Arc::clone(&fallback);
+        let store_setup = Arc::clone(&store);
+        let harness = Harness::start(&config, move |root, providers, _tools| {
+            providers
+                .register(as_cache_provider(primary_setup))
+                .expect("register primary cache provider");
+            providers
+                .register(as_cache_provider(fallback_setup))
+                .expect("register fallback provider");
+            root.register_service::<dyn SessionStore>(as_store(store_setup))
+                .expect("register session store");
+        })
+        .await;
+        let session = harness.create_session().await;
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        harness
+            .submit(&session.session_id, "cache-fallback", "use fallback")
+            .await;
+        let outcome =
+            Harness::next_completion(&mut completed, &TurnId::new("cache-fallback")).await;
+        assert_eq!(outcome.status, TurnCompletionStatus::Completed);
+        assert_eq!(outcome.final_content.as_deref(), Some("fallback response"));
+        assert_eq!(primary.call_count(), 1);
+        assert_eq!(fallback.call_count(), 1);
+        let primary_invocation = primary.invocations().remove(0);
+        let fallback_invocation = fallback.invocations().remove(0);
+        assert!(primary_invocation.records.is_empty());
+        assert!(fallback_invocation.records.is_empty());
+        assert_eq!(primary_invocation.seed, fallback_invocation.seed);
+        assert_eq!(primary_invocation.request.model, "primary-model");
+        assert_eq!(fallback_invocation.request.model, "fallback-model");
+        let agent = store.session_messages(&session.session_id)[0].0.clone();
+        let stored = store.prompt_cache(&session.session_id, &agent);
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].binding, fallback_candidate.binding);
+        assert_eq!(stored[0].usage, Some(fallback_measured));
+        assert!(!stored
+            .iter()
+            .any(|record| record.binding == primary_candidate.binding));
         harness.stop().await;
     })
     .await;

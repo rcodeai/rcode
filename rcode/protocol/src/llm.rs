@@ -3,7 +3,8 @@
 //! Spec: PROTO-API-05, PROTO-DEC-02, PROTO-DEC-03
 
 use crate::{
-    DialogMessage, FinishReason, Role, ThinkingLevel, TokenUsage, ToolCallRequest, ToolDefinition,
+    DialogMessage, FinishReason, LlmPromptCacheResponse, LlmPromptCacheStream, PromptCacheContext,
+    Role, ThinkingLevel, TokenUsage, ToolCallRequest, ToolDefinition,
     PROVIDER_CONTINUATION_KEY, THINKING_DISPLAY_KEY,
 };
 use crate::domain::DebugSafeExtra;
@@ -319,6 +320,30 @@ pub trait LlmProvider: Send + Sync {
     }
     async fn complete(&self, scope: &Scope, req: &LlmRequest) -> CoreResult<LlmResponse>;
     async fn stream(&self, scope: &Scope, req: &LlmRequest) -> CoreResult<LlmEventStream>;
+    /// Optional cache-aware path. Legacy providers delegate unchanged and return no candidate.
+    async fn complete_with_cache(
+        &self,
+        scope: &Scope,
+        req: &LlmRequest,
+        _cache: &PromptCacheContext,
+    ) -> CoreResult<LlmPromptCacheResponse> {
+        Ok(LlmPromptCacheResponse {
+            response: self.complete(scope, req).await?,
+            candidate: None,
+        })
+    }
+    /// Optional cache-aware path. Legacy providers delegate unchanged and return no candidate.
+    async fn stream_with_cache(
+        &self,
+        scope: &Scope,
+        req: &LlmRequest,
+        _cache: &PromptCacheContext,
+    ) -> CoreResult<LlmPromptCacheStream> {
+        Ok(LlmPromptCacheStream {
+            stream: self.stream(scope, req).await?,
+            candidate: None,
+        })
+    }
 }
 
 /// Thread-safe provider-id → implementation registry supporting hot upsert and removal.

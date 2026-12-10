@@ -12,6 +12,7 @@
 //!         ├── meta.json
 //!         ├── turns.jsonl
 //!         ├── children.jsonl
+//!         ├── prompt-cache.json  # optional cache metadata
 //!         └── agents/
 //!             ├── <agent_id>.jsonl
 //!             └── <agent_id>.jsonl.pending  # unresolved append barrier
@@ -23,6 +24,7 @@
 //!     ├── meta.json
 //!     ├── turns.jsonl
 //!     ├── children.jsonl
+//!     ├── prompt-cache.json  # optional cache metadata
 //!     └── agents/
 //!         ├── <agent_id>.jsonl
 //!         └── <agent_id>.jsonl.pending  # unresolved append barrier
@@ -60,9 +62,13 @@ use crate::id;
 use crate::locks::{shared_session_gate, KeyedLocks};
 use crate::runtime::{HotSettings, JsonlLayout, StoreRuntime};
 use rcode_core::{CoreError, CoreResult};
+use rcode_protocol::prompt_cache::{
+    PromptCacheStrategy, SessionPromptCache, SessionPromptCacheState, MAX_PROMPT_CACHE_BYTES,
+};
 use rcode_protocol::{
     child_history_prefix, AgentId, ChildConversation, DialogMessage, SessionId, SessionLease,
-    SessionMeta, TurnMetricsRecord, TurnMetricsSummary, TurnMetricsTotals,
+    SessionMeta, TurnMetricsPage, TurnMetricsRecord, TurnMetricsSummary, TurnMetricsTotals,
+    TurnMetricsView, TURN_METRICS_PAGE_MAX_LIMIT,
 };
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
@@ -76,6 +82,8 @@ use tokio::sync::{watch, OwnedMutexGuard, RwLock};
 /// Initial and maximum wait between non-blocking kernel-lock attempts (`STR-API-05`).
 const LEASE_POLL_INITIAL: Duration = Duration::from_millis(1);
 const LEASE_POLL_MAX: Duration = Duration::from_millis(25);
+
+const PROMPT_CACHE_FILE: &str = "prompt-cache.json";
 
 /// Durable JSONL `SessionStore` backend rooted at the layout resolved during `init`.
 pub(crate) struct JsonlSessionStore {
@@ -200,6 +208,10 @@ impl JsonlSessionStore {
 
     fn child_conversations_path(&self, session_id: &SessionId) -> PathBuf {
         self.layout.session_dir(session_id).join("children.jsonl")
+    }
+
+    fn prompt_cache_path(&self, session_id: &SessionId) -> PathBuf {
+        self.layout.session_dir(session_id).join(PROMPT_CACHE_FILE)
     }
 
 
@@ -609,6 +621,10 @@ pub(crate) struct JsonlSessionLease {
     store: Arc<JsonlSessionStore>,
     state: RwLock<JsonlLeaseState>,
     journal_lock: Arc<tokio::sync::Mutex<()>>,
+    cache_update_lock: Arc<tokio::sync::Mutex<()>>,
+    #[cfg(test)]
+    cache_lock_waiting: std::sync::Mutex<Option<Arc<tokio::sync::Notify>>>,
+
 }
 
 struct JsonlLeaseState {
@@ -627,7 +643,15 @@ impl JsonlSessionLease {
             store,
             state: RwLock::new(JsonlLeaseState { released: false, hold: Some(hold) }),
             journal_lock: Arc::new(tokio::sync::Mutex::new(())),
+            cache_update_lock: Arc::new(tokio::sync::Mutex::new(())),
+            #[cfg(test)]
+            cache_lock_waiting: std::sync::Mutex::new(None),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_cache_lock_waiting(&self, waiting: Arc<tokio::sync::Notify>) {
+        *crate::locks::lock_or_recover(&self.cache_lock_waiting) = Some(waiting);
     }
 
     /// Admits one operation, rejecting every operation after `release` (`STR-API-05`).
@@ -831,6 +855,82 @@ impl SessionLease for JsonlSessionLease {
         )
         .await
     }
+    async fn load_prompt_cache(&self, agent_id: &AgentId) -> CoreResult<Vec<SessionPromptCache>> {
+        let operation = self.begin_operation().await?;
+        id::validate_agent_id(agent_id)?;
+        let cache_update_lock = Arc::clone(&self.cache_update_lock);
+        let path = self.store.prompt_cache_path(&self.session_id);
+        let meta_path = self.store.meta_path(&self.session_id);
+        let session_id = self.session_id.clone();
+        let agent_id = agent_id.clone();
+        #[cfg(test)]
+        let cache_lock_waiting =
+            crate::locks::lock_or_recover(&self.cache_lock_waiting).as_ref().map(Arc::clone);
+        let task = tokio::spawn(async move {
+            #[cfg(test)]
+            if let Some(waiting) = cache_lock_waiting {
+                waiting.notify_one();
+            }
+            let cache_guard = cache_update_lock.lock_owned().await;
+            run_blocking(operation, move || {
+                let _cache_guard = cache_guard;
+                validate_prompt_cache_session_sync(&session_id, &meta_path)?;
+                let cache = read_prompt_cache_sync(&path)?;
+                Ok(cache.records(&agent_id))
+            })
+            .await
+        });
+        task.await.map_err(|_| data_error("prompt cache operation task failed"))?
+    }
+
+    async fn store_prompt_cache(
+        &self,
+        agent_id: &AgentId,
+        records: &[SessionPromptCache],
+    ) -> CoreResult<bool> {
+        let operation = self.begin_operation().await?;
+        id::validate_agent_id(agent_id)?;
+        validate_prompt_cache_records(records)?;
+        let cache_update_lock = Arc::clone(&self.cache_update_lock);
+        let path = self.store.prompt_cache_path(&self.session_id);
+        let meta_path = self.store.meta_path(&self.session_id);
+        let session_id = self.session_id.clone();
+        let agent_id = agent_id.clone();
+        let records = records.to_vec();
+        let fsync = self.store.runtime.hot().fsync_on_append;
+        #[cfg(test)]
+        let pause = self.store.test_pause();
+        #[cfg(test)]
+        let cache_lock_waiting =
+            crate::locks::lock_or_recover(&self.cache_lock_waiting).as_ref().map(Arc::clone);
+        let task = tokio::spawn(async move {
+            #[cfg(test)]
+            if let Some(waiting) = cache_lock_waiting {
+                waiting.notify_one();
+            }
+            let cache_guard = cache_update_lock.lock_owned().await;
+            run_blocking(operation, move || {
+                let _cache_guard = cache_guard;
+                validate_prompt_cache_session_sync(&session_id, &meta_path)?;
+                let mut cache = read_prompt_cache_sync(&path)?;
+                let changed = cache
+                    .merge(&agent_id, &records)
+                    .map_err(|_| data_error("prompt cache update was rejected"))?;
+                if !changed {
+                    return Ok(true);
+                }
+                #[cfg(test)]
+                let written = write_prompt_cache_sync(&path, &cache, fsync, &pause);
+                #[cfg(not(test))]
+                let written = write_prompt_cache_sync(&path, &cache, fsync);
+                written?;
+                Ok(true)
+            })
+            .await
+        });
+        task.await.map_err(|_| data_error("prompt cache operation task failed"))?
+    }
+
     async fn record_turn_metrics(&self, record: &TurnMetricsRecord) -> CoreResult<bool> {
         let operation = self.begin_operation().await?;
         id::validate_agent_id(&record.agent_id)?;
@@ -869,6 +969,63 @@ impl SessionLease for JsonlSessionLease {
         })
         .await
     }
+
+    // Spec: STR-API-05
+    async fn load_turn_metrics_page(
+        &self,
+        after_record_id: Option<&str>,
+        limit: usize,
+    ) -> CoreResult<Option<TurnMetricsPage>> {
+        let operation = self.begin_operation().await?;
+        if !(1..=TURN_METRICS_PAGE_MAX_LIMIT).contains(&limit) {
+            return Err(data_error("turn metrics page limit is outside the supported range"));
+        }
+        let journal_guard = Arc::clone(&self.journal_lock).lock_owned().await;
+        let path = self.store.turn_metrics_path(&self.session_id);
+        let meta_path = self.store.meta_path(&self.session_id);
+        let session_id = self.session_id.clone();
+        let after_record_id = after_record_id.map(str::to_owned);
+        run_blocking(operation, move || {
+            let _journal_guard = journal_guard;
+            validate_turn_metrics_session_sync(&session_id, &meta_path)?;
+
+            let mut page_records = Vec::with_capacity(limit);
+            let mut cursor_found = after_record_id.is_none();
+            let mut has_more = false;
+            scan_turn_metrics_sync(&path, false, |record| {
+                if !cursor_found {
+                    if after_record_id.as_deref() == Some(record.record_id.as_str()) {
+                        cursor_found = true;
+                    }
+                    return Ok(());
+                }
+                if page_records.len() < limit {
+                    page_records.push(TurnMetricsView::from(record));
+                } else {
+                    has_more = true;
+                }
+                Ok(())
+            })?;
+            if !cursor_found {
+                return Err(data_error("turn metrics cursor was not found"));
+            }
+            let next_cursor = if has_more {
+                Some(
+                    page_records
+                        .last()
+                        .expect("a later journal row requires a nonempty page")
+                        .record
+                        .record_id
+                        .clone(),
+                )
+            } else {
+                None
+            };
+            Ok(Some(TurnMetricsPage { records: page_records, next_cursor }))
+        })
+        .await
+    }
+
 
     async fn register_child_conversation(
         &self,
@@ -955,6 +1112,191 @@ impl SessionLease for JsonlSessionLease {
         unlocked
     }
 }
+
+fn validate_prompt_cache_records(records: &[SessionPromptCache]) -> CoreResult<()> {
+    if records.is_empty() {
+        return Ok(());
+    }
+    if records.len() == 1 {
+        return prompt_cache_record_is_valid(&records[0])
+            .then_some(())
+            .ok_or_else(|| data_error("invalid prompt cache records"));
+    }
+    let mut bindings = HashSet::with_capacity(records.len());
+    for record in records {
+        if !prompt_cache_record_is_valid(record)
+            || !bindings.insert((record.binding.version, record.binding.digest.as_str()))
+        {
+            return Err(data_error("invalid prompt cache records"));
+        }
+    }
+    Ok(())
+}
+
+fn prompt_cache_record_is_valid(record: &SessionPromptCache) -> bool {
+    record.version == 1
+        && record.binding.version == 1
+        && is_cache_digest(&record.binding.digest)
+        && match &record.strategy {
+            PromptCacheStrategy::OpenaiResponses { affinity } => is_cache_digest(affinity),
+            PromptCacheStrategy::AnthropicMessagesAuto | PromptCacheStrategy::Implicit => true,
+        }
+}
+
+fn is_cache_digest(digest: &str) -> bool {
+    digest.len() == 64
+        && digest
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn validate_prompt_cache_session_sync(
+    session_id: &SessionId,
+    meta_path: &Path,
+) -> CoreResult<()> {
+    let encoded =
+        std::fs::read(meta_path).map_err(|_| data_error("failed to read session cache metadata"))?;
+    let meta = serde_json::from_slice::<SessionMeta>(&encoded)
+        .map_err(|_| data_error("session cache metadata is invalid"))?;
+    if !session_meta_matches_id(&meta, session_id) {
+        return Err(data_error("prompt cache session identity mismatch"));
+    }
+    Ok(())
+}
+
+fn session_meta_matches_id(meta: &SessionMeta, session_id: &SessionId) -> bool {
+    &meta.session_id == session_id
+}
+
+fn validate_turn_metrics_session_sync(
+    session_id: &SessionId,
+    meta_path: &Path,
+) -> CoreResult<()> {
+    let encoded = std::fs::read(meta_path).map_err(|error| {
+        if error.kind() == ErrorKind::NotFound {
+            unknown_session(session_id)
+        } else {
+            data_error("failed to read session metadata")
+        }
+    })?;
+    let meta = serde_json::from_slice::<SessionMeta>(&encoded)
+        .map_err(|_| data_error("session metadata is invalid"))?;
+    if !session_meta_matches_id(&meta, session_id) {
+        return Err(data_error("session metadata identity mismatch"));
+    }
+    Ok(())
+}
+
+fn read_prompt_cache_sync(path: &Path) -> CoreResult<SessionPromptCacheState> {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_file() => metadata,
+        Ok(_) => return Err(data_error("prompt cache sidecar is not a regular file")),
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            return Ok(SessionPromptCacheState::default())
+        }
+        Err(_) => return Err(data_error("failed to inspect prompt cache sidecar")),
+    };
+    if metadata.len() > MAX_PROMPT_CACHE_BYTES as u64 {
+        return Err(data_error("prompt cache sidecar exceeds its size limit"));
+    }
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            return Ok(SessionPromptCacheState::default())
+        }
+        Err(_) => return Err(data_error("failed to read prompt cache sidecar")),
+    };
+    let size = file
+        .metadata()
+        .map_err(|_| data_error("failed to inspect prompt cache sidecar"))?
+        .len();
+    if size > MAX_PROMPT_CACHE_BYTES as u64 {
+        return Err(data_error("prompt cache sidecar exceeds its size limit"));
+    }
+    let mut encoded =
+        Vec::with_capacity(usize::try_from(size).unwrap_or(MAX_PROMPT_CACHE_BYTES));
+    let mut reader = file.take(MAX_PROMPT_CACHE_BYTES as u64 + 1);
+    reader
+        .read_to_end(&mut encoded)
+        .map_err(|_| data_error("failed to read prompt cache sidecar"))?;
+    if encoded.len() > MAX_PROMPT_CACHE_BYTES {
+        return Err(data_error("prompt cache sidecar exceeds its size limit"));
+    }
+    let cache = serde_json::from_slice::<SessionPromptCacheState>(&encoded)
+        .map_err(|_| data_error("prompt cache sidecar is invalid"))?;
+    if !cache.is_supported() {
+        return Err(data_error("prompt cache sidecar is unsupported"));
+    }
+    if cache.agent_ids().any(|agent_id| id::validate_agent_id(agent_id).is_err()) {
+        return Err(data_error("prompt cache sidecar contains an invalid agent id"));
+    }
+    Ok(cache)
+}
+
+fn write_prompt_cache_sync(
+    path: &Path,
+    cache: &SessionPromptCacheState,
+    fsync: bool,
+    #[cfg(test)] pause: &TestPause,
+) -> CoreResult<()> {
+    let encoded = serde_json::to_vec(cache)
+        .map_err(|_| data_error("failed to encode prompt cache sidecar"))?;
+    if encoded.len() > MAX_PROMPT_CACHE_BYTES {
+        return Err(data_error("prompt cache sidecar exceeds its size limit"));
+    }
+    #[cfg(test)]
+    write_prompt_cache_atomic_sync(path, &encoded, fsync, pause)?;
+    #[cfg(not(test))]
+    write_prompt_cache_atomic_sync(path, &encoded, fsync)?;
+    if fsync {
+        #[cfg(test)]
+        let sync_failed = pause.fail_parent_directory_sync()
+            || sync_append_transaction_parent_directory_sync(path).is_err();
+        #[cfg(not(test))]
+        let sync_failed = sync_append_transaction_parent_directory_sync(path).is_err();
+        if sync_failed {
+            tracing::warn!(
+                "prompt cache sidecar committed; parent-directory sync failed, durability is uncertain"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn write_prompt_cache_atomic_sync(
+    path: &Path,
+    encoded: &[u8],
+    fsync: bool,
+    #[cfg(test)] pause: &TestPause,
+) -> CoreResult<()> {
+    let temporary = temporary_path(path);
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)
+        .map_err(|_| data_error("failed to create prompt cache temporary file"))?;
+    let written = (|| -> std::io::Result<()> {
+        file.write_all(encoded)?;
+        file.flush()?;
+        if fsync {
+            file.sync_all()?;
+        }
+        Ok(())
+    })();
+    drop(file);
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(data_error("failed to write prompt cache temporary file"));
+    }
+    #[cfg(test)]
+    pause.point();
+    if std::fs::rename(&temporary, path).is_err() {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(data_error("failed to install prompt cache sidecar"));
+    }
+    Ok(())
+}
+
 
 fn serialize_messages(messages: &[DialogMessage]) -> CoreResult<Vec<u8>> {
     let mut encoded = Vec::with_capacity(messages.len().saturating_mul(64));
@@ -2237,7 +2579,12 @@ impl TestPause {
             gate.enter();
         }
     }
+
+    fn fail_parent_directory_sync(&self) -> bool {
+        self.gate.as_ref().is_some_and(|gate| gate.directory_sync_should_fail())
+    }
 }
+
 #[cfg(test)]
 mod message_history_pending_tests {
     use super::*;
@@ -2387,6 +2734,7 @@ pub(crate) struct TransactionGate {
     state: std::sync::Mutex<TransactionGateState>,
     changed: std::sync::Condvar,
     watch: watch::Sender<TransactionGateState>,
+    fail_directory_sync: std::sync::atomic::AtomicBool,
 }
 
 #[cfg(test)]
@@ -2397,7 +2745,17 @@ impl TransactionGate {
             state: std::sync::Mutex::new(TransactionGateState::Idle),
             changed: std::sync::Condvar::new(),
             watch,
+            fail_directory_sync: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+
+    pub(crate) fn fail_next_directory_sync(&self) {
+        self.fail_directory_sync.store(true, Ordering::Relaxed);
+    }
+
+    fn directory_sync_should_fail(&self) -> bool {
+        self.fail_directory_sync.load(Ordering::Relaxed)
     }
 
     /// Waits until a transaction reaches the seam (or the gate was already released).

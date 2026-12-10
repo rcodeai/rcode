@@ -4,14 +4,15 @@
 
 mod redaction;
 
-use crate::config::{ApiKeySource, EnvSource, ProviderSettings};
+use crate::config::{ApiKeySource, EnvSource, PromptCacheConfig, ProviderSettings};
 use crate::{external, now_ms};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT};
 use reqwest::{Client, Response, StatusCode, Url};
 use rcode_core::{CoreError, CoreResult, Scope};
-use rcode_protocol::LlmRequest;
+use rcode_protocol::{LlmRequest, PromptCacheBinding};
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::fmt;
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -41,6 +42,11 @@ struct DiagnosticResponse {
     operation: &'static str,
     credential: Option<SecretString>,
 }
+#[derive(Clone, Copy)]
+struct ResponseRedirectProvenance {
+    redirect_free: bool,
+}
+
 
 /// Explicit private adapter opt-in; operation labels never select this policy.
 ///
@@ -50,6 +56,14 @@ pub(crate) enum DiagnosticPolicy {
     StatusOnly,
     OpenaiResponses,
 }
+
+/// Redirect behavior selected from the final request body, never from operation names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RedirectMode {
+    Normal,
+    Disabled,
+}
+
 
 struct UpstreamErrorDetail {
     message: Option<String>,
@@ -82,11 +96,45 @@ impl WireFailure {
 
 const ERROR_BODY_LIMIT: usize = 8 * 1024;
 const ERROR_BODY_PROBE_TIMEOUT: Duration = Duration::from_millis(100);
+const PROMPT_CACHE_BINDING_DOMAIN: &[u8] = b"rcode-llm-providers\0prompt-cache-binding\0";
+const PROMPT_CACHE_AFFINITY_BINDING_DOMAIN: &[u8] =
+    b"rcode-llm-providers\0prompt-cache-affinity-binding\0";
+#[derive(Clone)]
+pub(crate) struct ObservedHttpClient {
+    client: Client,
+    redirect_epoch: Arc<AtomicU64>,
+}
+
+impl ObservedHttpClient {
+    pub(crate) fn build(user_agent: &str) -> Result<Self, reqwest::Error> {
+        let redirect_epoch = Arc::new(AtomicU64::new(0));
+        let callback_epoch = Arc::clone(&redirect_epoch);
+        let client = Client::builder()
+            .user_agent(user_agent)
+            .redirect(reqwest::redirect::Policy::custom(move |attempt| {
+                let _ = callback_epoch.try_update(
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                    |epoch| Some(epoch.saturating_add(1)),
+                );
+                reqwest::redirect::Policy::default().redirect(attempt)
+            }))
+            .build()?;
+        Ok(Self {
+            client,
+            redirect_epoch,
+        })
+    }
+}
+
 
 /// HTTP client shared by one concrete provider adapter.
 pub(crate) struct WireClient {
-    client: Client,
+    client: ObservedHttpClient,
+    redirect_disabled_client: Option<Client>,
     endpoint: Url,
+    base_route_is_canonical: bool,
+    cache_route_verified: bool,
     provider_id: String,
     api_key: Option<ApiKeySource>,
     auth: AuthStyle,
@@ -95,6 +143,7 @@ pub(crate) struct WireClient {
     default_timeout_ms: Option<u64>,
     default_max_retries: Option<u32>,
     env: Arc<dyn EnvSource>,
+    prompt_cache: Option<PromptCacheConfig>,
 }
 
 impl fmt::Debug for WireClient {
@@ -115,7 +164,7 @@ impl WireClient {
 
     /// Builds one provider endpoint, merging provider defaults with configured extra headers.
     pub(crate) fn new(
-        client: Client,
+        client: ObservedHttpClient,
         provider_id: String,
         settings: ProviderSettings,
         path: &[&str],
@@ -137,7 +186,7 @@ impl WireClient {
 
     /// Builds an endpoint with an explicit adapter-specific diagnostic policy.
     pub(crate) fn with_diagnostic_policy(
-        client: Client,
+        client: ObservedHttpClient,
         provider_id: String,
         settings: ProviderSettings,
         path: &[&str],
@@ -146,7 +195,8 @@ impl WireClient {
         diagnostic_policy: DiagnosticPolicy,
         env: Arc<dyn EnvSource>,
     ) -> CoreResult<Self> {
-        let endpoint = endpoint_url(&provider_id, &settings.base_url, path)?;
+        let (endpoint, base_route_is_canonical) =
+            endpoint_url(&provider_id, &settings.base_url, path)?;
         let mut headers =
             HeaderMap::with_capacity(default_headers.len() + settings.extra_headers.len());
         for (name, value) in default_headers {
@@ -179,7 +229,10 @@ impl WireClient {
         }
         Ok(Self {
             client,
+            redirect_disabled_client: None,
             endpoint,
+            base_route_is_canonical,
+            cache_route_verified: false,
             provider_id,
             api_key: settings.api_key,
             auth,
@@ -188,26 +241,152 @@ impl WireClient {
             default_max_retries: settings.default_max_retries,
             diagnostic_policy,
             env,
+            prompt_cache: None,
         })
     }
 
     pub(crate) fn provider_id(&self) -> &str {
         &self.provider_id
     }
+    /// Retains the validated cache policy and creates the no-redirect client only for an exact
+    /// first-party route with an unambiguous effective identity and direct route.
+    pub(crate) fn with_prompt_cache(
+        self,
+        policy: Option<PromptCacheConfig>,
+        control_endpoint: Option<(&str, &str)>,
+    ) -> CoreResult<Self> {
+        self.with_prompt_cache_proxy_state(policy, control_endpoint, proxy_environment_configured())
+    }
 
-    /// Sends one JSON request, parsing the full response body without an extra copy.
+    #[cfg(test)]
+    pub(crate) fn with_prompt_cache_for_test(
+        self,
+        policy: Option<PromptCacheConfig>,
+        control_endpoint: Option<(&str, &str)>,
+        proxy_present: bool,
+    ) -> CoreResult<Self> {
+        self.with_prompt_cache_proxy_state(policy, control_endpoint, proxy_present)
+    }
+
+    fn with_prompt_cache_proxy_state(
+        mut self,
+        policy: Option<PromptCacheConfig>,
+        control_endpoint: Option<(&str, &str)>,
+        proxy_configured: bool,
+    ) -> CoreResult<Self> {
+        let cache_route_verified = cache_route_is_unambiguous(
+            &self.endpoint,
+            self.base_route_is_canonical,
+            &self.headers,
+            self.auth,
+            self.api_key.is_some(),
+            control_endpoint,
+            proxy_configured,
+        );
+        let route_is_supported = cache_route_verified
+            && control_endpoint.is_some_and(|(host, path)| {
+                exact_prompt_cache_endpoint(&self.endpoint, host, path)
+            });
+        let needs_redirect_client = match (control_endpoint, policy.as_ref()) {
+            (Some(("api.openai.com", "/v1/responses")), Some(policy)) => {
+                !policy.scope.trim().is_empty()
+            }
+            (Some(("api.anthropic.com", "/v1/messages")), Some(policy)) => {
+                !policy.scope.trim().is_empty() && policy.explicit_writes
+            }
+            _ => false,
+        };
+        self.redirect_disabled_client = if needs_redirect_client && route_is_supported {
+            Some(new_redirect_disabled_client()?)
+        } else {
+            None
+        };
+        self.cache_route_verified = cache_route_verified;
+        self.prompt_cache = policy;
+        Ok(self)
+    }
+
+    pub(crate) fn prompt_cache_settings(&self) -> Option<&PromptCacheConfig> {
+        self.prompt_cache.as_ref()
+    }
+
+    pub(crate) fn cache_control_enabled(&self) -> bool {
+        self.prompt_cache
+            .as_ref()
+            .is_some_and(|policy| !policy.scope.trim().is_empty())
+            && self.cache_route_verified
+            && self.base_route_is_canonical
+            && self.redirect_disabled_client.is_some()
+    }
+
+    pub(crate) fn prompt_cache_binding(
+        &self,
+        model: &str,
+        dialect: &str,
+    ) -> Option<PromptCacheBinding> {
+        self.prompt_cache_binding_for(Some(model), dialect, PROMPT_CACHE_BINDING_DOMAIN)
+    }
+
+    pub(crate) fn prompt_cache_affinity_binding(
+        &self,
+        dialect: &str,
+    ) -> Option<PromptCacheBinding> {
+        self.prompt_cache_binding_for(None, dialect, PROMPT_CACHE_AFFINITY_BINDING_DOMAIN)
+    }
+
+    fn prompt_cache_binding_for(
+        &self,
+        model: Option<&str>,
+        dialect: &str,
+        domain: &[u8],
+    ) -> Option<PromptCacheBinding> {
+        let policy = self.prompt_cache.as_ref()?;
+        if policy.scope.trim().is_empty() || !self.cache_route_verified {
+            return None;
+        }
+        let route_projection = prompt_cache_route_projection(&self.endpoint)?;
+
+        let mut digest = Sha256::new();
+        digest.update(domain);
+        hash_binding_field(&mut digest, self.provider_id.as_bytes());
+        if let Some(model) = model {
+            hash_binding_field(&mut digest, model.as_bytes());
+        }
+        hash_binding_field(&mut digest, dialect.as_bytes());
+        hash_binding_field(&mut digest, route_projection.as_bytes());
+        hash_binding_field(&mut digest, policy.scope.as_bytes());
+        hash_binding_field(&mut digest, b"policy-revision-v1");
+        hash_binding_field(&mut digest, &[u8::from(policy.explicit_writes)]);
+        let digest = digest.finalize();
+        Some(PromptCacheBinding {
+            version: 1,
+            digest: sha256_hex(&digest),
+        })
+    }
+
+    /// Returns whether the effective response URL is unchanged and no redirect overlapped it.
+    pub(crate) fn cache_response_matches(&self, response: &Response) -> bool {
+        response.url().as_str() == self.endpoint.as_str()
+            && response
+                .extensions()
+                .get::<ResponseRedirectProvenance>()
+                .is_some_and(|provenance| provenance.redirect_free)
+    }
+
+
+    /// Sends one JSON request using the selected redirect policy on every retry.
     ///
-    /// The effective timeout is one whole-operation deadline covering attempts, backoff, headers,
-    /// and body completion (`LLM-API-03`). `parse` runs once on the successful body and maps
-    /// malformed provider payloads to non-retryable errors (`LLM-API-03`).
-    pub(crate) async fn send_json<T, F>(
+    /// Returns whether the effective URL matches exactly and redirect-free provenance is proven;
+    /// cache-aware callers must discard observations otherwise.
+    pub(crate) async fn send_json_with_redirect_mode<T, F>(
         &self,
         scope: &Scope,
         req: &LlmRequest,
         body: &Value,
         operation: &'static str,
+        redirect_mode: RedirectMode,
         parse: F,
-    ) -> CoreResult<T>
+    ) -> CoreResult<(T, bool)>
     where
         F: Fn(&[u8]) -> CoreResult<T>,
     {
@@ -218,7 +397,10 @@ impl WireClient {
             .with_deadline("completion", timeout_ms, async {
                 let mut retries = 0;
                 loop {
-                    match self.attempt_parsed(scope, body, operation, &parse).await {
+                    match self
+                        .attempt_parsed(scope, body, operation, redirect_mode, &parse)
+                        .await
+                    {
                         Ok(value) => return Ok(Ok(value)),
                         Err(failure) if failure.retryable && retries < max_retries => {
                             retries += 1;
@@ -239,17 +421,21 @@ impl WireClient {
         }
     }
 
+
+
+
     /// Opens a successful streaming response, retrying only before any event is consumed.
     ///
     /// The effective timeout bounds connection establishment, retries/backoff, and header
     /// acquisition; `effective_timeout_ms` supplies the same duration for the caller's SSE
-    /// per-read idle timeout.
-    pub(crate) async fn send_stream(
+    /// per-read idle timeout. The selected redirect policy is preserved across retries.
+    pub(crate) async fn send_stream_with_redirect_mode(
         &self,
         scope: &Scope,
         req: &LlmRequest,
         body: &Value,
         operation: &'static str,
+        redirect_mode: RedirectMode,
     ) -> CoreResult<Response> {
         let timeout_ms = self.effective_timeout_ms(req);
         let max_retries = self.effective_retries(req);
@@ -259,7 +445,13 @@ impl WireClient {
                 let mut retries = 0;
                 loop {
                     match self
-                        .attempt_response(scope, body, "text/event-stream", operation)
+                        .attempt_response(
+                            scope,
+                            body,
+                            "text/event-stream",
+                            operation,
+                            redirect_mode,
+                        )
                         .await
                     {
                         Ok(response) => return Ok(Ok(response)),
@@ -347,16 +539,26 @@ impl WireClient {
         scope: &Scope,
         body: &Value,
         operation: &'static str,
+        redirect_mode: RedirectMode,
         parse: &F,
-    ) -> Result<T, WireFailure>
+    ) -> Result<(T, bool), WireFailure>
     where
         F: Fn(&[u8]) -> CoreResult<T>,
     {
         let response = self
-            .attempt_response(scope, body, "application/json", operation)
+            .attempt_response(
+                scope,
+                body,
+                "application/json",
+                operation,
+                redirect_mode,
+            )
             .await?;
+        let response_url_matches = self.cache_response_matches(&response);
         match cancel_or(scope, response.bytes()).await {
-            Ok(Ok(bytes)) => parse(&bytes).map_err(WireFailure::fatal),
+            Ok(Ok(bytes)) => parse(&bytes)
+                .map(|value| (value, response_url_matches))
+                .map_err(WireFailure::fatal),
             Ok(Err(error)) => Err(self.network_failure(error)),
             Err(failure) => Err(failure),
         }
@@ -368,24 +570,47 @@ impl WireClient {
         body: &Value,
         accept: &'static str,
         operation: &'static str,
+        redirect_mode: RedirectMode,
     ) -> Result<Response, WireFailure> {
         let (request, credential) = self
-            .request(body)
+            .request(body, redirect_mode)
             .map_err(WireFailure::fatal)?;
-        let response = cancel_or(scope, request.header(ACCEPT, accept).send())
+        let request = request.header(ACCEPT, accept);
+        let redirect_epoch_before = match redirect_mode {
+            RedirectMode::Normal => Some(self.client.redirect_epoch.load(Ordering::SeqCst)),
+            RedirectMode::Disabled => None,
+        };
+        let mut response = cancel_or(scope, request.send())
             .await?
             .map_err(|error| self.network_failure(error))?;
+        let redirect_free = match redirect_epoch_before {
+            Some(before) => {
+                before < u64::MAX
+                    && self.client.redirect_epoch.load(Ordering::SeqCst) == before
+            }
+            None => true,
+        };
+        response
+            .extensions_mut()
+            .insert(ResponseRedirectProvenance { redirect_free });
         let status = response.status();
         if !status.is_success() {
             return Err(self.status_failure(status, response, operation, credential));
         }
         Ok(response)
-
     }
     fn request(
         &self,
         body: &Value,
+        redirect_mode: RedirectMode,
     ) -> CoreResult<(reqwest::RequestBuilder, Option<SecretString>)> {
+        let client = match redirect_mode {
+            RedirectMode::Normal => &self.client.client,
+            RedirectMode::Disabled => self
+                .redirect_disabled_client
+                .as_ref()
+                .ok_or_else(|| external("redirect-disabled provider client is unavailable"))?,
+        };
         let mut headers = self.headers.clone();
         let diagnostic_credential = if let Some(source) = &self.api_key {
             let resolved = source.resolve(self.env.as_ref()).ok_or_else(|| {
@@ -429,7 +654,7 @@ impl WireClient {
             None
         };
         Ok((
-            self.client
+            client
                 .post(self.endpoint.clone())
                 .headers(headers)
                 .json(body),
@@ -905,7 +1130,7 @@ async fn cancel_or<F: Future>(scope: &Scope, future: F) -> Result<F::Output, Wir
 }
 
 /// Parses a configured base URL and appends the protocol path without discarding its query.
-fn endpoint_url(provider_id: &str, base_url: &str, path: &[&str]) -> CoreResult<Url> {
+fn endpoint_url(provider_id: &str, base_url: &str, path: &[&str]) -> CoreResult<(Url, bool)> {
     let mut url = Url::parse(base_url).map_err(|error| {
         external(format!(
             "provider '{provider_id}': invalid base_url: {error}"
@@ -921,6 +1146,10 @@ fn endpoint_url(provider_id: &str, base_url: &str, path: &[&str]) -> CoreResult<
             "provider '{provider_id}': base_url is missing a host"
         )));
     }
+    let base_route_is_canonical = raw_url_path(base_url).is_some_and(|raw_path| {
+        (raw_path == url.path() || (raw_path.is_empty() && url.path() == "/"))
+            && !raw_url_authority_has_userinfo(base_url)
+    });
     {
         let mut segments = url.path_segments_mut().map_err(|_| {
             external(format!(
@@ -932,7 +1161,877 @@ fn endpoint_url(provider_id: &str, base_url: &str, path: &[&str]) -> CoreResult<
             segments.push(segment);
         }
     }
-    Ok(url)
+    Ok((url, base_route_is_canonical))
+}
+
+fn raw_url_path(base_url: &str) -> Option<&str> {
+    let (_, after_scheme) = base_url.split_once("://")?;
+    let authority_end = after_scheme
+        .find(|character| matches!(character, '/' | '?' | '#'))
+        .unwrap_or(after_scheme.len());
+    let route = &after_scheme[authority_end..];
+    Some(if route.starts_with('/') {
+        route
+            .split(|character| character == '?' || character == '#')
+            .next()?
+    } else {
+        ""
+    })
+}
+fn raw_url_authority_has_userinfo(base_url: &str) -> bool {
+    let Some((_, after_scheme)) = base_url.split_once("://") else {
+        return true;
+    };
+    let authority_end = after_scheme
+        .find(|character| matches!(character, '/' | '?' | '#'))
+        .unwrap_or(after_scheme.len());
+    after_scheme[..authority_end].contains('@')
+}
+
+
+fn has_url_userinfo(endpoint: &Url) -> bool {
+    let Some((_, authority_and_path)) = endpoint.as_str().split_once("://") else {
+        return true;
+    };
+    let authority = authority_and_path
+        .split(|character| character == '/' || character == '?' || character == '#')
+        .next()
+        .unwrap_or_default();
+    authority.contains('@')
+}
+
+const PROXY_ENVIRONMENT_VARIABLES: &[&str] = &[
+    "HTTP_PROXY",
+    "http_proxy",
+    "HTTPS_PROXY",
+    "https_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+    "NO_PROXY",
+    "no_proxy",
+];
+
+fn proxy_environment_configured() -> bool {
+    proxy_environment_configured_with(|name| std::env::var_os(name).is_some())
+}
+
+fn proxy_environment_configured_with(mut is_set: impl FnMut(&str) -> bool) -> bool {
+    PROXY_ENVIRONMENT_VARIABLES
+        .iter()
+        .any(|name| is_set(name))
+}
+
+fn cache_route_is_unambiguous(
+    endpoint: &Url,
+    base_route_is_canonical: bool,
+    headers: &HeaderMap,
+    auth: AuthStyle,
+    api_key_configured: bool,
+    control_endpoint: Option<(&str, &str)>,
+    proxy_configured: bool,
+) -> bool {
+    if proxy_configured
+        || !base_route_is_canonical
+        || prompt_cache_route_projection(endpoint).is_none()
+    {
+        return false;
+    }
+
+    let exact_control_endpoint = control_endpoint.is_some_and(|(host, path)| {
+        exact_prompt_cache_endpoint(endpoint, host, path)
+    });
+    let anthro_version_is_canonical = exact_control_endpoint
+        && control_endpoint == Some(("api.anthropic.com", "/v1/messages"));
+    cache_headers_are_unambiguous(
+        headers,
+        auth,
+        api_key_configured,
+        anthro_version_is_canonical,
+    )
+}
+
+fn cache_headers_are_unambiguous(
+    headers: &HeaderMap,
+    auth: AuthStyle,
+    api_key_configured: bool,
+    allow_anthropic_version: bool,
+) -> bool {
+    let mut has_anthropic_version = false;
+    if allow_anthropic_version {
+        let mut versions = headers.get_all("anthropic-version").iter();
+        if versions.next().map(HeaderValue::as_bytes) != Some(&b"2023-06-01"[..])
+            || versions.next().is_some()
+        {
+            return false;
+        }
+        has_anthropic_version = true;
+    }
+
+    for name in headers.keys() {
+        let replaced_auth_header = api_key_configured
+            && match auth {
+                AuthStyle::Bearer => name.as_str() == "authorization",
+                AuthStyle::XApiKey => name.as_str() == "x-api-key",
+            };
+        if replaced_auth_header {
+            continue;
+        }
+        if allow_anthropic_version && name.as_str() == "anthropic-version" {
+            continue;
+        }
+
+        // Explicit Host, account-selection, secondary-auth, and all other custom
+        // routing/protocol headers make the effective identity ambiguous. They remain
+        // on ordinary requests; only cache metadata is suppressed.
+        return false;
+    }
+
+    !allow_anthropic_version || has_anthropic_version
+}
+
+fn prompt_cache_route_projection(endpoint: &Url) -> Option<&str> {
+    if endpoint.username() != ""
+        || endpoint.password().is_some()
+        || endpoint.query().is_some()
+        || endpoint.fragment().is_some()
+        || has_url_userinfo(endpoint)
+    {
+        None
+    } else {
+        Some(endpoint.as_str())
+    }
+}
+
+fn exact_prompt_cache_endpoint(endpoint: &Url, host: &str, path: &str) -> bool {
+    let known_control_endpoint = matches!(
+        (host, path),
+        ("api.openai.com", "/v1/responses")
+            | ("api.anthropic.com", "/v1/messages")
+    );
+    if !known_control_endpoint
+        || endpoint.scheme() != "https"
+        || endpoint.host_str() != Some(host)
+        || endpoint.port().is_some()
+        || endpoint.path() != path
+        || endpoint.username() != ""
+        || endpoint.password().is_some()
+        || endpoint.query().is_some()
+        || endpoint.fragment().is_some()
+    {
+        return false;
+    }
+    let Some((_, authority_and_path)) = endpoint.as_str().split_once("://") else {
+        return false;
+    };
+    let authority = authority_and_path
+        .split(|character| character == '/' || character == '?' || character == '#')
+        .next()
+        .unwrap_or_default();
+    !authority.contains('@')
+}
+
+fn new_redirect_disabled_client() -> CoreResult<Client> {
+    Client::builder()
+        .user_agent(crate::USER_AGENT)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|error| {
+            external(format!(
+                "failed to build redirect-disabled HTTP client: {}",
+                error.without_url()
+            ))
+        })
+}
+
+fn hash_binding_field(digest: &mut Sha256, field: &[u8]) {
+    digest.update((field.len() as u64).to_be_bytes());
+    digest.update(field);
+}
+
+fn sha256_hex(digest: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut encoded = String::with_capacity(digest.len() * 2);
+    for &byte in digest {
+        encoded.push(HEX[(byte >> 4) as usize] as char);
+        encoded.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    encoded
+}
+
+#[cfg(test)]
+mod prompt_cache_tests {
+    use super::*;
+    use crate::config::{ApiKeySource, SystemEnv};
+    use rcode_core::ConfigDocument;
+    use secrecy::SecretString;
+    use serde_json::{json, Map};
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::task::JoinHandle;
+
+    fn policy(scope: &str, explicit_writes: bool) -> PromptCacheConfig {
+        PromptCacheConfig {
+            scope: scope.to_string(),
+            explicit_writes,
+        }
+    }
+
+    fn configured_wire(
+        provider_id: &str,
+        base_url: &str,
+        path: &[&str],
+        control_endpoint: Option<(&str, &str)>,
+        policy: Option<PromptCacheConfig>,
+        default_headers: &[(&str, &str)],
+        auth: AuthStyle,
+        api_key: Option<ApiKeySource>,
+        extra_headers: &[(&str, &str)],
+        proxy_configured: bool,
+    ) -> WireClient {
+        let client = ObservedHttpClient::build(crate::USER_AGENT)
+            .expect("build test HTTP client");
+        WireClient::new(
+            client,
+            provider_id.to_string(),
+            ProviderSettings {
+                base_url: base_url.to_string(),
+                api_key,
+                extra_headers: extra_headers
+                    .iter()
+                    .map(|(name, value)| ((*name).to_string(), (*value).to_string()))
+                    .collect::<HashMap<_, _>>(),
+                ..ProviderSettings::default()
+            },
+            path,
+            default_headers,
+            auth,
+            Arc::new(SystemEnv),
+        )
+        .expect("build test wire client")
+        .with_prompt_cache_for_test(policy, control_endpoint, proxy_configured)
+        .expect("configure prompt-cache route")
+    }
+
+    fn wire(
+        provider_id: &str,
+        base_url: &str,
+        path: &[&str],
+        control_endpoint: Option<(&str, &str)>,
+        policy: Option<PromptCacheConfig>,
+    ) -> WireClient {
+        let default_headers: &[(&str, &str)] =
+            if control_endpoint == Some(("api.anthropic.com", "/v1/messages")) {
+                &[("anthropic-version", "2023-06-01")]
+            } else {
+                &[]
+            };
+        configured_wire(
+            provider_id,
+            base_url,
+            path,
+            control_endpoint,
+            policy,
+            default_headers,
+            AuthStyle::Bearer,
+            None,
+            &[],
+            false,
+        )
+    }
+
+    #[test]
+    fn prompt_cache_requires_exact_first_party_endpoint_and_safe_input_path() {
+        let candidates = [
+            ("https://api.openai.com/v1", true),
+            ("https://api.openai.com:443/v1", true),
+            ("https://api.openai.com.evil/v1", false),
+            ("https://api.openai.com:444/v1", false),
+            ("https://user:secret@api.openai.com/v1", false),
+            ("https://@api.openai.com/v1", false),
+            ("https://api.openai.com/v1?token=private", false),
+            ("https://api.openai.com/v1#private", false),
+            ("https://api.openai.com/v1/../v1", false),
+            ("https://api.openai.com/custom", false),
+            ("http://api.openai.com/v1", false),
+        ];
+        for (base_url, expected) in candidates {
+            let wire = wire(
+                "openai",
+                base_url,
+                &["responses"],
+                Some(("api.openai.com", "/v1/responses")),
+                Some(policy("account-route", false)),
+            );
+            assert_eq!(
+                wire.cache_control_enabled(),
+                expected,
+                "unexpected route decision for {base_url}"
+            );
+        }
+
+        let anthropic = wire(
+            "anthropic",
+            "https://api.anthropic.com/v1",
+            &["messages"],
+            Some(("api.anthropic.com", "/v1/messages")),
+            Some(policy("account-route", true)),
+        );
+        assert!(anthropic.cache_control_enabled());
+
+        let anthropic_without_writes = wire(
+            "anthropic",
+            "https://api.anthropic.com/v1",
+            &["messages"],
+            Some(("api.anthropic.com", "/v1/messages")),
+            Some(policy("account-route", false)),
+        );
+        assert!(!anthropic_without_writes.cache_control_enabled());
+        assert!(anthropic_without_writes.redirect_disabled_client.is_none());
+    }
+
+    #[test]
+    fn prompt_cache_controls_suppress_proxies_and_ambiguous_headers() {
+        let cache_policy = Some(policy("account-route", false));
+        let openai_endpoint = Some(("api.openai.com", "/v1/responses"));
+        for (header, value) in [
+            ("host", "api.openai.com"),
+            ("openai-organization", "org_example"),
+            ("openai-project", "project_example"),
+            ("x-route-region", "region-example"),
+        ] {
+            let wire = configured_wire(
+                "openai",
+                "https://api.openai.com/v1",
+                &["responses"],
+                openai_endpoint,
+                cache_policy.clone(),
+                &[],
+                AuthStyle::Bearer,
+                None,
+                &[(header, value)],
+                false,
+            );
+            assert!(!wire.cache_control_enabled(), "{header} must suppress controls");
+            assert!(wire.prompt_cache_binding("gpt-test", "openai_responses").is_none());
+            assert!(wire
+                .prompt_cache_affinity_binding("openai_responses")
+                .is_none());
+        }
+
+        let extra_authorization = configured_wire(
+            "openai",
+            "https://api.openai.com/v1",
+            &["responses"],
+            openai_endpoint,
+            cache_policy.clone(),
+            &[],
+            AuthStyle::Bearer,
+            None,
+            &[("authorization", "Bearer configured-secret")],
+            false,
+        );
+        assert!(!extra_authorization.cache_control_enabled());
+        assert!(extra_authorization
+            .prompt_cache_affinity_binding("openai_responses")
+            .is_none());
+
+        let binding_digest = "a".repeat(64);
+        let affinity = "b".repeat(64);
+        let overridden_authorization = configured_wire(
+            "openai",
+            "https://api.openai.com/v1",
+            &["responses"],
+            openai_endpoint,
+            cache_policy.clone(),
+            &[],
+            AuthStyle::Bearer,
+            Some(ApiKeySource::Secret(SecretString::from(
+                "injected-secret".to_string(),
+            ))),
+            &[("authorization", "Bearer overridden-secret")],
+            false,
+        );
+        assert!(overridden_authorization.cache_control_enabled());
+        assert!(overridden_authorization
+            .prompt_cache_affinity_binding("openai_responses")
+            .is_some());
+        let overridden_binding = overridden_authorization
+            .prompt_cache_binding("gpt-test", "openai_responses")
+            .expect("injected bearer key replaces the extra Authorization value");
+        let another_credential = configured_wire(
+            "openai",
+            "https://api.openai.com/v1",
+            &["responses"],
+            openai_endpoint,
+            cache_policy.clone(),
+            &[],
+            AuthStyle::Bearer,
+            Some(ApiKeySource::Secret(SecretString::from(
+                "different-injected-secret".to_string(),
+            ))),
+            &[("authorization", "Bearer different-overridden-secret")],
+            false,
+        )
+        .prompt_cache_binding("gpt-test", "openai_responses")
+        .expect("credential values are not part of cache identity");
+        assert_eq!(overridden_binding, another_credential);
+        let rendered_binding =
+            serde_json::to_string(&overridden_binding).expect("serialize cache binding");
+        for credential in [
+            "injected-secret",
+            "overridden-secret",
+            binding_digest.as_str(),
+            affinity.as_str(),
+        ] {
+            assert!(!rendered_binding.contains(credential));
+        }
+
+        let anthropic = configured_wire(
+            "anthropic",
+            "https://api.anthropic.com/v1",
+            &["messages"],
+            Some(("api.anthropic.com", "/v1/messages")),
+            Some(policy("account-route", true)),
+            &[("anthropic-version", "2023-06-01")],
+            AuthStyle::XApiKey,
+            Some(ApiKeySource::Secret(SecretString::from(
+                "anthropic-secret".to_string(),
+            ))),
+            &[],
+            false,
+        );
+        assert!(anthropic.cache_control_enabled());
+
+        let overridden_version = configured_wire(
+            "anthropic",
+            "https://api.anthropic.com/v1",
+            &["messages"],
+            Some(("api.anthropic.com", "/v1/messages")),
+            Some(policy("account-route", true)),
+            &[("anthropic-version", "2023-06-01")],
+            AuthStyle::XApiKey,
+            None,
+            &[("anthropic-version", "2025-01-01")],
+            false,
+        );
+        assert!(!overridden_version.cache_control_enabled());
+
+        let anthropic_extra_authorization = configured_wire(
+            "anthropic",
+            "https://api.anthropic.com/v1",
+            &["messages"],
+            Some(("api.anthropic.com", "/v1/messages")),
+            Some(policy("account-route", true)),
+            &[("anthropic-version", "2023-06-01")],
+            AuthStyle::XApiKey,
+            Some(ApiKeySource::Secret(SecretString::from(
+                "anthropic-secret".to_string(),
+            ))),
+            &[("authorization", "Bearer second-identity")],
+            false,
+        );
+        assert!(!anthropic_extra_authorization.cache_control_enabled());
+
+        let proxied = configured_wire(
+            "openai",
+            "https://api.openai.com/v1",
+            &["responses"],
+            openai_endpoint,
+            cache_policy,
+            &[],
+            AuthStyle::Bearer,
+            None,
+            &[],
+            true,
+        );
+        assert!(!proxied.cache_control_enabled());
+        assert!(proxied.prompt_cache_binding("gpt-test", "openai_responses").is_none());
+        assert!(proxied
+            .prompt_cache_affinity_binding("openai_responses")
+            .is_none());
+
+        assert!(proxy_environment_configured_with(|name| name == "HTTPS_PROXY"));
+        assert!(proxy_environment_configured_with(|name| name == "no_proxy"));
+        assert!(!proxy_environment_configured_with(|_| false));
+    }
+
+    #[test]
+    fn prompt_cache_binding_is_domain_separated_and_scope_policy_bound() {
+        let original = wire(
+            "tenant-route",
+            "https://api.openai.com/v1",
+            &["responses"],
+            Some(("api.openai.com", "/v1/responses")),
+            Some(policy("account-route-private-label", false)),
+        );
+        assert_eq!(
+            original.prompt_cache_settings().map(|value| value.scope.as_str()),
+            Some("account-route-private-label")
+        );
+        let binding = original
+            .prompt_cache_binding("gpt-6-luna", "openai_responses")
+            .expect("exact route has a cache binding");
+        let affinity_binding = original
+            .prompt_cache_affinity_binding("openai_responses")
+            .expect("exact route has an affinity binding");
+        let affinity_other_scope = wire(
+            "tenant-route",
+            "https://api.openai.com/v1",
+            &["responses"],
+            Some(("api.openai.com", "/v1/responses")),
+            Some(policy("different-account", false)),
+        )
+        .prompt_cache_affinity_binding("openai_responses")
+        .expect("exact route has an affinity binding");
+        let affinity_other_dialect = original
+            .prompt_cache_affinity_binding("openai_responses_v2")
+            .expect("exact route has an affinity binding");
+        assert_ne!(binding, affinity_binding);
+        assert_ne!(affinity_binding, affinity_other_scope);
+        assert_ne!(affinity_binding, affinity_other_dialect);
+        assert_eq!(binding.version, 1);
+        assert_eq!(binding.digest.len(), 64);
+        assert!(binding
+            .digest
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)));
+        let serialized = serde_json::to_string(&binding).expect("serialize opaque binding");
+        for raw_value in [
+            "account-route-private-label",
+            "tenant-route",
+            "api.openai.com",
+            "gpt-6-luna",
+        ] {
+            assert!(!serialized.contains(raw_value));
+        }
+
+        let other_scope = wire(
+            "tenant-route",
+            "https://api.openai.com/v1",
+            &["responses"],
+            Some(("api.openai.com", "/v1/responses")),
+            Some(policy("different-account", false)),
+        )
+        .prompt_cache_binding("gpt-6-luna", "openai_responses")
+        .expect("exact route has a cache binding");
+        let explicit_writes = wire(
+            "tenant-route",
+            "https://api.openai.com/v1",
+            &["responses"],
+            Some(("api.openai.com", "/v1/responses")),
+            Some(policy("account-route-private-label", true)),
+        )
+        .prompt_cache_binding("gpt-6-luna", "openai_responses")
+        .expect("exact route has a cache binding");
+        let other_model = original
+            .prompt_cache_binding("gpt-6.1-sol", "openai_responses")
+            .expect("exact route has a cache binding");
+        let other_dialect = original
+            .prompt_cache_binding("gpt-6-luna", "openai_responses_v2")
+            .expect("exact route has a cache binding");
+        assert_ne!(binding, other_scope);
+        assert_ne!(binding, explicit_writes);
+        assert_ne!(binding, other_model);
+        assert_ne!(binding, other_dialect);
+
+        let unsafe_route = wire(
+            "tenant-route",
+            "https://api.openai.com/v1?token=route-secret",
+            &["responses"],
+            Some(("api.openai.com", "/v1/responses")),
+            Some(policy("account-route-private-label", false)),
+        );
+        assert!(unsafe_route
+            .prompt_cache_binding("gpt-6-luna", "openai_responses")
+            .is_none());
+        assert!(unsafe_route
+            .prompt_cache_affinity_binding("openai_responses")
+            .is_none());
+        let empty_scope = wire(
+            "tenant-route",
+            "https://api.openai.com/v1",
+            &["responses"],
+            Some(("api.openai.com", "/v1/responses")),
+            Some(policy("", false)),
+        );
+        assert!(empty_scope
+            .prompt_cache_affinity_binding("openai_responses")
+            .is_none());
+    }
+
+    #[test]
+    fn prompt_cache_is_disabled_without_policy() {
+        let wire = wire(
+            "openai",
+            "https://api.openai.com/v1",
+            &["responses"],
+            Some(("api.openai.com", "/v1/responses")),
+            None,
+        );
+        assert!(wire.prompt_cache_settings().is_none());
+        assert!(!wire.cache_control_enabled());
+        assert!(wire
+            .prompt_cache_binding("gpt-6-luna", "openai_responses")
+            .is_none());
+        assert!(wire.redirect_disabled_client.is_none());
+    }
+
+    fn request() -> LlmRequest {
+        LlmRequest {
+            provider: "test-provider".to_string(),
+            model: "test-model".to_string(),
+            thinking_level: None,
+            system_prompt: None,
+            messages: Vec::new(),
+            tools: Vec::new(),
+            temperature: None,
+            max_tokens: None,
+            timeout_ms: Some(5_000),
+            max_retries: Some(0),
+            extra: Map::new(),
+        }
+    }
+
+    fn loopback_wire(base_url: &str) -> WireClient {
+        wire("test-provider", base_url, &[], None, None)
+    }
+    fn loopback_wire_without_redirect_following(base_url: &str) -> WireClient {
+        let mut wire = loopback_wire(base_url);
+        wire.redirect_disabled_client = Some(
+            new_redirect_disabled_client().expect("build redirect-disabled test client"),
+        );
+        wire
+    }
+
+
+    async fn redirect_server(
+        expected_requests: usize,
+        redirect_first: bool,
+    ) -> (String, JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut paths = Vec::with_capacity(expected_requests);
+            for index in 0..expected_requests {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(stream);
+                let mut request_line = String::new();
+                reader.read_line(&mut request_line).await.unwrap();
+                paths.push(
+                    request_line
+                        .split_whitespace()
+                        .nth(1)
+                        .expect("request target")
+                        .to_string(),
+                );
+                loop {
+                    let mut header = String::new();
+                    reader.read_line(&mut header).await.unwrap();
+                    if header.trim().is_empty() {
+                        break;
+                    }
+                }
+                let mut stream: TcpStream = reader.into_inner();
+                if redirect_first && index == 0 {
+                    stream
+                        .write_all(
+                            b"HTTP/1.1 307 Temporary Redirect\r\nLocation: /next\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await
+                        .unwrap();
+                } else {
+                    let body = br#"{"ok":true}"#;
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    stream.write_all(response.as_bytes()).await.unwrap();
+                    stream.write_all(body).await.unwrap();
+                }
+                stream.shutdown().await.unwrap();
+            }
+            paths
+        });
+        (format!("http://{address}/v1"), server)
+    }
+    async fn same_url_303_server() -> (String, JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut requests = Vec::with_capacity(2);
+            for index in 0..2 {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(stream);
+                let mut request_line = String::new();
+                reader.read_line(&mut request_line).await.unwrap();
+                let mut parts = request_line.split_whitespace();
+                let method = parts.next().expect("request method");
+                let path = parts.next().expect("request target");
+                requests.push(format!("{method} {path}"));
+                loop {
+                    let mut header = String::new();
+                    reader.read_line(&mut header).await.unwrap();
+                    if header.trim().is_empty() {
+                        break;
+                    }
+                }
+                let mut stream: TcpStream = reader.into_inner();
+                if index == 0 {
+                    stream
+                        .write_all(
+                            b"HTTP/1.1 303 See Other\r\nLocation: /v1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await
+                        .unwrap();
+                } else {
+                    let body = br#"{"ok":true}"#;
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    stream.write_all(response.as_bytes()).await.unwrap();
+                    stream.write_all(body).await.unwrap();
+                }
+                stream.shutdown().await.unwrap();
+            }
+            requests
+        });
+        (format!("http://{address}/v1"), server)
+    }
+
+
+    #[tokio::test]
+    async fn prompt_cache_redirect_mode_disables_following_and_reports_effective_url() {
+        let (base_url, server) = redirect_server(2, true).await;
+        let wire = loopback_wire(&base_url);
+        let scope = Scope::new_root(ConfigDocument::new());
+        let (parsed, response_url_matches) = wire
+            .send_json_with_redirect_mode(
+                &scope,
+                &request(),
+                &json!({}),
+                "prompt-cache test",
+                RedirectMode::Normal,
+                |_| Ok(true),
+            )
+            .await
+            .expect("normal redirects preserve existing behavior");
+        assert!(parsed);
+        assert!(!response_url_matches);
+        assert_eq!(server.await.unwrap(), vec!["/v1", "/next"]);
+
+        let (base_url, server) = redirect_server(1, true).await;
+        let wire = loopback_wire_without_redirect_following(&base_url);
+        let scope = Scope::new_root(ConfigDocument::new());
+        let error = wire
+            .send_json_with_redirect_mode(
+                &scope,
+                &request(),
+                &json!({"prompt_cache_key": "cache-affinity"}),
+                "prompt-cache test",
+                RedirectMode::Disabled,
+                |_| Ok(true),
+            )
+            .await
+            .expect_err("cache-controlled redirects fail without following");
+        assert!(error.to_string().contains("HTTP 307"));
+        assert_eq!(server.await.unwrap(), vec!["/v1"]);
+
+        let (base_url, server) = redirect_server(2, true).await;
+        let wire = loopback_wire(&base_url);
+        let scope = Scope::new_root(ConfigDocument::new());
+        let response = wire
+            .send_stream_with_redirect_mode(
+                &scope,
+                &request(),
+                &json!({}),
+                "prompt-cache test",
+                RedirectMode::Normal,
+            )
+            .await
+            .expect("normal stream redirects preserve existing behavior");
+        assert!(response.status().is_success());
+        assert!(!wire.cache_response_matches(&response));
+        assert_eq!(response.bytes().await.unwrap().as_ref(), br#"{"ok":true}"#);
+        assert_eq!(server.await.unwrap(), vec!["/v1", "/next"]);
+
+        let (base_url, server) = redirect_server(1, true).await;
+        let wire = loopback_wire_without_redirect_following(&base_url);
+        let scope = Scope::new_root(ConfigDocument::new());
+        let error = wire
+            .send_stream_with_redirect_mode(
+                &scope,
+                &request(),
+                &json!({"prompt_cache_key": "cache-affinity"}),
+                "prompt-cache test",
+                RedirectMode::Disabled,
+            )
+            .await
+            .expect_err("cache-controlled stream redirects fail without following");
+        assert!(error.to_string().contains("HTTP 307"));
+        assert_eq!(server.await.unwrap(), vec!["/v1"]);
+
+        let (base_url, server) = redirect_server(1, false).await;
+        let wire = loopback_wire(&base_url);
+        let scope = Scope::new_root(ConfigDocument::new());
+        let (parsed, response_url_matches) = wire
+            .send_json_with_redirect_mode(
+                &scope,
+                &request(),
+                &json!({}),
+                "prompt-cache test",
+                RedirectMode::Normal,
+                |_| Ok(true),
+            )
+            .await
+            .expect("unchanged completion route succeeds");
+        assert!(parsed);
+        assert!(response_url_matches);
+        assert_eq!(server.await.unwrap(), vec!["/v1"]);
+
+        let (base_url, server) = redirect_server(1, false).await;
+        let wire = loopback_wire(&base_url);
+        let scope = Scope::new_root(ConfigDocument::new());
+        let response = wire
+            .send_stream_with_redirect_mode(
+                &scope,
+                &request(),
+                &json!({}),
+                "prompt-cache test",
+                RedirectMode::Normal,
+            )
+            .await
+            .expect("unchanged stream route succeeds");
+        assert!(wire.cache_response_matches(&response));
+        assert_eq!(response.bytes().await.unwrap().as_ref(), br#"{"ok":true}"#);
+        assert_eq!(server.await.unwrap(), vec!["/v1"]);
+    }
+    #[tokio::test]
+    async fn prompt_cache_same_url_303_marks_response_unmatched() {
+        let (base_url, server) = same_url_303_server().await;
+        let wire = loopback_wire(&base_url);
+        let scope = Scope::new_root(ConfigDocument::new());
+        let response = wire
+            .send_stream_with_redirect_mode(
+                &scope,
+                &request(),
+                &json!({}),
+                "prompt-cache test",
+                RedirectMode::Normal,
+            )
+            .await
+            .expect("same-URL 303 follows with a GET");
+        assert!(response.status().is_success());
+        assert_eq!(response.url().as_str(), wire.endpoint.as_str());
+        assert!(!wire.cache_response_matches(&response));
+        assert_eq!(response.bytes().await.unwrap().as_ref(), br#"{"ok":true}"#);
+        assert_eq!(
+            server.await.unwrap(),
+            vec!["POST /v1", "GET /v1"]
+        );
+    }
 }
 
 /// Renders a URL without userinfo, query, or fragment for `Debug` output.
@@ -969,4 +2068,77 @@ fn jitter_u64() -> u64 {
     state ^= state << 25;
     state ^= state >> 27;
     state.wrapping_mul(0x2545_F491_4F6C_DD1D)
+}
+
+
+#[cfg(test)]
+mod prompt_cache_implicit_binding_tests {
+    use super::*;
+    use crate::config::SystemEnv;
+
+    #[test]
+    fn prompt_cache_binding_is_available_for_safe_non_control_routes() {
+        let wire = WireClient::new(
+            ObservedHttpClient::build(crate::USER_AGENT).expect("build test HTTP client"),
+            "ollama".to_string(),
+            ProviderSettings {
+                base_url: "http://127.0.0.1:11434/v1".to_string(),
+                ..ProviderSettings::default()
+            },
+            &["chat", "completions"],
+            &[],
+            AuthStyle::Bearer,
+            Arc::new(SystemEnv),
+        )
+        .expect("build compatible provider wire")
+        .with_prompt_cache_for_test(
+            Some(PromptCacheConfig {
+                scope: "local-account".to_string(),
+                explicit_writes: false,
+            }),
+            None,
+            false,
+        )
+        .expect("configure policy without first-party controls");
+
+        assert!(!wire.cache_control_enabled());
+        assert!(wire
+            .prompt_cache_binding("local-model", "generic_chat")
+            .is_some());
+    }
+
+    #[test]
+    fn prompt_cache_binding_treats_empty_root_path_as_slash() {
+        let binding_for = |base_url: &str| {
+            WireClient::new(
+                ObservedHttpClient::build(crate::USER_AGENT).expect("build test HTTP client"),
+                "deepseek".to_string(),
+                ProviderSettings {
+                    base_url: base_url.to_string(),
+                    ..ProviderSettings::default()
+                },
+                &["responses"],
+                &[],
+                AuthStyle::Bearer,
+                Arc::new(SystemEnv),
+            )
+            .expect("build DeepSeek wire")
+            .with_prompt_cache_for_test(
+                Some(PromptCacheConfig {
+                    scope: "deepseek-account".to_string(),
+                    explicit_writes: false,
+                }),
+                None,
+                false,
+            )
+            .expect("configure prompt-cache policy")
+            .prompt_cache_binding("deepseek-chat", "deepseek_responses")
+            .expect("safe route has an implicit cache binding")
+        };
+
+        assert_eq!(
+            binding_for("https://api.deepseek.com"),
+            binding_for("https://api.deepseek.com/")
+        );
+    }
 }

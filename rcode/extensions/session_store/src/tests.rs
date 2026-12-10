@@ -1,4 +1,4 @@
-//! Deterministic, isolated tests for both storage backends (`STR-ACC-01..17`, `CTR-INV-07`).
+//! Deterministic, isolated tests for both storage backends (`STR-ACC-01..22`, `CTR-INV-07`).
 //!
 //! Every test builds its own `Scope::new_root(...)` (never a `std::env` / CWD mutation) and the
 //! JSONL tests own a unique `tempfile::TempDir`. The default-layout tests inject a temporary
@@ -8,25 +8,30 @@
 //! (where a multi-step operation must complete) a bounded safety timeout, never a
 //! synchronization sleep.
 //!
-//! Spec: STR-ACC-01..17
+//! Spec: STR-ACC-01..22
 
 use super::*;
+use crate::checkpoint::SessionStoreCheckpointParticipant;
 use crate::home::HomeReader;
 use crate::jsonl::{JsonlSessionStore, ListingGate, TransactionGate};
+use crate::memory::MemorySessionStore;
 use crate::locks::shared_session_gate;
 use crate::runtime::{HotSettings, StoreRuntime};
 use rcode_core::{
-    ConfigDocument, ConfigPath, ConfigReloadStatus, ConfigResolutionContext, CoreError,
-    CoreResult, EventEnvelope, EventReceiver, Extension, Scope, ScopeFilter,
+    CheckpointParticipant, ConfigDocument, ConfigPath, ConfigReloadStatus, ConfigResolutionContext,
+    CoreError, CoreResult, EventEnvelope, EventReceiver, Extension, Scope, ScopeFilter,
     TOPIC_CONFIG_RELOADED, TOPIC_CONFIG_RESTART_REQUIRED,
 };
 use rcode_protocol::{
     AgentId, ChildConversation, ContextMode, DialogMessage, NativeContinuationDialect,
-    ProviderContinuation, Role, SessionId, SessionMeta, SessionStore, ThinkingDisplay,
-    TokenMeasurements, ToolCallRequest, ToolCallResult, TurnCompletionStatus, TurnId,
-    TurnMetricsRecord, TurnMetricsSummary, TurnMetricsTotals, PROVIDER_CONTINUATION_KEY,
-    THINKING_DISPLAY_KEY, TOOL_RESULT_IS_ERROR_KEY, TOOL_RESULT_OUTCOME_KEY,
-    TOOL_RESULT_OUTCOME_UNKNOWN,
+    ProviderContinuation, Role, SessionController, SessionId, SessionMeta, SessionStore,
+    ThinkingDisplay, TokenMeasurements, ToolCallRequest, ToolCallResult, TurnCompletionStatus,
+    TurnId, TurnMetricsRecord, TurnMetricsSummary, TurnMetricsTotals,
+    PROVIDER_CONTINUATION_KEY, THINKING_DISPLAY_KEY, TOOL_RESULT_IS_ERROR_KEY,
+    TOOL_RESULT_OUTCOME_KEY, TOOL_RESULT_OUTCOME_UNKNOWN,
+};
+use rcode_protocol::prompt_cache::{
+    PromptCacheBinding, PromptCacheStrategy, SessionPromptCache, MAX_PROMPT_CACHE_BYTES,
 };
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
@@ -185,6 +190,75 @@ fn rich_meta(session_id: &SessionId, created_at_ms: u64) -> SessionMeta {
             ("nested:key".to_string(), "值".to_string()),
         ]),
         extra: json_map(&[("custom", json!({"count": [1, 2, 3], "flag": true}))]),
+    }
+}
+
+fn prompt_cache_record(binding: u64) -> SessionPromptCache {
+    SessionPromptCache {
+        version: 1,
+        binding: PromptCacheBinding { version: 1, digest: format!("{binding:064x}") },
+        strategy: PromptCacheStrategy::Implicit,
+        usage: None,
+    }
+}
+
+fn prompt_cache_record_with_usage(
+    binding: u64,
+    cache_read_input_tokens: u64,
+) -> SessionPromptCache {
+    SessionPromptCache {
+        usage: Some(TokenMeasurements {
+            cache_read_input_tokens: Some(cache_read_input_tokens),
+            ..TokenMeasurements::default()
+        }),
+        ..prompt_cache_record(binding)
+    }
+}
+
+#[derive(Clone)]
+struct SnapshotSessionController {
+    active: Vec<SessionMeta>,
+}
+
+#[async_trait::async_trait]
+impl SessionController for SnapshotSessionController {
+    async fn create_session(
+        &self,
+        _title: Option<String>,
+        _tags: Vec<String>,
+        _metadata: BTreeMap<String, String>,
+    ) -> CoreResult<SessionMeta> {
+        Err(CoreError::External {
+            extension: "session_store_tests".to_string(),
+            message: "session creation is unsupported by the snapshot controller".to_string(),
+        })
+    }
+
+    async fn list_active_sessions(&self) -> CoreResult<Vec<SessionMeta>> {
+        Ok(self.active.clone())
+    }
+
+    async fn attach_session(&self, session_id: &SessionId) -> CoreResult<SessionMeta> {
+        self.active
+            .iter()
+            .find(|meta| &meta.session_id == session_id)
+            .cloned()
+            .ok_or_else(|| CoreError::External {
+                extension: "session_store_tests".to_string(),
+                message: "session is not in the snapshot".to_string(),
+            })
+    }
+
+    async fn close_session(&self, _session_id: &SessionId, _reason: String) -> CoreResult<()> {
+        Ok(())
+    }
+
+    async fn cancel_turn(
+        &self,
+        _session_id: &SessionId,
+        _turn_id: Option<&TurnId>,
+    ) -> CoreResult<bool> {
+        Ok(false)
     }
 }
 
@@ -1081,6 +1155,675 @@ async fn jsonl_explicit_layout_contract_survives_reopen() {
             history
         );
     }
+}
+
+#[tokio::test]
+async fn memory_prompt_cache_is_process_local_and_excluded_from_checkpoint() {
+    let config = memory_config();
+    let home = missing_home_reader();
+    let context = Arc::new(ConfigResolutionContext::new(home()));
+    let runtime = Arc::new(
+        StoreRuntime::new(&config, &home, context).expect("memory store runtime"),
+    );
+    let memory = Arc::new(MemorySessionStore::new(runtime));
+    let session = SessionId::new("memory-prompt-cache");
+    let source = AgentId::new("CacheAgent");
+    let alias = AgentId::new("cacheagent");
+    let target = AgentId::new("cache-child");
+    memory.create_session(rich_meta(&session, 1)).await.expect("create session");
+
+    let lease = memory.existing_lease(&session).await.expect("lease session");
+    let record = prompt_cache_record(1);
+    assert!(lease.load_prompt_cache(&source).await.expect("empty cache").is_empty());
+    assert!(lease
+        .store_prompt_cache(&source, std::slice::from_ref(&record))
+        .await
+        .expect("store cache"));
+    assert_eq!(lease.load_prompt_cache(&source).await.expect("load cache"), vec![record]);
+    assert!(lease.load_prompt_cache(&alias).await.expect("case alias is a miss").is_empty());
+    lease
+        .fork_messages(&source, &target)
+        .await
+        .expect("fork history without cache metadata");
+    assert!(lease.load_prompt_cache(&target).await.expect("forked agent cache").is_empty());
+
+    let captured = lease.capture_state().await.expect("capture checkpoint state");
+    lease.release().await.expect("release capture lease");
+    memory.replace_checkpoint_state(vec![captured]);
+    let restored = memory.existing_lease(&session).await.expect("lease restored session");
+    assert!(restored
+        .load_prompt_cache(&source)
+        .await
+        .expect("restored cache starts empty")
+        .is_empty());
+    restored.release().await.expect("release restored lease");
+
+    memory.delete_session(&session).await.expect("delete cache session");
+    memory.create_session(rich_meta(&session, 2)).await.expect("recreate cache session");
+    let recreated = memory.existing_lease(&session).await.expect("lease recreated session");
+    assert!(recreated
+        .load_prompt_cache(&source)
+        .await
+        .expect("deleted cache is not restored")
+        .is_empty());
+    recreated.release().await.expect("release recreated lease");
+}
+
+#[tokio::test]
+async fn jsonl_prompt_cache_reopens_and_isolation_survives_fork_and_delete() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let mut config = jsonl_config(temp.path());
+    config.fsync_on_append = true;
+    let harness = setup(config.clone()).await;
+    let session = SessionId::new("jsonl-prompt-cache");
+    let source = AgentId::new("prompt-source");
+    let target = AgentId::new("prompt-child");
+    harness.store.create_session(rich_meta(&session, 1)).await.expect("create session");
+    let cache_path = temp
+        .path()
+        .join("sessions")
+        .join(&session.0)
+        .join("prompt-cache.json");
+    let lease = harness.store.lease_session(&session).await.expect("lease session");
+
+    assert!(lease.load_prompt_cache(&source).await.expect("empty cache").is_empty());
+    assert!(!cache_path.exists(), "an absent read does not create the sidecar");
+    assert!(lease.store_prompt_cache(&source, &[]).await.expect("empty update is supported"));
+    assert!(!cache_path.exists(), "an empty update does not create the sidecar");
+
+    let first = prompt_cache_record(1);
+    let second = prompt_cache_record(2);
+    assert!(lease
+        .store_prompt_cache(&source, &[second.clone(), first.clone()])
+        .await
+        .expect("store records"));
+    assert_eq!(
+        lease.load_prompt_cache(&source).await.expect("load records"),
+        vec![first.clone(), second.clone()],
+        "batch writes receive deterministic binding order"
+    );
+    let updated = prompt_cache_record_with_usage(1, 17);
+    assert!(lease
+        .store_prompt_cache(&source, std::slice::from_ref(&updated))
+        .await
+        .expect("upsert record"));
+    let expected = vec![second, updated.clone()];
+    assert_eq!(lease.load_prompt_cache(&source).await.expect("load upsert"), expected);
+    let persisted = std::fs::read(&cache_path).expect("read sidecar");
+    assert!(lease
+        .store_prompt_cache(&source, std::slice::from_ref(&updated))
+        .await
+        .expect("identical update remains supported"));
+    assert_ne!(
+        std::fs::read(&cache_path).expect("reread recency-updated sidecar"),
+        persisted,
+        "identical nonempty upserts advance recency"
+    );
+    assert_eq!(
+        lease.load_prompt_cache(&source).await.expect("load recency update"),
+        expected
+    );
+
+    lease
+        .append_message(&source, DialogMessage::user("history", 2))
+        .await
+        .expect("append source history");
+    lease.fork_messages(&source, &target).await.expect("fork source history");
+    assert!(lease.load_prompt_cache(&target).await.expect("fork target cache").is_empty());
+    lease.release().await.expect("release lease");
+    drop(harness);
+
+    let reopened = setup(config).await;
+    let lease = reopened.store.lease_session(&session).await.expect("lease reopened session");
+    assert_eq!(lease.load_prompt_cache(&source).await.expect("reopened cache"), expected);
+    assert!(lease.load_prompt_cache(&target).await.expect("reopened fork cache").is_empty());
+    lease.release().await.expect("release reopened lease");
+    reopened.store.delete_session(&session).await.expect("delete cache session");
+    assert!(!cache_path.exists(), "session deletion removes the cache sidecar");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jsonl_prompt_cache_concurrent_case_alias_updates_preserve_exact_keys() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let harness = setup(jsonl_config(temp.path())).await;
+    let session = SessionId::new("jsonl-prompt-cache-concurrent");
+    let first_agent = AgentId::new("CacheAgent");
+    let second_agent = AgentId::new("cacheagent");
+    harness.store.create_session(rich_meta(&session, 1)).await.expect("create session");
+    let lease = harness.store.lease_session(&session).await.expect("lease session");
+    let barrier = Arc::new(tokio::sync::Barrier::new(3));
+    let writers = [
+        (first_agent.clone(), prompt_cache_record(11)),
+        (second_agent.clone(), prompt_cache_record(22)),
+    ]
+    .into_iter()
+    .map(|(agent, record)| {
+        let lease = Arc::clone(&lease);
+        let barrier = Arc::clone(&barrier);
+        tokio::spawn(async move {
+            barrier.wait().await;
+            lease.store_prompt_cache(&agent, std::slice::from_ref(&record)).await
+        })
+    })
+    .collect::<Vec<_>>();
+    barrier.wait().await;
+    for writer in writers {
+        assert!(must_complete(writer).await.expect("join cache writer").expect("store cache"));
+    }
+    assert_eq!(
+        lease.load_prompt_cache(&first_agent).await.expect("load first alias"),
+        vec![prompt_cache_record(11)]
+    );
+    assert_eq!(
+        lease.load_prompt_cache(&second_agent).await.expect("load second alias"),
+        vec![prompt_cache_record(22)]
+    );
+    lease.release().await.expect("release lease");
+}
+
+#[tokio::test]
+async fn jsonl_prompt_cache_corruption_is_cache_local_and_bounded() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let harness = setup(jsonl_config(temp.path())).await;
+    let session = SessionId::new("jsonl-prompt-cache-invalid");
+    let agent = AgentId::new("cache-agent");
+    harness.store.create_session(rich_meta(&session, 1)).await.expect("create session");
+    let lease = harness.store.lease_session(&session).await.expect("lease session");
+    let cache_path = temp
+        .path()
+        .join("sessions")
+        .join(&session.0)
+        .join("prompt-cache.json");
+
+    let mut invalid = prompt_cache_record(1);
+    invalid.binding.digest = "not-a-digest".to_string();
+    assert!(lease.store_prompt_cache(&agent, &[invalid]).await.is_err());
+    assert!(!cache_path.exists(), "invalid input does not create the sidecar");
+    assert!(lease.load_prompt_cache(&agent).await.expect("missing cache").is_empty());
+
+    let valid = prompt_cache_record(2);
+    lease
+        .store_prompt_cache(&agent, std::slice::from_ref(&valid))
+        .await
+        .expect("store valid cache");
+    let valid_bytes = std::fs::read(&cache_path).expect("read valid cache");
+    let malformed = b"{invalid".to_vec();
+    std::fs::write(&cache_path, &malformed).expect("corrupt cache sidecar");
+    assert!(lease.load_prompt_cache(&agent).await.is_err());
+    assert!(lease
+        .store_prompt_cache(&agent, std::slice::from_ref(&prompt_cache_record(3)))
+        .await
+        .is_err());
+    assert_eq!(std::fs::read(&cache_path).expect("reread malformed cache"), malformed);
+
+    let mut unknown_version: Value =
+        serde_json::from_slice(&valid_bytes).expect("decode valid cache document");
+    unknown_version["version"] = json!(2);
+    let unsupported = serde_json::to_vec(&unknown_version).expect("encode unknown version");
+    std::fs::write(&cache_path, &unsupported).expect("install unsupported cache");
+    assert!(lease.load_prompt_cache(&agent).await.is_err());
+    assert_eq!(std::fs::read(&cache_path).expect("reread unsupported cache"), unsupported);
+
+    let oversized = vec![b' '; MAX_PROMPT_CACHE_BYTES + 1];
+    std::fs::write(&cache_path, &oversized).expect("install oversized cache");
+    assert!(lease.load_prompt_cache(&agent).await.is_err());
+    assert_eq!(std::fs::read(&cache_path).expect("reread oversized cache"), oversized);
+
+    let mut overflow_document: Value =
+        serde_json::from_slice(&valid_bytes).expect("decode valid cache document");
+    overflow_document["entries"][0]["write_ordinal"] = json!(u64::MAX);
+    let overflow =
+        serde_json::to_vec(&overflow_document).expect("encode ordinal-overflow cache");
+    std::fs::write(&cache_path, &overflow).expect("install ordinal-overflow cache");
+    assert!(lease
+        .store_prompt_cache(&agent, std::slice::from_ref(&prompt_cache_record(6)))
+        .await
+        .is_err());
+    assert_eq!(std::fs::read(&cache_path).expect("reread overflow cache"), overflow);
+
+    let mut invalid_agent_document: Value =
+        serde_json::from_slice(&valid_bytes).expect("decode valid cache document");
+    invalid_agent_document["entries"][0]["agent_id"] = json!("invalid/agent");
+    let invalid_agent =
+        serde_json::to_vec(&invalid_agent_document).expect("encode invalid-agent cache");
+    std::fs::write(&cache_path, &invalid_agent).expect("install invalid-agent cache");
+    assert!(lease.load_prompt_cache(&agent).await.is_err());
+    assert!(lease
+        .store_prompt_cache(&agent, std::slice::from_ref(&prompt_cache_record(4)))
+        .await
+        .is_err());
+    assert_eq!(std::fs::read(&cache_path).expect("reread invalid-agent cache"), invalid_agent);
+
+    std::fs::remove_file(&cache_path).expect("remove invalid-agent cache");
+    std::fs::create_dir(&cache_path).expect("create nonregular sidecar directory");
+    assert!(lease.load_prompt_cache(&agent).await.is_err());
+    assert!(lease
+        .store_prompt_cache(&agent, std::slice::from_ref(&prompt_cache_record(5)))
+        .await
+        .is_err());
+    std::fs::remove_dir(&cache_path).expect("remove nonregular sidecar directory");
+
+    lease
+        .append_message(&agent, DialogMessage::user("still available", 2))
+        .await
+        .expect("cache corruption does not block history writes");
+    assert_eq!(
+        lease.load_messages(&agent).await.expect("cache corruption does not block history reads"),
+        vec![DialogMessage::user("still available", 2)]
+    );
+    lease.release().await.expect("release lease");
+}
+
+#[tokio::test]
+async fn jsonl_prompt_cache_rejects_mismatched_session_metadata() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let session = SessionId::new("jsonl-prompt-cache-alias");
+    let agent = AgentId::new("cache-agent");
+    let store = Arc::new(direct_jsonl_store(temp.path()).await);
+    store.create_session(rich_meta(&session, 1)).await.expect("create session");
+    let lease = store.existing_lease(&session).await.expect("lease session");
+    lease
+        .append_message(&agent, DialogMessage::user("history remains available", 1))
+        .await
+        .expect("append history");
+    lease
+        .store_prompt_cache(&agent, std::slice::from_ref(&prompt_cache_record(1)))
+        .await
+        .expect("store cache");
+
+    let session_dir = temp.path().join("sessions").join(&session.0);
+    let cache_path = session_dir.join("prompt-cache.json");
+    let original_cache = std::fs::read(&cache_path).expect("read cache");
+    let meta_path = session_dir.join("meta.json");
+    let mut meta: SessionMeta =
+        serde_json::from_slice(&std::fs::read(&meta_path).expect("read metadata"))
+            .expect("decode metadata");
+    meta.session_id = SessionId::new(session.0.to_ascii_uppercase());
+    std::fs::write(
+        &meta_path,
+        serde_json::to_vec_pretty(&meta).expect("encode metadata alias"),
+    )
+    .expect("install aliased metadata");
+
+    assert!(lease.load_prompt_cache(&agent).await.is_err());
+    assert!(lease
+        .store_prompt_cache(&agent, std::slice::from_ref(&prompt_cache_record(2)))
+        .await
+        .is_err());
+    assert_eq!(std::fs::read(&cache_path).expect("reread cache"), original_cache);
+    assert_eq!(
+        lease.load_messages(&agent).await.expect("history is unaffected"),
+        vec![DialogMessage::user("history remains available", 1)]
+    );
+    lease.release().await.expect("release lease");
+}
+
+#[tokio::test]
+async fn jsonl_prompt_cache_enforces_binding_and_session_limits() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let harness = setup(jsonl_config(temp.path())).await;
+    let session = SessionId::new("jsonl-prompt-cache-limits");
+    let primary = AgentId::new("cache-primary");
+    harness.store.create_session(rich_meta(&session, 1)).await.expect("create session");
+    let lease = harness.store.lease_session(&session).await.expect("lease session");
+
+    let incoming = (0..9).rev().map(prompt_cache_record).collect::<Vec<_>>();
+    lease.store_prompt_cache(&primary, &incoming).await.expect("store binding batch");
+    assert_eq!(
+        lease.load_prompt_cache(&primary).await.expect("load bounded bindings"),
+        (1..=8).map(prompt_cache_record).collect::<Vec<_>>(),
+        "oldest binding is evicted and records follow stable binding order"
+    );
+    let refreshed = prompt_cache_record_with_usage(1, 29);
+    lease
+        .store_prompt_cache(&primary, std::slice::from_ref(&refreshed))
+        .await
+        .expect("refresh existing binding");
+    assert_eq!(
+        lease.load_prompt_cache(&primary).await.expect("load refreshed bindings"),
+        (2..=8)
+            .map(prompt_cache_record)
+            .chain(std::iter::once(refreshed))
+            .collect::<Vec<_>>(),
+        "upserting a binding advances its write ordinal"
+    );
+
+    let mut agents = vec![primary.clone()];
+    for agent_number in 1..=8 {
+        let agent = AgentId::new(format!("cache-agent-{agent_number}"));
+        let records = (1..=8).map(prompt_cache_record).collect::<Vec<_>>();
+        lease.store_prompt_cache(&agent, &records).await.expect("store session bindings");
+        agents.push(agent);
+    }
+    let mut total = 0;
+    for agent in &agents {
+        total += lease.load_prompt_cache(agent).await.expect("load bounded session records").len();
+    }
+    assert_eq!(total, 64, "session-wide capacity is deterministic");
+    assert!(
+        lease.load_prompt_cache(&primary).await.expect("load oldest agent").is_empty(),
+        "oldest records are evicted first across agents"
+    );
+    let wide_agent = AgentId::new("cache-wide-batch");
+    let wide_batch = (1..=65).map(prompt_cache_record).collect::<Vec<_>>();
+    lease
+        .store_prompt_cache(&wide_agent, &wide_batch)
+        .await
+        .expect("accept a batch larger than session capacity");
+    assert_eq!(
+        lease.load_prompt_cache(&wide_agent).await.expect("load retained batch"),
+        (58..=65).map(prompt_cache_record).collect::<Vec<_>>(),
+        "the oldest batch records are evicted to the per-agent limit"
+    );
+
+    lease.release().await.expect("release lease");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn jsonl_prompt_cache_pre_rename_failure_preserves_previous_bytes() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let session = SessionId::new("jsonl-prompt-cache-atomic");
+    let agent = AgentId::new("cache-agent");
+    let mut store = Arc::new(direct_jsonl_store(temp.path()).await);
+    store.create_session(rich_meta(&session, 1)).await.expect("create session");
+    let lease = store.lease_session(&session).await.expect("lease session");
+    let initial = prompt_cache_record(1);
+    lease
+        .store_prompt_cache(&agent, std::slice::from_ref(&initial))
+        .await
+        .expect("write initial cache");
+    lease.release().await.expect("release initial lease");
+    drop(lease);
+    let cache_path = temp
+        .path()
+        .join("sessions")
+        .join(&session.0)
+        .join("prompt-cache.json");
+    let original = std::fs::read(&cache_path).expect("read original sidecar");
+
+    let gate = Arc::new(TransactionGate::new());
+    attach_test_gate(&mut store, &gate);
+    let lease = store.lease_session(&session).await.expect("lease update session");
+    let update_lease = Arc::clone(&lease);
+    let update_record = prompt_cache_record(2);
+    let update = tokio::spawn(async move {
+        update_lease
+            .store_prompt_cache(&agent, std::slice::from_ref(&update_record))
+            .await
+    });
+    must_complete(gate.wait_entered()).await;
+    let session_dir = cache_path.parent().expect("session directory");
+    let temporary = std::fs::read_dir(session_dir).ok().and_then(|entries| {
+        entries.filter_map(Result::ok).find(|entry| {
+            entry.file_name().to_string_lossy().starts_with("prompt-cache.json.tmp.")
+        })
+    });
+    let Some(temporary) = temporary else {
+        gate.release();
+        panic!("atomic cache temporary file was not installed");
+    };
+    let removed = std::fs::remove_file(temporary.path());
+    gate.release();
+    removed.expect("remove temporary before rename");
+    assert!(must_complete(update).await.expect("join cache update").is_err());
+    assert_eq!(
+        std::fs::read(&cache_path).expect("read sidecar after failure"),
+        original,
+        "a pre-rename failure leaves the old sidecar byte-identical"
+    );
+    lease.release().await.expect("release update lease");
+}
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn jsonl_prompt_cache_post_rename_sync_failure_is_committed() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let session = SessionId::new("jsonl-prompt-cache-post-rename");
+    let agent = AgentId::new("cache-agent");
+    let mut store = Arc::new(direct_jsonl_store_with_fsync(temp.path()).await);
+    store.create_session(rich_meta(&session, 1)).await.expect("create session");
+    let lease = store.lease_session(&session).await.expect("lease session");
+    let initial = prompt_cache_record(1);
+    lease
+        .store_prompt_cache(&agent, std::slice::from_ref(&initial))
+        .await
+        .expect("write initial cache");
+    lease.release().await.expect("release initial lease");
+    drop(lease);
+
+    let gate = Arc::new(TransactionGate::new());
+    gate.fail_next_directory_sync();
+    attach_test_gate(&mut store, &gate);
+    let lease = store.lease_session(&session).await.expect("lease update session");
+    let update_record = prompt_cache_record(2);
+    let update_lease = Arc::clone(&lease);
+    let update_agent = agent.clone();
+    let update_record_for_task = update_record.clone();
+    let update = tokio::spawn(async move {
+        update_lease
+            .store_prompt_cache(&update_agent, std::slice::from_ref(&update_record_for_task))
+            .await
+    });
+    must_complete(gate.wait_entered()).await;
+    gate.release();
+    assert!(
+        must_complete(update)
+            .await
+            .expect("join cache update")
+            .expect("post-rename sync failure is committed")
+    );
+    assert_eq!(
+        lease.load_prompt_cache(&agent).await.expect("read committed cache"),
+        vec![initial, update_record]
+    );
+    lease.release().await.expect("release update lease");
+}
+
+#[tokio::test]
+async fn memory_prompt_cache_validates_and_evicts_per_agent() {
+    let harness = setup(memory_config()).await;
+    let session = SessionId::new("memory-prompt-cache-limits");
+    let agent = AgentId::new("cache-agent");
+    harness.store.create_session(rich_meta(&session, 1)).await.expect("create session");
+    let lease = harness.store.lease_session(&session).await.expect("lease session");
+
+    let mut invalid = prompt_cache_record(1);
+    invalid.binding.digest = "invalid".to_string();
+    assert!(lease.store_prompt_cache(&agent, &[invalid]).await.is_err());
+    assert!(lease.load_prompt_cache(&agent).await.expect("read cache after invalid input").is_empty());
+
+    let incoming = (0..9).rev().map(prompt_cache_record).collect::<Vec<_>>();
+    lease.store_prompt_cache(&agent, &incoming).await.expect("store binding batch");
+    assert_eq!(
+        lease.load_prompt_cache(&agent).await.expect("load bounded bindings"),
+        (1..=8).map(prompt_cache_record).collect::<Vec<_>>()
+    );
+    let refreshed = prompt_cache_record_with_usage(1, 31);
+    lease
+        .store_prompt_cache(&agent, std::slice::from_ref(&refreshed))
+        .await
+        .expect("refresh existing binding");
+    assert_eq!(
+        lease.load_prompt_cache(&agent).await.expect("load refreshed bindings"),
+        (2..=8)
+            .map(prompt_cache_record)
+            .chain(std::iter::once(refreshed))
+            .collect::<Vec<_>>()
+    );
+    let wide_agent = AgentId::new("cache-wide-batch");
+    let wide_batch = (1..=65).map(prompt_cache_record).collect::<Vec<_>>();
+    lease
+        .store_prompt_cache(&wide_agent, &wide_batch)
+        .await
+        .expect("accept a batch larger than session capacity");
+    assert_eq!(
+        lease.load_prompt_cache(&wide_agent).await.expect("load retained batch"),
+        (58..=65).map(prompt_cache_record).collect::<Vec<_>>()
+    );
+
+    lease.release().await.expect("release lease");
+}
+
+#[tokio::test]
+async fn jsonl_prompt_cache_is_ignored_by_checkpoint_capture_and_restore() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let session = SessionId::new("jsonl-prompt-cache-checkpoint");
+    let agent = AgentId::new("cache-agent");
+    let harness = setup(jsonl_config(temp.path())).await;
+    let meta = rich_meta(&session, 1);
+    harness.store.create_session(meta.clone()).await.expect("create session");
+    harness
+        .scope
+        .register_service::<dyn SessionController>(Arc::new(SnapshotSessionController {
+            active: vec![meta],
+        }))
+        .expect("register snapshot controller");
+    let participant =
+        SessionStoreCheckpointParticipant::new(Arc::clone(&harness.extension.inner));
+    let cache_path = temp
+        .path()
+        .join("sessions")
+        .join(&session.0)
+        .join("prompt-cache.json");
+    let lease = harness.store.lease_session(&session).await.expect("lease session");
+    let record = prompt_cache_record(1);
+    lease
+        .store_prompt_cache(&agent, std::slice::from_ref(&record))
+        .await
+        .expect("store cache");
+    lease.release().await.expect("release cache lease");
+
+    let valid_bytes = std::fs::read(&cache_path).expect("read sidecar");
+    let payload = participant.capture(&harness.scope).await.expect("capture ignores cache sidecar");
+    assert_eq!(std::fs::read(&cache_path).expect("reread sidecar"), valid_bytes);
+
+    let malformed = b"{invalid".to_vec();
+    std::fs::write(&cache_path, &malformed).expect("corrupt sidecar");
+    participant
+        .capture(&harness.scope)
+        .await
+        .expect("capture ignores corrupted cache sidecar");
+    assert_eq!(std::fs::read(&cache_path).expect("reread corrupted sidecar"), malformed);
+    let prepared = participant
+        .prepare_restore(&harness.scope, 2, &payload)
+        .await
+        .expect("restore preflight ignores corrupted cache sidecar");
+    participant
+        .apply_restore(&harness.scope, prepared)
+        .await
+        .expect("restore leaves cache sidecar alone");
+    assert_eq!(std::fs::read(&cache_path).expect("reread restored sidecar"), malformed);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn jsonl_prompt_cache_cancelled_update_keeps_release_waiting() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let session = SessionId::new("jsonl-prompt-cache-release");
+    let agent = AgentId::new("cache-agent");
+    let mut store = Arc::new(direct_jsonl_store(temp.path()).await);
+    store.create_session(rich_meta(&session, 1)).await.expect("create session");
+    let lease = store.lease_session(&session).await.expect("lease session");
+    let initial = prompt_cache_record(1);
+    lease
+        .store_prompt_cache(&agent, std::slice::from_ref(&initial))
+        .await
+        .expect("write initial cache");
+    lease.release().await.expect("release initial lease");
+    drop(lease);
+
+    let gate = Arc::new(TransactionGate::new());
+    attach_test_gate(&mut store, &gate);
+    let lease = store.lease_session(&session).await.expect("lease update session");
+    let update_lease = Arc::clone(&lease);
+    let update_record = prompt_cache_record(2);
+    let expected = vec![initial, update_record.clone()];
+    let update_record_for_task = update_record.clone();
+    let update = tokio::spawn(async move {
+        update_lease
+            .store_prompt_cache(&agent, std::slice::from_ref(&update_record_for_task))
+            .await
+    });
+    must_complete(gate.wait_entered()).await;
+    update.abort();
+    assert!(
+        update.await.expect_err("cache update caller is cancelled").is_cancelled(),
+        "cache operation caller must be cancelled"
+    );
+
+    let mut release = Box::pin(lease.release());
+    assert_pending(&mut release, "release during prompt cache replacement").await;
+    gate.release();
+    must_complete(release).await.expect("release after replacement");
+    let confirmed = store.lease_session(&session).await.expect("lease committed cache");
+    assert_eq!(
+        confirmed.load_prompt_cache(&AgentId::new("cache-agent")).await.expect("load committed cache"),
+        expected
+    );
+    confirmed.release().await.expect("release confirmed lease");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn jsonl_prompt_cache_cancelled_queued_update_keeps_release_waiting() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let session = SessionId::new("jsonl-prompt-cache-queued-release");
+    let agent = AgentId::new("cache-agent");
+    let mut store = Arc::new(direct_jsonl_store(temp.path()).await);
+    store.create_session(rich_meta(&session, 1)).await.expect("create session");
+    let lease = store.lease_session(&session).await.expect("lease session");
+    let initial = prompt_cache_record(1);
+    lease
+        .store_prompt_cache(&agent, std::slice::from_ref(&initial))
+        .await
+        .expect("write initial cache");
+    lease.release().await.expect("release initial lease");
+    drop(lease);
+
+    let gate = Arc::new(TransactionGate::new());
+    attach_test_gate(&mut store, &gate);
+    let lease = Arc::new(store.existing_lease(&session).await.expect("lease update session"));
+    let first_record = prompt_cache_record(2);
+    let first_lease = Arc::clone(&lease);
+    let first_agent = agent.clone();
+    let first_record_for_task = first_record.clone();
+    let first_update = tokio::spawn(async move {
+        first_lease
+            .store_prompt_cache(&first_agent, std::slice::from_ref(&first_record_for_task))
+            .await
+    });
+    must_complete(gate.wait_entered()).await;
+
+    let waiting = Arc::new(tokio::sync::Notify::new());
+    lease.set_cache_lock_waiting(Arc::clone(&waiting));
+    let second_record = prompt_cache_record(3);
+    let second_lease = Arc::clone(&lease);
+    let second_agent = agent.clone();
+    let second_record_for_task = second_record.clone();
+    let second_update = tokio::spawn(async move {
+        second_lease
+            .store_prompt_cache(&second_agent, std::slice::from_ref(&second_record_for_task))
+            .await
+    });
+    must_complete(waiting.notified()).await;
+    second_update.abort();
+    assert!(
+        second_update.await.expect_err("queued cache caller is cancelled").is_cancelled(),
+        "queued cache operation caller must be cancelled"
+    );
+
+    let mut release = Box::pin(lease.release());
+    assert_pending(&mut release, "release while cache update is queued").await;
+    gate.release();
+    must_complete(first_update)
+        .await
+        .expect("join first cache update")
+        .expect("first cache update");
+    must_complete(release).await.expect("release after queued update");
+
+    let confirmed = store.lease_session(&session).await.expect("lease committed cache");
+    assert_eq!(
+        confirmed.load_prompt_cache(&agent).await.expect("load committed cache"),
+        vec![initial, first_record, second_record]
+    );
+    confirmed.release().await.expect("release confirmed lease");
 }
 
 #[tokio::test]
@@ -3690,6 +4433,18 @@ async fn direct_jsonl_store(data_dir: &Path) -> JsonlSessionStore {
     JsonlSessionStore::open(runtime).await.expect("open direct jsonl store")
 }
 
+#[cfg(unix)]
+async fn direct_jsonl_store_with_fsync(data_dir: &Path) -> JsonlSessionStore {
+    let mut config = jsonl_config(data_dir);
+    config.fsync_on_append = true;
+    let home = missing_home_reader();
+    let context = Arc::new(ConfigResolutionContext::new(home()));
+    let runtime = Arc::new(
+        StoreRuntime::new(&config, &home, context).expect("jsonl store runtime"),
+    );
+    JsonlSessionStore::open(runtime).await.expect("open direct fsync jsonl store")
+}
+
 /// Installs the gate once setup traffic is done; the store must still be uniquely owned.
 fn attach_test_gate(store: &mut Arc<JsonlSessionStore>, gate: &Arc<TransactionGate>) {
     Arc::get_mut(store)
@@ -4190,4 +4945,258 @@ async fn jsonl_cancelled_delete_holds_lease_until_blocking_removal_finishes() {
         temp.path().join("sessions").join("cancelled-delete.lock").exists(),
         "delete must never unlink the stable sibling lock file"
     );
+}
+
+async fn exercise_turn_metrics_page_contract(
+    store: &dyn SessionStore,
+    session_id: &SessionId,
+) {
+    store
+        .create_session(rich_meta(session_id, 100))
+        .await
+        .expect("create page test session");
+
+    let empty_session_id = SessionId::new(format!("{}-empty", session_id.0.as_str()));
+    store
+        .create_session(rich_meta(&empty_session_id, 200))
+        .await
+        .expect("create empty page test session");
+    let empty_lease = store
+        .lease_session(&empty_session_id)
+        .await
+        .expect("lease empty page test session");
+    let empty_page = empty_lease
+        .load_turn_metrics_page(None, 64)
+        .await
+        .expect("load supported empty page")
+        .expect("official store supports metrics pages");
+    assert!(empty_page.records.is_empty());
+    assert_eq!(empty_page.next_cursor, None);
+    assert!(
+        empty_lease
+            .load_turn_metrics_page(Some("missing-record"), 1)
+            .await
+            .is_err(),
+        "an unknown cursor is not treated as an empty page"
+    );
+    empty_lease.release().await.expect("release empty page lease");
+
+    let lease = store.lease_session(session_id).await.expect("lease page test session");
+    for invalid_limit in [0, 65] {
+        assert!(
+            lease
+                .load_turn_metrics_page(None, invalid_limit)
+                .await
+                .is_err(),
+            "invalid page limit {invalid_limit} must fail"
+        );
+    }
+
+    let child_before_root_agent = AgentId::new("page-child");
+    let root_agent = AgentId::new("page-root");
+    let mut child_before_root =
+        turn_metrics_record("child-before-root", Some("root-record"), &child_before_root_agent);
+    let mut root = turn_metrics_record("root-record", None, &root_agent);
+    child_before_root.turn_id = TurnId::new("repeated-turn");
+    root.turn_id = TurnId::new("repeated-turn");
+    assert!(lease
+        .record_turn_metrics(&child_before_root)
+        .await
+        .expect("append child before root"));
+    assert!(lease.record_turn_metrics(&root).await.expect("append root"));
+
+    let first_page = lease
+        .load_turn_metrics_page(None, 1)
+        .await
+        .expect("load first page")
+        .expect("official store supports metrics pages");
+    assert_eq!(first_page.records.len(), 1);
+    assert_eq!(first_page.records[0].record.record_id, "child-before-root");
+    assert_eq!(first_page.records[0].record.turn_id, TurnId::new("repeated-turn"));
+    assert_eq!(first_page.records[0].total_tokens, Some(14));
+    assert_eq!(first_page.next_cursor.as_deref(), Some("child-before-root"));
+
+    let mut child_after_root =
+        turn_metrics_record("child-after-root", Some("root-record"), &child_before_root_agent);
+    child_after_root.turn_id = TurnId::new("repeated-turn");
+    assert!(lease
+        .record_turn_metrics(&child_after_root)
+        .await
+        .expect("append between pages"));
+
+    let second_page = lease
+        .load_turn_metrics_page(Some("child-before-root"), 2)
+        .await
+        .expect("load next page after append")
+        .expect("official store supports metrics pages");
+    assert_eq!(
+        second_page
+            .records
+            .iter()
+            .map(|view| view.record.record_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["root-record", "child-after-root"],
+        "cursor matching is exact and each page observes records appended before its lease read"
+    );
+    assert!(
+        second_page
+            .records
+            .iter()
+            .all(|view| view.record.turn_id == TurnId::new("repeated-turn")),
+        "records sharing a turn ID remain distinct and in append order"
+    );
+    assert_eq!(second_page.next_cursor, None);
+
+    let max_page = lease
+        .load_turn_metrics_page(None, 64)
+        .await
+        .expect("load maximum-sized page")
+        .expect("official store supports metrics pages");
+    assert_eq!(max_page.records.len(), 3);
+    assert_eq!(max_page.next_cursor, None);
+    assert!(
+        lease
+            .load_turn_metrics_page(Some("CHILD-BEFORE-ROOT"), 1)
+            .await
+            .is_err(),
+        "record IDs are matched exactly, without case folding"
+    );
+    lease.release().await.expect("release page test lease");
+
+    let mut case_variant = session_id.0.clone();
+    case_variant.make_ascii_uppercase();
+    assert_ne!(case_variant, session_id.0);
+    let case_variant = SessionId::new(case_variant);
+    if let Ok(alias_lease) = store.lease_session(&case_variant).await {
+        assert_external_identity(
+            alias_lease.load_turn_metrics_page(None, 1).await,
+            "a case-variant lease must not expose this session's page",
+        );
+        alias_lease.release().await.expect("release case-variant lease");
+    }
+}
+
+#[tokio::test]
+async fn memory_turn_metrics_page_contract() {
+    let harness = setup(memory_config()).await;
+    exercise_turn_metrics_page_contract(
+        &*harness.store,
+        &SessionId::new("memory-turn-metrics-page"),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn jsonl_turn_metrics_page_reopens_and_validates_full_journal() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let config = jsonl_config(temp.path());
+    let harness = setup(config.clone()).await;
+    let session_id = SessionId::new("jsonl-turn-metrics-page");
+    exercise_turn_metrics_page_contract(&*harness.store, &session_id).await;
+
+    let session_dir = temp.path().join("sessions").join(session_id.0.as_str());
+    let journal_path = session_dir.join("turns.jsonl");
+    let meta_path = session_dir.join("meta.json");
+    let valid_journal = std::fs::read(&journal_path).expect("read valid page journal");
+    drop(harness);
+
+    let reopened = setup(config).await;
+    let lease = reopened.store.lease_session(&session_id).await.expect("reopen page lease");
+    let reopened_page = lease
+        .load_turn_metrics_page(None, 64)
+        .await
+        .expect("read page after reopen")
+        .expect("official store supports metrics pages");
+    assert_eq!(
+        reopened_page
+            .records
+            .iter()
+            .map(|view| view.record.record_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["child-before-root", "root-record", "child-after-root"]
+    );
+    lease.release().await.expect("release reopened page lease");
+
+    let mut corrupt = valid_journal.clone();
+    corrupt.extend_from_slice(b"{invalid}\n");
+    std::fs::write(&journal_path, &corrupt).expect("append corrupt row after full page");
+    let lease = reopened.store.lease_session(&session_id).await.expect("lease corrupt journal");
+    assert_external_identity(
+        lease.load_turn_metrics_page(None, 1).await,
+        "page read must scan corruption after the page is full",
+    );
+    lease.release().await.expect("release corrupt journal lease");
+    assert_eq!(
+        std::fs::read(&journal_path).expect("read corrupt journal after page failure"),
+        corrupt,
+        "page reads do not repair journal bytes"
+    );
+
+    let mut truncated = valid_journal.clone();
+    truncated.extend_from_slice(b"{\"record_id\":\"truncated\"");
+    std::fs::write(&journal_path, &truncated).expect("append truncated row after full page");
+    let lease = reopened.store.lease_session(&session_id).await.expect("lease truncated journal");
+    assert_external_identity(
+        lease.load_turn_metrics_page(None, 1).await,
+        "page read must scan a truncated row after the page is full",
+    );
+    lease.release().await.expect("release truncated journal lease");
+    assert_eq!(
+        std::fs::read(&journal_path).expect("read truncated journal after page failure"),
+        truncated,
+        "page reads leave truncated journal bytes intact"
+    );
+
+    std::fs::write(&journal_path, &valid_journal).expect("restore valid page journal");
+    let pending_path = session_dir.join(".turns.jsonl.pending");
+    std::fs::write(&pending_path, b"pending").expect("create pending journal marker");
+    let lease = reopened.store.lease_session(&session_id).await.expect("lease pending journal");
+    assert_external_identity(
+        lease.load_turn_metrics_page(None, 1).await,
+        "pending journal marker must block page reads",
+    );
+    lease.release().await.expect("release pending journal lease");
+    assert_eq!(
+        std::fs::read(&journal_path).expect("read journal with pending marker"),
+        valid_journal
+    );
+    assert_eq!(
+        std::fs::read(&pending_path).expect("read pending marker after page failure"),
+        b"pending"
+    );
+    std::fs::remove_file(&pending_path).expect("remove pending journal marker");
+
+    let mut case_variant = session_id.0.clone();
+    case_variant.make_ascii_uppercase();
+    let case_variant = SessionId::new(case_variant);
+    let alias_meta = rich_meta(&case_variant, 999);
+    std::fs::write(
+        &meta_path,
+        serde_json::to_vec(&alias_meta).expect("encode case-variant metadata"),
+    )
+    .expect("write case-variant authoritative metadata");
+    let lease = reopened
+        .store
+        .lease_session(&session_id)
+        .await
+        .expect("lease original path with mismatched metadata ID");
+    assert_external_identity(
+        lease.load_turn_metrics_page(None, 1).await,
+        "page read must reject metadata for a case-variant session",
+    );
+    lease.release().await.expect("release mismatched metadata lease");
+
+    let original_meta = rich_meta(&session_id, 100);
+    std::fs::write(
+        &meta_path,
+        serde_json::to_vec(&original_meta).expect("encode original session metadata"),
+    )
+    .expect("restore exact authoritative metadata");
+    if let Ok(alias_lease) = reopened.store.lease_session(&case_variant).await {
+        assert_external_identity(
+            alias_lease.load_turn_metrics_page(None, 1).await,
+            "a case-variant lease must not expose this session's page",
+        );
+        alias_lease.release().await.expect("release case-variant lease");
+    }
 }

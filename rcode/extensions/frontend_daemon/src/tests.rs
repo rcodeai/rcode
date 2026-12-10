@@ -23,8 +23,9 @@ use rcode_protocol::{
     SessionController, SessionCreatedEvent, SessionId, SessionMeta, SessionMetadataUpdatedEvent,
     SharedCommand, StatusBarItemProvider, StatusBarRegistry, StatusBarUpdatedEvent,
     SubagentCompletedEvent, SubagentSpawnedEvent, TokenUsage, ToolCallCompletedEvent,
-    ToolCallRequest, ToolCallResult, ToolCallStartedEvent, ToolOutputChunkEvent, TurnCompletedEvent,
-    TurnCompletionStatus, TurnId, TurnStartedEvent,
+    ToolCallRequest, ToolCallResult, ToolCallStartedEvent, ToolOutputChunkEvent,
+    TurnCompletedEvent, TurnCompletionStatus, TurnId, TurnMetricCount, TurnMetricsPage,
+    TurnMetricsRecord, TurnMetricsTotals, TurnMetricsView, TurnStartedEvent,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -221,6 +222,38 @@ async fn creator_client(
     (JsonClient::new(client_reader, client_writer), serve_task)
 }
 
+
+/// Starts one injected stdio-shaped connection with the official stdio provenance.
+async fn official_stdio_client(
+    extension: &Arc<FrontendDaemonExtension>,
+    scope: &Scope,
+) -> (
+    DuplexJsonClient,
+    tokio::task::JoinHandle<CoreResult<()>>,
+) {
+    let (client_stream, server_stream) = tokio::io::duplex(1 << 16);
+    let (server_reader, server_writer) = tokio::io::split(server_stream);
+    let inner = Arc::clone(&extension.inner);
+    let setup_work = extension
+        .inner
+        .ingress()
+        .try_admit()
+        .expect("admit test stdio connection");
+    let serve_scope = scope.clone();
+    let serve_task = spawn_gracefully(extension, scope, async move {
+        crate::rpc::serve_connection(
+            inner,
+            serve_scope,
+            server_reader,
+            server_writer,
+            setup_work,
+            crate::transport::ConnectionOrigin::Stdio,
+        )
+        .await
+    });
+    let (client_reader, client_writer) = tokio::io::split(client_stream);
+    (JsonClient::new(client_reader, client_writer), serve_task)
+}
 // --- In-process mocks (CTR-INV-07: no sibling extension crates) ---
 
 #[derive(Default)]
@@ -702,6 +735,7 @@ fn spawn_fake_runtime(
                 status: TurnCompletionStatus::Completed,
                 output: "done".to_string(),
                 total_usage: TokenUsage::default(),
+                turn_metrics: None,
             };
             if event_scope
                 .event_bus()
@@ -729,6 +763,7 @@ fn spawn_fake_runtime(
                     output_tokens: 4,
                     ..TokenUsage::default()
                 },
+                turn_metrics: None,
             };
             if event_scope
                 .event_bus()
@@ -2640,6 +2675,7 @@ struct ApiTestSession {
     meta: SessionMeta,
     status: rcode_protocol::LiveSessionStatus,
     summary: Option<rcode_protocol::TurnMetricsSummary>,
+    turn_metrics: Option<Vec<TurnMetricsRecord>>,
 }
 
 #[derive(Clone, Default)]
@@ -2650,17 +2686,20 @@ struct ApiTestControllerCalls {
     live_status_calls: Vec<(String, bool)>,
     active_list_calls: usize,
     summary_calls: Vec<String>,
+    turn_metrics_page_calls: Vec<(String, Option<String>, usize)>,
 }
 
 struct ApiTestController {
     default_scope_id: rcode_core::ScopeId,
     stored: Vec<SessionMeta>,
     live: Mutex<BTreeMap<String, ApiTestSession>>,
+    turn_metrics_store: Mutex<BTreeMap<String, Option<Vec<TurnMetricsRecord>>>>,
     calls: Mutex<ApiTestControllerCalls>,
     next_id: AtomicU64,
     fail_active_list: std::sync::atomic::AtomicBool,
     fail_summary: std::sync::atomic::AtomicBool,
     status_read_gate: Mutex<Option<(usize, Arc<TestDispatchGate>)>>,
+    metrics_page_gate: Mutex<Option<Arc<TestDispatchGate>>>,
 }
 
 impl ApiTestController {
@@ -2669,11 +2708,13 @@ impl ApiTestController {
             default_scope_id,
             stored,
             live: Mutex::new(BTreeMap::new()),
+            turn_metrics_store: Mutex::new(BTreeMap::new()),
             calls: Mutex::new(ApiTestControllerCalls::default()),
             next_id: AtomicU64::new(0),
             fail_active_list: std::sync::atomic::AtomicBool::new(false),
             fail_summary: std::sync::atomic::AtomicBool::new(false),
             status_read_gate: Mutex::new(None),
+            metrics_page_gate: Mutex::new(None),
         }
     }
 
@@ -2683,12 +2724,17 @@ impl ApiTestController {
         status: rcode_protocol::LiveSessionStatus,
         summary: Option<rcode_protocol::TurnMetricsSummary>,
     ) {
+        let turn_metrics = lock_or_recover(&self.turn_metrics_store)
+            .get(&meta.session_id.0)
+            .cloned()
+            .unwrap_or(None);
         lock_or_recover(&self.live).insert(
             meta.session_id.0.clone(),
             ApiTestSession {
                 meta,
                 status,
                 summary,
+                turn_metrics,
             },
         );
     }
@@ -2721,6 +2767,21 @@ impl ApiTestController {
         *lock_or_recover(&self.status_read_gate) = Some((call_index, gate));
     }
 
+    fn set_turn_metrics_records(
+        &self,
+        session_id: &str,
+        records: Option<Vec<TurnMetricsRecord>>,
+    ) {
+        lock_or_recover(&self.turn_metrics_store)
+            .insert(session_id.to_string(), records.clone());
+        if let Some(session) = lock_or_recover(&self.live).get_mut(session_id) {
+            session.turn_metrics = records;
+        }
+    }
+
+    fn gate_turn_metrics_page_read(&self, gate: Arc<TestDispatchGate>) {
+        *lock_or_recover(&self.metrics_page_gate) = Some(gate);
+    }
 }
 
 fn api_live_status(
@@ -2886,6 +2947,64 @@ impl SessionController for ApiTestController {
             .get(&session_id.0)
             .and_then(|session| session.summary.clone()))
     }
+    async fn load_turn_metrics_page(
+        &self,
+        session_id: &SessionId,
+        after_record_id: Option<&str>,
+        limit: usize,
+    ) -> CoreResult<Option<TurnMetricsPage>> {
+        lock_or_recover(&self.calls)
+            .turn_metrics_page_calls
+            .push((
+                session_id.0.clone(),
+                after_record_id.map(str::to_string),
+                limit,
+            ));
+        let page_gate = { lock_or_recover(&self.metrics_page_gate).take() };
+        if let Some(gate) = page_gate {
+            gate.entered.add_permits(1);
+            let permit = gate
+                .proceed
+                .acquire()
+                .await
+                .expect("test metrics page gate proceed semaphore closed");
+            permit.forget();
+        }
+
+        let turn_metrics = lock_or_recover(&self.live)
+            .get(&session_id.0)
+            .and_then(|session| session.turn_metrics.clone());
+        let Some(records) = turn_metrics else {
+            return Ok(None);
+        };
+        let start = match after_record_id {
+            Some(record_id) => records
+                .iter()
+                .position(|record| record.record_id == record_id)
+                .map(|index| index + 1)
+                .ok_or_else(|| CoreError::External {
+                    extension: "api_test".to_string(),
+                    message: "unknown turn metrics cursor".to_string(),
+                })?,
+            None => 0,
+        };
+        let end = start.saturating_add(limit).min(records.len());
+        let next_cursor = if end < records.len() {
+            end.checked_sub(1)
+                .and_then(|index| records.get(index))
+                .map(|record| record.record_id.clone())
+        } else {
+            None
+        };
+        Ok(Some(TurnMetricsPage {
+            records: records[start..end]
+                .iter()
+                .cloned()
+                .map(TurnMetricsView::from)
+                .collect(),
+            next_cursor,
+        }))
+    }
 }
 
 fn api_test_config() -> DaemonConfig {
@@ -2908,6 +3027,50 @@ fn api_test_document(config: &DaemonConfig, frontend_cli: Value) -> ConfigDocume
     ])
 }
 
+
+fn api_turn_metrics_record(
+    record_id: &str,
+    parent_record_id: Option<&str>,
+    agent_id: &str,
+    turn_id: &str,
+    complete_output: bool,
+) -> TurnMetricsRecord {
+    let mut totals = TurnMetricsTotals {
+        completed_responses: 2,
+        tool_successes: 1,
+        ..TurnMetricsTotals::default()
+    };
+    totals.input_tokens = TurnMetricCount {
+        known_sum: 12,
+        reported_responses: 2,
+        overflowed: false,
+    };
+    totals.output_tokens = TurnMetricCount {
+        known_sum: 7,
+        reported_responses: if complete_output { 2 } else { 1 },
+        overflowed: false,
+    };
+    totals.cache_read_input_tokens = TurnMetricCount {
+        known_sum: 3,
+        reported_responses: 1,
+        overflowed: false,
+    };
+    totals.cache_write_input_tokens = TurnMetricCount {
+        known_sum: 1,
+        reported_responses: 1,
+        overflowed: false,
+    };
+    TurnMetricsRecord {
+        record_id: record_id.to_string(),
+        parent_record_id: parent_record_id.map(str::to_string),
+        agent_id: AgentId::new(agent_id),
+        turn_id: TurnId::new(turn_id),
+        status: TurnCompletionStatus::Completed,
+        completed_at_ms: 1_764_806_400_000,
+        duration_ms: 120,
+        totals,
+    }
+}
 async fn publish_scoped_status(source: &Scope, session_id: &str, key: Option<&str>) {
     source
         .event_bus()
@@ -3010,6 +3173,667 @@ async fn drain_and_collect_health(
     notifications
 }
 
+
+#[tokio::test]
+async fn turn_metrics_list_pages_root_child_history_and_reconnects_with_explicit_attach() {
+    let config = api_test_config();
+    let scope = Scope::new_root(document(&config));
+    let session_id = "metrics-session";
+    let session_scope = scope.fork();
+    let meta = session_meta(session_id);
+    let controller = Arc::new(ApiTestController::new(scope.id(), vec![meta.clone()]));
+    controller.add_live(
+        meta.clone(),
+        api_live_status(&meta, session_scope.id(), false, false, Some(0)),
+        None,
+    );
+    controller.set_turn_metrics_records(
+        session_id,
+        Some(vec![
+            api_turn_metrics_record("root-record-1", None, "agent-root", "turn-root-1", true),
+            api_turn_metrics_record(
+                "child-record-1",
+                Some("root-record-1"),
+                "agent-child",
+                "turn-child-1",
+                false,
+            ),
+            api_turn_metrics_record("root-record-2", None, "agent-root", "turn-root-2", true),
+        ]),
+    );
+    scope
+        .register_service::<dyn SessionController>(controller.clone())
+        .expect("register session controller");
+    let extension = Arc::new(FrontendDaemonExtension::new());
+    extension.init(&scope).await.expect("init daemon");
+    let addr = tcp_endpoint(extension.as_ref());
+    let run_task = spawn_run(&extension, &scope);
+    let mut client = tcp_client(addr).await;
+
+    let first_id = client
+        .send_request(
+            "turn.metrics.list",
+            json!({ "session_id": session_id, "limit": 2 }),
+        )
+        .await;
+    let (first, notifications) = client.read_until_response(first_id).await;
+    assert!(notifications.is_empty());
+    assert_eq!(first["result"]["records"].as_array().unwrap().len(), 2);
+    assert_eq!(first["result"]["records"][0]["record_id"], "root-record-1");
+    assert_eq!(
+        first["result"]["records"][0]["totals"]["input_tokens"]["known_sum"],
+        12
+    );
+    assert_eq!(
+        first["result"]["records"][0]["totals"]["output_tokens"]["reported_responses"],
+        2
+    );
+    assert_eq!(first["result"]["records"][0]["total_tokens"], 19);
+    assert!(
+        first["result"]["records"][0].get("record").is_none(),
+        "the metrics view is flattened"
+    );
+    assert_eq!(
+        first["result"]["records"][1]["record_id"],
+        "child-record-1"
+    );
+    assert_eq!(
+        first["result"]["records"][1]["parent_record_id"],
+        "root-record-1"
+    );
+    assert!(
+        first["result"]["records"][1]
+            .get("total_tokens")
+            .is_none(),
+        "incomplete response coverage must not produce a combined total"
+    );
+    assert_eq!(first["result"]["next_cursor"], "child-record-1");
+
+    let second_id = client
+        .send_request(
+            "turn.metrics.list",
+            json!({
+                "session_id": session_id,
+                "after_record_id": "child-record-1"
+            }),
+        )
+        .await;
+    let (second, notifications) = client.read_until_response(second_id).await;
+    assert!(notifications.is_empty());
+    assert_eq!(second["result"]["records"].as_array().unwrap().len(), 1);
+    assert_eq!(second["result"]["records"][0]["record_id"], "root-record-2");
+    assert!(second["result"]["next_cursor"].is_null());
+    assert_eq!(
+        controller.calls().turn_metrics_page_calls,
+        vec![
+            (session_id.to_string(), None, 2),
+            (
+                session_id.to_string(),
+                Some("child-record-1".to_string()),
+                rcode_protocol::TURN_METRICS_PAGE_DEFAULT_LIMIT,
+            ),
+        ],
+        "the exact cursor is passed through and omitted limit uses the protocol default"
+    );
+
+    let unknown_cursor_id = client
+        .send_request(
+            "turn.metrics.list",
+            json!({
+                "session_id": session_id,
+                "after_record_id": "Child-record-1"
+            }),
+        )
+        .await;
+    let (unknown_cursor, notifications) = client.read_until_response(unknown_cursor_id).await;
+    assert!(notifications.is_empty());
+    assert_eq!(
+        unknown_cursor["error"]["message"],
+        "local daemon operation failed"
+    );
+    assert!(!unknown_cursor.to_string().contains(session_id));
+
+    publish_scoped_status(&session_scope, session_id, Some("metrics_read")).await;
+    assert!(
+        drain_and_collect_health(extension.as_ref(), &scope, &mut client)
+            .await
+            .is_empty(),
+        "a metrics read must not subscribe to ordinary session events"
+    );
+    assert!(controller.calls().attach_calls.is_empty());
+    assert_eq!(controller.calls().create_calls, 0);
+
+    drop(client);
+    controller.remove_live(session_id);
+    let page_call_count = controller.calls().turn_metrics_page_calls.len();
+    let mut reconnected = tcp_client(addr).await;
+    let detached_id = reconnected
+        .send_request(
+            "turn.metrics.list",
+            json!({ "session_id": session_id }),
+        )
+        .await;
+    let (detached, notifications) = reconnected.read_until_response(detached_id).await;
+    assert!(notifications.is_empty());
+    assert_eq!(
+        detached["error"]["message"],
+        "local daemon operation failed"
+    );
+    assert_eq!(
+        controller.calls().turn_metrics_page_calls.len(),
+        page_call_count,
+        "a non-live session is rejected before the page call"
+    );
+
+    let attach_id = reconnected
+        .send_request(
+            "session.attach",
+            json!({ "session_id": session_id }),
+        )
+        .await;
+    let (attached, notifications) = reconnected.read_until_response(attach_id).await;
+    assert!(notifications.is_empty());
+    assert_eq!(attached["result"]["session_id"], session_id);
+    let resumed_id = reconnected
+        .send_request(
+            "turn.metrics.list",
+            json!({ "session_id": session_id }),
+        )
+        .await;
+    let (resumed, notifications) = reconnected.read_until_response(resumed_id).await;
+    assert!(notifications.is_empty());
+    assert_eq!(resumed["result"]["records"].as_array().unwrap().len(), 3);
+    assert_eq!(resumed["result"]["next_cursor"], Value::Null);
+    assert_eq!(
+        controller.calls().turn_metrics_page_calls.last().unwrap().2,
+        rcode_protocol::TURN_METRICS_PAGE_DEFAULT_LIMIT
+    );
+    publish_scoped_status(&session_scope, session_id, Some("metrics_after_attach")).await;
+    assert!(
+        drain_and_collect_health(extension.as_ref(), &scope, &mut reconnected)
+            .await
+            .is_empty(),
+        "explicit attach and metrics reads do not add an ordinary subscription"
+    );
+    assert_eq!(controller.calls().attach_calls, vec![session_id.to_string()]);
+    assert_eq!(controller.calls().create_calls, 0);
+    assert_eq!(controller.calls().stored_list_calls, 0);
+
+    scope.request_shutdown();
+    finish_run(run_task).await.expect("daemon shutdown");
+}
+
+#[tokio::test]
+async fn turn_metrics_list_rejects_invalid_params_before_live_lookup() {
+    let config = api_test_config();
+    let scope = Scope::new_root(document(&config));
+    let session_id = "metrics-invalid-session";
+    let session_scope = scope.fork();
+    let meta = session_meta(session_id);
+    let controller = Arc::new(ApiTestController::new(scope.id(), Vec::new()));
+    controller.add_live(
+        meta.clone(),
+        api_live_status(&meta, session_scope.id(), false, false, Some(0)),
+        None,
+    );
+    controller.set_turn_metrics_records(session_id, Some(Vec::new()));
+    scope
+        .register_service::<dyn SessionController>(controller.clone())
+        .expect("register session controller");
+    let extension = Arc::new(FrontendDaemonExtension::new());
+    extension.init(&scope).await.expect("init daemon");
+    let addr = tcp_endpoint(extension.as_ref());
+    let run_task = spawn_run(&extension, &scope);
+    let mut client = tcp_client(addr).await;
+
+    let invalid = [
+        json!([]),
+        json!([session_id, "cursor", 1]),
+        json!({}),
+        json!({ "session_id": session_id, "unexpected": "private-value" }),
+        json!({ "session_id": session_id, "after_record_id": 5 }),
+        json!({ "session_id": null }),
+        json!({ "session_id": session_id, "after_record_id": null }),
+        json!({ "session_id": session_id, "limit": null }),
+        json!({ "session_id": session_id, "limit": 0 }),
+        json!({ "session_id": session_id, "limit": 65 }),
+        json!({ "session_id": session_id, "limit": -1 }),
+        json!({ "session_id": session_id, "limit": "32" }),
+    ];
+    for params in invalid {
+        let id = client.send_request("turn.metrics.list", params).await;
+        let (response, notifications) = client.read_until_response(id).await;
+        assert!(notifications.is_empty());
+        assert_eq!(response["error"]["code"], -32602);
+        assert_eq!(response["error"]["message"], "invalid params");
+        assert!(!response.to_string().contains(session_id));
+        assert!(!response.to_string().contains("private-value"));
+    }
+    assert!(controller.calls().live_status_calls.is_empty());
+    assert!(controller.calls().turn_metrics_page_calls.is_empty());
+
+    for limit in [1, rcode_protocol::TURN_METRICS_PAGE_MAX_LIMIT] {
+        let id = client
+            .send_request(
+                "turn.metrics.list",
+                json!({ "session_id": session_id, "limit": limit }),
+            )
+            .await;
+        let (response, notifications) = client.read_until_response(id).await;
+        assert!(notifications.is_empty());
+        assert_eq!(response["result"]["records"], json!([]));
+        assert!(response["result"]["next_cursor"].is_null());
+    }
+    assert_eq!(
+        controller
+            .calls()
+            .turn_metrics_page_calls
+            .iter()
+            .map(|call| call.2)
+            .collect::<Vec<_>>(),
+        vec![1, rcode_protocol::TURN_METRICS_PAGE_MAX_LIMIT]
+    );
+
+    scope.request_shutdown();
+    finish_run(run_task).await.expect("daemon shutdown");
+}
+
+
+#[tokio::test]
+async fn turn_metrics_idless_page_read_offloads_followup_health_and_cancel() {
+    let config = api_test_config();
+    let scope = Scope::new_root(document(&config));
+    let session_id = "metrics-notification-session";
+    let session_scope = scope.fork();
+    let meta = session_meta(session_id);
+    let controller = Arc::new(ApiTestController::new(scope.id(), Vec::new()));
+    controller.add_live(
+        meta.clone(),
+        api_live_status(&meta, session_scope.id(), false, false, Some(0)),
+        None,
+    );
+    controller.set_turn_metrics_records(session_id, Some(Vec::new()));
+    let gate = TestDispatchGate::new();
+    controller.gate_turn_metrics_page_read(Arc::clone(&gate));
+    scope
+        .register_service::<dyn SessionController>(controller.clone())
+        .expect("register session controller");
+    let extension = Arc::new(FrontendDaemonExtension::new());
+    extension.init(&scope).await.expect("init daemon");
+    let addr = tcp_endpoint(extension.as_ref());
+    let run_task = spawn_run(&extension, &scope);
+    let mut client = tcp_client(addr).await;
+
+    client
+        .write_frame(&json!({
+            "jsonrpc": "2.0",
+            "method": "turn.metrics.list",
+            "params": { "session_id": session_id }
+        }))
+        .await;
+    let entered = tokio::time::timeout(Duration::from_secs(5), gate.entered.acquire())
+        .await
+        .expect("metrics notification page read timed out")
+        .expect("test page gate entered semaphore open");
+    entered.forget();
+
+    let health_id = client.send_request("health", json!({})).await;
+    let cancel_id = client
+        .send_request("turn.cancel", json!({ "session_id": session_id }))
+        .await;
+    let (responses, notifications) = client
+        .read_until_responses(&[health_id, cancel_id])
+        .await;
+    assert!(notifications.is_empty());
+    let health = responses
+        .iter()
+        .find(|response| response["id"].as_u64() == Some(health_id))
+        .expect("health response before metrics read is released");
+    assert_eq!(health["result"]["status"], "ok");
+    let cancelled = responses
+        .iter()
+        .find(|response| response["id"].as_u64() == Some(cancel_id))
+        .expect("cancel response before metrics read is released");
+    assert_eq!(cancelled["result"], true);
+    assert_eq!(gate.proceed.available_permits(), 0);
+    assert_eq!(controller.calls().turn_metrics_page_calls.len(), 1);
+
+    gate.proceed.add_permits(1);
+    scope.request_shutdown();
+    finish_run(run_task).await.expect("daemon shutdown");
+}
+#[tokio::test]
+async fn turn_metrics_list_fails_privately_for_unsupported_and_oversized_pages() {
+    let config = api_test_config();
+    let scope = Scope::new_root(document(&config));
+    let unsupported_id = "unsupported-metrics-session";
+    let oversized_id = "oversized-metrics-session";
+    let unsupported_scope = scope.fork();
+    let oversized_scope = scope.fork();
+    let unsupported_meta = session_meta(unsupported_id);
+    let oversized_meta = session_meta(oversized_id);
+    let controller = Arc::new(ApiTestController::new(scope.id(), Vec::new()));
+    controller.add_live(
+        unsupported_meta.clone(),
+        api_live_status(&unsupported_meta, unsupported_scope.id(), false, false, Some(0)),
+        None,
+    );
+    controller.add_live(
+        oversized_meta.clone(),
+        api_live_status(&oversized_meta, oversized_scope.id(), false, false, Some(0)),
+        None,
+    );
+    let private_record_id = "sensitive-record-marker-".repeat(8_000);
+    controller.set_turn_metrics_records(
+        oversized_id,
+        Some(vec![api_turn_metrics_record(
+            &private_record_id,
+            None,
+            "agent-oversized",
+            "turn-oversized",
+            true,
+        )]),
+    );
+    scope
+        .register_service::<dyn SessionController>(controller.clone())
+        .expect("register session controller");
+    let extension = Arc::new(FrontendDaemonExtension::new());
+    extension.init(&scope).await.expect("init daemon");
+    let addr = tcp_endpoint(extension.as_ref());
+    let run_task = spawn_run(&extension, &scope);
+    let mut client = tcp_client(addr).await;
+
+    let unsupported_request = client
+        .send_request(
+            "turn.metrics.list",
+            json!({ "session_id": unsupported_id }),
+        )
+        .await;
+    let (unsupported, notifications) = client.read_until_response(unsupported_request).await;
+    assert!(notifications.is_empty());
+    assert_eq!(
+        unsupported["error"]["message"],
+        "local daemon operation failed"
+    );
+    assert!(!unsupported.to_string().contains(unsupported_id));
+
+    let oversized_request = client
+        .send_request(
+            "turn.metrics.list",
+            json!({ "session_id": oversized_id }),
+        )
+        .await;
+    let (oversized, notifications) = client.read_until_response(oversized_request).await;
+    assert!(notifications.is_empty());
+    assert_eq!(oversized["error"], unsupported["error"]);
+    assert!(!oversized.to_string().contains(oversized_id));
+    assert!(!oversized.to_string().contains("sensitive-record-marker"));
+    assert_eq!(controller.calls().turn_metrics_page_calls.len(), 2);
+
+    scope.request_shutdown();
+    finish_run(run_task).await.expect("daemon shutdown");
+}
+
+#[tokio::test]
+async fn turn_metrics_list_discards_a_page_when_the_live_scope_is_replaced() {
+    let config = api_test_config();
+    let scope = Scope::new_root(document(&config));
+    let session_id = "metrics-scope-session";
+    let session_scope = scope.fork();
+    let meta = session_meta(session_id);
+    let controller = Arc::new(ApiTestController::new(scope.id(), Vec::new()));
+    controller.add_live(
+        meta.clone(),
+        api_live_status(&meta, session_scope.id(), false, false, Some(0)),
+        None,
+    );
+    controller.set_turn_metrics_records(
+        session_id,
+        Some(vec![api_turn_metrics_record(
+            "stale-record",
+            None,
+            "agent-root",
+            "turn-stale",
+            true,
+        )]),
+    );
+    let gate = TestDispatchGate::new();
+    controller.gate_turn_metrics_page_read(Arc::clone(&gate));
+    scope
+        .register_service::<dyn SessionController>(controller.clone())
+        .expect("register session controller");
+    let extension = Arc::new(FrontendDaemonExtension::new());
+    extension.init(&scope).await.expect("init daemon");
+    let addr = tcp_endpoint(extension.as_ref());
+    let run_task = spawn_run(&extension, &scope);
+    let mut client = tcp_client(addr).await;
+
+    let id = client
+        .send_request(
+            "turn.metrics.list",
+            json!({ "session_id": session_id, "limit": 1 }),
+        )
+        .await;
+    let entered = tokio::time::timeout(Duration::from_secs(5), gate.entered.acquire())
+        .await
+        .expect("metrics page read timed out")
+        .expect("test page gate entered semaphore open");
+    entered.forget();
+    controller.set_live_scope(session_id, scope.fork().id());
+    gate.proceed.add_permits(1);
+
+    let (response, notifications) = client.read_until_response(id).await;
+    assert!(notifications.is_empty());
+    assert_eq!(
+        response["error"]["message"],
+        "local daemon operation failed"
+    );
+    assert!(response.get("result").is_none());
+    assert!(!response.to_string().contains("stale-record"));
+    assert!(!response.to_string().contains(session_id));
+    assert_eq!(
+        controller.calls().live_status_calls,
+        vec![
+            (session_id.to_string(), false),
+            (session_id.to_string(), false)
+        ]
+    );
+    assert_eq!(controller.calls().turn_metrics_page_calls.len(), 1);
+    assert!(controller.calls().attach_calls.is_empty());
+
+    scope.request_shutdown();
+    finish_run(run_task).await.expect("daemon shutdown");
+}
+
+#[tokio::test]
+async fn turn_metrics_list_accepts_official_stdio_provenance() {
+    let config = api_test_config();
+    let scope = Scope::new_root(document(&config));
+    let session_id = "stdio-metrics-session";
+    let session_scope = scope.fork();
+    let meta = session_meta(session_id);
+    let controller = Arc::new(ApiTestController::new(scope.id(), Vec::new()));
+    controller.add_live(
+        meta.clone(),
+        api_live_status(&meta, session_scope.id(), false, false, Some(0)),
+        None,
+    );
+    controller.set_turn_metrics_records(session_id, Some(Vec::new()));
+    scope
+        .register_service::<dyn SessionController>(controller.clone())
+        .expect("register session controller");
+    let extension = Arc::new(FrontendDaemonExtension::new());
+    extension.init(&scope).await.expect("init daemon");
+    let (mut client, serve_task) = official_stdio_client(&extension, &scope).await;
+
+    let id = client
+        .send_request("turn.metrics.list", json!({ "session_id": session_id }))
+        .await;
+    let (response, notifications) = client.read_until_response(id).await;
+    assert!(notifications.is_empty());
+    assert_eq!(response["result"]["records"], json!([]));
+    assert_eq!(
+        controller.calls().turn_metrics_page_calls[0].2,
+        rcode_protocol::TURN_METRICS_PAGE_DEFAULT_LIMIT
+    );
+
+    scope.request_shutdown();
+    finish_run(serve_task).await.expect("stdio daemon shutdown");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn turn_metrics_list_accepts_official_unix_socket_provenance() {
+    let directory = tempfile::tempdir().expect("unique tempdir");
+    let path = directory.path().join("rcode-daemon.sock");
+    let config = DaemonConfig {
+        transport: DaemonTransport::UnixSocket { path: path.clone() },
+        ..api_test_config()
+    };
+    let scope = Scope::new_root(document(&config));
+    let session_id = "unix-metrics-session";
+    let session_scope = scope.fork();
+    let meta = session_meta(session_id);
+    let controller = Arc::new(ApiTestController::new(scope.id(), Vec::new()));
+    controller.add_live(
+        meta.clone(),
+        api_live_status(&meta, session_scope.id(), false, false, Some(0)),
+        None,
+    );
+    controller.set_turn_metrics_records(session_id, Some(Vec::new()));
+    scope
+        .register_service::<dyn SessionController>(controller.clone())
+        .expect("register session controller");
+    let extension = Arc::new(FrontendDaemonExtension::new());
+    extension.init(&scope).await.expect("init daemon");
+    let run_task = spawn_run(&extension, &scope);
+    let stream = tokio::time::timeout(Duration::from_secs(5), UnixStream::connect(&path))
+        .await
+        .expect("unix connect timed out")
+        .expect("connect unix daemon");
+    let (reader, writer) = tokio::io::split(stream);
+    let mut client = JsonClient::new(reader, writer);
+
+    let id = client
+        .send_request("turn.metrics.list", json!({ "session_id": session_id }))
+        .await;
+    let (response, notifications) = client.read_until_response(id).await;
+    assert!(notifications.is_empty());
+    assert_eq!(response["result"]["records"], json!([]));
+    assert_eq!(
+        controller.calls().turn_metrics_page_calls[0].2,
+        rcode_protocol::TURN_METRICS_PAGE_DEFAULT_LIMIT
+    );
+
+    scope.request_shutdown();
+    finish_run(run_task).await.expect("unix daemon shutdown");
+}
+
+#[tokio::test]
+async fn turn_metrics_submit_preserves_root_and_child_event_views() {
+    let config = api_test_config();
+    let scope = Scope::new_root(document(&config));
+    let mut submitted = scope
+        .event_bus()
+        .subscribe(&topics::SESSION_TURN_SUBMITTED, ScopeFilter::All)
+        .expect("subscribe turn submissions");
+    let runtime_scope = scope.clone();
+    let runtime = tokio::spawn(async move {
+        let submission = submitted
+            .recv()
+            .await
+            .expect("turn submission stream closed");
+        let session_id = submission.payload.session_id.clone();
+        let turn_id = submission.payload.turn_id.clone();
+        let event_scope = runtime_scope.fork();
+        let child = SubagentCompletedEvent {
+            session_id: session_id.clone(),
+            parent_agent_id: AgentId::new("agent-root"),
+            child_agent_id: AgentId::new("agent-child"),
+            status: TurnCompletionStatus::Completed,
+            output: "child result".to_string(),
+            total_usage: TokenUsage::default(),
+            turn_metrics: Some(TurnMetricsView::from(api_turn_metrics_record(
+                "child-live-record",
+                Some("root-live-record"),
+                "agent-child",
+                "turn-child-live",
+                false,
+            ))),
+        };
+        event_scope
+            .event_bus()
+            .publish(
+                &topics::AGENT_SUBAGENT_COMPLETED,
+                &event_scope,
+                "turn_metrics_test",
+                None,
+                child,
+            )
+            .await
+            .expect("publish child completion");
+        let root = TurnCompletedEvent {
+            session_id,
+            agent_id: AgentId::new("agent-root"),
+            turn_id,
+            status: TurnCompletionStatus::Completed,
+            final_content: Some("root result".to_string()),
+            error: None,
+            total_usage: TokenUsage::default(),
+            turn_metrics: Some(TurnMetricsView::from(api_turn_metrics_record(
+                "root-live-record",
+                None,
+                "agent-root",
+                "turn-root-live",
+                true,
+            ))),
+        };
+        event_scope
+            .event_bus()
+            .publish(
+                &topics::SESSION_TURN_COMPLETED,
+                &event_scope,
+                "turn_metrics_test",
+                None,
+                root,
+            )
+            .await
+            .expect("publish root completion");
+    });
+
+    let extension = Arc::new(FrontendDaemonExtension::new());
+    extension.init(&scope).await.expect("init daemon");
+    let addr = tcp_endpoint(extension.as_ref());
+    let run_task = spawn_run(&extension, &scope);
+    let mut client = tcp_client(addr).await;
+    let (response, notifications) = client
+        .submit_turn("metrics-submit-session", "measure this turn")
+        .await;
+    runtime.await.expect("metrics test runtime");
+    assert_eq!(response["result"]["turn_metrics"]["record_id"], "root-live-record");
+    assert_eq!(response["result"]["turn_metrics"]["total_tokens"], 19);
+    assert!(response["result"]["total_usage"].is_object());
+    let child = notifications
+        .iter()
+        .find(|notification| {
+            notification["method"] == "subagent.event"
+                && notification["params"]["payload"]["child_agent_id"] == "agent-child"
+        })
+        .expect("child completion notification");
+    assert_eq!(
+        child["params"]["payload"]["turn_metrics"]["record_id"],
+        "child-live-record"
+    );
+    assert!(
+        child["params"]["payload"]["turn_metrics"]
+            .get("total_tokens")
+            .is_none()
+    );
+    assert!(child["params"]["payload"]["total_usage"].is_object());
+
+    scope.request_shutdown();
+    finish_run(run_task).await.expect("daemon shutdown");
+}
 #[tokio::test]
 async fn stored_session_discovery_and_attach_are_passive_and_narrow() {
     let config = api_test_config();
@@ -3397,6 +4221,7 @@ async fn unknown_injected_transport_denies_local_methods_and_idless_attach() {
         ("session.stored.list", json!({})),
         ("session.attach", json!({ "session_id": "private-session-id" })),
         ("status.top.get", json!({ "session_id": "private-session-id" })),
+        ("turn.metrics.list", json!({ "session_id": "private-session-id" })),
         ("status.bottom.get", json!({ "session_id": "private-session-id" })),
         ("status.top.watch", json!({ "session_id": "private-session-id" })),
         ("status.bottom.watch", json!({ "session_id": "private-session-id" })),
@@ -3412,6 +4237,20 @@ async fn unknown_injected_transport_denies_local_methods_and_idless_attach() {
         assert!(!diagnostic.contains("stored-secret"));
         assert!(notifications.is_empty());
     }
+    let malformed_metrics = client
+        .send_request(
+            "turn.metrics.list",
+            json!(["private-session-id", "cursor", 1]),
+        )
+        .await;
+    let (malformed_error, notifications) = client.read_until_response(malformed_metrics).await;
+    assert!(notifications.is_empty());
+    assert_eq!(malformed_error["error"]["code"], -32000);
+    assert_eq!(
+        malformed_error["error"]["message"],
+        "official local transport required",
+        "the provenance gate precedes metrics parameter validation"
+    );
     let first = client
         .send_request(
             "status.top.get",
@@ -3435,6 +4274,13 @@ async fn unknown_injected_transport_denies_local_methods_and_idless_attach() {
             "params": { "session_id": "idless-private-id" }
         }))
         .await;
+    client
+        .write_frame(&json!({
+            "jsonrpc": "2.0",
+            "method": "turn.metrics.list",
+            "params": { "session_id": "idless-private-id" }
+        }))
+        .await;
     let health_id = client.send_request("health", json!({})).await;
     let (health, notifications) = client.read_until_response(health_id).await;
     assert_eq!(health["result"]["status"].as_str(), Some("ok"));
@@ -3449,6 +4295,7 @@ async fn unknown_injected_transport_denies_local_methods_and_idless_attach() {
     assert!(calls.live_status_calls.is_empty());
     assert_eq!(calls.active_list_calls, 0);
     assert!(calls.summary_calls.is_empty());
+    assert!(calls.turn_metrics_page_calls.is_empty());
 
     scope.request_shutdown();
     finish_run(run_task).await.expect("injected connection shutdown");
@@ -4167,6 +5014,7 @@ async fn status_updates_are_scoped_and_not_replayed() {
                 final_content: None,
                 error: None,
                 total_usage: TokenUsage::default(),
+                turn_metrics: None,
             },
         )
         .await
@@ -4310,6 +5158,7 @@ async fn status_refreshes_follow_metadata_turn_and_config_events() {
                 final_content: None,
                 error: None,
                 total_usage: TokenUsage::default(),
+                turn_metrics: None,
             },
         )
         .await
@@ -5337,6 +6186,7 @@ fn spawn_gated_runtime(
                 final_content: Some("gated completion".to_string()),
                 error: None,
                 total_usage: TokenUsage::default(),
+                turn_metrics: None,
             };
             if event_scope
                 .event_bus()

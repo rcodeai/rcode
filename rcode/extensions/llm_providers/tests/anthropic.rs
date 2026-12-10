@@ -14,9 +14,9 @@ use rcode_llm_providers::{
 };
 use rcode_protocol::{
     native_continuation_prefix_bytes, DialogMessage, FinishReason, LlmProvider, LlmRequest,
-    LlmStreamEvent, NativeContinuationDialect, ParamType, ParameterSpec, ProviderContinuation,
-    ProviderRegistry, Role, ThinkingLevel, ToolCallRequest, ToolCallResult, ToolDefinition,
-    PROVIDER_CONTINUATION_KEY, THINKING_DISPLAY_KEY, TOOL_RESULT_IS_ERROR_KEY,
+    LlmStreamEvent, NativeContinuationDialect, ParamType, ParameterSpec, PromptCacheContext,
+    ProviderContinuation, ProviderRegistry, Role, ThinkingLevel, ToolCallRequest, ToolCallResult,
+    ToolDefinition, PROVIDER_CONTINUATION_KEY, THINKING_DISPLAY_KEY, TOOL_RESULT_IS_ERROR_KEY,
 };
 use secrecy::SecretString;
 use serde_json::{json, Map, Value};
@@ -2398,4 +2398,210 @@ async fn debug_redacts_secrets_and_header_values() {
     assert!(!debug.contains("header-value-secret"));
     assert!(!debug.contains("query-secret"));
     assert!(debug.contains("anthropic-version"));
+}
+#[tokio::test]
+async fn prompt_cache_unknown_origin_keeps_reported_usage_observation_only() {
+    let server = MockServer::start(vec![
+        Reply::json(json!({
+            "id": "msg-cache-observation",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-opus-5-5",
+            "content": [{"type": "text", "text": "complete"}],
+            "stop_reason": "end_turn",
+            "stop_sequence": null,
+            "usage": {
+                "input_tokens": 9,
+                "output_tokens": 6,
+                "cache_read_input_tokens": 2,
+                "cache_creation_input_tokens": 3,
+            },
+        })),
+        Reply::sse(vec![
+            frame(
+                "message_start",
+                json!({
+                    "type": "message_start",
+                    "message": {
+                        "id": "msg-cache-stream",
+                        "type": "message",
+                        "role": "assistant",
+                        "model": "claude-opus-5-5",
+                        "content": [],
+                        "stop_reason": null,
+                        "usage": {
+                            "input_tokens": 9,
+                            "output_tokens": 1,
+                            "cache_read_input_tokens": 2,
+                            "cache_creation_input_tokens": 3,
+                        },
+                    },
+                }),
+            ),
+            block_start(0, json!({"type": "text", "text": ""})),
+            block_delta(0, json!({"type": "text_delta", "text": "streamed"})),
+            block_stop(0),
+            frame(
+                "message_delta",
+                json!({
+                    "type": "message_delta",
+                    "delta": {"stop_reason": "end_turn", "stop_sequence": null},
+                    "usage": {
+                        "output_tokens": 6,
+                        "cache_read_input_tokens": 2,
+                        "cache_creation_input_tokens": 3,
+                    },
+                }),
+            ),
+            frame("message_stop", json!({"type": "message_stop"})),
+        ]),
+    ])
+    .await;
+    let env = env();
+    let extension = LlmProvidersExtension::with_env(env).expect("build extension");
+    let mut document = ConfigDocument::new();
+    document.insert(
+        rcode_llm_providers::CONFIG_NAMESPACE.to_string(),
+        json!({
+            "providers": {
+                "configured": {
+                    "kind": "anthropic",
+                    "base_url": format!("{}/v1", server.base_url()),
+                    "api_key_env": "MOCK_ANTHROPIC_KEY",
+                    "prompt_cache": {
+                        "scope": "anthropic-account",
+                        "explicit_writes": true,
+                    },
+                }
+            }
+        }),
+    );
+    let scope = Scope::new_root(document);
+    extension.init(&scope).await.expect("initialize extension");
+    let provider = scope
+        .service::<ProviderRegistry>()
+        .expect("provider registry service")
+        .get("configured")
+        .expect("configured Anthropic provider");
+    let mut request = request(0);
+    request.provider = "configured".to_string();
+    request.model = "claude-opus-5-5".to_string();
+    let cache = PromptCacheContext::new(Vec::new(), [3; 32]);
+
+    let complete = provider
+        .complete_with_cache(&scope, &request, &cache)
+        .await
+        .expect("complete cache-observation request");
+    assert!(complete.candidate.is_none());
+    assert_eq!(complete.response.usage.measured.input_tokens, Some(14));
+    assert_eq!(
+        complete.response.usage.measured.cache_read_input_tokens,
+        Some(2)
+    );
+    assert_eq!(
+        complete.response.usage.measured.cache_write_input_tokens,
+        Some(3)
+    );
+
+    let streamed = provider
+        .stream_with_cache(&scope, &request, &cache)
+        .await
+        .expect("start cache-observation stream");
+    assert!(streamed.candidate.is_none());
+    let mut stream = streamed.stream;
+    let mut completed = None;
+    while let Some(event) = stream.next().await {
+        if let LlmStreamEvent::Completed(response) = event.expect("valid Anthropic stream event") {
+            completed = Some(response);
+        }
+    }
+    let streamed = completed.expect("completed Anthropic response");
+    assert_eq!(streamed.usage.measured.input_tokens, Some(14));
+    assert_eq!(streamed.usage.measured.cache_read_input_tokens, Some(2));
+    assert_eq!(streamed.usage.measured.cache_write_input_tokens, Some(3));
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2);
+    assert!(requests.iter().all(|request| {
+        request.json().get("cache_control").is_none()
+    }));
+    extension.shutdown(&scope).await.expect("shutdown extension");
+}
+
+#[tokio::test]
+async fn prompt_cache_anthropic_redirect_keeps_normal_response_and_usage() {
+    let redirected_server = MockServer::start(vec![Reply::json(json!({
+        "id": "msg-cache-redirect",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude-opus-5-5",
+        "content": [{"type": "text", "text": "redirected response"}],
+        "stop_reason": "end_turn",
+        "stop_sequence": null,
+        "usage": {
+            "input_tokens": 9,
+            "output_tokens": 6,
+            "cache_read_input_tokens": 2,
+            "cache_creation_input_tokens": 3,
+        },
+    }))])
+    .await;
+    let redirect_target = format!("{}/v1/messages", redirected_server.base_url());
+    let server = MockServer::start(vec![Reply::json_with_headers(
+        307,
+        json!({}),
+        vec![("location".to_string(), redirect_target)],
+    )])
+    .await;
+    let env = env();
+    let extension = LlmProvidersExtension::with_env(env).expect("build extension");
+    let mut document = ConfigDocument::new();
+    document.insert(
+        rcode_llm_providers::CONFIG_NAMESPACE.to_string(),
+        json!({
+            "providers": {
+                "configured": {
+                    "kind": "anthropic",
+                    "base_url": format!("{}/v1", server.base_url()),
+                    "api_key_env": "MOCK_ANTHROPIC_KEY",
+                    "prompt_cache": {
+                        "scope": "anthropic-account",
+                        "explicit_writes": true,
+                    },
+                }
+            }
+        }),
+    );
+    let scope = Scope::new_root(document);
+    extension.init(&scope).await.expect("initialize extension");
+    let provider = scope
+        .service::<ProviderRegistry>()
+        .expect("provider registry service")
+        .get("configured")
+        .expect("configured Anthropic provider");
+    let mut request = request(0);
+    request.provider = "configured".to_string();
+    request.model = "claude-opus-5-5".to_string();
+    let cache = PromptCacheContext::new(Vec::new(), [5; 32]);
+
+    let result = provider
+        .complete_with_cache(&scope, &request, &cache)
+        .await
+        .expect("complete redirected Anthropic request");
+    assert!(result.candidate.is_none());
+    assert_eq!(result.response.message.content, "redirected response");
+    assert_eq!(result.response.usage.measured.input_tokens, Some(14));
+    assert_eq!(result.response.usage.measured.cache_read_input_tokens, Some(2));
+    assert_eq!(result.response.usage.measured.cache_write_input_tokens, Some(3));
+
+    let original_requests = server.requests();
+    let redirected_requests = redirected_server.requests();
+    assert_eq!(original_requests.len(), 1);
+    assert_eq!(redirected_requests.len(), 1);
+    assert_eq!(
+        original_requests[0].json(),
+        redirected_requests[0].json()
+    );
+    assert!(original_requests[0].json().get("cache_control").is_none());
+    extension.shutdown(&scope).await.expect("shutdown extension");
 }

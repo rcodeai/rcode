@@ -29,6 +29,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::{self, Write};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc::{self, error::TrySendError};
@@ -42,6 +43,7 @@ const SESSION_CONTROL_CAPACITY: usize = 16;
 const CREATE_WINDOW_CAPACITY: usize = 16;
 const STATUS_WATCH_CAPACITY: usize = 64;
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_TURN_METRICS_PAGE_BYTES: usize = 128 * 1024;
 
 struct SessionSubscriptionFence;
 
@@ -318,6 +320,7 @@ fn requires_async_local_status(method: &str) -> bool {
             | "session.attach"
             | "status.top.get"
             | "status.bottom.get"
+            | "turn.metrics.list"
     )
 }
 
@@ -1880,6 +1883,7 @@ async fn dispatch(
                 .map(Dispatch::Value)
                 .map_err(|_| RpcError::local_operation_failed())
         }
+        "turn.metrics.list" => turn_metrics_list(scope, params).await.map(Dispatch::Value),
         "status.top.get" | "status.bottom.get" => {
             let SessionLocalParams { session_id } = parse_local_params(params)?;
             let bar = if method == "status.top.get" {
@@ -2314,11 +2318,95 @@ fn session_controller(scope: &Scope) -> Result<Arc<dyn SessionController>, RpcEr
         .ok_or_else(|| RpcError::service_missing("SessionController"))
 }
 
+async fn turn_metrics_list(scope: &Scope, params: Value) -> Result<Value, RpcError> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct TurnMetricsListParams {
+        session_id: SessionId,
+        #[serde(default)]
+        after_record_id: Option<String>,
+        #[serde(default)]
+        limit: Option<usize>,
+    }
+
+    let Some(object) = params.as_object() else {
+        return Err(RpcError::fixed_invalid_params());
+    };
+    for field in ["session_id", "after_record_id", "limit"] {
+        if object.get(field).map(Value::is_null).unwrap_or(false) {
+            return Err(RpcError::fixed_invalid_params());
+        }
+    }
+    let params: TurnMetricsListParams = parse_local_params(params)?;
+    let limit = params
+        .limit
+        .unwrap_or(rcode_protocol::TURN_METRICS_PAGE_DEFAULT_LIMIT);
+    if !(1..=rcode_protocol::TURN_METRICS_PAGE_MAX_LIMIT).contains(&limit) {
+        return Err(RpcError::fixed_invalid_params());
+    }
+
+    let controller = scope
+        .service::<dyn SessionController>()
+        .ok_or_else(RpcError::local_operation_failed)?;
+    let initial_status = controller
+        .read_live_session_status(&params.session_id, false)
+        .await
+        .map_err(|_| RpcError::local_operation_failed())?
+        .ok_or_else(RpcError::local_operation_failed)?;
+    let initial_scope_id = initial_status.scope_id;
+
+    let page_result = controller
+        .load_turn_metrics_page(
+            &params.session_id,
+            params.after_record_id.as_deref(),
+            limit,
+        )
+        .await;
+    let current_status = controller
+        .read_live_session_status(&params.session_id, false)
+        .await
+        .map_err(|_| RpcError::local_operation_failed())?;
+    if !matches!(current_status, Some(status) if status.scope_id == initial_scope_id) {
+        return Err(RpcError::local_operation_failed());
+    }
+    let page = page_result
+        .map_err(|_| RpcError::local_operation_failed())?
+        .ok_or_else(RpcError::local_operation_failed)?;
+
+    let mut size = PageSizeCounter(0);
+    serde_json::to_writer(&mut size, &page).map_err(|_| RpcError::local_operation_failed())?;
+    serde_json::to_value(page).map_err(|_| RpcError::local_operation_failed())
+}
+
+struct PageSizeCounter(usize);
+
+impl Write for PageSizeCounter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let Some(size) = self
+            .0
+            .checked_add(bytes.len())
+            .filter(|size| *size <= MAX_TURN_METRICS_PAGE_BYTES)
+        else {
+            return Err(io::Error::new(
+                io::ErrorKind::Other,
+                "serialized turn metrics page exceeds limit",
+            ));
+        };
+        self.0 = size;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 fn requires_local_status_origin(method: &str) -> bool {
     matches!(
         method,
         "session.stored.list"
             | "session.attach"
+            | "turn.metrics.list"
             | "status.top.get"
             | "status.top.watch"
             | "status.top.unwatch"

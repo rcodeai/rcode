@@ -8,9 +8,11 @@
 use async_trait::async_trait;
 use rcode_core::{CoreError, CoreResult};
 use rcode_protocol::child_history_prefix;
+use rcode_protocol::prompt_cache::SessionPromptCacheState;
 use rcode_protocol::{
-    AgentId, ChildConversation, DialogMessage, SessionId, SessionLease, SessionMeta, SessionStore,
-    TurnMetricsRecord, TurnMetricsSummary, TurnMetricsTotals,
+    AgentId, ChildConversation, DialogMessage, SessionId, SessionLease, SessionMeta,
+    SessionPromptCache, SessionStore, TurnMetricsPage, TurnMetricsRecord, TurnMetricsSummary,
+    TurnMetricsTotals, TurnMetricsView, TURN_METRICS_PAGE_MAX_LIMIT,
 };
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -36,6 +38,7 @@ struct SessionSlot {
     messages: Mutex<HashMap<AgentId, Vec<DialogMessage>>>,
     turn_metrics: Mutex<Vec<TurnMetricsRecord>>,
     child_conversations: Mutex<HashMap<AgentId, ChildConversation>>,
+    prompt_cache: Mutex<SessionPromptCacheState>,
     lock: Arc<Semaphore>,
 }
 
@@ -129,6 +132,7 @@ impl InMemorySessionStore {
                     messages: Mutex::new(messages),
                     turn_metrics: Mutex::new(snapshot.turn_metrics),
                     child_conversations: Mutex::new(child_conversations),
+                    prompt_cache: Mutex::new(SessionPromptCacheState::default()),
                     lock: Arc::new(Semaphore::new(1)),
                 }),
             );
@@ -155,6 +159,7 @@ impl SessionStore for InMemorySessionStore {
             messages: Mutex::new(HashMap::new()),
             turn_metrics: Mutex::new(Vec::new()),
             child_conversations: Mutex::new(HashMap::new()),
+            prompt_cache: Mutex::new(SessionPromptCacheState::default()),
             lock: Arc::new(Semaphore::new(1)),
         });
         {
@@ -256,6 +261,7 @@ impl SessionStore for InMemorySessionStore {
         lock_or_recover(&slot.messages).clear();
         lock_or_recover(&slot.turn_metrics).clear();
         lock_or_recover(&slot.child_conversations).clear();
+        *lock_or_recover(&slot.prompt_cache) = SessionPromptCacheState::default();
         Ok(())
     }
 
@@ -350,6 +356,28 @@ impl SessionLease for InMemorySessionLease {
         })
     }
 
+    async fn load_prompt_cache(
+        &self,
+        agent_id: &AgentId,
+    ) -> CoreResult<Vec<SessionPromptCache>> {
+        self.with_active(|| {
+            Ok(lock_or_recover(&self.slot.prompt_cache).records(agent_id))
+        })
+    }
+
+    async fn store_prompt_cache(
+        &self,
+        agent_id: &AgentId,
+        records: &[SessionPromptCache],
+    ) -> CoreResult<bool> {
+        self.with_active(|| {
+            match lock_or_recover(&self.slot.prompt_cache).merge(agent_id, records) {
+                Ok(_) => Ok(true),
+                Err(_) => Err(external("prompt cache merge rejected".to_string())),
+            }
+        })
+    }
+
     async fn fork_messages(
         &self,
         source_agent: &AgentId,
@@ -414,6 +442,45 @@ impl SessionLease for InMemorySessionLease {
         })
     }
 
+
+    /// Loads an append-ordered page of the session's terminal execution journal.
+    async fn load_turn_metrics_page(
+        &self,
+        after_record_id: Option<&str>,
+        limit: usize,
+    ) -> CoreResult<Option<TurnMetricsPage>> {
+        self.with_active(|| {
+            if !(1..=TURN_METRICS_PAGE_MAX_LIMIT).contains(&limit) {
+                return Err(external("invalid turn metrics page limit".to_string()));
+            }
+
+            let records = lock_or_recover(&self.slot.turn_metrics);
+            let start = match after_record_id {
+                Some(cursor) => records
+                    .iter()
+                    .position(|record| record.record_id.as_str() == cursor)
+                    .map(|index| index + 1)
+                    .ok_or_else(|| external("turn metrics cursor not found".to_string()))?,
+                None => 0,
+            };
+            let end = start.saturating_add(limit).min(records.len());
+            let next_cursor = if end < records.len() {
+                Some(records[end - 1].record_id.clone())
+            } else {
+                None
+            };
+            let page_records = records[start..end]
+                .iter()
+                .cloned()
+                .map(TurnMetricsView::from)
+                .collect();
+
+            Ok(Some(TurnMetricsPage {
+                records: page_records,
+                next_cursor,
+            }))
+        })
+    }
 
     async fn register_child_conversation(
         &self,
@@ -575,6 +642,20 @@ mod tests {
             .append_message(&agent_id, DialogMessage::user("hello", 1))
             .await
             .expect("append history");
+
+        let cache_record = SessionPromptCache {
+            version: 1,
+            binding: rcode_protocol::PromptCacheBinding {
+                version: 1,
+                digest: format!("{:064x}", 1),
+            },
+            strategy: rcode_protocol::PromptCacheStrategy::Implicit,
+            usage: None,
+        };
+        assert!(lease
+            .store_prompt_cache(&agent_id, std::slice::from_ref(&cache_record))
+            .await
+            .expect("store prompt cache"));
         lease.release().await.expect("release lease");
 
         store
@@ -608,6 +689,14 @@ mod tests {
                 .expect("re-created session has an empty history")
                 .is_empty(),
             "delete must not leave prior agent history behind"
+        );
+        assert!(
+            lease
+                .load_prompt_cache(&agent_id)
+                .await
+                .expect("re-created session has an empty prompt cache")
+                .is_empty(),
+            "delete must not leave prior agent cache behind"
         );
         lease.release().await.expect("release lease");
     }
@@ -707,6 +796,106 @@ mod tests {
         lease.release().await.expect("release lease");
     }
 
+    #[tokio::test]
+    async fn turn_metrics_page_preserves_append_order_and_exact_cursor() {
+        let store = InMemorySessionStore::new();
+        let meta = session_meta("s1");
+        let session_id = meta.session_id.clone();
+        store.create_session(meta).await.expect("create session");
+        let lease = store
+            .lease_session(&session_id)
+            .await
+            .expect("lease session");
+
+        let empty = lease
+            .load_turn_metrics_page(None, 1)
+            .await
+            .expect("read empty journal")
+            .expect("page reads are supported");
+        assert!(empty.records.is_empty());
+        assert!(empty.next_cursor.is_none());
+
+        let mut child = turn_metrics_record(AgentId::new("s1.agent-child"));
+        child.record_id = "child-record".to_string();
+        child.parent_record_id = Some("root-record".to_string());
+        let mut root = turn_metrics_record(AgentId::new("s1.agent-0"));
+        root.record_id = "root-record".to_string();
+        assert!(lease
+            .record_turn_metrics(&child)
+            .await
+            .expect("append child record"));
+        assert!(lease
+            .record_turn_metrics(&root)
+            .await
+            .expect("append root record"));
+
+        let first = lease
+            .load_turn_metrics_page(None, 1)
+            .await
+            .expect("read first page")
+            .expect("page reads are supported");
+        assert_eq!(first.records.len(), 1);
+        assert_eq!(first.records[0].record.record_id, "child-record");
+        assert_eq!(
+            first.records[0].record.agent_id,
+            AgentId::new("s1.agent-child")
+        );
+        assert_eq!(first.next_cursor.as_deref(), Some("child-record"));
+
+        let mut later_child = turn_metrics_record(AgentId::new("s1.agent-child-2"));
+        later_child.record_id = "later-child-record".to_string();
+        later_child.parent_record_id = Some("root-record".to_string());
+        assert!(lease
+            .record_turn_metrics(&later_child)
+            .await
+            .expect("append later child record"));
+
+        let second = lease
+            .load_turn_metrics_page(first.next_cursor.as_deref(), 1)
+            .await
+            .expect("continue page")
+            .expect("page reads are supported");
+        assert_eq!(second.records.len(), 1);
+        assert_eq!(second.records[0].record.record_id, "root-record");
+        assert_eq!(
+            second.records[0].record.agent_id,
+            AgentId::new("s1.agent-0")
+        );
+        assert_eq!(second.next_cursor.as_deref(), Some("root-record"));
+
+        let third = lease
+            .load_turn_metrics_page(second.next_cursor.as_deref(), 1)
+            .await
+            .expect("read appended record")
+            .expect("page reads are supported");
+        assert_eq!(third.records.len(), 1);
+        assert_eq!(
+            third.records[0].record.record_id,
+            "later-child-record"
+        );
+        assert!(third.next_cursor.is_none());
+
+        for invalid_limit in [0, rcode_protocol::TURN_METRICS_PAGE_MAX_LIMIT + 1] {
+            let error = lease
+                .load_turn_metrics_page(None, invalid_limit)
+                .await
+                .expect_err("invalid page limit must fail");
+            assert_eq!(external_identity(&error), EXTENSION_IDENTITY);
+        }
+        let error = lease
+            .load_turn_metrics_page(Some("unknown-record"), 1)
+            .await
+            .expect_err("unknown cursor must fail");
+        assert_eq!(external_identity(&error), EXTENSION_IDENTITY);
+
+        lease.release().await.expect("release lease");
+        let error = lease
+            .load_turn_metrics_page(None, 1)
+            .await
+            .expect_err("released lease must reject page reads");
+        assert_eq!(external_identity(&error), EXTENSION_IDENTITY);
+    }
+
     #[test]
     fn in_flight_journal_work_holds_the_release_guard() {
         let session_id = SessionId::new("s1");
@@ -719,6 +908,7 @@ mod tests {
             messages: Mutex::new(HashMap::new()),
             turn_metrics: Mutex::new(Vec::new()),
             child_conversations: Mutex::new(HashMap::new()),
+            prompt_cache: Mutex::new(SessionPromptCacheState::default()),
             lock,
         });
         let lease = Arc::new(InMemorySessionLease {
@@ -813,6 +1003,210 @@ mod tests {
                 .is_empty()
         );
         lease.release().await.expect("release lease");
+    }
+
+
+    #[tokio::test]
+    async fn fallback_prompt_cache_rejects_malformed_update_without_replacing_valid_record() {
+        let store = InMemorySessionStore::new();
+        let meta = session_meta("s1");
+        let session_id = meta.session_id.clone();
+        let agent_id = AgentId::new("agent-a");
+        store.create_session(meta).await.expect("create session");
+        let lease = store
+            .lease_session(&session_id)
+            .await
+            .expect("lease session");
+        let valid = SessionPromptCache {
+            version: 1,
+            binding: rcode_protocol::PromptCacheBinding {
+                version: 1,
+                digest: format!("{:064x}", 1),
+            },
+            strategy: rcode_protocol::PromptCacheStrategy::Implicit,
+            usage: None,
+        };
+        assert!(lease
+            .store_prompt_cache(&agent_id, std::slice::from_ref(&valid))
+            .await
+            .expect("store valid cache record"));
+
+        let malformed = SessionPromptCache {
+            version: 1,
+            binding: rcode_protocol::PromptCacheBinding {
+                version: 1,
+                digest: "invalid".to_string(),
+            },
+            strategy: rcode_protocol::PromptCacheStrategy::Implicit,
+            usage: None,
+        };
+        let error = lease
+            .store_prompt_cache(&agent_id, std::slice::from_ref(&malformed))
+            .await
+            .expect_err("malformed cache update must be rejected");
+        assert_eq!(external_identity(&error), EXTENSION_IDENTITY);
+        match error {
+            CoreError::External { message, .. } => {
+                assert_eq!(message, "prompt cache merge rejected")
+            }
+            other => panic!("expected cache-local CoreError::External, got {other:?}"),
+        }
+        assert_eq!(
+            lease
+                .load_prompt_cache(&agent_id)
+                .await
+                .expect("load prior valid cache record"),
+            vec![valid]
+        );
+        lease.release().await.expect("release lease");
+    }
+    #[tokio::test]
+    async fn fallback_prompt_cache_is_agent_scoped_and_replaced_without_cross_agent_loss() {
+        let store = Arc::new(InMemorySessionStore::new());
+        let meta = session_meta("s1");
+        let session_id = meta.session_id.clone();
+        store.create_session(meta).await.expect("create session");
+        let lease = store
+            .lease_session(&session_id)
+            .await
+            .expect("lease session");
+
+        let agent_lower = AgentId::new("agent-a");
+        let agent_upper = AgentId::new("Agent-A");
+        let record = |digest: u8, strategy| SessionPromptCache {
+            version: 1,
+            binding: rcode_protocol::PromptCacheBinding {
+                version: 1,
+                digest: format!("{:064x}", digest),
+            },
+            strategy,
+            usage: None,
+        };
+        let lower_original = record(1, rcode_protocol::PromptCacheStrategy::Implicit);
+        let upper_original = record(2, rcode_protocol::PromptCacheStrategy::Implicit);
+        let (lower_write, upper_write) = tokio::join!(
+            lease.store_prompt_cache(&agent_lower, std::slice::from_ref(&lower_original)),
+            lease.store_prompt_cache(&agent_upper, std::slice::from_ref(&upper_original)),
+        );
+        assert!(lower_write.expect("store lower-agent cache"));
+        assert!(upper_write.expect("store upper-agent cache"));
+
+        let lower_replacement = record(
+            1,
+            rcode_protocol::PromptCacheStrategy::AnthropicMessagesAuto,
+        );
+        let upper_additional = record(
+            3,
+            rcode_protocol::PromptCacheStrategy::AnthropicMessagesAuto,
+        );
+        let (lower_replace, upper_merge) = tokio::join!(
+            lease.store_prompt_cache(&agent_lower, std::slice::from_ref(&lower_replacement)),
+            lease.store_prompt_cache(&agent_upper, std::slice::from_ref(&upper_additional)),
+        );
+        assert!(lower_replace.expect("replace lower-agent cache"));
+        assert!(upper_merge.expect("merge upper-agent cache"));
+        assert_eq!(
+            lease
+                .load_prompt_cache(&agent_lower)
+                .await
+                .expect("load lower-agent cache"),
+            vec![lower_replacement]
+        );
+        let upper_records = lease
+            .load_prompt_cache(&agent_upper)
+            .await
+            .expect("load upper-agent cache");
+        assert_eq!(upper_records.len(), 2);
+        assert!(upper_records.contains(&upper_original));
+        assert!(upper_records.contains(&upper_additional));
+
+        let ordinary_fork = AgentId::new("ordinary-fork");
+        let child_fork = AgentId::new("child-fork");
+        lease
+            .fork_messages(&agent_lower, &ordinary_fork)
+            .await
+            .expect("fork ordinary history");
+        lease
+            .fork_child_messages(&agent_lower, &child_fork, None)
+            .await
+            .expect("fork child history");
+        for forked_agent in [&ordinary_fork, &child_fork] {
+            assert!(
+                lease
+                    .load_prompt_cache(forked_agent)
+                    .await
+                    .expect("forked cache starts empty")
+                    .is_empty(),
+                "forked agents do not inherit prompt-cache records"
+            );
+        }
+        lease.release().await.expect("release lease");
+    }
+
+    #[tokio::test]
+    async fn fallback_prompt_cache_is_cold_after_snapshot_restore() {
+        let store = InMemorySessionStore::new();
+        let meta = session_meta("s1");
+        let session_id = meta.session_id.clone();
+        let agent_id = AgentId::new("agent-a");
+        store.create_session(meta).await.expect("create session");
+        let lease = store
+            .lease_session(&session_id)
+            .await
+            .expect("lease session");
+        let record = SessionPromptCache {
+            version: 1,
+            binding: rcode_protocol::PromptCacheBinding {
+                version: 1,
+                digest: format!("{:064x}", 1),
+            },
+            strategy: rcode_protocol::PromptCacheStrategy::Implicit,
+            usage: None,
+        };
+        assert!(lease
+            .store_prompt_cache(&agent_id, std::slice::from_ref(&record))
+            .await
+            .expect("store cache before snapshot"));
+        lease
+            .append_message(&agent_id, DialogMessage::user("kept", 1))
+            .await
+            .expect("append history");
+        let snapshot = FallbackSessionSnapshot {
+            meta: store.session_meta(&session_id).expect("snapshot metadata"),
+            agents: vec![(
+                agent_id.clone(),
+                lease.load_messages(&agent_id).await.expect("snapshot history"),
+            )],
+            turn_metrics: store
+                .turn_metric_records(&session_id)
+                .expect("snapshot metrics"),
+            child_conversations: store
+                .child_conversations(&session_id)
+                .expect("snapshot children"),
+        };
+        lease.release().await.expect("release before restore");
+
+        store.replace_all(vec![snapshot]);
+        let restored = store
+            .lease_session(&session_id)
+            .await
+            .expect("lease restored session");
+        assert!(
+            restored
+                .load_prompt_cache(&agent_id)
+                .await
+                .expect("restored prompt cache")
+                .is_empty(),
+            "fallback snapshot restore starts with a cold cache"
+        );
+        assert_eq!(
+            restored
+                .load_messages(&agent_id)
+                .await
+                .expect("restored history"),
+            vec![DialogMessage::user("kept", 1)]
+        );
+        restored.release().await.expect("release restored lease");
     }
 
     /// `PROTO-API-06`: a missing fork source yields an empty target snapshot.

@@ -23,6 +23,7 @@ struct EventBuilder {
     event: Option<String>,
     data: String,
     has_data: bool,
+    open_frame: bool,
 }
 
 impl EventBuilder {
@@ -34,6 +35,7 @@ impl EventBuilder {
         if line[0] == b':' {
             return Ok(None);
         }
+        self.open_frame = true;
         let text = std::str::from_utf8(line)
             .map_err(|_| external("provider SSE stream contained invalid UTF-8"))?;
         let (field, value) = match text.split_once(':') {
@@ -61,10 +63,15 @@ impl EventBuilder {
         let data = std::mem::take(&mut self.data);
         let event = self.event.take();
         self.has_data = false;
+        self.open_frame = false;
         if !has_data {
             return None;
         }
         Some(SseEvent { event, data })
+    }
+
+    fn has_partial_frame(&self) -> bool {
+        self.open_frame
     }
 }
 
@@ -80,11 +87,31 @@ impl SseDecoder {
         Self::default()
     }
 
-    /// Feeds one response chunk and returns every frame completed by it.
     pub(crate) fn push(&mut self, chunk: &[u8]) -> CoreResult<Vec<SseEvent>> {
+        let (events, error) = self.push_inner(chunk, false);
+        match error {
+            Some(error) => Err(error),
+            None => Ok(events),
+        }
+    }
+
+    /// Preserves complete frames before parse errors and validates comment-line UTF-8.
+    pub(crate) fn push_preserving_complete_frames(
+        &mut self,
+        chunk: &[u8],
+    ) -> (Vec<SseEvent>, Option<CoreError>) {
+        self.push_inner(chunk, true)
+    }
+
+    fn push_inner(
+        &mut self,
+        chunk: &[u8],
+        validate_comment_utf8: bool,
+    ) -> (Vec<SseEvent>, Option<CoreError>) {
         self.buffer.extend_from_slice(chunk);
         let mut events = Vec::new();
         let mut start = 0;
+        let mut error = None;
         while start < self.buffer.len() {
             let offset = match self.buffer[start..].iter().position(|byte| *byte == b'\n') {
                 Some(offset) => offset,
@@ -92,8 +119,21 @@ impl SseDecoder {
             };
             let end = start + offset;
             let line = &self.buffer[start..end];
-            if let Some(event) = self.builder.process(line)? {
-                events.push(event);
+            let processed = if validate_comment_utf8 && line.first() == Some(&b':') {
+                std::str::from_utf8(line)
+                    .map_err(|_| external("provider SSE stream contained invalid UTF-8"))
+                    .and_then(|_| self.builder.process(line))
+            } else {
+                self.builder.process(line)
+            };
+            match processed {
+                Ok(Some(event)) => events.push(event),
+                Ok(None) => {}
+                Err(parse_error) => {
+                    error = Some(parse_error);
+                    start = end + 1;
+                    break;
+                }
             }
             start = end + 1;
         }
@@ -102,7 +142,16 @@ impl SseDecoder {
             let remaining = self.buffer.len() - start;
             self.buffer.truncate(remaining);
         }
-        Ok(events)
+        (events, error)
+    }
+
+    /// Rejects an EOF that leaves an unfinished line or event frame.
+    pub(crate) fn finish(&self) -> CoreResult<()> {
+        if self.buffer.is_empty() && !self.builder.has_partial_frame() {
+            Ok(())
+        } else {
+            Err(external("provider SSE stream ended with a partial frame"))
+        }
     }
 }
 
@@ -129,9 +178,18 @@ impl Assembled {
     }
 }
 
-/// Provider-specific mapping from decoded SSE frames to protocol stream events.
 pub(crate) trait SseAssembler: Send {
     fn handle(&mut self, event: SseEvent) -> CoreResult<Assembled>;
+
+    /// Strict assemblers defer their terminal response until the full HTTP body reaches EOF.
+    fn requires_eof(&self) -> bool {
+        false
+    }
+
+    /// Validates and returns a strict assembler's terminal response after EOF.
+    fn on_eof(&mut self) -> CoreResult<Assembled> {
+        Err(external("provider SSE stream ended before completion"))
+    }
 }
 
 /// Builds the public `LlmEventStream` over a successful HTTP response.
@@ -258,37 +316,122 @@ impl<A: SseAssembler> StreamDriver<A> {
                 }
                 Some(Ok(None)) => {
                     self.response = None;
-                    self.pending_error = Some(external(format!(
-                        "{} stream ended before completion",
-                        self.provider_id
-                    )));
-                }
-                Some(Ok(Some(bytes))) => match self.decoder.push(&bytes) {
-                    Err(error) => {
-                        self.response = None;
-                        self.pending_error = Some(error);
-                    }
-                    Ok(events) => {
-                        for event in events {
-                            match self.assembler.handle(event) {
-                                Ok(assembled) => {
-                                    self.pending.extend(assembled.deltas);
-                                    if let Some(response) = assembled.completed {
-                                        self.terminal = Some(response);
-                                        self.response = None;
-                                        break;
-                                    }
+                    if self.assembler.requires_eof() {
+                        match self.decoder.finish().and_then(|()| self.assembler.on_eof()) {
+                            Ok(assembled) => {
+                                self.pending.extend(assembled.deltas);
+                                if let Some(response) = assembled.completed {
+                                    self.terminal = Some(response);
+                                } else {
+                                    self.pending_error = Some(external(format!(
+                                        "{} stream ended before completion",
+                                        self.provider_id
+                                    )));
                                 }
-                                Err(error) => {
+                            }
+                            Err(error) => self.pending_error = Some(error),
+                        }
+                    } else {
+                        self.pending_error = Some(external(format!(
+                            "{} stream ended before completion",
+                            self.provider_id
+                        )));
+                    }
+                }
+                Some(Ok(Some(bytes))) => {
+                    let (events, parse_error) = if self.assembler.requires_eof() {
+                        self.decoder.push_preserving_complete_frames(&bytes)
+                    } else {
+                        match self.decoder.push(&bytes) {
+                            Ok(events) => (events, None),
+                            Err(error) => {
+                                self.response = None;
+                                self.pending_error = Some(error);
+                                continue;
+                            }
+                        }
+                    };
+                    for event in events {
+                        match self.assembler.handle(event) {
+                            Ok(assembled) => {
+                                self.pending.extend(assembled.deltas);
+                                if let Some(response) = assembled.completed {
+                                    self.terminal = Some(response);
                                     self.response = None;
-                                    self.pending_error = Some(error);
                                     break;
                                 }
                             }
+                            Err(error) => {
+                                self.response = None;
+                                self.pending_error = Some(error);
+                                break;
+                            }
                         }
                     }
-                },
+                    if self.pending_error.is_none() {
+                        if let Some(error) = parse_error {
+                            self.response = None;
+                            self.pending_error = Some(error);
+                        }
+                    }
+                }
             }
         }
     }
 }
+#[cfg(test)]
+mod tests {
+    use super::SseDecoder;
+
+    #[test]
+    fn finish_requires_complete_sse_frame_boundaries() {
+        for body in [
+            b"data: [DONE]".as_slice(),
+            b"data: [DONE]\n".as_slice(),
+            b"event: response.completed\n".as_slice(),
+            b"data: [DONE]\n\npartial".as_slice(),
+        ] {
+            let mut decoder = SseDecoder::new();
+            let _ = decoder.push(body).expect("decode partial body");
+            assert!(decoder.finish().is_err());
+        }
+    }
+
+    #[test]
+    fn finish_accepts_dispatched_frames_and_complete_comments() {
+        let mut decoder = SseDecoder::new();
+        let (events, error) =
+            decoder.push_preserving_complete_frames(b": keepalive\n\ndata: [DONE]\n\n");
+        assert!(error.is_none());
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].data, "[DONE]");
+        decoder.finish().expect("clean SSE EOF");
+    }
+
+    #[test]
+    fn ordinary_decoder_keeps_ignoring_invalid_comment_bytes() {
+        let mut decoder = SseDecoder::new();
+        assert!(decoder.push(b":\xff\n\n").expect("legacy comment handling").is_empty());
+        decoder.finish().expect("complete comment line");
+    }
+
+    #[test]
+    fn strict_decoder_rejects_invalid_comment_bytes() {
+        let mut decoder = SseDecoder::new();
+        let (events, error) = decoder.push_preserving_complete_frames(b":\xff\n\n");
+        assert!(events.is_empty());
+        assert!(error.is_some());
+    }
+
+    #[test]
+    fn strict_decoder_retains_complete_frames_before_malformed_bytes() {
+        let mut decoder = SseDecoder::new();
+        let mut body = b"data: progress\n\n".to_vec();
+        body.extend_from_slice(&[0xff, b'\n']);
+        let (events, error) = decoder.push_preserving_complete_frames(&body);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].data, "progress");
+        assert!(error.is_some());
+    }
+}
+

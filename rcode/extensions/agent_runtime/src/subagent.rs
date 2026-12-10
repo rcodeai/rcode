@@ -9,6 +9,7 @@
 use crate::config::{read_config_snapshot, AgentRuntimeConfig};
 use crate::execution_metrics::{ExecutionMetrics, EXECUTION_METRICS};
 use crate::lease::SESSION_LEASE;
+use crate::prompt_cache::PromptCacheExecution;
 use crate::runtime::RuntimeCore;
 use crate::settlement::{
     current_batch_call_ids, install_execution_state, SettlementRegistry,
@@ -24,7 +25,7 @@ use rcode_protocol::{
     AgentContextState, AgentId, AgentMailbox, ChildConversation, ContextMode, ModelSpec,
     SessionId, SessionModelConfig, SubagentCompletedEvent, SubagentResult,
     SubagentResultHookPayload, SubagentRoleInfo, SubagentSpawnHookPayload, SubagentSpawner,
-    SubagentSpec, TurnCompletionStatus, TurnId, TurnState, WorkspacePolicy,
+    SubagentSpec, TurnCompletionStatus, TurnId, TurnMetricsView, TurnState, WorkspacePolicy,
     validate_tool_history,
 };
 use std::path::{Component, Path, PathBuf};
@@ -421,6 +422,7 @@ impl RuntimeCore {
                 started_at_ms: now_ms(),
             },
         );
+        let mut prompt_cache = PromptCacheExecution::new(child_agent_id.clone());
 
         let run = self.execute_subagent_turn(
             &turn_scope,
@@ -435,6 +437,7 @@ impl RuntimeCore {
             max_tokens,
             system_prompt,
             &lease,
+            &mut prompt_cache,
             &execution_metrics,
         );
         let mut outcome = match spec.timeout_ms {
@@ -456,8 +459,10 @@ impl RuntimeCore {
                 error,
             );
         }
-        if let Some(record) = execution_metrics.record(outcome.status) {
-            if lease.record_turn_metrics(&record).await.is_err() {
+        prompt_cache.store(lease.as_ref()).await;
+        let metrics_record = execution_metrics.record(outcome.status);
+        if let Some(record) = metrics_record.as_ref() {
+            if lease.record_turn_metrics(record).await.is_err() {
                 tracing::warn!("failed to record turn metrics");
             }
         }
@@ -499,6 +504,7 @@ impl RuntimeCore {
                 status: result.status,
                 output: result.output.clone(),
                 total_usage: result.total_usage,
+                turn_metrics: metrics_record.map(TurnMetricsView::from),
             },
         )
         .await;

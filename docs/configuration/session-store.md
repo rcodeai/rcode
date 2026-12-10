@@ -16,11 +16,20 @@ The effective configuration must contain `backend` and `fsync_on_append`. The sh
 | `backend` | Required: `"memory"` or `"jsonl"`; chatbot/daemon preset value is `"jsonl"`. | `memory` keeps session metadata and history in process memory and does not persist them across a process restart. `jsonl` stores them in per-session files. Changing the backend requires a process restart. |
 | `data_dir` | Optional path; omitted by default. | Used only by `jsonl`. With no explicit base directory, each session uses `~/.rcode/local/sessions/<id>/data/`. With an explicit `data_dir`, each session uses `<data_dir>/sessions/<id>/`. Ignored by `memory`. Changing it requires a process restart. |
 | `max_messages_per_context` | Optional non-negative integer; omitted (`None`) means unlimited. | Maximum retained messages for each agent's history. When trimming is needed, the oldest non-system messages are removed first; system messages are never pruned and can make the history exceed the limit. Hot-reloadable. |
-| `fsync_on_append` | Required boolean; chatbot/daemon preset value is `true`. | For JSONL, `true` requires syncing appended file contents on every append, favoring durability over write speed. `false` skips that sync and provides weaker protection against sudden system failure. See the Windows durability notes below. Hot-reloadable for later appends. It has no disk-sync effect with `memory`. |
+| `fsync_on_append` | Required boolean; chatbot/daemon preset value is `true`. | For JSONL, `true` requires syncing file contents on every append and when replacing prompt-cache metadata, favoring durability over write speed. `false` skips those syncs and provides weaker protection against sudden system failure. See the Windows durability notes below. Hot-reloadable for later operations. It has no disk-sync effect with `memory`. |
 
 For JSONL, the default session directory contains `meta.json` and an `agents/` directory with one history file per agent. With an explicit `data_dir`, those files are directly under `<data_dir>/sessions/<id>/`; the default home layout includes the extra `data/` directory shown above.
 
 `max_messages_per_context` is per agent, not a single cap shared across all agents in a session. Pruning happens as messages are appended, not immediately just because the configured limit changed. Lowering the limit therefore does not rewrite every stored history at reload time; a later append applies the new limit to that agent's history. System messages are retained even if they alone exceed the limit.
+
+## Prompt cache metadata
+
+Prompt-cache storage contains bounded cache metadata only; it does not store provider KV data or conversation history. The JSONL backend keeps this metadata in the optional `prompt-cache.json` sidecar, so it can remain available across process restarts. The memory backend keeps it only in process-local memory, and it is not included in checkpoint state.
+
+Persisted metadata is only a hint for a future request. Provider, route, binding, prefix, and cache-policy differences can make it unusable, so persistence does not guarantee a cache hit.
+
+When `fsync_on_append = true`, JSONL syncs the prompt-cache temporary file before rename and applies the journal parent-directory sync policy after rename; parent-directory sync is omitted on Windows. Rename is the cache update's commit point: a failed Unix parent-directory sync logs a value-free durability warning, but the update remains successful.
+
 
 ## Platform durability
 

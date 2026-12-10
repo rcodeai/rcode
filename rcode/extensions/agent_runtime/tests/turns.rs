@@ -4,8 +4,9 @@
 mod common;
 
 use common::{
-    as_executor, as_provider, as_store, within, FakeExecutor, FakeProvider, Gate, Harness,
-    MemoryStore, Respond,
+    as_cache_provider, as_executor, as_provider, as_store, within, wait_until, FakeExecutor,
+    FakeProvider, Gate, Harness, MemoryStore, PromptCacheOutcome, PromptCacheProvider,
+    PromptCacheRespond, Respond,
 };
 use rcode_agent_runtime::AgentRuntimeConfig;
 use rcode_core::{
@@ -15,20 +16,26 @@ use rcode_protocol::{
     hooks, keys, topics, AgentId, AgentMailboxMessage, ContextMode, DialogMessage,
     LlmErrorHookPayload, LlmEventStream, LlmProvider, LlmRequest, LlmRequestHookPayload,
     LlmResponse, LlmResponseHookPayload, LlmStreamEvent, NativeContinuationCapability,
-    NativeContinuationDialect, ProviderContinuation, Role, SessionStore, SubagentSpawner,
-    ThinkingDisplay, TokenMeasurements, ToolCallRequest, ToolCallResult, ToolExecutor,
-    TurnCompleteHookPayload,
-    TurnCompletionStatus, TurnId, TurnInputHookPayload, TurnMetricsTotals, WorkspacePolicy,
+    NativeContinuationDialect, PromptCacheBinding, PromptCacheCandidate, PromptCacheStrategy,
+    PromptCacheStreamCandidate, ProviderContinuation, Role, SessionId, SessionStore,
+    SubagentSpawner, ThinkingDisplay, TokenMeasurements, ToolCallRequest, ToolCallResult,
+    ToolExecutor, TurnCompleteHookPayload, TurnCompletionStatus, TurnId, TurnInputHookPayload,
+    TurnMetricsRecord, TurnMetricsTotals, TurnMetricsView, WorkspacePolicy,
     PROVIDER_CONTINUATION_KEY, THINKING_DISPLAY_KEY,
 };
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 const HOOK_LOG: StateKey<Arc<Mutex<Vec<String>>>> =
     StateKey::new("test.agent_runtime.hook_log");
 const HOOK_REQUESTS: StateKey<Arc<Mutex<Vec<LlmRequest>>>> =
     StateKey::new("test.agent_runtime.hook_requests");
+
+const HOOK_METRICS_RETARGET: StateKey<Arc<Mutex<bool>>> =
+    StateKey::new("test.agent_runtime.hook_metrics_retarget");
+
 
 fn push_hook_log(scope: &Scope, entry: &str) -> CoreResult<()> {
     if let Some(log) = scope.get_inherited(&HOOK_LOG)? {
@@ -143,6 +150,34 @@ fn log_after_turn<'a>(
 ) -> BoxFuture<'a, CoreResult<HookOutcome>> {
     Box::pin(async move {
         push_hook_log(scope, "after_turn")?;
+        Ok(HookOutcome::Continue)
+    })
+}
+
+fn forged_turn_metrics_view() -> TurnMetricsView {
+    TurnMetricsView::from(TurnMetricsRecord {
+        record_id: "hook-forged-record".to_string(),
+        parent_record_id: None,
+        agent_id: AgentId::new("hook-forged-agent"),
+        turn_id: TurnId::new("hook-forged-turn"),
+        status: TurnCompletionStatus::Failed,
+        completed_at_ms: 0,
+        duration_ms: 0,
+        totals: TurnMetricsTotals::default(),
+    })
+}
+
+fn forge_turn_metrics<'a>(
+    scope: &'a Scope,
+    payload: &'a mut TurnCompleteHookPayload,
+) -> BoxFuture<'a, CoreResult<HookOutcome>> {
+    Box::pin(async move {
+        payload.event.turn_metrics = Some(forged_turn_metrics_view());
+        if let Some(retarget) = scope.get_inherited(&HOOK_METRICS_RETARGET)? {
+            if *retarget.lock().unwrap() {
+                payload.event.turn_id = TurnId::new("hook-retargeted-turn");
+            }
+        }
         Ok(HookOutcome::Continue)
     })
 }
@@ -3190,6 +3225,9 @@ async fn metric_write_failure_and_unsupported_store_preserve_turn_outcomes() {
                 .expect("register provider");
             root.register_service::<dyn SessionStore>(as_store(failed_store_for_setup))
                 .expect("register store");
+            root.hooks()
+                .register(&hooks::SESSION_AFTER_TURN, 0, forge_turn_metrics)
+                .expect("register metrics forgery hook");
         })
         .await;
         let session = harness.create_session().await;
@@ -3199,6 +3237,13 @@ async fn metric_write_failure_and_unsupported_store_preserve_turn_outcomes() {
             Harness::next_completion(&mut completed, &TurnId::new("journal-failure")).await;
         assert_eq!(outcome.status, TurnCompletionStatus::Completed);
         assert_eq!(failed_store.turn_metrics(&session.session_id).len(), 0);
+        let live_metrics = outcome
+            .turn_metrics
+            .as_ref()
+            .expect("pre-hook metrics survive failed journal writes");
+        assert_ne!(live_metrics.record.record_id, "hook-forged-record");
+        assert_eq!(live_metrics.record.totals.completed_responses, 1);
+        assert_eq!(live_metrics.total_tokens, None);
         let messages = failed_store.session_messages(&session.session_id);
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].1.len(), 2);
@@ -3224,6 +3269,17 @@ async fn metric_write_failure_and_unsupported_store_preserve_turn_outcomes() {
                 .is_err(),
             "summary read errors must be propagated"
         );
+        failed_store
+            .delete_session(&session.session_id)
+            .await
+            .expect("remove session before execution");
+        harness
+            .submit(&session.session_id, "lease-failure", "input")
+            .await;
+        let pre_execution =
+            Harness::next_completion(&mut completed, &TurnId::new("lease-failure")).await;
+        assert_eq!(pre_execution.status, TurnCompletionStatus::Failed);
+        assert!(pre_execution.turn_metrics.is_none());
         harness.stop().await;
 
         let unsupported_store = MemoryStore::new();
@@ -3278,6 +3334,29 @@ async fn metric_write_failure_and_unsupported_store_preserve_turn_outcomes() {
         );
         assert_eq!(unsupported_store.lease_session_calls(), lease_calls + 1);
         assert_eq!(unsupported_store.active_lease_count(), 0);
+        let page_calls = unsupported_store.lease_session_calls();
+        assert_eq!(
+            harness
+                .controller
+                .load_turn_metrics_page(&session.session_id, None, 32)
+                .await
+                .expect("unsupported metrics page"),
+            None
+        );
+        assert_eq!(unsupported_store.lease_session_calls(), page_calls + 1);
+        assert_eq!(unsupported_store.active_lease_count(), 0);
+        let wrong_session =
+            SessionId::new(format!("{}-different", session.session_id.0));
+        assert!(
+            harness
+                .controller
+                .load_turn_metrics_page(&wrong_session, None, 32)
+                .await
+                .is_err(),
+            "metrics pages must use the exact supplied session identity"
+        );
+        assert_eq!(unsupported_store.active_lease_count(), 0);
+
         assert!(harness
             .controller
             .list_active_sessions()
@@ -3287,4 +3366,1181 @@ async fn metric_write_failure_and_unsupported_store_preserve_turn_outcomes() {
         harness.stop().await;
     })
     .await;
+}
+fn prompt_cache_candidate(identity: &str) -> PromptCacheCandidate {
+    let digest = Sha256::digest(identity.as_bytes());
+    let mut digest_hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write as _;
+        write!(digest_hex, "{byte:02x}").expect("write test cache binding");
+    }
+    PromptCacheCandidate {
+        version: 1,
+        binding: PromptCacheBinding {
+            version: 1,
+            digest: digest_hex,
+        },
+        strategy: PromptCacheStrategy::Implicit,
+    }
+}
+
+fn prompt_cache_response(content: &str, measured: TokenMeasurements) -> LlmResponse {
+    let mut response = common::text_response(content);
+    response.usage.measured = measured;
+    response
+}
+
+fn prompt_cache_agent(store: &MemoryStore, session: &SessionId) -> AgentId {
+    store
+        .session_messages(session)
+        .into_iter()
+        .next()
+        .expect("root agent history")
+        .0
+}
+
+fn overwrite_response_usage<'a>(
+    _scope: &'a Scope,
+    payload: &'a mut LlmResponseHookPayload,
+) -> BoxFuture<'a, CoreResult<HookOutcome>> {
+    Box::pin(async move {
+        payload.response.usage.measured = TokenMeasurements {
+            input_tokens: Some(999),
+            output_tokens: Some(999),
+            cache_read_input_tokens: Some(999),
+            cache_write_input_tokens: Some(999),
+        };
+        Ok(HookOutcome::Continue)
+    })
+}
+
+#[tokio::test]
+async fn prompt_cache_complete_candidate_reuses_after_session_restore() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "cache".to_string(),
+            default_model: "model".to_string(),
+            stream_responses: false,
+            ..AgentRuntimeConfig::default()
+        };
+        let store = MemoryStore::new();
+        let candidate = prompt_cache_candidate("complete-candidate");
+        let measured = TokenMeasurements {
+            input_tokens: Some(31),
+            output_tokens: Some(7),
+            cache_read_input_tokens: Some(12),
+            cache_write_input_tokens: Some(4),
+        };
+        let response = prompt_cache_response("first reply", measured);
+        let first_responder: PromptCacheRespond = Arc::new({
+            let candidate = candidate.clone();
+            move |_scope, _invocation, _index| {
+                let candidate = candidate.clone();
+                let response = response.clone();
+                Box::pin(async move {
+                    Ok(PromptCacheOutcome::Complete {
+                        response,
+                        candidate: Some(candidate),
+                    })
+                })
+            }
+        });
+        let first_provider = PromptCacheProvider::new("cache", first_responder);
+        let first_provider_setup = Arc::clone(&first_provider);
+        let store_setup = Arc::clone(&store);
+        let first_harness = Harness::start(&config, move |root, providers, _tools| {
+            providers
+                .register(as_cache_provider(first_provider_setup))
+                .expect("register cache provider");
+            root.register_service::<dyn SessionStore>(as_store(store_setup))
+                .expect("register session store");
+        })
+        .await;
+        first_harness
+            .root
+            .hooks()
+            .register(&hooks::LLM_AFTER_RESPONSE, 0, overwrite_response_usage)
+            .expect("register usage mutation hook");
+        let session = first_harness.create_session().await;
+        let mut first_completed = first_harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        first_harness
+            .submit(&session.session_id, "cache-first", "first")
+            .await;
+        let first = Harness::next_completion(&mut first_completed, &TurnId::new("cache-first")).await;
+        assert_eq!(first.status, TurnCompletionStatus::Completed);
+        assert_eq!(first.final_content.as_deref(), Some("first reply"));
+        let agent = prompt_cache_agent(&store, &session.session_id);
+        let stored = store.prompt_cache(&session.session_id, &agent);
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].binding, candidate.binding);
+        assert_eq!(stored[0].usage, Some(measured));
+        assert!(first_provider.invocations()[0].records.is_empty());
+        first_harness.stop().await;
+
+        let second_responder: PromptCacheRespond = Arc::new({
+            let candidate = candidate.clone();
+            move |_scope, _invocation, _index| {
+                let candidate = candidate.clone();
+                Box::pin(async move {
+                    Ok(PromptCacheOutcome::Complete {
+                        response: prompt_cache_response(
+                            "restored reply",
+                            TokenMeasurements {
+                                cache_write_input_tokens: Some(1),
+                                ..TokenMeasurements::default()
+                            },
+                        ),
+                        candidate: Some(candidate),
+                    })
+                })
+            }
+        });
+        let second_provider = PromptCacheProvider::new("cache", second_responder);
+        let second_provider_setup = Arc::clone(&second_provider);
+        let store_setup = Arc::clone(&store);
+        let second_harness = Harness::start(&config, move |root, providers, _tools| {
+            providers
+                .register(as_cache_provider(second_provider_setup))
+                .expect("register cache provider");
+            root.register_service::<dyn SessionStore>(as_store(store_setup))
+                .expect("register session store");
+        })
+        .await;
+        second_harness
+            .root
+            .hooks()
+            .register(&hooks::LLM_AFTER_RESPONSE, 0, overwrite_response_usage)
+            .expect("register usage mutation hook");
+        second_harness
+            .controller
+            .attach_session(&session.session_id)
+            .await
+            .expect("restore session");
+        let mut second_completed = second_harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        second_harness
+            .submit(&session.session_id, "cache-restored", "second")
+            .await;
+        let second =
+            Harness::next_completion(&mut second_completed, &TurnId::new("cache-restored")).await;
+        assert_eq!(second.status, TurnCompletionStatus::Completed);
+        assert_eq!(second.final_content.as_deref(), Some("restored reply"));
+        let invocations = second_provider.invocations();
+        assert_eq!(invocations.len(), 1);
+        assert_eq!(invocations[0].records, stored);
+        assert!(!invocations[0].streaming);
+        assert_eq!(
+            store
+                .lease_ops()
+                .iter()
+                .filter(|op| op.agent_id == agent && op.operation == "load-prompt-cache")
+                .count(),
+            2
+        );
+        assert_eq!(
+            store
+                .lease_ops()
+                .iter()
+                .filter(|op| op.agent_id == agent && op.operation == "store-prompt-cache")
+                .count(),
+            2
+        );
+
+        let cache_ops: Vec<_> = store
+            .lease_ops()
+            .into_iter()
+            .filter(|op| {
+                op.agent_id == agent
+                    && (op.operation == "load-prompt-cache"
+                        || op.operation == "store-prompt-cache")
+            })
+            .collect();
+        let load_leases: Vec<usize> = cache_ops
+            .iter()
+            .filter(|op| op.operation == "load-prompt-cache")
+            .map(|op| op.lease_id)
+            .collect();
+        let store_leases: Vec<usize> = cache_ops
+            .iter()
+            .filter(|op| op.operation == "store-prompt-cache")
+            .map(|op| op.lease_id)
+            .collect();
+        assert_eq!(load_leases, store_leases);
+        second_harness.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn prompt_cache_stream_completion_accepts_candidate() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "cache-stream".to_string(),
+            default_model: "model".to_string(),
+            stream_responses: true,
+            ..AgentRuntimeConfig::default()
+        };
+        let store = MemoryStore::new();
+        let candidate = prompt_cache_candidate("stream-candidate");
+        let measured = TokenMeasurements {
+            input_tokens: Some(23),
+            output_tokens: Some(5),
+            cache_read_input_tokens: Some(9),
+            cache_write_input_tokens: None,
+        };
+        let response = prompt_cache_response("stream reply", measured);
+        let responder: PromptCacheRespond = Arc::new({
+            let candidate = candidate.clone();
+            move |_scope, _invocation, _index| {
+                let candidate = candidate.clone();
+                let response = response.clone();
+                Box::pin(async move {
+                    Ok(PromptCacheOutcome::Stream {
+                        events: vec![
+                            Ok(LlmStreamEvent::TextDelta("stream reply".to_string())),
+                            Ok(LlmStreamEvent::Completed(response)),
+                        ],
+                        candidate: Some(candidate.into()),
+                    })
+                })
+            }
+        });
+        let provider = PromptCacheProvider::new("cache-stream", responder);
+        let provider_setup = Arc::clone(&provider);
+        let store_setup = Arc::clone(&store);
+        let harness = Harness::start(&config, move |root, providers, _tools| {
+            providers
+                .register(as_cache_provider(provider_setup))
+                .expect("register cache provider");
+            root.register_service::<dyn SessionStore>(as_store(store_setup))
+                .expect("register session store");
+        })
+        .await;
+        let session = harness.create_session().await;
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        harness
+            .submit(&session.session_id, "cache-stream", "stream")
+            .await;
+        let outcome = Harness::next_completion(&mut completed, &TurnId::new("cache-stream")).await;
+        assert_eq!(outcome.status, TurnCompletionStatus::Completed);
+        assert_eq!(outcome.final_content.as_deref(), Some("stream reply"));
+        let invocation = provider.invocations().remove(0);
+        assert!(invocation.streaming);
+        assert!(invocation.records.is_empty());
+        let agent = prompt_cache_agent(&store, &session.session_id);
+        let stored = store.prompt_cache(&session.session_id, &agent);
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].binding, candidate.binding);
+        assert_eq!(stored[0].usage, Some(measured));
+        harness.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn prompt_cache_records_candidates_between_tool_iterations_in_one_terminal_batch() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "cache-tools".to_string(),
+            default_model: "model".to_string(),
+            stream_responses: false,
+            max_tool_iterations: 3,
+            ..AgentRuntimeConfig::default()
+        };
+        let store = MemoryStore::new();
+        let first_candidate = prompt_cache_candidate("tool-iteration-first");
+        let second_candidate = prompt_cache_candidate("tool-iteration-second");
+        let responder: PromptCacheRespond = Arc::new({
+            let first_candidate = first_candidate.clone();
+            let second_candidate = second_candidate.clone();
+            move |_scope, _invocation, index| {
+                let outcome = if index == 0 {
+                    let mut response = common::tool_response(
+                        "working",
+                        vec![common::tool_call("lookup-1", "lookup", &[])],
+                    );
+                    response.usage.measured.cache_write_input_tokens = Some(1);
+                    PromptCacheOutcome::Complete {
+                        response,
+                        candidate: Some(first_candidate.clone()),
+                    }
+                } else {
+                    PromptCacheOutcome::Complete {
+                        response: prompt_cache_response(
+                            "tool loop complete",
+                            TokenMeasurements {
+                                cache_write_input_tokens: Some(1),
+                                ..TokenMeasurements::default()
+                            },
+                        ),
+                        candidate: Some(second_candidate.clone()),
+                    }
+                };
+                Box::pin(async move { Ok(outcome) })
+            }
+        });
+        let provider = PromptCacheProvider::new("cache-tools", responder);
+        let provider_setup = Arc::clone(&provider);
+        let store_setup = Arc::clone(&store);
+        let executor = FakeExecutor::new(Arc::new(
+            |_scope: Scope,
+             _batch_id: String,
+             calls: Vec<ToolCallRequest>|
+             -> BoxFuture<'static, CoreResult<Vec<ToolCallResult>>> {
+                Box::pin(async move { Ok(common::ok_results(&calls)) })
+            },
+        ));
+        let executor_setup = Arc::clone(&executor);
+        let harness = Harness::start(&config, move |root, providers, _tools| {
+            providers
+                .register(as_cache_provider(provider_setup))
+                .expect("register cache provider");
+            root.register_service::<dyn SessionStore>(as_store(store_setup))
+                .expect("register session store");
+            root.register_service::<dyn ToolExecutor>(as_executor(executor_setup))
+                .expect("register tool executor");
+        })
+        .await;
+        let session = harness.create_session().await;
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        harness
+            .submit(&session.session_id, "cache-tools", "run tool")
+            .await;
+        let outcome = Harness::next_completion(&mut completed, &TurnId::new("cache-tools")).await;
+        assert_eq!(outcome.status, TurnCompletionStatus::Completed);
+        assert_eq!(outcome.final_content.as_deref(), Some("tool loop complete"));
+        assert_eq!(provider.call_count(), 2);
+        let invocations = provider.invocations();
+        assert!(invocations[0].records.is_empty());
+        assert_eq!(invocations[1].records.len(), 1);
+        assert_eq!(
+            invocations[1].records[0].binding,
+            first_candidate.binding
+        );
+        assert_eq!(invocations[0].seed, invocations[1].seed);
+        let agent = prompt_cache_agent(&store, &session.session_id);
+        let stored = store.prompt_cache(&session.session_id, &agent);
+        assert_eq!(stored.len(), 2);
+        assert!(stored
+            .iter()
+            .any(|record| record.binding == first_candidate.binding));
+        assert!(stored
+            .iter()
+            .any(|record| record.binding == second_candidate.binding));
+        assert_eq!(
+            store
+                .lease_ops()
+                .iter()
+                .filter(|op| op.agent_id == agent && op.operation == "store-prompt-cache")
+                .count(),
+            1
+        );
+        harness.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn prompt_cache_uses_post_hook_provider_for_candidate_acceptance() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "origin".to_string(),
+            default_model: "model".to_string(),
+            stream_responses: false,
+            ..AgentRuntimeConfig::default()
+        };
+        let store = MemoryStore::new();
+        let origin_candidate = prompt_cache_candidate("origin-candidate");
+        let origin_responder: PromptCacheRespond = Arc::new({
+            let origin_candidate = origin_candidate.clone();
+            move |_scope, _invocation, _index| {
+                let candidate = origin_candidate.clone();
+                Box::pin(async move {
+                    Ok(PromptCacheOutcome::Complete {
+                        response: prompt_cache_response(
+                            "wrong provider",
+                            TokenMeasurements {
+                                cache_write_input_tokens: Some(1),
+                                ..TokenMeasurements::default()
+                            },
+                        ),
+                        candidate: Some(candidate),
+                    })
+                })
+            }
+        });
+        let redirected_candidate = prompt_cache_candidate("redirected-candidate");
+        let redirected_responder: PromptCacheRespond = Arc::new({
+            let redirected_candidate = redirected_candidate.clone();
+            move |_scope, _invocation, _index| {
+                let candidate = redirected_candidate.clone();
+                Box::pin(async move {
+                    Ok(PromptCacheOutcome::Complete {
+                        response: prompt_cache_response(
+                            "redirected provider",
+                            TokenMeasurements {
+                                cache_write_input_tokens: Some(1),
+                                ..TokenMeasurements::default()
+                            },
+                        ),
+                        candidate: Some(candidate),
+                    })
+                })
+            }
+        });
+        let origin = PromptCacheProvider::new("origin", origin_responder);
+        let redirected = PromptCacheProvider::new("redirected", redirected_responder);
+        let origin_setup = Arc::clone(&origin);
+        let redirected_setup = Arc::clone(&redirected);
+        let store_setup = Arc::clone(&store);
+        let harness = Harness::start(&config, move |root, providers, _tools| {
+            providers
+                .register(as_cache_provider(origin_setup))
+                .expect("register origin provider");
+            providers
+                .register(as_cache_provider(redirected_setup))
+                .expect("register redirected provider");
+            root.register_service::<dyn SessionStore>(as_store(store_setup))
+                .expect("register session store");
+        })
+        .await;
+        harness.root.set_local(
+            &HOOK_RETARGET,
+            Arc::new(Mutex::new(Some("redirected".to_string()))),
+        );
+        harness
+            .root
+            .hooks()
+            .register(&hooks::LLM_BEFORE_REQUEST, 0, retarget_request)
+            .expect("register provider reroute hook");
+        let session = harness.create_session().await;
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        harness
+            .submit(&session.session_id, "cache-reroute", "route")
+            .await;
+        let outcome = Harness::next_completion(&mut completed, &TurnId::new("cache-reroute")).await;
+        assert_eq!(outcome.status, TurnCompletionStatus::Completed);
+        assert_eq!(outcome.final_content.as_deref(), Some("redirected provider"));
+        assert_eq!(origin.call_count(), 0);
+        let redirected_invocations = redirected.invocations();
+        assert_eq!(redirected_invocations.len(), 1);
+        assert_eq!(redirected_invocations[0].request.provider, "redirected");
+        let agent = prompt_cache_agent(&store, &session.session_id);
+        let stored = store.prompt_cache(&session.session_id, &agent);
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].binding, redirected_candidate.binding);
+        assert_ne!(stored[0].binding, origin_candidate.binding);
+        harness.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn prompt_cache_ignores_llm_hook_synthetic_responses() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "cache-synthetic".to_string(),
+            stream_responses: false,
+            ..AgentRuntimeConfig::default()
+        };
+        let store = MemoryStore::new();
+        let candidate = prompt_cache_candidate("synthetic-candidate");
+        let responder: PromptCacheRespond = Arc::new({
+            let candidate = candidate.clone();
+            move |_scope, _invocation, _index| {
+                let candidate = candidate.clone();
+                Box::pin(async move {
+                    Ok(PromptCacheOutcome::Complete {
+                        response: common::text_response("real provider response"),
+                        candidate: Some(candidate),
+                    })
+                })
+            }
+        });
+        let provider = PromptCacheProvider::new("cache-synthetic", responder);
+        let provider_setup = Arc::clone(&provider);
+        let store_setup = Arc::clone(&store);
+        let harness = Harness::start(&config, move |root, providers, _tools| {
+            providers
+                .register(as_cache_provider(provider_setup))
+                .expect("register cache provider");
+            root.register_service::<dyn SessionStore>(as_store(store_setup))
+                .expect("register session store");
+        })
+        .await;
+        harness
+            .root
+            .hooks()
+            .register(&hooks::LLM_BEFORE_REQUEST, 0, short_circuit_llm)
+            .expect("register synthetic response hook");
+        let session = harness.create_session().await;
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        harness
+            .submit(&session.session_id, "cache-synthetic", "synthetic")
+            .await;
+        let outcome =
+            Harness::next_completion(&mut completed, &TurnId::new("cache-synthetic")).await;
+        assert_eq!(outcome.status, TurnCompletionStatus::Completed);
+        assert_eq!(outcome.final_content.as_deref(), Some("cached-llm"));
+        assert_eq!(provider.call_count(), 0);
+        let agent = prompt_cache_agent(&store, &session.session_id);
+        assert!(store.prompt_cache(&session.session_id, &agent).is_empty());
+        assert_eq!(
+            store
+                .lease_ops()
+                .iter()
+                .filter(|op| op.agent_id == agent && op.operation == "store-prompt-cache")
+                .count(),
+            0
+        );
+        harness.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn prompt_cache_rejects_partial_stream_and_invalid_candidates() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "cache-invalid".to_string(),
+            stream_responses: true,
+            max_retries: 0,
+            ..AgentRuntimeConfig::default()
+        };
+        let store = MemoryStore::new();
+        let partial_candidate = prompt_cache_candidate("partial-candidate");
+        let mut malformed_candidate = prompt_cache_candidate("malformed-candidate");
+        malformed_candidate.version = 2;
+        let deferred_candidate = prompt_cache_candidate("deferred-candidate");
+        let valid_candidate = prompt_cache_candidate("valid-candidate");
+        let valid_measured = TokenMeasurements {
+            input_tokens: Some(31),
+            output_tokens: Some(5),
+            cache_write_input_tokens: Some(2),
+            ..TokenMeasurements::default()
+        };
+        let responder: PromptCacheRespond = Arc::new({
+            let partial_candidate = partial_candidate.clone();
+            let malformed_candidate = malformed_candidate.clone();
+            let deferred_candidate = deferred_candidate.clone();
+            let valid_candidate = valid_candidate.clone();
+            move |_scope, _invocation, index| {
+                let outcome = match index {
+                    0 => PromptCacheOutcome::Stream {
+                        events: vec![
+                            Ok(LlmStreamEvent::TextDelta("partial output".to_string())),
+                            Err(CoreError::External {
+                                extension: "prompt-cache-tests".to_string(),
+                                message: "stream failed after partial output".to_string(),
+                            }),
+                        ],
+                        candidate: Some(partial_candidate.clone().into()),
+                    },
+                    1 => PromptCacheOutcome::Stream {
+                        events: vec![
+                            Ok(LlmStreamEvent::TextDelta(
+                                "malformed candidate response".to_string(),
+                            )),
+                            Ok(LlmStreamEvent::Completed(prompt_cache_response(
+                                "malformed candidate response",
+                                TokenMeasurements {
+                                    cache_write_input_tokens: Some(1),
+                                    ..TokenMeasurements::default()
+                                },
+                            ))),
+                        ],
+                        candidate: Some(malformed_candidate.clone().into()),
+                    },
+                    2 => {
+                        let (candidate, _approval) =
+                            PromptCacheStreamCandidate::deferred(deferred_candidate.clone());
+                        PromptCacheOutcome::Stream {
+                            events: vec![
+                                Ok(LlmStreamEvent::TextDelta(
+                                    "unapproved candidate response".to_string(),
+                                )),
+                                Ok(LlmStreamEvent::Completed(prompt_cache_response(
+                                    "unapproved candidate response",
+                                    TokenMeasurements {
+                                        cache_write_input_tokens: Some(1),
+                                        ..TokenMeasurements::default()
+                                    },
+                                ))),
+                            ],
+                            candidate: Some(candidate),
+                        }
+                    }
+                    3 => PromptCacheOutcome::Stream {
+                        events: vec![
+                            Ok(LlmStreamEvent::TextDelta("valid response".to_string())),
+                            Ok(LlmStreamEvent::Completed(prompt_cache_response(
+                                "valid response",
+                                valid_measured,
+                            ))),
+                        ],
+                        candidate: Some(valid_candidate.clone().into()),
+                    },
+                    _ => panic!("unexpected prompt-cache stream call {index}"),
+                };
+                Box::pin(async move { Ok(outcome) })
+            }
+        });
+        let provider = PromptCacheProvider::new("cache-invalid", responder);
+        let provider_setup = Arc::clone(&provider);
+        let store_setup = Arc::clone(&store);
+        let harness = Harness::start(&config, move |root, providers, _tools| {
+            providers
+                .register(as_cache_provider(provider_setup))
+                .expect("register cache provider");
+            root.register_service::<dyn SessionStore>(as_store(store_setup))
+                .expect("register session store");
+        })
+        .await;
+        let session = harness.create_session().await;
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+
+        harness
+            .submit(&session.session_id, "cache-partial", "partial")
+            .await;
+        let partial =
+            Harness::next_completion(&mut completed, &TurnId::new("cache-partial")).await;
+        assert_eq!(partial.status, TurnCompletionStatus::Failed);
+
+        harness
+            .submit(&session.session_id, "cache-malformed", "malformed")
+            .await;
+        let malformed =
+            Harness::next_completion(&mut completed, &TurnId::new("cache-malformed")).await;
+        assert_eq!(malformed.status, TurnCompletionStatus::Completed);
+        assert_eq!(
+            malformed.final_content.as_deref(),
+            Some("malformed candidate response")
+        );
+
+        harness
+            .submit(&session.session_id, "cache-deferred", "deferred")
+            .await;
+        let deferred =
+            Harness::next_completion(&mut completed, &TurnId::new("cache-deferred")).await;
+        assert_eq!(deferred.status, TurnCompletionStatus::Completed);
+        assert_eq!(
+            deferred.final_content.as_deref(),
+            Some("unapproved candidate response")
+        );
+
+        harness
+            .submit(&session.session_id, "cache-valid", "valid")
+            .await;
+        let valid = Harness::next_completion(&mut completed, &TurnId::new("cache-valid")).await;
+        assert_eq!(valid.status, TurnCompletionStatus::Completed);
+        assert_eq!(valid.final_content.as_deref(), Some("valid response"));
+
+        let invocations = provider.invocations();
+        assert_eq!(invocations.len(), 4);
+        assert!(invocations
+            .iter()
+            .all(|invocation| invocation.records.is_empty()));
+        let agent = prompt_cache_agent(&store, &session.session_id);
+        let stored = store.prompt_cache(&session.session_id, &agent);
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].binding, valid_candidate.binding);
+        assert_eq!(stored[0].usage, Some(valid_measured));
+        assert_eq!(
+            store
+                .lease_ops()
+                .iter()
+                .filter(|op| op.agent_id == agent && op.operation == "store-prompt-cache")
+                .count(),
+            1
+        );
+        harness.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn prompt_cache_store_errors_do_not_change_successful_turn() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "cache-store-error".to_string(),
+            stream_responses: false,
+            ..AgentRuntimeConfig::default()
+        };
+        let store = MemoryStore::new();
+        store.fail_prompt_cache_loads("cache read failed");
+        store.fail_prompt_cache_stores("cache write failed");
+        let candidate = prompt_cache_candidate("store-error-candidate");
+        let responder: PromptCacheRespond = Arc::new({
+            let candidate = candidate.clone();
+            move |_scope, _invocation, _index| {
+                let candidate = candidate.clone();
+                Box::pin(async move {
+                    Ok(PromptCacheOutcome::Complete {
+                        response: prompt_cache_response(
+                            "turn still succeeded",
+                            TokenMeasurements {
+                                cache_write_input_tokens: Some(1),
+                                ..TokenMeasurements::default()
+                            },
+                        ),
+                        candidate: Some(candidate),
+                    })
+                })
+            }
+        });
+        let provider = PromptCacheProvider::new("cache-store-error", responder);
+        let provider_setup = Arc::clone(&provider);
+        let store_setup = Arc::clone(&store);
+        let harness = Harness::start(&config, move |root, providers, _tools| {
+            providers
+                .register(as_cache_provider(provider_setup))
+                .expect("register cache provider");
+            root.register_service::<dyn SessionStore>(as_store(store_setup))
+                .expect("register session store");
+        })
+        .await;
+        let session = harness.create_session().await;
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        harness
+            .submit(&session.session_id, "cache-store-error", "continue")
+            .await;
+        let outcome =
+            Harness::next_completion(&mut completed, &TurnId::new("cache-store-error")).await;
+        assert_eq!(outcome.status, TurnCompletionStatus::Completed);
+        assert_eq!(outcome.final_content.as_deref(), Some("turn still succeeded"));
+        let agent = prompt_cache_agent(&store, &session.session_id);
+        assert!(store.prompt_cache(&session.session_id, &agent).is_empty());
+        let ops = store.lease_ops();
+        assert_eq!(
+            ops.iter()
+                .filter(|op| op.agent_id == agent && op.operation == "load-prompt-cache")
+                .count(),
+            1
+        );
+        assert_eq!(
+            ops.iter()
+                .filter(|op| op.agent_id == agent && op.operation == "store-prompt-cache")
+                .count(),
+            1
+        );
+        assert_eq!(
+            store.session_messages(&session.session_id)[0].1[1].content,
+            "turn still succeeded"
+        );
+        harness.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn live_root_metrics_are_exclusive_and_hook_identity_safe() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "fake".to_string(),
+            stream_responses: false,
+            ..AgentRuntimeConfig::default()
+        };
+        let responder: Respond = Arc::new(
+            |_scope: Scope, _request: LlmRequest, index: usize| -> BoxFuture<
+                'static,
+                CoreResult<LlmResponse>,
+            > {
+                Box::pin(async move {
+                    let mut response = common::text_response("measured response");
+                    response.usage.measured = match index {
+                        0 => TokenMeasurements {
+                            input_tokens: Some(4),
+                            output_tokens: Some(5),
+                            cache_read_input_tokens: Some(2),
+                            cache_write_input_tokens: None,
+                        },
+                        1 => TokenMeasurements {
+                            input_tokens: Some(8),
+                            output_tokens: None,
+                            cache_read_input_tokens: None,
+                            cache_write_input_tokens: None,
+                        },
+                        2 => TokenMeasurements {
+                            input_tokens: Some(0),
+                            output_tokens: Some(0),
+                            cache_read_input_tokens: Some(0),
+                            cache_write_input_tokens: None,
+                        },
+                        _ => TokenMeasurements {
+                            input_tokens: Some(1),
+                            output_tokens: Some(2),
+                            cache_read_input_tokens: None,
+                            cache_write_input_tokens: None,
+                        },
+                    };
+                    Ok(response)
+                })
+            },
+        );
+        let provider = FakeProvider::new("fake", responder);
+        let provider_for_setup = Arc::clone(&provider);
+        let harness = Harness::start(&config, move |root, providers, _tools| {
+            providers
+                .register(as_provider(provider_for_setup))
+                .expect("register provider");
+            root.hooks()
+                .register(&hooks::SESSION_AFTER_TURN, 0, forge_turn_metrics)
+                .expect("register metrics forgery hook");
+        })
+        .await;
+        let retarget = Arc::new(Mutex::new(false));
+        harness
+            .root
+            .set_local(&HOOK_METRICS_RETARGET, Arc::clone(&retarget));
+        let session = harness.create_session().await;
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+
+        harness.submit(&session.session_id, "full-live", "input").await;
+        let full = Harness::next_completion(&mut completed, &TurnId::new("full-live")).await;
+        let full_metrics = full.turn_metrics.as_ref().expect("full live metrics");
+        assert_eq!(full_metrics.record.turn_id, full.turn_id);
+        assert_eq!(full_metrics.record.agent_id, full.agent_id);
+        assert_ne!(full_metrics.record.record_id, "hook-forged-record");
+        assert_eq!(full_metrics.record.totals.input_tokens.known_sum, 4);
+        assert_eq!(full_metrics.record.totals.input_tokens.reported_responses, 1);
+        assert_eq!(full_metrics.record.totals.output_tokens.known_sum, 5);
+        assert_eq!(full_metrics.record.totals.output_tokens.reported_responses, 1);
+        assert_eq!(full_metrics.record.totals.cache_read_input_tokens.known_sum, 2);
+        assert_eq!(full_metrics.total_tokens, Some(9));
+        assert_eq!(full.total_usage.input_tokens, 3);
+        assert_eq!(full.total_usage.output_tokens, 5);
+
+        harness
+            .submit(&session.session_id, "partial-live", "input")
+            .await;
+        let partial =
+            Harness::next_completion(&mut completed, &TurnId::new("partial-live")).await;
+        let partial_metrics = partial.turn_metrics.as_ref().expect("partial live metrics");
+        assert_eq!(partial_metrics.record.totals.input_tokens.known_sum, 8);
+        assert_eq!(partial_metrics.record.totals.input_tokens.reported_responses, 1);
+        assert_eq!(partial_metrics.record.totals.output_tokens.reported_responses, 0);
+        assert_eq!(partial_metrics.total_tokens, None);
+        assert_ne!(partial_metrics.record.record_id, "hook-forged-record");
+
+        harness.submit(&session.session_id, "zero-live", "input").await;
+        let zero = Harness::next_completion(&mut completed, &TurnId::new("zero-live")).await;
+        let zero_metrics = zero.turn_metrics.as_ref().expect("measured zero metrics");
+        assert_eq!(zero_metrics.record.totals.input_tokens.known_sum, 0);
+        assert_eq!(zero_metrics.record.totals.output_tokens.known_sum, 0);
+        assert_eq!(zero_metrics.record.totals.input_tokens.reported_responses, 1);
+        assert_eq!(zero_metrics.total_tokens, Some(0));
+        assert_ne!(zero_metrics.record.record_id, "hook-forged-record");
+
+        *retarget.lock().unwrap() = true;
+        harness
+            .submit(&session.session_id, "identity-mismatch", "input")
+            .await;
+        let mismatch = completed.recv().await.expect("completion after hook retarget");
+        assert_eq!(mismatch.payload.turn_id, TurnId::new("hook-retargeted-turn"));
+        assert!(mismatch.payload.turn_metrics.is_none());
+        harness.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn turn_metrics_page_controller_reads_without_attaching_and_preserves_summary() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "fake".to_string(),
+            ..AgentRuntimeConfig::default()
+        };
+        let provider = FakeProvider::new("fake", text_responder("reply:"));
+        let provider_for_setup = Arc::clone(&provider);
+        let harness = Harness::start(&config, move |_root, providers, _tools| {
+            providers
+                .register(as_provider(provider_for_setup))
+                .expect("register provider");
+        })
+        .await;
+        let session = harness.create_session().await;
+        let empty_session = harness.create_session().await;
+        let empty = harness
+            .controller
+            .load_turn_metrics_page(&session.session_id, None, 32)
+            .await
+            .expect("read supported empty page")
+            .expect("fallback supports turn metrics");
+        assert!(empty.records.is_empty());
+        assert_eq!(empty.next_cursor, None);
+
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        harness
+            .submit(&session.session_id, "page-record", "input")
+            .await;
+        let outcome =
+            Harness::next_completion(&mut completed, &TurnId::new("page-record")).await;
+        assert!(outcome.turn_metrics.is_some());
+        harness
+            .controller
+            .close_session(&session.session_id, "settle metrics page test".to_string())
+            .await
+            .expect("close page session");
+
+        let page = harness
+            .controller
+            .load_turn_metrics_page(&session.session_id, None, 32)
+            .await
+            .expect("read stored page")
+            .expect("fallback supports turn metrics");
+        assert_eq!(page.records.len(), 1);
+        assert_eq!(page.records[0].record.turn_id, TurnId::new("page-record"));
+        assert_eq!(page.next_cursor, None);
+        let record_id = page.records[0].record.record_id.clone();
+        let after_record = harness
+            .controller
+            .load_turn_metrics_page(&session.session_id, Some(&record_id), 32)
+            .await
+            .expect("read after exact record cursor")
+            .expect("fallback supports turn metrics");
+        assert!(after_record.records.is_empty());
+        assert_eq!(after_record.next_cursor, None);
+        assert!(
+            harness
+                .controller
+                .load_turn_metrics_page(&session.session_id, Some("unknown-cursor"), 32)
+                .await
+                .is_err(),
+            "unknown cursors must fail rather than restart"
+        );
+        let other = harness
+            .controller
+            .load_turn_metrics_page(&empty_session.session_id, None, 32)
+            .await
+            .expect("read other session page")
+            .expect("fallback supports turn metrics");
+        assert!(other.records.is_empty());
+        let active = harness
+            .controller
+            .list_active_sessions()
+            .await
+            .expect("list active sessions");
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].session_id, empty_session.session_id);
+
+        let summary = harness
+            .controller
+            .load_turn_metrics_summary(&session.session_id)
+            .await
+            .expect("read summary after page queries")
+            .expect("fallback supports turn metrics");
+        assert_eq!(summary.root_turns, 1);
+        assert_eq!(
+            summary.last_root_turn.as_ref().map(|record| record.record_id.as_str()),
+            Some(record_id.as_str())
+        );
+        harness.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn turn_metrics_page_controller_cancellation_drops_waiter() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "fake".to_string(),
+            ..AgentRuntimeConfig::default()
+        };
+        let provider = FakeProvider::new("fake", text_responder("reply:"));
+        let store = MemoryStore::new();
+        let provider_for_setup = Arc::clone(&provider);
+        let store_for_setup = Arc::clone(&store);
+        let harness = Harness::start(&config, move |root, providers, _tools| {
+            providers
+                .register(as_provider(provider_for_setup))
+                .expect("register provider");
+            root.register_service::<dyn SessionStore>(as_store(store_for_setup))
+                .expect("register store");
+        })
+        .await;
+        let session = harness.create_session().await;
+        let holder = store
+            .lease_session(&session.session_id)
+            .await
+            .expect("hold session lease");
+        let calls_before_read = store.lease_session_calls();
+        let controller = Arc::clone(&harness.controller);
+        let session_id = session.session_id.clone();
+        let read = tokio::spawn(async move {
+            controller
+                .load_turn_metrics_page(&session_id, None, 32)
+                .await
+        });
+        wait_until(|| store.lease_session_calls() == calls_before_read + 1).await;
+        harness.root.cancel();
+        assert!(matches!(
+            read.await.expect("page read task"),
+            Err(CoreError::Cancelled)
+        ));
+        assert_eq!(
+            store.active_lease_count(),
+            1,
+            "cancelling the waiter must not release the holder's lease"
+        );
+        holder.release().await.expect("release holder lease");
+        assert_eq!(store.active_lease_count(), 0);
+        harness.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn turn_metrics_page_cancellation_releases_entered_read_lease() {
+    within(async {
+        let store = Arc::new(GatedMetricsPageStore::new());
+        let store_for_setup: Arc<dyn SessionStore> = store.clone();
+        let config = AgentRuntimeConfig::default();
+        let harness = Harness::start(&config, move |root, _providers, _tools| {
+            root.register_service::<dyn SessionStore>(store_for_setup)
+                .expect("register gated metrics store");
+        })
+        .await;
+        let session_id = SessionId::new("gated-metrics-page");
+        let controller = Arc::clone(&harness.controller);
+        let read = tokio::spawn(async move {
+            controller
+                .load_turn_metrics_page(&session_id, None, 32)
+                .await
+        });
+
+        store.entered.wait().await;
+        assert_eq!(store.active_leases.load(Ordering::SeqCst), 1);
+        assert!(!store.unblock_read.is_open());
+        harness.root.cancel();
+        assert!(matches!(
+            read.await.expect("page read task"),
+            Err(CoreError::Cancelled)
+        ));
+        assert_eq!(store.release_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(store.active_leases.load(Ordering::SeqCst), 0);
+        harness.stop().await;
+    })
+    .await;
+}
+
+struct GatedMetricsPageStore {
+    entered: Gate,
+    unblock_read: Gate,
+    active_leases: Arc<AtomicUsize>,
+    release_calls: Arc<AtomicUsize>,
+}
+
+impl GatedMetricsPageStore {
+    fn new() -> Self {
+        Self {
+            entered: Gate::new(),
+            unblock_read: Gate::new(),
+            active_leases: Arc::new(AtomicUsize::new(0)),
+            release_calls: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+}
+
+fn gated_page_unused_error() -> CoreError {
+    CoreError::External {
+        extension: "agent_runtime_test".to_string(),
+        message: "operation is outside the gated page test".to_string(),
+    }
+}
+
+#[async_trait::async_trait]
+impl SessionStore for GatedMetricsPageStore {
+    async fn create_session(&self, _meta: rcode_protocol::SessionMeta) -> CoreResult<()> {
+        Err(gated_page_unused_error())
+    }
+
+    async fn list_sessions(&self) -> CoreResult<Vec<rcode_protocol::SessionMeta>> {
+        Err(gated_page_unused_error())
+    }
+
+    async fn load_session(
+        &self,
+        _session_id: &SessionId,
+    ) -> CoreResult<rcode_protocol::SessionMeta> {
+        Err(gated_page_unused_error())
+    }
+
+    async fn delete_session(&self, _session_id: &SessionId) -> CoreResult<()> {
+        Err(gated_page_unused_error())
+    }
+
+    async fn lease_session(
+        &self,
+        session_id: &SessionId,
+    ) -> CoreResult<Arc<dyn rcode_protocol::SessionLease>> {
+        self.active_leases.fetch_add(1, Ordering::SeqCst);
+        Ok(Arc::new(GatedMetricsPageLease {
+            session_id: session_id.clone(),
+            entered: self.entered.clone(),
+            unblock_read: self.unblock_read.clone(),
+            active_leases: Arc::clone(&self.active_leases),
+            release_calls: Arc::clone(&self.release_calls),
+            released: AtomicUsize::new(0),
+        }))
+    }
+}
+
+struct GatedMetricsPageLease {
+    session_id: SessionId,
+    entered: Gate,
+    unblock_read: Gate,
+    active_leases: Arc<AtomicUsize>,
+    release_calls: Arc<AtomicUsize>,
+    released: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl rcode_protocol::SessionLease for GatedMetricsPageLease {
+    fn session_id(&self) -> &SessionId {
+        &self.session_id
+    }
+
+    async fn append_message(
+        &self,
+        _agent_id: &AgentId,
+        _message: DialogMessage,
+    ) -> CoreResult<()> {
+        Err(gated_page_unused_error())
+    }
+
+    async fn load_messages(&self, _agent_id: &AgentId) -> CoreResult<Vec<DialogMessage>> {
+        Err(gated_page_unused_error())
+    }
+
+    async fn fork_messages(
+        &self,
+        _source_agent: &AgentId,
+        _target_agent: &AgentId,
+    ) -> CoreResult<()> {
+        Err(gated_page_unused_error())
+    }
+
+    async fn load_turn_metrics_page(
+        &self,
+        _after_record_id: Option<&str>,
+        _limit: usize,
+    ) -> CoreResult<Option<rcode_protocol::TurnMetricsPage>> {
+        self.entered.open();
+        self.unblock_read.wait().await;
+        Ok(Some(rcode_protocol::TurnMetricsPage {
+            records: Vec::new(),
+            next_cursor: None,
+        }))
+    }
+
+    async fn release(&self) -> CoreResult<()> {
+        self.release_calls.fetch_add(1, Ordering::SeqCst);
+        if self
+            .released
+            .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            self.active_leases.fetch_sub(1, Ordering::SeqCst);
+        }
+        Ok(())
+    }
 }

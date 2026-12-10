@@ -19,9 +19,13 @@ use crate::runtime::StoreRuntime;
 use rcode_core::CoreResult;
 use rcode_protocol::{
     child_history_prefix, AgentId, ChildConversation, DialogMessage, SessionId, SessionLease,
-    SessionMeta, TurnMetricsRecord, TurnMetricsSummary, TurnMetricsTotals,
+    SessionMeta, TurnMetricsPage, TurnMetricsRecord, TurnMetricsSummary, TurnMetricsTotals,
+    TurnMetricsView, TURN_METRICS_PAGE_MAX_LIMIT,
 };
-use std::collections::{BTreeMap, HashMap};
+use rcode_protocol::prompt_cache::{
+    PromptCacheStrategy, SessionPromptCache, SessionPromptCacheState,
+};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{OwnedMutexGuard, RwLock};
 
@@ -58,6 +62,7 @@ struct MemorySession {
     contexts: Mutex<HashMap<AgentId, Arc<Mutex<Vec<DialogMessage>>>>>,
     turn_metrics: Mutex<Vec<TurnMetricsRecord>>,
     child_conversations: Mutex<HashMap<AgentId, ChildConversation>>,
+    prompt_cache: Mutex<SessionPromptCacheState>,
 }
 
 impl MemorySession {
@@ -67,6 +72,7 @@ impl MemorySession {
             contexts: Mutex::new(HashMap::new()),
             turn_metrics: Mutex::new(Vec::new()),
             child_conversations: Mutex::new(HashMap::new()),
+            prompt_cache: Mutex::new(SessionPromptCacheState::default()),
         }
     }
 
@@ -85,6 +91,7 @@ impl MemorySession {
             contexts: Mutex::new(contexts),
             turn_metrics: Mutex::new(state.turn_metrics),
             child_conversations: Mutex::new(child_conversations),
+            prompt_cache: Mutex::new(SessionPromptCacheState::default()),
         }
     }
 
@@ -428,6 +435,49 @@ impl SessionLease for MemorySessionLease {
         Ok(Some(summary))
     }
 
+    // Spec: STR-API-05
+    async fn load_turn_metrics_page(
+        &self,
+        after_record_id: Option<&str>,
+        limit: usize,
+    ) -> CoreResult<Option<TurnMetricsPage>> {
+        let _state = self.open().await?;
+        if !(1..=TURN_METRICS_PAGE_MAX_LIMIT).contains(&limit) {
+            return Err(crate::common::data_error(
+                "turn metrics page limit is outside the supported range",
+            ));
+        }
+        let session = self.store.session(&self.session_id)?;
+        let meta = crate::locks::lock_or_recover(&session.meta);
+        if &meta.session_id != &self.session_id {
+            return Err(crate::common::data_error("session metadata identity mismatch"));
+        }
+        drop(meta);
+
+        let records = crate::locks::lock_or_recover(&session.turn_metrics);
+        let start = match after_record_id {
+            Some(cursor) => records
+                .iter()
+                .position(|record| record.record_id.as_str() == cursor)
+                .map(|index| index + 1)
+                .ok_or_else(|| crate::common::data_error("turn metrics cursor was not found"))?,
+            None => 0,
+        };
+        let end = start.saturating_add(limit).min(records.len());
+        let page_records = records[start..end]
+            .iter()
+            .cloned()
+            .map(TurnMetricsView::from)
+            .collect();
+        let next_cursor = if end < records.len() {
+            Some(records[end - 1].record_id.clone())
+        } else {
+            None
+        };
+        Ok(Some(TurnMetricsPage { records: page_records, next_cursor }))
+    }
+
+
     async fn register_child_conversation(
         &self,
         conversation: &ChildConversation,
@@ -462,6 +512,29 @@ impl SessionLease for MemorySessionLease {
             .cloned();
         Ok(conversation)
     }
+    async fn load_prompt_cache(&self, agent_id: &AgentId) -> CoreResult<Vec<SessionPromptCache>> {
+        let _state = self.open().await?;
+        id::validate_agent_id(agent_id)?;
+        let session = self.store.session(&self.session_id)?;
+        let cache = crate::locks::lock_or_recover(&session.prompt_cache);
+        Ok(cache.records(agent_id))
+    }
+
+    async fn store_prompt_cache(
+        &self,
+        agent_id: &AgentId,
+        records: &[SessionPromptCache],
+    ) -> CoreResult<bool> {
+        let _state = self.open().await?;
+        id::validate_agent_id(agent_id)?;
+        validate_prompt_cache_records(records)?;
+        let session = self.store.session(&self.session_id)?;
+        crate::locks::lock_or_recover(&session.prompt_cache)
+            .merge(agent_id, records)
+            .map_err(|_| crate::common::data_error("prompt cache update was rejected"))?;
+        Ok(true)
+    }
+
     async fn release(&self) -> CoreResult<()> {
         let mut state = self.state.write().await;
         if state.released {
@@ -473,6 +546,43 @@ impl SessionLease for MemorySessionLease {
             None => Ok(()),
         }
     }
+}
+
+fn validate_prompt_cache_records(records: &[SessionPromptCache]) -> CoreResult<()> {
+    if records.is_empty() {
+        return Ok(());
+    }
+    if records.len() == 1 {
+        return prompt_cache_record_is_valid(&records[0])
+            .then_some(())
+            .ok_or_else(|| crate::common::data_error("invalid prompt cache records"));
+    }
+    let mut bindings = HashSet::with_capacity(records.len());
+    for record in records {
+        if !prompt_cache_record_is_valid(record)
+            || !bindings.insert((record.binding.version, record.binding.digest.as_str()))
+        {
+            return Err(crate::common::data_error("invalid prompt cache records"));
+        }
+    }
+    Ok(())
+}
+
+fn prompt_cache_record_is_valid(record: &SessionPromptCache) -> bool {
+    record.version == 1
+        && record.binding.version == 1
+        && is_cache_digest(&record.binding.digest)
+        && match &record.strategy {
+            PromptCacheStrategy::OpenaiResponses { affinity } => is_cache_digest(affinity),
+            PromptCacheStrategy::AnthropicMessagesAuto | PromptCacheStrategy::Implicit => true,
+        }
+}
+
+fn is_cache_digest(digest: &str) -> bool {
+    digest.len() == 64
+        && digest
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 fn fork_child_contexts(

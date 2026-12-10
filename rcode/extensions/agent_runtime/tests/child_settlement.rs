@@ -5,17 +5,18 @@ mod common;
 
 use async_trait::async_trait;
 use common::{
-    as_executor, as_provider, subagent_spec, within, FakeExecutor, FakeProvider, Gate, Harness,
-    MemoryStore, Respond,
+    as_cache_provider, as_executor, as_provider, as_store, subagent_spec, within, FakeExecutor, FakeProvider,
+    Gate, Harness, MemoryStore, PromptCacheOutcome, PromptCacheProvider, PromptCacheRespond, Respond,
 };
 use futures_util::FutureExt;
 use rcode_agent_runtime::AgentRuntimeConfig;
 use rcode_core::{BoxFuture, CoreError, CoreResult, EventReceiver, HookOutcome, Scope};
 use rcode_protocol::{
     hooks, keys, topics, AgentId, ChildConversation, ContextMode, DialogMessage, LlmRequest,
-    LlmResponse, Role, SessionId, SessionLease, SessionMeta, SessionStore, SubagentResult,
-    SubagentResultHookPayload, SubagentSpawner, ToolCallRequest, ToolCallResult,
-    TurnCompletionStatus, TurnId, TurnMetricsRecord, TurnMetricsSummary,
+    LlmResponse, PromptCacheBinding, PromptCacheCandidate, PromptCacheStrategy, Role, SessionId,
+    SessionLease, SessionMeta, SessionStore, SubagentResult, SubagentResultHookPayload,
+    SubagentSpawner, TokenMeasurements, ToolCallRequest, ToolCallResult, TurnCompletionStatus, TurnId,
+    TurnMetricsRecord, TurnMetricsSummary,
 };
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -882,6 +883,193 @@ async fn child_deadline_can_resume_same_id_immediately_under_root_lease() {
         let lease_ids: Vec<_> = store.lease_ops().iter().map(|operation| operation.lease_id).collect();
         assert!(!lease_ids.is_empty());
         assert!(lease_ids.iter().all(|lease_id| *lease_id == lease_ids[0]));
+        harness.stop().await;
+    })
+    .await;
+}
+#[tokio::test]
+async fn child_deadline_cancels_blocked_prompt_cache_load_and_reuses_lease() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "cache-child".to_string(),
+            stream_responses: false,
+            max_concurrent_subagents: 1,
+            ..AgentRuntimeConfig::default()
+        };
+        let store = MemoryStore::new();
+        let hold_cache_load = Gate::new();
+        let load_gate_armed = Gate::new();
+        let load_signals = Arc::new(Mutex::new(None::<(Gate, Gate)>));
+        let candidate = PromptCacheCandidate {
+            version: 1,
+            binding: PromptCacheBinding {
+                version: 1,
+                digest: "a".repeat(64),
+            },
+            strategy: PromptCacheStrategy::Implicit,
+        };
+        let measured = TokenMeasurements {
+            input_tokens: Some(13),
+            output_tokens: Some(3),
+            cache_write_input_tokens: Some(1),
+            ..TokenMeasurements::default()
+        };
+        let responder: PromptCacheRespond = Arc::new({
+            let store = Arc::clone(&store);
+            let hold_cache_load = hold_cache_load.clone();
+            let load_gate_armed = load_gate_armed.clone();
+            let load_signals = Arc::clone(&load_signals);
+            let candidate = candidate.clone();
+            move |scope, invocation, _index| {
+                let (_, depth, _) = request_context(&scope);
+                let last_is_tool_result = invocation
+                    .request
+                    .messages
+                    .last()
+                    .is_some_and(|message| message.role == Role::Tool);
+                let user = last_user(&invocation.request).to_string();
+                let store = Arc::clone(&store);
+                let hold_cache_load = hold_cache_load.clone();
+                let load_gate_armed = load_gate_armed.clone();
+                let load_signals = Arc::clone(&load_signals);
+                let candidate = candidate.clone();
+                Box::pin(async move {
+                    match (depth, user.as_str(), last_is_tool_result) {
+                        (0, _, false) => {
+                            let signals =
+                                store.hold_next_prompt_cache_load_until(hold_cache_load);
+                            *load_signals.lock().unwrap() = Some(signals);
+                            load_gate_armed.open();
+                            Ok(PromptCacheOutcome::Complete {
+                                response: common::tool_response(
+                                    "run child with a blocked cache read",
+                                    vec![common::tool_call("cache-child", "delegate", &[])],
+                                ),
+                                candidate: None,
+                            })
+                        }
+                        (0, _, true) => Ok(PromptCacheOutcome::Complete {
+                            response: common::text_response("parent completed"),
+                            candidate: None,
+                        }),
+                        (1, "resume after cache deadline", _) => {
+                            let mut response = common::text_response("child resumed");
+                            response.usage.measured = measured;
+                            Ok(PromptCacheOutcome::Complete {
+                                response,
+                                candidate: Some(candidate),
+                            })
+                        }
+                        (1, "deadline child", _) => {
+                            panic!("child provider dispatch occurred before its cache load")
+                        }
+                        _ => panic!("unexpected cache child request: depth={depth}, user={user:?}"),
+                    }
+                })
+            }
+        });
+        let provider = PromptCacheProvider::new("cache-child", responder);
+        let executor = FakeExecutor::new(Arc::new(
+            move |scope: Scope,
+                  _batch_id: String,
+                  calls: Vec<ToolCallRequest>|
+                  -> BoxFuture<'static, CoreResult<Vec<ToolCallResult>>> {
+                Box::pin(async move {
+                    let (_, depth, _) = request_context(&scope);
+                    assert_eq!(depth, 0);
+                    let spawner = scope.require_service::<dyn SubagentSpawner>()?;
+                    let mut first_spec =
+                        subagent_spec("deadline child", ContextMode::Isolated);
+                    first_spec.timeout_ms = Some(100);
+                    let first = spawner.run_subagent(&scope, None, first_spec).await?;
+                    assert_eq!(first.status, TurnCompletionStatus::Failed);
+
+                    let mut resume_spec =
+                        subagent_spec("resume after cache deadline", ContextMode::Isolated);
+                    resume_spec.resume_agent_id = Some(first.child_agent_id.clone());
+                    let resumed = spawner.run_subagent(&scope, None, resume_spec).await?;
+                    assert_eq!(resumed.child_agent_id, first.child_agent_id);
+                    assert_eq!(resumed.status, TurnCompletionStatus::Completed);
+                    Ok(common::ok_results(&calls))
+                })
+            },
+        ));
+        let provider_setup = Arc::clone(&provider);
+        let executor_setup = Arc::clone(&executor);
+        let store_setup = Arc::clone(&store);
+        let harness = Harness::start(&config, move |root, providers, _tools| {
+            providers.register(as_cache_provider(provider_setup)).unwrap();
+            root.register_service::<dyn rcode_protocol::ToolExecutor>(as_executor(executor_setup))
+                .unwrap();
+            root.register_service::<dyn SessionStore>(as_store(store_setup))
+                .unwrap();
+        })
+        .await;
+        let session = harness.create_session().await;
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        let leases_before = store.lease_session_calls();
+        let releases_before = store.lease_releases();
+
+        harness
+            .submit(&session.session_id, "cache-child-deadline", "start parent")
+            .await;
+        load_gate_armed.wait().await;
+        let (load_entered, load_dropped) = load_signals
+            .lock()
+            .unwrap()
+            .take()
+            .expect("child cache load signals were installed");
+        load_entered.wait().await;
+        load_dropped.wait().await;
+        assert!(!hold_cache_load.is_open(), "cache load remains blocked after cancellation");
+
+        let parent = Harness::next_completion(
+            &mut completed,
+            &TurnId::new("cache-child-deadline"),
+        )
+        .await;
+        assert_eq!(parent.status, TurnCompletionStatus::Completed);
+        assert_eq!(store.lease_session_calls(), leases_before + 1);
+        assert_eq!(store.lease_releases(), releases_before + 1);
+
+        let agent = store
+            .session_messages(&session.session_id)
+            .into_iter()
+            .map(|(agent, _)| agent)
+            .find(|agent| agent != &AgentId::new(format!("{}.agent-0", session.session_id.0)))
+            .expect("resumed child history");
+        let stored = store.prompt_cache(&session.session_id, &agent);
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].binding, candidate.binding);
+        assert_eq!(stored[0].usage, Some(measured));
+        let cache_ops: Vec<_> = store
+            .lease_ops()
+            .into_iter()
+            .filter(|op| {
+                op.agent_id == agent
+                    && (op.operation == "load-prompt-cache"
+                        || op.operation == "store-prompt-cache")
+            })
+            .collect();
+        assert_eq!(
+            cache_ops
+                .iter()
+                .filter(|op| op.operation == "load-prompt-cache")
+                .count(),
+            2
+        );
+        assert_eq!(
+            cache_ops
+                .iter()
+                .filter(|op| op.operation == "store-prompt-cache")
+                .count(),
+            1
+        );
+        assert!(cache_ops.iter().all(|op| op.lease_id == cache_ops[0].lease_id));
+        assert!(store
+            .lease_ops()
+            .iter()
+            .all(|op| op.lease_id == cache_ops[0].lease_id));
         harness.stop().await;
     })
     .await;

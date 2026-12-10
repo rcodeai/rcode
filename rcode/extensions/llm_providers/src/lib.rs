@@ -22,11 +22,14 @@ mod schema;
 mod sse;
 #[cfg(any(feature = "openai", feature = "anthropic", feature = "openai-compat"))]
 mod transport;
+#[cfg(any(feature = "openai", feature = "anthropic", feature = "openai-compat"))]
+use transport::ObservedHttpClient;
 
 #[cfg(feature = "anthropic")]
 pub use anthropic::AnthropicProvider;
 pub use config::{
-    ApiKeySource, EnvSource, LlmProvidersConfig, ProviderEntryConfig, ProviderSettings, SystemEnv,
+    ApiKeySource, EnvSource, LlmProvidersConfig, PromptCacheConfig, ProviderEntryConfig,
+    ProviderSettings, SystemEnv,
 };
 #[cfg(feature = "openai-compat")]
 pub use openai::OpenAiCompatProvider;
@@ -52,6 +55,7 @@ pub const CONFIG_NAMESPACE: &str = "llm_providers";
 
 const EXTENSION_NAME: &str = "rcode-llm-providers";
 
+
 /// Static extension factory discovered by `rcode-build` (`LLM-API-01`, `BLD-API-01`).
 pub fn create_extension() -> CoreResult<Arc<dyn Extension>> {
     Ok(Arc::new(LlmProvidersExtension::new()?))
@@ -59,6 +63,9 @@ pub fn create_extension() -> CoreResult<Arc<dyn Extension>> {
 
 /// `ProviderRegistry` contributor for the `"llm_providers"` namespace (`LLM-API-01`).
 pub struct LlmProvidersExtension {
+    #[cfg(any(feature = "openai", feature = "anthropic", feature = "openai-compat"))]
+    client: ObservedHttpClient,
+    #[cfg(not(any(feature = "openai", feature = "anthropic", feature = "openai-compat")))]
     client: reqwest::Client,
     env: Arc<dyn EnvSource>,
     /// Providers this extension currently owns, used to remove only its own registrations.
@@ -73,6 +80,14 @@ impl LlmProvidersExtension {
 
     /// Testable constructor with an injectable environment source (`CTR-INV-07`).
     pub fn with_env(env: Arc<dyn EnvSource>) -> CoreResult<Self> {
+        #[cfg(any(feature = "openai", feature = "anthropic", feature = "openai-compat"))]
+        let client = ObservedHttpClient::build(USER_AGENT).map_err(|error| {
+            external(format!(
+                "failed to build shared HTTP client: {}",
+                error.without_url()
+            ))
+        })?;
+        #[cfg(not(any(feature = "openai", feature = "anthropic", feature = "openai-compat")))]
         let client = reqwest::Client::builder()
             .user_agent(USER_AGENT)
             .build()
@@ -152,6 +167,7 @@ impl LlmProvidersExtension {
             extra_headers: entry.extra_headers.clone(),
         };
         let env = Arc::clone(&self.env);
+        let prompt_cache = entry.prompt_cache.clone();
         match entry.kind.as_str() {
             #[cfg(feature = "openai")]
             "openai" => Ok(Arc::new(ResponsesProvider::with_client(
@@ -160,6 +176,7 @@ impl LlmProvidersExtension {
                 settings,
                 ResponsesDialect::Openai,
                 env,
+                prompt_cache,
             )?)),
             #[cfg(feature = "openai-compat")]
             "openai_compat" => Ok(Arc::new(OpenAiCompatProvider::with_client(
@@ -167,6 +184,7 @@ impl LlmProvidersExtension {
                 provider_id,
                 settings,
                 env,
+                prompt_cache,
             )?)),
             #[cfg(feature = "openai-compat")]
             "deepseek_responses" => Ok(Arc::new(ResponsesProvider::with_client(
@@ -175,6 +193,7 @@ impl LlmProvidersExtension {
                 settings,
                 ResponsesDialect::Deepseek,
                 env,
+                prompt_cache,
             )?)),
             #[cfg(feature = "anthropic")]
             "anthropic" => Ok(Arc::new(AnthropicProvider::with_client(
@@ -182,6 +201,7 @@ impl LlmProvidersExtension {
                 provider_id,
                 settings,
                 env,
+                prompt_cache,
             )?)),
             other => Err(CoreError::Config(format!(
                 "provider '{provider_id}': unsupported kind '{other}'"

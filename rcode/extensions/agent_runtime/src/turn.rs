@@ -10,12 +10,14 @@
 use crate::config::{read_config_snapshot, AgentRuntimeConfig};
 use crate::execution_metrics::ExecutionMetrics;
 use crate::lease::SESSION_LEASE;
+use crate::prompt_cache::PromptCacheExecution;
 use crate::runtime::{ActiveTurn, RuntimeCore, SessionHandle};
 use crate::util::{lock_or_recover, now_ms};
 use crate::settlement::{
     install_root_state, ActiveToolBatchState, SettlementRegistry, ToolBatch,
 };
 use futures_util::StreamExt;
+use rcode_protocol::prompt_cache::PromptCacheStreamCandidate;
 use rcode_core::{CoreError, CoreResult, HookOutcome, Scope};
 use rcode_protocol::hooks;
 use rcode_protocol::keys;
@@ -26,8 +28,9 @@ use rcode_protocol::{
     LlmResponseChunkEvent, LlmResponseCompletedEvent, LlmResponseHookPayload, LlmStreamEvent,
     LlmThinkingChunkEvent, ModelSpec, NativeContinuationCapability, NativeContinuationDialect,
     ProviderContinuation, ProviderRegistry, Role, SessionLease, SessionModelConfig, ThinkingDisplay,
+    PromptCacheCandidate, PromptCacheContext,
     TokenUsage, ToolCallRequest, ToolCallResult, ToolDefinition, ToolExecutor, ToolRegistry,
-    TurnCompleteHookPayload, TurnCompletionStatus, TurnId, TurnInputHookPayload,
+    TurnCompleteHookPayload, TurnCompletionStatus, TurnId, TurnInputHookPayload, TurnMetricsView,
     TurnStartedEvent, TurnState, TurnSubmittedEvent, PROVIDER_CONTINUATION_KEY,
     THINKING_DISPLAY_KEY, validate_tool_history,
 };
@@ -102,10 +105,17 @@ enum LlmFailure {
     },
 }
 
+/// Candidate metadata returned by one successful provider attempt.
+enum ProviderCacheCandidate {
+    Immediate(PromptCacheCandidate),
+    Stream(PromptCacheStreamCandidate),
+}
+
 /// One successful provider attempt plus whether that attempt already streamed thinking.
 struct LlmSuccess {
     response: LlmResponse,
     thinking_streamed: bool,
+    cache_candidate: Option<ProviderCacheCandidate>,
 }
 
 enum ToolFailure {
@@ -123,6 +133,7 @@ struct ProviderAttempt {
     request: LlmRequest,
     provider: Arc<dyn LlmProvider>,
     capability: Option<NativeContinuationCapability>,
+    cache_candidate: Option<ProviderCacheCandidate>,
 }
 
 struct PinnedNativeProvider {
@@ -598,7 +609,7 @@ impl RuntimeCore {
 
         // Acquire exactly one lease before any store access and carry it through the whole turn
         // (`AGT-API-07`, `PROTO-INV-04`). Acquisition is cancellation-safe.
-        let (outcome, lease, settlement) =
+        let (outcome, lease, settlement, metrics_record) =
             match self.acquire_turn_lease(&turn_scope, session).await {
                 LeaseAcquisition::Acquired(lease) => {
                     turn_scope.set_local(&SESSION_LEASE, Arc::clone(&lease));
@@ -608,6 +619,7 @@ impl RuntimeCore {
                         &crate::execution_metrics::EXECUTION_METRICS,
                         execution_metrics.clone(),
                     );
+                    let mut prompt_cache = PromptCacheExecution::new(agent.agent_id.clone());
                     let (outcome, settlement) = match install_root_state(&turn_scope) {
                         Ok(settlement) => {
                             let mut outcome = self
@@ -618,6 +630,7 @@ impl RuntimeCore {
                                     &config,
                                     job,
                                     &lease,
+                                    &mut prompt_cache,
                                     &execution_metrics,
                                 )
                                 .await;
@@ -633,19 +646,24 @@ impl RuntimeCore {
                         }
                         Err(error) => (TurnOutcome::failed(error), None),
                     };
-                    if let Some(record) = execution_metrics.record(outcome.status) {
-                        if lease.record_turn_metrics(&record).await.is_err() {
+                    prompt_cache.store(lease.as_ref()).await;
+                    let metrics_record = execution_metrics.record(outcome.status);
+                    if let Some(record) = metrics_record.as_ref() {
+                        if lease.record_turn_metrics(record).await.is_err() {
                             tracing::warn!("failed to record turn metrics");
                         }
                     }
-                    (outcome, Some(lease), settlement)
+                    (outcome, Some(lease), settlement, metrics_record)
                 }
                 LeaseAcquisition::Cancelled => (
                     TurnOutcome::cancelled(TokenUsage::default()),
                     None,
                     None,
+                    None,
                 ),
-                LeaseAcquisition::Failed(error) => (TurnOutcome::failed(error), None, None),
+                LeaseAcquisition::Failed(error) => {
+                    (TurnOutcome::failed(error), None, None, None)
+                }
             };
 
         let event = rcode_protocol::TurnCompletedEvent {
@@ -656,6 +674,7 @@ impl RuntimeCore {
             final_content: outcome.final_content,
             error: outcome.error,
             total_usage: outcome.total_usage,
+            turn_metrics: None,
         };
         let mut payload = TurnCompleteHookPayload { event };
         if let Err(error) = turn_scope
@@ -665,6 +684,16 @@ impl RuntimeCore {
         {
             tracing::warn!(%error, "session.after_turn hook chain failed");
         }
+        payload.event.turn_metrics = None;
+        if let Some(record) = metrics_record {
+            if payload.event.session_id == session.session_id
+                && payload.event.agent_id == agent.agent_id
+                && payload.event.turn_id == job.turn_id
+            {
+                payload.event.turn_metrics = Some(TurnMetricsView::from(record));
+            }
+        }
+
 
         if let Some(settlement) = settlement {
             if let Err(error) = settlement.settle_all().await {
@@ -726,6 +755,7 @@ impl RuntimeCore {
             final_content: None,
             error: Some(error),
             total_usage: TokenUsage::default(),
+            turn_metrics: None,
         };
         self.publish_logged(
             &session.scope,
@@ -744,8 +774,17 @@ impl RuntimeCore {
         config: &AgentRuntimeConfig,
         job: &TurnSubmittedEvent,
         lease: &Arc<dyn SessionLease>,
+        prompt_cache: &mut PromptCacheExecution,
         execution_metrics: &ExecutionMetrics,
     ) -> TurnOutcome {
+        tokio::select! {
+            biased;
+            _ = turn_scope.cancellation().cancelled() => {
+                return TurnOutcome::cancelled(TokenUsage::default());
+            }
+            _ = prompt_cache.load(lease.as_ref()) => {}
+        }
+
         // Spec: AGT-ACC-15
         let session_meta = session.meta();
         let session_model = match SessionModelConfig::from_metadata(&session_meta.metadata) {
@@ -820,6 +859,7 @@ impl RuntimeCore {
             config.temperature,
             config.max_tokens,
             lease,
+            prompt_cache,
             execution_metrics,
         )
         .await
@@ -841,8 +881,17 @@ impl RuntimeCore {
         max_tokens: Option<u32>,
         system_prompt: Option<String>,
         lease: &Arc<dyn SessionLease>,
+        prompt_cache: &mut PromptCacheExecution,
         execution_metrics: &ExecutionMetrics,
     ) -> TurnOutcome {
+        tokio::select! {
+            biased;
+            _ = turn_scope.cancellation().cancelled() => {
+                return TurnOutcome::cancelled(TokenUsage::default());
+            }
+            _ = prompt_cache.load(lease.as_ref()) => {}
+        }
+
         let task_message = DialogMessage::user(task.to_string(), now_ms());
         if let Err(error) =
             append_history_message(turn_scope, &agent.agent_id, lease, task_message).await {
@@ -860,6 +909,7 @@ impl RuntimeCore {
             temperature,
             max_tokens,
             lease,
+            prompt_cache,
             execution_metrics,
         )
         .await
@@ -879,6 +929,7 @@ impl RuntimeCore {
         temperature: Option<f32>,
         max_tokens: Option<u32>,
         lease: &Arc<dyn SessionLease>,
+        prompt_cache: &mut PromptCacheExecution,
         execution_metrics: &ExecutionMetrics,
     ) -> TurnOutcome {
         let Some(initial_candidate) = candidates.first() else {
@@ -1157,6 +1208,7 @@ impl RuntimeCore {
                         turn_id,
                         &provider_impl,
                         &request,
+                        prompt_cache.context(),
                         config,
                     )
                     .await
@@ -1168,6 +1220,7 @@ impl RuntimeCore {
                             request,
                             provider: provider_impl,
                             capability,
+                            cache_candidate: success.cache_candidate,
                         });
                         break;
                     }
@@ -1238,8 +1291,10 @@ impl RuntimeCore {
                 Ok(native) => native,
                 Err(error) => return TurnOutcome::failed(error),
             };
+            let provider_usage = response.usage.measured;
+            let provider_finish_reason = response.finish_reason;
             if attempt.is_some() {
-                execution_metrics.observe_provider(response.usage.measured);
+                execution_metrics.observe_provider(provider_usage);
             }
 
             let mut response_payload = LlmResponseHookPayload {
@@ -1269,6 +1324,21 @@ impl RuntimeCore {
             }
             if let Err(error) = validate_tool_calls(&response.message.tool_calls) {
                 return TurnOutcome::failed(error);
+            }
+            if matches!(
+                provider_finish_reason,
+                FinishReason::Stop | FinishReason::ToolCalls
+            ) {
+                let candidate = attempt
+                    .as_mut()
+                    .and_then(|attempt| attempt.cache_candidate.take())
+                    .and_then(|candidate| match candidate {
+                        ProviderCacheCandidate::Immediate(candidate) => Some(candidate),
+                        ProviderCacheCandidate::Stream(candidate) => candidate.into_approved(),
+                    });
+                if let Some(candidate) = candidate {
+                    prompt_cache.accept(candidate, provider_usage);
+                }
             }
 
             // Completed thinking contributes only when it is a valid nonempty string (`AGT-API-04`).
@@ -1457,6 +1527,7 @@ impl RuntimeCore {
         turn_id: &TurnId,
         provider: &Arc<dyn LlmProvider>,
         request: &LlmRequest,
+        cache_context: &PromptCacheContext,
         config: &AgentRuntimeConfig,
     ) -> Result<LlmSuccess, LlmFailure> {
         let timeout_ms = config.request_timeout_ms;
@@ -1474,6 +1545,7 @@ impl RuntimeCore {
                     turn_id,
                     provider,
                     request,
+                    cache_context,
                     timeout_ms,
                 )
                 .await
@@ -1485,12 +1557,15 @@ impl RuntimeCore {
                     }
                     result = tokio::time::timeout(
                         Duration::from_millis(timeout_ms),
-                        provider.complete(turn_scope, request),
+                        provider.complete_with_cache(turn_scope, request, cache_context),
                     ) => match result {
                         Ok(response) => response
-                            .map(|response| LlmSuccess {
-                                response,
+                            .map(|cached| LlmSuccess {
+                                response: cached.response,
                                 thinking_streamed: false,
+                                cache_candidate: cached
+                                    .candidate
+                                    .map(ProviderCacheCandidate::Immediate),
                             })
                             .map_err(|error| LlmFailure::Error {
                                 error,
@@ -1536,6 +1611,7 @@ impl RuntimeCore {
         turn_id: &TurnId,
         provider: &Arc<dyn LlmProvider>,
         request: &LlmRequest,
+        cache_context: &PromptCacheContext,
         timeout_ms: u64,
     ) -> Result<LlmSuccess, LlmFailure> {
         let stream = tokio::select! {
@@ -1545,7 +1621,7 @@ impl RuntimeCore {
             }
             result = tokio::time::timeout(
                 Duration::from_millis(timeout_ms),
-                provider.stream(turn_scope, request),
+                provider.stream_with_cache(turn_scope, request, cache_context),
             ) => match result {
                 Ok(Ok(stream)) => stream,
                 Ok(Err(error)) => return Err(LlmFailure::Error {
@@ -1563,7 +1639,10 @@ impl RuntimeCore {
                 }
             },
         };
-        let mut stream = stream;
+        let candidate = stream
+            .candidate
+            .map(ProviderCacheCandidate::Stream);
+        let mut stream = stream.stream;
         let mut emitted_progress = false;
         let mut thinking_streamed = false;
 
@@ -1643,6 +1722,7 @@ impl RuntimeCore {
             Some(response) => Ok(LlmSuccess {
                 response,
                 thinking_streamed,
+                cache_candidate: candidate,
             }),
             None => Err(LlmFailure::Error {
                 error: CoreError::External {

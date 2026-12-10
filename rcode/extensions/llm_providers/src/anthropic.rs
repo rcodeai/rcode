@@ -2,18 +2,18 @@
 //!
 //! Spec: LLM-API-01, LLM-API-03, LLM-ACC-02, LLM-ACC-03
 
-use crate::config::{EnvSource, ProviderSettings};
+use crate::config::{EnvSource, PromptCacheConfig, ProviderSettings};
 use crate::schema::{json_kind, map_finish_reason, tool_json_schema, validate_tool_call_ids};
 use crate::sse::{stream_response, Assembled, AssembledDelta, SseAssembler, SseEvent};
-use crate::transport::{AuthStyle, WireClient};
+use crate::transport::{AuthStyle, ObservedHttpClient, RedirectMode, WireClient};
 use crate::{external, now_ms};
-use reqwest::Client;
 use rcode_core::{CoreResult, Scope};
 use rcode_protocol::{
-    native_continuation_prefix_bytes, DialogMessage, LlmEventStream, LlmProvider, LlmRequest,
-    LlmResponse, NativeContinuationCapability, NativeContinuationDialect, Role, ThinkingLevel,
-    TokenMeasurements, TokenUsage, ToolCallRequest, PROVIDER_CONTINUATION_KEY,
-    TOOL_RESULT_IS_ERROR_KEY,
+    native_continuation_prefix_bytes, DialogMessage, LlmEventStream, LlmPromptCacheResponse,
+    LlmPromptCacheStream, LlmProvider, LlmRequest, LlmResponse, NativeContinuationCapability,
+    NativeContinuationDialect, PromptCacheCandidate, PromptCacheContext,
+    PromptCacheStreamCandidate, PromptCacheStrategy, Role, ThinkingLevel, TokenMeasurements,
+    TokenUsage, ToolCallRequest, PROVIDER_CONTINUATION_KEY, TOOL_RESULT_IS_ERROR_KEY,
 };
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -25,6 +25,31 @@ use std::sync::Arc;
 /// Anthropic's Messages API requires an explicit output cap; this is used only when the request
 /// leaves `max_tokens` unset.
 const DEFAULT_MAX_TOKENS: u32 = 4096;
+/// Exact Anthropic model IDs documented as supporting prompt caching.
+const ANTHROPIC_PROMPT_CACHE_MODELS: &[&str] = &[
+    "claude-fable-5-2",
+    "claude-mythos-5-2",
+    "claude-fable-5-1",
+    "claude-mythos-5-1",
+    "claude-fable-5",
+    "claude-mythos-5",
+    "claude-mythos-preview",
+    "claude-opus-5-5",
+    "claude-opus-5",
+    "claude-sonnet-5-5",
+    "claude-sonnet-5",
+    "claude-haiku-5-5",
+    "claude-haiku-4-5-20251001",
+    "claude-opus-4-8",
+    "claude-opus-4-7",
+    "claude-opus-4-6",
+    "claude-sonnet-4-6",
+    "claude-opus-4-5-20251101",
+];
+
+fn supports_anthropic_prompt_cache(model: &str) -> bool {
+    ANTHROPIC_PROMPT_CACHE_MODELS.contains(&model)
+}
 
 /// Anthropic Messages API provider (`LLM-API-01`).
 pub struct AnthropicProvider {
@@ -39,24 +64,22 @@ impl AnthropicProvider {
         settings: ProviderSettings,
         env: Arc<dyn EnvSource>,
     ) -> CoreResult<Self> {
-        let client = Client::builder()
-            .user_agent(crate::USER_AGENT)
-            .build()
-            .map_err(|error| {
-                external(format!(
-                    "failed to build HTTP client: {}",
-                    error.without_url()
-                ))
-            })?;
-        Self::with_client(client, provider_id, settings, env)
+        let client = ObservedHttpClient::build(crate::USER_AGENT).map_err(|error| {
+            external(format!(
+                "failed to build HTTP client: {}",
+                error.without_url()
+            ))
+        })?;
+        Self::with_client(client, provider_id, settings, env, None)
     }
 
     /// Builds a provider over an existing shared client (used by the extension).
     pub(crate) fn with_client(
-        client: Client,
+        client: ObservedHttpClient,
         provider_id: impl Into<String>,
         settings: ProviderSettings,
         env: Arc<dyn EnvSource>,
+        prompt_cache: Option<PromptCacheConfig>,
     ) -> CoreResult<Self> {
         let native_continuation = settings
             .native_context_scope
@@ -73,12 +96,123 @@ impl AnthropicProvider {
             &[("anthropic-version", "2023-06-01")],
             AuthStyle::XApiKey,
             env,
-        )?;
+        )?
+        .with_prompt_cache(prompt_cache, Some(("api.anthropic.com", "/v1/messages")))?;
         Ok(Self {
             wire,
             native_continuation,
         })
     }
+    fn prepare_request(
+        &self,
+        req: &LlmRequest,
+        stream: bool,
+    ) -> CoreResult<PreparedAnthropicRequest> {
+        let cache_control = self.wire.cache_control_enabled()
+            && self
+                .wire
+                .prompt_cache_settings()
+                .is_some_and(|policy| policy.explicit_writes)
+            && supports_anthropic_prompt_cache(&req.model);
+        let (body, native_continuation) = request_body(
+            req,
+            stream,
+            self.wire.provider_id(),
+            self.native_continuation(),
+            cache_control,
+        )?;
+        Ok(PreparedAnthropicRequest {
+            body,
+            native_continuation,
+            redirect_mode: if cache_control {
+                RedirectMode::Disabled
+            } else {
+                RedirectMode::Normal
+            },
+        })
+    }
+
+    fn prompt_cache_candidate(&self, req: &LlmRequest) -> Option<PromptCacheCandidate> {
+        if !self.wire.cache_control_enabled()
+            || !supports_anthropic_prompt_cache(&req.model)
+        {
+            return None;
+        }
+        Some(PromptCacheCandidate {
+            version: 1,
+            binding: self
+                .wire
+                .prompt_cache_binding(&req.model, "anthropic_messages")?,
+            strategy: PromptCacheStrategy::AnthropicMessagesAuto,
+        })
+    }
+
+    async fn complete_request(
+        &self,
+        scope: &Scope,
+        req: &LlmRequest,
+    ) -> CoreResult<(LlmResponse, bool)> {
+        let prepared = self.prepare_request(req, false)?;
+        let PreparedAnthropicRequest {
+            body,
+            native_continuation,
+            redirect_mode,
+        } = prepared;
+        let provider_id = self.wire.provider_id();
+        self.wire
+            .send_json_with_redirect_mode(
+                scope,
+                req,
+                &body,
+                "Messages",
+                redirect_mode,
+                |bytes| {
+                    let value: Value = serde_json::from_slice(bytes)
+                        .map_err(|_| external(format!("{provider_id} returned invalid JSON")))?;
+                    parse_message(provider_id, native_continuation.as_ref(), value)
+                },
+            )
+            .await
+    }
+
+    async fn stream_request(
+        &self,
+        scope: &Scope,
+        req: &LlmRequest,
+    ) -> CoreResult<(LlmEventStream, bool)> {
+        let prepared = self.prepare_request(req, true)?;
+        let PreparedAnthropicRequest {
+            body,
+            native_continuation,
+            redirect_mode,
+        } = prepared;
+        let idle_timeout_ms = self.wire.effective_timeout_ms(req);
+        let response = self
+            .wire
+            .send_stream_with_redirect_mode(
+                scope,
+                req,
+                &body,
+                "Messages",
+                redirect_mode,
+            )
+            .await?;
+        let response_matches_endpoint = self.wire.cache_response_matches(&response);
+        let stream = stream_response(
+            scope.clone(),
+            self.wire.provider_id().to_string(),
+            response,
+            idle_timeout_ms,
+            AnthropicAssembler::new(self.wire.provider_id().to_string(), native_continuation),
+        );
+        Ok((stream, response_matches_endpoint))
+    }
+}
+
+struct PreparedAnthropicRequest {
+    body: Value,
+    native_continuation: Option<NativeContinuationContext>,
+    redirect_mode: RedirectMode,
 }
 
 impl fmt::Debug for AnthropicProvider {
@@ -101,32 +235,52 @@ impl LlmProvider for AnthropicProvider {
     }
 
     async fn complete(&self, scope: &Scope, req: &LlmRequest) -> CoreResult<LlmResponse> {
-        let (body, native_continuation) =
-            request_body(req, false, self.id(), self.native_continuation())?;
-        let provider_id = self.id();
-        self.wire
-            .send_json(scope, req, &body, "Messages", |bytes| {
-                let value: Value = serde_json::from_slice(bytes)
-                    .map_err(|_| external(format!("{provider_id} returned invalid JSON")))?;
-                parse_message(provider_id, native_continuation.as_ref(), value)
-            })
+        self.complete_request(scope, req)
             .await
+            .map(|(response, _)| response)
     }
 
     async fn stream(&self, scope: &Scope, req: &LlmRequest) -> CoreResult<LlmEventStream> {
-        let (body, native_continuation) =
-            request_body(req, true, self.id(), self.native_continuation())?;
-        let idle_timeout_ms = self.wire.effective_timeout_ms(req);
-        let response = self.wire.send_stream(scope, req, &body, "Messages").await?;
-        Ok(stream_response(
-            scope.clone(),
-            self.id().to_string(),
+        self.stream_request(scope, req)
+            .await
+            .map(|(stream, _)| stream)
+    }
+
+    async fn complete_with_cache(
+        &self,
+        scope: &Scope,
+        req: &LlmRequest,
+        _cache: &PromptCacheContext,
+    ) -> CoreResult<LlmPromptCacheResponse> {
+        let (response, response_matches_endpoint) = self.complete_request(scope, req).await?;
+        let candidate = if response_matches_endpoint {
+            self.prompt_cache_candidate(req)
+        } else {
+            None
+        };
+        Ok(LlmPromptCacheResponse {
             response,
-            idle_timeout_ms,
-            AnthropicAssembler::new(self.id().to_string(), native_continuation),
-        ))
+            candidate,
+        })
+    }
+
+    async fn stream_with_cache(
+        &self,
+        scope: &Scope,
+        req: &LlmRequest,
+        _cache: &PromptCacheContext,
+    ) -> CoreResult<LlmPromptCacheStream> {
+        let (stream, response_matches_endpoint) = self.stream_request(scope, req).await?;
+        let candidate = if response_matches_endpoint {
+            self.prompt_cache_candidate(req)
+                .map(PromptCacheStreamCandidate::from)
+        } else {
+            None
+        };
+        Ok(LlmPromptCacheStream { stream, candidate })
     }
 }
+
 
 /// Request-bound metadata used to attach newly returned Anthropic continuation state.
 struct NativeContinuationContext {
@@ -142,6 +296,7 @@ fn request_body(
     stream: bool,
     provider_id: &str,
     capability: Option<&NativeContinuationCapability>,
+    cache_control: bool,
 ) -> CoreResult<(Value, Option<NativeContinuationContext>)> {
     let native_continuation = continuation_context(req, provider_id, capability)?;
     let (system, messages) = build_messages(req, provider_id, capability)?;
@@ -172,6 +327,12 @@ fn request_body(
         }
     }
     body.insert("stream".to_string(), Value::Bool(stream));
+    if cache_control {
+        body.insert(
+            "cache_control".to_string(),
+            json!({ "type": "ephemeral" }),
+        );
+    }
     if !req.tools.is_empty() {
         let mut tools = Vec::with_capacity(req.tools.len());
         for tool in &req.tools {
@@ -1400,5 +1561,225 @@ impl SseAssembler for AnthropicAssembler {
             _ => {}
         }
         Ok(Assembled { deltas, completed: None })
+    }
+}
+#[cfg(test)]
+mod prompt_cache_tests {
+    use super::*;
+    use crate::config::ApiKeySource;
+    use rcode_protocol::ProviderContinuation;
+    use std::collections::HashMap;
+
+    fn provider(
+        base_url: &str,
+        scope: Option<&str>,
+        explicit_writes: bool,
+        native_context_scope: Option<&str>,
+    ) -> AnthropicProvider {
+        let settings = ProviderSettings {
+            base_url: base_url.to_string(),
+            chat_protocol: None,
+            native_context_scope: native_context_scope.map(str::to_string),
+            api_key: Some(ApiKeySource::Env("ANTHROPIC_TEST_KEY".to_string())),
+            default_timeout_ms: None,
+            default_max_retries: None,
+            extra_headers: HashMap::new(),
+        };
+        let policy = scope.map(|scope| PromptCacheConfig {
+            scope: scope.to_string(),
+            explicit_writes,
+        });
+        let mut provider = AnthropicProvider::with_client(
+            ObservedHttpClient::build(crate::USER_AGENT).expect("build test HTTP client"),
+            "anthropic",
+            settings,
+            Arc::new(crate::config::SystemEnv),
+            policy.clone(),
+        )
+        .expect("build Anthropic provider");
+        provider.wire = provider
+            .wire
+            .with_prompt_cache_for_test(
+                policy,
+                Some(("api.anthropic.com", "/v1/messages")),
+                false,
+            )
+            .expect("configure test prompt-cache route");
+        provider
+    }
+
+    fn request(model: &str) -> LlmRequest {
+        LlmRequest {
+            provider: "anthropic".to_string(),
+            model: model.to_string(),
+            system_prompt: Some("system instructions".to_string()),
+            thinking_level: None,
+            messages: vec![DialogMessage::user("question", 1)],
+            tools: Vec::new(),
+            temperature: None,
+            max_tokens: Some(64),
+            timeout_ms: None,
+            max_retries: Some(0),
+            extra: Map::new(),
+        }
+    }
+
+    #[test]
+    fn prompt_cache_control_requires_exact_endpoint_and_documented_model() {
+        let known = provider(
+            "https://api.anthropic.com/v1",
+            Some("account-a"),
+            true,
+            None,
+        );
+        for stream in [false, true] {
+            let prepared = known
+                .prepare_request(&request("claude-opus-5-5"), stream)
+                .expect("prepare eligible cache request");
+            assert_eq!(prepared.body["cache_control"], json!({"type": "ephemeral"}));
+            assert_eq!(prepared.body["stream"], json!(stream));
+            assert!(matches!(prepared.redirect_mode, RedirectMode::Disabled));
+        }
+
+        for (base_url, model) in [
+            (
+                "https://api.anthropic.com.attacker.test/v1",
+                "claude-opus-5-5",
+            ),
+            (
+                "https://api.anthropic.com/v2",
+                "claude-opus-5-5",
+            ),
+            (
+                "https://api.anthropic.com/v1",
+                "claude-opus-5-5-latest",
+            ),
+            (
+                "https://api.anthropic.com/v1",
+                "claude-opus-5-5-20261210",
+            ),
+        ] {
+            let provider = provider(base_url, Some("account-a"), true, None);
+            let prepared = provider
+                .prepare_request(&request(model), false)
+                .expect("prepare ineligible cache request");
+            assert!(prepared.body.get("cache_control").is_none());
+            assert!(matches!(prepared.redirect_mode, RedirectMode::Normal));
+            assert!(provider.prompt_cache_candidate(&request(model)).is_none());
+        }
+    }
+
+    #[test]
+    fn prompt_cache_default_and_missing_policy_keep_ordinary_messages() {
+        for policy in [
+            provider(
+                "https://api.anthropic.com/v1",
+                Some("account-a"),
+                false,
+                None,
+            ),
+            provider("https://api.anthropic.com/v1", None, true, None),
+        ] {
+            let prepared = policy
+                .prepare_request(&request("claude-opus-5-5"), false)
+                .expect("prepare ordinary Messages request");
+            assert!(prepared.body.get("cache_control").is_none());
+            assert!(matches!(prepared.redirect_mode, RedirectMode::Normal));
+        }
+    }
+
+    #[test]
+    fn prompt_cache_candidate_is_bound_to_scope_and_exact_model() {
+        let req = request("claude-opus-5-5");
+        let first = provider(
+            "https://api.anthropic.com/v1",
+            Some("account-a"),
+            true,
+            None,
+        )
+        .prompt_cache_candidate(&req)
+        .expect("eligible cache candidate");
+        let second = provider(
+            "https://api.anthropic.com/v1",
+            Some("account-b"),
+            true,
+            None,
+        )
+        .prompt_cache_candidate(&req)
+        .expect("eligible cache candidate");
+        assert_eq!(first.version, 1);
+        assert_eq!(first.strategy, PromptCacheStrategy::AnthropicMessagesAuto);
+        assert_eq!(first.binding.version, 1);
+        assert_eq!(first.binding.digest.len(), 64);
+        assert!(first
+            .binding
+            .digest
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)));
+        assert_ne!(first.binding, second.binding);
+    }
+
+    #[test]
+    fn prompt_cache_control_preserves_native_blocks_and_system_placement() {
+        let mut req = request("claude-opus-5-5");
+        req.tools = vec![
+            rcode_protocol::ToolDefinition {
+                name: "first".to_string(),
+                description: "first tool".to_string(),
+                parameters: Vec::new(),
+                raw_json_schema: Some(json!({"type": "object", "properties": {}})),
+            },
+            rcode_protocol::ToolDefinition {
+                name: "second".to_string(),
+                description: "second tool".to_string(),
+                parameters: Vec::new(),
+                raw_json_schema: Some(json!({"type": "object", "properties": {}})),
+            },
+        ];
+        let native_content = json!([
+            {
+                "type": "thinking",
+                "thinking": "private plan",
+                "signature": "signature",
+            },
+            {
+                "type": "text",
+                "text": "native answer",
+                "cache_control": {"type": "ephemeral"},
+                "vendor_text": {"segment": 2},
+            },
+            {"type": "future_native_block", "payload": [1, 2, 3]},
+        ]);
+        let mut assistant = DialogMessage::assistant("native answer", Vec::new(), 2);
+        assistant.extra.insert(
+            PROVIDER_CONTINUATION_KEY.to_string(),
+            serde_json::to_value(ProviderContinuation {
+                version: 1,
+                provider: req.provider.clone(),
+                model: req.model.clone(),
+                dialect: NativeContinuationDialect::AnthropicMessages,
+                scope: "native-scope".to_string(),
+                payload: native_content.clone(),
+                prefix: prefix_fingerprint(&req, req.messages.len(), "anthropic")
+                    .expect("prefix fingerprint"),
+            })
+            .expect("serialize continuation"),
+        );
+        req.messages.push(assistant);
+
+        let provider = provider(
+            "https://api.anthropic.com/v1",
+            Some("account-a"),
+            true,
+            Some("native-scope"),
+        );
+        let prepared = provider
+            .prepare_request(&req, false)
+            .expect("prepare native replay");
+        assert_eq!(prepared.body["system"], json!("system instructions"));
+        assert_eq!(prepared.body["tools"][0]["name"], json!("first"));
+        assert_eq!(prepared.body["tools"][1]["name"], json!("second"));
+        assert_eq!(prepared.body["messages"][1]["content"], native_content);
+        assert_eq!(prepared.body["cache_control"], json!({"type": "ephemeral"}));
     }
 }

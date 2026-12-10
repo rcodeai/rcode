@@ -12,11 +12,12 @@ use rcode_core::{
     CoreResult, EventReceiver, EventTopic, Extension, QuiescePhase, Scope, ScopeFilter,
 };
 use rcode_protocol::{
-    keys, AgentId, ChildConversation, DialogMessage, FinishReason, LlmEventStream, LlmProvider,
-    LlmRequest, LlmResponse, LlmStreamEvent, ProviderRegistry, SessionController, SessionId,
-    SessionMeta, SessionStore, SubagentSpawner, ToolCallRequest, ToolCallResult, ToolExecutor,
-    ToolRegistry, TokenUsage, TurnId, TurnMetricsRecord, TurnMetricsSummary, TurnMetricsTotals,
-    TurnSubmittedEvent,
+    keys, AgentId, ChildConversation, DialogMessage, FinishReason, LlmEventStream,
+    LlmPromptCacheResponse, LlmPromptCacheStream, LlmProvider, LlmRequest, LlmResponse,
+    LlmStreamEvent, PromptCacheCandidate, PromptCacheContext, PromptCacheStreamCandidate,
+    ProviderRegistry, SessionController, SessionId, SessionMeta, SessionPromptCache, SessionStore,
+    SubagentSpawner, ToolCallRequest, ToolCallResult, ToolExecutor, ToolRegistry, TokenUsage,
+    TurnId, TurnMetricsRecord, TurnMetricsSummary, TurnMetricsTotals, TurnSubmittedEvent,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
@@ -109,6 +110,14 @@ impl Gate {
     }
 }
 
+struct PromptCacheLoadDropSignal(Gate);
+
+impl Drop for PromptCacheLoadDropSignal {
+    fn drop(&mut self) {
+        self.0.open();
+    }
+}
+
 // --- Fake LLM provider ---
 
 /// Test responder receiving the caller scope, the request, and the 0-based call index.
@@ -181,6 +190,144 @@ impl LlmProvider for FakeProvider {
         items.push(Ok(LlmStreamEvent::Completed(response)));
         Ok(Box::pin(futures_util::stream::iter(items)))
     }
+}
+
+#[derive(Clone)]
+pub struct PromptCacheInvocation {
+    pub request: LlmRequest,
+    pub records: Vec<SessionPromptCache>,
+    pub seed: [u8; 32],
+    pub streaming: bool,
+}
+
+pub enum PromptCacheOutcome {
+    Complete {
+        response: LlmResponse,
+        candidate: Option<PromptCacheCandidate>,
+    },
+    Stream {
+        events: Vec<CoreResult<LlmStreamEvent>>,
+        candidate: Option<PromptCacheStreamCandidate>,
+    },
+}
+
+pub type PromptCacheRespond = Arc<
+    dyn Fn(
+            Scope,
+            PromptCacheInvocation,
+            usize,
+        ) -> BoxFuture<'static, CoreResult<PromptCacheOutcome>>
+        + Send
+        + Sync,
+>;
+
+pub struct PromptCacheProvider {
+    id: String,
+    responder: PromptCacheRespond,
+    invocations: Mutex<Vec<PromptCacheInvocation>>,
+}
+
+impl PromptCacheProvider {
+    pub fn new(id: &str, responder: PromptCacheRespond) -> Arc<Self> {
+        Arc::new(Self {
+            id: id.to_string(),
+            responder,
+            invocations: Mutex::new(Vec::new()),
+        })
+    }
+
+    pub fn call_count(&self) -> usize {
+        self.invocations.lock().unwrap().len()
+    }
+
+    pub fn invocations(&self) -> Vec<PromptCacheInvocation> {
+        self.invocations.lock().unwrap().clone()
+    }
+
+    async fn invoke(
+        &self,
+        scope: &Scope,
+        request: &LlmRequest,
+        cache: &PromptCacheContext,
+        streaming: bool,
+    ) -> CoreResult<PromptCacheOutcome> {
+        let invocation = PromptCacheInvocation {
+            request: request.clone(),
+            records: cache.records().to_vec(),
+            seed: *cache.opaque_seed(),
+            streaming,
+        };
+        let index = {
+            let mut invocations = self.invocations.lock().unwrap();
+            let index = invocations.len();
+            invocations.push(invocation.clone());
+            index
+        };
+        (self.responder)(scope.clone(), invocation, index).await
+    }
+}
+
+#[async_trait]
+impl LlmProvider for PromptCacheProvider {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    async fn complete(&self, _scope: &Scope, _request: &LlmRequest) -> CoreResult<LlmResponse> {
+        Err(CoreError::External {
+            extension: "prompt-cache-tests".to_string(),
+            message: "ordinary complete path was not expected".to_string(),
+        })
+    }
+
+    async fn stream(&self, _scope: &Scope, _request: &LlmRequest) -> CoreResult<LlmEventStream> {
+        Err(CoreError::External {
+            extension: "prompt-cache-tests".to_string(),
+            message: "ordinary stream path was not expected".to_string(),
+        })
+    }
+
+    async fn complete_with_cache(
+        &self,
+        scope: &Scope,
+        request: &LlmRequest,
+        cache: &PromptCacheContext,
+    ) -> CoreResult<LlmPromptCacheResponse> {
+        match self.invoke(scope, request, cache, false).await? {
+            PromptCacheOutcome::Complete { response, candidate } => {
+                Ok(LlmPromptCacheResponse {
+                    response,
+                    candidate,
+                })
+            }
+            PromptCacheOutcome::Stream { .. } => Err(CoreError::External {
+                extension: "prompt-cache-tests".to_string(),
+                message: "stream outcome returned from complete path".to_string(),
+            }),
+        }
+    }
+
+    async fn stream_with_cache(
+        &self,
+        scope: &Scope,
+        request: &LlmRequest,
+        cache: &PromptCacheContext,
+    ) -> CoreResult<LlmPromptCacheStream> {
+        match self.invoke(scope, request, cache, true).await? {
+            PromptCacheOutcome::Stream { events, candidate } => Ok(LlmPromptCacheStream {
+                stream: Box::pin(futures_util::stream::iter(events)),
+                candidate,
+            }),
+            PromptCacheOutcome::Complete { .. } => Err(CoreError::External {
+                extension: "prompt-cache-tests".to_string(),
+                message: "complete outcome returned from stream path".to_string(),
+            }),
+        }
+    }
+}
+
+pub fn as_cache_provider(provider: Arc<PromptCacheProvider>) -> Arc<dyn LlmProvider> {
+    provider
 }
 
 /// Assistant text response with deterministic token accounting.
@@ -367,6 +514,10 @@ struct StoreInner {
     messages: Mutex<HashMap<(SessionId, AgentId), Vec<DialogMessage>>>,
     children: Mutex<HashMap<(SessionId, AgentId), ChildConversation>>,
     turn_metrics: Mutex<HashMap<SessionId, Vec<TurnMetricsRecord>>>,
+    prompt_caches: Mutex<HashMap<(SessionId, AgentId), Vec<SessionPromptCache>>>,
+    prompt_cache_load_gate: Mutex<Option<(Gate, Gate, Gate)>>,
+    prompt_cache_load_error: Mutex<Option<String>>,
+    prompt_cache_store_error: Mutex<Option<String>>,
     metrics_unsupported: AtomicBool,
     metrics_error: Mutex<Option<String>>,
     metrics_read_error: Mutex<Option<String>>,
@@ -490,6 +641,37 @@ impl MemoryStore {
 
     pub fn lease_ops(&self) -> Vec<LeaseOp> {
         self.inner.lease_ops.lock().unwrap().clone()
+    }
+
+    pub fn prompt_cache(
+        &self,
+        session_id: &SessionId,
+        agent_id: &AgentId,
+    ) -> Vec<SessionPromptCache> {
+        self.inner
+            .prompt_caches
+            .lock()
+            .unwrap()
+            .get(&(session_id.clone(), agent_id.clone()))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn fail_prompt_cache_loads(&self, message: &str) {
+        *self.inner.prompt_cache_load_error.lock().unwrap() = Some(message.to_string());
+    }
+    /// Blocks the next lease-bound prompt-cache load until `gate` opens. Returns entry and drop
+    /// signals so cancellation can be observed without timing sleeps.
+    pub fn hold_next_prompt_cache_load_until(&self, gate: Gate) -> (Gate, Gate) {
+        let entered = Gate::new();
+        let dropped = Gate::new();
+        *self.inner.prompt_cache_load_gate.lock().unwrap() =
+            Some((gate, entered.clone(), dropped.clone()));
+        (entered, dropped)
+    }
+
+    pub fn fail_prompt_cache_stores(&self, message: &str) {
+        *self.inner.prompt_cache_store_error.lock().unwrap() = Some(message.to_string());
     }
     pub fn turn_metrics(&self, session: &SessionId) -> Vec<TurnMetricsRecord> {
         self.inner
@@ -688,6 +870,11 @@ impl SessionStore for MemoryStore {
                 .lock()
                 .unwrap()
                 .remove(session_id);
+            self.inner
+                .prompt_caches
+                .lock()
+                .unwrap()
+                .retain(|(stored_session, _), _| stored_session != session_id);
         }
         self.release_internal(permit);
         Ok(())
@@ -902,6 +1089,77 @@ impl rcode_protocol::SessionLease for MemoryLease {
             target_agent.clone(),
         ));
         Ok(())
+    }
+
+
+    async fn load_prompt_cache(
+        &self,
+        agent_id: &AgentId,
+    ) -> CoreResult<Vec<SessionPromptCache>> {
+        self.ensure_active()?;
+        self.record("load-prompt-cache", agent_id);
+        let load_gate = self.inner.prompt_cache_load_gate.lock().unwrap().take();
+        if let Some((gate, entered, dropped)) = load_gate {
+            entered.open();
+            let _drop_signal = PromptCacheLoadDropSignal(dropped);
+            gate.wait().await;
+        }
+        if let Some(message) = self.inner.prompt_cache_load_error.lock().unwrap().clone() {
+            return Err(store_external(message));
+        }
+        if !self
+            .inner
+            .sessions
+            .lock()
+            .unwrap()
+            .contains_key(&self.session_id)
+        {
+            return Err(missing_session(&self.session_id));
+        }
+        Ok(self
+            .inner
+            .prompt_caches
+            .lock()
+            .unwrap()
+            .get(&(self.session_id.clone(), agent_id.clone()))
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    async fn store_prompt_cache(
+        &self,
+        agent_id: &AgentId,
+        records: &[SessionPromptCache],
+    ) -> CoreResult<bool> {
+        self.ensure_active()?;
+        self.record("store-prompt-cache", agent_id);
+        if let Some(message) = self.inner.prompt_cache_store_error.lock().unwrap().clone() {
+            return Err(store_external(message));
+        }
+        if !self
+            .inner
+            .sessions
+            .lock()
+            .unwrap()
+            .contains_key(&self.session_id)
+        {
+            return Err(missing_session(&self.session_id));
+        }
+        let mut caches = self.inner.prompt_caches.lock().unwrap();
+        let stored = caches
+            .entry((self.session_id.clone(), agent_id.clone()))
+            .or_default();
+        for record in records {
+            if let Some(existing) = stored
+                .iter_mut()
+                .find(|existing| existing.binding == record.binding)
+            {
+                *existing = record.clone();
+            } else {
+                stored.push(record.clone());
+            }
+        }
+        Ok(true)
     }
 
     async fn record_turn_metrics(&self, record: &TurnMetricsRecord) -> CoreResult<bool> {

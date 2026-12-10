@@ -22,7 +22,8 @@ use rcode_protocol::{
     SessionCreatedEvent,
     SessionId, SessionMeta, SessionMetadataUpdatedEvent, SessionModelConfig, SessionStore,
     StatusBarItemProvider, StatusBarRegistry, StatusBarUpdatedEvent, SubagentSpawner, TokenUsage,
-    TurnCompletedEvent, TurnCompletionStatus, TurnId, TurnMetricsSummary, TurnSubmittedEvent,
+    TurnCompletedEvent, TurnCompletionStatus, TurnId, TurnMetricsPage, TurnMetricsSummary,
+    TurnSubmittedEvent,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::{poll_fn, Future};
@@ -1523,6 +1524,7 @@ impl RuntimeCore {
             final_content: None,
             error: Some(error),
             total_usage: TokenUsage::default(),
+            turn_metrics: None,
         };
         self.publish_logged(&self.root, &topics::SESSION_TURN_COMPLETED, payload)
             .await;
@@ -1784,6 +1786,34 @@ impl SessionController for RuntimeCore {
             (Ok(_), Err(error)) => Err(error),
         }
     }
+    /// Loads one committed turn-metrics page with a standalone lease, without attaching the session.
+    /// Spec: AGT-API-03, PROTO-API-06.
+    async fn load_turn_metrics_page(
+        &self,
+        session_id: &SessionId,
+        after_record_id: Option<&str>,
+        limit: usize,
+    ) -> CoreResult<Option<TurnMetricsPage>> {
+        let _admission = self.admit_lifecycle()?;
+        let store = self.resolve_store();
+        let lease = tokio::select! {
+            biased;
+            _ = self.root.cancellation().cancelled() => return Err(CoreError::Cancelled),
+            result = store.lease_session(session_id) => result?,
+        };
+        let page = tokio::select! {
+            biased;
+            _ = self.root.cancellation().cancelled() => Err(CoreError::Cancelled),
+            result = lease.load_turn_metrics_page(after_record_id, limit) => result,
+        };
+        let release = lease.release().await;
+        match (page, release) {
+            (Ok(page), Ok(())) => Ok(page),
+            (Err(error), _) => Err(error),
+            (Ok(_), Err(error)) => Err(error),
+        }
+    }
+
 
     /// Loads historical messages for the session's root agent via the active or fallback store
     /// (`AGT-API-03`).

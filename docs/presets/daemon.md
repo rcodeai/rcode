@@ -80,12 +80,13 @@ A server notification has a `method` and `params` but no `id`. With `stdio_ndjso
 | `session.list` | None; use `{}` or omit `params`. | Array of session metadata objects. |
 | `session.stored.list` | None; use `{}` or omit `params`. | Array of `{ session_id: string, title: string | null }` objects. |
 | `session.attach` | Required `session_id` (string). | Object `{ session_id: string, title: string | null }` for the attached session. |
+| `turn.metrics.list` | Required `session_id` (string); optional `after_record_id` (string) and `limit` (integer, defaults to 32). | Append-ordered `TurnMetricsPage` containing root and child records; `limit` must be in `1..=64`. |
 | `status.top.get`, `status.bottom.get` | Required `session_id` (string). | Object `{ template: string[], values: map<string, string> }` for the selected bar and its known safe values. |
 | `status.top.watch`, `status.bottom.watch` | Required `session_id` (string). | `{ "watching": true }` after installing the connection-local watch; no snapshot is included. |
 | `status.top.unwatch`, `status.bottom.unwatch` | Required `session_id` (string). | `{ "watching": false }` after removing that bar/session pair; the target need not still be live. |
 | `session.close` | Required `session_id` (string); optional `reason` (string). | `{ "closed": true }`. |
 | `session.update_model` | Required `session_id` (string); optional `model` (`provider/model[:thinking_level]` string or `null`) and `fallbacks` (array of strings in the same format or `null`). Omitted fields leave their overrides unchanged. `model: null` inherits the `agent_runtime` default; `fallbacks: null` or `[]` clears the session list, which then inherits `agent_runtime.fallback_models`. | Updated `SessionMeta` object (`DMN-API-03`, `DMN-ACC-13`). |
-| `turn.submit` | Required `session_id` (string) and `input` (string). | Waits for the turn to finish and returns the full `TurnCompletedEvent`—not an immediate turn ID. The connection is subscribed to that session for streamed events. |
+| `turn.submit` | Required `session_id` (string) and `input` (string). | Waits for the turn to finish and returns the full `TurnCompletedEvent`—not an immediate turn ID—including optional trusted root `turn_metrics`; legacy fields and `total_usage` are unchanged. The existing child completion payload may also include optional `turn_metrics`. |
 | `turn.cancel` | Required `session_id` (string); optional `turn_id` (string). | Boolean indicating whether a turn was cancelled. |
 | `config.reload` | None; use `{}` or omit `params`. | Configuration reload outcome with `status` (`Applied`, `Partial`, or `Unchanged`), `version`, and `pending_paths`. |
 | `command.list` | None; use `{}` or omit `params`. | Array of `CommandSpec` objects registered in `CommandRegistry` (including `/help` and extension-registered shared commands). |
@@ -98,9 +99,11 @@ The existing `session.list` source selection and result shape remain unchanged. 
 
 Each `status.<bar>.get` and `status.<bar>.watch` requires an explicit `session_id` for a live session; neither attaches it. `get` selects the current effective `frontend_cli.top_status_bar` or `frontend_cli.status_bar` template and returns only recognized safe values selected by that template. Unsupported or unavailable values are omitted rather than guessed as zero. Data is requested on demand: `background_busy` is included in the live snapshot only when its token is selected, summary-backed values trigger a summary read only when selected (and that read may wait for the session journal lease), and `live_session_count` queries active sessions only when selected. Literal, escaped, and unknown tokens do not trigger a summary read. These methods do not create turns, write configuration, or subscribe to conversation events. A watch is connection-local, holds at most 64 distinct `(bar, session_id)` pairs across both bars, and a repeated watch for the same pair is idempotent; active pairs are not evicted. Its acknowledgment is not a snapshot, so call `get` separately. `unwatch` removes only the specified pair and does not require a live target. The daemon's private session scope IDs are never included in wire results, hints, or errors.
 
-Only `session.stored.list`, `session.attach`, and the new `status.{top,bottom}.{get,watch,unwatch}` methods require server-assigned official local transport provenance: the daemon's `TcpLoopback` listener, its configured Unix-socket listener, or its own `StdioNdjson` streams. Client parameters cannot claim this provenance; generic/custom transports are denied before service lookup. This is a transport gate, not authentication: loopback is not peer authentication, and these methods do not add broader authorization or change existing methods. Denied requests receive a fixed value-free error and denied ID-less notifications are dropped. Errors for these new methods do not reflect request values, titles, provider values, or underlying error text.
+Only `session.stored.list`, `session.attach`, `turn.metrics.list`, and the new `status.{top,bottom}.{get,watch,unwatch}` methods require server-assigned official local transport provenance: the daemon's `TcpLoopback` listener, its configured Unix-socket listener, or its own `StdioNdjson` streams. Client parameters cannot claim this provenance; generic/custom transports are denied before service lookup. This is a transport gate, not authentication: loopback is not peer authentication, and these methods do not add broader authorization or change existing methods. Denied requests receive a fixed value-free error and denied ID-less notifications are dropped. Errors for these new methods do not reflect request values, titles, provider values, or underlying error text.
 
-A `TurnCompletedEvent` result contains `session_id`, `agent_id`, `turn_id`, `status`, `final_content`, `error`, and `total_usage` (`input_tokens` and `output_tokens`). `status` is one of `completed`, `short_circuited`, `cancelled`, `max_iterations_reached`, or `failed`. A `Partial` reload has at least one pending restart-required path; `Unchanged` means there are no pending paths and no effective configuration change.
+A `TurnCompletedEvent` result contains `session_id`, `agent_id`, `turn_id`, `status`, `final_content`, `error`, and `total_usage` (`input_tokens` and `output_tokens`), plus optional trusted root `turn_metrics`. Existing child completion notification payloads also retain their existing fields and may include optional child `turn_metrics`. `status` is one of `completed`, `short_circuited`, `cancelled`, `max_iterations_reached`, or `failed`. A `Partial` reload has at least one pending restart-required path; `Unchanged` means there are no pending paths and no effective configuration change.
+
+`turn.metrics.list` reads an explicitly live session's committed journal in append order, including independent child records. Its strict parameter object accepts only `session_id`, optional exact `after_record_id`, and optional integer `limit` (default `32`, range `1..=64`). `next_cursor` is the last returned record ID only when more records exist; pass it unchanged as `after_record_id` for the next page. Each record's fields are flattened into its view. `total_tokens` is present only when input and output measurements are fully covered and their sum does not overflow. The page is a standalone controller read guarded by the same live `ScopeId` before and after the read; it never attaches or subscribes to conversation events. After reconnect, explicitly use `session.attach` before requesting metrics. Unsupported paging, unknown cursors, non-live targets, changed scopes, read failures, and pages exceeding 128 KiB return a fixed value-free error; pages are never truncated.
 
 ### Examples
 
@@ -199,6 +202,28 @@ The request stays pending until the turn completes. The response uses the same J
 {"jsonrpc":"2.0","id":3,"result":{"session_id":"sess-1","agent_id":"agent-1","turn_id":"turn-123e4567-e89b-42d3-a456-426614174000","status":"completed","final_content":"Hello!","error":null,"total_usage":{"input_tokens":5,"output_tokens":2}}}
 ```
 
+**List recorded turn metrics**
+
+The default page size is 32. When `next_cursor` is present, send its exact value as `after_record_id` to continue:
+
+Request:
+
+```json
+{"jsonrpc":"2.0","id":9,"method":"turn.metrics.list","params":{"session_id":"sess-1","limit":1}}
+```
+
+Response:
+
+```json
+{"jsonrpc":"2.0","id":9,"result":{"records":[{"record_id":"record-1","parent_record_id":null,"agent_id":"agent-1","turn_id":"turn-123e4567-e89b-42d3-a456-426614174000","status":"completed","completed_at_ms":1764806400000,"duration_ms":120,"totals":{"completed_responses":1,"tool_successes":0,"tool_failures":0,"input_tokens":{"known_sum":5,"reported_responses":1,"overflowed":false},"output_tokens":{"known_sum":2,"reported_responses":1,"overflowed":false},"cache_read_input_tokens":{"known_sum":0,"reported_responses":0,"overflowed":false},"cache_write_input_tokens":{"known_sum":0,"reported_responses":0,"overflowed":false}},"total_tokens":7}],"next_cursor":"record-1"}}
+```
+
+Continue from the returned cursor:
+
+```json
+{"jsonrpc":"2.0","id":10,"method":"turn.metrics.list","params":{"session_id":"sess-1","after_record_id":"record-1"}}
+```
+
 ### Server notifications
 
 Ordinary conversation events (`turn.chunk`, `tool.event`, `subagent.event`, `session.created`, and `session.closed`) are forwarded only to connections subscribed to that session by a successful `session.create` or `turn.submit`; earlier events are not replayed. `session.attach` and bar watches do not create an ordinary session-event subscription.
@@ -207,7 +232,7 @@ Ordinary conversation events (`turn.chunk`, `tool.event`, `subagent.event`, `ses
 | --- | --- |
 | `turn.chunk` | The response-chunk event payload for the subscribed session. |
 | `tool.event` | Object containing the event `topic` and `payload`. |
-| `subagent.event` | Object containing the event `topic` and `payload`. |
+| `subagent.event` | Object containing the event `topic` and `payload`; child completion payloads may include optional `turn_metrics`. |
 | `session.created` | `{ "session_id": "..." }`. |
 | `session.closed` | `{ "session_id": "..." }`. |
 | `status.updated` | Optional `session_id` and `key`; no `session_id` value means a global update, and no `key` value means all items. |
