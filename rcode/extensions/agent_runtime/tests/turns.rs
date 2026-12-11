@@ -24,6 +24,7 @@ use rcode_protocol::{
     PROVIDER_CONTINUATION_KEY, THINKING_DISPLAY_KEY, TURN_DISPLAY_ANCHOR_KEY,
 };
 use sha2::{Digest, Sha256};
+use std::num::NonZeroU64;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -227,7 +228,9 @@ fn short_circuit_llm<'a>(
     payload: &'a mut LlmRequestHookPayload,
 ) -> BoxFuture<'a, CoreResult<HookOutcome>> {
     Box::pin(async move {
-        payload.short_circuit_response = Some(common::text_response("cached-llm"));
+        let mut response = common::text_response("cached-llm");
+        response.stream_output_duration_ns = NonZeroU64::new(23);
+        payload.short_circuit_response = Some(response);
         Ok(HookOutcome::ShortCircuit)
     })
 }
@@ -352,6 +355,18 @@ fn add_completed_thinking<'a>(
         Ok(HookOutcome::Continue)
     })
 }
+
+fn mutate_stream_output_timing<'a>(
+    _scope: &'a Scope,
+    payload: &'a mut LlmResponseHookPayload,
+) -> BoxFuture<'a, CoreResult<HookOutcome>> {
+    Box::pin(async move {
+        payload.response.stream_output_duration_ns = NonZeroU64::new(17);
+        payload.response.message.content = "hook-mutated".to_string();
+        Ok(HookOutcome::Continue)
+    })
+}
+
 const HOOK_RESPONSES: StateKey<Arc<Mutex<Vec<LlmResponse>>>> =
     StateKey::new("test.agent_runtime.hook_responses");
 const HOOK_RETARGET: StateKey<Arc<Mutex<Option<String>>>> =
@@ -1259,6 +1274,7 @@ async fn llm_before_request_short_circuit_persists_the_cached_response() {
         let records = store.turn_metrics(&meta.session_id);
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].totals.completed_responses, 0);
+        assert!(records[0].totals.stream_output.is_none());
         assert_eq!(records[0].totals.input_tokens.reported_responses, 0);
         let event = responses.recv().await.expect("cached response event");
         assert_eq!(event.payload.message.content, "cached-llm");
@@ -4381,6 +4397,84 @@ async fn prompt_cache_store_errors_do_not_change_successful_turn() {
 }
 
 #[tokio::test]
+async fn streamed_native_output_timing_is_persisted_before_response_hooks() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "native".to_string(),
+            default_model: "m".to_string(),
+            stream_responses: true,
+            ..AgentRuntimeConfig::default()
+        };
+        let responder: Respond = Arc::new(
+            |_scope: Scope, _request: LlmRequest, _index: usize| -> BoxFuture<
+                'static,
+                CoreResult<LlmResponse>,
+            > {
+                Box::pin(async move {
+                    let mut response = common::text_response("native stream");
+                    response.usage.measured = TokenMeasurements {
+                        input_tokens: Some(3),
+                        output_tokens: Some(9),
+                        cache_read_input_tokens: None,
+                        cache_write_input_tokens: None,
+                    };
+                    response.stream_output_duration_ns = NonZeroU64::new(800_000_000);
+                    Ok(response)
+                })
+            },
+        );
+        let provider = NativeTestProvider::new(
+            "native",
+            NativeContinuationDialect::OpenaiResponses,
+            "stream-output-test",
+            responder,
+        );
+        let store = MemoryStore::new();
+        let provider_setup = Arc::clone(&provider);
+        let store_setup = Arc::clone(&store);
+        let harness = Harness::start(&config, move |root, providers, _tools| {
+            providers
+                .register(as_native_provider(provider_setup))
+                .expect("register native provider");
+            root.register_service::<dyn SessionStore>(as_store(store_setup))
+                .expect("register session store");
+            root.hooks()
+                .register(&hooks::LLM_AFTER_RESPONSE, 0, mutate_stream_output_timing)
+                .expect("register response mutation hook");
+        })
+        .await;
+        let session = harness.create_session().await;
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        harness
+            .submit(&session.session_id, "stream-output", "input")
+            .await;
+        let outcome =
+            Harness::next_completion(&mut completed, &TurnId::new("stream-output")).await;
+        assert_eq!(outcome.status, TurnCompletionStatus::Completed);
+        assert_eq!(outcome.final_content.as_deref(), Some("hook-mutated"));
+
+        let records = store.turn_metrics(&session.session_id);
+        assert_eq!(records.len(), 1);
+        let record = &records[0];
+        assert_eq!(record.totals.completed_responses, 1);
+        let stream_output = record
+            .totals
+            .stream_output
+            .as_ref()
+            .expect("accepted stream output measurement");
+        assert_eq!(stream_output.output_tokens, 9);
+        assert_eq!(stream_output.duration_ns, 800_000_000);
+        assert_eq!(stream_output.reported_responses, 1);
+        assert!(!stream_output.overflowed);
+        assert_eq!(record.totals.input_tokens.known_sum, 3);
+        assert_eq!(provider.call_count(), 1);
+        harness.stop().await;
+    })
+    .await;
+}
+
+
+#[tokio::test]
 async fn live_root_metrics_are_exclusive_and_hook_identity_safe() {
     within(async {
         let config = AgentRuntimeConfig {
@@ -4395,6 +4489,7 @@ async fn live_root_metrics_are_exclusive_and_hook_identity_safe() {
             > {
                 Box::pin(async move {
                     let mut response = common::text_response("measured response");
+                    response.stream_output_duration_ns = NonZeroU64::new(500_000_000);
                     response.usage.measured = match index {
                         0 => TokenMeasurements {
                             input_tokens: Some(4),
@@ -4454,6 +4549,7 @@ async fn live_root_metrics_are_exclusive_and_hook_identity_safe() {
         assert_eq!(full_metrics.record.totals.output_tokens.known_sum, 5);
         assert_eq!(full_metrics.record.totals.output_tokens.reported_responses, 1);
         assert_eq!(full_metrics.record.totals.cache_read_input_tokens.known_sum, 2);
+        assert!(full_metrics.record.totals.stream_output.is_none());
         assert_eq!(full_metrics.total_tokens, Some(9));
         assert_eq!(full.total_usage.input_tokens, 3);
         assert_eq!(full.total_usage.output_tokens, 5);
@@ -4467,6 +4563,7 @@ async fn live_root_metrics_are_exclusive_and_hook_identity_safe() {
         assert_eq!(partial_metrics.record.totals.input_tokens.known_sum, 8);
         assert_eq!(partial_metrics.record.totals.input_tokens.reported_responses, 1);
         assert_eq!(partial_metrics.record.totals.output_tokens.reported_responses, 0);
+        assert!(partial_metrics.record.totals.stream_output.is_none());
         assert_eq!(partial_metrics.total_tokens, None);
         assert_ne!(partial_metrics.record.record_id, "hook-forged-record");
 
@@ -4477,6 +4574,7 @@ async fn live_root_metrics_are_exclusive_and_hook_identity_safe() {
         assert_eq!(zero_metrics.record.totals.output_tokens.known_sum, 0);
         assert_eq!(zero_metrics.record.totals.input_tokens.reported_responses, 1);
         assert_eq!(zero_metrics.total_tokens, Some(0));
+        assert!(zero_metrics.record.totals.stream_output.is_none());
         assert_ne!(zero_metrics.record.record_id, "hook-forged-record");
 
         *retarget.lock().unwrap() = true;

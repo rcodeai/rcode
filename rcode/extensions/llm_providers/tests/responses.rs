@@ -687,6 +687,7 @@ async fn openai_complete_uses_completed_terminal_reasoning_summary_as_thinking()
         response.extra["thinking"],
         json!("Top-level complete summary.")
     );
+    assert!(response.stream_output_duration_ns.is_none());
 }
 
 #[tokio::test]

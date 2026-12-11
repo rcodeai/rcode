@@ -163,6 +163,12 @@ mod tests {
                 reported_responses: 0,
                 overflowed: false,
             },
+            uncached_input_tokens: TurnMetricCount {
+                known_sum: 10,
+                reported_responses: 4,
+                overflowed: false,
+            },
+            stream_output: None,
         };
         let child_totals = TurnMetricsTotals {
             completed_responses: 2,
@@ -188,6 +194,12 @@ mod tests {
                 reported_responses: 2,
                 overflowed: true,
             },
+            uncached_input_tokens: TurnMetricCount {
+                known_sum: 3,
+                reported_responses: 2,
+                overflowed: false,
+            },
+            stream_output: None,
         };
         let mut summary = TurnMetricsSummary {
             root_turns: 2,

@@ -1064,6 +1064,7 @@ fn parse_message(
         message: assistant,
         finish_reason,
         usage,
+        stream_output_duration_ns: None,
         extra,
     })
 }
@@ -1339,6 +1340,7 @@ impl AnthropicAssembler {
             message: assistant,
             finish_reason,
             usage: self.usage,
+            stream_output_duration_ns: None,
             extra,
         })
     }
@@ -1370,6 +1372,7 @@ impl SseAssembler for AnthropicAssembler {
             .or(event.event.as_deref())
             .unwrap_or("");
         let mut deltas = Vec::new();
+        let mut generation_output = false;
         match kind {
             "message_start" => {
                 if let Some(message) = value.get("message") {
@@ -1402,6 +1405,7 @@ impl SseAssembler for AnthropicAssembler {
                     .flatten()
                     .filter(|text| !text.is_empty())
                     .map(str::to_string);
+                generation_output = initial_text.is_some() || initial_thinking.is_some();
                 self.blocks.insert(
                     index,
                     NativeContentBlock {
@@ -1447,6 +1451,7 @@ impl SseAssembler for AnthropicAssembler {
                         })?;
                         self.append_block_field(index, "text", "text", text)?;
                         if !text.is_empty() {
+                            generation_output = true;
                             deltas.push(AssembledDelta::Text(text.to_string()));
                         }
                     }
@@ -1464,6 +1469,7 @@ impl SseAssembler for AnthropicAssembler {
                             })?;
                         self.append_block_field(index, "thinking", "thinking", thinking)?;
                         if !thinking.is_empty() {
+                            generation_output = true;
                             deltas.push(AssembledDelta::Thinking(thinking.to_string()));
                         }
                     }
@@ -1510,6 +1516,7 @@ impl SseAssembler for AnthropicAssembler {
                             )));
                         }
                         block.input_json.push_str(partial);
+                        generation_output |= !partial.is_empty();
                     }
                     "citations_delta" if self.native_continuation.is_some() => {
                         self.observe_native_delta_fields(delta, &["type", "citation"]);
@@ -1560,9 +1567,159 @@ impl SseAssembler for AnthropicAssembler {
             }
             _ => {}
         }
-        Ok(Assembled { deltas, completed: None })
+        Ok(Assembled {
+            deltas,
+            completed: None,
+            generation_output,
+        })
     }
 }
+#[cfg(test)]
+mod stream_output_tests {
+    use super::*;
+
+    fn handle(assembler: &mut AnthropicAssembler, value: Value) -> Assembled {
+        assembler
+            .handle(SseEvent {
+                event: None,
+                data: value.to_string(),
+            })
+            .expect("valid Anthropic test frame")
+    }
+
+    fn start_block(
+        assembler: &mut AnthropicAssembler,
+        index: u32,
+        content_block: Value,
+    ) -> Assembled {
+        handle(
+            assembler,
+            json!({
+                "type": "content_block_start",
+                "index": index,
+                "content_block": content_block,
+            }),
+        )
+    }
+
+    fn delta(assembler: &mut AnthropicAssembler, index: u32, delta: Value) -> Assembled {
+        handle(
+            assembler,
+            json!({"type": "content_block_delta", "index": index, "delta": delta}),
+        )
+    }
+
+    #[test]
+    fn tool_snapshots_are_not_output_but_json_fragments_are() {
+        let mut assembler = AnthropicAssembler::new(
+            "anthropic".to_string(),
+            Some(NativeContinuationContext {
+                provider: "anthropic".to_string(),
+                model: "claude-test".to_string(),
+                scope: "test-scope".to_string(),
+                prefix: "test-prefix".to_string(),
+            }),
+        );
+
+        assert!(!handle(
+            &mut assembler,
+            json!({
+                "type": "message_start",
+                "message": {
+                    "role": "assistant",
+                    "usage": {"output_tokens": 0},
+                },
+            }),
+        )
+        .generation_output);
+        assert!(!start_block(
+            &mut assembler,
+            0,
+            json!({
+                "type": "tool_use",
+                "id": "tool-snapshot",
+                "name": "shell",
+                "input": {"cmd": "ls"},
+            }),
+        )
+        .generation_output);
+        assert!(delta(
+            &mut assembler,
+            0,
+            json!({"type": "input_json_delta", "partial_json": "{\"cmd\":\"ls\"}"}),
+        )
+        .generation_output);
+
+        assert!(!start_block(
+            &mut assembler,
+            1,
+            json!({"type": "tool_use", "id": "tool-incremental", "name": "shell", "input": {}}),
+        )
+        .generation_output);
+        assert!(!delta(
+            &mut assembler,
+            1,
+            json!({"type": "input_json_delta", "partial_json": ""}),
+        )
+        .generation_output);
+        assert!(delta(
+            &mut assembler,
+            1,
+            json!({"type": "input_json_delta", "partial_json": "{\"cmd\":"}),
+        )
+        .generation_output);
+        assert!(delta(
+            &mut assembler,
+            1,
+            json!({"type": "input_json_delta", "partial_json": "\"pwd\"}"}),
+        )
+        .generation_output);
+
+        assert!(start_block(
+            &mut assembler,
+            2,
+            json!({"type": "text", "text": "answer"}),
+        )
+        .generation_output);
+        assert!(delta(
+            &mut assembler,
+            2,
+            json!({"type": "text_delta", "text": " more"}),
+        )
+        .generation_output);
+        assert!(!delta(
+            &mut assembler,
+            2,
+            json!({
+                "type": "citations_delta",
+                "citation": {"type": "char_location", "start_char_index": 0, "end_char_index": 0},
+            }),
+        )
+        .generation_output);
+        assert!(start_block(
+            &mut assembler,
+            3,
+            json!({"type": "thinking", "thinking": "plan", "signature": "sig"}),
+        )
+        .generation_output);
+        assert!(!delta(
+            &mut assembler,
+            3,
+            json!({"type": "signature_delta", "signature": "sig-more"}),
+        )
+        .generation_output);
+        assert!(!handle(
+            &mut assembler,
+            json!({
+                "type": "message_delta",
+                "delta": {"stop_reason": "end_turn"},
+                "usage": {"output_tokens": 2},
+            }),
+        )
+        .generation_output);
+    }
+}
+
 #[cfg(test)]
 mod prompt_cache_tests {
     use super::*;

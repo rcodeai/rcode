@@ -108,6 +108,8 @@ A `TurnCompletedEvent` result contains `session_id`, `agent_id`, `turn_id`, `sta
 
 `status.turn.get` requires an explicit live `session_id` and exact `record_id`; it uses the current effective `frontend_cli.turn_footer` or the shared Protocol default when absent. Its strict parameter object accepts no other fields. It reads one exact committed record from the requested session, fenced by the same live `ScopeId` before and after the controller read, and never attaches or watches. An explicit empty template disables values, but the requested record must still resolve. Only selected known values are returned as raw numeric strings; `≥` marks a measured lower bound. Labels and units belong in the template. Unsupported or missing records, stale scopes, invalid templates, and responses over 128 KiB return a fixed value-free error. An official-local ID-less call is ignored after provenance checking, without parameter parsing or a controller read.
 
+`turn_estimated_output_tokens_per_second` divides reported output tokens by the measured native stream span for those same accepted completed responses, rounded to one decimal place (ties upward). It is available only with nonzero, nonsaturated accepted-completion coverage, a pair for every accepted completed response, positive sums, and no overflow. Failed attempts and synthetic completions are excluded from that coverage; accepted non-streaming responses, short or coalesced streams without a positive span, and missing pairs leave coverage incomplete and the value absent. Legacy records without stream data also leave it absent. The selected value is raw numeric text—e.g. `12.3`, without `~`; the default template supplies `~` and ` tps`, rendering `~12.3 tps`. Network delivery, hidden reasoning, buffering, chunking, and pull-driven delivery affect this client-side estimate; it is not whole-execution time or a server-reported generation rate, and never falls back to `duration_ms`. Custom-footer owners must replace `{turn_output_tokens_per_second}` with `{turn_estimated_output_tokens_per_second}`; `status.turn.get` preserves template strings but omits the retired key from `values`.
+
 ### Examples
 
 The session ID and timestamp in the response below are illustrative; the server supplies the actual values.
@@ -218,7 +220,7 @@ Request:
 Response:
 
 ```json
-{"jsonrpc":"2.0","id":9,"result":{"records":[{"record_id":"record-1","parent_record_id":null,"agent_id":"agent-1","turn_id":"turn-123e4567-e89b-42d3-a456-426614174000","status":"completed","completed_at_ms":1764806400000,"duration_ms":120,"totals":{"completed_responses":1,"tool_successes":0,"tool_failures":0,"input_tokens":{"known_sum":5,"reported_responses":1,"overflowed":false},"output_tokens":{"known_sum":2,"reported_responses":1,"overflowed":false},"cache_read_input_tokens":{"known_sum":0,"reported_responses":0,"overflowed":false},"cache_write_input_tokens":{"known_sum":0,"reported_responses":0,"overflowed":false}},"total_tokens":7}],"next_cursor":"record-1"}}
+{"jsonrpc":"2.0","id":9,"result":{"records":[{"record_id":"record-1","parent_record_id":null,"agent_id":"agent-1","turn_id":"turn-123e4567-e89b-42d3-a456-426614174000","status":"completed","completed_at_ms":1764806400000,"duration_ms":200,"totals":{"completed_responses":1,"tool_successes":0,"tool_failures":0,"input_tokens":{"known_sum":5,"reported_responses":1,"overflowed":false},"output_tokens":{"known_sum":2,"reported_responses":1,"overflowed":false},"cache_read_input_tokens":{"known_sum":0,"reported_responses":0,"overflowed":false},"cache_write_input_tokens":{"known_sum":0,"reported_responses":0,"overflowed":false},"stream_output":{"output_tokens":2,"duration_ns":162601626,"reported_responses":1,"overflowed":false}},"total_tokens":7}],"next_cursor":"record-1"}}
 ```
 
 Continue from the returned cursor:
@@ -236,7 +238,7 @@ The default `turn_footer` supplies its own labels and units; `values` contains n
 ```
 
 ```json
-{"jsonrpc":"2.0","id":11,"result":{"template":["in {turn_input_tokens}","out {turn_output_tokens}","cached {turn_cache_read_input_tokens}","{turn_duration_seconds} s","{turn_output_tokens_per_second} tps"],"values":{"turn_duration_seconds":"0.12","turn_input_tokens":"5","turn_output_tokens":"2","turn_output_tokens_per_second":"16.7"}}}
+{"jsonrpc":"2.0","id":11,"result":{"template":["in {turn_input_tokens}","out {turn_output_tokens}","cached {turn_cache_read_input_tokens}","{turn_duration_seconds} s","~{turn_estimated_output_tokens_per_second} tps"],"values":{"turn_duration_seconds":"0.2","turn_input_tokens":"5","turn_output_tokens":"2","turn_estimated_output_tokens_per_second":"12.3"}}}
 ```
 
 ### Server notifications

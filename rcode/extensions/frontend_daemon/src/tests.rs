@@ -26,6 +26,7 @@ use rcode_protocol::{
     ToolCallRequest, ToolCallResult, ToolCallStartedEvent, ToolOutputChunkEvent,
     TurnCompletedEvent, TurnCompletionStatus, TurnId, TurnMetricCount, TurnMetricsPage,
     TurnMetricsRecord, TurnMetricsTotals, TurnMetricsView, TurnStartedEvent,
+    TurnStreamOutputMetrics,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -3111,6 +3112,23 @@ fn api_turn_metrics_record(
         totals,
     }
 }
+fn api_measured_turn_metrics_record(
+    record_id: &str,
+    parent_record_id: Option<&str>,
+    agent_id: &str,
+    turn_id: &str,
+) -> TurnMetricsRecord {
+    let mut record =
+        api_turn_metrics_record(record_id, parent_record_id, agent_id, turn_id, true);
+    record.totals.stream_output = Some(TurnStreamOutputMetrics {
+        output_tokens: 7,
+        duration_ns: 570_000_000,
+        reported_responses: 2,
+        overflowed: false,
+    });
+    record
+}
+
 async fn publish_scoped_status(source: &Scope, session_id: &str, key: Option<&str>) {
     source
         .event_bus()
@@ -3719,12 +3737,11 @@ async fn turn_metrics_list_accepts_official_stdio_provenance() {
 
     controller.set_turn_metrics_records(
         session_id,
-        Some(vec![api_turn_metrics_record(
+        Some(vec![api_measured_turn_metrics_record(
             "stdio-footer-record",
             None,
             "agent-stdio",
             "turn-stdio",
-            true,
         )]),
     );
     let footer_id = client
@@ -3743,13 +3760,23 @@ async fn turn_metrics_list_accepts_official_stdio_provenance() {
         json!(rcode_protocol::DEFAULT_TURN_FOOTER_TEMPLATE)
     );
     assert_eq!(
+        footer["result"]["template"],
+        json!([
+            "in {turn_input_tokens}",
+            "out {turn_output_tokens}",
+            "cached {turn_cache_read_input_tokens}",
+            "{turn_duration_seconds} s",
+            "~{turn_estimated_output_tokens_per_second} tps"
+        ])
+    );
+    assert_eq!(
         footer["result"]["values"],
         json!({
             "turn_input_tokens": "12",
             "turn_output_tokens": "7",
             "turn_cache_read_input_tokens": "≥3",
             "turn_duration_seconds": "0.12",
-            "turn_output_tokens_per_second": "58.3"
+            "turn_estimated_output_tokens_per_second": "12.3"
         })
     );
     scope.request_shutdown();
@@ -3802,12 +3829,11 @@ async fn turn_metrics_list_accepts_official_unix_socket_provenance() {
 
     controller.set_turn_metrics_records(
         session_id,
-        Some(vec![api_turn_metrics_record(
+        Some(vec![api_measured_turn_metrics_record(
             "unix-footer-record",
             None,
             "agent-unix",
             "turn-unix",
-            true,
         )]),
     );
     let footer_id = client
@@ -3832,7 +3858,7 @@ async fn turn_metrics_list_accepts_official_unix_socket_provenance() {
             "turn_output_tokens": "7",
             "turn_cache_read_input_tokens": "≥3",
             "turn_duration_seconds": "0.12",
-            "turn_output_tokens_per_second": "58.3"
+            "turn_estimated_output_tokens_per_second": "12.3"
         })
     );
     scope.request_shutdown();
@@ -4329,6 +4355,7 @@ async fn status_turn_get_projects_exact_root_and_child_records() {
             "{turn_total_tokens}",
             "{turn_completed_at_ms}",
             "{turn_duration_ms}",
+            "{turn_estimated_output_tokens_per_second}",
             "{turn_output_tokens_per_second}",
             "{turn_cache_read_input_tokens}",
             "{turn_cache_write_input_tokens}",
@@ -4349,7 +4376,7 @@ async fn status_turn_get_projects_exact_root_and_child_records() {
     controller.set_turn_metrics_records(
         session_id,
         Some(vec![
-            api_turn_metrics_record("footer-root-record", None, "agent-root", "turn-root", true),
+            api_measured_turn_metrics_record("footer-root-record", None, "agent-root", "turn-root"),
             api_turn_metrics_record(
                 "footer-child-record",
                 Some("footer-root-record"),
@@ -4387,6 +4414,7 @@ async fn status_turn_get_projects_exact_root_and_child_records() {
             "{turn_total_tokens}",
             "{turn_completed_at_ms}",
             "{turn_duration_ms}",
+            "{turn_estimated_output_tokens_per_second}",
             "{turn_output_tokens_per_second}",
             "{turn_cache_read_input_tokens}",
             "{turn_cache_write_input_tokens}",
@@ -4402,11 +4430,14 @@ async fn status_turn_get_projects_exact_root_and_child_records() {
             "turn_total_tokens": "19",
             "turn_completed_at_ms": "1764806400000",
             "turn_duration_ms": "120",
-            "turn_output_tokens_per_second": "58.3",
+            "turn_estimated_output_tokens_per_second": "12.3",
             "turn_cache_read_input_tokens": "≥3",
             "turn_cache_write_input_tokens": "≥1"
         })
     );
+    assert!(root["result"]["values"]
+        .get("turn_output_tokens_per_second")
+        .is_none());
     assert!(!root.to_string().contains(session_id));
     assert!(!root.to_string().contains("footer-root-record"));
 
@@ -4434,6 +4465,9 @@ async fn status_turn_get_projects_exact_root_and_child_records() {
     );
     assert!(child["result"]["values"]
         .get("turn_total_tokens")
+        .is_none());
+    assert!(child["result"]["values"]
+        .get("turn_estimated_output_tokens_per_second")
         .is_none());
     assert!(child["result"]["values"]
         .get("turn_output_tokens_per_second")
@@ -4673,6 +4707,21 @@ async fn status_turn_get_ignores_idless_and_validates_strict_params_before_reads
         valid["result"]["template"],
         json!(rcode_protocol::DEFAULT_TURN_FOOTER_TEMPLATE)
     );
+    assert_eq!(
+        valid["result"]["values"],
+        json!({
+            "turn_input_tokens": "12",
+            "turn_output_tokens": "7",
+            "turn_cache_read_input_tokens": "≥3",
+            "turn_duration_seconds": "0.12"
+        })
+    );
+    assert!(valid["result"]["values"]
+        .get("turn_estimated_output_tokens_per_second")
+        .is_none());
+    assert!(valid["result"]["values"]
+        .get("turn_output_tokens_per_second")
+        .is_none());
     assert_eq!(
         controller.calls().turn_metrics_record_calls,
         vec![(
@@ -7652,6 +7701,7 @@ impl LlmProvider for MockTextProvider {
                 output_tokens: 2,
                 ..TokenUsage::default()
             },
+            stream_output_duration_ns: None,
             extra: serde_json::Map::new(),
         })
     }

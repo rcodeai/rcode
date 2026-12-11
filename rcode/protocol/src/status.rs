@@ -17,7 +17,7 @@ pub const DEFAULT_TURN_FOOTER_TEMPLATE: &[&str] = &[
     "out {turn_output_tokens}",
     "cached {turn_cache_read_input_tokens}",
     "{turn_duration_seconds} s",
-    "{turn_output_tokens_per_second} tps",
+    "~{turn_estimated_output_tokens_per_second} tps",
 ];
 
 /// The formatting operation represented by one recognized status style tag.
@@ -189,6 +189,7 @@ fn summary_status_key(key: &str) -> Option<SummaryStatusKey> {
         _ => return None,
     })
 }
+
 
 /// Returns whether `key` requires a durable turn-metrics summary.
 pub fn status_value_needs_summary(key: &str) -> bool {
@@ -402,9 +403,11 @@ fn metric_count_value<'a>(
     if count.reported_responses == 0 {
         return None;
     }
-    let exact = completed_responses < u64::MAX
-        && count.reported_responses == completed_responses
-        && !count.overflowed;
+    let exact = exact_turn_metric_coverage(
+        count.reported_responses,
+        completed_responses,
+        count.overflowed,
+    );
     Some(if exact {
         std::borrow::Cow::Owned(count.known_sum.to_string())
     } else {
@@ -424,6 +427,7 @@ fn turn_completion_label(status: crate::TurnCompletionStatus) -> &'static str {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TurnStatusKey {
     InputTokens,
+    UncachedInputTokens,
     OutputTokens,
     CacheReadInputTokens,
     CacheWriteInputTokens,
@@ -431,12 +435,13 @@ enum TurnStatusKey {
     CompletedAtMs,
     DurationMs,
     DurationSeconds,
-    OutputTokensPerSecond,
+    EstimatedOutputTokensPerSecond,
 }
 
 fn turn_status_key(key: &str) -> Option<TurnStatusKey> {
     Some(match key {
         "turn_input_tokens" => TurnStatusKey::InputTokens,
+        "turn_uncached_input_tokens" => TurnStatusKey::UncachedInputTokens,
         "turn_output_tokens" => TurnStatusKey::OutputTokens,
         "turn_cache_read_input_tokens" => TurnStatusKey::CacheReadInputTokens,
         "turn_cache_write_input_tokens" => TurnStatusKey::CacheWriteInputTokens,
@@ -444,7 +449,7 @@ fn turn_status_key(key: &str) -> Option<TurnStatusKey> {
         "turn_completed_at_ms" => TurnStatusKey::CompletedAtMs,
         "turn_duration_ms" => TurnStatusKey::DurationMs,
         "turn_duration_seconds" => TurnStatusKey::DurationSeconds,
-        "turn_output_tokens_per_second" => TurnStatusKey::OutputTokensPerSecond,
+        "turn_estimated_output_tokens_per_second" => TurnStatusKey::EstimatedOutputTokensPerSecond,
         _ => return None,
     })
 }
@@ -459,16 +464,19 @@ pub fn project_turn_status_value(view: &crate::TurnMetricsView, key: &str) -> Op
     let key = turn_status_key(key)?;
     let totals = &view.record.totals;
     Some(match key {
-        TurnStatusKey::InputTokens => metric_count_value(
-            totals.input_tokens,
+        TurnStatusKey::InputTokens => {
+            metric_count_value(totals.input_tokens, totals.completed_responses)
+                .map(|value| value.into_owned())?
+        }
+        TurnStatusKey::UncachedInputTokens => metric_count_value(
+            totals.uncached_input_tokens,
             totals.completed_responses,
         )
         .map(|value| value.into_owned())?,
-        TurnStatusKey::OutputTokens => metric_count_value(
-            totals.output_tokens,
-            totals.completed_responses,
-        )
-        .map(|value| value.into_owned())?,
+        TurnStatusKey::OutputTokens => {
+            metric_count_value(totals.output_tokens, totals.completed_responses)
+                .map(|value| value.into_owned())?
+        }
         TurnStatusKey::CacheReadInputTokens => metric_count_value(
             totals.cache_read_input_tokens,
             totals.completed_responses,
@@ -483,30 +491,35 @@ pub fn project_turn_status_value(view: &crate::TurnMetricsView, key: &str) -> Op
         TurnStatusKey::CompletedAtMs => view.record.completed_at_ms.to_string(),
         TurnStatusKey::DurationMs => lower_bound_counter(view.record.duration_ms).into_owned(),
         TurnStatusKey::DurationSeconds => turn_duration_seconds_value(view.record.duration_ms),
-        TurnStatusKey::OutputTokensPerSecond => {
-            let output_tokens =
-                exact_turn_metric_count(totals.output_tokens, totals.completed_responses)?;
-            let duration_ms = view.record.duration_ms;
-            if duration_ms == 0 || duration_ms == u64::MAX {
+        TurnStatusKey::EstimatedOutputTokensPerSecond => {
+            let stream_output = totals.stream_output?;
+            if !exact_turn_metric_coverage(
+                stream_output.reported_responses,
+                totals.completed_responses,
+                stream_output.overflowed,
+            ) || stream_output.output_tokens == 0
+                || stream_output.duration_ns == 0
+            {
                 return None;
             }
-            let denominator = u128::from(duration_ms);
-            let rate_tenths =
-                (u128::from(output_tokens) * 10_000 + denominator / 2) / denominator;
+            let numerator = u128::from(stream_output.output_tokens) * 10_000_000_000;
+            let denominator = u128::from(stream_output.duration_ns);
+            let rate_tenths = (numerator + denominator / 2) / denominator;
             format!("{}.{}", rate_tenths / 10, rate_tenths % 10)
         }
     })
 }
 
-fn exact_turn_metric_count(
-    count: crate::TurnMetricCount,
+
+fn exact_turn_metric_coverage(
+    reported_responses: u64,
     completed_responses: u64,
-) -> Option<u64> {
-    (completed_responses > 0
+    overflowed: bool,
+) -> bool {
+    completed_responses > 0
         && completed_responses < u64::MAX
-        && count.reported_responses == completed_responses
-        && !count.overflowed)
-        .then_some(count.known_sum)
+        && reported_responses == completed_responses
+        && !overflowed
 }
 fn turn_duration_seconds_value(duration_ms: u64) -> String {
     let whole_seconds = duration_ms / 1_000;
@@ -610,7 +623,7 @@ mod tests {
     use super::*;
     use crate::{
         AgentId, TurnCompletionStatus, TurnId, TurnMetricCount, TurnMetricsRecord,
-        TurnMetricsSummary, TurnMetricsTotals,
+        TurnMetricsSummary, TurnMetricsTotals, TurnStreamOutputMetrics,
     };
     use std::borrow::Cow;
     fn turn_metrics_view(
@@ -951,12 +964,13 @@ mod tests {
                 "out {turn_output_tokens}",
                 "cached {turn_cache_read_input_tokens}",
                 "{turn_duration_seconds} s",
-                "{turn_output_tokens_per_second} tps",
+                "~{turn_estimated_output_tokens_per_second} tps",
             ]
         );
 
         let keys = [
             "turn_input_tokens",
+            "turn_uncached_input_tokens",
             "turn_output_tokens",
             "turn_cache_read_input_tokens",
             "turn_cache_write_input_tokens",
@@ -964,11 +978,13 @@ mod tests {
             "turn_completed_at_ms",
             "turn_duration_ms",
             "turn_duration_seconds",
-            "turn_output_tokens_per_second",
+            "turn_estimated_output_tokens_per_second",
         ];
         for key in keys {
             assert!(turn_status_value_needs_metrics(key), "{key}");
         }
+        assert!(!turn_status_value_needs_metrics("turn_output_tokens_per_second"));
+
         for key in ["unknown", "turn_status", "bold"] {
             assert!(!turn_status_value_needs_metrics(key), "{key}");
         }
@@ -1001,10 +1017,18 @@ mod tests {
                 completed_responses: 2,
                 input_tokens: exact_count(0),
                 output_tokens: exact_count(9),
+                stream_output: Some(TurnStreamOutputMetrics {
+                    output_tokens: 9,
+                    duration_ns: 56_000_000,
+                    reported_responses: 2,
+                    overflowed: false,
+                }),
                 cache_read_input_tokens: TurnMetricCount::default(),
                 cache_write_input_tokens: exact_count(4),
+                uncached_input_tokens: exact_count(0),
                 ..TurnMetricsTotals::default()
             },
+
             1_234,
             56,
             Some(0),
@@ -1014,11 +1038,12 @@ mod tests {
             ("turn_input_tokens", "0"),
             ("turn_output_tokens", "9"),
             ("turn_cache_write_input_tokens", "4"),
+            ("turn_uncached_input_tokens", "0"),
             ("turn_total_tokens", "0"),
             ("turn_completed_at_ms", "1234"),
             ("turn_duration_ms", "56"),
             ("turn_duration_seconds", "0.056"),
-            ("turn_output_tokens_per_second", "160.7"),
+            ("turn_estimated_output_tokens_per_second", "160.7"),
         ] {
             assert_eq!(
                 project_turn_status_value(&view, key).as_deref(),
@@ -1030,7 +1055,25 @@ mod tests {
             project_turn_status_value(&view, "turn_cache_read_input_tokens"),
             None
         );
+        assert_eq!(
+            project_turn_status_value(&view, "turn_uncached_input_tokens"),
+            Some("0".to_string())
+        );
         assert_eq!(project_turn_status_value(&view, "unknown"), None);
+        let missing = turn_metrics_view(
+            TurnMetricsTotals {
+                completed_responses: 1,
+                ..TurnMetricsTotals::default()
+            },
+            0,
+            1,
+            None,
+        );
+        assert_eq!(
+            project_turn_status_value(&missing, "turn_uncached_input_tokens"),
+            None
+        );
+
     }
 
     #[test]
@@ -1048,6 +1091,11 @@ mod tests {
                     reported_responses: 3,
                     overflowed: true,
                 },
+                uncached_input_tokens: TurnMetricCount {
+                    known_sum: 7,
+                    reported_responses: 2,
+                    overflowed: false,
+                },
                 ..TurnMetricsTotals::default()
             },
             10,
@@ -1063,10 +1111,38 @@ mod tests {
             Some("≥34".to_string())
         );
         assert_eq!(
-            project_turn_status_value(&partial, "turn_output_tokens_per_second"),
+            project_turn_status_value(&partial, "turn_uncached_input_tokens"),
+            Some("≥7".to_string())
+        );
+
+        assert_eq!(
+            project_turn_status_value(&partial, "turn_estimated_output_tokens_per_second"),
             None
         );
         assert_eq!(project_turn_status_value(&partial, "turn_total_tokens"), None);
+        assert_eq!(
+            project_turn_status_value(&partial, "turn_output_tokens_per_second"),
+            None
+        );
+
+        let overflowed_uncached = turn_metrics_view(
+            TurnMetricsTotals {
+                completed_responses: 2,
+                uncached_input_tokens: TurnMetricCount {
+                    known_sum: 8,
+                    reported_responses: 2,
+                    overflowed: true,
+                },
+                ..TurnMetricsTotals::default()
+            },
+            10,
+            20,
+            None,
+        );
+        assert_eq!(
+            project_turn_status_value(&overflowed_uncached, "turn_uncached_input_tokens"),
+            Some("≥8".to_string())
+        );
 
         let saturated_count = TurnMetricsTotals {
             completed_responses: u64::MAX,
@@ -1080,8 +1156,20 @@ mod tests {
                 reported_responses: u64::MAX,
                 overflowed: false,
             },
+            uncached_input_tokens: TurnMetricCount {
+                known_sum: 9,
+                reported_responses: u64::MAX,
+                overflowed: false,
+            },
+            stream_output: Some(TurnStreamOutputMetrics {
+                output_tokens: 17,
+                duration_ns: 20,
+                reported_responses: u64::MAX,
+                overflowed: false,
+            }),
             ..TurnMetricsTotals::default()
         };
+
         let saturated = turn_metrics_view(saturated_count, u64::MAX, u64::MAX, None);
         assert_eq!(
             project_turn_status_value(&saturated, "turn_input_tokens"),
@@ -1096,6 +1184,10 @@ mod tests {
             Some(u64::MAX.to_string())
         );
         assert_eq!(
+            project_turn_status_value(&saturated, "turn_uncached_input_tokens"),
+            Some("≥9".to_string())
+        );
+        assert_eq!(
             project_turn_status_value(&saturated, "turn_duration_ms"),
             Some(format!("≥{}", u64::MAX))
         );
@@ -1104,7 +1196,7 @@ mod tests {
             Some("≥18446744073709551.615".to_string())
         );
         assert_eq!(
-            project_turn_status_value(&saturated, "turn_output_tokens_per_second"),
+            project_turn_status_value(&saturated, "turn_estimated_output_tokens_per_second"),
             None
         );
     }
@@ -1129,50 +1221,105 @@ mod tests {
     }
 
     #[test]
-    fn turn_footer_output_rate_rounds_half_up_without_u64_overflow() {
-        let make_rate_view = |output_tokens, duration_ms| {
+    fn turn_footer_estimated_rate_uses_paired_sums_and_rounds_half_up() {
+        let make_rate_view = |completed_responses, output_tokens, duration_ns| {
             turn_metrics_view(
                 TurnMetricsTotals {
-                    completed_responses: 1,
-                    output_tokens: TurnMetricCount {
-                        known_sum: output_tokens,
-                        reported_responses: 1,
+                    completed_responses,
+                    stream_output: Some(TurnStreamOutputMetrics {
+                        output_tokens,
+                        duration_ns,
+                        reported_responses: completed_responses,
                         overflowed: false,
-                    },
+                    }),
                     ..TurnMetricsTotals::default()
                 },
                 0,
-                duration_ms,
+                123_456,
                 None,
             )
         };
-        let tie = make_rate_view(1, 4_000);
+
+        let tie = make_rate_view(1, 1, 4_000_000_000);
         assert_eq!(
-            project_turn_status_value(&tie, "turn_output_tokens_per_second"),
+            project_turn_status_value(&tie, "turn_estimated_output_tokens_per_second"),
             Some("0.3".to_string())
         );
-        let below_tie = make_rate_view(1, 4_001);
+        let below_tie = make_rate_view(1, 1, 4_001_000_000);
         assert_eq!(
-            project_turn_status_value(&below_tie, "turn_output_tokens_per_second"),
+            project_turn_status_value(&below_tie, "turn_estimated_output_tokens_per_second"),
             Some("0.2".to_string())
         );
 
-        let very_large = make_rate_view(u64::MAX, 1);
-        assert_eq!(
-            project_turn_status_value(&very_large, "turn_output_tokens_per_second"),
-            Some("18446744073709551615000.0".to_string())
-        );
-        assert_eq!(
-            project_turn_status_value(&make_rate_view(1, 0), "turn_output_tokens_per_second"),
-            None
-        );
+        let ratio_of_sums = make_rate_view(2, 4, 1_100_000_000);
         assert_eq!(
             project_turn_status_value(
-                &make_rate_view(1, u64::MAX),
-                "turn_output_tokens_per_second"
+                &ratio_of_sums,
+                "turn_estimated_output_tokens_per_second"
             ),
+            Some("3.6".to_string())
+        );
+
+        let very_large = make_rate_view(1, u64::MAX, 1);
+        assert_eq!(
+            project_turn_status_value(
+                &very_large,
+                "turn_estimated_output_tokens_per_second"
+            ),
+            Some("18446744073709551615000000000.0".to_string())
+        );
+        assert_eq!(
+            project_turn_status_value(&very_large, "turn_output_tokens_per_second"),
             None
         );
+    }
+
+    #[test]
+    fn turn_footer_estimated_rate_requires_complete_positive_stream_pairs() {
+        let exact_output = TurnMetricCount {
+            known_sum: 12,
+            reported_responses: 1,
+            overflowed: false,
+        };
+        let make_view = |completed_responses, stream_output| {
+            turn_metrics_view(
+                TurnMetricsTotals {
+                    completed_responses,
+                    output_tokens: exact_output,
+                    stream_output,
+                    ..TurnMetricsTotals::default()
+                },
+                0,
+                1_000,
+                None,
+            )
+        };
+        let pair = |output_tokens, duration_ns, reported_responses, overflowed| {
+            Some(TurnStreamOutputMetrics {
+                output_tokens,
+                duration_ns,
+                reported_responses,
+                overflowed,
+            })
+        };
+        let invalid_views = [
+            make_view(1, None),
+            make_view(2, pair(12, 1_000_000_000, 1, false)),
+            make_view(1, pair(12, 1_000_000_000, 1, true)),
+            make_view(u64::MAX, pair(12, 1_000_000_000, u64::MAX, false)),
+            make_view(0, pair(12, 1_000_000_000, 0, false)),
+            make_view(1, pair(0, 1_000_000_000, 1, false)),
+            make_view(1, pair(12, 0, 1, false)),
+        ];
+        for view in invalid_views {
+            assert_eq!(
+                project_turn_status_value(
+                    &view,
+                    "turn_estimated_output_tokens_per_second"
+                ),
+                None
+            );
+        }
     }
 
 }

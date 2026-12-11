@@ -3421,6 +3421,10 @@ impl TuiModel {
                 continue;
             }
             let turn_key = line.turn.as_deref().map(|turn| turn.0.as_str());
+            let active_thinking_cursor = line
+                .turn
+                .as_deref()
+                .and_then(|turn| self.streams.thinking.get(turn));
             if line.kind == LineKind::Thinking && !self.show_thinking {
                 let Some(turn) = turn_key else {
                     continue;
@@ -3437,6 +3441,10 @@ impl TuiModel {
                         visual_lines.push(|| thinking_hint_line(text));
                     }
                     last_is_layout = false;
+                    if active_thinking_cursor.is_some() {
+                        visual_lines.push(|| Line::raw(""));
+                        last_is_layout = true;
+                    }
                 }
                 continue;
             }
@@ -3444,6 +3452,15 @@ impl TuiModel {
                 continue;
             }
             let block = line.block.expect("block line");
+            let active_answer = line
+                .answer
+                && self
+                    .streams
+                    .answers
+                    .values()
+                    .any(|cursor| cursor.block == block);
+            let active_thinking = active_thinking_cursor
+                .is_some_and(|cursor| cursor.block == block);
             let prompt = *block_prompts
                 .entry(block)
                 .or_insert_with(|| line.prompt.as_deref());
@@ -3573,6 +3590,10 @@ impl TuiModel {
                     width,
                     &mut last_is_layout,
                 );
+            }
+            if (active_answer || active_thinking) && *emitted > 0 && !last_is_layout {
+                visual_lines.push(|| Line::raw(""));
+                last_is_layout = true;
             }
         }
         visual_lines.into_parts()
@@ -4468,6 +4489,21 @@ mod tests {
         }
     }
 
+    fn measured_footer_metrics(
+        anchor: &TurnDisplayAnchor,
+        output_tokens: u64,
+        stream_duration_ns: u64,
+    ) -> TurnMetricsView {
+        let mut metrics = footer_metrics(anchor, output_tokens);
+        metrics.record.totals.stream_output = Some(rcode_protocol::TurnStreamOutputMetrics {
+            output_tokens,
+            duration_ns: stream_duration_ns,
+            reported_responses: 1,
+            overflowed: false,
+        });
+        metrics
+    }
+
     fn test_surface(config: &CliConfig) -> TuiSurface<TestBackend> {
         let terminal = Terminal::new(TestBackend::new(40, 12)).expect("test terminal");
         let (_sender, keys) = mpsc::unbounded_channel();
@@ -4858,8 +4894,19 @@ mod tests {
             .write_answer(&origin_b, Some(&session_id), "bravo-tail\n", true)
             .expect("continues the second answer after the first continues");
         assert_ne!(block_a, block_b);
-        model.finish_answer_stream(&origin_a, Some(&session_id));
-        model.finish_answer_stream(&origin_b, Some(&session_id));
+        assert_eq!(
+            transcript_text(&model, 32),
+            vec![
+                "reason",
+                "",
+                "alpha",
+                "alpha-tail",
+                "",
+                "bravo",
+                "bravo-tail",
+                "",
+            ]
+        );
         assert!(model.mark_final_reply(
             &session_id,
             generation,
@@ -4881,6 +4928,25 @@ mod tests {
                 footer_metrics(&anchor_b, 22),
             ],
         );
+        assert_eq!(
+            transcript_text(&model, 32),
+            vec![
+                "reason",
+                "",
+                "alpha",
+                "alpha-tail",
+                "",
+                "output: 11 tokens",
+                "",
+                "bravo",
+                "bravo-tail",
+                "",
+                "output: 22 tokens",
+                "",
+            ]
+        );
+        model.finish_answer_stream(&origin_a, Some(&session_id));
+        model.finish_answer_stream(&origin_b, Some(&session_id));
         model.finish_turn_stream_for_session(Some(&session_id), &turn_id);
         model.finish_session_block(Some(&session_id));
 
@@ -5483,11 +5549,11 @@ mod tests {
         );
         let default_templates = CliConfig::default().turn_footer;
         let default_footer = format_turn_footer(
-            &footer_metrics(&visible_anchor, 7),
+            &measured_footer_metrics(&visible_anchor, 7, 500_000_000),
             &default_templates,
         )
         .expect("default items include available metrics");
-        assert_eq!(default_footer.text, "out 7 · 1 s · 7.0 tps");
+        assert_eq!(default_footer.text, "out 7 · 1 s · ~14.0 tps");
         let buffer = render_buffer_at(&mut visible_model, 18, 12);
         let rows = (0..buffer.area.height)
             .map(|row| buffer_row_text(&buffer, row).trim_end().to_string())
@@ -5503,6 +5569,76 @@ mod tests {
         assert_eq!(footer_row, answer_row + 2);
         assert_eq!(rows[footer_row + 1], "tokens");
         assert_eq!(rows[footer_row + 2], "");
+    }
+
+    #[test]
+    fn default_turn_footer_omits_unmeasured_rate_and_wraps_measured_rate_in_test_backend() {
+        let mut config = CliConfig::default();
+        config.top_status_bar.clear();
+        config.status_bar.clear();
+        let session_id = SessionId::new("footer-default-session");
+        let agent_id = AgentId::new("footer-default-agent");
+        let turn_id = TurnId::new("footer-default-turn");
+        let origin = answer_origin(&session_id, &agent_id, &turn_id, scope_id());
+        let anchor = root_anchor(
+            &session_id,
+            &agent_id,
+            &turn_id,
+            "footer-default-record",
+            TurnDisplayAnchorKind::FinalReply,
+        );
+        let mut model = TuiModel::new(&config);
+        model.focus_session(Some(&session_id));
+        let (generation, block) = model
+            .write_answer(&origin, Some(&session_id), "answer", false)
+            .expect("retains the visible answer block");
+        assert!(model.mark_final_reply(
+            &session_id,
+            generation,
+            block,
+            anchor.clone(),
+            "answer",
+        ));
+        model.finish_session_block(Some(&session_id));
+        model.hydrate_turn_footer_metrics(&session_id, vec![footer_metrics(&anchor, 7)]);
+
+        assert_eq!(
+            transcript_text(&model, 18),
+            vec!["answer", "", "out 7 · 1 s", ""]
+        );
+        let unmeasured_buffer = render_buffer_at(&mut model, 18, 12);
+        for (row, expected) in ["answer", "", "out 7 · 1 s", ""].into_iter().enumerate() {
+            assert_eq!(
+                buffer_row_text(&unmeasured_buffer, row as u16).trim_end(),
+                expected
+            );
+        }
+
+        // The recorded turn duration is one second; the paired stream observation is half a second.
+        model.hydrate_turn_footer_metrics(
+            &session_id,
+            vec![measured_footer_metrics(&anchor, 7, 500_000_000)],
+        );
+        assert_eq!(
+            transcript_text(&model, 18),
+            vec!["answer", "", "out 7 · 1 s ·", "~14.0 tps", ""]
+        );
+        let measured_buffer = render_buffer_at(&mut model, 18, 12);
+        for (row, expected) in [
+            "answer",
+            "",
+            "out 7 · 1 s ·",
+            "~14.0 tps",
+            "",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(
+                buffer_row_text(&measured_buffer, row as u16).trim_end(),
+                expected
+            );
+        }
     }
 
     #[test]
@@ -5644,8 +5780,66 @@ mod tests {
     }
 
     #[test]
+    fn active_answer_tail_moves_with_chunks_and_closes_without_source_rows() {
+        let mut config = CliConfig::default();
+        config.top_status_bar.clear();
+        config.status_bar.clear();
+        config.turn_footer.clear();
+        let session_id = SessionId::new("active-answer-tail-session");
+        let turn_id = TurnId::new("active-answer-tail-turn");
+        let agent_id = AgentId::new("active-answer-tail-agent");
+        let origin = answer_origin(&session_id, &agent_id, &turn_id, scope_id());
+        let mut model = TuiModel::new(&config);
+        model.focus_session(Some(&session_id));
+
+        assert!(model
+            .write_answer(&origin, Some(&session_id), "", true)
+            .is_none());
+        assert!(model.streams.answers.is_empty());
+        assert!(transcript_text(&model, 8).is_empty());
+
+        let (_, block) = model
+            .write_answer(&origin, Some(&session_id), "alpha", true)
+            .expect("retains the first visible answer fragment");
+        assert_eq!(transcript_text(&model, 8), vec!["alpha", ""]);
+        model
+            .write_answer(&origin, Some(&session_id), " beta\n", true)
+            .expect("continues the active answer with a newline-terminated chunk");
+        assert!(model
+            .streams
+            .answers
+            .values()
+            .any(|cursor| cursor.block == block && !cursor.open_line));
+        assert_eq!(transcript_text(&model, 8), vec!["alpha", "beta", ""]);
+        model
+            .write_answer(&origin, Some(&session_id), " gamma", true)
+            .expect("continues the same answer after its newline");
+        assert_eq!(
+            transcript_text(&model, 8),
+            vec!["alpha", "beta", "gamma", ""]
+        );
+
+        let source_line_count = model.lines.len();
+        let buffer = render_buffer_at(&mut model, 8, 8);
+        assert_eq!(buffer_row_text(&buffer, 0).trim_end(), "alpha");
+        assert_eq!(buffer_row_text(&buffer, 1).trim_end(), "beta");
+        assert_eq!(buffer_row_text(&buffer, 2).trim_end(), "gamma");
+        assert_eq!(buffer_row_text(&buffer, 3).trim_end(), "");
+
+        model.finish_answer_stream(&origin, Some(&session_id));
+        assert_eq!(model.lines.len(), source_line_count);
+        assert_eq!(
+            transcript_text(&model, 8),
+            vec!["alpha", "beta", "gamma"]
+        );
+    }
+
+    #[test]
     fn thinking_and_answer_have_one_display_separator() {
         let mut config = CliConfig::default();
+        config.top_status_bar.clear();
+        config.status_bar.clear();
+        config.turn_footer.clear();
         config.show_thinking = true;
         let mut model = TuiModel::new(&config);
         let session = SessionId::new("spacing-session");
@@ -5653,18 +5847,39 @@ mod tests {
         model.focus_session(Some(&session));
 
         model.push_thinking_for_session(&session, &turn, "**reason**");
-        assert_eq!(transcript_text(&model, 80), vec!["reason"]);
+        assert_eq!(transcript_text(&model, 80), vec!["reason", ""]);
+        model.push_turn_for_session(Some(&session), &turn, OutputKind::Content, "", true);
+        assert_eq!(transcript_text(&model, 80), vec!["reason", ""]);
         model.push_turn_for_session(Some(&session), &turn, OutputKind::Content, "ans", true);
+        assert_eq!(transcript_text(&model, 80), vec!["reason", "", "ans", ""]);
         model.push_turn_for_session(Some(&session), &turn, OutputKind::Content, "wer", true);
-        assert_eq!(transcript_text(&model, 80), vec!["reason", "", "answer"]);
+        assert_eq!(transcript_text(&model, 80), vec!["reason", "", "answer", ""]);
 
         model.show_thinking = false;
-        assert_eq!(transcript_text(&model, 80), vec![THINKING_HINT, "", "answer"]);
+        assert_eq!(
+            transcript_text(&model, 80),
+            vec![THINKING_HINT, "", "answer", ""]
+        );
         model.show_thinking = true;
-        assert_eq!(transcript_text(&model, 80), vec!["reason", "", "answer"]);
+        assert_eq!(transcript_text(&model, 80), vec!["reason", "", "answer", ""]);
+        let buffer = render_buffer_at(&mut model, 8, 8);
+        assert_eq!(buffer_row_text(&buffer, 0).trim_end(), "reason");
+        assert_eq!(buffer_row_text(&buffer, 1).trim_end(), "");
+        assert_eq!(buffer_row_text(&buffer, 2).trim_end(), "answer");
+        assert_eq!(buffer_row_text(&buffer, 3).trim_end(), "");
+        assert!(buffer
+            .cell((0, 0))
+            .is_some_and(|cell| cell.modifier.contains(Modifier::BOLD)));
+
         model.finish_turn_stream_for_session(Some(&session), &turn);
         model.push_thinking_for_session(&session, &turn, "next thought");
-        model.push_turn_for_session(Some(&session), &turn, OutputKind::Content, "next answer", false);
+        model.push_turn_for_session(
+            Some(&session),
+            &turn,
+            OutputKind::Content,
+            "next answer",
+            false,
+        );
         assert_eq!(
             transcript_text(&model, 80),
             vec!["reason", "", "answer", "next thought", "", "next answer"]
@@ -5733,12 +5948,12 @@ mod tests {
         model.finish_session_block(Some(&session));
         assert_eq!(
             transcript_text(&model, 80),
-            vec!["thinking one", "", "answer one", "", "other"]
+            vec!["thinking one", "", "answer one", "", "other", ""]
         );
         model.push_turn_for_session(Some(&session), &second, OutputKind::Content, " reply", true);
         assert_eq!(
             transcript_text(&model, 80),
-            vec!["thinking one", "", "answer one", "", "other reply"]
+            vec!["thinking one", "", "answer one", "", "other reply", ""]
         );
     }
 
@@ -5752,10 +5967,13 @@ mod tests {
         model.focus_session(Some(&session));
         model.push_thinking_for_session(&session, &turn, "<plain-text>idea\n\n\n</plain-text>");
         model.push_turn_for_session(Some(&session), &turn, OutputKind::Content, "answer", true);
-        let expanded = vec!["idea", "", "", "", "answer"];
+        let expanded = vec!["idea", "", "", "", "answer", ""];
         assert_eq!(transcript_text(&model, 80), expanded);
         model.show_thinking = false;
-        assert_eq!(transcript_text(&model, 80), vec![THINKING_HINT, "", "answer"]);
+        assert_eq!(
+            transcript_text(&model, 80),
+            vec![THINKING_HINT, "", "answer", ""]
+        );
         model.show_thinking = true;
         assert_eq!(transcript_text(&model, 80), expanded);
 
@@ -5763,7 +5981,10 @@ mod tests {
         unclosed.focus_session(Some(&session));
         unclosed.push_thinking_for_session(&session, &turn, "<plain-text>idea\n\n");
         unclosed.push_turn_for_session(Some(&session), &turn, OutputKind::Content, "answer", true);
-        assert_eq!(transcript_text(&unclosed, 80), vec!["idea", "", "", "answer"]);
+        assert_eq!(
+            transcript_text(&unclosed, 80),
+            vec!["idea", "", "", "answer", ""]
+        );
     }
     #[test]
     fn hidden_thinking_does_not_add_an_answer_separator() {
@@ -5775,6 +5996,8 @@ mod tests {
         model.focus_session(Some(&session));
         model.push_thinking_for_session(&session, &turn, "```\n");
         model.push_turn_for_session(Some(&session), &turn, OutputKind::Content, "answer", true);
+        assert_eq!(transcript_text(&model, 80), vec!["answer", ""]);
+        model.finish_turn_stream_for_session(Some(&session), &turn);
         assert_eq!(transcript_text(&model, 80), vec!["answer"]);
     }
 

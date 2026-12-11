@@ -36,6 +36,7 @@ use rcode_protocol::prompt_cache::{
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use std::future::Future;
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -272,7 +273,7 @@ fn turn_metrics_record(
         input_tokens: Some(10),
         output_tokens: Some(4),
         cache_read_input_tokens: Some(2),
-        cache_write_input_tokens: None,
+        cache_write_input_tokens: Some(3),
     });
     totals.tool_successes = 1;
     TurnMetricsRecord {
@@ -5074,6 +5075,17 @@ async fn exercise_turn_metrics_page_contract(
     let mut child_before_root =
         turn_metrics_record("child-before-root", Some("root-record"), &child_before_root_agent);
     let mut root = turn_metrics_record("root-record", None, &root_agent);
+    root.totals = TurnMetricsTotals::default();
+    root.totals.observe_provider_with_stream_output(
+        TokenMeasurements {
+            input_tokens: Some(10),
+            output_tokens: Some(4),
+            cache_read_input_tokens: Some(2),
+            cache_write_input_tokens: Some(3),
+        },
+        Some(NonZeroU64::new(1_000).expect("positive stream output duration")),
+    );
+    root.totals.tool_successes = 1;
     child_before_root.turn_id = TurnId::new("repeated-turn");
     root.turn_id = TurnId::new("repeated-turn");
     assert!(lease
@@ -5192,6 +5204,31 @@ async fn jsonl_turn_metrics_page_reopens_and_validates_full_journal() {
             .collect::<Vec<_>>(),
         vec!["child-before-root", "root-record", "child-after-root"]
     );
+    let persisted_totals = &reopened_page.records[1].record.totals;
+    assert_eq!(persisted_totals.input_tokens.known_sum, 10);
+    assert_eq!(persisted_totals.input_tokens.reported_responses, 1);
+    assert_eq!(persisted_totals.cache_read_input_tokens.known_sum, 2);
+    assert_eq!(persisted_totals.cache_read_input_tokens.reported_responses, 1);
+    assert_eq!(persisted_totals.cache_write_input_tokens.known_sum, 3);
+    assert_eq!(persisted_totals.uncached_input_tokens.known_sum, 8);
+    assert_eq!(persisted_totals.uncached_input_tokens.reported_responses, 1);
+    let persisted_stream_output =
+        persisted_totals.stream_output.as_ref().expect("persisted paired stream output");
+    assert_eq!(persisted_stream_output.output_tokens, 4);
+    assert_eq!(persisted_stream_output.duration_ns, 1_000);
+    assert_eq!(persisted_stream_output.reported_responses, 1);
+    assert!(!persisted_stream_output.overflowed);
+    let reopened_summary = lease
+        .summarize_turn_metrics()
+        .await
+        .expect("summarize reopened metrics")
+        .expect("official store supports turn metrics");
+    let summary_stream_output =
+        reopened_summary.totals.stream_output.as_ref().expect("summarized stream output");
+    assert_eq!(summary_stream_output.output_tokens, 4);
+    assert_eq!(summary_stream_output.duration_ns, 1_000);
+    assert_eq!(summary_stream_output.reported_responses, 1);
+    assert!(!summary_stream_output.overflowed);
     lease.release().await.expect("release reopened page lease");
 
     let mut corrupt = valid_journal.clone();

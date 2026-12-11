@@ -171,6 +171,7 @@ async fn turn_replay_reopens_jsonl_root_and_registered_child_with_exact_metrics(
                         ),
                         finish_reason: FinishReason::ToolCalls,
                         usage: TokenUsage::default(),
+                        stream_output_duration_ns: None,
                         extra: serde_json::Map::new(),
                     }
                 }
@@ -190,6 +191,7 @@ async fn turn_replay_reopens_jsonl_root_and_registered_child_with_exact_metrics(
                     ),
                     finish_reason: FinishReason::Stop,
                     usage: TokenUsage::default(),
+                    stream_output_duration_ns: None,
                     extra: serde_json::Map::new(),
                 },
                 _ => {
@@ -762,6 +764,7 @@ async fn prompt_cache_jsonl_checkpoint_reopens_and_reuses_only_matching_binding(
                         cache_write_input_tokens: (!reused).then_some(2),
                     },
                 },
+                stream_output_duration_ns: None,
                 extra: serde_json::Map::new(),
             };
             LlmPromptCacheResponse {

@@ -1220,6 +1220,7 @@ mod tests {
             message: DialogMessage::assistant("answer", Vec::new(), 0),
             finish_reason: FinishReason::Stop,
             usage: TokenUsage::default(),
+            stream_output_duration_ns: None,
             extra: serde_json::Map::new(),
         };
         let complete_calls = Arc::new(AtomicUsize::new(0));

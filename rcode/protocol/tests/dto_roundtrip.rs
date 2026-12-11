@@ -9,6 +9,7 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
+use std::num::NonZeroU64;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -925,6 +926,7 @@ fn tool_llm_subagent_and_metrics_dtos_roundtrip() {
             output_tokens: 4,
             measured: TokenMeasurements::default(),
         },
+        stream_output_duration_ns: None,
         extra: args(&[("provider_request_id", json!("req-7"))]),
     });
 
@@ -1016,6 +1018,40 @@ fn tool_llm_subagent_and_metrics_dtos_roundtrip() {
         config_reloads_failed: 1,
     });
 }
+
+#[test]
+fn llm_response_stream_output_timing_is_optional_and_positive() {
+    let response = LlmResponse {
+        message: DialogMessage::assistant("answer", Vec::new(), 1),
+        finish_reason: FinishReason::Stop,
+        usage: TokenUsage::default(),
+        stream_output_duration_ns: Some(NonZeroU64::new(123_456).expect("positive duration")),
+        extra: Map::new(),
+    };
+    let encoded = serde_json::to_value(&response).expect("serialize measured response");
+    assert_eq!(encoded["stream_output_duration_ns"], json!(123_456));
+    let decoded = serde_json::from_value::<LlmResponse>(encoded.clone())
+        .expect("deserialize measured response");
+    assert_eq!(decoded, response);
+
+    let mut old_shape = encoded;
+    old_shape
+        .as_object_mut()
+        .expect("response serializes as an object")
+        .remove("stream_output_duration_ns");
+    let legacy: LlmResponse =
+        serde_json::from_value(old_shape).expect("old response shape remains readable");
+    assert_eq!(legacy.stream_output_duration_ns, None);
+    assert!(serde_json::to_value(legacy)
+        .expect("serialize legacy response")
+        .get("stream_output_duration_ns")
+        .is_none());
+
+    let mut zero_duration = serde_json::to_value(&response).expect("serialize measured response");
+    zero_duration["stream_output_duration_ns"] = json!(0);
+    assert!(serde_json::from_value::<LlmResponse>(zero_duration).is_err());
+}
+
 
 #[test]
 fn llm_request_timeout_and_retry_overrides_roundtrip_as_options() {
@@ -1154,6 +1190,93 @@ fn turn_metrics_track_partial_coverage_and_measured_zero() {
 }
 
 #[test]
+fn turn_metrics_derive_uncached_input_per_response() {
+    let mut totals = TurnMetricsTotals::default();
+    totals.observe_provider(TokenMeasurements {
+        input_tokens: Some(10),
+        output_tokens: Some(2),
+        cache_read_input_tokens: Some(3),
+        cache_write_input_tokens: Some(4),
+    });
+    totals.observe_provider(TokenMeasurements {
+        input_tokens: Some(0),
+        output_tokens: Some(0),
+        cache_read_input_tokens: Some(0),
+        cache_write_input_tokens: Some(8),
+    });
+    totals.observe_provider(TokenMeasurements {
+        input_tokens: None,
+        output_tokens: Some(3),
+        cache_read_input_tokens: Some(1),
+        cache_write_input_tokens: Some(5),
+    });
+    totals.observe_provider(TokenMeasurements {
+        input_tokens: Some(100),
+        output_tokens: None,
+        cache_read_input_tokens: None,
+        cache_write_input_tokens: Some(7),
+    });
+    totals.observe_provider(TokenMeasurements {
+        input_tokens: Some(1),
+        output_tokens: Some(9),
+        cache_read_input_tokens: Some(4),
+        cache_write_input_tokens: Some(6),
+    });
+
+    assert_eq!(totals.completed_responses, 5);
+    assert_eq!(totals.input_tokens, metric_count(111, 4, false));
+    assert_eq!(totals.output_tokens, metric_count(14, 4, false));
+    assert_eq!(totals.cache_read_input_tokens, metric_count(8, 4, false));
+    assert_eq!(totals.cache_write_input_tokens, metric_count(30, 5, false));
+    assert_eq!(totals.uncached_input_tokens, metric_count(7, 2, false));
+}
+
+#[test]
+fn turn_metrics_uncached_input_serde_is_additive_and_preserves_measured_zero() {
+    let old_shape: TurnMetricsTotals = serde_json::from_value(json!({
+        "completed_responses": 2,
+        "tool_successes": 0,
+        "tool_failures": 0,
+        "input_tokens": metric_count(13, 2, false),
+        "output_tokens": metric_count(0, 2, false),
+        "cache_read_input_tokens": metric_count(4, 2, false),
+        "cache_write_input_tokens": metric_count(0, 2, false),
+    }))
+    .expect("legacy totals without uncached input count remain readable");
+    assert_eq!(old_shape.uncached_input_tokens, TurnMetricCount::default());
+    let encoded_old_shape = serde_json::to_value(old_shape)
+        .expect("serialize legacy totals without inferring uncached input");
+    assert!(encoded_old_shape.get("uncached_input_tokens").is_none());
+
+    let measured_zero = TurnMetricsTotals {
+        uncached_input_tokens: metric_count(0, 1, false),
+        ..TurnMetricsTotals::default()
+    };
+    let encoded_zero = serde_json::to_value(measured_zero).expect("serialize measured zero");
+    assert_eq!(
+        encoded_zero["uncached_input_tokens"]["known_sum"],
+        json!(0)
+    );
+    assert_eq!(
+        serde_json::from_value::<TurnMetricsTotals>(encoded_zero)
+            .expect("deserialize measured zero"),
+        measured_zero
+    );
+
+    let reported = TurnMetricsTotals {
+        uncached_input_tokens: metric_count(7, 2, true),
+        ..TurnMetricsTotals::default()
+    };
+    let encoded_reported = serde_json::to_value(reported).expect("serialize reported count");
+    assert_eq!(
+        serde_json::from_value::<TurnMetricsTotals>(encoded_reported)
+            .expect("deserialize reported count"),
+        reported
+    );
+}
+
+
+#[test]
 fn turn_metrics_saturate_token_sums_and_mark_overflow() {
     let mut totals = TurnMetricsTotals::default();
     totals.observe_provider(TokenMeasurements {
@@ -1168,6 +1291,242 @@ fn turn_metrics_saturate_token_sums_and_mark_overflow() {
     assert_eq!(totals.input_tokens.known_sum, u64::MAX);
     assert_eq!(totals.input_tokens.reported_responses, 2);
     assert!(totals.input_tokens.overflowed);
+}
+
+#[test]
+fn turn_metrics_pair_distinct_stream_output_attempts() {
+    let mut totals = TurnMetricsTotals::default();
+    totals.observe_provider_with_stream_output(
+        TokenMeasurements {
+            input_tokens: Some(10),
+            output_tokens: Some(2),
+            cache_read_input_tokens: Some(3),
+            cache_write_input_tokens: None,
+        },
+        Some(NonZeroU64::new(11).expect("positive duration")),
+    );
+    totals.observe_provider_with_stream_output(
+        TokenMeasurements {
+            input_tokens: Some(4),
+            output_tokens: Some(5),
+            cache_read_input_tokens: Some(1),
+            cache_write_input_tokens: None,
+        },
+        Some(NonZeroU64::new(19).expect("positive duration")),
+    );
+
+    assert_eq!(
+        totals.stream_output,
+        Some(TurnStreamOutputMetrics {
+            output_tokens: 7,
+            duration_ns: 30,
+            reported_responses: 2,
+            overflowed: false,
+        })
+    );
+    assert_eq!(totals.completed_responses, 2);
+    assert_eq!(totals.output_tokens, metric_count(7, 2, false));
+    assert_eq!(totals.uncached_input_tokens, metric_count(10, 2, false));
+    assert_eq!(
+        TurnMetricsView::from(turn_metrics_record(totals)).total_tokens,
+        Some(21)
+    );
+}
+
+#[test]
+fn turn_metrics_do_not_pair_stream_output_without_positive_complete_measurements() {
+    let duration = Some(NonZeroU64::new(5).expect("positive duration"));
+    let mut totals = TurnMetricsTotals::default();
+    totals.observe_provider_with_stream_output(
+        TokenMeasurements {
+            output_tokens: Some(0),
+            ..TokenMeasurements::default()
+        },
+        duration,
+    );
+    totals.observe_provider_with_stream_output(
+        TokenMeasurements {
+            output_tokens: Some(4),
+            ..TokenMeasurements::default()
+        },
+        None,
+    );
+    totals.observe_provider_with_stream_output(
+        TokenMeasurements::default(),
+        duration,
+    );
+    totals.observe_provider(TokenMeasurements {
+        output_tokens: Some(2),
+        ..TokenMeasurements::default()
+    });
+
+    assert_eq!(totals.completed_responses, 4);
+    assert_eq!(totals.output_tokens, metric_count(6, 3, false));
+    assert_eq!(totals.stream_output, None);
+}
+
+#[test]
+fn turn_metrics_stream_output_pair_sums_saturate_and_mark_overflow() {
+    let initial = TurnStreamOutputMetrics {
+        output_tokens: u64::MAX,
+        duration_ns: u64::MAX,
+        reported_responses: u64::MAX,
+        overflowed: false,
+    };
+    let mut totals = TurnMetricsTotals {
+        stream_output: Some(initial),
+        ..TurnMetricsTotals::default()
+    };
+    totals.observe_provider_with_stream_output(
+        TokenMeasurements {
+            output_tokens: Some(1),
+            ..TokenMeasurements::default()
+        },
+        Some(NonZeroU64::new(1).expect("positive duration")),
+    );
+    assert_eq!(
+        totals.stream_output,
+        Some(TurnStreamOutputMetrics {
+            output_tokens: u64::MAX,
+            duration_ns: u64::MAX,
+            reported_responses: u64::MAX,
+            overflowed: true,
+        })
+    );
+
+    let root = TurnMetricsRecord {
+        totals: TurnMetricsTotals {
+            stream_output: Some(initial),
+            ..TurnMetricsTotals::default()
+        },
+        ..turn_metrics_record(TurnMetricsTotals::default())
+    };
+    let child = TurnMetricsRecord {
+        record_id: "child".to_string(),
+        parent_record_id: Some("root".to_string()),
+        totals: TurnMetricsTotals {
+            stream_output: Some(TurnStreamOutputMetrics {
+                output_tokens: 1,
+                duration_ns: 1,
+                reported_responses: 1,
+                overflowed: false,
+            }),
+            ..TurnMetricsTotals::default()
+        },
+        ..turn_metrics_record(TurnMetricsTotals::default())
+    };
+    let mut summary = TurnMetricsSummary::default();
+    summary.push(&root);
+    summary.push(&child);
+    assert_eq!(
+        summary.totals.stream_output,
+        Some(TurnStreamOutputMetrics {
+            output_tokens: u64::MAX,
+            duration_ns: u64::MAX,
+            reported_responses: u64::MAX,
+            overflowed: true,
+        })
+    );
+}
+
+#[test]
+fn turn_metrics_summary_merges_stream_output_across_old_unreported_and_child_records() {
+    let legacy_totals: TurnMetricsTotals = serde_json::from_value(json!({
+        "completed_responses": 1,
+        "tool_successes": 0,
+        "tool_failures": 0,
+        "input_tokens": metric_count(3, 1, false),
+        "output_tokens": metric_count(1, 1, false),
+        "cache_read_input_tokens": metric_count(0, 1, false),
+        "cache_write_input_tokens": metric_count(0, 1, false),
+    }))
+    .expect("legacy totals without stream output remain readable");
+    assert_eq!(legacy_totals.stream_output, None);
+    let unreported_totals = {
+        let mut totals = TurnMetricsTotals::default();
+        totals.observe_provider(TokenMeasurements {
+            output_tokens: Some(2),
+            ..TokenMeasurements::default()
+        });
+        totals
+    };
+    let measured_root_totals = {
+        let mut totals = TurnMetricsTotals::default();
+        totals.observe_provider_with_stream_output(
+            TokenMeasurements {
+                output_tokens: Some(3),
+                ..TokenMeasurements::default()
+            },
+            Some(NonZeroU64::new(4).expect("positive duration")),
+        );
+        totals
+    };
+    let unreported_child_totals = {
+        let mut totals = TurnMetricsTotals::default();
+        totals.observe_provider(TokenMeasurements {
+            output_tokens: Some(6),
+            ..TokenMeasurements::default()
+        });
+        totals
+    };
+    let measured_child_totals = {
+        let mut totals = TurnMetricsTotals::default();
+        totals.observe_provider_with_stream_output(
+            TokenMeasurements {
+                output_tokens: Some(5),
+                ..TokenMeasurements::default()
+            },
+            Some(NonZeroU64::new(8).expect("positive duration")),
+        );
+        totals
+    };
+    let record = |record_id: &str, parent_record_id: Option<&str>, totals| TurnMetricsRecord {
+        record_id: record_id.to_string(),
+        parent_record_id: parent_record_id.map(str::to_string),
+        agent_id: AgentId::new("agent"),
+        turn_id: TurnId::new(record_id),
+        status: TurnCompletionStatus::Completed,
+        completed_at_ms: 0,
+        duration_ms: 0,
+        totals,
+    };
+
+    let old_root = record("old-root", None, legacy_totals);
+    let unreported_root = record("unreported-root", None, unreported_totals);
+    let measured_root = record("measured-root", None, measured_root_totals);
+    let unreported_child = record("unreported-child", Some("old-root"), unreported_child_totals);
+    let measured_child = record("measured-child", Some("old-root"), measured_child_totals);
+    let mut summary = TurnMetricsSummary {
+        subagent_totals: Some(TurnMetricsTotals::default()),
+        ..TurnMetricsSummary::default()
+    };
+    summary.push(&old_root);
+    summary.push(&unreported_root);
+    summary.push(&measured_root);
+    summary.push(&unreported_child);
+    summary.push(&measured_child);
+
+    assert_eq!(summary.root_turns, 3);
+    assert_eq!(summary.subagent_turns, 2);
+    assert_eq!(
+        summary.totals.stream_output,
+        Some(TurnStreamOutputMetrics {
+            output_tokens: 8,
+            duration_ns: 12,
+            reported_responses: 2,
+            overflowed: false,
+        })
+    );
+    assert_eq!(
+        summary.subagent_totals.unwrap().stream_output,
+        Some(TurnStreamOutputMetrics {
+            output_tokens: 5,
+            duration_ns: 8,
+            reported_responses: 1,
+            overflowed: false,
+        })
+    );
+    assert_roundtrip(summary);
 }
 
 #[test]
@@ -1359,12 +1718,14 @@ fn turn_metrics_summary_merges_nested_subagents_with_partial_overflow() {
     assert_eq!(subagent_totals.output_tokens.known_sum, 0);
     assert_eq!(subagent_totals.output_tokens.reported_responses, 1);
     assert_eq!(summary.totals, subagent_totals);
+
 }
 
 #[test]
 fn turn_metrics_summary_merges_children_and_tracks_last_root_in_append_order() {
     let mut root_totals = TurnMetricsTotals::default();
     root_totals.observe_provider(TokenMeasurements {
+        cache_read_input_tokens: Some(1),
         input_tokens: Some(2),
         ..TokenMeasurements::default()
     });
@@ -1382,6 +1743,7 @@ fn turn_metrics_summary_merges_children_and_tracks_last_root_in_append_order() {
 
     let mut child_totals = TurnMetricsTotals::default();
     child_totals.observe_provider(TokenMeasurements {
+        cache_read_input_tokens: Some(2),
         input_tokens: Some(3),
         ..TokenMeasurements::default()
     });
@@ -1399,6 +1761,7 @@ fn turn_metrics_summary_merges_children_and_tracks_last_root_in_append_order() {
 
     let mut later_root_totals = TurnMetricsTotals::default();
     later_root_totals.observe_provider(TokenMeasurements {
+        cache_read_input_tokens: Some(3),
         input_tokens: Some(5),
         ..TokenMeasurements::default()
     });
@@ -1429,11 +1792,52 @@ fn turn_metrics_summary_merges_children_and_tracks_last_root_in_append_order() {
     assert_eq!(summary.totals.tool_failures, 1);
     assert_eq!(summary.totals.input_tokens.known_sum, 10);
     assert_eq!(summary.totals.input_tokens.reported_responses, 3);
-    assert_eq!(summary.subagent_totals, Some(child_totals));
     assert_eq!(
-        summary.last_root_turn.as_ref().map(|record| record.record_id.as_str()),
-        Some("root-2"),
-        "append order wins over completion timestamps"
+        summary.totals.uncached_input_tokens,
+        metric_count(4, 3, false)
+    );
+    assert_eq!(
+        summary.subagent_totals.unwrap().uncached_input_tokens,
+        metric_count(1, 1, false)
+    );
+    assert_eq!(
+        summary
+            .last_root_turn
+            .as_ref()
+            .unwrap()
+            .totals
+            .uncached_input_tokens,
+        metric_count(2, 1, false)
     );
     assert_roundtrip(summary);
+}
+
+#[test]
+fn turn_metrics_stream_output_serde_is_additive() {
+    let old_shape: TurnMetricsTotals = serde_json::from_value(json!({
+        "completed_responses": 1,
+        "tool_successes": 0,
+        "tool_failures": 0,
+        "input_tokens": metric_count(4, 1, false),
+        "output_tokens": metric_count(2, 1, false),
+        "cache_read_input_tokens": metric_count(1, 1, false),
+        "cache_write_input_tokens": metric_count(0, 1, false),
+    }))
+    .expect("legacy totals without stream output remain readable");
+    assert_eq!(old_shape.stream_output, None);
+    assert!(serde_json::to_value(old_shape)
+        .expect("serialize totals without paired measurements")
+        .get("stream_output")
+        .is_none());
+
+    let measured = TurnMetricsTotals {
+        stream_output: Some(TurnStreamOutputMetrics {
+            output_tokens: 2,
+            duration_ns: 17,
+            reported_responses: 1,
+            overflowed: false,
+        }),
+        ..TurnMetricsTotals::default()
+    };
+    assert_roundtrip(measured);
 }

@@ -188,6 +188,7 @@ fn debug_redacts_continuation_payloads_without_changing_serialization() {
         message,
         finish_reason: FinishReason::Stop,
         usage: TokenUsage::default(),
+        stream_output_duration_ns: None,
         extra: response_extra,
     };
     let response_debug = format!("{response:?}");

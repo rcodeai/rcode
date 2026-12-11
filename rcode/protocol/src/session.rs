@@ -11,6 +11,7 @@ use rcode_core::{CoreError, CoreResult, Scope, ScopeId};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::num::NonZeroU64;
 use std::sync::Arc;
 
 /// Default number of records returned by a turn-metrics page.
@@ -63,6 +64,73 @@ impl TurnMetricCount {
         }
         self.overflowed |= other.overflowed;
     }
+
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+
+/// Paired output-token and elapsed-stream-time totals for responses with both measurements.
+///
+/// `reported_responses` counts only pairs with positive measured output and stream duration.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnStreamOutputMetrics {
+    pub output_tokens: u64,
+    pub duration_ns: u64,
+    pub reported_responses: u64,
+    pub overflowed: bool,
+}
+
+impl TurnStreamOutputMetrics {
+    fn observe(&mut self, output_tokens: u64, duration_ns: NonZeroU64) {
+        match self.output_tokens.checked_add(output_tokens) {
+            Some(sum) => self.output_tokens = sum,
+            None => {
+                self.output_tokens = u64::MAX;
+                self.overflowed = true;
+            }
+        }
+        match self.duration_ns.checked_add(duration_ns.get()) {
+            Some(sum) => self.duration_ns = sum,
+            None => {
+                self.duration_ns = u64::MAX;
+                self.overflowed = true;
+            }
+        }
+        match self.reported_responses.checked_add(1) {
+            Some(count) => self.reported_responses = count,
+            None => {
+                self.reported_responses = u64::MAX;
+                self.overflowed = true;
+            }
+        }
+    }
+
+    fn merge(&mut self, other: &Self) {
+        match self.output_tokens.checked_add(other.output_tokens) {
+            Some(sum) => self.output_tokens = sum,
+            None => {
+                self.output_tokens = u64::MAX;
+                self.overflowed = true;
+            }
+        }
+        match self.duration_ns.checked_add(other.duration_ns) {
+            Some(sum) => self.duration_ns = sum,
+            None => {
+                self.duration_ns = u64::MAX;
+                self.overflowed = true;
+            }
+        }
+        match self.reported_responses.checked_add(other.reported_responses) {
+            Some(count) => self.reported_responses = count,
+            None => {
+                self.reported_responses = u64::MAX;
+                self.overflowed = true;
+            }
+        }
+        self.overflowed |= other.overflowed;
+    }
 }
 
 /// Exclusive metrics accumulated for one turn execution.
@@ -77,6 +145,10 @@ pub struct TurnMetricsTotals {
     pub output_tokens: TurnMetricCount,
     pub cache_read_input_tokens: TurnMetricCount,
     pub cache_write_input_tokens: TurnMetricCount,
+    #[serde(default, skip_serializing_if = "TurnMetricCount::is_empty")]
+    pub uncached_input_tokens: TurnMetricCount,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_output: Option<TurnStreamOutputMetrics>,
 }
 
 impl TurnMetricsTotals {
@@ -95,6 +167,32 @@ impl TurnMetricsTotals {
         if let Some(value) = measurements.cache_write_input_tokens {
             self.cache_write_input_tokens.observe(value);
         }
+        if let Some(value) = measurements
+            .input_tokens
+            .zip(measurements.cache_read_input_tokens)
+            .and_then(|(input, cached)| input.checked_sub(cached))
+        {
+            self.uncached_input_tokens.observe(value);
+        }
+    }
+
+    /// Adds one completed provider response and its paired positive streamed output measurement,
+    /// when both output tokens and stream duration are available.
+    pub fn observe_provider_with_stream_output(
+        &mut self,
+        measurements: TokenMeasurements,
+        stream_output_duration_ns: Option<NonZeroU64>,
+    ) {
+        self.observe_provider(measurements);
+
+        if let (Some(output_tokens), Some(duration_ns)) = (
+            measurements.output_tokens.filter(|tokens| *tokens > 0),
+            stream_output_duration_ns,
+        ) {
+            self.stream_output
+                .get_or_insert_with(TurnStreamOutputMetrics::default)
+                .observe(output_tokens, duration_ns);
+        }
     }
 
     fn merge(&mut self, other: &Self) {
@@ -109,8 +207,17 @@ impl TurnMetricsTotals {
             .merge(&other.cache_read_input_tokens);
         self.cache_write_input_tokens
             .merge(&other.cache_write_input_tokens);
+        self.uncached_input_tokens
+            .merge(&other.uncached_input_tokens);
+        if let Some(other) = other.stream_output {
+            match &mut self.stream_output {
+                Some(stream_output) => stream_output.merge(&other),
+                None => self.stream_output = Some(other),
+            }
+        }
     }
 }
+
 
 /// Terminal metrics for one root or subagent execution.
 ///

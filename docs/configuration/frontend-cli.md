@@ -18,7 +18,7 @@ Use `[frontend_cli]` to adjust the interactive chatbot prompt, local history, te
 | `show_thinking` | Boolean; `false` | TUI-only display preference. When true, expands provider-supplied thinking text in the live and replayed transcript instead of one `thinking` hint per turn. Display-only and hot-reloadable; see [Thinking display](#thinking-display). |
 | `top_status_bar` | Array of strings; `["{session}"]` | TUI top status-bar templates, replacing the former top session-list/header display. Uses the same template syntax as `status_bar`. An empty array hides only the top bar and its divider; the bottom bar remains visible, with its divider when space permits. |
 | `status_bar` | Array of strings; `["{turn_status}", "{background_busy}", "{model}", "config v{config_version}"]` | TUI bottom status-bar templates; each string supports `{key}` substitutions and formatting tags. |
-| `turn_footer` | Array of strings; `["in {turn_input_tokens}", "out {turn_output_tokens}", "cached {turn_cache_read_input_tokens}", "{turn_duration_seconds} s", "{turn_output_tokens_per_second} tps"]` | Independent TUI per-turn reply footer templates. Omitted uses this shared default; `[]` disables the footer. |
+| `turn_footer` | Array of strings; `["in {turn_input_tokens}", "out {turn_output_tokens}", "cached {turn_cache_read_input_tokens}", "{turn_duration_seconds} s", "~{turn_estimated_output_tokens_per_second} tps"]` | Independent TUI per-turn reply footer templates. Omitted uses this shared default; `[]` disables the footer. |
 | `divider_color` | String; `"dark_gray"` | TUI divider color used for both separators: one below the top status bar and one above the bottom status bar. |
 
 ## TUI keybindings
@@ -164,7 +164,7 @@ User extensions can register additional keys. The TUI refreshes both bars after 
 
 ### Per-turn reply footer
 
-`turn_footer` is independent of `top_status_bar` and `status_bar`; only TUI builds render it. Its shared default is `["in {turn_input_tokens}", "out {turn_output_tokens}", "cached {turn_cache_read_input_tokens}", "{turn_duration_seconds} s", "{turn_output_tokens_per_second} tps"]`. Set it to `[]` to hide all per-turn footers. To re-enable them, remove the field to restore the shared default or set a non-empty custom template. The field remains hot-reloadable, and changes reproject retained live and replayed footers.
+`turn_footer` is independent of `top_status_bar` and `status_bar`; only TUI builds render it. Its shared default is `["in {turn_input_tokens}", "out {turn_output_tokens}", "cached {turn_cache_read_input_tokens}", "{turn_duration_seconds} s", "~{turn_estimated_output_tokens_per_second} tps"]`. Set it to `[]` to hide all per-turn footers. To re-enable them, remove the field to restore the shared default or set a non-empty custom template. The field remains hot-reloadable, and changes reproject retained live and replayed footers.
 
 The footer uses the same style tags and literal-brace escapes as the status bars above. The default can be written explicitly as:
 
@@ -175,7 +175,7 @@ turn_footer = [
   "out {turn_output_tokens}",
   "cached {turn_cache_read_input_tokens}",
   "{turn_duration_seconds} s",
-  "{turn_output_tokens_per_second} tps",
+  "~{turn_estimated_output_tokens_per_second} tps",
 ]
 ```
 
@@ -186,6 +186,7 @@ When a stored session is reopened, registered child final replies are replayed u
 | Placeholder | Value |
 | --- | --- |
 | `turn_input_tokens` | Numeric input-token count; a truthful lower bound has a leading `≥`. |
+| `turn_uncached_input_tokens` | Numeric input-minus-cache-read count only when both measurements are reported; missing pairs are unreported, and cache-write input remains included. This records completed-response measurements, not a count specific to the current prompt; a truthful lower bound has a leading `≥`. |
 | `turn_output_tokens` | Numeric output-token count; a truthful lower bound has a leading `≥`. |
 | `turn_cache_read_input_tokens` | Numeric cache-read input-token count only; a truthful lower bound has a leading `≥`. |
 | `turn_cache_write_input_tokens` | Numeric cache-write input-token count; a truthful lower bound has a leading `≥`. |
@@ -193,11 +194,24 @@ When a stored session is reopened, registered child final replies are replayed u
 | `turn_completed_at_ms` | Numeric completion timestamp in milliseconds since the Unix epoch. |
 | `turn_duration_ms` | Numeric execution duration in milliseconds; a saturated duration has a leading `≥`. |
 | `turn_duration_seconds` | Duration derived from `turn_duration_ms` in seconds, with up to three decimal places, trailing zeros trimmed, and `≥` for a saturated duration. |
-| `turn_output_tokens_per_second` | Numeric whole-execution average output rate, rounded to one decimal place; not provider generation speed. |
+| `turn_estimated_output_tokens_per_second` | Estimated output rate from paired reported output tokens and measured native stream spans, rounded to one decimal place (ties upward). The value is numeric only; it is unavailable without complete, nonsaturated pair coverage and positive sums. |
 
-Built-in `{turn_*}` values contain only numbers (including a decimal point where needed) or a truthful numeric lower bound prefixed by `≥`; labels and units come from the template. For example, the default labels cache-read input tokens only; cache-write input tokens remain available through `turn_cache_write_input_tokens`. Seconds are derived from the recorded millisecond duration, with at most three fractional digits and trailing zeros removed. A duration of `1,250` ms therefore renders as `1.25`, while `2,000` ms renders as `2`.
+To display the optional uncached-input metric, use a custom footer; the shared default remains unchanged:
 
-Token counts are unknown when no completed responses reported that dimension; unknown values render empty, never as zero. Counts with incomplete response coverage, overflow, or saturation are lower bounds and render with `≥`; a reported exact zero remains `0`. The total appears only when the exact total is available. The output rate is shown only when output-token count is exact and the recorded duration is nonzero and nonsaturated. Unknown placeholders are filtered out, and a footer with no known values is omitted.
+```toml
+[frontend_cli]
+turn_footer = ["uncached {turn_uncached_input_tokens}"]
+```
+
+Built-in `{turn_*}` values contain only numbers (including a decimal point where needed) or a truthful numeric lower bound prefixed by `≥`; labels and units come from the template. The `~` in the default estimated-rate template is literal, not part of the placeholder value: a raw value of `12.3` renders as `~12.3 tps`. For example, the default labels cache-read input tokens only; cache-write input tokens remain available through `turn_cache_write_input_tokens`. Seconds are derived from the recorded millisecond duration, with at most three fractional digits and trailing zeros removed. A duration of `1,250` ms therefore renders as `1.25`, while `2,000` ms renders as `2`.
+
+Token counts are unknown when no completed responses reported that dimension; unknown values render empty, never as zero. Counts with incomplete response coverage, overflow, or saturation are lower bounds and render with `≥`; a reported exact zero remains `0`. The total appears only when the exact total is available.
+
+The estimated rate is available only with a nonzero, nonsaturated accepted-completion count, one valid pair for every accepted completed response, positive paired output-token and duration sums, and no overflow. It divides reported output tokens by the measured native stream span for those same responses and rounds to one decimal place, ties upward.
+
+A short or coalesced accepted stream without a positive measured span, or an accepted non-streaming response, contributes no pair and leaves coverage incomplete. Synthetic completions and failed attempts are excluded from accepted-completion coverage. Missing pairs on any accepted completion, incomplete coverage, and legacy records without stream data leave the value empty. The rate never falls back to whole-execution `duration_ms`.
+
+This is a client-side estimate: network delivery, hidden reasoning, buffering, chunking, and pull-driven delivery can affect the measured span. It is distinct from whole-execution time and is not a server-reported generation rate. Custom-footer owners must replace `{turn_output_tokens_per_second}` with `{turn_estimated_output_tokens_per_second}`; the old key is unrecognized and substitutes nothing, so its label or unit can remain bare if another value or literal keeps the footer visible. Unknown placeholders are filtered out, and a footer with no known values is omitted.
 
 
 

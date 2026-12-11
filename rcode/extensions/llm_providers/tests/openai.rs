@@ -520,6 +520,102 @@ async fn streams_reasoning_and_answer_deltas_in_provider_order() {
 }
 
 #[tokio::test]
+async fn chat_done_without_finish_reason_keeps_output_timing() {
+    let (generation_gate_tx, generation_gate_rx) = tokio::sync::oneshot::channel();
+    let server = MockServer::start(vec![Reply::sse_staged(
+        vec![frame(json!({
+            "choices": [{"index": 0, "delta": {"content": "first"}}]
+        }))],
+        vec![(
+            generation_gate_rx,
+            vec![
+                frame(json!({
+                    "choices": [{"index": 0, "delta": {"content": "second"}}]
+                })),
+                frame(json!({
+                    "choices": [],
+                    "usage": {"prompt_tokens": 1, "completion_tokens": 2}
+                })),
+                "data: [DONE]\n\n".to_string(),
+            ],
+        )],
+    )])
+    .await;
+    let env = env();
+    let provider = provider(&server, &env);
+    let scope = Scope::new_root(ConfigDocument::new());
+
+    let mut stream = provider
+        .stream(&scope, &request(0))
+        .await
+        .expect("start staged Chat stream");
+    assert_eq!(
+        stream
+            .next()
+            .await
+            .expect("first generated event")
+            .expect("first generated delta"),
+        LlmStreamEvent::TextDelta("first".to_string())
+    );
+    generation_gate_tx
+        .send(())
+        .expect("release later generation read");
+    assert_eq!(
+        stream
+            .next()
+            .await
+            .expect("second generated event")
+            .expect("second generated delta"),
+        LlmStreamEvent::TextDelta("second".to_string())
+    );
+    let LlmStreamEvent::Completed(response) = stream
+        .next()
+        .await
+        .expect("completed Chat event")
+        .expect("valid Chat completion")
+    else {
+        panic!("expected terminal Completed event");
+    };
+
+    assert_eq!(response.message.content, "firstsecond");
+    assert_eq!(response.finish_reason, FinishReason::Stop);
+    assert_eq!(response.usage.measured.output_tokens, Some(2));
+    assert!(response.stream_output_duration_ns.is_some());
+    assert!(stream.next().await.is_none());
+}
+
+#[tokio::test]
+async fn chat_stream_without_done_remains_unterminated_without_finish_reason() {
+    let server = MockServer::start(vec![Reply::sse(vec![frame(json!({
+        "choices": [{"index": 0, "delta": {"content": "partial"}}]
+    }))])])
+    .await;
+    let env = env();
+    let provider = provider(&server, &env);
+    let scope = Scope::new_root(ConfigDocument::new());
+
+    let mut stream = provider
+        .stream(&scope, &request(0))
+        .await
+        .expect("start unterminated Chat stream");
+    assert_eq!(
+        stream
+            .next()
+            .await
+            .expect("partial generated event")
+            .expect("partial generated delta"),
+        LlmStreamEvent::TextDelta("partial".to_string())
+    );
+    let error = stream
+        .next()
+        .await
+        .expect("EOF error")
+        .expect_err("Chat EOF without [DONE] must fail");
+    assert!(matches!(error, CoreError::External { .. }));
+    assert!(stream.next().await.is_none());
+}
+
+#[tokio::test]
 async fn complete_parses_non_streaming_tool_calls() {
     let server = MockServer::start(vec![Reply::json(json!({
         "id": "chatcmpl-2",

@@ -4,6 +4,7 @@ use rcode_protocol::{
     AgentId, SessionId, TokenMeasurements, ToolCallResult, TurnCompletionStatus,
     TurnDisplayAnchor, TurnDisplayAnchorKind, TurnId, TurnMetricsRecord, TurnMetricsTotals,
 };
+use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -159,8 +160,13 @@ impl ExecutionMetrics {
         })
     }
 
-    pub(crate) fn observe_provider(&self, measurements: TokenMeasurements) {
-        lock_or_recover(&self.totals).observe_provider(measurements);
+    pub(crate) fn observe_provider_with_stream_output(
+        &self,
+        measurements: TokenMeasurements,
+        stream_output_duration_ns: Option<NonZeroU64>,
+    ) {
+        lock_or_recover(&self.totals)
+            .observe_provider_with_stream_output(measurements, stream_output_duration_ns);
     }
 
     pub(crate) fn observe_tools(&self, results: &[ToolCallResult]) {
