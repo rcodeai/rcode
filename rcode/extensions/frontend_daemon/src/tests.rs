@@ -2687,6 +2687,7 @@ struct ApiTestControllerCalls {
     active_list_calls: usize,
     summary_calls: Vec<String>,
     turn_metrics_page_calls: Vec<(String, Option<String>, usize)>,
+    turn_metrics_record_calls: Vec<(String, Vec<String>)>,
 }
 
 struct ApiTestController {
@@ -2700,6 +2701,7 @@ struct ApiTestController {
     fail_summary: std::sync::atomic::AtomicBool,
     status_read_gate: Mutex<Option<(usize, Arc<TestDispatchGate>)>>,
     metrics_page_gate: Mutex<Option<Arc<TestDispatchGate>>>,
+    metrics_record_gate: Mutex<Option<Arc<TestDispatchGate>>>,
 }
 
 impl ApiTestController {
@@ -2715,6 +2717,7 @@ impl ApiTestController {
             fail_summary: std::sync::atomic::AtomicBool::new(false),
             status_read_gate: Mutex::new(None),
             metrics_page_gate: Mutex::new(None),
+            metrics_record_gate: Mutex::new(None),
         }
     }
 
@@ -2781,6 +2784,9 @@ impl ApiTestController {
 
     fn gate_turn_metrics_page_read(&self, gate: Arc<TestDispatchGate>) {
         *lock_or_recover(&self.metrics_page_gate) = Some(gate);
+    }
+    fn gate_turn_metrics_record_read(&self, gate: Arc<TestDispatchGate>) {
+        *lock_or_recover(&self.metrics_record_gate) = Some(gate);
     }
 }
 
@@ -3004,6 +3010,40 @@ impl SessionController for ApiTestController {
                 .collect(),
             next_cursor,
         }))
+    }
+
+    async fn load_turn_metrics_by_record_ids(
+        &self,
+        session_id: &SessionId,
+        record_ids: &[String],
+    ) -> CoreResult<Option<Vec<TurnMetricsView>>> {
+        lock_or_recover(&self.calls)
+            .turn_metrics_record_calls
+            .push((session_id.0.clone(), record_ids.to_vec()));
+        let record_gate = { lock_or_recover(&self.metrics_record_gate).take() };
+        if let Some(gate) = record_gate {
+            gate.entered.add_permits(1);
+            let permit = gate
+                .proceed
+                .acquire()
+                .await
+                .expect("test exact metrics read gate proceed semaphore closed");
+            permit.forget();
+        }
+
+        let records = lock_or_recover(&self.live)
+            .get(&session_id.0)
+            .and_then(|session| session.turn_metrics.clone());
+        let Some(records) = records else {
+            return Ok(None);
+        };
+        Ok(Some(
+            records
+                .into_iter()
+                .filter(|record| record_ids.contains(&record.record_id))
+                .map(TurnMetricsView::from)
+                .collect(),
+        ))
     }
 }
 
@@ -3677,6 +3717,41 @@ async fn turn_metrics_list_accepts_official_stdio_provenance() {
         rcode_protocol::TURN_METRICS_PAGE_DEFAULT_LIMIT
     );
 
+    controller.set_turn_metrics_records(
+        session_id,
+        Some(vec![api_turn_metrics_record(
+            "stdio-footer-record",
+            None,
+            "agent-stdio",
+            "turn-stdio",
+            true,
+        )]),
+    );
+    let footer_id = client
+        .send_request(
+            "status.turn.get",
+            json!({
+                "session_id": session_id,
+                "record_id": "stdio-footer-record"
+            }),
+        )
+        .await;
+    let (footer, notifications) = client.read_until_response(footer_id).await;
+    assert!(notifications.is_empty());
+    assert_eq!(
+        footer["result"]["template"],
+        json!(rcode_protocol::DEFAULT_TURN_FOOTER_TEMPLATE)
+    );
+    assert_eq!(
+        footer["result"]["values"],
+        json!({
+            "turn_input_tokens": "12",
+            "turn_output_tokens": "7",
+            "turn_cache_read_input_tokens": "≥3",
+            "turn_duration_seconds": "0.12",
+            "turn_output_tokens_per_second": "58.3"
+        })
+    );
     scope.request_shutdown();
     finish_run(serve_task).await.expect("stdio daemon shutdown");
 }
@@ -3725,6 +3800,41 @@ async fn turn_metrics_list_accepts_official_unix_socket_provenance() {
         rcode_protocol::TURN_METRICS_PAGE_DEFAULT_LIMIT
     );
 
+    controller.set_turn_metrics_records(
+        session_id,
+        Some(vec![api_turn_metrics_record(
+            "unix-footer-record",
+            None,
+            "agent-unix",
+            "turn-unix",
+            true,
+        )]),
+    );
+    let footer_id = client
+        .send_request(
+            "status.turn.get",
+            json!({
+                "session_id": session_id,
+                "record_id": "unix-footer-record"
+            }),
+        )
+        .await;
+    let (footer, notifications) = client.read_until_response(footer_id).await;
+    assert!(notifications.is_empty());
+    assert_eq!(
+        footer["result"]["template"],
+        json!(rcode_protocol::DEFAULT_TURN_FOOTER_TEMPLATE)
+    );
+    assert_eq!(
+        footer["result"]["values"],
+        json!({
+            "turn_input_tokens": "12",
+            "turn_output_tokens": "7",
+            "turn_cache_read_input_tokens": "≥3",
+            "turn_duration_seconds": "0.12",
+            "turn_output_tokens_per_second": "58.3"
+        })
+    );
     scope.request_shutdown();
     finish_run(run_task).await.expect("unix daemon shutdown");
 }
@@ -4210,6 +4320,706 @@ async fn optional_status_failures_omit_unknown_fields_only() {
 }
 
 #[tokio::test]
+async fn status_turn_get_projects_exact_root_and_child_records() {
+    let config = api_test_config();
+    let footer = json!({
+        "turn_footer": [
+            "{turn_input_tokens}",
+            "{turn_output_tokens}",
+            "{turn_total_tokens}",
+            "{turn_completed_at_ms}",
+            "{turn_duration_ms}",
+            "{turn_output_tokens_per_second}",
+            "{turn_cache_read_input_tokens}",
+            "{turn_cache_write_input_tokens}",
+            "{turn_status}",
+            "{unknown}"
+        ]
+    });
+    let scope = Scope::new_root(api_test_document(&config, footer));
+    let session_id = "footer-root-child-session";
+    let session_scope = scope.fork();
+    let meta = session_meta(session_id);
+    let controller = Arc::new(ApiTestController::new(scope.id(), Vec::new()));
+    controller.add_live(
+        meta.clone(),
+        api_live_status(&meta, session_scope.id(), false, false, Some(0)),
+        None,
+    );
+    controller.set_turn_metrics_records(
+        session_id,
+        Some(vec![
+            api_turn_metrics_record("footer-root-record", None, "agent-root", "turn-root", true),
+            api_turn_metrics_record(
+                "footer-child-record",
+                Some("footer-root-record"),
+                "agent-child",
+                "turn-child",
+                false,
+            ),
+        ]),
+    );
+    scope
+        .register_service::<dyn SessionController>(controller.clone())
+        .expect("register session controller");
+    let extension = Arc::new(FrontendDaemonExtension::new());
+    extension.init(&scope).await.expect("init daemon");
+    let addr = tcp_endpoint(extension.as_ref());
+    let run_task = spawn_run(&extension, &scope);
+    let mut client = tcp_client(addr).await;
+
+    let root_id = client
+        .send_request(
+            "status.turn.get",
+            json!({
+                "session_id": session_id,
+                "record_id": "footer-root-record"
+            }),
+        )
+        .await;
+    let (root, notifications) = client.read_until_response(root_id).await;
+    assert!(notifications.is_empty());
+    assert_eq!(
+        root["result"]["template"],
+        json!([
+            "{turn_input_tokens}",
+            "{turn_output_tokens}",
+            "{turn_total_tokens}",
+            "{turn_completed_at_ms}",
+            "{turn_duration_ms}",
+            "{turn_output_tokens_per_second}",
+            "{turn_cache_read_input_tokens}",
+            "{turn_cache_write_input_tokens}",
+            "{turn_status}",
+            "{unknown}"
+        ])
+    );
+    assert_eq!(
+        root["result"]["values"],
+        json!({
+            "turn_input_tokens": "12",
+            "turn_output_tokens": "7",
+            "turn_total_tokens": "19",
+            "turn_completed_at_ms": "1764806400000",
+            "turn_duration_ms": "120",
+            "turn_output_tokens_per_second": "58.3",
+            "turn_cache_read_input_tokens": "≥3",
+            "turn_cache_write_input_tokens": "≥1"
+        })
+    );
+    assert!(!root.to_string().contains(session_id));
+    assert!(!root.to_string().contains("footer-root-record"));
+
+    let child_id = client
+        .send_request(
+            "status.turn.get",
+            json!({
+                "session_id": session_id,
+                "record_id": "footer-child-record"
+            }),
+        )
+        .await;
+    let (child, notifications) = client.read_until_response(child_id).await;
+    assert!(notifications.is_empty());
+    assert_eq!(
+        child["result"]["values"],
+        json!({
+            "turn_input_tokens": "12",
+            "turn_output_tokens": "≥7",
+            "turn_completed_at_ms": "1764806400000",
+            "turn_duration_ms": "120",
+            "turn_cache_read_input_tokens": "≥3",
+            "turn_cache_write_input_tokens": "≥1"
+        })
+    );
+    assert!(child["result"]["values"]
+        .get("turn_total_tokens")
+        .is_none());
+    assert!(child["result"]["values"]
+        .get("turn_output_tokens_per_second")
+        .is_none());
+    assert!(!child.to_string().contains("footer-child-record"));
+
+    let repeated_id = client
+        .send_request(
+            "status.turn.get",
+            json!({
+                "session_id": session_id,
+                "record_id": "footer-root-record"
+            }),
+        )
+        .await;
+    let (repeated, notifications) = client.read_until_response(repeated_id).await;
+    assert!(notifications.is_empty());
+    assert_eq!(repeated["result"]["values"], root["result"]["values"]);
+    assert_eq!(
+        controller.calls().turn_metrics_record_calls,
+        vec![
+            (
+                session_id.to_string(),
+                vec!["footer-root-record".to_string()]
+            ),
+            (
+                session_id.to_string(),
+                vec!["footer-child-record".to_string()]
+            ),
+            (
+                session_id.to_string(),
+                vec!["footer-root-record".to_string()]
+            )
+        ]
+    );
+    assert!(controller.calls().turn_metrics_page_calls.is_empty());
+    assert!(controller.calls().attach_calls.is_empty());
+
+    scope.request_shutdown();
+    finish_run(run_task).await.expect("daemon shutdown");
+}
+
+#[tokio::test]
+async fn status_turn_get_scopes_matching_record_ids_by_session() {
+    let config = api_test_config();
+    let scope = Scope::new_root(api_test_document(
+        &config,
+        json!({
+            "turn_footer": [
+                "{turn_input_tokens}",
+                "{turn_output_tokens}",
+                "{turn_total_tokens}"
+            ]
+        }),
+    ));
+    let first_session_id = "footer-shared-record-session-a";
+    let second_session_id = "footer-shared-record-session-b";
+    let first_scope = scope.fork();
+    let second_scope = scope.fork();
+    let first_meta = session_meta(first_session_id);
+    let second_meta = session_meta(second_session_id);
+    let controller = Arc::new(ApiTestController::new(scope.id(), Vec::new()));
+    controller.add_live(
+        first_meta.clone(),
+        api_live_status(&first_meta, first_scope.id(), false, false, Some(0)),
+        None,
+    );
+    controller.add_live(
+        second_meta.clone(),
+        api_live_status(&second_meta, second_scope.id(), false, false, Some(0)),
+        None,
+    );
+
+    let mut first_record =
+        api_turn_metrics_record("shared-record-id", None, "agent-first", "turn-first", true);
+    first_record.totals.input_tokens.known_sum = 10;
+    first_record.totals.output_tokens.known_sum = 2;
+    controller.set_turn_metrics_records(first_session_id, Some(vec![first_record]));
+
+    let mut second_record =
+        api_turn_metrics_record("shared-record-id", None, "agent-second", "turn-second", true);
+    second_record.totals.input_tokens.known_sum = 60;
+    second_record.totals.output_tokens.known_sum = 20;
+    controller.set_turn_metrics_records(second_session_id, Some(vec![second_record]));
+
+    scope
+        .register_service::<dyn SessionController>(controller.clone())
+        .expect("register session controller");
+    let extension = Arc::new(FrontendDaemonExtension::new());
+    extension.init(&scope).await.expect("init daemon");
+    let addr = tcp_endpoint(extension.as_ref());
+    let run_task = spawn_run(&extension, &scope);
+    let mut client = tcp_client(addr).await;
+
+    let first_id = client
+        .send_request(
+            "status.turn.get",
+            json!({
+                "session_id": first_session_id,
+                "record_id": "shared-record-id"
+            }),
+        )
+        .await;
+    let (first, notifications) = client.read_until_response(first_id).await;
+    assert!(notifications.is_empty());
+    assert_eq!(
+        first["result"]["values"],
+        json!({
+            "turn_input_tokens": "10",
+            "turn_output_tokens": "2",
+            "turn_total_tokens": "12"
+        })
+    );
+
+    let second_id = client
+        .send_request(
+            "status.turn.get",
+            json!({
+                "session_id": second_session_id,
+                "record_id": "shared-record-id"
+            }),
+        )
+        .await;
+    let (second, notifications) = client.read_until_response(second_id).await;
+    assert!(notifications.is_empty());
+    assert_eq!(
+        second["result"]["values"],
+        json!({
+            "turn_input_tokens": "60",
+            "turn_output_tokens": "20",
+            "turn_total_tokens": "80"
+        })
+    );
+    assert_eq!(
+        controller.calls().turn_metrics_record_calls,
+        vec![
+            (
+                first_session_id.to_string(),
+                vec!["shared-record-id".to_string()]
+            ),
+            (
+                second_session_id.to_string(),
+                vec!["shared-record-id".to_string()]
+            )
+        ]
+    );
+
+    scope.request_shutdown();
+    finish_run(run_task).await.expect("daemon shutdown");
+}
+
+#[tokio::test]
+async fn status_turn_get_ignores_idless_and_validates_strict_params_before_reads() {
+    let config = api_test_config();
+    let scope = Scope::new_root(document(&config));
+    let session_id = "footer-input-session";
+    let session_scope = scope.fork();
+    let meta = session_meta(session_id);
+    let controller = Arc::new(ApiTestController::new(scope.id(), Vec::new()));
+    controller.add_live(
+        meta.clone(),
+        api_live_status(&meta, session_scope.id(), false, false, Some(0)),
+        None,
+    );
+    controller.set_turn_metrics_records(
+        session_id,
+        Some(vec![api_turn_metrics_record(
+            "footer-input-record",
+            None,
+            "agent-root",
+            "turn-root",
+            true,
+        )]),
+    );
+    scope
+        .register_service::<dyn SessionController>(controller.clone())
+        .expect("register session controller");
+    let extension = Arc::new(FrontendDaemonExtension::new());
+    extension.init(&scope).await.expect("init daemon");
+    let addr = tcp_endpoint(extension.as_ref());
+    let run_task = spawn_run(&extension, &scope);
+    let mut client = tcp_client(addr).await;
+
+    let invalid = [
+        json!(null),
+        json!([]),
+        json!([session_id, "footer-input-record"]),
+        json!({}),
+        json!({ "session_id": session_id }),
+        json!({ "record_id": "footer-input-record" }),
+        json!({ "session_id": null, "record_id": "footer-input-record" }),
+        json!({ "session_id": session_id, "record_id": null }),
+        json!({ "session_id": session_id, "record_id": 5 }),
+        json!({
+            "session_id": session_id,
+            "record_id": "footer-input-record",
+            "unexpected": "private-param"
+        }),
+    ];
+    for params in invalid {
+        let id = client.send_request("status.turn.get", params).await;
+        let (response, notifications) = client.read_until_response(id).await;
+        assert!(notifications.is_empty());
+        assert_eq!(response["error"]["code"], -32602);
+        assert_eq!(response["error"]["message"], "invalid params");
+        assert!(!response.to_string().contains(session_id));
+        assert!(!response.to_string().contains("private-param"));
+    }
+    assert!(controller.calls().live_status_calls.is_empty());
+    assert!(controller.calls().turn_metrics_record_calls.is_empty());
+
+    client
+        .write_frame(&json!({
+            "jsonrpc": "2.0",
+            "method": "status.turn.get",
+            "params": ["malformed", "without", "an", "id"]
+        }))
+        .await;
+    let health_id = client.send_request("health", json!({})).await;
+    let (health, notifications) = client.read_until_response(health_id).await;
+    assert_eq!(health["result"]["status"], "ok");
+    assert!(notifications.is_empty());
+    assert!(controller.calls().turn_metrics_record_calls.is_empty());
+
+    let valid_id = client
+        .send_request(
+            "status.turn.get",
+            json!({
+                "session_id": session_id,
+                "record_id": "footer-input-record"
+            }),
+        )
+        .await;
+    let (valid, notifications) = client.read_until_response(valid_id).await;
+    assert!(notifications.is_empty());
+    assert_eq!(
+        valid["result"]["template"],
+        json!(rcode_protocol::DEFAULT_TURN_FOOTER_TEMPLATE)
+    );
+    assert_eq!(
+        controller.calls().turn_metrics_record_calls,
+        vec![(
+            session_id.to_string(),
+            vec!["footer-input-record".to_string()]
+        )]
+    );
+
+    scope.request_shutdown();
+    finish_run(run_task).await.expect("daemon shutdown");
+}
+
+#[tokio::test]
+async fn status_turn_get_empty_and_literal_templates_return_no_values() {
+    for (index, template) in [
+        ("empty", json!([])),
+        (
+            "literal",
+            json!(["literal", "{{escaped}}", "{unknown}"]),
+        ),
+    ] {
+        let config = api_test_config();
+        let scope = Scope::new_root(api_test_document(
+            &config,
+            json!({ "turn_footer": template.clone() }),
+        ));
+        let session_id = format!("footer-{index}-session");
+        let session_scope = scope.fork();
+        let meta = session_meta(&session_id);
+        let controller = Arc::new(ApiTestController::new(scope.id(), Vec::new()));
+        controller.add_live(
+            meta.clone(),
+            api_live_status(&meta, session_scope.id(), false, false, Some(0)),
+            None,
+        );
+        controller.set_turn_metrics_records(
+            &session_id,
+            Some(vec![api_turn_metrics_record(
+                "footer-literal-record",
+                None,
+                "agent-root",
+                "turn-root",
+                true,
+            )]),
+        );
+        scope
+            .register_service::<dyn SessionController>(controller.clone())
+            .expect("register session controller");
+        let extension = Arc::new(FrontendDaemonExtension::new());
+        extension.init(&scope).await.expect("init daemon");
+        let addr = tcp_endpoint(extension.as_ref());
+        let run_task = spawn_run(&extension, &scope);
+        let mut client = tcp_client(addr).await;
+
+        let id = client
+            .send_request(
+                "status.turn.get",
+                json!({
+                    "session_id": session_id,
+                    "record_id": "footer-literal-record"
+                }),
+            )
+            .await;
+        let (response, notifications) = client.read_until_response(id).await;
+        assert!(notifications.is_empty());
+        assert_eq!(response["result"]["template"], template);
+        assert_eq!(response["result"]["values"], json!({}));
+        assert_eq!(
+            controller.calls().turn_metrics_record_calls,
+            vec![(
+                session_id.clone(),
+                vec!["footer-literal-record".to_string()]
+            )],
+            "empty and literal-only templates still resolve the exact requested record"
+        );
+
+        scope.request_shutdown();
+        finish_run(run_task).await.expect("daemon shutdown");
+    }
+}
+
+#[tokio::test]
+async fn status_turn_get_fails_for_pending_unsupported_and_wrong_records() {
+    let config = api_test_config();
+    let scope = Scope::new_root(document(&config));
+    let controller = Arc::new(ApiTestController::new(scope.id(), Vec::new()));
+    let cases = [
+        ("unsupported", "record-unsupported"),
+        ("pending", "record-pending"),
+        ("wrong", "record-wrong"),
+    ];
+    for (label, _) in cases {
+        let session_id = format!("footer-{label}-session");
+        let session_scope = scope.fork();
+        let meta = session_meta(&session_id);
+        controller.add_live(
+            meta.clone(),
+            api_live_status(&meta, session_scope.id(), false, false, Some(0)),
+            None,
+        );
+        match label {
+            "pending" => controller.set_turn_metrics_records(&session_id, Some(Vec::new())),
+            "wrong" => controller.set_turn_metrics_records(
+                &session_id,
+                Some(vec![api_turn_metrics_record(
+                    "different-record",
+                    None,
+                    "agent-root",
+                    "turn-root",
+                    true,
+                )]),
+            ),
+            _ => {}
+        }
+    }
+    scope
+        .register_service::<dyn SessionController>(controller.clone())
+        .expect("register session controller");
+    let extension = Arc::new(FrontendDaemonExtension::new());
+    extension.init(&scope).await.expect("init daemon");
+    let addr = tcp_endpoint(extension.as_ref());
+    let run_task = spawn_run(&extension, &scope);
+    let mut client = tcp_client(addr).await;
+
+    for (label, requested_record) in cases {
+        let session_id = format!("footer-{label}-session");
+        let id = client
+            .send_request(
+                "status.turn.get",
+                json!({
+                    "session_id": session_id,
+                    "record_id": requested_record
+                }),
+            )
+            .await;
+        let (response, notifications) = client.read_until_response(id).await;
+        assert!(notifications.is_empty());
+        assert_eq!(
+            response["error"]["message"],
+            "local daemon operation failed"
+        );
+        assert!(!response.to_string().contains(&session_id));
+        assert!(!response.to_string().contains(requested_record));
+        assert!(response.get("result").is_none());
+    }
+    assert_eq!(
+        controller.calls().turn_metrics_record_calls,
+        cases
+            .iter()
+            .map(|(label, record_id)| (
+                format!("footer-{label}-session"),
+                vec![(*record_id).to_string()]
+            ))
+            .collect::<Vec<_>>()
+    );
+    assert!(controller.calls().turn_metrics_page_calls.is_empty());
+    assert!(controller.calls().attach_calls.is_empty());
+
+    scope.request_shutdown();
+    finish_run(run_task).await.expect("daemon shutdown");
+}
+
+#[tokio::test]
+async fn status_turn_get_discards_records_after_live_scope_replacement() {
+    let config = api_test_config();
+    let scope = Scope::new_root(document(&config));
+    let session_id = "footer-scope-session";
+    let session_scope = scope.fork();
+    let meta = session_meta(session_id);
+    let controller = Arc::new(ApiTestController::new(scope.id(), Vec::new()));
+    controller.add_live(
+        meta.clone(),
+        api_live_status(&meta, session_scope.id(), false, false, Some(0)),
+        None,
+    );
+    controller.set_turn_metrics_records(
+        session_id,
+        Some(vec![api_turn_metrics_record(
+            "footer-stale-record",
+            None,
+            "agent-root",
+            "turn-root",
+            true,
+        )]),
+    );
+    let gate = TestDispatchGate::new();
+    controller.gate_turn_metrics_record_read(Arc::clone(&gate));
+    scope
+        .register_service::<dyn SessionController>(controller.clone())
+        .expect("register session controller");
+    let extension = Arc::new(FrontendDaemonExtension::new());
+    extension.init(&scope).await.expect("init daemon");
+    let addr = tcp_endpoint(extension.as_ref());
+    let run_task = spawn_run(&extension, &scope);
+    let mut client = tcp_client(addr).await;
+
+    let id = client
+        .send_request(
+            "status.turn.get",
+            json!({
+                "session_id": session_id,
+                "record_id": "footer-stale-record"
+            }),
+        )
+        .await;
+    let entered = tokio::time::timeout(Duration::from_secs(5), gate.entered.acquire())
+        .await
+        .expect("exact metrics read timed out")
+        .expect("test exact metrics read gate entered semaphore open");
+    entered.forget();
+    controller.set_live_scope(session_id, scope.fork().id());
+    gate.proceed.add_permits(1);
+
+    let (response, notifications) = client.read_until_response(id).await;
+    assert!(notifications.is_empty());
+    assert_eq!(
+        response["error"]["message"],
+        "local daemon operation failed"
+    );
+    assert!(response.get("result").is_none());
+    assert!(!response.to_string().contains(session_id));
+    assert!(!response.to_string().contains("footer-stale-record"));
+    assert_eq!(
+        controller.calls().live_status_calls,
+        vec![
+            (session_id.to_string(), false),
+            (session_id.to_string(), false)
+        ]
+    );
+    assert_eq!(
+        controller.calls().turn_metrics_record_calls,
+        vec![(
+            session_id.to_string(),
+            vec!["footer-stale-record".to_string()]
+        )]
+    );
+
+    scope.request_shutdown();
+    finish_run(run_task).await.expect("daemon shutdown");
+}
+
+#[tokio::test]
+async fn status_turn_get_rejects_invalid_template_before_live_lookup() {
+    let config = api_test_config();
+    let scope = Scope::new_root(api_test_document(
+        &config,
+        json!({ "turn_footer": "private-invalid-template" }),
+    ));
+    let controller = Arc::new(ApiTestController::new(scope.id(), Vec::new()));
+    scope
+        .register_service::<dyn SessionController>(controller.clone())
+        .expect("register session controller");
+    let extension = Arc::new(FrontendDaemonExtension::new());
+    extension.init(&scope).await.expect("init daemon");
+    let addr = tcp_endpoint(extension.as_ref());
+    let run_task = spawn_run(&extension, &scope);
+    let mut client = tcp_client(addr).await;
+
+    let id = client
+        .send_request(
+            "status.turn.get",
+            json!({
+                "session_id": "private-session",
+                "record_id": "private-record"
+            }),
+        )
+        .await;
+    let (response, notifications) = client.read_until_response(id).await;
+    assert!(notifications.is_empty());
+    assert_eq!(
+        response["error"]["message"],
+        "local daemon operation failed"
+    );
+    assert!(!response.to_string().contains("private-invalid-template"));
+    assert!(controller.calls().live_status_calls.is_empty());
+    assert!(controller.calls().turn_metrics_record_calls.is_empty());
+
+    scope.request_shutdown();
+    finish_run(run_task).await.expect("daemon shutdown");
+}
+
+#[tokio::test]
+async fn status_turn_get_rejects_oversized_serialized_results() {
+    let config = api_test_config();
+    let oversized_template = "private-footer-marker".repeat(7_000);
+    let scope = Scope::new_root(api_test_document(
+        &config,
+        json!({ "turn_footer": [oversized_template] }),
+    ));
+    let session_id = "footer-oversized-session";
+    let session_scope = scope.fork();
+    let meta = session_meta(session_id);
+    let controller = Arc::new(ApiTestController::new(scope.id(), Vec::new()));
+    controller.add_live(
+        meta.clone(),
+        api_live_status(&meta, session_scope.id(), false, false, Some(0)),
+        None,
+    );
+    controller.set_turn_metrics_records(
+        session_id,
+        Some(vec![api_turn_metrics_record(
+            "footer-oversized-record",
+            None,
+            "agent-root",
+            "turn-root",
+            true,
+        )]),
+    );
+    scope
+        .register_service::<dyn SessionController>(controller.clone())
+        .expect("register session controller");
+    let extension = Arc::new(FrontendDaemonExtension::new());
+    extension.init(&scope).await.expect("init daemon");
+    let addr = tcp_endpoint(extension.as_ref());
+    let run_task = spawn_run(&extension, &scope);
+    let mut client = tcp_client(addr).await;
+
+    let id = client
+        .send_request(
+            "status.turn.get",
+            json!({
+                "session_id": session_id,
+                "record_id": "footer-oversized-record"
+            }),
+        )
+        .await;
+    let (response, notifications) = client.read_until_response(id).await;
+    assert!(notifications.is_empty());
+    assert_eq!(
+        response["error"]["message"],
+        "local daemon operation failed"
+    );
+    assert!(!response.to_string().contains("private-footer-marker"));
+    assert!(!response.to_string().contains(session_id));
+    assert_eq!(
+        controller.calls().turn_metrics_record_calls,
+        vec![(
+            session_id.to_string(),
+            vec!["footer-oversized-record".to_string()]
+        )]
+    );
+
+    scope.request_shutdown();
+    finish_run(run_task).await.expect("daemon shutdown");
+}
+
+#[tokio::test]
 async fn unknown_injected_transport_denies_local_methods_and_idless_attach() {
     let scope = Scope::new_root(document(&creator_config()));
     let controller = Arc::new(ApiTestController::new(scope.id(), vec![session_meta("stored-secret")]));
@@ -4222,6 +5032,13 @@ async fn unknown_injected_transport_denies_local_methods_and_idless_attach() {
         ("session.attach", json!({ "session_id": "private-session-id" })),
         ("status.top.get", json!({ "session_id": "private-session-id" })),
         ("turn.metrics.list", json!({ "session_id": "private-session-id" })),
+        (
+            "status.turn.get",
+            json!({
+                "session_id": "private-session-id",
+                "record_id": "private-record-id"
+            }),
+        ),
         ("status.bottom.get", json!({ "session_id": "private-session-id" })),
         ("status.top.watch", json!({ "session_id": "private-session-id" })),
         ("status.bottom.watch", json!({ "session_id": "private-session-id" })),
@@ -4250,6 +5067,19 @@ async fn unknown_injected_transport_denies_local_methods_and_idless_attach() {
         malformed_error["error"]["message"],
         "official local transport required",
         "the provenance gate precedes metrics parameter validation"
+    );
+
+    let malformed_turn_status = client
+        .send_request("status.turn.get", json!(["private-session-id", "private-record-id"]))
+        .await;
+    let (malformed_turn_error, notifications) =
+        client.read_until_response(malformed_turn_status).await;
+    assert!(notifications.is_empty());
+    assert_eq!(malformed_turn_error["error"]["code"], -32000);
+    assert_eq!(
+        malformed_turn_error["error"]["message"],
+        "official local transport required",
+        "the provenance gate precedes turn-status parameter validation"
     );
     let first = client
         .send_request(
@@ -4281,6 +5111,14 @@ async fn unknown_injected_transport_denies_local_methods_and_idless_attach() {
             "params": { "session_id": "idless-private-id" }
         }))
         .await;
+
+    client
+        .write_frame(&json!({
+            "jsonrpc": "2.0",
+            "method": "status.turn.get",
+            "params": ["private-session-id", "private-record-id"]
+        }))
+        .await;
     let health_id = client.send_request("health", json!({})).await;
     let (health, notifications) = client.read_until_response(health_id).await;
     assert_eq!(health["result"]["status"].as_str(), Some("ok"));
@@ -4296,6 +5134,7 @@ async fn unknown_injected_transport_denies_local_methods_and_idless_attach() {
     assert_eq!(calls.active_list_calls, 0);
     assert!(calls.summary_calls.is_empty());
     assert!(calls.turn_metrics_page_calls.is_empty());
+    assert!(calls.turn_metrics_record_calls.is_empty());
 
     scope.request_shutdown();
     finish_run(run_task).await.expect("injected connection shutdown");

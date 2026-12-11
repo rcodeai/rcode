@@ -5,7 +5,7 @@
 use crate::{
     child_history_prefix, AgentId, ContextMode, DialogMessage, ModelSpec, SessionId, SessionMeta,
     SessionPromptCache, ThinkingLevel, TokenMeasurements, TokenUsage, TurnCompletionStatus, TurnId,
-    WorkspacePolicy,
+    TurnDisplayAnchor, WorkspacePolicy,
 };
 use rcode_core::{CoreError, CoreResult, Scope, ScopeId};
 use serde::{Deserialize, Serialize};
@@ -328,6 +328,21 @@ pub trait SessionLease: Send + Sync {
     ) -> CoreResult<Option<TurnMetricsPage>> {
         Ok(None)
     }
+    /// Lists immutable registrations in this session; `None` means unsupported, not empty.
+    /// Implementations return each exact child identity once in ascending `child_agent_id` order.
+    async fn list_child_conversations(&self) -> CoreResult<Option<Vec<ChildConversation>>> {
+        Ok(None)
+    }
+    /// Selects exact same-session records in journal append order; `None` means unsupported.
+    /// Supporting implementations accept at most 2,000 IDs; larger requests fail without a
+    /// partial result. Duplicates are deduplicated, unknown IDs omitted, and unrequested records
+    /// are never returned. Empty input is a supported `Some(Vec::new())` result.
+    async fn load_turn_metrics_by_record_ids(
+        &self,
+        _record_ids: &[String],
+    ) -> CoreResult<Option<Vec<TurnMetricsView>>> {
+        Ok(None)
+    }
 
     /// Registers immutable ownership for a child conversation under this session. An identical
     /// registration is idempotent; a conflicting registration is an error. Returns `false` only
@@ -504,6 +519,50 @@ pub trait SessionController: Send + Sync {
     ) -> CoreResult<Option<TurnMetricsPage>> {
         Ok(None)
     }
+    /// Loads exact same-session records in journal append order; `None` means unsupported.
+    /// Supporting implementations accept at most 2,000 IDs; larger requests fail without a
+    /// partial result. Duplicates are deduplicated, unknown IDs omitted, and unrequested records
+    /// are never returned. Empty input is a supported `Some(Vec::new())` result.
+    async fn load_turn_metrics_by_record_ids(
+        &self,
+        _session_id: &SessionId,
+        _record_ids: &[String],
+    ) -> CoreResult<Option<Vec<TurnMetricsView>>> {
+        Ok(None)
+    }
+    /// Loads root history plus bounded authenticated registered child final replies.
+    /// Supporting implementations accept `max_child_replies` in `0..=2,000` and return an error
+    /// without a partial replay for a larger value. `None` means unsupported.
+    async fn load_session_replay(
+        &self,
+        _session_id: &SessionId,
+        _max_child_replies: usize,
+    ) -> CoreResult<Option<SessionReplay>> {
+        Ok(None)
+    }
+}
+
+/// One authenticated child final answer eligible for transcript replay.
+///
+/// The reply contains no child task, tool, thinking, or other history.
+///
+/// Spec: PROTO-API-06
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionReplayChildReply {
+    pub content: String,
+    pub anchor: TurnDisplayAnchor,
+}
+
+/// Optional additive replay of root history and validated registered child final answers.
+///
+/// Root messages remain unchanged; child replies are kept separate so they cannot enter model
+/// context as root-agent history.
+///
+/// Spec: PROTO-API-06
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionReplay {
+    pub root_messages: Vec<DialogMessage>,
+    pub child_replies: Vec<SessionReplayChildReply>,
 }
 
 /// Requested configuration of one subagent run.

@@ -3,8 +3,11 @@ use async_trait::async_trait;
 use rcode_core::{ConfigDocument, ScopeFilter};
 use rcode_protocol::{
     AgentId, CommandArgKind, CommandOutput, DialogMessage, LlmResponseChunkEvent,
-    SessionClosedEvent, SessionCreatedEvent, SessionLease, SessionMeta, SharedCommand,
-    StatusBarItemProvider, StatusBarUpdatedEvent, TurnMetricsSummary, TurnMetricsTotals,
+    SessionClosedEvent, SessionCreatedEvent, SessionLease, SessionMeta, SessionReplay,
+    LiveSessionStatus,
+    SessionReplayChildReply, SharedCommand, StatusBarItemProvider, StatusBarUpdatedEvent,
+    TurnDisplayAnchor, TurnDisplayAnchorKind, TurnMetricsRecord, TurnMetricsSummary,
+    TurnMetricsTotals, TurnMetricsView,
 };
 use serde_json::{json, Map, Value};
 use std::time::Duration;
@@ -21,6 +24,18 @@ fn meta(id: &str, title: Option<&str>) -> SessionMeta {
         tags: Vec::new(),
         metadata: BTreeMap::new(),
         extra: Map::new(),
+    }
+}
+
+fn live_status(scope_id: ScopeId) -> LiveSessionStatus {
+    LiveSessionStatus {
+        scope_id,
+        title: None,
+        created_at_ms: 1,
+        busy: false,
+        turn_active: false,
+        primary_model: None,
+        background_busy_count: None,
     }
 }
 
@@ -42,6 +57,7 @@ fn metric_summary(root_turns: u64, subagent_turns: u64) -> TurnMetricsSummary {
 
 struct TestController {
     live: Mutex<Vec<SessionMeta>>,
+    live_status: Mutex<HashMap<SessionId, LiveSessionStatus>>,
     stored: Vec<SessionMeta>,
     attached: Mutex<Vec<SessionId>>,
     loaded: Mutex<Vec<SessionId>>,
@@ -55,6 +71,13 @@ struct TestController {
     close_waiting: Mutex<Option<oneshot::Sender<()>>>,
     fail_attach: Option<SessionId>,
     fail_seed: Option<SessionId>,
+    replay: Mutex<Option<SessionReplay>>,
+    replay_calls: Mutex<Vec<(SessionId, usize)>>,
+    record_id_metric_reads: Mutex<Vec<(SessionId, Vec<String>)>>,
+    exact_metrics: Mutex<Vec<TurnMetricsView>>,
+    replay_error: bool,
+    exact_metric_error: bool,
+    exact_metrics_supported: bool,
 }
 #[async_trait]
 impl SessionController for TestController {
@@ -105,6 +128,28 @@ impl SessionController for TestController {
         Ok(())
     }
 
+    async fn read_live_session_status(
+        &self,
+        session_id: &SessionId,
+        _include_background_busy: bool,
+    ) -> CoreResult<Option<LiveSessionStatus>> {
+        if !self
+            .live
+            .lock()
+            .expect("live lock")
+            .iter()
+            .any(|meta| &meta.session_id == session_id)
+        {
+            return Ok(None);
+        }
+        Ok(self
+            .live_status
+            .lock()
+            .expect("live status lock")
+            .get(session_id)
+            .cloned())
+
+    }
     async fn cancel_turn(
         &self,
         _session_id: &SessionId,
@@ -154,6 +199,46 @@ impl SessionController for TestController {
             .get(session_id)
             .cloned())
     }
+    async fn load_session_replay(
+        &self,
+        session_id: &SessionId,
+        max_child_replies: usize,
+    ) -> CoreResult<Option<SessionReplay>> {
+        self.replay_calls
+            .lock()
+            .expect("replay calls lock")
+            .push((session_id.clone(), max_child_replies));
+        if self.replay_error {
+            return Err(fixture_error());
+        }
+        Ok(self.replay.lock().expect("replay lock").clone())
+    }
+
+    async fn load_turn_metrics_by_record_ids(
+        &self,
+        session_id: &SessionId,
+        record_ids: &[String],
+    ) -> CoreResult<Option<Vec<TurnMetricsView>>> {
+        self.record_id_metric_reads
+            .lock()
+            .expect("record ID metrics lock")
+            .push((session_id.clone(), record_ids.to_vec()));
+        if self.exact_metric_error {
+            return Err(fixture_error());
+        }
+        if !self.exact_metrics_supported {
+            return Ok(None);
+        }
+        Ok(Some(
+            self.exact_metrics
+                .lock()
+                .expect("exact metrics lock")
+                .iter()
+                .filter(|metric| record_ids.contains(&metric.record.record_id))
+                .cloned()
+                .collect(),
+        ))
+    }
 }
 
 struct TestStore {
@@ -200,6 +285,8 @@ struct ViewSnapshot {
 #[derive(Default)]
 struct SurfaceLog {
     seeded: Vec<(SessionId, Vec<DialogMessage>)>,
+    replayed: Vec<(SessionId, SessionReplay)>,
+    hydrated_metrics: Vec<(SessionId, Vec<TurnMetricsView>)>,
     forgotten: Vec<SessionId>,
     writes: Vec<String>,
     prompt_explicit_at_seed: Vec<bool>,
@@ -213,6 +300,7 @@ struct TestSurface {
     log: Arc<Mutex<SurfaceLog>>,
     prompt_explicit: bool,
     status_bar: bool,
+    retained_replay_record_ids: Option<Vec<String>>,
 }
 
 #[async_trait]
@@ -237,6 +325,47 @@ impl Surface for TestSurface {
         log.seeded.push((session_id.clone(), messages.to_vec()));
         log.prompt_explicit_at_seed.push(self.prompt_explicit);
         log.timeline.push(format!("seed:{}", session_id.0));
+        Ok(())
+    }
+
+    async fn seed_session_replay(
+        &mut self,
+        session_id: &SessionId,
+        replay: SessionReplay,
+    ) -> CoreResult<Vec<String>> {
+        let record_ids = self.retained_replay_record_ids.clone().unwrap_or_else(|| {
+            replay
+                .root_messages
+                .iter()
+                .filter_map(DialogMessage::turn_display_anchor)
+                .map(|anchor| anchor.record_id)
+                .chain(
+                    replay
+                        .child_replies
+                        .iter()
+                        .map(|reply| reply.anchor.record_id.clone()),
+                )
+                .collect()
+        });
+        let mut log = self.log.lock().expect("surface lock");
+        log.seeded
+            .push((session_id.clone(), replay.root_messages.clone()));
+        log.replayed.push((session_id.clone(), replay));
+        log.prompt_explicit_at_seed.push(self.prompt_explicit);
+        log.timeline.push(format!("seed-replay:{}", session_id.0));
+        Ok(record_ids)
+    }
+
+    async fn hydrate_turn_footer_metrics(
+        &mut self,
+        session_id: &SessionId,
+        metrics: Vec<TurnMetricsView>,
+    ) -> CoreResult<()> {
+        self.log
+            .lock()
+            .expect("surface lock")
+            .hydrated_metrics
+            .push((session_id.clone(), metrics));
         Ok(())
     }
 
@@ -273,6 +402,227 @@ impl Surface for TestSurface {
         });
         Ok(())
     }
+}
+
+struct AnswerFooterSurface {
+    log: Arc<Mutex<SurfaceLog>>,
+}
+
+#[async_trait]
+impl Surface for AnswerFooterSurface {
+    fn accepts_input_while_busy(&self) -> bool {
+        true
+    }
+
+    fn isolates_session_transcripts(&self) -> bool {
+        true
+    }
+
+    fn supports_status_bar(&self) -> bool {
+        true
+    }
+
+    async fn write(
+        &mut self,
+        _kind: OutputKind,
+        content: &str,
+        _stream_chunk: bool,
+    ) -> CoreResult<()> {
+        self.log
+            .lock()
+            .expect("surface log lock")
+            .writes
+            .push(content.to_string());
+        Ok(())
+    }
+
+    async fn finish_stream(&mut self) -> CoreResult<()> {
+        Ok(())
+    }
+
+    async fn show_prompt(&mut self, _prompt: &str) -> CoreResult<()> {
+        Ok(())
+    }
+
+    async fn next_input(&mut self) -> CoreResult<Option<InputEvent>> {
+        Ok(None)
+    }
+
+    fn sync(&mut self, _view: &UiView<'_>) -> CoreResult<()> {
+        Ok(())
+    }
+    async fn write_answer(
+        &mut self,
+        origin: &crate::surface::AnswerOrigin,
+        destination: Option<&SessionId>,
+        content: &str,
+        stream_chunk: bool,
+    ) -> CoreResult<Option<crate::surface::AnswerOutputHandle>> {
+        self.write_session_turn(
+            destination,
+            &origin.turn_id,
+            OutputKind::Content,
+            content,
+            stream_chunk,
+        )
+        .await?;
+        Ok(Some(crate::surface::AnswerOutputHandle {
+            session_id: origin.session_id.clone(),
+            transcript_id: 1,
+            block_id: 1,
+        }))
+    }
+
+    async fn mark_final_reply(
+        &mut self,
+        _handle: &crate::surface::AnswerOutputHandle,
+        _anchor: TurnDisplayAnchor,
+        _accepted_content: &str,
+    ) -> CoreResult<bool> {
+        Ok(true)
+    }
+
+    async fn hydrate_turn_footer_metrics(
+        &mut self,
+        session_id: &SessionId,
+        metrics: Vec<TurnMetricsView>,
+    ) -> CoreResult<()> {
+        self.log
+            .lock()
+            .expect("surface log lock")
+            .hydrated_metrics
+            .push((session_id.clone(), metrics));
+        Ok(())
+    }
+}
+
+fn answer_footer_ui(
+    scope: &Scope,
+    controller: Arc<TestController>,
+    session_id: &SessionId,
+    log: Arc<Mutex<SurfaceLog>>,
+) -> Ui {
+    let service: Arc<dyn SessionController> = controller;
+    scope
+        .register_service::<dyn SessionController>(service)
+        .expect("controller registers");
+    let state = Arc::new(Mutex::new(CliState::default()));
+    lock(&state).focused = Some(session_id.clone());
+    let events = EventStreams::subscribe(scope).expect("event subscriptions");
+    Ui::new(
+        scope.clone(),
+        state,
+        Arc::new(DrainControl::new()),
+        Box::new(AnswerFooterSurface { log }),
+        events,
+        Arc::new(ConfigResolutionContext::new(None)),
+    )
+}
+
+fn replay_controller(
+    replay: Option<SessionReplay>,
+    exact_metrics: Vec<TurnMetricsView>,
+) -> Arc<TestController> {
+    Arc::new(TestController {
+        live: Mutex::new(Vec::new()),
+        live_status: Mutex::new(HashMap::new()),
+        stored: Vec::new(),
+        attached: Mutex::new(Vec::new()),
+        loaded: Mutex::new(Vec::new()),
+        created: Mutex::new(0),
+        active_list_calls: Mutex::new(0),
+        metric_reads: Mutex::new(Vec::new()),
+        metrics: Mutex::new(HashMap::new()),
+        metric_gates: Mutex::new(VecDeque::new()),
+        history_gates: Mutex::new(VecDeque::new()),
+        session_lease: Arc::new(tokio::sync::Mutex::new(())),
+        close_waiting: Mutex::new(None),
+        fail_attach: None,
+        fail_seed: None,
+        replay: Mutex::new(replay),
+        replay_calls: Mutex::new(Vec::new()),
+        record_id_metric_reads: Mutex::new(Vec::new()),
+        exact_metrics: Mutex::new(exact_metrics),
+        replay_error: false,
+        exact_metric_error: false,
+        exact_metrics_supported: true,
+    })
+}
+
+fn replay_child_reply(
+    session_id: &SessionId,
+    agent_id: &AgentId,
+    turn_id: &TurnId,
+    record_id: &str,
+) -> SessionReplayChildReply {
+    SessionReplayChildReply {
+        content: format!("reply {record_id}"),
+        anchor: TurnDisplayAnchor {
+            session_id: session_id.clone(),
+            agent_id: agent_id.clone(),
+            turn_id: turn_id.clone(),
+            record_id: record_id.to_string(),
+            root_record_id: "root-record".to_string(),
+            parent_record_id: Some("root-record".to_string()),
+            parent_agent_id: Some(AgentId::new("root-agent")),
+            kind: TurnDisplayAnchorKind::FinalReply,
+            root_reply_ordinal: Some(1),
+        },
+    }
+}
+
+fn replay_metrics(
+    record_id: &str,
+    agent_id: &AgentId,
+    turn_id: &TurnId,
+) -> TurnMetricsView {
+    TurnMetricsView {
+        record: TurnMetricsRecord {
+            record_id: record_id.to_string(),
+            parent_record_id: Some("root-record".to_string()),
+            agent_id: agent_id.clone(),
+            turn_id: turn_id.clone(),
+            status: TurnCompletionStatus::Completed,
+            completed_at_ms: 42,
+            duration_ms: 12,
+            totals: TurnMetricsTotals::default(),
+        },
+        total_tokens: Some(5),
+    }
+}
+
+fn replay_ui(
+    scope: &Scope,
+    controller: Arc<TestController>,
+    session_id: &SessionId,
+    log: Arc<Mutex<SurfaceLog>>,
+    status_bar: bool,
+    retained_record_ids: Option<Vec<String>>,
+) -> Ui {
+    let service: Arc<dyn SessionController> = controller;
+    scope
+        .register_service::<dyn SessionController>(service)
+        .expect("controller registers");
+    let state = Arc::new(Mutex::new(CliState::default()));
+    lock(&state).focused = Some(session_id.clone());
+    let (_input, input_rx) = mpsc::unbounded_channel();
+    let (views, _views_rx) = mpsc::unbounded_channel();
+    let events = EventStreams::subscribe(scope).expect("event subscriptions");
+    Ui::new(
+        scope.clone(),
+        state,
+        Arc::new(DrainControl::new()),
+        Box::new(TestSurface {
+            input: input_rx,
+            views,
+            log,
+            prompt_explicit: false,
+            status_bar,
+            retained_replay_record_ids: retained_record_ids,
+        }),
+        events,
+        Arc::new(ConfigResolutionContext::new(None)),
+    )
 }
 
 struct TestStatus(&'static str);
@@ -432,6 +782,7 @@ impl Harness {
         let scope = Scope::new_root(document);
         let controller = Arc::new(TestController {
             live: Mutex::new(live),
+            live_status: Mutex::new(HashMap::new()),
             stored: stored.clone(),
             attached: Mutex::new(Vec::new()),
             loaded: Mutex::new(Vec::new()),
@@ -445,6 +796,13 @@ impl Harness {
             close_waiting: Mutex::new(None),
             fail_attach: fail_attach.map(SessionId::new),
             fail_seed: fail_seed.map(SessionId::new),
+            replay: Mutex::new(None),
+            replay_calls: Mutex::new(Vec::new()),
+            record_id_metric_reads: Mutex::new(Vec::new()),
+            exact_metrics: Mutex::new(Vec::new()),
+            replay_error: false,
+            exact_metric_error: false,
+            exact_metrics_supported: true,
         });
         let controller_service: Arc<dyn SessionController> = controller.clone();
         scope.register_service::<dyn SessionController>(controller_service).expect("controller registers");
@@ -471,6 +829,7 @@ impl Harness {
                 log: Arc::clone(&log),
                 prompt_explicit: false,
                 status_bar,
+                retained_replay_record_ids: None,
             }),
             events,
             Arc::new(ConfigResolutionContext::new(None)),
@@ -685,6 +1044,256 @@ fn assert_saved_restore_order(log: &SurfaceLog, first: &SessionId, saved: &Sessi
     let saved_sync = log.timeline.iter().position(|entry| entry == &saved_sync)
         .expect("saved focus is synchronized");
     assert!(saved_seed < saved_sync);
+}
+
+#[tokio::test]
+async fn replay_loads_once_and_hydrates_only_the_surface_retained_records() {
+    let scope = Scope::new_root(ConfigDocument::new());
+    let session = SessionId::new("replay-session");
+    let child = AgentId::new("child-agent");
+    let turn = TurnId::new("child-turn");
+    let root_messages = vec![DialogMessage::user("root history", 1)];
+    let replay = SessionReplay {
+        root_messages: root_messages.clone(),
+        child_replies: vec![
+            replay_child_reply(&session, &child, &turn, "retained-child"),
+            replay_child_reply(&session, &child, &turn, "unretained-child"),
+        ],
+    };
+    let retained_metrics = replay_metrics("retained-child", &child, &turn);
+    let controller = replay_controller(
+        Some(replay.clone()),
+        vec![
+            retained_metrics.clone(),
+            replay_metrics("unretained-child", &child, &turn),
+        ],
+    );
+    let log = Arc::new(Mutex::new(SurfaceLog::default()));
+    let mut ui = replay_ui(
+        &scope,
+        Arc::clone(&controller),
+        &session,
+        Arc::clone(&log),
+        true,
+        Some(vec!["retained-child".to_string()]),
+    );
+
+    ui.seed_session_history(&session)
+        .await
+        .expect("typed replay seeds");
+    ui.seed_session_history(&session)
+        .await
+        .expect("seeded history is not replayed twice");
+
+    assert_eq!(
+        controller.replay_calls.lock().expect("replay calls lock").as_slice(),
+        &[(session.clone(), SESSION_REPLAY_CHILD_REPLY_LIMIT)]
+    );
+    assert_eq!(
+        controller
+            .record_id_metric_reads
+            .lock()
+            .expect("record ID metrics lock")
+            .as_slice(),
+        &[(session.clone(), vec!["retained-child".to_string()])]
+    );
+    assert!(controller.loaded.lock().expect("loaded lock").is_empty());
+    let log = log.lock().expect("surface lock");
+    assert_eq!(log.replayed, vec![(session.clone(), replay)]);
+    assert_eq!(log.seeded, vec![(session.clone(), root_messages)]);
+    assert_eq!(log.hydrated_metrics, vec![(session, vec![retained_metrics])]);
+}
+
+#[tokio::test]
+async fn unsupported_tui_replay_uses_legacy_history() {
+    let scope = Scope::new_root(ConfigDocument::new());
+    let session = SessionId::new("unsupported-replay-session");
+    let controller = replay_controller(None, Vec::new());
+    let log = Arc::new(Mutex::new(SurfaceLog::default()));
+    let mut ui = replay_ui(
+        &scope,
+        Arc::clone(&controller),
+        &session,
+        Arc::clone(&log),
+        true,
+        None,
+    );
+
+    ui.seed_session_history(&session)
+        .await
+        .expect("unsupported replay falls back to legacy messages");
+
+    assert_eq!(
+        controller.replay_calls.lock().expect("replay calls lock").as_slice(),
+        &[(session.clone(), SESSION_REPLAY_CHILD_REPLY_LIMIT)]
+    );
+    assert_eq!(
+        controller.loaded.lock().expect("loaded lock").as_slice(),
+        &[session.clone()]
+    );
+    let log = log.lock().expect("surface lock");
+    assert!(log.replayed.is_empty());
+    assert_eq!(
+        log.seeded,
+        vec![(
+            session.clone(),
+            vec![DialogMessage::user(format!("history for {}", session.0), 1)]
+        )]
+    );
+}
+
+#[tokio::test]
+async fn authoritative_replay_errors_do_not_fall_back_to_legacy_history() {
+    let scope = Scope::new_root(ConfigDocument::new());
+    let session = SessionId::new("replay-error-session");
+    let mut controller = replay_controller(
+        Some(SessionReplay {
+            root_messages: vec![DialogMessage::user("history", 1)],
+            child_replies: Vec::new(),
+        }),
+        Vec::new(),
+    );
+    Arc::get_mut(&mut controller)
+        .expect("controller is uniquely owned")
+        .replay_error = true;
+    let log = Arc::new(Mutex::new(SurfaceLog::default()));
+    let mut ui = replay_ui(
+        &scope,
+        Arc::clone(&controller),
+        &session,
+        Arc::clone(&log),
+        true,
+        None,
+    );
+
+    assert!(ui.seed_session_history(&session).await.is_err());
+    assert_eq!(
+        controller.replay_calls.lock().expect("replay calls lock").len(),
+        1
+    );
+    assert!(controller.loaded.lock().expect("loaded lock").is_empty());
+    assert!(log.lock().expect("surface lock").replayed.is_empty());
+}
+
+#[tokio::test]
+async fn exact_metric_errors_leave_replayed_answers_seeded_without_footers() {
+    let scope = Scope::new_root(ConfigDocument::new());
+    let session = SessionId::new("metric-error-session");
+    let replay = SessionReplay {
+        root_messages: vec![DialogMessage::user("history", 1)],
+        child_replies: vec![replay_child_reply(
+            &session,
+            &AgentId::new("child-agent"),
+            &TurnId::new("child-turn"),
+            "child-record",
+        )],
+    };
+    let mut controller = replay_controller(Some(replay.clone()), Vec::new());
+    Arc::get_mut(&mut controller)
+        .expect("controller is uniquely owned")
+        .exact_metric_error = true;
+    let log = Arc::new(Mutex::new(SurfaceLog::default()));
+    let mut ui = replay_ui(
+        &scope,
+        Arc::clone(&controller),
+        &session,
+        Arc::clone(&log),
+        true,
+        Some(vec!["child-record".to_string()]),
+    );
+
+    ui.seed_session_history(&session)
+        .await
+        .expect("metrics failure does not undo seeded answers");
+
+    let log = log.lock().expect("surface lock");
+    assert_eq!(log.replayed, vec![(session.clone(), replay)]);
+    assert_eq!(log.seeded.len(), 1);
+    assert!(log.hydrated_metrics.is_empty());
+}
+
+#[tokio::test]
+async fn unavailable_exact_metrics_leave_replayed_answers_seeded_without_footers() {
+    let scope = Scope::new_root(ConfigDocument::new());
+    let session = SessionId::new("unsupported-metrics-session");
+    let replay = SessionReplay {
+        root_messages: vec![DialogMessage::user("history", 1)],
+        child_replies: vec![replay_child_reply(
+            &session,
+            &AgentId::new("child-agent"),
+            &TurnId::new("child-turn"),
+            "child-record",
+        )],
+    };
+    let mut controller = replay_controller(Some(replay.clone()), Vec::new());
+    Arc::get_mut(&mut controller)
+        .expect("controller is uniquely owned")
+        .exact_metrics_supported = false;
+    let log = Arc::new(Mutex::new(SurfaceLog::default()));
+    let mut ui = replay_ui(
+        &scope,
+        Arc::clone(&controller),
+        &session,
+        Arc::clone(&log),
+        true,
+        Some(vec!["child-record".to_string()]),
+    );
+
+    ui.seed_session_history(&session)
+        .await
+        .expect("missing metrics do not undo seeded answers");
+
+    let log = log.lock().expect("surface lock");
+    assert_eq!(log.replayed, vec![(session.clone(), replay)]);
+    assert_eq!(log.seeded.len(), 1);
+    assert!(log.hydrated_metrics.is_empty());
+}
+
+#[tokio::test]
+async fn plain_surface_keeps_legacy_history_without_replay_or_exact_metric_reads() {
+    let scope = Scope::new_root(ConfigDocument::new());
+    let session = SessionId::new("plain-history-session");
+    let controller = replay_controller(
+        Some(SessionReplay {
+            root_messages: vec![DialogMessage::user("replay history", 1)],
+            child_replies: Vec::new(),
+        }),
+        Vec::new(),
+    );
+    let log = Arc::new(Mutex::new(SurfaceLog::default()));
+    let mut ui = replay_ui(
+        &scope,
+        Arc::clone(&controller),
+        &session,
+        Arc::clone(&log),
+        false,
+        None,
+    );
+
+    ui.seed_session_history(&session)
+        .await
+        .expect("plain surface loads legacy history");
+
+    assert!(controller.replay_calls.lock().expect("replay calls lock").is_empty());
+    assert!(controller
+        .record_id_metric_reads
+        .lock()
+        .expect("record ID metrics lock")
+        .is_empty());
+    assert_eq!(
+        controller.loaded.lock().expect("loaded lock").as_slice(),
+        &[session.clone()]
+    );
+    let log = log.lock().expect("surface lock");
+    assert!(log.replayed.is_empty());
+    assert_eq!(
+        log.seeded,
+        vec![(
+            session.clone(),
+            vec![DialogMessage::user(format!("history for {}", session.0), 1)]
+        )]
+    );
+    assert!(log.hydrated_metrics.is_empty());
 }
 
 #[tokio::test]
@@ -1508,4 +2117,312 @@ fn close_bookkeeping_requires_exact_confirmation_syntax() {
     assert!(confirmed_close_target(Some("focused"), Some(&focused)).is_none());
     assert!(confirmed_close_target(Some("confirm explicit extra"), Some(&focused)).is_none());
     assert!(confirmed_close_target(Some("confirm"), None).is_none());
+}
+
+#[tokio::test]
+async fn switch_attaches_internal_store_session_and_binds_current_scope() {
+    let scope = Scope::new_root(ConfigDocument::new());
+    let session = meta("switch-internal-store", None);
+    let session_scope = scope.id();
+    let mut controller = replay_controller(None, Vec::new());
+    {
+        let controller = Arc::get_mut(&mut controller).expect("controller is uniquely owned");
+        controller.stored = vec![session.clone()];
+        controller
+            .live_status
+            .lock()
+            .expect("live status lock")
+            .insert(session.session_id.clone(), live_status(session_scope));
+    }
+    let mut ui = replay_ui(
+        &scope,
+        Arc::clone(&controller),
+        &session.session_id,
+        Arc::new(Mutex::new(SurfaceLog::default())),
+        true,
+        None,
+    );
+
+    ui.switch_session(Some(session.session_id.0.clone()))
+        .await
+        .expect("stored session attaches through switch");
+
+    assert_eq!(
+        controller.attached.lock().expect("attached lock").as_slice(),
+        &[session.session_id.clone()]
+    );
+    assert_eq!(
+        ui.live_session_scopes
+            .get(&session.session_id)
+            .map(|live| live.scope_id),
+        Some(session_scope)
+    );
+}
+
+#[tokio::test]
+async fn scoped_status_event_binds_only_after_external_official_attach() {
+    let scope = Scope::new_root(ConfigDocument::new());
+    let session = meta("external-status-attach", None);
+    let session_scope = scope.id();
+    let mut controller = replay_controller(None, Vec::new());
+    {
+        let controller = Arc::get_mut(&mut controller).expect("controller is uniquely owned");
+        controller.stored = vec![session.clone()];
+        controller
+            .live_status
+            .lock()
+            .expect("live status lock")
+            .insert(session.session_id.clone(), live_status(session_scope));
+    }
+    let mut ui = replay_ui(
+        &scope,
+        Arc::clone(&controller),
+        &session.session_id,
+        Arc::new(Mutex::new(SurfaceLog::default())),
+        true,
+        None,
+    );
+    let status_event = || BusEvent::StatusBarUpdated {
+        payload: Arc::new(StatusBarUpdatedEvent {
+            session_id: Some(session.session_id.clone()),
+            key: Some("turn_status".to_string()),
+        }),
+        scope_id: session_scope,
+    };
+
+    assert!(!ui
+        .handle_event_in_scope(1, status_event(), session_scope, scope.lineage())
+        .await
+        .expect("status without a live attach is handled"));
+    assert!(!ui.live_session_scopes.contains_key(&session.session_id));
+
+    controller
+        .attach_session(&session.session_id)
+        .await
+        .expect("external official attach succeeds");
+    assert!(!ui
+        .handle_event_in_scope(2, status_event(), session_scope, scope.lineage())
+        .await
+        .expect("external attach status event is handled"));
+    assert_eq!(
+        ui.live_session_scopes
+            .get(&session.session_id)
+            .map(|live| live.scope_id),
+        Some(session_scope)
+    );
+}
+
+#[tokio::test]
+async fn first_external_attach_answer_and_terminal_bind_before_status_event() {
+    let scope = Scope::new_root(ConfigDocument::new());
+    let session = meta("external-answer-before-status", None);
+    let session_scope = scope.fork();
+    let mut controller = replay_controller(None, Vec::new());
+    {
+        let controller = Arc::get_mut(&mut controller).expect("controller is uniquely owned");
+        controller.stored = vec![session.clone()];
+        controller
+            .live_status
+            .lock()
+            .expect("live status lock")
+            .insert(session.session_id.clone(), live_status(session_scope.id()));
+    }
+    let log = Arc::new(Mutex::new(SurfaceLog::default()));
+    let mut ui = answer_footer_ui(
+        &scope,
+        Arc::clone(&controller),
+        &session.session_id,
+        Arc::clone(&log),
+    );
+    controller
+        .attach_session(&session.session_id)
+        .await
+        .expect("external official attach succeeds");
+
+    let agent_id = AgentId::new("external-agent");
+    let turn_id = TurnId::new("external-turn");
+    let agent_scope = session_scope.fork();
+    let turn_scope = agent_scope.fork();
+    let anchor = TurnDisplayAnchor {
+        session_id: session.session_id.clone(),
+        agent_id: agent_id.clone(),
+        turn_id: turn_id.clone(),
+        record_id: "external-record".to_string(),
+        root_record_id: "external-record".to_string(),
+        parent_record_id: None,
+        parent_agent_id: None,
+        kind: TurnDisplayAnchorKind::FinalReply,
+        root_reply_ordinal: None,
+    };
+    let mut message = DialogMessage::assistant("first external answer", Vec::new(), 1);
+    message.extra.insert(
+        rcode_protocol::TURN_DISPLAY_ANCHOR_KEY.to_string(),
+        serde_json::to_value(anchor).expect("answer anchor serializes"),
+    );
+    turn_scope
+        .event_bus()
+        .publish(
+            &rcode_protocol::topics::LLM_RESPONSE_COMPLETED,
+            &turn_scope,
+            "focus-test",
+            None,
+            rcode_protocol::LlmResponseCompletedEvent {
+                session_id: session.session_id.clone(),
+                agent_id: agent_id.clone(),
+                turn_id: turn_id.clone(),
+                message,
+                finish_reason: rcode_protocol::FinishReason::Stop,
+                usage: rcode_protocol::TokenUsage::default(),
+            },
+        )
+        .await
+        .expect("first answer publishes");
+    let answer = ui.events.next().await.expect("event stream remains open")
+        .expect("first answer is dequeued before status");
+    ui.handle_enveloped_event(answer)
+        .await
+        .expect("first answer binds the external scope");
+    assert_eq!(
+        ui.live_session_scopes
+            .get(&session.session_id)
+            .map(|live| live.scope_id),
+        Some(session_scope.id())
+    );
+
+    let metrics = TurnMetricsView {
+        record: TurnMetricsRecord {
+            record_id: "external-record".to_string(),
+            parent_record_id: None,
+            agent_id: agent_id.clone(),
+            turn_id: turn_id.clone(),
+            status: TurnCompletionStatus::Completed,
+            completed_at_ms: 42,
+            duration_ms: 12,
+            totals: TurnMetricsTotals::default(),
+        },
+        total_tokens: Some(5),
+    };
+    turn_scope
+        .event_bus()
+        .publish(
+            &rcode_protocol::topics::SESSION_TURN_COMPLETED,
+            &turn_scope,
+            "focus-test",
+            None,
+            rcode_protocol::TurnCompletedEvent {
+                session_id: session.session_id.clone(),
+                agent_id,
+                turn_id,
+                status: TurnCompletionStatus::Completed,
+                final_content: Some("first external answer".to_string()),
+                error: None,
+                total_usage: rcode_protocol::TokenUsage::default(),
+                turn_metrics: Some(metrics.clone()),
+            },
+        )
+        .await
+        .expect("terminal publishes");
+    let terminal = ui.events.next().await.expect("event stream remains open")
+        .expect("terminal is dequeued before status");
+    ui.handle_enveloped_event(terminal)
+        .await
+        .expect("terminal joins the first answer footer");
+    assert_eq!(
+        log.lock()
+            .expect("surface log lock")
+            .hydrated_metrics
+            .as_slice(),
+        &[(session.session_id.clone(), vec![metrics])]
+    );
+
+    session_scope
+        .event_bus()
+        .publish(
+            &rcode_protocol::topics::STATUS_BAR_UPDATED,
+            &session_scope,
+            "focus-test",
+            None,
+            StatusBarUpdatedEvent {
+                session_id: Some(session.session_id.clone()),
+                key: Some("turn_status".to_string()),
+            },
+        )
+        .await
+        .expect("later status event publishes");
+    let status = ui.events.next().await.expect("event stream remains open")
+        .expect("later status is dequeued");
+    assert!(!ui
+        .handle_enveloped_event(status)
+        .await
+        .expect("later status is processed"));
+}
+
+#[tokio::test]
+async fn confirmed_local_deletion_retires_scope_before_queued_events() {
+    let scope = Scope::new_root(ConfigDocument::new());
+    let session = meta("deleted-live-session", None);
+    let session_id = session.session_id.clone();
+    let session_scope = scope.id();
+    let mut controller = replay_controller(None, Vec::new());
+    {
+        let controller = Arc::get_mut(&mut controller).expect("controller is uniquely owned");
+        controller.live.lock().expect("live lock").push(session.clone());
+        controller
+            .live_status
+            .lock()
+            .expect("live status lock")
+            .insert(session_id.clone(), live_status(session_scope));
+    }
+    let mut ui = replay_ui(
+        &scope,
+        Arc::clone(&controller),
+        &session_id,
+        Arc::new(Mutex::new(SurfaceLog::default())),
+        true,
+        None,
+    );
+    lock(&ui.state).upsert_session_with_focus(session, false);
+    ui.bind_live_session_scope(&session_id, session_scope, 1)
+        .await
+        .expect("scope binds");
+    controller
+        .live
+        .lock()
+        .expect("live lock")
+        .retain(|meta| &meta.session_id != &session_id);
+
+    ui.apply_close_result(&session_id, true, true)
+        .await
+        .expect("confirmed deletion applies");
+
+    let deletion_fence = ui.deleted_sessions[&session_id];
+    assert!(!ui.live_session_scopes.contains_key(&session_id));
+    assert!(!ui
+        .handle_event_in_scope(
+            deletion_fence,
+            BusEvent::StatusBarUpdated {
+                payload: Arc::new(StatusBarUpdatedEvent {
+                    session_id: Some(session_id.clone()),
+                    key: Some("turn_status".to_string()),
+                }),
+                scope_id: session_scope,
+            },
+            session_scope,
+            scope.lineage(),
+        )
+        .await
+        .expect("stale status event is ignored"));
+    assert!(!ui
+        .handle_event_in_scope(
+            deletion_fence,
+            BusEvent::SessionClosed(Arc::new(SessionClosedEvent {
+                session_id: session_id.clone(),
+                reason: "deleted".to_string(),
+            })),
+            session_scope,
+            scope.lineage(),
+        )
+        .await
+        .expect("queued close is ignored"));
+    assert!(!ui.live_session_scopes.contains_key(&session_id));
 }

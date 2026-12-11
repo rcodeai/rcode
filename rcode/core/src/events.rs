@@ -198,4 +198,107 @@ impl<T: Send + Sync + 'static> EventReceiver<T> {
         }
     }
     pub fn lagged_count(&self) -> u64 { self.lagged }
+
+    /// Drains a bounded snapshot of pending observer events without waiting.
+    /// Returns `None` for `Reliable` receivers without consuming anything, and `Some(events)`
+    /// for observers, including an empty vector when no positions are pending.
+    pub fn drain_observer_snapshot(&mut self) -> Option<Vec<EventEnvelope<T>>> {
+        let filter = self.filter;
+        match &mut self.inner {
+            ReceiverKind::Reliable(_) => None,
+            ReceiverKind::Observers(receiver) => Some(drain_observer_positions(
+                receiver,
+                filter,
+                &mut self.lagged,
+                || {},
+            )),
+        }
+    }
+}
+
+fn drain_observer_positions<T, F>(
+    receiver: &mut broadcast::Receiver<EventEnvelope<T>>,
+    filter: ScopeFilter,
+    lagged: &mut u64,
+    mut after_receive: F,
+) -> Vec<EventEnvelope<T>>
+where
+    T: Send + Sync + 'static,
+    F: FnMut(),
+{
+    let mut remaining = receiver.len();
+    let mut events = Vec::new();
+    while remaining > 0 {
+        match receiver.try_recv() {
+            Ok(envelope) => {
+                remaining -= 1;
+                if filter.matches(envelope.scope_id, &envelope.scope_lineage) {
+                    events.push(envelope);
+                }
+                after_receive();
+            }
+            Err(broadcast::error::TryRecvError::Lagged(skipped)) => {
+                *lagged = lagged.saturating_add(skipped);
+                remaining =
+                    remaining.saturating_sub(usize::try_from(skipped).unwrap_or(usize::MAX));
+            }
+            Err(
+                broadcast::error::TryRecvError::Empty | broadcast::error::TryRecvError::Closed,
+            ) => break,
+        }
+    }
+    events
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{drain_observer_positions, ScopeFilter, OBSERVER_RING_CAPACITY};
+    use crate::keys::EventEnvelope;
+    use crate::scope::Scope;
+    use std::sync::Arc;
+    use tokio::sync::broadcast;
+
+    fn snapshot_envelope(id: u64, scope: &Scope) -> EventEnvelope<u64> {
+        EventEnvelope {
+            id,
+            correlation_id: None,
+            scope_id: scope.id(),
+            scope_lineage: scope.lineage(),
+            topic: "snapshot.test",
+            source: "test".to_string(),
+            timestamp_ms: 0,
+            payload: Arc::new(id),
+        }
+    }
+
+    #[tokio::test]
+    async fn observer_snapshot_stops_at_capture_after_crossing_lag() {
+        let target = Scope::new_root(Default::default());
+        let other = Scope::new_root(Default::default());
+        let (sender, mut receiver) = broadcast::channel(OBSERVER_RING_CAPACITY);
+        for (id, scope) in [(1, &other), (2, &other), (3, &target), (4, &target)] {
+            assert!(sender.send(snapshot_envelope(id, scope)).is_ok());
+        }
+
+        let mut lagged = 0;
+        let mut consumed = 0;
+        let events = drain_observer_positions(
+            &mut receiver,
+            ScopeFilter::Exact(target.id()),
+            &mut lagged,
+            || {
+                consumed += 1;
+                if consumed == 2 {
+                    for id in 5..(OBSERVER_RING_CAPACITY as u64 + 6) {
+                        assert!(sender.send(snapshot_envelope(id, &target)).is_ok());
+                    }
+                }
+            },
+        );
+
+        assert_eq!(consumed, 2);
+        assert!(events.is_empty());
+        assert_eq!(lagged, 3);
+        assert_eq!(receiver.try_recv().unwrap().id, 6);
+    }
 }

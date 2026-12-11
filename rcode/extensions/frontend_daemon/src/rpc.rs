@@ -44,6 +44,7 @@ const CREATE_WINDOW_CAPACITY: usize = 16;
 const STATUS_WATCH_CAPACITY: usize = 64;
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_TURN_METRICS_PAGE_BYTES: usize = 128 * 1024;
+const MAX_TURN_STATUS_RESPONSE_BYTES: usize = 128 * 1024;
 
 struct SessionSubscriptionFence;
 
@@ -1884,6 +1885,20 @@ async fn dispatch(
                 .map_err(|_| RpcError::local_operation_failed())
         }
         "turn.metrics.list" => turn_metrics_list(scope, params).await.map(Dispatch::Value),
+        "status.turn.get" => {
+            if id.is_none() {
+                return Ok(Dispatch::Value(Value::Null));
+            }
+            let TurnStatusLocalParams {
+                session_id,
+                record_id,
+            } = parse_local_object_params(params)?;
+            let result = status_api::turn_status_get(scope, &session_id, record_id)
+                .await
+                .map_err(|_| RpcError::local_operation_failed())?;
+            check_serialized_size(&result, MAX_TURN_STATUS_RESPONSE_BYTES)?;
+            Ok(Dispatch::Value(result))
+        }
         "status.top.get" | "status.bottom.get" => {
             let SessionLocalParams { session_id } = parse_local_params(params)?;
             let bar = if method == "status.top.get" {
@@ -2373,26 +2388,38 @@ async fn turn_metrics_list(scope: &Scope, params: Value) -> Result<Value, RpcErr
         .map_err(|_| RpcError::local_operation_failed())?
         .ok_or_else(RpcError::local_operation_failed)?;
 
-    let mut size = PageSizeCounter(0);
-    serde_json::to_writer(&mut size, &page).map_err(|_| RpcError::local_operation_failed())?;
+    check_serialized_size(&page, MAX_TURN_METRICS_PAGE_BYTES)?;
     serde_json::to_value(page).map_err(|_| RpcError::local_operation_failed())
 }
 
-struct PageSizeCounter(usize);
+fn check_serialized_size<T: Serialize>(value: &T, limit: usize) -> Result<(), RpcError> {
+    let mut counter = SerializedSizeCounter {
+        bytes: 0,
+        limit,
+    };
+    serde_json::to_writer(&mut counter, value)
+        .map(|_| ())
+        .map_err(|_| RpcError::local_operation_failed())
+}
 
-impl Write for PageSizeCounter {
+struct SerializedSizeCounter {
+    bytes: usize,
+    limit: usize,
+}
+
+impl Write for SerializedSizeCounter {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         let Some(size) = self
-            .0
+            .bytes
             .checked_add(bytes.len())
-            .filter(|size| *size <= MAX_TURN_METRICS_PAGE_BYTES)
+            .filter(|size| *size <= self.limit)
         else {
             return Err(io::Error::new(
                 io::ErrorKind::Other,
-                "serialized turn metrics page exceeds limit",
+                "serialized response exceeds limit",
             ));
         };
-        self.0 = size;
+        self.bytes = size;
         Ok(bytes.len())
     }
 
@@ -2407,6 +2434,7 @@ fn requires_local_status_origin(method: &str) -> bool {
         "session.stored.list"
             | "session.attach"
             | "turn.metrics.list"
+            | "status.turn.get"
             | "status.top.get"
             | "status.top.watch"
             | "status.top.unwatch"
@@ -2426,8 +2454,22 @@ struct SessionLocalParams {
     session_id: SessionId,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TurnStatusLocalParams {
+    session_id: SessionId,
+    record_id: String,
+}
+
 fn parse_local_params<T: DeserializeOwned>(params: Value) -> Result<T, RpcError> {
     serde_json::from_value(params).map_err(|_| RpcError::fixed_invalid_params())
+}
+
+fn parse_local_object_params<T: DeserializeOwned>(params: Value) -> Result<T, RpcError> {
+    if !params.is_object() {
+        return Err(RpcError::fixed_invalid_params());
+    }
+    parse_local_params(params)
 }
 fn parse_params<T: DeserializeOwned>(params: Value) -> Result<T, RpcError> {
     serde_json::from_value(params).map_err(|error| RpcError::invalid_params(error.to_string()))

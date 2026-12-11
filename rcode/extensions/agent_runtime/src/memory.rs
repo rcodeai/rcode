@@ -14,7 +14,8 @@ use rcode_protocol::{
     SessionPromptCache, SessionStore, TurnMetricsPage, TurnMetricsRecord, TurnMetricsSummary,
     TurnMetricsTotals, TurnMetricsView, TURN_METRICS_PAGE_MAX_LIMIT,
 };
-use std::collections::HashMap;
+use crate::MAX_TURN_METRICS_RECORD_IDS;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
@@ -481,6 +482,36 @@ impl SessionLease for InMemorySessionLease {
             }))
         })
     }
+    /// Loads exactly the requested journal records, in append order.
+    async fn load_turn_metrics_by_record_ids(
+        &self,
+        record_ids: &[String],
+    ) -> CoreResult<Option<Vec<TurnMetricsView>>> {
+        self.with_active(|| {
+            if record_ids.len() > MAX_TURN_METRICS_RECORD_IDS {
+                return Err(CoreError::LimitExceeded {
+                    resource: "turn_metrics_record_ids".to_string(),
+                    limit: MAX_TURN_METRICS_RECORD_IDS,
+                });
+            }
+
+            let mut requested: HashSet<&str> =
+                record_ids.iter().map(String::as_str).collect();
+            if requested.is_empty() {
+                return Ok(Some(Vec::new()));
+            }
+
+            let records = lock_or_recover(&self.slot.turn_metrics);
+            let matching = records
+                .iter()
+                .filter(|record| requested.remove(record.record_id.as_str()))
+                .cloned()
+                .map(TurnMetricsView::from)
+                .collect();
+            Ok(Some(matching))
+        })
+    }
+
 
     async fn register_child_conversation(
         &self,
@@ -511,6 +542,18 @@ impl SessionLease for InMemorySessionLease {
                 .cloned())
         })
     }
+    /// Lists registered child identities once in exact identity order.
+    async fn list_child_conversations(&self) -> CoreResult<Option<Vec<ChildConversation>>> {
+        self.with_active(|| {
+            let children = lock_or_recover(&self.slot.child_conversations);
+            let mut registrations: Vec<_> = children.values().cloned().collect();
+            registrations.sort_by(|left, right| {
+                left.child_agent_id.0.cmp(&right.child_agent_id.0)
+            });
+            Ok(Some(registrations))
+        })
+    }
+
     async fn release(&self) -> CoreResult<()> {
         let permit = lock_or_recover(&self.permit).take();
         drop(permit);
@@ -1546,5 +1589,98 @@ mod tests {
             vec![DialogMessage::user("hello", 1)]
         );
         lease.release().await.expect("release updated session lease");
+    }
+
+    #[tokio::test]
+    async fn exact_metric_batch_and_child_listing_are_bounded_and_ordered() {
+        let store = InMemorySessionStore::new();
+        let session_id = SessionId::new("exact-batch");
+        store
+            .create_session(session_meta(&session_id.0))
+            .await
+            .expect("create session");
+        let lease = store
+            .lease_session(&session_id)
+            .await
+            .expect("lease session");
+
+        let mut first = turn_metrics_record(AgentId::new("agent-a"));
+        first.record_id = "first".to_string();
+        let mut second = turn_metrics_record(AgentId::new("agent-b"));
+        second.record_id = "second".to_string();
+        lease
+            .record_turn_metrics(&first)
+            .await
+            .expect("append first record");
+        lease
+            .record_turn_metrics(&second)
+            .await
+            .expect("append second record");
+
+        let requested = vec![
+            "second".to_string(),
+            "first".to_string(),
+            "second".to_string(),
+            "missing".to_string(),
+        ];
+        let selected = lease
+            .load_turn_metrics_by_record_ids(&requested)
+            .await
+            .expect("read exact metrics")
+            .expect("fallback supports exact metrics");
+        assert_eq!(
+            selected
+                .iter()
+                .map(|view| view.record.record_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["first", "second"]
+        );
+        assert!(lease
+            .load_turn_metrics_by_record_ids(&[])
+            .await
+            .expect("read empty exact batch")
+            .expect("empty batch is supported")
+            .is_empty());
+
+        let child_z = ChildConversation {
+            child_agent_id: AgentId::new("child-z"),
+            parent_agent_id: AgentId::new("agent-a"),
+            role: None,
+            context_mode: rcode_protocol::ContextMode::Isolated,
+        };
+        let child_a = ChildConversation {
+            child_agent_id: AgentId::new("child-a"),
+            parent_agent_id: AgentId::new("agent-a"),
+            role: None,
+            context_mode: rcode_protocol::ContextMode::Isolated,
+        };
+        assert!(lease
+            .register_child_conversation(&child_z)
+            .await
+            .expect("register child z"));
+        assert!(lease
+            .register_child_conversation(&child_a)
+            .await
+            .expect("register child a"));
+        let listed = lease
+            .list_child_conversations()
+            .await
+            .expect("list children")
+            .expect("fallback supports child listing");
+        assert_eq!(listed, vec![child_a, child_z]);
+
+        let excessive_ids =
+            vec!["ignored".to_string(); MAX_TURN_METRICS_RECORD_IDS + 1];
+        assert!(matches!(
+            lease
+                .load_turn_metrics_by_record_ids(&excessive_ids)
+                .await
+                .expect_err("oversized batch must fail"),
+            CoreError::LimitExceeded {
+                resource,
+                limit: MAX_TURN_METRICS_RECORD_IDS
+            } if resource == "turn_metrics_record_ids"
+        ));
+        lease.release().await.expect("release lease");
     }
 }

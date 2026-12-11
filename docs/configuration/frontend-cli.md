@@ -1,11 +1,11 @@
 ---
 title: CLI Frontend Configuration
-description: Configure the interactive CLI, its history, terminal output, and TUI keybindings.
+description: Configure the interactive CLI, its history, terminal output, TUI turn footers, and keybindings.
 ---
 
 # CLI frontend configuration
 
-Use `[frontend_cli]` to adjust the interactive chatbot prompt, local history, and terminal output. The table supports partial TOML overrides, and **all settings in this section hot-reload**. Omitted values keep their defaults.
+Use `[frontend_cli]` to adjust the interactive chatbot prompt, local history, terminal output, and TUI per-turn reply footer. The table supports partial TOML overrides, and **all settings in this section hot-reload**. Omitted values keep their defaults.
 
 | Setting | Type and default | Behavior |
 | --- | --- | --- |
@@ -18,6 +18,7 @@ Use `[frontend_cli]` to adjust the interactive chatbot prompt, local history, an
 | `show_thinking` | Boolean; `false` | TUI-only display preference. When true, expands provider-supplied thinking text in the live and replayed transcript instead of one `thinking` hint per turn. Display-only and hot-reloadable; see [Thinking display](#thinking-display). |
 | `top_status_bar` | Array of strings; `["{session}"]` | TUI top status-bar templates, replacing the former top session-list/header display. Uses the same template syntax as `status_bar`. An empty array hides only the top bar and its divider; the bottom bar remains visible, with its divider when space permits. |
 | `status_bar` | Array of strings; `["{turn_status}", "{background_busy}", "{model}", "config v{config_version}"]` | TUI bottom status-bar templates; each string supports `{key}` substitutions and formatting tags. |
+| `turn_footer` | Array of strings; `["in {turn_input_tokens}", "out {turn_output_tokens}", "cached {turn_cache_read_input_tokens}", "{turn_duration_seconds} s", "{turn_output_tokens_per_second} tps"]` | Independent TUI per-turn reply footer templates. Omitted uses this shared default; `[]` disables the footer. |
 | `divider_color` | String; `"dark_gray"` | TUI divider color used for both separators: one below the top status bar and one above the bottom status bar. |
 
 ## TUI keybindings
@@ -160,6 +161,43 @@ Missing providers, `None` results, or a missing registry substitute as empty; em
 Provider values and TUI display values are distinct. For TUI display, `{session}` uses the focused title only when it does not contain the full `SessionId`; otherwise it shows a generic ID-free label. `{turn_status}` shows only the focused session's active-turn status and never includes a full session ID. Both are empty without a focused session, and `{turn_status}` is empty when that session is idle. These display rules do not change provider return values, other substitutions (including `{background_busy}`), or the daemon's `status.get`.
 
 User extensions can register additional keys. The TUI refreshes both bars after `status_bar.updated` and relevant session, turn, metadata, or configuration changes without appending transcript content. Turn status is available in either bar, with no duplicate badge in the input bar. A busy focused session still blocks normal turn submission until its active turn completes.
+
+### Per-turn reply footer
+
+`turn_footer` is independent of `top_status_bar` and `status_bar`; only TUI builds render it. Its shared default is `["in {turn_input_tokens}", "out {turn_output_tokens}", "cached {turn_cache_read_input_tokens}", "{turn_duration_seconds} s", "{turn_output_tokens_per_second} tps"]`. Set it to `[]` to hide all per-turn footers. To re-enable them, remove the field to restore the shared default or set a non-empty custom template. The field remains hot-reloadable, and changes reproject retained live and replayed footers.
+
+The footer uses the same style tags and literal-brace escapes as the status bars above. The default can be written explicitly as:
+
+```toml
+[frontend_cli]
+turn_footer = [
+  "in {turn_input_tokens}",
+  "out {turn_output_tokens}",
+  "cached {turn_cache_read_input_tokens}",
+  "{turn_duration_seconds} s",
+  "{turn_output_tokens_per_second} tps",
+]
+```
+
+The footer is ordinary transcript text beneath each accepted final root or registered child reply and wraps normally at the terminal width. There is exactly one blank line before and after a visible footer. Partial streams, tool-call intermediates, failed replies, and replies without an exact accepted answer anchor do not get a footer.
+
+When a stored session is reopened, registered child final replies are replayed under their exact originating root input, before that root turn's final answer when one exists. A footer is restored only for the exact anchored reply with its matching execution record; legacy or unanchored replies are never guessed into place. If a metric record is missing or does not match, the answer remains and only its footer is omitted.
+
+| Placeholder | Value |
+| --- | --- |
+| `turn_input_tokens` | Numeric input-token count; a truthful lower bound has a leading `≥`. |
+| `turn_output_tokens` | Numeric output-token count; a truthful lower bound has a leading `≥`. |
+| `turn_cache_read_input_tokens` | Numeric cache-read input-token count only; a truthful lower bound has a leading `≥`. |
+| `turn_cache_write_input_tokens` | Numeric cache-write input-token count; a truthful lower bound has a leading `≥`. |
+| `turn_total_tokens` | Numeric total-token count, available only when the exact total is recorded. |
+| `turn_completed_at_ms` | Numeric completion timestamp in milliseconds since the Unix epoch. |
+| `turn_duration_ms` | Numeric execution duration in milliseconds; a saturated duration has a leading `≥`. |
+| `turn_duration_seconds` | Duration derived from `turn_duration_ms` in seconds, with up to three decimal places, trailing zeros trimmed, and `≥` for a saturated duration. |
+| `turn_output_tokens_per_second` | Numeric whole-execution average output rate, rounded to one decimal place; not provider generation speed. |
+
+Built-in `{turn_*}` values contain only numbers (including a decimal point where needed) or a truthful numeric lower bound prefixed by `≥`; labels and units come from the template. For example, the default labels cache-read input tokens only; cache-write input tokens remain available through `turn_cache_write_input_tokens`. Seconds are derived from the recorded millisecond duration, with at most three fractional digits and trailing zeros removed. A duration of `1,250` ms therefore renders as `1.25`, while `2,000` ms renders as `2`.
+
+Token counts are unknown when no completed responses reported that dimension; unknown values render empty, never as zero. Counts with incomplete response coverage, overflow, or saturation are lower bounds and render with `≥`; a reported exact zero remains `0`. The total appears only when the exact total is available. The output rate is shown only when output-token count is exact and the recorded duration is nonzero and nonsaturated. Unknown placeholders are filtered out, and a footer with no known values is omitted.
 
 
 

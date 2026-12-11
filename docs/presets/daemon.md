@@ -81,6 +81,7 @@ A server notification has a `method` and `params` but no `id`. With `stdio_ndjso
 | `session.stored.list` | None; use `{}` or omit `params`. | Array of `{ session_id: string, title: string | null }` objects. |
 | `session.attach` | Required `session_id` (string). | Object `{ session_id: string, title: string | null }` for the attached session. |
 | `turn.metrics.list` | Required `session_id` (string); optional `after_record_id` (string) and `limit` (integer, defaults to 32). | Append-ordered `TurnMetricsPage` containing root and child records; `limit` must be in `1..=64`. |
+| `status.turn.get` | Required strict object `{ session_id: string, record_id: string }`. | Object `{ template: string[], values: map<string, string> }` with selected per-turn values for the exact record. |
 | `status.top.get`, `status.bottom.get` | Required `session_id` (string). | Object `{ template: string[], values: map<string, string> }` for the selected bar and its known safe values. |
 | `status.top.watch`, `status.bottom.watch` | Required `session_id` (string). | `{ "watching": true }` after installing the connection-local watch; no snapshot is included. |
 | `status.top.unwatch`, `status.bottom.unwatch` | Required `session_id` (string). | `{ "watching": false }` after removing that bar/session pair; the target need not still be live. |
@@ -99,11 +100,13 @@ The existing `session.list` source selection and result shape remain unchanged. 
 
 Each `status.<bar>.get` and `status.<bar>.watch` requires an explicit `session_id` for a live session; neither attaches it. `get` selects the current effective `frontend_cli.top_status_bar` or `frontend_cli.status_bar` template and returns only recognized safe values selected by that template. Unsupported or unavailable values are omitted rather than guessed as zero. Data is requested on demand: `background_busy` is included in the live snapshot only when its token is selected, summary-backed values trigger a summary read only when selected (and that read may wait for the session journal lease), and `live_session_count` queries active sessions only when selected. Literal, escaped, and unknown tokens do not trigger a summary read. These methods do not create turns, write configuration, or subscribe to conversation events. A watch is connection-local, holds at most 64 distinct `(bar, session_id)` pairs across both bars, and a repeated watch for the same pair is idempotent; active pairs are not evicted. Its acknowledgment is not a snapshot, so call `get` separately. `unwatch` removes only the specified pair and does not require a live target. The daemon's private session scope IDs are never included in wire results, hints, or errors.
 
-Only `session.stored.list`, `session.attach`, `turn.metrics.list`, and the new `status.{top,bottom}.{get,watch,unwatch}` methods require server-assigned official local transport provenance: the daemon's `TcpLoopback` listener, its configured Unix-socket listener, or its own `StdioNdjson` streams. Client parameters cannot claim this provenance; generic/custom transports are denied before service lookup. This is a transport gate, not authentication: loopback is not peer authentication, and these methods do not add broader authorization or change existing methods. Denied requests receive a fixed value-free error and denied ID-less notifications are dropped. Errors for these new methods do not reflect request values, titles, provider values, or underlying error text.
+Only `session.stored.list`, `session.attach`, `turn.metrics.list`, `status.turn.get`, and the new `status.{top,bottom}.{get,watch,unwatch}` methods require server-assigned official local transport provenance: the daemon's `TcpLoopback` listener, its configured Unix-socket listener, or its own `StdioNdjson` streams. Client parameters cannot claim this provenance; generic/custom transports are denied before parameter parsing or service lookup. This is a transport gate, not authentication: loopback is not peer authentication, and these methods do not add broader authorization or change existing methods. Denied requests receive a fixed value-free error and denied ID-less notifications are dropped. Errors for these new methods do not reflect request values, titles, provider values, or underlying error text.
 
 A `TurnCompletedEvent` result contains `session_id`, `agent_id`, `turn_id`, `status`, `final_content`, `error`, and `total_usage` (`input_tokens` and `output_tokens`), plus optional trusted root `turn_metrics`. Existing child completion notification payloads also retain their existing fields and may include optional child `turn_metrics`. `status` is one of `completed`, `short_circuited`, `cancelled`, `max_iterations_reached`, or `failed`. A `Partial` reload has at least one pending restart-required path; `Unchanged` means there are no pending paths and no effective configuration change.
 
 `turn.metrics.list` reads an explicitly live session's committed journal in append order, including independent child records. Its strict parameter object accepts only `session_id`, optional exact `after_record_id`, and optional integer `limit` (default `32`, range `1..=64`). `next_cursor` is the last returned record ID only when more records exist; pass it unchanged as `after_record_id` for the next page. Each record's fields are flattened into its view. `total_tokens` is present only when input and output measurements are fully covered and their sum does not overflow. The page is a standalone controller read guarded by the same live `ScopeId` before and after the read; it never attaches or subscribes to conversation events. After reconnect, explicitly use `session.attach` before requesting metrics. Unsupported paging, unknown cursors, non-live targets, changed scopes, read failures, and pages exceeding 128 KiB return a fixed value-free error; pages are never truncated.
+
+`status.turn.get` requires an explicit live `session_id` and exact `record_id`; it uses the current effective `frontend_cli.turn_footer` or the shared Protocol default when absent. Its strict parameter object accepts no other fields. It reads one exact committed record from the requested session, fenced by the same live `ScopeId` before and after the controller read, and never attaches or watches. An explicit empty template disables values, but the requested record must still resolve. Only selected known values are returned as raw numeric strings; `≥` marks a measured lower bound. Labels and units belong in the template. Unsupported or missing records, stale scopes, invalid templates, and responses over 128 KiB return a fixed value-free error. An official-local ID-less call is ignored after provenance checking, without parameter parsing or a controller read.
 
 ### Examples
 
@@ -222,6 +225,18 @@ Continue from the returned cursor:
 
 ```json
 {"jsonrpc":"2.0","id":10,"method":"turn.metrics.list","params":{"session_id":"sess-1","after_record_id":"record-1"}}
+```
+
+**Get a turn footer**
+
+The default `turn_footer` supplies its own labels and units; `values` contains numeric strings only (with `≥` for lower bounds):
+
+```json
+{"jsonrpc":"2.0","id":11,"method":"status.turn.get","params":{"session_id":"sess-1","record_id":"record-1"}}
+```
+
+```json
+{"jsonrpc":"2.0","id":11,"result":{"template":["in {turn_input_tokens}","out {turn_output_tokens}","cached {turn_cache_read_input_tokens}","{turn_duration_seconds} s","{turn_output_tokens_per_second} tps"],"values":{"turn_duration_seconds":"0.12","turn_input_tokens":"5","turn_output_tokens":"2","turn_output_tokens_per_second":"16.7"}}}
 ```
 
 ### Server notifications

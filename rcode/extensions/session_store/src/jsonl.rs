@@ -264,15 +264,31 @@ impl JsonlSessionStore {
         let lock_file = self.acquire_kernel_lock(&lock_path).await?;
         let gate = shared_session_gate(lock_path);
         let gate = gate.lock_owned().await;
-        Ok(JsonlSessionLease::new(
+        let hold = Arc::new(JsonlLeaseHold {
+            lock_file,
+            _gate: gate,
+            in_flight: InFlightOperations::new(),
+        });
+        let mut lease = JsonlSessionLease::new(
             session_id.clone(),
             Arc::clone(self),
-            Arc::new(JsonlLeaseHold {
-                lock_file,
-                _gate: gate,
-                in_flight: InFlightOperations::new(),
-            }),
-        ))
+            hold,
+        );
+        let operation = lease.begin_operation().await?;
+        let requested_session = session_id.clone();
+        let session_root = self.layout.session_root(session_id);
+        let meta_path = self.meta_path(session_id);
+        let meta = run_blocking(operation, move || {
+            read_session_meta_sync(&requested_session, &session_root, &meta_path)
+        })
+        .await;
+        match meta {
+            Ok(meta) => {
+                lease.validated_meta = meta;
+                Ok(lease)
+            }
+            Err(error) => released(Err(error), lease.release().await),
+        }
     }
 
     /// Standalone acquisition used by `load_session`/`delete_session` and checkpoint capture:
@@ -282,22 +298,10 @@ impl JsonlSessionStore {
         session_id: &SessionId,
     ) -> CoreResult<JsonlSessionLease> {
         let lease = self.acquire_lease(session_id).await?;
-        let operation = lease.begin_operation().await?;
-        let meta_path = self.meta_path(session_id);
-        let exists = run_blocking(operation, move || -> CoreResult<bool> {
-            session_exists_sync(&meta_path)
-        })
-        .await;
-        match exists {
-            Ok(true) => Ok(lease),
-            Ok(false) => {
-                let _ = lease.release().await;
-                Err(unknown_session(session_id))
-            }
-            Err(error) => {
-                let _ = lease.release().await;
-                Err(error)
-            }
+        if lease.validated_meta.is_some() {
+            Ok(lease)
+        } else {
+            released(Err(unknown_session(session_id)), lease.release().await)
         }
     }
 
@@ -311,25 +315,61 @@ impl JsonlSessionStore {
     ) -> CoreResult<()> {
         let session_id = meta.session_id.clone();
         let lease = self.acquire_lease(&session_id).await?;
+        let existing_session = lease.validated_meta.is_some();
         let operation = lease.begin_operation().await?;
         let meta_path = self.meta_path(&session_id);
+        let session_root = self.layout.session_root(&session_id);
+        let session_dir = self.layout.session_dir(&session_id);
         let agents_dir = self.agents_dir(&session_id);
         let fsync = self.runtime.hot().fsync_on_append;
         #[cfg(test)]
         let pause = self.test_pause();
         let result = run_blocking(operation, move || -> CoreResult<()> {
-            if session_exists_sync(&meta_path)? {
-                return Err(duplicate_session(&session_id));
+            let mut created_session_root = false;
+            let mut created_session_dir = false;
+            let mut created_agents_dir = false;
+            let result = (|| -> CoreResult<()> {
+                if existing_session {
+                    return Err(duplicate_session(&session_id));
+                }
+                let sessions_root = session_root.parent().expect("session root has a parent");
+                std::fs::create_dir_all(sessions_root)?;
+                std::fs::create_dir(&session_root)?;
+                created_session_root = true;
+                if session_dir != session_root {
+                    std::fs::create_dir(&session_dir)?;
+                    created_session_dir = true;
+                }
+                if agents_dir != session_dir && agents_dir != session_root {
+                    std::fs::create_dir(&agents_dir)?;
+                    created_agents_dir = true;
+                }
+                let encoded = serde_json::to_vec_pretty(&meta).map_err(|error| {
+                    data_error(format!("failed to encode session metadata: {error}"))
+                })?;
+                #[cfg(test)]
+                let written = write_atomic_sync(&meta_path, &encoded, fsync, &pause);
+                #[cfg(not(test))]
+                let written = write_atomic_sync(&meta_path, &encoded, fsync);
+                written
+            })();
+            if result.is_err()
+                && matches!(
+                    std::fs::symlink_metadata(&meta_path),
+                    Err(error) if error.kind() == ErrorKind::NotFound
+                )
+            {
+                if created_agents_dir {
+                    let _ = std::fs::remove_dir(&agents_dir);
+                }
+                if created_session_dir {
+                    let _ = std::fs::remove_dir(&session_dir);
+                }
+                if created_session_root {
+                    let _ = std::fs::remove_dir(&session_root);
+                }
             }
-            std::fs::create_dir_all(&agents_dir)?;
-            let encoded = serde_json::to_vec_pretty(&meta).map_err(|error| {
-                data_error(format!("failed to encode session metadata: {error}"))
-            })?;
-            #[cfg(test)]
-            let written = write_atomic_sync(&meta_path, &encoded, fsync, &pause);
-            #[cfg(not(test))]
-            let written = write_atomic_sync(&meta_path, &encoded, fsync);
-            written
+            result
         })
         .await;
         released(result, lease.release().await)
@@ -351,22 +391,10 @@ impl JsonlSessionStore {
         session_id: &SessionId,
     ) -> CoreResult<SessionMeta> {
         let lease = self.existing_lease(session_id).await?;
-        let operation = lease.begin_operation().await?;
-        let path = self.meta_path(session_id);
-        let owned_session = session_id.clone();
-        let result = run_blocking(operation, move || -> CoreResult<SessionMeta> {
-            let encoded = std::fs::read(&path).map_err(|error| {
-                if error.kind() == ErrorKind::NotFound {
-                    unknown_session(&owned_session)
-                } else {
-                    error.into()
-                }
-            })?;
-            serde_json::from_slice::<SessionMeta>(&encoded).map_err(|error| {
-                data_error(format!("failed to decode {}: {error}", path.display()))
-            })
-        })
-        .await;
+        let result = lease
+            .validated_meta
+            .clone()
+            .ok_or_else(|| unknown_session(session_id));
         released(result, lease.release().await)
     }
 
@@ -379,23 +407,16 @@ impl JsonlSessionStore {
         metadata: BTreeMap<String, String>,
     ) -> CoreResult<SessionMeta> {
         let lease = self.existing_lease(session_id).await?;
+        let mut meta = lease
+            .validated_meta
+            .clone()
+            .expect("existing lease carries validated session metadata");
         let operation = lease.begin_operation().await?;
         let path = self.meta_path(session_id);
-        let owned_session = session_id.clone();
         let fsync = self.runtime.hot().fsync_on_append;
         #[cfg(test)]
         let pause = self.test_pause();
         let result = run_blocking(operation, move || -> CoreResult<SessionMeta> {
-            let encoded = std::fs::read(&path).map_err(|error| {
-                if error.kind() == ErrorKind::NotFound {
-                    unknown_session(&owned_session)
-                } else {
-                    error.into()
-                }
-            })?;
-            let mut meta = serde_json::from_slice::<SessionMeta>(&encoded).map_err(|error| {
-                data_error(format!("failed to decode {}: {error}", path.display()))
-            })?;
             meta.metadata = metadata;
             let encoded = serde_json::to_vec_pretty(&meta).map_err(|error| {
                 data_error(format!("failed to encode session metadata: {error}"))
@@ -456,6 +477,9 @@ impl JsonlSessionStore {
         session_id: &SessionId,
     ) -> CoreResult<()> {
         let lease = self.acquire_lease(session_id).await?;
+        if lease.validated_meta.is_none() {
+            return lease.release().await;
+        }
         let operation = lease.begin_operation().await?;
         let session_root = self.layout.session_root(session_id);
         #[cfg(test)]
@@ -619,6 +643,7 @@ pub(crate) struct CapturedJsonlFile {
 pub(crate) struct JsonlSessionLease {
     session_id: SessionId,
     store: Arc<JsonlSessionStore>,
+    validated_meta: Option<SessionMeta>,
     state: RwLock<JsonlLeaseState>,
     journal_lock: Arc<tokio::sync::Mutex<()>>,
     cache_update_lock: Arc<tokio::sync::Mutex<()>>,
@@ -641,6 +666,7 @@ impl JsonlSessionLease {
         Self {
             session_id,
             store,
+            validated_meta: None,
             state: RwLock::new(JsonlLeaseState { released: false, hold: Some(hold) }),
             journal_lock: Arc::new(tokio::sync::Mutex::new(())),
             cache_update_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -860,8 +886,6 @@ impl SessionLease for JsonlSessionLease {
         id::validate_agent_id(agent_id)?;
         let cache_update_lock = Arc::clone(&self.cache_update_lock);
         let path = self.store.prompt_cache_path(&self.session_id);
-        let meta_path = self.store.meta_path(&self.session_id);
-        let session_id = self.session_id.clone();
         let agent_id = agent_id.clone();
         #[cfg(test)]
         let cache_lock_waiting =
@@ -874,7 +898,6 @@ impl SessionLease for JsonlSessionLease {
             let cache_guard = cache_update_lock.lock_owned().await;
             run_blocking(operation, move || {
                 let _cache_guard = cache_guard;
-                validate_prompt_cache_session_sync(&session_id, &meta_path)?;
                 let cache = read_prompt_cache_sync(&path)?;
                 Ok(cache.records(&agent_id))
             })
@@ -893,8 +916,6 @@ impl SessionLease for JsonlSessionLease {
         validate_prompt_cache_records(records)?;
         let cache_update_lock = Arc::clone(&self.cache_update_lock);
         let path = self.store.prompt_cache_path(&self.session_id);
-        let meta_path = self.store.meta_path(&self.session_id);
-        let session_id = self.session_id.clone();
         let agent_id = agent_id.clone();
         let records = records.to_vec();
         let fsync = self.store.runtime.hot().fsync_on_append;
@@ -911,7 +932,6 @@ impl SessionLease for JsonlSessionLease {
             let cache_guard = cache_update_lock.lock_owned().await;
             run_blocking(operation, move || {
                 let _cache_guard = cache_guard;
-                validate_prompt_cache_session_sync(&session_id, &meta_path)?;
                 let mut cache = read_prompt_cache_sync(&path)?;
                 let changed = cache
                     .merge(&agent_id, &records)
@@ -982,12 +1002,9 @@ impl SessionLease for JsonlSessionLease {
         }
         let journal_guard = Arc::clone(&self.journal_lock).lock_owned().await;
         let path = self.store.turn_metrics_path(&self.session_id);
-        let meta_path = self.store.meta_path(&self.session_id);
-        let session_id = self.session_id.clone();
         let after_record_id = after_record_id.map(str::to_owned);
         run_blocking(operation, move || {
             let _journal_guard = journal_guard;
-            validate_turn_metrics_session_sync(&session_id, &meta_path)?;
 
             let mut page_records = Vec::with_capacity(limit);
             let mut cursor_found = after_record_id.is_none();
@@ -1026,7 +1043,37 @@ impl SessionLease for JsonlSessionLease {
         .await
     }
 
+    // Spec: STR-API-05
+    async fn load_turn_metrics_by_record_ids(
+        &self,
+        record_ids: &[String],
+    ) -> CoreResult<Option<Vec<TurnMetricsView>>> {
+        let operation = self.begin_operation().await?;
+        if record_ids.len() > 2_000 {
+            return Err(data_error(
+                "turn metrics record ID batch exceeds the supported limit",
+            ));
+        }
+        let journal_guard = Arc::clone(&self.journal_lock).lock_owned().await;
+        let path = self.store.turn_metrics_path(&self.session_id);
+        let requested = record_ids.iter().cloned().collect::<HashSet<_>>();
+        run_blocking(operation, move || {
+            let _journal_guard = journal_guard;
 
+            let mut views = Vec::with_capacity(requested.len());
+            scan_turn_metrics_sync(&path, false, |record| {
+                if requested.contains(record.record_id.as_str()) {
+                    views.push(TurnMetricsView::from(record));
+                }
+                Ok(())
+            })?;
+            Ok(Some(views))
+        })
+        .await
+    }
+
+
+    // Spec: STR-API-05
     async fn register_child_conversation(
         &self,
         conversation: &ChildConversation,
@@ -1052,6 +1099,7 @@ impl SessionLease for JsonlSessionLease {
         .await
     }
 
+
     async fn load_child_conversation(
         &self,
         child_agent_id: &AgentId,
@@ -1071,6 +1119,28 @@ impl SessionLease for JsonlSessionLease {
                 Ok(())
             })?;
             Ok(found)
+        })
+        .await
+    }
+
+
+    // Spec: STR-API-05
+    async fn list_child_conversations(&self) -> CoreResult<Option<Vec<ChildConversation>>> {
+        let operation = self.begin_operation().await?;
+        let journal_guard = Arc::clone(&self.journal_lock).lock_owned().await;
+        let path = self.store.child_conversations_path(&self.session_id);
+        run_blocking(operation, move || {
+            let _journal_guard = journal_guard;
+
+            let mut conversations = Vec::new();
+            scan_child_conversations_sync(&path, false, |conversation| {
+                conversations.push(conversation);
+                Ok(())
+            })?;
+            conversations.sort_by(|left, right| {
+                left.child_agent_id.0.cmp(&right.child_agent_id.0)
+            });
+            Ok(Some(conversations))
         })
         .await
     }
@@ -1113,6 +1183,8 @@ impl SessionLease for JsonlSessionLease {
     }
 }
 
+
+
 fn validate_prompt_cache_records(records: &[SessionPromptCache]) -> CoreResult<()> {
     if records.is_empty() {
         return Ok(());
@@ -1150,42 +1222,32 @@ fn is_cache_digest(digest: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
-fn validate_prompt_cache_session_sync(
-    session_id: &SessionId,
-    meta_path: &Path,
-) -> CoreResult<()> {
-    let encoded =
-        std::fs::read(meta_path).map_err(|_| data_error("failed to read session cache metadata"))?;
-    let meta = serde_json::from_slice::<SessionMeta>(&encoded)
-        .map_err(|_| data_error("session cache metadata is invalid"))?;
-    if !session_meta_matches_id(&meta, session_id) {
-        return Err(data_error("prompt cache session identity mismatch"));
-    }
-    Ok(())
-}
 
 fn session_meta_matches_id(meta: &SessionMeta, session_id: &SessionId) -> bool {
     &meta.session_id == session_id
 }
-
-fn validate_turn_metrics_session_sync(
+fn read_session_meta_sync(
     session_id: &SessionId,
+    session_root: &Path,
     meta_path: &Path,
-) -> CoreResult<()> {
-    let encoded = std::fs::read(meta_path).map_err(|error| {
-        if error.kind() == ErrorKind::NotFound {
-            unknown_session(session_id)
-        } else {
-            data_error("failed to read session metadata")
-        }
-    })?;
-    let meta = serde_json::from_slice::<SessionMeta>(&encoded)
-        .map_err(|_| data_error("session metadata is invalid"))?;
-    if !session_meta_matches_id(&meta, session_id) {
-        return Err(data_error("session metadata identity mismatch"));
+) -> CoreResult<Option<SessionMeta>> {
+    match std::fs::metadata(session_root) {
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => return Err(data_error("session directory is not a directory")),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
     }
-    Ok(())
+
+    let encoded = std::fs::read(meta_path)?;
+    let meta = serde_json::from_slice::<SessionMeta>(&encoded).map_err(|error| {
+        data_error(format!("failed to decode {}: {error}", meta_path.display()))
+    })?;
+    if !session_meta_matches_id(&meta, session_id) {
+        return Err(unknown_session(session_id));
+    }
+    Ok(Some(meta))
 }
+
 
 fn read_prompt_cache_sync(path: &Path) -> CoreResult<SessionPromptCacheState> {
     let metadata = match std::fs::symlink_metadata(path) {
@@ -1355,14 +1417,6 @@ fn decode_trailing_record(record: &[u8], path: &Path) -> CoreResult<DialogMessag
     })
 }
 
-/// Synchronous existence probe for one session's committed metadata.
-fn session_exists_sync(meta_path: &Path) -> CoreResult<bool> {
-    match std::fs::metadata(meta_path) {
-        Ok(_) => Ok(true),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error.into()),
-    }
-}
 
 fn read_messages_sync(path: &Path) -> CoreResult<Vec<DialogMessage>> {
     ensure_no_history_pending(path)?;

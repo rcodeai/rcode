@@ -11,6 +11,14 @@ pub const DEFAULT_TOP_STATUS_TEMPLATE: &[&str] = &["{session}"];
 /// Default template for the bottom status bar.
 pub const DEFAULT_BOTTOM_STATUS_TEMPLATE: &[&str] =
     &["{turn_status}", "{background_busy}", "{model}", "config v{config_version}"];
+/// Default template for the per-turn footer.
+pub const DEFAULT_TURN_FOOTER_TEMPLATE: &[&str] = &[
+    "in {turn_input_tokens}",
+    "out {turn_output_tokens}",
+    "cached {turn_cache_read_input_tokens}",
+    "{turn_duration_seconds} s",
+    "{turn_output_tokens_per_second} tps",
+];
 
 /// The formatting operation represented by one recognized status style tag.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -413,6 +421,111 @@ fn turn_completion_label(status: crate::TurnCompletionStatus) -> &'static str {
         crate::TurnCompletionStatus::Failed => "failed",
     }
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TurnStatusKey {
+    InputTokens,
+    OutputTokens,
+    CacheReadInputTokens,
+    CacheWriteInputTokens,
+    TotalTokens,
+    CompletedAtMs,
+    DurationMs,
+    DurationSeconds,
+    OutputTokensPerSecond,
+}
+
+fn turn_status_key(key: &str) -> Option<TurnStatusKey> {
+    Some(match key {
+        "turn_input_tokens" => TurnStatusKey::InputTokens,
+        "turn_output_tokens" => TurnStatusKey::OutputTokens,
+        "turn_cache_read_input_tokens" => TurnStatusKey::CacheReadInputTokens,
+        "turn_cache_write_input_tokens" => TurnStatusKey::CacheWriteInputTokens,
+        "turn_total_tokens" => TurnStatusKey::TotalTokens,
+        "turn_completed_at_ms" => TurnStatusKey::CompletedAtMs,
+        "turn_duration_ms" => TurnStatusKey::DurationMs,
+        "turn_duration_seconds" => TurnStatusKey::DurationSeconds,
+        "turn_output_tokens_per_second" => TurnStatusKey::OutputTokensPerSecond,
+        _ => return None,
+    })
+}
+
+/// Returns whether `key` requires one exact turn-metrics record.
+pub fn turn_status_value_needs_metrics(key: &str) -> bool {
+    turn_status_key(key).is_some()
+}
+
+/// Projects one numeric value from an exact per-turn metrics view.
+pub fn project_turn_status_value(view: &crate::TurnMetricsView, key: &str) -> Option<String> {
+    let key = turn_status_key(key)?;
+    let totals = &view.record.totals;
+    Some(match key {
+        TurnStatusKey::InputTokens => metric_count_value(
+            totals.input_tokens,
+            totals.completed_responses,
+        )
+        .map(|value| value.into_owned())?,
+        TurnStatusKey::OutputTokens => metric_count_value(
+            totals.output_tokens,
+            totals.completed_responses,
+        )
+        .map(|value| value.into_owned())?,
+        TurnStatusKey::CacheReadInputTokens => metric_count_value(
+            totals.cache_read_input_tokens,
+            totals.completed_responses,
+        )
+        .map(|value| value.into_owned())?,
+        TurnStatusKey::CacheWriteInputTokens => metric_count_value(
+            totals.cache_write_input_tokens,
+            totals.completed_responses,
+        )
+        .map(|value| value.into_owned())?,
+        TurnStatusKey::TotalTokens => view.total_tokens?.to_string(),
+        TurnStatusKey::CompletedAtMs => view.record.completed_at_ms.to_string(),
+        TurnStatusKey::DurationMs => lower_bound_counter(view.record.duration_ms).into_owned(),
+        TurnStatusKey::DurationSeconds => turn_duration_seconds_value(view.record.duration_ms),
+        TurnStatusKey::OutputTokensPerSecond => {
+            let output_tokens =
+                exact_turn_metric_count(totals.output_tokens, totals.completed_responses)?;
+            let duration_ms = view.record.duration_ms;
+            if duration_ms == 0 || duration_ms == u64::MAX {
+                return None;
+            }
+            let denominator = u128::from(duration_ms);
+            let rate_tenths =
+                (u128::from(output_tokens) * 10_000 + denominator / 2) / denominator;
+            format!("{}.{}", rate_tenths / 10, rate_tenths % 10)
+        }
+    })
+}
+
+fn exact_turn_metric_count(
+    count: crate::TurnMetricCount,
+    completed_responses: u64,
+) -> Option<u64> {
+    (completed_responses > 0
+        && completed_responses < u64::MAX
+        && count.reported_responses == completed_responses
+        && !count.overflowed)
+        .then_some(count.known_sum)
+}
+fn turn_duration_seconds_value(duration_ms: u64) -> String {
+    let whole_seconds = duration_ms / 1_000;
+    let fractional_ms = duration_ms % 1_000;
+    let mut value = if fractional_ms == 0 {
+        whole_seconds.to_string()
+    } else {
+        let mut formatted = format!("{whole_seconds}.{fractional_ms:03}");
+        while formatted.ends_with('0') {
+            formatted.pop();
+        }
+        formatted
+    };
+    if duration_ms == u64::MAX {
+        value.insert_str(0, "≥");
+    }
+    value
+}
+
 
 /// Error returned when a present status template is not an array of strings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -500,6 +613,27 @@ mod tests {
         TurnMetricsSummary, TurnMetricsTotals,
     };
     use std::borrow::Cow;
+    fn turn_metrics_view(
+        totals: TurnMetricsTotals,
+        completed_at_ms: u64,
+        duration_ms: u64,
+        total_tokens: Option<u64>,
+    ) -> crate::TurnMetricsView {
+        crate::TurnMetricsView {
+            record: TurnMetricsRecord {
+                record_id: "record".to_string(),
+                parent_record_id: None,
+                agent_id: AgentId("agent".to_string()),
+                turn_id: TurnId("turn".to_string()),
+                status: TurnCompletionStatus::Completed,
+                completed_at_ms,
+                duration_ms,
+                totals,
+            },
+            total_tokens,
+        }
+    }
+
 
     #[test]
     fn status_template_scanner_preserves_literals_escapes_and_styles() {
@@ -808,4 +942,237 @@ mod tests {
             None
         );
     }
+    #[test]
+    fn turn_footer_template_and_classification_are_exact() {
+        assert_eq!(
+            DEFAULT_TURN_FOOTER_TEMPLATE,
+            &[
+                "in {turn_input_tokens}",
+                "out {turn_output_tokens}",
+                "cached {turn_cache_read_input_tokens}",
+                "{turn_duration_seconds} s",
+                "{turn_output_tokens_per_second} tps",
+            ]
+        );
+
+        let keys = [
+            "turn_input_tokens",
+            "turn_output_tokens",
+            "turn_cache_read_input_tokens",
+            "turn_cache_write_input_tokens",
+            "turn_total_tokens",
+            "turn_completed_at_ms",
+            "turn_duration_ms",
+            "turn_duration_seconds",
+            "turn_output_tokens_per_second",
+        ];
+        for key in keys {
+            assert!(turn_status_value_needs_metrics(key), "{key}");
+        }
+        for key in ["unknown", "turn_status", "bold"] {
+            assert!(!turn_status_value_needs_metrics(key), "{key}");
+        }
+
+        assert_eq!(
+            scan_status_template(
+                "{bold}{turn_input_tokens}{unknown}{#00ff11}{turn_completed_at_ms}{reset}"
+            )
+            .collect::<Vec<_>>(),
+            vec![
+                StatusTemplateToken::Style(StatusTemplateStyle::Bold),
+                StatusTemplateToken::Placeholder("turn_input_tokens"),
+                StatusTemplateToken::Placeholder("unknown"),
+                StatusTemplateToken::Style(StatusTemplateStyle::ForegroundRgb(0, 255, 17)),
+                StatusTemplateToken::Placeholder("turn_completed_at_ms"),
+                StatusTemplateToken::Style(StatusTemplateStyle::Reset),
+            ]
+        );
+    }
+
+    #[test]
+    fn turn_footer_projection_formats_exact_counts_and_omits_unknown_values() {
+        let exact_count = |known_sum| TurnMetricCount {
+            known_sum,
+            reported_responses: 2,
+            overflowed: false,
+        };
+        let view = turn_metrics_view(
+            TurnMetricsTotals {
+                completed_responses: 2,
+                input_tokens: exact_count(0),
+                output_tokens: exact_count(9),
+                cache_read_input_tokens: TurnMetricCount::default(),
+                cache_write_input_tokens: exact_count(4),
+                ..TurnMetricsTotals::default()
+            },
+            1_234,
+            56,
+            Some(0),
+        );
+
+        for (key, expected) in [
+            ("turn_input_tokens", "0"),
+            ("turn_output_tokens", "9"),
+            ("turn_cache_write_input_tokens", "4"),
+            ("turn_total_tokens", "0"),
+            ("turn_completed_at_ms", "1234"),
+            ("turn_duration_ms", "56"),
+            ("turn_duration_seconds", "0.056"),
+            ("turn_output_tokens_per_second", "160.7"),
+        ] {
+            assert_eq!(
+                project_turn_status_value(&view, key).as_deref(),
+                Some(expected),
+                "{key}"
+            );
+        }
+        assert_eq!(
+            project_turn_status_value(&view, "turn_cache_read_input_tokens"),
+            None
+        );
+        assert_eq!(project_turn_status_value(&view, "unknown"), None);
+    }
+
+    #[test]
+    fn turn_footer_projection_marks_partial_overflow_and_saturated_counts() {
+        let partial = turn_metrics_view(
+            TurnMetricsTotals {
+                completed_responses: 3,
+                input_tokens: TurnMetricCount {
+                    known_sum: 12,
+                    reported_responses: 2,
+                    overflowed: false,
+                },
+                output_tokens: TurnMetricCount {
+                    known_sum: 34,
+                    reported_responses: 3,
+                    overflowed: true,
+                },
+                ..TurnMetricsTotals::default()
+            },
+            10,
+            20,
+            None,
+        );
+        assert_eq!(
+            project_turn_status_value(&partial, "turn_input_tokens"),
+            Some("≥12".to_string())
+        );
+        assert_eq!(
+            project_turn_status_value(&partial, "turn_output_tokens"),
+            Some("≥34".to_string())
+        );
+        assert_eq!(
+            project_turn_status_value(&partial, "turn_output_tokens_per_second"),
+            None
+        );
+        assert_eq!(project_turn_status_value(&partial, "turn_total_tokens"), None);
+
+        let saturated_count = TurnMetricsTotals {
+            completed_responses: u64::MAX,
+            input_tokens: TurnMetricCount {
+                known_sum: u64::MAX,
+                reported_responses: u64::MAX,
+                overflowed: false,
+            },
+            output_tokens: TurnMetricCount {
+                known_sum: 17,
+                reported_responses: u64::MAX,
+                overflowed: false,
+            },
+            ..TurnMetricsTotals::default()
+        };
+        let saturated = turn_metrics_view(saturated_count, u64::MAX, u64::MAX, None);
+        assert_eq!(
+            project_turn_status_value(&saturated, "turn_input_tokens"),
+            Some(format!("≥{}", u64::MAX))
+        );
+        assert_eq!(
+            project_turn_status_value(&saturated, "turn_output_tokens"),
+            Some("≥17".to_string())
+        );
+        assert_eq!(
+            project_turn_status_value(&saturated, "turn_completed_at_ms"),
+            Some(u64::MAX.to_string())
+        );
+        assert_eq!(
+            project_turn_status_value(&saturated, "turn_duration_ms"),
+            Some(format!("≥{}", u64::MAX))
+        );
+        assert_eq!(
+            project_turn_status_value(&saturated, "turn_duration_seconds"),
+            Some("≥18446744073709551.615".to_string())
+        );
+        assert_eq!(
+            project_turn_status_value(&saturated, "turn_output_tokens_per_second"),
+            None
+        );
+    }
+
+    #[test]
+    fn turn_footer_duration_seconds_uses_trimmed_decimal_seconds() {
+        for (duration_ms, expected) in [
+            (0, "0"),
+            (1, "0.001"),
+            (120, "0.12"),
+            (1_200, "1.2"),
+            (2_000, "2"),
+            (u64::MAX, "≥18446744073709551.615"),
+        ] {
+            let view = turn_metrics_view(TurnMetricsTotals::default(), 0, duration_ms, None);
+            assert_eq!(
+                project_turn_status_value(&view, "turn_duration_seconds").as_deref(),
+                Some(expected),
+                "{duration_ms}"
+            );
+        }
+    }
+
+    #[test]
+    fn turn_footer_output_rate_rounds_half_up_without_u64_overflow() {
+        let make_rate_view = |output_tokens, duration_ms| {
+            turn_metrics_view(
+                TurnMetricsTotals {
+                    completed_responses: 1,
+                    output_tokens: TurnMetricCount {
+                        known_sum: output_tokens,
+                        reported_responses: 1,
+                        overflowed: false,
+                    },
+                    ..TurnMetricsTotals::default()
+                },
+                0,
+                duration_ms,
+                None,
+            )
+        };
+        let tie = make_rate_view(1, 4_000);
+        assert_eq!(
+            project_turn_status_value(&tie, "turn_output_tokens_per_second"),
+            Some("0.3".to_string())
+        );
+        let below_tie = make_rate_view(1, 4_001);
+        assert_eq!(
+            project_turn_status_value(&below_tie, "turn_output_tokens_per_second"),
+            Some("0.2".to_string())
+        );
+
+        let very_large = make_rate_view(u64::MAX, 1);
+        assert_eq!(
+            project_turn_status_value(&very_large, "turn_output_tokens_per_second"),
+            Some("18446744073709551615000.0".to_string())
+        );
+        assert_eq!(
+            project_turn_status_value(&make_rate_view(1, 0), "turn_output_tokens_per_second"),
+            None
+        );
+        assert_eq!(
+            project_turn_status_value(
+                &make_rate_view(1, u64::MAX),
+                "turn_output_tokens_per_second"
+            ),
+            None
+        );
+    }
+
 }

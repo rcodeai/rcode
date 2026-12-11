@@ -477,7 +477,41 @@ impl SessionLease for MemorySessionLease {
         Ok(Some(TurnMetricsPage { records: page_records, next_cursor }))
     }
 
+    // Spec: STR-API-05
+    async fn load_turn_metrics_by_record_ids(
+        &self,
+        record_ids: &[String],
+    ) -> CoreResult<Option<Vec<TurnMetricsView>>> {
+        let _state = self.open().await?;
+        if record_ids.len() > 2_000 {
+            return Err(crate::common::data_error(
+                "turn metrics record ID batch exceeds the supported limit",
+            ));
+        }
+        let session = self.store.session(&self.session_id)?;
+        let meta = crate::locks::lock_or_recover(&session.meta);
+        if &meta.session_id != &self.session_id {
+            return Err(crate::common::data_error("session metadata identity mismatch"));
+        }
+        drop(meta);
 
+        let requested = record_ids.iter().map(String::as_str).collect::<HashSet<_>>();
+        if requested.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+
+        let records = crate::locks::lock_or_recover(&session.turn_metrics);
+        let mut views = Vec::with_capacity(requested.len().min(records.len()));
+        for record in records.iter() {
+            if requested.contains(record.record_id.as_str()) {
+                views.push(TurnMetricsView::from(record.clone()));
+            }
+        }
+        Ok(Some(views))
+    }
+
+
+    // Spec: STR-API-05
     async fn register_child_conversation(
         &self,
         conversation: &ChildConversation,
@@ -500,6 +534,8 @@ impl SessionLease for MemorySessionLease {
         }
     }
 
+
+    // Spec: STR-API-05
     async fn load_child_conversation(
         &self,
         child_agent_id: &AgentId,
@@ -512,6 +548,23 @@ impl SessionLease for MemorySessionLease {
             .cloned();
         Ok(conversation)
     }
+
+
+    // Spec: STR-API-05
+    async fn list_child_conversations(&self) -> CoreResult<Option<Vec<ChildConversation>>> {
+        let _state = self.open().await?;
+        let session = self.store.session(&self.session_id)?;
+        let mut conversations = crate::locks::lock_or_recover(&session.child_conversations)
+            .values()
+            .cloned()
+            .collect::<Vec<_>>();
+        conversations.sort_by(|left, right| {
+            left.child_agent_id.0.cmp(&right.child_agent_id.0)
+        });
+        Ok(Some(conversations))
+    }
+
+
     async fn load_prompt_cache(&self, agent_id: &AgentId) -> CoreResult<Vec<SessionPromptCache>> {
         let _state = self.open().await?;
         id::validate_agent_id(agent_id)?;
@@ -535,6 +588,7 @@ impl SessionLease for MemorySessionLease {
         Ok(true)
     }
 
+
     async fn release(&self) -> CoreResult<()> {
         let mut state = self.state.write().await;
         if state.released {
@@ -547,6 +601,8 @@ impl SessionLease for MemorySessionLease {
         }
     }
 }
+
+
 
 fn validate_prompt_cache_records(records: &[SessionPromptCache]) -> CoreResult<()> {
     if records.is_empty() {

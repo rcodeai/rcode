@@ -19,6 +19,8 @@
 - **Read-Only Metrics Contract (`PROTO-API-07`)**: `AgentMetrics` DTO and read-only `MetricsReader` service trait so frontends and user extensions can query live observability metrics without depending on `rcode-observability`.
 - **Shared Command Registry & Completion (`PROTO-API-08`)**: Serializable `CommandSpec` / `CommandArgKind`, `CommandContext`, `CommandOutput`, `SharedCommand` trait, thread-safe `CommandRegistry` (pre-registering only `/help`), and pure `complete_input` helper with `CompletionSession` / `CompletionCandidate` / `CompletionResult` so extensions register shared commands and both CLI/TUI and daemon frontends share one command/completion engine.
 - **Shared Status Bar Provider Registry, Token Scanner, Safe Projection, & Updates (`PROTO-API-09`)**: A shared zero-I/O registry of synchronous `StatusBarItemProvider`s, a borrowed token scanner and typed safe display projection for both frontends, and a typed `status_bar.updated` broadcast event for status changes.
+- **Anchored Session Replay & Exact Metrics Lookup (`PROTO-API-01`, `PROTO-API-06`)**: Runtime-owned message anchors support additive root/registered-child final-reply replay over existing histories, and optional exact-record batch reads reuse the existing turn journal.
+- **Shared Per-Turn Footer Projection (`PROTO-API-09`)**: A pure typed projection formats only selected values from one exact `TurnMetricsView` for the TUI and daemon without changing session-summary placeholders.
 
 ## Public Contract
 
@@ -101,6 +103,35 @@ pub struct ThinkingDisplay {
 
 /// Reserved `DialogMessage.extra` key for an assistant-only provider-native continuation envelope (`PROTO-API-05`).
 pub const PROVIDER_CONTINUATION_KEY: &str = "provider_continuation";
+
+/// Reserved `DialogMessage.extra` key for a Runtime-authored input/final-reply display anchor.
+pub const TURN_DISPLAY_ANCHOR_KEY: &str = "turn_display_anchor";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnDisplayAnchorKind {
+    ExecutionInput,
+    FinalReply,
+}
+
+/// Exact origin and execution provenance for one persisted input or accepted final reply.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TurnDisplayAnchor {
+    pub session_id: SessionId,
+    pub agent_id: AgentId,
+    pub turn_id: TurnId,
+    pub record_id: String,
+    pub root_record_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_record_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_agent_id: Option<AgentId>,
+    pub kind: TurnDisplayAnchorKind,
+    /// Present only on a child `FinalReply`; unique and nonwrapping within `root_record_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_reply_ordinal: Option<u64>,
+}
 
 impl DialogMessage {
     pub fn system(content: impl Into<String>, timestamp_ms: u64) -> Self;
@@ -1189,6 +1220,19 @@ pub trait SessionLease: Send + Sync {
     async fn register_child_conversation(&self, child: &ChildConversation) -> rcode_core::CoreResult<bool>;
     /// Loads a registered identity in this session; missing and unsupported return `None`.
     async fn load_child_conversation(&self, child_agent_id: &AgentId) -> rcode_core::CoreResult<Option<ChildConversation>>;
+    /// Lists immutable registrations in this session; `None` means unsupported, not empty.
+    /// Implementations return each exact child identity once in ascending `child_agent_id` order.
+    async fn list_child_conversations(&self) -> rcode_core::CoreResult<Option<Vec<ChildConversation>>> {
+        Ok(None)
+    }
+    /// Selects exact same-session records in journal append order; `None` means unsupported.
+    /// At most 2,000 supplied IDs are accepted; duplicates do not duplicate results.
+    async fn load_turn_metrics_by_record_ids(
+        &self,
+        _record_ids: &[String],
+    ) -> rcode_core::CoreResult<Option<Vec<TurnMetricsView>>> {
+        Ok(None)
+    }
     /// Loads only this agent's cache records; a legacy implementation defaults to an empty cache.
     async fn load_prompt_cache(&self, _agent_id: &AgentId) -> rcode_core::CoreResult<Vec<SessionPromptCache>> {
         Ok(Vec::new())
@@ -1330,6 +1374,24 @@ pub trait SessionController: Send + Sync {
     ) -> rcode_core::CoreResult<Option<TurnMetricsPage>> {
         Ok(None)
     }
+    /// Standalone exact-ID lookup under one session lease; `None` means unsupported.
+    /// Results contain only requested records, in journal append order.
+    async fn load_turn_metrics_by_record_ids(
+        &self,
+        _session_id: &SessionId,
+        _record_ids: &[String],
+    ) -> rcode_core::CoreResult<Option<Vec<TurnMetricsView>>> {
+        Ok(None)
+    }
+    /// Optional additive replay read. `None` means unsupported; supported reads preserve
+    /// ordinary root history even when optional child enumeration/history is unavailable.
+    async fn load_session_replay(
+        &self,
+        _session_id: &SessionId,
+        _max_child_replies: usize,
+    ) -> rcode_core::CoreResult<Option<SessionReplay>> {
+        Ok(None)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1360,6 +1422,21 @@ pub struct ChildConversation {
     pub parent_agent_id: AgentId,
     pub role: Option<String>,
     pub context_mode: ContextMode,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionReplayChildReply {
+    /// Accepted final answer content only; child task, tool, thinking, and other history are excluded.
+    pub content: String,
+    pub anchor: TurnDisplayAnchor,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionReplay {
+    /// The ordinary root-agent history in its original order and with its existing message metadata.
+    pub root_messages: Vec<DialogMessage>,
+    /// Only authenticated, registered child final replies selected by `max_child_replies`.
+    pub child_replies: Vec<SessionReplayChildReply>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1434,6 +1511,14 @@ Backward-compatible summary decoding (`PROTO-API-06`): adding `subagent_totals` 
 `TurnMetricsView` serializes the fields of `record` at the top level and adds optional `total_tokens`. The combined value is `Some(u64)` equal to the checked sum of the normalized input and output known sums only when `completed_responses > 0` and `< u64::MAX`, both counts have `reported_responses == completed_responses` with `overflowed == false`, and the checked sum succeeds; otherwise it is `None`. Cache-read and cache-write input counts are subsets of input and MUST NOT be added again. `TurnCompletedEvent.turn_metrics` and `SubagentCompletedEvent.turn_metrics` are optional, default to absent when decoding legacy event JSON, and do not replace or change `total_usage` or the existing event topics.
 
 `TurnMetricsPage` contains `records` in the journal's append order, including independent root and child executions, plus `next_cursor`. A supported empty journal returns `Some` with an empty `records` vector and no cursor; unsupported implementations return `None`. Each page has a limit in `1..=64`; `after_record_id`, when supplied, MUST exactly identify a prior unique `record_id` in that same session, and an unknown cursor fails rather than restarting or returning an empty page. `next_cursor` is the last returned record ID only when more records exist. Lease and controller page reads use one non-frozen snapshot per call: later appends may appear on a subsequent page, and no multi-page snapshot token is implied. The controller method uses the exact supplied `SessionId` and its standalone lease read; neither method changes the existing summary semantics or journal/checkpoint format.
+
+Exact-record metric reads (`PROTO-API-06`): `SessionLease::load_turn_metrics_by_record_ids` accepts at most 2,000 supplied IDs; a larger slice returns a limit error without a partial result. The empty slice is supported as `Some(Vec::new())` by supporting stores. Duplicate supplied IDs are deduplicated, unknown IDs are omitted, and returned views are in the journal's append order, with no unrequested records. `SessionController::load_turn_metrics_by_record_ids(session_id, record_ids)` is an optional standalone read of that exact session: it acquires one lease, uses the same cap and result semantics, releases on every completed path, and neither attaches the session nor changes page/summary behavior. Legacy defaults return `None`.
+
+Anchored replay (`PROTO-API-01`, `PROTO-API-06`): `TURN_DISPLAY_ANCHOR_KEY` is reserved for a strict object matching `TurnDisplayAnchor`; anchors are Runtime-authored only. `ExecutionInput` marks the persisted root user message or that execution's child task. `FinalReply` marks only a nonempty accepted `Role::Assistant` message with no tool calls. Root anchors have `record_id == root_record_id`, no direct parent IDs, and no reply ordinal. Child input/final anchors carry both direct parent IDs and the root execution ID; only child final anchors carry a nonzero root-local reply ordinal. Partial parent IDs, wrong-role/shape placement, inconsistent origin, malformed objects, or duplicate/ambiguous matches are ineligible. The ordinal is assigned at the child final append boundary, is distinct and checked without wrapping for each root execution, and orders display only; identity is never inferred from message position, timestamps, or ordinal.
+
+`SessionReplay` leaves the root `DialogMessage` history unchanged and returns child content only as `SessionReplayChildReply { content, anchor }`; it contains no arbitrary child history, tasks, tools, or thinking. The controller uses one standalone lease to load root messages, enumerate existing child registrations once, and load each distinct registered candidate's history at most once. A child final is eligible only when its own child history contains the matching anchored input and its session/agent/turn/record/root/direct-parent provenance validates through the authoritative registration lineage back to the exact root input. Fork-copied anchors whose `agent_id` differs from the owning history, foreign/unregistered children, copied/forked provenance, and duplicate or ambiguous matches are rejected. Lineage is established from persisted anchors and registrations, not metrics-row presence, so missing intermediate/child metric rows do not erase captured root provenance. No child body is copied into root history or model context.
+
+`max_child_replies` MUST be in `0..=2000`; a larger value returns an error without a partial replay. The controller selects only the latest eligible replies by root-input order and distinct root-local reply ordinal, then returns them in display order. Child replies belong immediately before their matching root final answer; when no root final exists, they belong before the next root user input or at the end of the transcript. Missing/unsupported child enumeration or an unavailable individual child history omits only affected child replies and preserves ordinary root display. `None` from the controller method means the replay operation itself is unsupported. `load_session_messages` remains root-only with its existing semantics.
 
 Child conversations (`PROTO-API-06`): registration identifies the original owning parent and role/mode in the session already bound to the lease. It never stores a prompt, raw configuration, historical permissions or live state. Identical registration is idempotent; conflicting identity cannot replace an existing registration. Default lease methods report unsupported or missing without changing fresh spawn behavior. A history file alone neither proves ownership nor makes a legacy child resumable. `SubagentSpec.resume_agent_id` requests explicit continuation under the same parent session; the runtime verifies direct ownership and current authorization (`AGT-API-05`). The child retains its `AgentId`, creates a fresh `TurnId` and scope, and does not fork or replace prior history on resume.
 
@@ -1689,7 +1774,29 @@ Summary-backed keys map lazily from the supplied `TurnMetricsSummary`: absent ta
 Status invalidations and derived bar refreshes continue to follow `CTR-EVT-02`: scoped attach and worker-activity invalidations are the canonical session-domain source, while the root/global `live_session_count` event remains a single value-free invalidation, not a provider value. The `ScopeId` lineage fence applies only to new live-incarnation status GET/watch correlation; it does not change legacy `status.updated` routing. A bar refresh may derive from canonical sources but cannot replace the session invalidation. Per-connection watch routing and coalescing remain frontend-owned and add no topic or change to `StatusBarUpdatedEvent`.
 
 `StatusBarRegistry::default()` creates an empty registry, and provider-owning extensions share it through root `Services` using `scope.get_or_init_service(StatusBarRegistry::default)`. `register` rejects duplicate keys with `CoreError::External`. `items` evaluates providers synchronously and returns every `Some(value)` in deterministic key order (including empty strings), omitting `None`; registry access and provider callbacks perform no I/O or asynchronous work. `StatusBarUpdatedEvent` is declared in `PROTO-API-03`; `topics::STATUS_BAR_UPDATED` is the `Broadcast` topic `"status_bar.updated"`. Its existing provider-update semantics are unchanged (`session_id: None` means global, `key: None` means all provider items). The runtime-owned `key: Some("live_session_count")` event is the root-scoped global invalidation defined by `CTR-EVT-02`, not a provider key/value: it carries no count or session IDs and does not appear in `StatusBarRegistry::items()` or provider-value status results. A frontend that requests this derived value reads it separately from process-local live membership through `SessionController`, not from the synchronous registry.
-Shared template defaults and raw-field parsing (`PROTO-API-09`): `DEFAULT_TOP_STATUS_TEMPLATE` and `DEFAULT_BOTTOM_STATUS_TEMPLATE` are the single source of default template values. `status_template_from_raw` returns the supplied default only for an absent field; a present JSON array of strings, including an empty array, is returned as-is, while every other present shape returns `StatusTemplateError::ExpectedStringArray` without including the raw value in diagnostics. This pure helper lets a CLI config owner use ordinary typed deserialization and lets another component interpret an effective raw field without depending on the CLI extension or its validator.
+Shared template defaults and raw-field parsing (`PROTO-API-09`): `DEFAULT_TOP_STATUS_TEMPLATE` and `DEFAULT_BOTTOM_STATUS_TEMPLATE` remain the single source of defaults for their respective bars; `DEFAULT_TURN_FOOTER_TEMPLATE` is the separate shared default for the per-turn footer. `status_template_from_raw` returns the supplied default only for an absent field; a present JSON array of strings, including an empty array, is returned as-is, while every other present shape returns `StatusTemplateError::ExpectedStringArray` without including the raw value in diagnostics. This pure helper lets a CLI config owner use ordinary typed deserialization and lets another component interpret an effective raw field without depending on the CLI extension or its validator.
+
+Per-turn footer projection (`PROTO-API-09`):
+
+```rust
+pub const DEFAULT_TURN_FOOTER_TEMPLATE: &[&str] = &[
+    "in {turn_input_tokens}",
+    "out {turn_output_tokens}",
+    "cached {turn_cache_read_input_tokens}",
+    "{turn_duration_seconds} s",
+    "{turn_output_tokens_per_second} tps",
+];
+
+/// True exactly for built-in per-turn metric placeholders.
+pub fn turn_status_value_needs_metrics(key: &str) -> bool;
+
+/// Projects one known key from one exact execution record; unknown/unreported values are absent.
+pub fn project_turn_status_value(view: &TurnMetricsView, key: &str) -> Option<String>;
+```
+
+The recognized per-turn keys are exactly `turn_input_tokens`, `turn_output_tokens`, `turn_cache_read_input_tokens`, `turn_cache_write_input_tokens`, `turn_total_tokens`, `turn_completed_at_ms`, `turn_duration_ms`, `turn_duration_seconds`, and `turn_output_tokens_per_second`. `turn_status_value_needs_metrics` is true only for those keys. `project_turn_status_value` computes only the requested key and returns `None` for unknown keys or unavailable values. Every present value is a base-10 numeric string with no embedded description or unit; the only nonnumeric prefix is `≥` for a truthful lower bound. Input, output, and cache token dimensions are unknown without reported responses, exact only with a positive nonsaturated completed-response count, complete response coverage, and no overflow, and otherwise use `≥<known_sum>` for partial coverage, overflow, or saturation; measured zero is `0`. Cache-read and cache-write values remain distinct and are not double-counted. `turn_total_tokens` is available only when the existing exact `TurnMetricsView.total_tokens` is `Some`; `turn_cache_write_input_tokens`, `turn_total_tokens`, and `turn_completed_at_ms` are available recognized keys but are intentionally absent from the shared default.
+
+`turn_completed_at_ms` preserves the raw base-10 Unix-millisecond value; it never fabricates a start time. `turn_duration_ms` preserves the raw elapsed milliseconds as a base-10 string and prefixes `≥` when saturated at `u64::MAX`. `turn_duration_seconds` uses that same recorded duration, converted exactly with integer division and remainder: whole seconds plus up to three zero-padded fractional digits, with trailing fractional zeros and a now-empty decimal point removed. It performs no floating-point arithmetic or rounding; zero is `0`, and a saturated `u64::MAX` duration uses the same `≥` lower-bound prefix. `turn_output_tokens_per_second` is present only for an exact output-token count and `0 < duration_ms < u64::MAX`; it is the whole-execution average rounded to the nearest tenth (ties upward), rendered as a numeric string such as `12.3` without a unit or fabricated speed. Runtime duration starts after lease admission and includes execution waits and tool work, ending at record creation before journal I/O and completion hooks; lease wait and journal I/O are excluded. Presentation labels and units belong in the template, so the shared TUI and daemon projector values are identical. The shared `scan_status_template` grammar, empty-item filtering, inert substitution rules, existing session-summary keys, and formatted top/bottom status behavior remain unchanged. The explicit five-item `DEFAULT_TURN_FOOTER_TEMPLATE` is the single absent-field default; an explicit empty array disables the footer.
 
 ### Invariants
 
@@ -1707,6 +1814,7 @@ Shared template defaults and raw-field parsing (`PROTO-API-09`): `DEFAULT_TOP_ST
 - **`PROTO-EXC-05`**: MUST NOT encode official extension identities, built-in tool names, built-in enable flags, or `rcode-tool-runtime` configuration semantics in `ToolRegistry` or any `PROTO-API-04` type.
 
 - **`PROTO-EXC-06`**: MUST NOT hardcode or pre-register extension-owned business commands (such as `/new`, `/sessions`, `/close`, `/model`, `/reload`, `/config`, `/switch`, or `/exit`) in `CommandRegistry` or `rcode-protocol`; only `/help` (which depends solely on `CommandRegistry::specs()`) may be pre-registered.
+- **`PROTO-EXC-07`**: MUST NOT expose arbitrary child-agent histories or copy child bodies/metrics into root conversation messages; `SessionReplay` contains only ordinary root history and validated registered child final-reply content.
 ## Dependencies & Configuration
 
 - **Crate Dependencies**:
@@ -1747,6 +1855,7 @@ Shared template defaults and raw-field parsing (`PROTO-API-09`): `DEFAULT_TOP_ST
 - **`PROTO-ACC-16`**: Deterministic protocol tests verify the closed version-1 prompt-cache binding, candidate, strategy, and record shapes; reject unknown versions/fields, malformed digests, and invalid strategy combinations; and round-trip normalized optional usage without raw prompts, endpoint/scope labels, credentials, native payloads, or remote IDs. Stream-candidate tests verify `From` yields an approved wrapper, `deferred` starts unapproved, `approve` enables `into_approved`, pending candidates return `None`, and wrapper/token types have no serde representation. Legacy `SessionLease` defaults return an empty load and unsupported `false` store. Legacy `LlmProvider` implementations called through `complete_with_cache` / `stream_with_cache` delegate exactly once to the original method and return no candidate; cache candidates remain outside `LlmResponse` and `LlmStreamEvent`.
 
 - **`PROTO-ACC-17`**: Protocol tests verify `TurnMetricsView` flattens `TurnMetricsRecord` fields, optional totals and optional event measurements round-trip, and legacy root/child event JSON without `turn_metrics` still decodes. Derivation returns a total only for non-saturated positive completed-response counts, fully reported non-overflowed input and output, and a successful checked sum; fully reported measured zero returns `Some(0)`. Missing, partial, overflowed, zero-completion, saturated-completion, and sum-overflow cases return `None`, while cache input subsets are not double-counted. Page tests verify exact cursor, append order, child records, bounds, next-cursor semantics, unsupported `None` versus supported empty `Some`, and unknown-cursor failure. Legacy lease/controller defaults return unsupported `None`.
+- **`PROTO-ACC-18`**: Protocol tests verify strict `TurnDisplayAnchor` object serialization and role/kind/provenance rules; exact record batches enforce the 2,000-ID cap, deduplicate, preserve journal append order, distinguish unsupported from supported empty, and return only requested IDs; replay defaults unsupported and preserves root history while rejecting copied, foreign, unregistered, duplicate, and ambiguous child matches, selecting the latest bounded replies by anchored root-input order and unique ordinal without consulting metric-row presence. Per-turn projection tests cover all nine exact keys, unknown and unreported values, measured zero, partial/overflow/saturated lower bounds, exact combined totals, numeric-only values with no labels/units, raw completion milliseconds, saturated/zero duration, exact non-rounded duration seconds (`0 ms` → `0`, `1 ms` → `0.001`, `1,200 ms` → `1.2`, `1,000 ms` → `1`, and `u64::MAX` → its exact `≥` lower bound), and nearest-tenth output-rate eligibility. The default is exactly `["in {turn_input_tokens}", "out {turn_output_tokens}", "cached {turn_cache_read_input_tokens}", "{turn_duration_seconds} s", "{turn_output_tokens_per_second} tps"]`; strict raw-array behavior is exact.
 ## Decisions
 
 | ID | Choice | Rejected Alternatives | Rationale |

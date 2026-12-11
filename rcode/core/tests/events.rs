@@ -262,3 +262,94 @@ async fn reliable_subscribers_each_receive_every_event() {
         assert_eq!(*second.recv().await.unwrap().payload, value);
     }
 }
+
+#[tokio::test]
+async fn reliable_snapshot_drain_does_not_consume_events() {
+    let bus = bus();
+    let scope = scope();
+    let mut receiver = bus.subscribe(&RELIABLE, ScopeFilter::All).unwrap();
+    let event_id = bus
+        .publish(&RELIABLE, &scope, "test", None, 42)
+        .await
+        .unwrap();
+
+    assert!(receiver.drain_observer_snapshot().is_none());
+    let event = receiver.recv().await.unwrap();
+    assert_eq!(event.id, event_id);
+    assert_eq!(*event.payload, 42);
+    assert_eq!(receiver.lagged_count(), 0);
+}
+
+#[tokio::test]
+async fn observer_snapshot_filters_pending_positions_and_bounds_reads() {
+    let bus = bus();
+    let parent = scope();
+    let selected = parent.fork();
+    let excluded = parent.fork();
+    let mut receiver = bus
+        .subscribe_observer(&RELIABLE, ScopeFilter::Exact(selected.id()))
+        .unwrap();
+
+    assert!(receiver.drain_observer_snapshot().unwrap().is_empty());
+    bus.publish(&RELIABLE, &excluded, "test", None, 0)
+        .await
+        .unwrap();
+    let first = bus
+        .publish(&RELIABLE, &selected, "test", None, 1)
+        .await
+        .unwrap();
+    bus.publish(&RELIABLE, &excluded, "test", None, 0)
+        .await
+        .unwrap();
+    let second = bus
+        .publish(&RELIABLE, &selected, "test", None, 2)
+        .await
+        .unwrap();
+
+    let snapshot = receiver.drain_observer_snapshot().unwrap();
+    assert_eq!(
+        snapshot.iter().map(|event| event.id).collect::<Vec<_>>(),
+        vec![first, second]
+    );
+    assert_eq!(
+        snapshot
+            .iter()
+            .map(|event| *event.payload)
+            .collect::<Vec<_>>(),
+        vec![1, 2]
+    );
+    assert_eq!(receiver.lagged_count(), 0);
+    assert!(receiver.drain_observer_snapshot().unwrap().is_empty());
+
+    let after_snapshot = bus
+        .publish(&RELIABLE, &selected, "test", None, 3)
+        .await
+        .unwrap();
+    let later = receiver.drain_observer_snapshot().unwrap();
+    assert_eq!(
+        later.iter().map(|event| event.id).collect::<Vec<_>>(),
+        vec![after_snapshot]
+    );
+}
+
+#[tokio::test]
+async fn observer_snapshot_accounts_for_every_skipped_position() {
+    const TOTAL: u64 = 512;
+    let bus = bus();
+    let scope = scope();
+    let mut receiver = bus.subscribe(&BROADCAST, ScopeFilter::All).unwrap();
+    for value in 0..TOTAL {
+        bus.publish(&BROADCAST, &scope, "test", None, value)
+            .await
+            .unwrap();
+    }
+
+    let snapshot = receiver.drain_observer_snapshot().unwrap();
+    let skipped = receiver.lagged_count();
+    assert!(skipped > 0);
+    assert_eq!(snapshot.len() as u64 + skipped, TOTAL);
+    for (offset, event) in snapshot.iter().enumerate() {
+        assert_eq!(*event.payload, skipped + offset as u64);
+    }
+    assert!(receiver.drain_observer_snapshot().unwrap().is_empty());
+}

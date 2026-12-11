@@ -13,15 +13,15 @@ use rcode_core::{
     BoxFuture, CoreError, CoreResult, HookOutcome, Scope, ScopeFilter, StateKey,
 };
 use rcode_protocol::{
-    hooks, keys, topics, AgentId, AgentMailboxMessage, ContextMode, DialogMessage,
+    hooks, keys, topics, AgentId, AgentMailboxMessage, ContextMode, DialogMessage, FinishReason,
     LlmErrorHookPayload, LlmEventStream, LlmProvider, LlmRequest, LlmRequestHookPayload,
     LlmResponse, LlmResponseHookPayload, LlmStreamEvent, NativeContinuationCapability,
     NativeContinuationDialect, PromptCacheBinding, PromptCacheCandidate, PromptCacheStrategy,
     PromptCacheStreamCandidate, ProviderContinuation, Role, SessionId, SessionStore,
     SubagentSpawner, ThinkingDisplay, TokenMeasurements, ToolCallRequest, ToolCallResult,
-    ToolExecutor, TurnCompleteHookPayload, TurnCompletionStatus, TurnId, TurnInputHookPayload,
-    TurnMetricsRecord, TurnMetricsTotals, TurnMetricsView, WorkspacePolicy,
-    PROVIDER_CONTINUATION_KEY, THINKING_DISPLAY_KEY,
+    ToolExecutor, TurnCompleteHookPayload, TurnCompletionStatus, TurnDisplayAnchorKind, TurnId,
+    TurnInputHookPayload, TurnMetricsRecord, TurnMetricsTotals, TurnMetricsView, WorkspacePolicy,
+    PROVIDER_CONTINUATION_KEY, THINKING_DISPLAY_KEY, TURN_DISPLAY_ANCHOR_KEY,
 };
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
@@ -51,6 +51,26 @@ fn record_llm_request<'a>(
     Box::pin(async move {
         if let Some(requests) = scope.get_inherited(&HOOK_REQUESTS)? {
             requests.lock().unwrap().push(payload.request.clone());
+        }
+        Ok(HookOutcome::Continue)
+    })
+}
+
+fn mutate_turn_anchor_test_response<'a>(
+    _scope: &'a Scope,
+    payload: &'a mut LlmResponseHookPayload,
+) -> BoxFuture<'a, CoreResult<HookOutcome>> {
+    Box::pin(async move {
+        match payload.turn_id.0.as_str() {
+            "provider-error" | "provider-max-tokens" => {
+                payload.response.finish_reason = FinishReason::Stop
+            }
+            "hook-tool-id" => {
+                payload.response.message.tool_call_id = Some("forged".to_string())
+            }
+            "hook-wrong-role" => payload.response.message.role = Role::User,
+            "eligible-final" => payload.response.finish_reason = FinishReason::Error,
+            _ => {}
         }
         Ok(HookOutcome::Continue)
     })
@@ -105,6 +125,16 @@ fn display_of(message: &DialogMessage) -> Option<ThinkingDisplay> {
         .extra
         .get(THINKING_DISPLAY_KEY)
         .and_then(|value| serde_json::from_value(value.clone()).ok())
+}
+fn turn_display_anchor(message: &DialogMessage) -> rcode_protocol::TurnDisplayAnchor {
+    serde_json::from_value(
+        message
+            .extra
+            .get(TURN_DISPLAY_ANCHOR_KEY)
+            .expect("runtime display anchor persisted")
+            .clone(),
+    )
+    .expect("valid runtime display anchor")
 }
 
 fn expected_display(turn: &str, text: &str) -> ThinkingDisplay {
@@ -464,6 +494,10 @@ fn record_and_forge_request<'a>(
             THINKING_DISPLAY_KEY.to_string(),
             serde_json::json!({ "forged": true }),
         );
+        payload.request.extra.insert(
+            TURN_DISPLAY_ANCHOR_KEY.to_string(),
+            serde_json::json!({ "forged": true }),
+        );
         for message in &mut payload.request.messages {
             message.extra.insert(
                 PROVIDER_CONTINUATION_KEY.to_string(),
@@ -471,6 +505,10 @@ fn record_and_forge_request<'a>(
             );
             message.extra.insert(
                 THINKING_DISPLAY_KEY.to_string(),
+                serde_json::json!({ "forged": true }),
+            );
+            message.extra.insert(
+                TURN_DISPLAY_ANCHOR_KEY.to_string(),
                 serde_json::json!({ "forged": true }),
             );
         }
@@ -494,12 +532,20 @@ fn record_and_forge_response<'a>(
             THINKING_DISPLAY_KEY.to_string(),
             serde_json::json!({ "forged": true }),
         );
+        payload.response.message.extra.insert(
+            TURN_DISPLAY_ANCHOR_KEY.to_string(),
+            serde_json::json!({ "forged": true }),
+        );
         payload.response.extra.insert(
             PROVIDER_CONTINUATION_KEY.to_string(),
             serde_json::json!({ "forged": true }),
         );
         payload.response.extra.insert(
             THINKING_DISPLAY_KEY.to_string(),
+            serde_json::json!({ "forged": true }),
+        );
+        payload.response.extra.insert(
+            TURN_DISPLAY_ANCHOR_KEY.to_string(),
             serde_json::json!({ "forged": true }),
         );
         payload.response.extra.insert(
@@ -2019,6 +2065,123 @@ async fn stored_display_metadata_is_filtered_from_request_copies_without_mutatin
 }
 
 #[tokio::test]
+async fn final_reply_anchors_require_trusted_completion_and_valid_assistant_shape() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "anchor-test".to_string(),
+            default_model: "m".to_string(),
+            stream_responses: false,
+            ..AgentRuntimeConfig::default()
+        };
+        let responder: Respond = Arc::new(
+            |_scope: Scope, _request: LlmRequest, index: usize| {
+                Box::pin(async move {
+                    let response = match index {
+                        0 => {
+                            let mut response = common::text_response("filtered response");
+                            response.finish_reason = FinishReason::Error;
+                            response
+                        }
+                        1 => {
+                            let mut response = common::text_response("incomplete response");
+                            response.finish_reason = FinishReason::MaxTokens;
+                            response
+                        }
+                        2 => common::text_response("hook tool id"),
+                        3 => common::text_response("hook non-assistant"),
+                        _ => common::text_response("eligible final"),
+                    };
+                    Ok(response)
+                })
+            },
+        );
+        let provider = FakeProvider::new("anchor-test", responder);
+        let store = MemoryStore::new();
+        let store_for_setup = Arc::clone(&store);
+        let harness = Harness::start(&config, |root, providers, _tools| {
+            providers.register(as_provider(Arc::clone(&provider))).unwrap();
+            root.register_service::<dyn SessionStore>(as_store(store_for_setup))
+                .unwrap();
+        })
+        .await;
+        harness
+            .root
+            .hooks()
+            .register(
+                &hooks::LLM_AFTER_RESPONSE,
+                0,
+                mutate_turn_anchor_test_response,
+            )
+            .unwrap();
+
+        let meta = harness.create_session().await;
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        for (turn_id, input, expected) in [
+            ("provider-error", "error input", "filtered response"),
+            ("provider-max-tokens", "incomplete input", "incomplete response"),
+            ("hook-tool-id", "shape input", "hook tool id"),
+            ("hook-wrong-role", "role input", "hook non-assistant"),
+            ("eligible-final", "normal input", "eligible final"),
+        ] {
+            harness.submit(&meta.session_id, turn_id, input).await;
+            let done =
+                Harness::next_completion(&mut completed, &TurnId::new(turn_id)).await;
+            assert_eq!(done.status, TurnCompletionStatus::Completed);
+            assert_eq!(done.final_content.as_deref(), Some(expected));
+        }
+
+        let agent_id = AgentId::new(format!("{}.agent-0", meta.session_id.0));
+        let messages = store.messages(&meta.session_id, &agent_id);
+        let retained_error = messages
+            .iter()
+            .find(|message| message.role == Role::Assistant && message.content == "filtered response")
+            .expect("error response remains in ordinary history");
+        assert!(!retained_error.extra.contains_key(TURN_DISPLAY_ANCHOR_KEY));
+
+        let retained_incomplete = messages
+            .iter()
+            .find(|message| {
+                message.role == Role::Assistant && message.content == "incomplete response"
+            })
+            .expect("incomplete response remains in ordinary history");
+        assert!(!retained_incomplete
+            .extra
+            .contains_key(TURN_DISPLAY_ANCHOR_KEY));
+
+        let hook_forged_shape = messages
+            .iter()
+            .find(|message| message.role == Role::Assistant && message.content == "hook tool id")
+            .expect("hook-shaped response remains in ordinary history");
+        assert_eq!(hook_forged_shape.tool_call_id.as_deref(), Some("forged"));
+        assert!(!hook_forged_shape
+            .extra
+            .contains_key(TURN_DISPLAY_ANCHOR_KEY));
+
+        let hook_forged_role = messages
+            .iter()
+            .find(|message| {
+                message.content == "hook non-assistant" && message.role == Role::User
+            })
+            .expect("hook role mutation remains in ordinary history");
+        assert!(!hook_forged_role
+            .extra
+            .contains_key(TURN_DISPLAY_ANCHOR_KEY));
+
+        let eligible = messages
+            .iter()
+            .find(|message| message.role == Role::Assistant && message.content == "eligible final")
+            .expect("eligible final remains in ordinary history");
+        assert_eq!(
+            turn_display_anchor(eligible).kind,
+            TurnDisplayAnchorKind::FinalReply
+        );
+        assert_eq!(provider.call_count(), 5);
+        harness.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn native_continuation_is_masked_from_hooks_and_only_runtime_state_is_committed() {
     within(async {
         let config = AgentRuntimeConfig {
@@ -2041,8 +2204,16 @@ async fn native_continuation_is_masked_from_hooks_and_only_runtime_state_is_comm
                 Box::pin(async move {
                     let mut response = common::text_response("native-response");
                     response.message.extra.insert(
+                        TURN_DISPLAY_ANCHOR_KEY.to_string(),
+                        serde_json::json!({ "forged": true }),
+                    );
+                    response.message.extra.insert(
                         "provider_trace".to_string(),
                         serde_json::json!("provider-value"),
+                    );
+                    response.extra.insert(
+                        TURN_DISPLAY_ANCHOR_KEY.to_string(),
+                        serde_json::json!({ "forged": true }),
                     );
                     response.extra.insert(
                         "provider_response_meta".to_string(),
@@ -2139,13 +2310,16 @@ async fn native_continuation_is_masked_from_hooks_and_only_runtime_state_is_comm
             assert!(request.messages.iter().all(|message| {
                 !message.extra.contains_key(PROVIDER_CONTINUATION_KEY)
                     && !message.extra.contains_key(THINKING_DISPLAY_KEY)
+                    && !message.extra.contains_key(TURN_DISPLAY_ANCHOR_KEY)
             }));
             assert!(!request.extra.contains_key(PROVIDER_CONTINUATION_KEY));
             assert!(!request.extra.contains_key(THINKING_DISPLAY_KEY));
+            assert!(!request.extra.contains_key(TURN_DISPLAY_ANCHOR_KEY));
         }
         let provider_request = provider.request(1);
         assert!(!provider_request.extra.contains_key(PROVIDER_CONTINUATION_KEY));
         assert!(!provider_request.extra.contains_key(THINKING_DISPLAY_KEY));
+        assert!(!provider_request.extra.contains_key(TURN_DISPLAY_ANCHOR_KEY));
         let prior_assistant = provider_request
             .messages
             .iter()
@@ -2157,6 +2331,7 @@ async fn native_continuation_is_masked_from_hooks_and_only_runtime_state_is_comm
             "the runtime must discard hook forgery and reattach authoritative state"
         );
         assert!(prior_assistant.extra.get(THINKING_DISPLAY_KEY).is_none());
+        assert!(prior_assistant.extra.get(TURN_DISPLAY_ANCHOR_KEY).is_none());
         assert_eq!(
             prior_assistant.extra.get("provider_trace"),
             Some(&serde_json::json!("provider-value"))
@@ -2172,7 +2347,8 @@ async fn native_continuation_is_masked_from_hooks_and_only_runtime_state_is_comm
         assert!(provider_request
             .messages
             .iter()
-            .all(|message| !message.extra.contains_key(THINKING_DISPLAY_KEY)));
+            .all(|message| !message.extra.contains_key(THINKING_DISPLAY_KEY)
+                && !message.extra.contains_key(TURN_DISPLAY_ANCHOR_KEY)));
 
         let hooked_responses = hook_responses.lock().unwrap().clone();
         assert_eq!(hooked_responses.len(), 2);
@@ -2182,8 +2358,13 @@ async fn native_continuation_is_masked_from_hooks_and_only_runtime_state_is_comm
                 .extra
                 .contains_key(PROVIDER_CONTINUATION_KEY));
             assert!(!response.message.extra.contains_key(THINKING_DISPLAY_KEY));
+            assert!(!response
+                .message
+                .extra
+                .contains_key(TURN_DISPLAY_ANCHOR_KEY));
             assert!(!response.extra.contains_key(PROVIDER_CONTINUATION_KEY));
             assert!(!response.extra.contains_key(THINKING_DISPLAY_KEY));
+            assert!(!response.extra.contains_key(TURN_DISPLAY_ANCHOR_KEY));
         }
         assert_eq!(
             hooked_responses[0].extra.get("provider_response_meta"),
@@ -2199,6 +2380,34 @@ async fn native_continuation_is_masked_from_hooks_and_only_runtime_state_is_comm
             .collect();
         assert_eq!(stored_continuations.len(), 2);
         assert_eq!(stored_continuations[0], first_continuation);
+        let root_record = store
+            .turn_metrics(&meta.session_id)
+            .into_iter()
+            .find(|record| record.turn_id == TurnId::new("native-first"))
+            .expect("root execution record");
+        let first_input = stored
+            .iter()
+            .find(|message| message.role == Role::User && message.content == "first")
+            .expect("first root input");
+        let input_anchor = turn_display_anchor(first_input);
+        assert_eq!(input_anchor.kind, TurnDisplayAnchorKind::ExecutionInput);
+        assert_eq!(input_anchor.agent_id, agent_id);
+        assert_eq!(input_anchor.turn_id, TurnId::new("native-first"));
+        assert_eq!(input_anchor.record_id, root_record.record_id);
+        assert_eq!(input_anchor.root_record_id, root_record.record_id);
+        assert_eq!(input_anchor.parent_record_id, None);
+        assert_eq!(input_anchor.parent_agent_id, None);
+        assert_eq!(input_anchor.root_reply_ordinal, None);
+        let first_reply = stored
+            .iter()
+            .find(|message| message.role == Role::Assistant && message.content == "native-response")
+            .expect("first accepted root reply");
+        let reply_anchor = turn_display_anchor(first_reply);
+        assert_eq!(reply_anchor.kind, TurnDisplayAnchorKind::FinalReply);
+        assert_eq!(reply_anchor.record_id, root_record.record_id);
+        assert_eq!(reply_anchor.root_record_id, root_record.record_id);
+        assert_eq!(reply_anchor.root_reply_ordinal, None);
+        assert_eq!(first_event.payload.message, *first_reply);
         harness.stop().await;
     })
     .await;
@@ -2522,6 +2731,27 @@ async fn native_tool_loop_pins_provider_arc_across_registry_upsert() {
             tool_result.extra.get(rcode_protocol::TOOL_RESULT_IS_ERROR_KEY),
             Some(&serde_json::json!(false))
         );
+        let root_input = history
+            .iter()
+            .find(|message| message.role == Role::User && message.content == "run tool")
+            .expect("root input");
+        let root_input_anchor = turn_display_anchor(root_input);
+        assert_eq!(root_input_anchor.kind, TurnDisplayAnchorKind::ExecutionInput);
+        assert!(committed.extra.get(TURN_DISPLAY_ANCHOR_KEY).is_none());
+        let final_reply = history
+            .iter()
+            .find(|message| message.role == Role::Assistant && message.content == "done")
+            .expect("accepted final reply");
+        let final_anchor = turn_display_anchor(final_reply);
+        let root_record = store
+            .turn_metrics(&meta.session_id)
+            .into_iter()
+            .find(|record| record.turn_id == TurnId::new("native-loop"))
+            .expect("root execution record");
+        assert_eq!(final_anchor.kind, TurnDisplayAnchorKind::FinalReply);
+        assert_eq!(final_anchor.record_id, root_record.record_id);
+        assert_eq!(final_anchor.root_record_id, root_record.record_id);
+        assert_eq!(final_anchor.root_reply_ordinal, None);
         harness.stop().await;
     })
     .await;
@@ -4004,6 +4234,25 @@ async fn prompt_cache_rejects_partial_stream_and_invalid_candidates() {
         let partial =
             Harness::next_completion(&mut completed, &TurnId::new("cache-partial")).await;
         assert_eq!(partial.status, TurnCompletionStatus::Failed);
+        let failed_agent = AgentId::new(format!("{}.agent-0", session.session_id.0));
+        let failed_history = store.messages(&session.session_id, &failed_agent);
+        let failed_input = failed_history
+            .iter()
+            .find(|message| message.role == Role::User && message.content == "partial")
+            .expect("root input remains committed after an incomplete stream");
+        let failed_input_anchor = turn_display_anchor(failed_input);
+        assert_eq!(failed_input_anchor.kind, TurnDisplayAnchorKind::ExecutionInput);
+        assert!(!failed_history
+            .iter()
+            .any(|message| message.role == Role::Assistant && !message.content.is_empty()));
+        assert_eq!(
+            failed_history
+                .iter()
+                .filter(|message| message.extra.contains_key(TURN_DISPLAY_ANCHOR_KEY))
+                .count(),
+            1,
+            "an incomplete stream must not commit a final-reply anchor"
+        );
 
         harness
             .submit(&session.session_id, "cache-malformed", "malformed")

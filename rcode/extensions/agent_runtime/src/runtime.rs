@@ -8,6 +8,8 @@
 //! Session model metadata is validated before persistence and updated atomically for live sessions.
 //! CTR-INV-01
 
+use crate::MAX_TURN_METRICS_RECORD_IDS;
+use crate::MAX_SESSION_REPLAY_CHILD_REPLIES;
 use crate::config::{read_config, AgentRuntimeConfig};
 use crate::memory::InMemorySessionStore;
 use crate::util::{lock_or_recover, now_ms};
@@ -17,13 +19,13 @@ use rcode_core::{CoreError, CoreResult, EventEnvelope, EventReceiver, EventTopic
 use rcode_protocol::{keys, session_metadata_keys};
 use rcode_protocol::topics;
 use rcode_protocol::{
-    AgentContextState, AgentId, AgentMailbox, AgentMailboxMessage, ArtifactStore, ContextMode,
-    DialogMessage, LiveSessionStatus, ModelSpec, SessionClosedEvent, SessionController,
-    SessionCreatedEvent,
-    SessionId, SessionMeta, SessionMetadataUpdatedEvent, SessionModelConfig, SessionStore,
-    StatusBarItemProvider, StatusBarRegistry, StatusBarUpdatedEvent, SubagentSpawner, TokenUsage,
-    TurnCompletedEvent, TurnCompletionStatus, TurnId, TurnMetricsPage, TurnMetricsSummary,
-    TurnSubmittedEvent,
+    AgentContextState, AgentId, AgentMailbox, AgentMailboxMessage, ArtifactStore, ChildConversation,
+    ContextMode, DialogMessage, LiveSessionStatus, ModelSpec, SessionClosedEvent,
+    SessionController, SessionCreatedEvent, SessionId, SessionLease, SessionMeta, SessionMetadataUpdatedEvent,
+    SessionModelConfig, SessionReplay, SessionReplayChildReply, SessionStore, StatusBarItemProvider,
+    StatusBarRegistry, StatusBarUpdatedEvent, SubagentSpawner, TokenUsage, TurnCompletedEvent,
+    TurnCompletionStatus, TurnDisplayAnchor, TurnDisplayAnchorKind, TurnId, TurnMetricsPage,
+    TurnMetricsSummary, TurnMetricsView, TurnSubmittedEvent,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::{poll_fn, Future};
@@ -1586,6 +1588,470 @@ impl RuntimeCore {
     }
 }
 
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct ReplayExecutionKey {
+    agent_id: AgentId,
+    record_id: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ReplayExecutionIdentity {
+    session_id: SessionId,
+    agent_id: AgentId,
+    turn_id: TurnId,
+    record_id: String,
+    root_record_id: String,
+    parent_record_id: Option<String>,
+    parent_agent_id: Option<AgentId>,
+}
+
+struct ReplayRootInput {
+    order: usize,
+    anchor: TurnDisplayAnchor,
+}
+
+struct ReplayCandidate {
+    root_order: usize,
+    ordinal: u64,
+    anchor: TurnDisplayAnchor,
+    content: String,
+}
+
+fn message_turn_display_anchor(message: &DialogMessage) -> Option<TurnDisplayAnchor> {
+    message.turn_display_anchor()
+}
+
+fn replay_execution_identity(anchor: &TurnDisplayAnchor) -> ReplayExecutionIdentity {
+    ReplayExecutionIdentity {
+        session_id: anchor.session_id.clone(),
+        agent_id: anchor.agent_id.clone(),
+        turn_id: anchor.turn_id.clone(),
+        record_id: anchor.record_id.clone(),
+        root_record_id: anchor.root_record_id.clone(),
+        parent_record_id: anchor.parent_record_id.clone(),
+        parent_agent_id: anchor.parent_agent_id.clone(),
+    }
+}
+
+fn note_record_owner(
+    anchor: &TurnDisplayAnchor,
+    owners: &mut HashMap<String, ReplayExecutionIdentity>,
+    ambiguous_record_ids: &mut HashSet<String>,
+) {
+    let record_id = anchor.record_id.clone();
+    if ambiguous_record_ids.contains(&record_id) {
+        return;
+    }
+    let identity = replay_execution_identity(anchor);
+    match owners.get(&record_id) {
+        Some(existing) if existing != &identity => {
+            owners.remove(&record_id);
+            ambiguous_record_ids.insert(record_id);
+        }
+        Some(_) => {}
+        None => {
+            owners.insert(record_id, identity);
+        }
+    }
+}
+
+fn is_root_anchor(
+    anchor: &TurnDisplayAnchor,
+    session_id: &SessionId,
+    root_agent_id: &AgentId,
+) -> bool {
+    &anchor.session_id == session_id
+        && &anchor.agent_id == root_agent_id
+        && !anchor.record_id.is_empty()
+        && anchor.record_id == anchor.root_record_id
+        && anchor.parent_record_id.is_none()
+        && anchor.parent_agent_id.is_none()
+        && anchor.root_reply_ordinal.is_none()
+}
+
+fn is_child_anchor_for_owner(
+    anchor: &TurnDisplayAnchor,
+    session_id: &SessionId,
+    child_agent_id: &AgentId,
+) -> bool {
+    &anchor.session_id == session_id
+        && &anchor.agent_id == child_agent_id
+        && !anchor.record_id.is_empty()
+        && !anchor.root_record_id.is_empty()
+        && anchor.record_id != anchor.root_record_id
+        && anchor.parent_record_id.as_deref().is_some_and(|id| !id.is_empty())
+        && anchor
+            .parent_agent_id
+            .as_ref()
+            .is_some_and(|parent| parent != child_agent_id)
+}
+
+fn is_child_execution_input(
+    anchor: &TurnDisplayAnchor,
+    registration: &ChildConversation,
+    session_id: &SessionId,
+) -> bool {
+    is_child_anchor_for_owner(anchor, session_id, &registration.child_agent_id)
+        && anchor.kind == TurnDisplayAnchorKind::ExecutionInput
+        && anchor.parent_agent_id.as_ref() == Some(&registration.parent_agent_id)
+        && anchor.root_reply_ordinal.is_none()
+}
+
+fn is_child_final_reply(
+    anchor: &TurnDisplayAnchor,
+    registration: &ChildConversation,
+    session_id: &SessionId,
+) -> bool {
+    is_child_anchor_for_owner(anchor, session_id, &registration.child_agent_id)
+        && anchor.kind == TurnDisplayAnchorKind::FinalReply
+        && anchor.parent_agent_id.as_ref() == Some(&registration.parent_agent_id)
+        && anchor.root_reply_ordinal.is_some_and(|ordinal| ordinal > 0)
+}
+
+fn same_execution_identity(left: &TurnDisplayAnchor, right: &TurnDisplayAnchor) -> bool {
+    left.session_id == right.session_id
+        && left.agent_id == right.agent_id
+        && left.turn_id == right.turn_id
+        && left.record_id == right.record_id
+        && left.root_record_id == right.root_record_id
+        && left.parent_record_id == right.parent_record_id
+        && left.parent_agent_id == right.parent_agent_id
+}
+
+fn registration_reaches_root(
+    start: &AgentId,
+    root_agent_id: &AgentId,
+    registrations: &HashMap<AgentId, ChildConversation>,
+    ambiguous_registrations: &HashSet<AgentId>,
+    cache: &mut HashMap<AgentId, bool>,
+) -> bool {
+    let mut path = Vec::new();
+    let mut visited = HashSet::new();
+    let mut current = start.clone();
+    let reaches_root = loop {
+        if &current == root_agent_id {
+            break true;
+        }
+        if let Some(reaches_root) = cache.get(&current) {
+            break *reaches_root;
+        }
+        if ambiguous_registrations.contains(&current) || !visited.insert(current.clone()) {
+            break false;
+        }
+        let Some(registration) = registrations.get(&current) else {
+            break false;
+        };
+        path.push(current);
+        current = registration.parent_agent_id.clone();
+    };
+    for agent_id in path {
+        cache.insert(agent_id, reaches_root);
+    }
+    reaches_root
+}
+
+fn authenticated_child_execution(
+    start: &ReplayExecutionKey,
+    root_agent_id: &AgentId,
+    root_inputs: &HashMap<String, ReplayRootInput>,
+    child_inputs: &HashMap<ReplayExecutionKey, TurnDisplayAnchor>,
+    registrations: &HashMap<AgentId, ChildConversation>,
+    registration_cache: &HashMap<AgentId, bool>,
+    record_owners: &HashMap<String, ReplayExecutionIdentity>,
+    ambiguous_record_ids: &HashSet<String>,
+    cache: &mut HashMap<ReplayExecutionKey, bool>,
+) -> bool {
+    if let Some(is_authenticated) = cache.get(start) {
+        return *is_authenticated;
+    }
+    let mut path = Vec::new();
+    let mut visited = HashSet::new();
+    let mut current = start.clone();
+    let is_authenticated = loop {
+        if let Some(is_authenticated) = cache.get(&current) {
+            break *is_authenticated;
+        }
+        if !visited.insert(current.clone()) {
+            break false;
+        }
+        path.push(current.clone());
+        if ambiguous_record_ids.contains(&current.record_id) {
+            break false;
+        }
+        let Some(anchor) = child_inputs.get(&current) else {
+            break false;
+        };
+        if record_owners.get(&anchor.record_id) != Some(&replay_execution_identity(anchor)) {
+            break false;
+        }
+        let Some(registration) = registrations.get(&current.agent_id) else {
+            break false;
+        };
+        if registration_cache.get(&current.agent_id) != Some(&true)
+            || anchor.parent_agent_id.as_ref() != Some(&registration.parent_agent_id)
+            || root_inputs.get(&anchor.root_record_id).is_none()
+            || ambiguous_record_ids.contains(&anchor.root_record_id)
+        {
+            break false;
+        }
+        let (Some(parent_agent_id), Some(parent_record_id)) = (
+            anchor.parent_agent_id.as_ref(),
+            anchor.parent_record_id.as_deref(),
+        ) else {
+            break false;
+        };
+        if parent_agent_id == root_agent_id {
+            let Some(root_input) = root_inputs.get(&anchor.root_record_id) else {
+                break false;
+            };
+            break parent_record_id == anchor.root_record_id
+                && record_owners.get(parent_record_id)
+                    == Some(&replay_execution_identity(&root_input.anchor));
+        }
+        let parent_key = ReplayExecutionKey {
+            agent_id: parent_agent_id.clone(),
+            record_id: parent_record_id.to_string(),
+        };
+        let Some(parent_anchor) = child_inputs.get(&parent_key) else {
+            break false;
+        };
+        if parent_anchor.root_record_id != anchor.root_record_id {
+            break false;
+        }
+        current = parent_key;
+    };
+    for key in path {
+        cache.insert(key, is_authenticated);
+    }
+    is_authenticated
+}
+
+async fn build_session_replay(
+    lease: &dyn SessionLease,
+    session_id: &SessionId,
+    max_child_replies: usize,
+) -> CoreResult<SessionReplay> {
+    let root_agent_id = root_agent_id(session_id);
+    let root_messages = lease.load_messages(&root_agent_id).await?;
+    if max_child_replies == 0 {
+        return Ok(SessionReplay {
+            root_messages,
+            child_replies: Vec::new(),
+        });
+    }
+
+    let mut root_inputs = HashMap::new();
+    let mut ambiguous_root_inputs = HashSet::new();
+    let mut record_owners = HashMap::new();
+    let mut ambiguous_record_ids = HashSet::new();
+    for (order, message) in root_messages.iter().enumerate() {
+        let Some(anchor) = message_turn_display_anchor(message) else {
+            continue;
+        };
+        if !is_root_anchor(&anchor, session_id, &root_agent_id) {
+            continue;
+        }
+        note_record_owner(&anchor, &mut record_owners, &mut ambiguous_record_ids);
+        if anchor.kind != TurnDisplayAnchorKind::ExecutionInput {
+            continue;
+        }
+        let record_id = anchor.record_id.clone();
+        if ambiguous_root_inputs.contains(&record_id) {
+            continue;
+        }
+        if root_inputs.contains_key(&record_id) {
+            root_inputs.remove(&record_id);
+            ambiguous_root_inputs.insert(record_id);
+        } else {
+            root_inputs.insert(record_id, ReplayRootInput { order, anchor });
+        }
+    }
+    if root_inputs.is_empty() {
+        return Ok(SessionReplay {
+            root_messages,
+            child_replies: Vec::new(),
+        });
+    }
+
+    let registrations = match lease.list_child_conversations().await {
+        Ok(Some(registrations)) => registrations,
+        Ok(None) | Err(_) => {
+            return Ok(SessionReplay {
+                root_messages,
+                child_replies: Vec::new(),
+            });
+        }
+    };
+    let mut registration_by_child = HashMap::new();
+    let mut ambiguous_registrations = HashSet::new();
+    for registration in registrations {
+        let child_agent_id = registration.child_agent_id.clone();
+        if child_agent_id == root_agent_id || ambiguous_registrations.contains(&child_agent_id) {
+            continue;
+        }
+        if registration_by_child.contains_key(&child_agent_id) {
+            registration_by_child.remove(&child_agent_id);
+            ambiguous_registrations.insert(child_agent_id);
+        } else {
+            registration_by_child.insert(child_agent_id, registration);
+        }
+    }
+
+    let mut registration_cache = HashMap::with_capacity(registration_by_child.len());
+    for child_agent_id in registration_by_child.keys() {
+        registration_reaches_root(
+            child_agent_id,
+            &root_agent_id,
+            &registration_by_child,
+            &ambiguous_registrations,
+            &mut registration_cache,
+        );
+    }
+
+    let mut child_inputs = HashMap::new();
+    let mut ambiguous_child_inputs = HashSet::new();
+    let mut seen_final_keys = HashSet::new();
+    let mut ambiguous_final_keys = HashSet::new();
+    let mut finals = Vec::new();
+    for registration in registration_by_child.values() {
+        let messages = match lease.load_messages(&registration.child_agent_id).await {
+            Ok(messages) => messages,
+            Err(_) => continue,
+        };
+        for mut message in messages {
+            let Some(anchor) = message_turn_display_anchor(&message) else {
+                continue;
+            };
+            if is_child_anchor_for_owner(
+                &anchor,
+                session_id,
+                &registration.child_agent_id,
+            ) {
+                note_record_owner(&anchor, &mut record_owners, &mut ambiguous_record_ids);
+            }
+            if is_child_execution_input(&anchor, registration, session_id) {
+                let key = ReplayExecutionKey {
+                    agent_id: anchor.agent_id.clone(),
+                    record_id: anchor.record_id.clone(),
+                };
+                if ambiguous_child_inputs.contains(&key) {
+                    continue;
+                }
+                if child_inputs.contains_key(&key) {
+                    child_inputs.remove(&key);
+                    ambiguous_child_inputs.insert(key);
+                } else {
+                    child_inputs.insert(key, anchor);
+                }
+            } else if is_child_final_reply(&anchor, registration, session_id) {
+                let key = ReplayExecutionKey {
+                    agent_id: anchor.agent_id.clone(),
+                    record_id: anchor.record_id.clone(),
+                };
+                if !seen_final_keys.insert(key.clone()) {
+                    ambiguous_final_keys.insert(key);
+                }
+                let Some(ordinal) = anchor.root_reply_ordinal else {
+                    continue;
+                };
+                finals.push(ReplayCandidate {
+                    root_order: 0,
+                    ordinal,
+                    anchor,
+                    content: std::mem::take(&mut message.content),
+                });
+            }
+        }
+    }
+
+    let mut execution_cache = HashMap::new();
+    let mut eligible = Vec::new();
+    for mut candidate in finals {
+        let key = ReplayExecutionKey {
+            agent_id: candidate.anchor.agent_id.clone(),
+            record_id: candidate.anchor.record_id.clone(),
+        };
+        if ambiguous_final_keys.contains(&key)
+            || ambiguous_record_ids.contains(&candidate.anchor.record_id)
+            || record_owners.get(&candidate.anchor.record_id)
+                != Some(&replay_execution_identity(&candidate.anchor))
+        {
+            continue;
+        }
+        let Some(input_anchor) = child_inputs.get(&key) else {
+            continue;
+        };
+        if !same_execution_identity(input_anchor, &candidate.anchor)
+            || !authenticated_child_execution(
+                &key,
+                &root_agent_id,
+                &root_inputs,
+                &child_inputs,
+                &registration_by_child,
+                &registration_cache,
+                &record_owners,
+                &ambiguous_record_ids,
+                &mut execution_cache,
+            )
+        {
+            continue;
+        }
+        let Some(root_input) = root_inputs.get(&candidate.anchor.root_record_id) else {
+            continue;
+        };
+        candidate.root_order = root_input.order;
+        eligible.push(candidate);
+    }
+
+    let mut seen_ordinals = HashSet::new();
+    let mut ambiguous_ordinals = HashSet::new();
+    for candidate in &eligible {
+        let key = (candidate.anchor.root_record_id.clone(), candidate.ordinal);
+        if !seen_ordinals.insert(key.clone()) {
+            ambiguous_ordinals.insert(key);
+        }
+    }
+    eligible.retain(|candidate| {
+        !ambiguous_ordinals.contains(&(
+            candidate.anchor.root_record_id.clone(),
+            candidate.ordinal,
+        ))
+    });
+
+    let mut newest =
+        std::collections::BinaryHeap::with_capacity(max_child_replies.saturating_add(1));
+    for (index, candidate) in eligible.iter().enumerate() {
+        newest.push(std::cmp::Reverse((
+            candidate.root_order,
+            candidate.ordinal,
+            index,
+        )));
+        if newest.len() > max_child_replies {
+            newest.pop();
+        }
+    }
+    let mut selected: Vec<_> = newest
+        .into_iter()
+        .map(|std::cmp::Reverse(rank)| rank)
+        .collect();
+    selected.sort_by_key(|(root_order, ordinal, _)| (*root_order, *ordinal));
+
+    let mut eligible: Vec<_> = eligible.into_iter().map(Some).collect();
+    let child_replies = selected
+        .into_iter()
+        .filter_map(|(_, _, index)| eligible[index].take())
+        .map(|candidate| SessionReplayChildReply {
+            content: candidate.content,
+            anchor: candidate.anchor,
+        })
+        .collect();
+
+    Ok(SessionReplay {
+        root_messages,
+        child_replies,
+    })
+}
+
 #[async_trait]
 impl SessionController for RuntimeCore {
     async fn create_session(
@@ -1814,6 +2280,81 @@ impl SessionController for RuntimeCore {
         }
     }
 
+    /// Loads an exact batch of committed metrics with one standalone lease.
+    /// Spec: AGT-API-03, PROTO-API-06.
+    async fn load_turn_metrics_by_record_ids(
+        &self,
+        session_id: &SessionId,
+        record_ids: &[String],
+    ) -> CoreResult<Option<Vec<TurnMetricsView>>> {
+        let _admission = self.admit_lifecycle()?;
+        let store = self.resolve_store();
+        let lease = tokio::select! {
+            biased;
+            _ = self.root.cancellation().cancelled() => return Err(CoreError::Cancelled),
+            result = store.lease_session(session_id) => result?,
+        };
+        let result = tokio::select! {
+            biased;
+            _ = self.root.cancellation().cancelled() => Err(CoreError::Cancelled),
+            result = async {
+                if record_ids.len() > MAX_TURN_METRICS_RECORD_IDS {
+                    Err(CoreError::LimitExceeded {
+                        resource: "turn_metrics_record_ids".to_string(),
+                        limit: MAX_TURN_METRICS_RECORD_IDS,
+                    })
+                } else {
+                    lease.load_turn_metrics_by_record_ids(record_ids).await
+                }
+            } => result,
+        };
+        let release = lease.release().await;
+        match (result, release) {
+            (Ok(records), Ok(())) => Ok(records),
+            (Err(error), _) => Err(error),
+            (Ok(_), Err(error)) => Err(error),
+        }
+    }
+
+    /// Loads root history and authenticated registered child replies using one standalone lease.
+    /// Spec: AGT-API-03, PROTO-API-06.
+    async fn load_session_replay(
+        &self,
+        session_id: &SessionId,
+        max_child_replies: usize,
+    ) -> CoreResult<Option<SessionReplay>> {
+        let _admission = self.admit_lifecycle()?;
+        let store = self.resolve_store();
+        let lease = tokio::select! {
+            biased;
+            _ = self.root.cancellation().cancelled() => return Err(CoreError::Cancelled),
+            result = store.lease_session(session_id) => result?,
+        };
+        let replay = tokio::select! {
+            biased;
+            _ = self.root.cancellation().cancelled() => Err(CoreError::Cancelled),
+            result = async {
+                if max_child_replies > MAX_SESSION_REPLAY_CHILD_REPLIES {
+                    Err(CoreError::LimitExceeded {
+                        resource: "session_replay_child_replies".to_string(),
+                        limit: MAX_SESSION_REPLAY_CHILD_REPLIES,
+                    })
+                } else {
+                    build_session_replay(lease.as_ref(), session_id, max_child_replies)
+                        .await
+                        .map(Some)
+                }
+            } => result,
+        };
+        let release = lease.release().await;
+        match (replay, release) {
+            (Ok(replay), Ok(())) => Ok(replay),
+            (Err(error), _) => Err(error),
+            (Ok(_), Err(error)) => Err(error),
+        }
+    }
+
+
 
     /// Loads historical messages for the session's root agent via the active or fallback store
     /// (`AGT-API-03`).
@@ -1961,5 +2502,1009 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(runtime.workers_idle());
+    }
+}
+
+#[cfg(test)]
+mod replay_tests {
+    use super::*;
+    use rcode_protocol::TURN_DISPLAY_ANCHOR_KEY;
+    use std::sync::atomic::AtomicUsize;
+
+    fn display_anchor(
+        session_id: &SessionId,
+        agent_id: &AgentId,
+        turn_id: &str,
+        record_id: &str,
+        root_record_id: &str,
+        parent: Option<(&AgentId, &str)>,
+        kind: TurnDisplayAnchorKind,
+        root_reply_ordinal: Option<u64>,
+    ) -> TurnDisplayAnchor {
+        TurnDisplayAnchor {
+            session_id: session_id.clone(),
+            agent_id: agent_id.clone(),
+            turn_id: TurnId::new(turn_id),
+            record_id: record_id.to_string(),
+            root_record_id: root_record_id.to_string(),
+            parent_record_id: parent.map(|(_, record_id)| record_id.to_string()),
+            parent_agent_id: parent.map(|(agent_id, _)| agent_id.clone()),
+            kind,
+            root_reply_ordinal,
+        }
+    }
+
+    fn anchored_message(mut message: DialogMessage, anchor: TurnDisplayAnchor) -> DialogMessage {
+        message.extra.insert(
+            TURN_DISPLAY_ANCHOR_KEY.to_string(),
+            serde_json::to_value(anchor).expect("serialize test anchor"),
+        );
+        message
+    }
+
+    fn root_input(
+        session_id: &SessionId,
+        root_agent_id: &AgentId,
+        turn_id: &str,
+        record_id: &str,
+    ) -> DialogMessage {
+        anchored_message(
+            DialogMessage::user(format!("task-{record_id}"), 1),
+            display_anchor(
+                session_id,
+                root_agent_id,
+                turn_id,
+                record_id,
+                record_id,
+                None,
+                TurnDisplayAnchorKind::ExecutionInput,
+                None,
+            ),
+        )
+    }
+
+    fn child_input(
+        session_id: &SessionId,
+        child_agent_id: &AgentId,
+        parent_agent_id: &AgentId,
+        turn_id: &str,
+        record_id: &str,
+        root_record_id: &str,
+        parent_record_id: &str,
+    ) -> DialogMessage {
+        anchored_message(
+            DialogMessage::user(format!("task-{record_id}"), 1),
+            display_anchor(
+                session_id,
+                child_agent_id,
+                turn_id,
+                record_id,
+                root_record_id,
+                Some((parent_agent_id, parent_record_id)),
+                TurnDisplayAnchorKind::ExecutionInput,
+                None,
+            ),
+        )
+    }
+
+    fn child_final(
+        session_id: &SessionId,
+        child_agent_id: &AgentId,
+        parent_agent_id: &AgentId,
+        turn_id: &str,
+        record_id: &str,
+        root_record_id: &str,
+        parent_record_id: &str,
+        ordinal: u64,
+        content: &str,
+    ) -> DialogMessage {
+        anchored_message(
+            DialogMessage::assistant(content, Vec::new(), 2),
+            display_anchor(
+                session_id,
+                child_agent_id,
+                turn_id,
+                record_id,
+                root_record_id,
+                Some((parent_agent_id, parent_record_id)),
+                TurnDisplayAnchorKind::FinalReply,
+                Some(ordinal),
+            ),
+        )
+    }
+
+    async fn new_replay_session(
+        id: &str,
+    ) -> (Arc<RuntimeCore>, SessionId, AgentId, Arc<dyn SessionLease>) {
+        let root = Scope::new_root(rcode_core::ConfigDocument::new());
+        let runtime = RuntimeCore::new(root);
+        let session_id = SessionId::new(id);
+        runtime
+            .fallback_store
+            .create_session(SessionMeta {
+                session_id: session_id.clone(),
+                title: None,
+                created_at_ms: 1,
+                tags: Vec::new(),
+                metadata: BTreeMap::new(),
+                extra: serde_json::Map::new(),
+            })
+            .await
+            .expect("create fallback session");
+        let root_agent_id = root_agent_id(&session_id);
+        let lease = runtime
+            .fallback_store
+            .lease_session(&session_id)
+            .await
+            .expect("acquire fixture lease");
+        (runtime, session_id, root_agent_id, lease)
+    }
+
+    async fn register_child(lease: &dyn SessionLease, child: &AgentId, parent: &AgentId) {
+        let registered = lease
+            .register_child_conversation(&ChildConversation {
+                child_agent_id: child.clone(),
+                parent_agent_id: parent.clone(),
+                role: None,
+                context_mode: ContextMode::Isolated,
+            })
+            .await
+            .expect("register child");
+        assert!(registered);
+    }
+
+    async fn append_child_execution(
+        lease: &dyn SessionLease,
+        session_id: &SessionId,
+        child: &AgentId,
+        parent: &AgentId,
+        turn_id: &str,
+        record_id: &str,
+        root_record_id: &str,
+        parent_record_id: &str,
+        ordinal: u64,
+        content: &str,
+    ) {
+        register_child(lease, child, parent).await;
+        lease
+            .append_message(
+                child,
+                child_input(
+                    session_id,
+                    child,
+                    parent,
+                    turn_id,
+                    record_id,
+                    root_record_id,
+                    parent_record_id,
+                ),
+            )
+            .await
+            .expect("append child task");
+        lease
+            .append_message(
+                child,
+                child_final(
+                    session_id,
+                    child,
+                    parent,
+                    turn_id,
+                    record_id,
+                    root_record_id,
+                    parent_record_id,
+                    ordinal,
+                    content,
+                ),
+            )
+            .await
+            .expect("append child final");
+    }
+
+    #[tokio::test]
+    async fn replay_groups_nested_replies_by_root_order_and_caps_latest_without_metrics() {
+        let (runtime, session_id, root_agent_id, lease) =
+            new_replay_session("replay-grouping").await;
+        let root_a = root_input(&session_id, &root_agent_id, "reused-turn", "root-a");
+        let root_a_final = anchored_message(
+            DialogMessage::assistant("root answer", Vec::new(), 2),
+            display_anchor(
+                &session_id,
+                &root_agent_id,
+                "reused-turn",
+                "root-a",
+                "root-a",
+                None,
+                TurnDisplayAnchorKind::FinalReply,
+                None,
+            ),
+        );
+        let root_b = root_input(&session_id, &root_agent_id, "reused-turn", "root-b");
+        for message in [&root_a, &root_a_final, &root_b] {
+            lease
+                .append_message(&root_agent_id, message.clone())
+                .await
+                .expect("append root history");
+        }
+
+        let child_a = AgentId::new("child-a");
+        let child_b = AgentId::new("child-b");
+        let grandchild = AgentId::new("grandchild");
+        let child_c = AgentId::new("child-c");
+        append_child_execution(
+            lease.as_ref(),
+            &session_id,
+            &child_a,
+            &root_agent_id,
+            "child-turn-a",
+            "child-a-exec",
+            "root-a",
+            "root-a",
+            2,
+            "reply-a2",
+        )
+        .await;
+        append_child_execution(
+            lease.as_ref(),
+            &session_id,
+            &child_b,
+            &root_agent_id,
+            "child-turn-b",
+            "child-b-exec",
+            "root-a",
+            "root-a",
+            1,
+            "reply-a1",
+        )
+        .await;
+        append_child_execution(
+            lease.as_ref(),
+            &session_id,
+            &grandchild,
+            &child_a,
+            "grandchild-turn",
+            "grandchild-exec",
+            "root-a",
+            "child-a-exec",
+            3,
+            "reply-a3",
+        )
+        .await;
+        append_child_execution(
+            lease.as_ref(),
+            &session_id,
+            &child_c,
+            &root_agent_id,
+            "child-turn-c",
+            "child-c-exec",
+            "root-b",
+            "root-b",
+            1,
+            "reply-b1",
+        )
+        .await;
+        lease.release().await.expect("release fixture lease");
+
+        let replay = runtime
+            .load_session_replay(&session_id, 3)
+            .await
+            .expect("load replay")
+            .expect("runtime supports replay");
+        assert_eq!(replay.root_messages, vec![root_a, root_a_final, root_b]);
+        assert_eq!(
+            replay
+                .child_replies
+                .iter()
+                .map(|reply| reply.content.as_str())
+                .collect::<Vec<_>>(),
+            vec!["reply-a2", "reply-a3", "reply-b1"]
+        );
+        assert_eq!(
+            replay
+                .child_replies
+                .iter()
+                .map(|reply| {
+                    (
+                        reply.anchor.root_record_id.as_str(),
+                        reply.anchor.root_reply_ordinal.unwrap(),
+                    )
+                })
+                .collect::<Vec<_>>(),
+            vec![("root-a", 2), ("root-a", 3), ("root-b", 1)]
+        );
+
+        let empty_replay = runtime
+            .load_session_replay(&session_id, 0)
+            .await
+            .expect("load root-only replay")
+            .expect("runtime supports replay");
+        assert!(empty_replay.child_replies.is_empty());
+        assert_eq!(empty_replay.root_messages, replay.root_messages);
+
+        let error = runtime
+            .load_session_replay(&session_id, MAX_SESSION_REPLAY_CHILD_REPLIES + 1)
+            .await
+            .expect_err("oversized replay limit must fail");
+        assert!(matches!(
+            error,
+            CoreError::LimitExceeded {
+                resource,
+                limit: MAX_SESSION_REPLAY_CHILD_REPLIES
+            } if resource == "session_replay_child_replies"
+        ));
+    }
+
+    #[tokio::test]
+    async fn replay_rejects_unregistered_copied_duplicate_malformed_and_unanchored_lineage() {
+        let (runtime, session_id, root_agent_id, lease) =
+            new_replay_session("replay-filtering").await;
+        let root = root_input(&session_id, &root_agent_id, "root-turn", "root-exec");
+        lease
+            .append_message(&root_agent_id, root.clone())
+            .await
+            .expect("append root input");
+
+        let copied = AgentId::new("copied");
+        register_child(lease.as_ref(), &copied, &root_agent_id).await;
+        lease
+            .append_message(&copied, root.clone())
+            .await
+            .expect("append copied root anchor");
+        let root_final = anchored_message(
+            DialogMessage::assistant("copied root answer", Vec::new(), 2),
+            display_anchor(
+                &session_id,
+                &root_agent_id,
+                "root-turn",
+                "root-exec",
+                "root-exec",
+                None,
+                TurnDisplayAnchorKind::FinalReply,
+                None,
+            ),
+        );
+        lease
+            .append_message(&copied, root_final)
+            .await
+            .expect("append copied root final");
+
+        let unregistered = AgentId::new("unregistered");
+        lease
+            .append_message(
+                &unregistered,
+                child_input(
+                    &session_id,
+                    &unregistered,
+                    &root_agent_id,
+                    "unregistered-turn",
+                    "unregistered-exec",
+                    "root-exec",
+                    "root-exec",
+                ),
+            )
+            .await
+            .expect("append unregistered task");
+        lease
+            .append_message(
+                &unregistered,
+                child_final(
+                    &session_id,
+                    &unregistered,
+                    &root_agent_id,
+                    "unregistered-turn",
+                    "unregistered-exec",
+                    "root-exec",
+                    "root-exec",
+                    10,
+                    "unregistered answer",
+                ),
+            )
+            .await
+            .expect("append unregistered final");
+
+        let duplicate_input = AgentId::new("duplicate-input");
+        register_child(lease.as_ref(), &duplicate_input, &root_agent_id).await;
+        let duplicate_task = child_input(
+            &session_id,
+            &duplicate_input,
+            &root_agent_id,
+            "duplicate-input-turn",
+            "duplicate-input-exec",
+            "root-exec",
+            "root-exec",
+        );
+        for _ in 0..2 {
+            lease
+                .append_message(&duplicate_input, duplicate_task.clone())
+                .await
+                .expect("append duplicate child task");
+        }
+        lease
+            .append_message(
+                &duplicate_input,
+                child_final(
+                    &session_id,
+                    &duplicate_input,
+                    &root_agent_id,
+                    "duplicate-input-turn",
+                    "duplicate-input-exec",
+                    "root-exec",
+                    "root-exec",
+                    11,
+                    "duplicate input answer",
+                ),
+            )
+            .await
+            .expect("append duplicate input final");
+
+        let duplicate_final = AgentId::new("duplicate-final");
+        register_child(lease.as_ref(), &duplicate_final, &root_agent_id).await;
+        lease
+            .append_message(
+                &duplicate_final,
+                child_input(
+                    &session_id,
+                    &duplicate_final,
+                    &root_agent_id,
+                    "duplicate-final-turn",
+                    "duplicate-final-exec",
+                    "root-exec",
+                    "root-exec",
+                ),
+            )
+            .await
+            .expect("append duplicate final task");
+        for ordinal in [12, 13] {
+            lease
+                .append_message(
+                    &duplicate_final,
+                    child_final(
+                        &session_id,
+                        &duplicate_final,
+                        &root_agent_id,
+                        "duplicate-final-turn",
+                        "duplicate-final-exec",
+                        "root-exec",
+                        "root-exec",
+                        ordinal,
+                        "duplicate final answer",
+                    ),
+                )
+                .await
+                .expect("append duplicate final");
+        }
+
+        let malformed = AgentId::new("malformed");
+        register_child(lease.as_ref(), &malformed, &root_agent_id).await;
+        let mut malformed_task = child_input(
+            &session_id,
+            &malformed,
+            &root_agent_id,
+            "malformed-turn",
+            "malformed-exec",
+            "root-exec",
+            "root-exec",
+        );
+        malformed_task
+            .extra
+            .get_mut(TURN_DISPLAY_ANCHOR_KEY)
+            .and_then(serde_json::Value::as_object_mut)
+            .expect("test anchor object")
+            .insert("untrusted".to_string(), serde_json::Value::Bool(true));
+        lease
+            .append_message(&malformed, malformed_task)
+            .await
+            .expect("append malformed task");
+        lease
+            .append_message(
+                &malformed,
+                child_final(
+                    &session_id,
+                    &malformed,
+                    &root_agent_id,
+                    "malformed-turn",
+                    "malformed-exec",
+                    "root-exec",
+                    "root-exec",
+                    14,
+                    "malformed answer",
+                ),
+            )
+            .await
+            .expect("append malformed final");
+
+        let orphan = AgentId::new("orphan");
+        let missing_parent = AgentId::new("missing-parent");
+        append_child_execution(
+            lease.as_ref(),
+            &session_id,
+            &orphan,
+            &missing_parent,
+            "orphan-turn",
+            "orphan-exec",
+            "root-exec",
+            "missing-parent-exec",
+            15,
+            "orphan answer",
+        )
+        .await;
+
+        let cycle_a = AgentId::new("cycle-a");
+        let cycle_b = AgentId::new("cycle-b");
+        register_child(lease.as_ref(), &cycle_a, &cycle_b).await;
+        register_child(lease.as_ref(), &cycle_b, &cycle_a).await;
+
+        let wrong_root = AgentId::new("wrong-root");
+        append_child_execution(
+            lease.as_ref(),
+            &session_id,
+            &wrong_root,
+            &root_agent_id,
+            "wrong-root-turn",
+            "wrong-root-exec",
+            "unknown-root-exec",
+            "unknown-root-exec",
+            16,
+            "wrong root answer",
+        )
+        .await;
+
+        let duplicate_ordinal_a = AgentId::new("duplicate-ordinal-a");
+        let duplicate_ordinal_b = AgentId::new("duplicate-ordinal-b");
+        append_child_execution(
+            lease.as_ref(),
+            &session_id,
+            &duplicate_ordinal_a,
+            &root_agent_id,
+            "duplicate-ordinal-turn-a",
+            "duplicate-ordinal-exec-a",
+            "root-exec",
+            "root-exec",
+            17,
+            "duplicate ordinal a",
+        )
+        .await;
+        append_child_execution(
+            lease.as_ref(),
+            &session_id,
+            &duplicate_ordinal_b,
+            &root_agent_id,
+            "duplicate-ordinal-turn-b",
+            "duplicate-ordinal-exec-b",
+            "root-exec",
+            "root-exec",
+            17,
+            "duplicate ordinal b",
+        )
+        .await;
+        lease.release().await.expect("release fixture lease");
+
+        let replay = runtime
+            .load_session_replay(&session_id, 100)
+            .await
+            .expect("load filtered replay")
+            .expect("runtime supports replay");
+        assert_eq!(replay.root_messages, vec![root]);
+        assert!(replay.child_replies.is_empty());
+    }
+
+    fn failure_error(message: &str) -> CoreError {
+        CoreError::External {
+            extension: "replay_failure".to_string(),
+            message: message.to_string(),
+        }
+    }
+
+    struct FailingReplayLease {
+        session_id: SessionId,
+        loads: Arc<AtomicUsize>,
+        releases: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl SessionLease for FailingReplayLease {
+        fn session_id(&self) -> &SessionId {
+            &self.session_id
+        }
+
+        async fn append_message(
+            &self,
+            _agent_id: &AgentId,
+            _message: DialogMessage,
+        ) -> CoreResult<()> {
+            Ok(())
+        }
+
+        async fn load_messages(&self, _agent_id: &AgentId) -> CoreResult<Vec<DialogMessage>> {
+            self.loads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(failure_error("root history failed"))
+        }
+
+        async fn fork_messages(
+            &self,
+            _source_agent: &AgentId,
+            _target_agent: &AgentId,
+        ) -> CoreResult<()> {
+            Ok(())
+        }
+
+        async fn release(&self) -> CoreResult<()> {
+            self.releases
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(failure_error("release failed"))
+        }
+    }
+
+    struct FailingReplayStore {
+        lease: Arc<FailingReplayLease>,
+    }
+
+    #[async_trait::async_trait]
+    impl SessionStore for FailingReplayStore {
+        async fn create_session(&self, _meta: SessionMeta) -> CoreResult<()> {
+            Ok(())
+        }
+
+        async fn list_sessions(&self) -> CoreResult<Vec<SessionMeta>> {
+            Ok(Vec::new())
+        }
+
+        async fn load_session(&self, _session_id: &SessionId) -> CoreResult<SessionMeta> {
+            Err(failure_error("metadata unavailable"))
+        }
+
+        async fn delete_session(&self, _session_id: &SessionId) -> CoreResult<()> {
+            Ok(())
+        }
+
+        async fn lease_session(
+            &self,
+            _session_id: &SessionId,
+        ) -> CoreResult<Arc<dyn SessionLease>> {
+            let lease: Arc<dyn SessionLease> = self.lease.clone();
+            Ok(lease)
+        }
+    }
+
+    #[tokio::test]
+    async fn replay_propagates_root_history_failure_and_releases_with_original_error_precedence() {
+        let session_id = SessionId::new("replay-root-failure");
+        let loads = Arc::new(AtomicUsize::new(0));
+        let releases = Arc::new(AtomicUsize::new(0));
+        let lease = Arc::new(FailingReplayLease {
+            session_id: session_id.clone(),
+            loads: Arc::clone(&loads),
+            releases: Arc::clone(&releases),
+        });
+        let store: Arc<dyn SessionStore> = Arc::new(FailingReplayStore { lease });
+        let root = Scope::new_root(rcode_core::ConfigDocument::new());
+        root.register_service::<dyn SessionStore>(store)
+            .expect("register failing store");
+        let runtime = RuntimeCore::new(root);
+
+        let error = runtime
+            .load_session_replay(&session_id, 10)
+            .await
+            .expect_err("root history read must fail");
+        assert!(matches!(
+            error,
+            CoreError::External { extension, message }
+                if extension == "replay_failure" && message == "root history failed"
+        ));
+        assert_eq!(loads.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(releases.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    fn metric_record(record_id: &str, agent_id: &AgentId) -> rcode_protocol::TurnMetricsRecord {
+        rcode_protocol::TurnMetricsRecord {
+            record_id: record_id.to_string(),
+            parent_record_id: None,
+            agent_id: agent_id.clone(),
+            turn_id: TurnId::new("reused-turn"),
+            status: TurnCompletionStatus::Completed,
+            completed_at_ms: 1,
+            duration_ms: 1,
+            totals: Default::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn exact_metrics_controller_batch_deduplicates_bounds_and_releases_lease() {
+        let (runtime, session_id, root_agent_id, lease) =
+            new_replay_session("metrics-batch").await;
+        lease
+            .record_turn_metrics(&metric_record("first", &root_agent_id))
+            .await
+            .expect("append first record");
+        lease
+            .record_turn_metrics(&metric_record("second", &root_agent_id))
+            .await
+            .expect("append second record");
+        lease.release().await.expect("release fixture lease");
+
+        let ids = vec![
+            "second".to_string(),
+            "first".to_string(),
+            "second".to_string(),
+            "missing".to_string(),
+        ];
+        let records = runtime
+            .load_turn_metrics_by_record_ids(&session_id, &ids)
+            .await
+            .expect("exact metrics read")
+            .expect("fallback supports exact metrics");
+        assert_eq!(
+            records
+                .iter()
+                .map(|view| view.record.record_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["first", "second"]
+        );
+        assert!(runtime
+            .load_turn_metrics_by_record_ids(&session_id, &[])
+            .await
+            .expect("empty exact read")
+            .expect("fallback supports exact metrics")
+            .is_empty());
+
+        let oversized = vec!["not-read".to_string(); MAX_TURN_METRICS_RECORD_IDS + 1];
+        let error = runtime
+            .load_turn_metrics_by_record_ids(&session_id, &oversized)
+            .await
+            .expect_err("oversized metrics batch must fail");
+        assert!(matches!(
+            error,
+            CoreError::LimitExceeded {
+                resource,
+                limit: MAX_TURN_METRICS_RECORD_IDS
+            } if resource == "turn_metrics_record_ids"
+        ));
+
+        let reacquired = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            runtime.fallback_store.lease_session(&session_id),
+        )
+        .await
+        .expect("controller read released its lease")
+        .expect("reacquire session lease");
+        reacquired.release().await.expect("release reacquired lease");
+    }
+    #[tokio::test]
+    async fn replay_rejects_global_root_and_child_record_collisions_and_descendants() {
+        let (runtime, session_id, root_agent_id, lease) =
+            new_replay_session("replay-global-collisions").await;
+        let root_a = root_input(&session_id, &root_agent_id, "root-a-turn", "root-a");
+        let root_b = root_input(&session_id, &root_agent_id, "root-b-turn", "root-b");
+        lease
+            .append_message(&root_agent_id, root_a.clone())
+            .await
+            .expect("append root a");
+        lease
+            .append_message(&root_agent_id, root_b.clone())
+            .await
+            .expect("append root b");
+
+        let child_a = AgentId::new("collision-child-a");
+        let child_b = AgentId::new("collision-child-b");
+        let descendant = AgentId::new("collision-descendant");
+        let root_collision = AgentId::new("root-record-collision");
+        let root_descendant = AgentId::new("root-collision-descendant");
+        append_child_execution(
+            lease.as_ref(),
+            &session_id,
+            &child_a,
+            &root_agent_id,
+            "child-a-turn",
+            "shared-child-record",
+            "root-a",
+            "root-a",
+            1,
+            "child a",
+        )
+        .await;
+        append_child_execution(
+            lease.as_ref(),
+            &session_id,
+            &child_b,
+            &root_agent_id,
+            "child-b-turn",
+            "shared-child-record",
+            "root-b",
+            "root-b",
+            1,
+            "child b",
+        )
+        .await;
+        append_child_execution(
+            lease.as_ref(),
+            &session_id,
+            &descendant,
+            &child_a,
+            "descendant-turn",
+            "descendant-record",
+            "root-a",
+            "shared-child-record",
+            2,
+            "dependent descendant",
+        )
+        .await;
+        append_child_execution(
+            lease.as_ref(),
+            &session_id,
+            &root_collision,
+            &root_agent_id,
+            "root-collision-turn",
+            "root-b",
+            "root-a",
+            "root-a",
+            3,
+            "root collision",
+        )
+        .await;
+        append_child_execution(
+            lease.as_ref(),
+            &session_id,
+            &root_descendant,
+            &root_collision,
+            "root-descendant-turn",
+            "root-descendant-record",
+            "root-a",
+            "root-b",
+            4,
+            "dependent root descendant",
+        )
+        .await;
+        lease.release().await.expect("release fixture lease");
+
+        let replay = runtime
+            .load_session_replay(&session_id, 100)
+            .await
+            .expect("load replay")
+            .expect("runtime supports replay");
+        assert_eq!(replay.root_messages, vec![root_a, root_b]);
+        assert!(replay.child_replies.is_empty());
+    }
+
+    #[tokio::test]
+    async fn replay_resolves_deep_and_cyclic_registration_lineage_iteratively() {
+        let (runtime, session_id, root_agent_id, lease) =
+            new_replay_session("replay-deep-lineage").await;
+        let root = root_input(&session_id, &root_agent_id, "root-turn", "root-deep");
+        lease
+            .append_message(&root_agent_id, root.clone())
+            .await
+            .expect("append root input");
+
+        let depth = 4_096;
+        let mut parent_agent = root_agent_id.clone();
+        let mut parent_record = "root-deep".to_string();
+        for index in 0..depth {
+            let child = AgentId::new(format!("deep-agent-{index:05}"));
+            let record_id = format!("deep-record-{index:05}");
+            register_child(lease.as_ref(), &child, &parent_agent).await;
+            lease
+                .append_message(
+                    &child,
+                    child_input(
+                        &session_id,
+                        &child,
+                        &parent_agent,
+                        &format!("deep-turn-{index:05}"),
+                        &record_id,
+                        "root-deep",
+                        &parent_record,
+                    ),
+                )
+                .await
+                .expect("append deep execution input");
+            if index + 1 == depth {
+                lease
+                    .append_message(
+                        &child,
+                        child_final(
+                            &session_id,
+                            &child,
+                            &parent_agent,
+                            &format!("deep-turn-{index:05}"),
+                            &record_id,
+                            "root-deep",
+                            &parent_record,
+                            1,
+                            "deep final answer",
+                        ),
+                    )
+                    .await
+                    .expect("append deep final");
+            }
+            parent_agent = child;
+            parent_record = record_id;
+        }
+        let leaf_agent = AgentId::new(format!("deep-agent-{:05}", depth - 1));
+        let leaf_record = format!("deep-record-{:05}", depth - 1);
+
+        let cycle_a = AgentId::new("lineage-cycle-a");
+        let cycle_b = AgentId::new("lineage-cycle-b");
+        register_child(lease.as_ref(), &cycle_a, &cycle_b).await;
+        register_child(lease.as_ref(), &cycle_b, &cycle_a).await;
+        lease
+            .append_message(
+                &cycle_a,
+                child_input(
+                    &session_id,
+                    &cycle_a,
+                    &cycle_b,
+                    "cycle-a-turn",
+                    "cycle-a-record",
+                    "root-deep",
+                    "cycle-b-record",
+                ),
+            )
+            .await
+            .expect("append cycle a input");
+        lease
+            .append_message(
+                &cycle_a,
+                child_final(
+                    &session_id,
+                    &cycle_a,
+                    &cycle_b,
+                    "cycle-a-turn",
+                    "cycle-a-record",
+                    "root-deep",
+                    "cycle-b-record",
+                    2,
+                    "cycle a answer",
+                ),
+            )
+            .await
+            .expect("append cycle a final");
+        lease
+            .append_message(
+                &cycle_b,
+                child_input(
+                    &session_id,
+                    &cycle_b,
+                    &cycle_a,
+                    "cycle-b-turn",
+                    "cycle-b-record",
+                    "root-deep",
+                    "cycle-a-record",
+                ),
+            )
+            .await
+            .expect("append cycle b input");
+        lease
+            .append_message(
+                &cycle_b,
+                child_final(
+                    &session_id,
+                    &cycle_b,
+                    &cycle_a,
+                    "cycle-b-turn",
+                    "cycle-b-record",
+                    "root-deep",
+                    "cycle-a-record",
+                    3,
+                    "cycle b answer",
+                ),
+            )
+            .await
+            .expect("append cycle b final");
+        lease.release().await.expect("release fixture lease");
+
+        let replay = runtime
+            .load_session_replay(&session_id, 10)
+            .await
+            .expect("load replay")
+            .expect("runtime supports replay");
+        assert_eq!(replay.root_messages, vec![root]);
+        assert_eq!(
+            replay
+                .child_replies
+                .iter()
+                .map(|reply| (reply.content.as_str(), reply.anchor.agent_id.clone()))
+                .collect::<Vec<_>>(),
+            vec![("deep final answer", leaf_agent)]
+        );
+        assert_eq!(replay.child_replies[0].anchor.record_id, leaf_record);
     }
 }

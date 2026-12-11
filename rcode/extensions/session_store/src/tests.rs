@@ -1430,32 +1430,33 @@ async fn jsonl_prompt_cache_rejects_mismatched_session_metadata() {
         .store_prompt_cache(&agent, std::slice::from_ref(&prompt_cache_record(1)))
         .await
         .expect("store cache");
+    lease.release().await.expect("release lease");
 
     let session_dir = temp.path().join("sessions").join(&session.0);
     let cache_path = session_dir.join("prompt-cache.json");
     let original_cache = std::fs::read(&cache_path).expect("read cache");
+    let history_path = session_dir.join("agents").join(format!("{}.jsonl", agent.0));
+    let original_history = std::fs::read(&history_path).expect("read history");
     let meta_path = session_dir.join("meta.json");
-    let mut meta: SessionMeta =
-        serde_json::from_slice(&std::fs::read(&meta_path).expect("read metadata"))
-            .expect("decode metadata");
-    meta.session_id = SessionId::new(session.0.to_ascii_uppercase());
+    let case_variant = SessionId::new(session.0.to_ascii_uppercase());
     std::fs::write(
         &meta_path,
-        serde_json::to_vec_pretty(&meta).expect("encode metadata alias"),
+        serde_json::to_vec_pretty(&rich_meta(&case_variant, 999))
+            .expect("encode metadata alias"),
     )
     .expect("install aliased metadata");
 
-    assert!(lease.load_prompt_cache(&agent).await.is_err());
-    assert!(lease
-        .store_prompt_cache(&agent, std::slice::from_ref(&prompt_cache_record(2)))
-        .await
-        .is_err());
-    assert_eq!(std::fs::read(&cache_path).expect("reread cache"), original_cache);
-    assert_eq!(
-        lease.load_messages(&agent).await.expect("history is unaffected"),
-        vec![DialogMessage::user("history remains available", 1)]
+    assert_external_identity(
+        store.lease_session(&session).await,
+        "lease admission rejects aliased metadata before cache/history access",
     );
-    lease.release().await.expect("release lease");
+    assert_eq!(std::fs::read(&cache_path).expect("reread cache"), original_cache);
+    assert_eq!(std::fs::read(&history_path).expect("reread history"), original_history);
+    assert_eq!(
+        std::fs::read(&meta_path).expect("reread mismatched metadata"),
+        serde_json::to_vec_pretty(&rich_meta(&case_variant, 999))
+            .expect("encode expected metadata alias")
+    );
 }
 
 #[tokio::test]
@@ -1572,6 +1573,82 @@ async fn jsonl_prompt_cache_pre_rename_failure_preserves_previous_bytes() {
         "a pre-rename failure leaves the old sidecar byte-identical"
     );
     lease.release().await.expect("release update lease");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn jsonl_failed_initial_create_does_not_strand_session_id() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let session = SessionId::new("jsonl-failed-initial-create");
+    let mut store = Arc::new(direct_jsonl_store(temp.path()).await);
+    let gate = Arc::new(TransactionGate::new());
+    attach_test_gate(&mut store, &gate);
+
+    let create_store = Arc::clone(&store);
+    let create_session_id = session.clone();
+    let create = tokio::spawn(async move {
+        create_store
+            .create_session(rich_meta(&create_session_id, 1))
+            .await
+    });
+    must_complete(gate.wait_entered()).await;
+
+    let session_root = temp.path().join("sessions").join(&session.0);
+    let meta_path = session_root.join("meta.json");
+    let temporary = std::fs::read_dir(&session_root)
+        .ok()
+        .and_then(|entries| {
+            entries.filter_map(Result::ok).find(|entry| {
+                entry.file_name().to_string_lossy().starts_with("meta.json.tmp.")
+            })
+        });
+    let Some(temporary) = temporary else {
+        gate.release();
+        panic!("initial session metadata temporary file was not installed");
+    };
+    let removed = std::fs::remove_file(temporary.path());
+    gate.release();
+    removed.expect("remove temporary before metadata rename");
+
+    assert!(must_complete(create).await.expect("join failed create").is_err());
+    assert!(
+        !session_root.exists(),
+        "failed initial creation must remove only its newly-created empty session directories"
+    );
+    assert!(!meta_path.exists(), "failed initial creation must not commit metadata");
+
+    store
+        .create_session(rich_meta(&session, 2))
+        .await
+        .expect("retry after a pre-rename failure");
+    assert_eq!(
+        store.load_session(&session).await.expect("load retried session").session_id,
+        session
+    );
+
+    let corrupt_session = SessionId::new("jsonl-preexisting-corrupt-create");
+    let corrupt_root = temp.path().join("sessions").join(&corrupt_session.0);
+    let corrupt_meta_path = corrupt_root.join("meta.json");
+    let corrupt_history_path = corrupt_root.join("agents").join("existing.jsonl");
+    std::fs::create_dir_all(corrupt_history_path.parent().expect("history parent"))
+        .expect("create pre-existing corrupt session data");
+    let corrupt_metadata = b"{invalid".to_vec();
+    let corrupt_history = b"existing data".to_vec();
+    std::fs::write(&corrupt_meta_path, &corrupt_metadata).expect("write corrupt metadata");
+    std::fs::write(&corrupt_history_path, &corrupt_history).expect("write existing history");
+
+    assert!(
+        store.create_session(rich_meta(&corrupt_session, 3)).await.is_err(),
+        "create must refuse a pre-existing corrupt session directory"
+    );
+    assert!(corrupt_root.is_dir(), "corrupt session directory must remain");
+    assert_eq!(
+        std::fs::read(&corrupt_meta_path).expect("read preserved corrupt metadata"),
+        corrupt_metadata
+    );
+    assert_eq!(
+        std::fs::read(&corrupt_history_path).expect("read preserved existing history"),
+        corrupt_history
+    );
 }
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -5175,16 +5252,10 @@ async fn jsonl_turn_metrics_page_reopens_and_validates_full_journal() {
         serde_json::to_vec(&alias_meta).expect("encode case-variant metadata"),
     )
     .expect("write case-variant authoritative metadata");
-    let lease = reopened
-        .store
-        .lease_session(&session_id)
-        .await
-        .expect("lease original path with mismatched metadata ID");
     assert_external_identity(
-        lease.load_turn_metrics_page(None, 1).await,
-        "page read must reject metadata for a case-variant session",
+        reopened.store.lease_session(&session_id).await,
+        "lease acquisition must reject case-variant authoritative metadata",
     );
-    lease.release().await.expect("release mismatched metadata lease");
 
     let original_meta = rich_meta(&session_id, 100);
     std::fs::write(
@@ -5192,11 +5263,636 @@ async fn jsonl_turn_metrics_page_reopens_and_validates_full_journal() {
         serde_json::to_vec(&original_meta).expect("encode original session metadata"),
     )
     .expect("restore exact authoritative metadata");
-    if let Ok(alias_lease) = reopened.store.lease_session(&case_variant).await {
-        assert_external_identity(
-            alias_lease.load_turn_metrics_page(None, 1).await,
-            "a case-variant lease must not expose this session's page",
+    assert_external_identity(
+        reopened.store.lease_session(&case_variant).await,
+        "a case-variant request must not alias the exact session",
+    );
+}
+
+async fn exercise_optional_replay_reads(
+    store: &dyn SessionStore,
+    first_session: &SessionId,
+    second_session: &SessionId,
+) {
+    store
+        .create_session(rich_meta(first_session, 100))
+        .await
+        .expect("create first replay read session");
+    store
+        .create_session(rich_meta(second_session, 200))
+        .await
+        .expect("create second replay read session");
+
+    let child_lower = ChildConversation {
+        child_agent_id: AgentId::new("child-a"),
+        parent_agent_id: AgentId::new("parent-a"),
+        role: Some("lower".to_string()),
+        context_mode: ContextMode::ForkedSnapshot,
+    };
+    let child_upper = ChildConversation {
+        child_agent_id: AgentId::new("Child-a"),
+        parent_agent_id: AgentId::new("parent-upper"),
+        role: Some("upper".to_string()),
+        context_mode: ContextMode::SharedWorkspace,
+    };
+    let child_z = ChildConversation {
+        child_agent_id: AgentId::new("child-z"),
+        parent_agent_id: AgentId::new("parent-z"),
+        role: Some("last".to_string()),
+        context_mode: ContextMode::ForkedSnapshot,
+    };
+    let lease = store.lease_session(first_session).await.expect("lease first replay session");
+    assert!(lease.register_child_conversation(&child_z).await.expect("register last child"));
+    assert!(lease.register_child_conversation(&child_lower).await.expect("register lower child"));
+    assert!(lease.register_child_conversation(&child_upper).await.expect("register upper child"));
+    assert_eq!(
+        lease
+            .list_child_conversations()
+            .await
+            .expect("list first session children")
+            .expect("official store supports child registry listing"),
+        vec![child_upper, child_lower, child_z],
+        "registry results preserve exact child ID spelling and sort by that spelling"
+    );
+
+    let root_agent = AgentId::new("replay-root");
+    let child_agent = AgentId::new("replay-child");
+    let record_a = turn_metrics_record("record-a", None, &root_agent);
+    let record_b = turn_metrics_record("record-b", Some("record-a"), &child_agent);
+    assert!(lease.record_turn_metrics(&record_a).await.expect("record first replay metric"));
+    assert!(lease.record_turn_metrics(&record_b).await.expect("record second replay metric"));
+
+    let summary_before = lease
+        .summarize_turn_metrics()
+        .await
+        .expect("summarize replay metrics")
+        .expect("official store supports metric summaries");
+    let page_before = lease
+        .load_turn_metrics_page(None, 64)
+        .await
+        .expect("read replay metrics page")
+        .expect("official store supports metric pages");
+    let empty = lease
+        .load_turn_metrics_by_record_ids(&[])
+        .await
+        .expect("read empty exact metrics batch")
+        .expect("official store supports exact metric batches");
+    assert!(empty.is_empty());
+    let too_many = vec!["record-a".to_string(); 2_001];
+    assert!(
+        lease.load_turn_metrics_by_record_ids(&too_many).await.is_err(),
+        "more than 2,000 supplied IDs must fail without a partial result"
+    );
+    let requested = vec![
+        "record-b".to_string(),
+        "record-a".to_string(),
+        "record-b".to_string(),
+        "RECORD-A".to_string(),
+        "foreign-record".to_string(),
+        "missing-record".to_string(),
+    ];
+    let selected = lease
+        .load_turn_metrics_by_record_ids(&requested)
+        .await
+        .expect("read exact metrics batch")
+        .expect("official store supports exact metric batches");
+    assert_eq!(
+        selected
+            .iter()
+            .map(|view| view.record.record_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["record-a", "record-b"],
+        "results use exact IDs, omit missing/cross-session IDs, deduplicate input, and retain journal order"
+    );
+    assert_eq!(
+        lease
+            .summarize_turn_metrics()
+            .await
+            .expect("resummarize replay metrics"),
+        Some(summary_before),
+        "exact reads do not change summaries"
+    );
+    assert_eq!(
+        lease
+            .load_turn_metrics_page(None, 64)
+            .await
+            .expect("reread replay metrics page"),
+        Some(page_before),
+        "exact reads do not change page contents"
+    );
+    lease.release().await.expect("release first replay lease");
+    assert!(
+        lease.list_child_conversations().await.is_err(),
+        "registry reads reject released leases"
+    );
+    assert!(
+        lease.load_turn_metrics_by_record_ids(&[]).await.is_err(),
+        "metric reads reject released leases"
+    );
+
+    let other_child = ChildConversation {
+        child_agent_id: AgentId::new("child-a"),
+        parent_agent_id: AgentId::new("other-parent"),
+        role: Some("other-session".to_string()),
+        context_mode: ContextMode::SharedWorkspace,
+    };
+    let lease = store.lease_session(second_session).await.expect("lease second replay session");
+    assert!(
+        lease
+            .list_child_conversations()
+            .await
+            .expect("list second session children")
+            .expect("official store supports child registry listing")
+            .is_empty(),
+        "child registrations are isolated by exact session"
+    );
+    assert!(lease
+        .register_child_conversation(&other_child)
+        .await
+        .expect("register same child ID in other session"));
+    let foreign_record = turn_metrics_record("foreign-record", None, &root_agent);
+    assert!(lease.record_turn_metrics(&foreign_record).await.expect("record other-session metric"));
+    assert_eq!(
+        lease
+            .list_child_conversations()
+            .await
+            .expect("relist second session children")
+            .expect("official store supports child registry listing"),
+        vec![other_child]
+    );
+    let second_requested = vec!["record-a".to_string(), "foreign-record".to_string()];
+    assert_eq!(
+        lease
+            .load_turn_metrics_by_record_ids(&second_requested)
+            .await
+            .expect("read second-session exact metrics")
+            .expect("official store supports exact metric batches")
+            .iter()
+            .map(|view| view.record.record_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["foreign-record"],
+        "the batch never aliases another session's records"
+    );
+    lease.release().await.expect("release second replay lease");
+}
+
+#[tokio::test]
+async fn memory_optional_replay_reads_are_exact_and_supported() {
+    let harness = setup(memory_config()).await;
+    exercise_optional_replay_reads(
+        &*harness.store,
+        &SessionId::new("memory-replay-reads"),
+        &SessionId::new("memory-replay-reads-other"),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn jsonl_optional_replay_reads_reopen_and_validate_full_journals() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let config = jsonl_config(temp.path());
+    let harness = setup(config.clone()).await;
+    let session_id = SessionId::new("jsonl-replay-reads");
+    let other_session_id = SessionId::new("jsonl-replay-reads-other");
+    exercise_optional_replay_reads(&*harness.store, &session_id, &other_session_id).await;
+
+    let session_dir = temp.path().join("sessions").join(session_id.0.as_str());
+    let meta_path = session_dir.join("meta.json");
+    let registry_path = session_dir.join("children.jsonl");
+    let metrics_path = session_dir.join("turns.jsonl");
+    let valid_registry = std::fs::read(&registry_path).expect("read valid child registry");
+    let valid_metrics = std::fs::read(&metrics_path).expect("read valid metrics journal");
+    drop(harness);
+
+    let reopened = setup(config).await;
+    let lease = reopened.store.lease_session(&session_id).await.expect("reopen replay lease");
+    assert_eq!(
+        lease
+            .list_child_conversations()
+            .await
+            .expect("list reopened child registry")
+            .expect("official store supports child registry listing")
+            .iter()
+            .map(|conversation| conversation.child_agent_id.0.as_str())
+            .collect::<Vec<_>>(),
+        vec!["Child-a", "child-a", "child-z"],
+        "the registry reopens in exact sorted identity order"
+    );
+    let empty = lease
+        .load_turn_metrics_by_record_ids(&[])
+        .await
+        .expect("read reopened empty metric batch")
+        .expect("official store supports exact metric batches");
+    assert!(empty.is_empty());
+    assert_eq!(
+        std::fs::read(&registry_path).expect("verify registry remains unchanged"),
+        valid_registry
+    );
+    assert_eq!(
+        std::fs::read(&metrics_path).expect("verify metrics remain unchanged"),
+        valid_metrics,
+        "successful registry and exact metric reads never rewrite journal bytes"
+    );
+    lease.release().await.expect("release reopened replay lease");
+
+    let mut corrupt_registry = valid_registry.clone();
+    corrupt_registry.extend_from_slice(b"{invalid}\n");
+    std::fs::write(&registry_path, &corrupt_registry).expect("append corrupt registry tail");
+    let lease = reopened.store.lease_session(&session_id).await.expect("lease corrupt registry");
+    assert_external_identity(
+        lease.list_child_conversations().await,
+        "registry listing must validate corruption after its last registration",
+    );
+    assert_external_identity(
+        lease.load_child_conversation(&AgentId::new("child-a")).await,
+        "existing per-child lookup must retain full-registry validation",
+    );
+    lease.release().await.expect("release corrupt registry lease");
+    assert_eq!(
+        std::fs::read(&registry_path).expect("read corrupt registry after failure"),
+        corrupt_registry,
+        "registry reads leave corrupt journal bytes intact"
+    );
+    std::fs::write(&registry_path, &valid_registry).expect("restore valid child registry");
+
+    let pending_registry = session_dir.join(".children.jsonl.pending");
+    std::fs::write(&pending_registry, b"pending").expect("create registry pending marker");
+    let lease = reopened.store.lease_session(&session_id).await.expect("lease pending registry");
+    assert_external_identity(
+        lease.list_child_conversations().await,
+        "child listing must reject a pending append marker",
+    );
+    lease.release().await.expect("release pending registry lease");
+    assert_eq!(
+        std::fs::read(&registry_path).expect("read registry with pending marker"),
+        valid_registry
+    );
+    std::fs::remove_file(&pending_registry).expect("remove registry pending marker");
+
+    let mut corrupt_metrics = valid_metrics.clone();
+    corrupt_metrics.extend_from_slice(b"{invalid}\n");
+    std::fs::write(&metrics_path, &corrupt_metrics).expect("append corrupt metrics tail");
+    let lease = reopened.store.lease_session(&session_id).await.expect("lease corrupt metrics");
+    let selected_ids = vec!["record-a".to_string()];
+    assert_external_identity(
+        lease.load_turn_metrics_by_record_ids(&selected_ids).await,
+        "exact metrics lookup must validate corruption after its last selected record",
+    );
+    assert_external_identity(
+        lease.load_turn_metrics_by_record_ids(&[]).await,
+        "empty metrics lookup still validates the full journal",
+    );
+    lease.release().await.expect("release corrupt metrics lease");
+    assert_eq!(
+        std::fs::read(&metrics_path).expect("read corrupt metrics after failure"),
+        corrupt_metrics,
+        "exact reads leave corrupt journal bytes intact"
+    );
+    std::fs::write(&metrics_path, &valid_metrics).expect("restore valid metrics journal");
+
+    let pending_metrics = session_dir.join(".turns.jsonl.pending");
+    std::fs::write(&pending_metrics, b"pending").expect("create metrics pending marker");
+    let lease = reopened.store.lease_session(&session_id).await.expect("lease pending metrics");
+    assert_external_identity(
+        lease.load_turn_metrics_by_record_ids(&selected_ids).await,
+        "exact metrics lookup must reject a pending append marker",
+    );
+    lease.release().await.expect("release pending metrics lease");
+    assert_eq!(
+        std::fs::read(&metrics_path).expect("read metrics with pending marker"),
+        valid_metrics
+    );
+    std::fs::remove_file(&pending_metrics).expect("remove metrics pending marker");
+
+    let mut case_variant = session_id.0.clone();
+    case_variant.make_ascii_uppercase();
+    assert_ne!(case_variant, session_id.0);
+    let case_variant = SessionId::new(case_variant);
+    std::fs::write(
+        &meta_path,
+        serde_json::to_vec(&rich_meta(&case_variant, 999)).expect("encode case-variant metadata"),
+    )
+    .expect("replace authoritative metadata with case variant");
+    assert_external_identity(
+        reopened.store.lease_session(&session_id).await,
+        "lease admission must reject case-variant authoritative session metadata",
+    );
+    std::fs::write(
+        &meta_path,
+        serde_json::to_vec(&rich_meta(&session_id, 100)).expect("encode original metadata"),
+    )
+    .expect("restore exact authoritative metadata");
+}
+
+struct LegacyReplayLease {
+    session_id: SessionId,
+}
+
+#[async_trait::async_trait]
+impl SessionLease for LegacyReplayLease {
+    fn session_id(&self) -> &SessionId {
+        &self.session_id
+    }
+
+    async fn append_message(&self, _agent_id: &AgentId, _message: DialogMessage) -> CoreResult<()> {
+        Ok(())
+    }
+
+    async fn load_messages(&self, _agent_id: &AgentId) -> CoreResult<Vec<DialogMessage>> {
+        Ok(Vec::new())
+    }
+
+    async fn fork_messages(
+        &self,
+        _source_agent: &AgentId,
+        _target_agent: &AgentId,
+    ) -> CoreResult<()> {
+        Ok(())
+    }
+
+    async fn fork_child_messages(
+        &self,
+        _source_agent: &AgentId,
+        _target_agent: &AgentId,
+        _active_call_ids: Option<Arc<[String]>>,
+    ) -> CoreResult<()> {
+        Ok(())
+    }
+
+    async fn record_turn_metrics(&self, _record: &TurnMetricsRecord) -> CoreResult<bool> {
+        Ok(false)
+    }
+
+    async fn summarize_turn_metrics(&self) -> CoreResult<Option<TurnMetricsSummary>> {
+        Ok(None)
+    }
+
+    async fn register_child_conversation(
+        &self,
+        _conversation: &ChildConversation,
+    ) -> CoreResult<bool> {
+        Ok(false)
+    }
+
+    async fn load_child_conversation(
+        &self,
+        _child_agent_id: &AgentId,
+    ) -> CoreResult<Option<ChildConversation>> {
+        Ok(None)
+    }
+
+    async fn release(&self) -> CoreResult<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn legacy_session_leases_keep_optional_replay_reads_unsupported() {
+    let lease = LegacyReplayLease {
+        session_id: SessionId::new("legacy-replay"),
+    };
+    assert_eq!(
+        lease.list_child_conversations().await.expect("legacy registry listing default"),
+        None,
+        "unsupported registry listing is not reported as supported-empty"
+    );
+    assert_eq!(
+        lease
+            .load_turn_metrics_by_record_ids(&["record".to_string()])
+            .await
+            .expect("legacy exact metrics default"),
+        None,
+        "legacy implementations keep exact metric lookup unsupported"
+    );
+}
+
+fn assert_requested_session_identity_error<T>(
+    result: CoreResult<T>,
+    requested: &SessionId,
+    operation: &str,
+) {
+    match result {
+        Err(CoreError::External { extension, message }) => {
+            assert_eq!(extension, "session_store", "{operation}: extension identity");
+            assert_eq!(
+                message,
+                format!("unknown session '{}'", requested.0),
+                "{operation}: error must identify only the requested session"
+            );
+        }
+        Err(other) => panic!("{operation}: expected CoreError::External, got {other:?}"),
+        Ok(_) => panic!("{operation}: expected CoreError::External, got Ok"),
+    }
+}
+
+async fn assert_mismatched_jsonl_session_rejected(
+    store: &Arc<JsonlSessionStore>,
+    requested: &SessionId,
+) {
+    assert_requested_session_identity_error(
+        store.lease_session(requested).await,
+        requested,
+        "public lease_session",
+    );
+    assert_requested_session_identity_error(
+        store.existing_lease(requested).await,
+        requested,
+        "internal existing_lease",
+    );
+    assert_requested_session_identity_error(
+        store.load_session(requested).await,
+        requested,
+        "public load_session",
+    );
+    assert_requested_session_identity_error(
+        store
+            .update_session_metadata(requested, BTreeMap::new())
+            .await,
+        requested,
+        "public update_session_metadata",
+    );
+    assert_requested_session_identity_error(
+        store.create_session(rich_meta(requested, 999)).await,
+        requested,
+        "public create_session",
+    );
+    assert_requested_session_identity_error(
+        store.delete_session(requested).await,
+        requested,
+        "public delete_session",
+    );
+}
+
+async fn assert_unavailable_jsonl_session_rejected(
+    store: &Arc<JsonlSessionStore>,
+    requested: &SessionId,
+) {
+    assert!(store.lease_session(requested).await.is_err(), "lease_session must reject bad metadata");
+    assert!(store.existing_lease(requested).await.is_err(), "existing_lease must reject bad metadata");
+    assert!(store.load_session(requested).await.is_err(), "load_session must reject bad metadata");
+    assert!(
+        store
+            .update_session_metadata(requested, BTreeMap::new())
+            .await
+            .is_err(),
+        "update_session_metadata must reject bad metadata"
+    );
+    assert!(
+        store.create_session(rich_meta(requested, 999)).await.is_err(),
+        "create_session must not replace bad metadata"
+    );
+    assert!(store.delete_session(requested).await.is_err(), "delete_session must reject bad metadata");
+}
+
+#[tokio::test]
+async fn jsonl_session_identity_fences_all_lease_entry_paths() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let session = SessionId::new("jsonl-identity-fence");
+    let case_variant = SessionId::new(session.0.to_ascii_uppercase());
+    let store = Arc::new(direct_jsonl_store(temp.path()).await);
+    store.create_session(rich_meta(&session, 1)).await.expect("create exact session");
+
+    let root_agent = AgentId::new("identity-root");
+    let child_agent = AgentId::new("identity-child");
+    let lease = store.lease_session(&session).await.expect("lease exact session");
+    lease
+        .append_message(&root_agent, DialogMessage::user("root history", 1))
+        .await
+        .expect("append root history");
+    lease
+        .append_message(&child_agent, DialogMessage::user("child history", 2))
+        .await
+        .expect("append child history");
+    assert!(lease
+        .record_turn_metrics(&turn_metrics_record("identity-record", None, &root_agent))
+        .await
+        .expect("record exact session metrics"));
+    assert!(lease
+        .register_child_conversation(&ChildConversation {
+            child_agent_id: child_agent.clone(),
+            parent_agent_id: root_agent.clone(),
+            role: Some("worker".to_string()),
+            context_mode: ContextMode::ForkedSnapshot,
+        })
+        .await
+        .expect("register exact session child"));
+    lease
+        .store_prompt_cache(&root_agent, std::slice::from_ref(&prompt_cache_record(1)))
+        .await
+        .expect("store exact session cache");
+    lease.release().await.expect("release exact session lease");
+
+    match store.create_session(rich_meta(&session, 2)).await {
+        Err(CoreError::External { extension, message }) => {
+            assert_eq!(extension, "session_store");
+            assert_eq!(message, format!("session '{}' already exists", session.0));
+        }
+        Err(other) => panic!("exact duplicate create returned unexpected error: {other:?}"),
+        Ok(()) => panic!("exact duplicate create unexpectedly succeeded"),
+    }
+
+    let session_dir = temp.path().join("sessions").join(session.0.as_str());
+    let meta_path = session_dir.join("meta.json");
+    let original_meta = std::fs::read(&meta_path).expect("read original metadata");
+    let durable_paths = vec![
+        session_dir.join("agents").join(format!("{}.jsonl", root_agent.0)),
+        session_dir.join("agents").join(format!("{}.jsonl", child_agent.0)),
+        session_dir.join("turns.jsonl"),
+        session_dir.join("children.jsonl"),
+        session_dir.join("prompt-cache.json"),
+    ];
+    let durable_bytes = durable_paths
+        .iter()
+        .map(|path| (path.clone(), std::fs::read(path).expect("read existing session data")))
+        .collect::<Vec<_>>();
+    let alias_meta = serde_json::to_vec_pretty(&rich_meta(&case_variant, 999))
+        .expect("encode valid aliased metadata");
+    std::fs::write(&meta_path, &alias_meta).expect("install valid metadata with case-variant ID");
+
+    assert_mismatched_jsonl_session_rejected(&store, &session).await;
+    assert_eq!(
+        std::fs::read(&meta_path).expect("verify mismatched metadata is unchanged"),
+        alias_meta
+    );
+    for (path, bytes) in &durable_bytes {
+        assert_eq!(
+            std::fs::read(path).expect("verify session data is unchanged"),
+            *bytes,
+            "{}",
+            path.display()
         );
-        alias_lease.release().await.expect("release case-variant lease");
+    }
+    assert!(session_dir.is_dir(), "failed entry paths must not remove the session");
+
+    std::fs::remove_file(&meta_path).expect("remove metadata from existing session directory");
+    assert_unavailable_jsonl_session_rejected(&store, &session).await;
+    assert!(!meta_path.exists(), "create_session must not synthesize missing metadata");
+    for (path, bytes) in &durable_bytes {
+        assert_eq!(
+            std::fs::read(path).expect("verify data after missing metadata"),
+            *bytes,
+            "{}",
+            path.display()
+        );
+    }
+
+    let corrupt_meta = b"{invalid".to_vec();
+    std::fs::write(&meta_path, &corrupt_meta).expect("install corrupt metadata");
+    assert_unavailable_jsonl_session_rejected(&store, &session).await;
+    assert_eq!(
+        std::fs::read(&meta_path).expect("verify corrupt metadata is unchanged"),
+        corrupt_meta
+    );
+    for (path, bytes) in &durable_bytes {
+        assert_eq!(
+            std::fs::read(path).expect("verify data after corrupt metadata"),
+            *bytes,
+            "{}",
+            path.display()
+        );
+    }
+
+    std::fs::write(&meta_path, &original_meta).expect("restore original authoritative metadata");
+    assert_requested_session_identity_error(
+        store.lease_session(&case_variant).await,
+        &case_variant,
+        "case-variant lease request",
+    );
+    for (path, bytes) in &durable_bytes {
+        assert_eq!(
+            std::fs::read(path).expect("verify data after case-variant request"),
+            *bytes,
+            "{}",
+            path.display()
+        );
+    }
+
+    let case_variant_dir = temp.path().join("sessions").join(case_variant.0.as_str());
+    if !case_variant_dir.exists() {
+        store
+            .create_session(rich_meta(&case_variant, 3))
+            .await
+            .expect("fresh case-distinct session is not blocked by its retained lock file");
+        assert_eq!(
+            store
+                .load_session(&case_variant)
+                .await
+                .expect("load distinct case session")
+                .session_id,
+            case_variant
+        );
+        store.delete_session(&case_variant).await.expect("delete distinct case session");
+        for (path, bytes) in &durable_bytes {
+            assert_eq!(
+                std::fs::read(path).expect("verify original data after distinct-case session"),
+                *bytes,
+                "{}",
+                path.display()
+            );
+        }
+        assert_eq!(
+            std::fs::read(&meta_path).expect("verify original metadata"),
+            original_meta
+        );
     }
 }

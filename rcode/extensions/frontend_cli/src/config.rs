@@ -8,6 +8,7 @@ use rcode_core::{
 };
 use rcode_protocol::{
     status_template_from_raw, DEFAULT_BOTTOM_STATUS_TEMPLATE, DEFAULT_TOP_STATUS_TEMPLATE,
+    DEFAULT_TURN_FOOTER_TEMPLATE,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -102,16 +103,22 @@ pub(crate) fn read_section(
                 DEFAULT_BOTTOM_STATUS_TEMPLATE,
             )
             .map_err(|_| ConfigReadError::Section)?;
-            Ok::<_, ConfigReadError>((top_status_bar, status_bar))
+            let turn_footer = status_template_from_raw(
+                object.and_then(|object| object.get("turn_footer")),
+                DEFAULT_TURN_FOOTER_TEMPLATE,
+            )
+            .map_err(|_| ConfigReadError::Section)?;
+            Ok::<_, ConfigReadError>((top_status_bar, status_bar, turn_footer))
         })
         .transpose()?;
     let mut config = match section {
         Some(section) => CliConfig::deserialize(section.clone()).map_err(|_| ConfigReadError::Section)?,
         None => CliConfig::default(),
     };
-    if let Some((top_status_bar, status_bar)) = status_templates {
+    if let Some((top_status_bar, status_bar, turn_footer)) = status_templates {
         config.top_status_bar = top_status_bar;
         config.status_bar = status_bar;
+        config.turn_footer = turn_footer;
     }
     if let Some(section) = section {
         config.history_file = resolve_history_file(section, context).map_err(ConfigReadError::Value)?;
@@ -216,6 +223,8 @@ pub struct CliConfig {
     pub top_status_bar: Vec<String>,
     /// Status-bar templates resolved by the TUI (`CLI-API-07`).
     pub status_bar: Vec<String>,
+    /// Independent per-turn reply footer templates in TUI mode (`CLI-API-07`).
+    pub turn_footer: Vec<String>,
     /// Named or hexadecimal divider color (`CLI-API-07`).
     pub divider_color: String,
     /// TUI key chords; compiled only with the opt-in `tui` feature (`CLI-EXC-03`).
@@ -239,6 +248,10 @@ impl Default for CliConfig {
                 .map(|template| (*template).to_string())
                 .collect(),
             status_bar: DEFAULT_BOTTOM_STATUS_TEMPLATE
+                .iter()
+                .map(|template| (*template).to_string())
+                .collect(),
+            turn_footer: DEFAULT_TURN_FOOTER_TEMPLATE
                 .iter()
                 .map(|template| (*template).to_string())
                 .collect(),
@@ -409,6 +422,49 @@ mod tests {
         assert!(configured.top_status_bar.is_empty());
         assert_eq!(configured.status_bar, vec!["custom"]);
     }
+
+    #[test]
+    fn turn_footer_uses_shared_default_and_allows_empty_override() {
+        let expected = DEFAULT_TURN_FOOTER_TEMPLATE
+            .iter()
+            .map(|template| (*template).to_string())
+            .collect::<Vec<_>>();
+        let absent_section =
+            read_section(None, &context(Some("/home/user"))).expect("defaults resolve");
+        assert_eq!(absent_section.turn_footer, expected);
+
+        let omitted = read(json!({}), Some("/home/user")).expect("omitted footer uses default");
+        assert_eq!(omitted.turn_footer, expected);
+
+        let independently_configured = read(
+            json!({ "top_status_bar": [], "status_bar": ["custom"] }),
+            Some("/home/user"),
+        )
+        .expect("status bars and footer resolve independently");
+        assert_eq!(independently_configured.turn_footer, expected);
+
+        let disabled = read(
+            json!({ "turn_footer": [], "status_bar": ["custom"] }),
+            Some("/home/user"),
+        )
+        .expect("empty footer is valid");
+        assert!(disabled.turn_footer.is_empty());
+        assert_eq!(disabled.status_bar, vec!["custom"]);
+    }
+
+    #[test]
+    fn malformed_turn_footer_templates_are_rejected_value_free() {
+        for value in [json!(null), json!(["safe", 7]), json!(false), json!({})] {
+            let error = read(json!({ "turn_footer": value }), Some("/home/user"))
+                .expect_err("invalid footer template rejects");
+            assert!(matches!(error, ConfigReadError::Section));
+            assert_eq!(
+                error.to_string(),
+                "invalid 'frontend_cli' configuration section"
+            );
+        }
+    }
+
 
     #[test]
     fn malformed_status_templates_are_rejected_value_free() {

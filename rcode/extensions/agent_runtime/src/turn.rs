@@ -27,12 +27,12 @@ use rcode_protocol::{
     LlmProvider, LlmRequest, LlmRequestHookPayload, LlmRequestSentEvent, LlmResponse,
     LlmResponseChunkEvent, LlmResponseCompletedEvent, LlmResponseHookPayload, LlmStreamEvent,
     LlmThinkingChunkEvent, ModelSpec, NativeContinuationCapability, NativeContinuationDialect,
-    ProviderContinuation, ProviderRegistry, Role, SessionLease, SessionModelConfig, ThinkingDisplay,
-    PromptCacheCandidate, PromptCacheContext,
+    ProviderContinuation, ProviderRegistry, Role, SessionLease, SessionModelConfig,
+    ThinkingDisplay, TurnDisplayAnchor, PromptCacheCandidate, PromptCacheContext,
     TokenUsage, ToolCallRequest, ToolCallResult, ToolDefinition, ToolExecutor, ToolRegistry,
     TurnCompleteHookPayload, TurnCompletionStatus, TurnId, TurnInputHookPayload, TurnMetricsView,
     TurnStartedEvent, TurnState, TurnSubmittedEvent, PROVIDER_CONTINUATION_KEY,
-    THINKING_DISPLAY_KEY, validate_tool_history,
+    THINKING_DISPLAY_KEY, TURN_DISPLAY_ANCHOR_KEY, validate_tool_history,
 };
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
@@ -196,8 +196,14 @@ async fn append_history_message(
     turn_scope: &Scope,
     agent_id: &AgentId,
     lease: &Arc<dyn SessionLease>,
-    message: DialogMessage,
+    mut message: DialogMessage,
+    anchor: Option<&TurnDisplayAnchor>,
 ) -> CoreResult<()> {
+    if let Some(anchor) = anchor {
+        set_turn_display_anchor(&mut message, anchor)?;
+    } else {
+        message.extra.remove(TURN_DISPLAY_ANCHOR_KEY);
+    }
     if let Some(settlement) = turn_scope.service::<SettlementRegistry>() {
         settlement
             .append_message(turn_scope, agent_id, lease, message)
@@ -205,6 +211,19 @@ async fn append_history_message(
     } else {
         lease.append_message(agent_id, message).await
     }
+}
+
+fn set_turn_display_anchor(
+    message: &mut DialogMessage,
+    anchor: &TurnDisplayAnchor,
+) -> CoreResult<()> {
+    message.extra.remove(TURN_DISPLAY_ANCHOR_KEY);
+    let value = serde_json::to_value(anchor)
+        .map_err(|_| CoreError::Config("failed to serialize turn display anchor".to_string()))?;
+    message
+        .extra
+        .insert(TURN_DISPLAY_ANCHOR_KEY.to_string(), value);
+    Ok(())
 }
 
 fn validate_tool_calls(calls: &[ToolCallRequest]) -> CoreResult<()> {
@@ -357,17 +376,21 @@ fn validate_native_binding(
 fn mask_request_message_keys(request: &mut LlmRequest) {
     request.extra.remove(THINKING_DISPLAY_KEY);
     request.extra.remove(PROVIDER_CONTINUATION_KEY);
+    request.extra.remove(TURN_DISPLAY_ANCHOR_KEY);
     for message in &mut request.messages {
         message.extra.remove(THINKING_DISPLAY_KEY);
         message.extra.remove(PROVIDER_CONTINUATION_KEY);
+        message.extra.remove(TURN_DISPLAY_ANCHOR_KEY);
     }
 }
 
 fn mask_response_keys(response: &mut LlmResponse) {
     response.extra.remove(THINKING_DISPLAY_KEY);
     response.extra.remove(PROVIDER_CONTINUATION_KEY);
+    response.extra.remove(TURN_DISPLAY_ANCHOR_KEY);
     response.message.extra.remove(THINKING_DISPLAY_KEY);
     response.message.extra.remove(PROVIDER_CONTINUATION_KEY);
+    response.message.extra.remove(TURN_DISPLAY_ANCHOR_KEY);
 }
 
 
@@ -842,8 +865,19 @@ impl RuntimeCore {
         }
 
         let user_message = DialogMessage::user(hook_payload.input, now_ms());
-        if let Err(error) =
-            append_history_message(turn_scope, &agent.agent_id, lease, user_message).await {
+        let input_anchor = match execution_metrics.execution_input_anchor(&session.session_id) {
+            Ok(anchor) => anchor,
+            Err(error) => return TurnOutcome::failed(error),
+        };
+        if let Err(error) = append_history_message(
+            turn_scope,
+            &agent.agent_id,
+            lease,
+            user_message,
+            Some(&input_anchor),
+        )
+        .await
+        {
             return TurnOutcome::failed(error);
         }
 
@@ -893,8 +927,19 @@ impl RuntimeCore {
         }
 
         let task_message = DialogMessage::user(task.to_string(), now_ms());
-        if let Err(error) =
-            append_history_message(turn_scope, &agent.agent_id, lease, task_message).await {
+        let input_anchor = match execution_metrics.execution_input_anchor(&session.session_id) {
+            Ok(anchor) => anchor,
+            Err(error) => return TurnOutcome::failed(error),
+        };
+        if let Err(error) = append_history_message(
+            turn_scope,
+            &agent.agent_id,
+            lease,
+            task_message,
+            Some(&input_anchor),
+        )
+        .await
+        {
             return TurnOutcome::failed(error);
         }
         self.execute_loop(
@@ -980,8 +1025,15 @@ impl RuntimeCore {
                 notice
                     .extra
                     .insert("mailbox_to".to_string(), message.to.0.clone().into());
-                if let Err(error) =
-                    append_history_message(turn_scope, &agent.agent_id, lease, notice).await {
+                if let Err(error) = append_history_message(
+                    turn_scope,
+                    &agent.agent_id,
+                    lease,
+                    notice,
+                    None,
+                )
+                .await
+                {
                     return TurnOutcome::failed(error);
                 }
             }
@@ -1292,7 +1344,7 @@ impl RuntimeCore {
                 Err(error) => return TurnOutcome::failed(error),
             };
             let provider_usage = response.usage.measured;
-            let provider_finish_reason = response.finish_reason;
+            let trusted_finish_reason = response.finish_reason;
             if attempt.is_some() {
                 execution_metrics.observe_provider(provider_usage);
             }
@@ -1326,7 +1378,7 @@ impl RuntimeCore {
                 return TurnOutcome::failed(error);
             }
             if matches!(
-                provider_finish_reason,
+                trusted_finish_reason,
                 FinishReason::Stop | FinishReason::ToolCalls
             ) {
                 let candidate = attempt
@@ -1374,6 +1426,7 @@ impl RuntimeCore {
             let mut assistant = response.message;
             // Only this turn's completed thinking may persist; provider-supplied keys never survive.
             assistant.extra.remove(THINKING_DISPLAY_KEY);
+            assistant.extra.remove(TURN_DISPLAY_ANCHOR_KEY);
             if let Some(thinking) = completed_thinking {
                 if let Ok(display) = serde_json::to_value(ThinkingDisplay {
                     turn_id: turn_id.clone(),
@@ -1410,12 +1463,36 @@ impl RuntimeCore {
             } else {
                 None
             };
+            let final_reply_anchor = if trusted_finish_reason == FinishReason::Stop
+                && assistant.role == Role::Assistant
+                && !assistant.content.is_empty()
+                && !has_tool_calls
+                && assistant.tool_call_id.is_none()
+            {
+                match execution_metrics.final_reply_anchor(&session.session_id) {
+                    Ok(anchor) => {
+                        if let Err(error) = set_turn_display_anchor(&mut assistant, &anchor) {
+                            return TurnOutcome::failed(error);
+                        }
+                        Some(anchor)
+                    }
+                    Err(error) => return TurnOutcome::failed(error),
+                }
+            } else {
+                None
+            };
             if let Some((_, batch)) = batch.as_ref() {
                 if let Err(error) = batch.flush_assistant().await {
                     return TurnOutcome::failed(error);
                 }
-            } else if let Err(error) =
-                append_history_message(turn_scope, &agent.agent_id, lease, assistant.clone()).await
+            } else if let Err(error) = append_history_message(
+                turn_scope,
+                &agent.agent_id,
+                lease,
+                assistant.clone(),
+                final_reply_anchor.as_ref(),
+            )
+            .await
             {
                 return TurnOutcome::failed(error);
             }
@@ -1425,9 +1502,11 @@ impl RuntimeCore {
                     value,
                 });
             }
-            if !native_history.is_empty() || committed_native.last().map_or(false, |state| {
-                state.index == authoritative_messages.len()
-            }) {
+            if !native_history.is_empty()
+                || committed_native.last().map_or(false, |state| {
+                    state.index == authoritative_messages.len()
+                })
+            {
                 if let Some(attempt) = attempt.as_ref() {
                     let Some(capability) = attempt.capability.as_ref() else {
                         return TurnOutcome::failed(

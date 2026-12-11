@@ -29,9 +29,13 @@ use rcode_protocol::{
 };
 use std::sync::{Arc, Mutex};
 
+/// Maximum number of exact execution records accepted by one metrics lookup.
+pub(crate) const MAX_TURN_METRICS_RECORD_IDS: usize = 2_000;
+/// Maximum number of child replies returned by one standalone replay read.
+pub(crate) const MAX_SESSION_REPLAY_CHILD_REPLIES: usize = 2_000;
+
 /// Event source recorded on every event published by this extension.
 pub(crate) const SOURCE: &str = "agent_runtime";
-
 /// Soft ordering hints: optional providers/stores/tools initialize first when composed.
 const AFTER: &[&str] = &[
     "config_loader",

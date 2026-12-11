@@ -2,11 +2,32 @@
 
 use crate::config::CliConfig;
 use async_trait::async_trait;
-use rcode_core::CoreResult;
+use rcode_core::{CoreResult, ScopeId};
 use rcode_protocol::{CommandSpec, SessionId, SessionMeta, TurnId};
+#[cfg(feature = "tui")]
+use rcode_protocol::{SessionReplay, TurnDisplayAnchor, TurnMetricsView};
 use std::collections::{HashMap, HashSet};
 #[cfg(feature = "tui")]
 use std::collections::BTreeMap;
+
+ 
+/// Identity of the provider response that produced visible answer output.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AnswerOrigin {
+    pub(crate) session_id: SessionId,
+    pub(crate) agent_id: rcode_protocol::AgentId,
+    pub(crate) turn_id: TurnId,
+    pub(crate) turn_scope: ScopeId,
+}
+
+/// Opaque identity of an answer block owned by one session transcript.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AnswerOutputHandle {
+    pub(crate) session_id: SessionId,
+    pub(crate) transcript_id: u64,
+    pub(crate) block_id: u64,
+}
+ 
 
 /// Visual classification of one output write.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,6 +110,44 @@ pub(crate) trait Surface: Send {
         self.write_session(session_id, kind, content, stream_chunk).await
     }
 
+    /// Writes visible provider answer output and returns its originating transcript block, if any.
+    async fn write_answer(
+        &mut self,
+        origin: &AnswerOrigin,
+        destination: Option<&SessionId>,
+        content: &str,
+        stream_chunk: bool,
+    ) -> CoreResult<Option<AnswerOutputHandle>> {
+        self.write_session_turn(
+            destination,
+            &origin.turn_id,
+            OutputKind::Content,
+            content,
+            stream_chunk,
+        )
+        .await?;
+        Ok(None)
+    }
+
+    /// Marks the answer block with its validated durable final-reply identity.
+    #[cfg(feature = "tui")]
+    async fn mark_final_reply(
+        &mut self,
+        _handle: &AnswerOutputHandle,
+        _anchor: TurnDisplayAnchor,
+        _accepted_content: &str,
+    ) -> CoreResult<bool> {
+        Ok(false)
+    }
+
+    /// Closes answer streaming state for exactly one provider response.
+    async fn finish_answer_stream(
+        &mut self,
+        _origin: &AnswerOrigin,
+        _destination: Option<&SessionId>,
+    ) -> CoreResult<()> {
+        Ok(())
+    }
     /// Writes tool output with its call identity so concurrent tool streams remain isolated.
     async fn write_session_tool(
         &mut self,
@@ -133,6 +192,29 @@ pub(crate) trait Surface: Send {
         Ok(())
     }
 
+    /// Seeds root history and eligible child replies from a typed durable replay.
+    ///
+    /// The returned record IDs identify only anchors retained by this surface.
+    #[cfg(feature = "tui")]
+    async fn seed_session_replay(
+        &mut self,
+        session_id: &SessionId,
+        replay: SessionReplay,
+    ) -> CoreResult<Vec<String>> {
+        self.seed_session_history(session_id, &replay.root_messages)
+            .await?;
+        Ok(Vec::new())
+    }
+
+    /// Hydrates metrics only for retained transcript anchors in this session.
+    #[cfg(feature = "tui")]
+    async fn hydrate_turn_footer_metrics(
+        &mut self,
+        _session_id: &SessionId,
+        _metrics: Vec<TurnMetricsView>,
+    ) -> CoreResult<()> {
+        Ok(())
+    }
 
     /// Discards a transcript after its session has been successfully deleted.
     async fn forget_session(&mut self, _session_id: &SessionId) -> CoreResult<()> {

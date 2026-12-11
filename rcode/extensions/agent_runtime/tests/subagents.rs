@@ -13,9 +13,10 @@ use rcode_core::{
 };
 use rcode_protocol::{
     hooks, keys, topics, AgentId, ArtifactEntry, ContextMode, DialogMessage, LlmRequest,
-    LlmResponse, Role, SessionStore, SubagentResult, SubagentResultHookPayload,
-    SubagentSpawnHookPayload, SubagentSpawner, ThinkingLevel, ToolCallRequest, ToolCallResult,
-    TurnCompletionStatus, TurnId, WorkspacePolicy,
+    LlmRequestHookPayload, LlmResponse, Role, SessionStore, SubagentResult,
+    SubagentResultHookPayload, SubagentSpawnHookPayload, SubagentSpawner, ThinkingLevel,
+    TokenMeasurements, ToolCallRequest, ToolCallResult, TurnCompletionStatus,
+    TurnDisplayAnchorKind, TurnId, WorkspacePolicy, TURN_DISPLAY_ANCHOR_KEY,
 };
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -32,6 +33,30 @@ fn rewrite_subagent_result_id<'a>(
     })
 }
 
+fn short_circuit_child_llm<'a>(
+    scope: &'a Scope,
+    payload: &'a mut LlmRequestHookPayload,
+) -> BoxFuture<'a, CoreResult<HookOutcome>> {
+    Box::pin(async move {
+        let context = scope
+            .get_inherited(&keys::AGENT_CONTEXT)?
+            .expect("agent context");
+        if context.depth > 0 {
+            let mut response = common::text_response("short-circuited child reply");
+            response.usage.measured = TokenMeasurements {
+                input_tokens: Some(89),
+                output_tokens: Some(34),
+                cache_read_input_tokens: None,
+                cache_write_input_tokens: None,
+            };
+            payload.short_circuit_response = Some(response);
+            Ok(HookOutcome::ShortCircuit)
+        } else {
+            Ok(HookOutcome::Continue)
+        }
+    })
+}
+
 
 fn last_user_content(request: &LlmRequest) -> String {
     request
@@ -41,6 +66,16 @@ fn last_user_content(request: &LlmRequest) -> String {
         .find(|message| message.role == Role::User)
         .map(|message| message.content.clone())
         .unwrap_or_default()
+}
+fn turn_display_anchor(message: &DialogMessage) -> rcode_protocol::TurnDisplayAnchor {
+    serde_json::from_value(
+        message
+            .extra
+            .get(TURN_DISPLAY_ANCHOR_KEY)
+            .expect("runtime display anchor persisted")
+            .clone(),
+    )
+    .expect("valid runtime display anchor")
 }
 
 fn has_tool_result(request: &LlmRequest) -> bool {
@@ -336,6 +371,372 @@ async fn isolated_subagent_gets_fresh_history_and_emits_tree_events() {
             .1
             .iter()
             .any(|message| message.content == "sub answer"));
+        let parent_input = parent_entry
+            .1
+            .iter()
+            .find(|message| message.role == Role::User && message.content == "parent ask")
+            .expect("root input history");
+        let parent_input_anchor = turn_display_anchor(parent_input);
+        assert_eq!(parent_input_anchor.kind, TurnDisplayAnchorKind::ExecutionInput);
+        assert_eq!(
+            parent_input_anchor.record_id,
+            root_metrics.record.record_id
+        );
+        assert_eq!(
+            parent_input_anchor.root_record_id,
+            root_metrics.record.record_id
+        );
+        assert_eq!(parent_input_anchor.parent_record_id, None);
+        let parent_reply = parent_entry
+            .1
+            .iter()
+            .find(|message| message.role == Role::Assistant && message.content == "parent done")
+            .expect("root accepted final reply");
+        let parent_reply_anchor = turn_display_anchor(parent_reply);
+        assert_eq!(parent_reply_anchor.kind, TurnDisplayAnchorKind::FinalReply);
+        assert_eq!(parent_reply_anchor.record_id, root_metrics.record.record_id);
+        assert_eq!(parent_reply_anchor.root_reply_ordinal, None);
+        let child_input = child_entry
+            .1
+            .iter()
+            .find(|message| message.role == Role::User && message.content == "sub task")
+            .expect("child input history");
+        let child_input_anchor = turn_display_anchor(child_input);
+        assert_eq!(child_input_anchor.kind, TurnDisplayAnchorKind::ExecutionInput);
+        assert_eq!(child_input_anchor.record_id, child_metrics.record.record_id);
+        assert_eq!(child_input_anchor.root_record_id, root_metrics.record.record_id);
+        assert_eq!(
+            child_input_anchor.parent_record_id.as_deref(),
+            Some(root_metrics.record.record_id.as_str())
+        );
+        assert_eq!(
+            child_input_anchor.parent_agent_id.as_ref(),
+            Some(&parent_context.agent_id)
+        );
+        let child_reply = child_entry
+            .1
+            .iter()
+            .find(|message| message.role == Role::Assistant && message.content == "sub answer")
+            .expect("child accepted final reply");
+        let child_reply_anchor = turn_display_anchor(child_reply);
+        assert_eq!(child_reply_anchor.kind, TurnDisplayAnchorKind::FinalReply);
+        assert_eq!(child_reply_anchor.record_id, child_metrics.record.record_id);
+        assert_eq!(child_reply_anchor.root_record_id, root_metrics.record.record_id);
+        assert_eq!(
+            child_reply_anchor.parent_record_id.as_deref(),
+            Some(root_metrics.record.record_id.as_str())
+        );
+        assert_eq!(child_reply_anchor.root_reply_ordinal, Some(1));
+        harness.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn child_llm_short_circuit_reply_is_anchored_without_provider_measurements() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "fake".to_string(),
+            stream_responses: false,
+            ..AgentRuntimeConfig::default()
+        };
+        let responder: Respond = Arc::new(
+            |_scope: Scope,
+             request: LlmRequest,
+             _index: usize|
+             -> BoxFuture<'static, CoreResult<LlmResponse>> {
+                Box::pin(async move {
+                    let response = if last_is_tool_result(&request) {
+                        common::text_response("root answer")
+                    } else {
+                        common::tool_response(
+                            "delegating",
+                            vec![common::tool_call("short-call", "delegate", &[])],
+                        )
+                    };
+                    Ok(response)
+                })
+            },
+        );
+        let provider = FakeProvider::new("fake", responder);
+        let store = MemoryStore::new();
+        let outcomes: SpawnOutcomes = Arc::new(Mutex::new(Vec::new()));
+        let executor = delegate_executor(
+            Arc::clone(&outcomes),
+            "short child task",
+            ContextMode::Isolated,
+            None,
+        );
+        let provider_setup = Arc::clone(&provider);
+        let store_setup = Arc::clone(&store);
+        let harness = Harness::start(&config, move |root, providers, _tools| {
+            providers.register(as_provider(provider_setup)).unwrap();
+            root.register_service::<dyn rcode_protocol::ToolExecutor>(as_executor(executor))
+                .unwrap();
+            root.register_service::<dyn SessionStore>(as_store(store_setup))
+                .unwrap();
+        })
+        .await;
+        harness
+            .root
+            .hooks()
+            .register(&hooks::LLM_BEFORE_REQUEST, 0, short_circuit_child_llm)
+            .unwrap();
+
+        let session = harness.create_session().await;
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        let mut spawned = harness.subscribe(&topics::AGENT_SUBAGENT_SPAWNED);
+        let mut subagent_completed = harness.subscribe(&topics::AGENT_SUBAGENT_COMPLETED);
+        harness
+            .submit(&session.session_id, "short-child", "root task")
+            .await;
+        let done =
+            Harness::next_completion(&mut completed, &TurnId::new("short-child")).await;
+        assert_eq!(done.status, TurnCompletionStatus::Completed);
+        assert_eq!(done.final_content.as_deref(), Some("root answer"));
+        let root_record = &done
+            .turn_metrics
+            .as_ref()
+            .expect("root live metrics")
+            .record;
+
+        let child_id = spawned
+            .recv()
+            .await
+            .expect("child spawn")
+            .payload
+            .child_agent_id
+            .clone();
+        let child_done = subagent_completed
+            .recv()
+            .await
+            .expect("child completion");
+        assert_eq!(child_done.payload.child_agent_id, child_id);
+        assert_eq!(child_done.payload.output, "short-circuited child reply");
+        let child_metrics = child_done
+            .payload
+            .turn_metrics
+            .as_ref()
+            .expect("child live metrics");
+        assert_eq!(child_metrics.record.totals.completed_responses, 0);
+        assert_eq!(child_metrics.record.totals.input_tokens.known_sum, 0);
+        assert_eq!(child_metrics.record.totals.output_tokens.known_sum, 0);
+
+        let outcomes = outcomes.lock().unwrap();
+        let child_result = outcomes[0]
+            .as_ref()
+            .expect("child short-circuit succeeds");
+        assert_eq!(child_result.output, "short-circuited child reply");
+        assert_eq!(provider.call_count(), 2);
+
+        let child_history = store.messages(&session.session_id, &child_id);
+        let child_reply = child_history
+            .iter()
+            .find(|message| {
+                message.role == Role::Assistant
+                    && message.content == "short-circuited child reply"
+            })
+            .expect("short-circuit reply persisted for replay");
+        let anchor = turn_display_anchor(child_reply);
+        assert_eq!(anchor.kind, TurnDisplayAnchorKind::FinalReply);
+        assert_eq!(anchor.record_id, child_metrics.record.record_id);
+        assert_eq!(anchor.root_record_id, root_record.record_id);
+        assert_eq!(anchor.root_reply_ordinal, Some(1));
+        harness.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn nested_child_reply_anchors_share_the_actual_root_execution() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "fake".to_string(),
+            stream_responses: false,
+            ..AgentRuntimeConfig::default()
+        };
+        let provider = FakeProvider::new(
+            "fake",
+            Arc::new(
+                |scope: Scope,
+                 request: LlmRequest,
+                 _index: usize|
+                 -> BoxFuture<'static, CoreResult<LlmResponse>> {
+                    Box::pin(async move {
+                        let context = scope
+                            .get_inherited(&keys::AGENT_CONTEXT)?
+                            .expect("agent context");
+                        let response = match (context.depth, last_is_tool_result(&request)) {
+                            (0, true) => common::text_response("root answer"),
+                            (0, false) => common::tool_response(
+                                "delegating",
+                                vec![common::tool_call("spawn-child", "spawn-child", &[])],
+                            ),
+                            (1, true) => common::text_response("child answer"),
+                            (1, false) => common::tool_response(
+                                "delegating",
+                                vec![common::tool_call(
+                                    "spawn-grandchild",
+                                    "spawn-grandchild",
+                                    &[],
+                                )],
+                            ),
+                            (2, false) => common::text_response("grandchild answer"),
+                            _ => {
+                                return Err(CoreError::Config(
+                                    "unexpected nested subagent request".to_string(),
+                                ))
+                            }
+                        };
+                        Ok(response)
+                    })
+                },
+            ),
+        );
+        let executor = FakeExecutor::new(Arc::new(
+            |scope: Scope,
+             _batch_id: String,
+             calls: Vec<ToolCallRequest>|
+             -> BoxFuture<'static, CoreResult<Vec<ToolCallResult>>> {
+                Box::pin(async move {
+                    let context = scope
+                        .get_inherited(&keys::AGENT_CONTEXT)?
+                        .expect("agent context");
+                    let task = match context.depth {
+                        0 => "child task",
+                        1 => "grandchild task",
+                        _ => {
+                            return Err(CoreError::Config(
+                                "unexpected nested tool execution".to_string(),
+                            ))
+                        }
+                    };
+                    let spawner = scope.require_service::<dyn SubagentSpawner>()?;
+                    let result = spawner
+                        .run_subagent(
+                            &scope,
+                            None,
+                            subagent_spec(task, ContextMode::Isolated),
+                        )
+                        .await?;
+                    let expected = if context.depth == 0 {
+                        "child answer"
+                    } else {
+                        "grandchild answer"
+                    };
+                    assert_eq!(result.status, TurnCompletionStatus::Completed);
+                    assert_eq!(result.output, expected);
+                    Ok(common::ok_results(&calls))
+                })
+            },
+        ));
+        let store = MemoryStore::new();
+        let provider_setup = Arc::clone(&provider);
+        let executor_setup = Arc::clone(&executor);
+        let store_setup = Arc::clone(&store);
+        let harness = Harness::start(&config, move |root, providers, _tools| {
+            providers.register(as_provider(provider_setup)).unwrap();
+            root.register_service::<dyn rcode_protocol::ToolExecutor>(as_executor(executor_setup))
+                .unwrap();
+            root.register_service::<dyn SessionStore>(as_store(store_setup))
+                .unwrap();
+        })
+        .await;
+
+        let session = harness.create_session().await;
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        let mut spawned = harness.subscribe(&topics::AGENT_SUBAGENT_SPAWNED);
+        harness.submit(&session.session_id, "nested-root", "root task").await;
+        let done =
+            Harness::next_completion(&mut completed, &TurnId::new("nested-root")).await;
+        assert_eq!(done.status, TurnCompletionStatus::Completed);
+        assert_eq!(done.final_content.as_deref(), Some("root answer"));
+        let root_record = &done
+            .turn_metrics
+            .as_ref()
+            .expect("root live metrics")
+            .record;
+        let child_id = spawned.recv().await.expect("child spawn").payload.child_agent_id.clone();
+        let grandchild_id = spawned
+            .recv()
+            .await
+            .expect("grandchild spawn")
+            .payload
+            .child_agent_id
+            .clone();
+        let root_agent = AgentId::new(format!("{}.agent-0", session.session_id.0));
+        let root_history = store.messages(&session.session_id, &root_agent);
+        let child_history = store.messages(&session.session_id, &child_id);
+        let grandchild_history = store.messages(&session.session_id, &grandchild_id);
+
+        let root_input = turn_display_anchor(
+            root_history
+                .iter()
+                .find(|message| message.content == "root task")
+                .expect("root input history"),
+        );
+        let root_reply = turn_display_anchor(
+            root_history
+                .iter()
+                .find(|message| message.content == "root answer")
+                .expect("root final history"),
+        );
+        let child_input = turn_display_anchor(
+            child_history
+                .iter()
+                .find(|message| message.content == "child task")
+                .expect("child input history"),
+        );
+        let child_reply = turn_display_anchor(
+            child_history
+                .iter()
+                .find(|message| message.content == "child answer")
+                .expect("child final history"),
+        );
+        let grandchild_input = turn_display_anchor(
+            grandchild_history
+                .iter()
+                .find(|message| message.content == "grandchild task")
+                .expect("grandchild input history"),
+        );
+        let grandchild_reply = turn_display_anchor(
+            grandchild_history
+                .iter()
+                .find(|message| message.content == "grandchild answer")
+                .expect("grandchild final history"),
+        );
+
+        assert_eq!(root_input.kind, TurnDisplayAnchorKind::ExecutionInput);
+        assert_eq!(root_input.record_id, root_record.record_id);
+        assert_eq!(root_input.root_record_id, root_record.record_id);
+        assert_eq!(root_input.parent_record_id, None);
+        assert_eq!(root_reply.kind, TurnDisplayAnchorKind::FinalReply);
+        assert_eq!(root_reply.root_reply_ordinal, None);
+
+        assert_eq!(child_input.kind, TurnDisplayAnchorKind::ExecutionInput);
+        assert_eq!(child_input.root_record_id, root_record.record_id);
+        assert_eq!(
+            child_input.parent_record_id.as_deref(),
+            Some(root_record.record_id.as_str())
+        );
+        assert_eq!(child_input.parent_agent_id.as_ref(), Some(&root_agent));
+        assert_eq!(child_reply.root_record_id, root_record.record_id);
+
+        assert_eq!(grandchild_input.kind, TurnDisplayAnchorKind::ExecutionInput);
+        assert_eq!(grandchild_input.root_record_id, root_record.record_id);
+        assert_eq!(
+            grandchild_input.parent_record_id.as_deref(),
+            Some(child_input.record_id.as_str())
+        );
+        assert_eq!(grandchild_input.parent_agent_id.as_ref(), Some(&child_id));
+        assert_eq!(grandchild_reply.kind, TurnDisplayAnchorKind::FinalReply);
+        assert_eq!(grandchild_reply.root_record_id, root_record.record_id);
+        assert_eq!(
+            grandchild_reply.parent_record_id.as_deref(),
+            Some(child_input.record_id.as_str())
+        );
+        assert_eq!(grandchild_reply.root_reply_ordinal, Some(1));
+        assert_eq!(child_reply.root_reply_ordinal, Some(2));
         harness.stop().await;
     })
     .await;
@@ -2830,6 +3231,73 @@ async fn resume_uses_existing_child_history_and_parent_lease() {
             .tool_calls
             .iter()
             .all(|call| call.id != "parent-call-1" && call.id != "parent-call-2")));
+        let root_record = &done
+            .turn_metrics
+            .as_ref()
+            .expect("root live metrics")
+            .record;
+        let initial_task = history
+            .iter()
+            .find(|message| message.role == Role::User && message.content == "initial child task")
+            .expect("initial child execution input");
+        let initial_task_anchor = turn_display_anchor(initial_task);
+        assert_eq!(initial_task_anchor.kind, TurnDisplayAnchorKind::ExecutionInput);
+        assert_eq!(&initial_task_anchor.agent_id, child_id);
+        assert_eq!(initial_task_anchor.turn_id, first_turn);
+        assert_eq!(initial_task_anchor.root_record_id, root_record.record_id);
+        assert_eq!(
+            initial_task_anchor.parent_record_id.as_deref(),
+            Some(root_record.record_id.as_str())
+        );
+        assert_eq!(
+            initial_task_anchor.parent_agent_id.as_ref(),
+            Some(&root_agent)
+        );
+        assert_eq!(initial_task_anchor.root_reply_ordinal, None);
+        let resumed_task = history
+            .iter()
+            .find(|message| message.role == Role::User && message.content == "resumed child task")
+            .expect("resumed child execution input");
+        let resumed_task_anchor = turn_display_anchor(resumed_task);
+        assert_eq!(resumed_task_anchor.kind, TurnDisplayAnchorKind::ExecutionInput);
+        assert_eq!(&resumed_task_anchor.agent_id, child_id);
+        assert_eq!(resumed_task_anchor.turn_id, resumed_turn);
+        assert_eq!(resumed_task_anchor.root_record_id, root_record.record_id);
+        assert_eq!(
+            resumed_task_anchor.parent_record_id.as_deref(),
+            Some(root_record.record_id.as_str())
+        );
+        assert_eq!(
+            resumed_task_anchor.parent_agent_id.as_ref(),
+            Some(&root_agent)
+        );
+        assert_ne!(initial_task_anchor.record_id, resumed_task_anchor.record_id);
+        let initial_reply = history
+            .iter()
+            .find(|message| message.role == Role::Assistant && message.content == "answer-initial")
+            .expect("initial accepted child reply");
+        let initial_reply_anchor = turn_display_anchor(initial_reply);
+        assert_eq!(initial_reply_anchor.kind, TurnDisplayAnchorKind::FinalReply);
+        assert_eq!(initial_reply_anchor.record_id, initial_task_anchor.record_id);
+        assert_eq!(initial_reply_anchor.root_record_id, root_record.record_id);
+        assert_eq!(initial_reply_anchor.root_reply_ordinal, Some(1));
+        let resumed_reply = history
+            .iter()
+            .find(|message| message.role == Role::Assistant && message.content == "answer-resumed")
+            .expect("resumed accepted child reply");
+        let resumed_reply_anchor = turn_display_anchor(resumed_reply);
+        assert_eq!(resumed_reply_anchor.kind, TurnDisplayAnchorKind::FinalReply);
+        assert_eq!(resumed_reply_anchor.record_id, resumed_task_anchor.record_id);
+        assert_eq!(resumed_reply_anchor.root_record_id, root_record.record_id);
+        assert_eq!(resumed_reply_anchor.root_reply_ordinal, Some(2));
+        assert_eq!(
+            initial_reply_anchor.parent_record_id.as_deref(),
+            Some(root_record.record_id.as_str())
+        );
+        assert_eq!(
+            resumed_reply_anchor.parent_record_id.as_deref(),
+            Some(root_record.record_id.as_str())
+        );
         assert_eq!(store.forks().len(), 1, "resuming must not fork again");
         assert_eq!(store.forks()[0].2, child_id.clone());
 

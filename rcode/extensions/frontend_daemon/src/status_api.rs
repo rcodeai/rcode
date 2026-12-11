@@ -4,10 +4,11 @@
 
 use rcode_core::{CoreError, CoreResult, ConfigSnapshot, Scope, ScopeId};
 use rcode_protocol::{
-    project_status_value, safe_status_title, scan_status_template, status_template_from_raw,
-    status_value_needs_summary, LiveSessionStatus, SessionController, SessionId,
-    SessionMeta, StatusDisplayInput, StatusTemplateError, StatusTemplateToken,
-    TurnMetricsSummary, DEFAULT_BOTTOM_STATUS_TEMPLATE, DEFAULT_TOP_STATUS_TEMPLATE,
+    project_status_value, project_turn_status_value, safe_status_title, scan_status_template,
+    status_template_from_raw, status_value_needs_summary, turn_status_value_needs_metrics,
+    LiveSessionStatus, SessionController, SessionId, SessionMeta, StatusDisplayInput,
+    StatusTemplateError, StatusTemplateToken, TurnMetricsSummary, DEFAULT_BOTTOM_STATUS_TEMPLATE,
+    DEFAULT_TOP_STATUS_TEMPLATE, DEFAULT_TURN_FOOTER_TEMPLATE,
 };
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -18,6 +19,8 @@ const SESSION_ATTACH_FAILED: &str = "session attachment failed";
 const STATUS_TEMPLATE_UNAVAILABLE: &str = "status template unavailable";
 const STATUS_TARGET_NOT_LIVE: &str = "status target is not live";
 const LIVE_STATUS_UNAVAILABLE: &str = "live status unavailable";
+
+const TURN_METRICS_UNAVAILABLE: &str = "turn metrics unavailable";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Bar {
@@ -118,6 +121,56 @@ pub(crate) async fn read(
     Ok(json!({"template": template, "values": values}))
 }
 
+pub(crate) async fn turn_status_get(
+    scope: &Scope,
+    session_id: &SessionId,
+    record_id: String,
+) -> CoreResult<Value> {
+    let config = scope.config();
+    let template = selected_turn_template(&config)
+        .map_err(|_| fixed_error(STATUS_TEMPLATE_UNAVAILABLE))?;
+    let selected_keys = selected_placeholders(&template);
+
+    let controller = scope
+        .service::<dyn SessionController>()
+        .ok_or_else(|| fixed_error(SESSION_CONTROLLER_UNAVAILABLE))?;
+    let initial_status = controller
+        .read_live_session_status(session_id, false)
+        .await
+        .map_err(|_| fixed_error(LIVE_STATUS_UNAVAILABLE))?
+        .ok_or_else(|| fixed_error(STATUS_TARGET_NOT_LIVE))?;
+    let initial_scope_id = initial_status.scope_id;
+
+    let record_ids = [record_id];
+    let metrics_result = controller
+        .load_turn_metrics_by_record_ids(session_id, &record_ids)
+        .await;
+    ensure_same_scope(&*controller, session_id, initial_scope_id).await?;
+    let mut metrics = metrics_result
+        .map_err(|_| fixed_error(TURN_METRICS_UNAVAILABLE))?
+        .ok_or_else(|| fixed_error(TURN_METRICS_UNAVAILABLE))?;
+    if metrics.len() != 1 {
+        return Err(fixed_error(TURN_METRICS_UNAVAILABLE));
+    }
+    let view = metrics
+        .pop()
+        .ok_or_else(|| fixed_error(TURN_METRICS_UNAVAILABLE))?;
+    if view.record.record_id != record_ids[0] {
+        return Err(fixed_error(TURN_METRICS_UNAVAILABLE));
+    }
+
+    let mut values = BTreeMap::new();
+    for key in selected_keys {
+        if turn_status_value_needs_metrics(key) {
+            if let Some(value) = project_turn_status_value(&view, key) {
+                values.insert(key.to_owned(), value);
+            }
+        }
+    }
+
+    Ok(json!({"template": template, "values": values}))
+}
+
 pub(crate) async fn list_stored(scope: &Scope) -> CoreResult<Value> {
     let controller = scope
         .service::<dyn SessionController>()
@@ -190,6 +243,17 @@ fn selected_template(
     bar: Bar,
 ) -> Result<Vec<String>, StatusTemplateError> {
     status_template_from_raw(status_template_raw(config, bar)?, bar.default_template())
+}
+
+fn selected_turn_template(
+    config: &ConfigSnapshot,
+) -> Result<Vec<String>, StatusTemplateError> {
+    let raw = match config.raw_section("frontend_cli") {
+        None => None,
+        Some(Value::Object(section)) => section.get("turn_footer"),
+        Some(_) => return Err(StatusTemplateError::ExpectedStringArray),
+    };
+    status_template_from_raw(raw, DEFAULT_TURN_FOOTER_TEMPLATE)
 }
 
 fn status_template_raw<'a>(

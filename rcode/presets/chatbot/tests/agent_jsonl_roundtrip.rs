@@ -21,6 +21,15 @@ use std::time::Duration;
 const PROVIDER_ID: &str = "chatbot-roundtrip-provider";
 const ASSISTANT_RESPONSE: &str = "chatbot-roundtrip-assistant-response";
 const USER_INPUT: &str = "chatbot-roundtrip-user-input";
+const TURN_REPLAY_ROOT_PROVIDER_ID: &str = "chatbot-turn-replay-root-provider";
+const TURN_REPLAY_CHILD_PROVIDER_ID: &str = "chatbot-turn-replay-child-provider";
+const TURN_REPLAY_ROOT_RESPONSE: &str = "chatbot-turn-replay-root-response";
+const TURN_REPLAY_CHILD_TASK: &str = "chatbot-turn-replay-child-task";
+const TURN_REPLAY_CHILD_RESPONSE: &str = "chatbot-turn-replay-child-response";
+const TURN_REPLAY_UNMATCHED_CHILD_MESSAGE: &str = "chatbot-turn-replay-unmatched-child-message";
+const TURN_REPLAY_UNREGISTERED_CHILD_MESSAGE: &str =
+    "chatbot-turn-replay-unregistered-child-message";
+const TURN_REPLAY_UNMATCHED_RECORD_ID: &str = "chatbot-turn-replay-unmatched-record";
 
 fn initial_config(data_dir: &Path) -> ConfigDocument {
     let agent_runtime = AgentRuntimeConfig {
@@ -44,6 +53,547 @@ fn initial_config(data_dir: &Path) -> ConfigDocument {
         }),
     );
     config
+}
+
+fn turn_replay_config(data_dir: &Path) -> ConfigDocument {
+    let mut subagent_roles = std::collections::BTreeMap::new();
+    subagent_roles.insert(
+        "reviewer".to_string(),
+        rcode_agent_runtime::SubagentRoleConfig {
+            description: "Returns a final answer for replay coverage".to_string(),
+            model: Some(format!(
+                "{TURN_REPLAY_CHILD_PROVIDER_ID}/chatbot-turn-replay-child-model"
+            )),
+            ..rcode_agent_runtime::SubagentRoleConfig::default()
+        },
+    );
+    let agent_runtime = AgentRuntimeConfig {
+        default_provider: TURN_REPLAY_ROOT_PROVIDER_ID.to_string(),
+        default_model: "chatbot-turn-replay-root-model".to_string(),
+        subagent_roles,
+        auto_create_session: true,
+        stream_responses: false,
+        max_retries: 0,
+        ..AgentRuntimeConfig::default()
+    };
+    let mut config = ConfigDocument::new();
+    config.insert(
+        "agent_runtime".to_string(),
+        serde_json::to_value(agent_runtime).expect("serialize turn-replay agent_runtime config"),
+    );
+    config.insert(
+        "session_store".to_string(),
+        serde_json::json!({
+            "backend": "jsonl",
+            "fsync_on_append": true,
+            "data_dir": data_dir.to_string_lossy()
+        }),
+    );
+    config.insert(
+        "tool_runtime".to_string(),
+        serde_json::json!({
+            "workspace_root": data_dir.to_string_lossy().to_string(),
+            "default_timeout_ms": 5_000,
+            "max_output_bytes": 1_024,
+            "allowed_commands": [],
+            "max_parallel_calls": 1,
+            "enable_builtin_fs": false,
+            "enable_builtin_command": false,
+            "enable_builtin_subagent_tool": true,
+            "enable_custom_subagent": false
+        }),
+    );
+    config
+}
+
+fn turn_display_anchor(message: &DialogMessage) -> rcode_protocol::TurnDisplayAnchor {
+    serde_json::from_value(
+        message
+            .extra
+            .get(rcode_protocol::TURN_DISPLAY_ANCHOR_KEY)
+            .expect("runtime-authored turn display anchor")
+            .clone(),
+    )
+    .expect("typed turn display anchor")
+}
+
+#[tokio::test]
+async fn turn_replay_reopens_jsonl_root_and_registered_child_with_exact_metrics() {
+    type ReplayProviderFuture<'a, T> =
+        std::pin::Pin<Box<dyn Future<Output = rcode_core::CoreResult<T>> + Send + 'a>>;
+
+    struct RootReplayProvider {
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl LlmProvider for RootReplayProvider {
+        fn id(&self) -> &str {
+            TURN_REPLAY_ROOT_PROVIDER_ID
+        }
+
+        fn complete<'life0, 'life1, 'life2, 'async_trait>(
+            &'life0 self,
+            _scope: &'life1 rcode_core::Scope,
+            request: &'life2 LlmRequest,
+        ) -> ReplayProviderFuture<'async_trait, LlmResponse>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            'life2: 'async_trait,
+            Self: 'async_trait,
+        {
+            let call = self
+                .calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let response = match call {
+                0 if request
+                    .tools
+                    .iter()
+                    .any(|tool| tool.name == "spawn_subagent") =>
+                {
+                    let arguments = serde_json::json!({
+                        "role": "reviewer",
+                        "task": TURN_REPLAY_CHILD_TASK,
+                        "context_mode": "isolated"
+                    })
+                    .as_object()
+                    .cloned()
+                    .expect("spawn_subagent arguments are an object");
+                    LlmResponse {
+                        message: DialogMessage::assistant(
+                            "delegating to reviewer",
+                            vec![rcode_protocol::ToolCallRequest {
+                                id: "turn-replay-spawn".to_string(),
+                                name: "spawn_subagent".to_string(),
+                                arguments,
+                            }],
+                            1,
+                        ),
+                        finish_reason: FinishReason::ToolCalls,
+                        usage: TokenUsage::default(),
+                        extra: serde_json::Map::new(),
+                    }
+                }
+                0 => {
+                    return Box::pin(async {
+                        Err(rcode_core::CoreError::External {
+                            extension: "chatbot-turn-replay-test".to_string(),
+                            message: "spawn_subagent was absent from the root request".to_string(),
+                        })
+                    });
+                }
+                1 => LlmResponse {
+                    message: DialogMessage::assistant(
+                        TURN_REPLAY_ROOT_RESPONSE,
+                        Vec::new(),
+                        1,
+                    ),
+                    finish_reason: FinishReason::Stop,
+                    usage: TokenUsage::default(),
+                    extra: serde_json::Map::new(),
+                },
+                _ => {
+                    return Box::pin(async {
+                        Err(rcode_core::CoreError::External {
+                            extension: "chatbot-turn-replay-test".to_string(),
+                            message: "unexpected extra root provider call".to_string(),
+                        })
+                    });
+                }
+            };
+            Box::pin(async move { Ok(response) })
+        }
+
+        fn stream<'life0, 'life1, 'life2, 'async_trait>(
+            &'life0 self,
+            _scope: &'life1 rcode_core::Scope,
+            _request: &'life2 LlmRequest,
+        ) -> ReplayProviderFuture<'async_trait, LlmEventStream>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            'life2: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async {
+                Err(rcode_core::CoreError::External {
+                    extension: "chatbot-turn-replay-test".to_string(),
+                    message: "the turn-replay test uses non-streaming responses".to_string(),
+                })
+            })
+        }
+    }
+
+    let temporary = tempfile::tempdir().expect("create isolated replay data directory");
+    let data_dir = temporary.path();
+    let session_id = rcode_protocol::SessionId::new("chatbot-turn-replay");
+    let turn_id = TurnId::new("chatbot-turn-replay-root-turn");
+    let checkpoint_backend = Arc::new(InMemoryCheckpointBackend::new());
+
+    let engine = EngineBuilder::new()
+        .register_arc(rcode_agent_runtime::create_extension().expect("agent_runtime factory"))
+        .expect("register agent_runtime")
+        .register_arc(rcode_session_store::create_extension().expect("session_store factory"))
+        .expect("register session_store")
+        .register_arc(rcode_tool_runtime::create_extension().expect("tool_runtime factory"))
+        .expect("register tool_runtime")
+        .with_initial_config(turn_replay_config(data_dir))
+        .with_root_checkpoint_participation(CheckpointParticipation::Stateless)
+        .with_checkpoint_preparation_timeout(Duration::from_secs(30))
+        .with_shutdown_timeout(Duration::from_secs(5))
+        .build()
+        .expect("build initial replay integration engine");
+    let root = engine.root_scope();
+    let checkpoint_service: Arc<dyn CheckpointBackend> = checkpoint_backend.clone();
+    root.register_service::<dyn CheckpointBackend>(checkpoint_service)
+        .expect("register in-memory checkpoint backend");
+    let root_provider = Arc::new(RootReplayProvider {
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let providers = Arc::new(ProviderRegistry::new());
+    providers
+        .register(root_provider.clone())
+        .expect("register root replay provider");
+    providers
+        .register(Arc::new(MockProvider::new(
+            TURN_REPLAY_CHILD_PROVIDER_ID,
+            TURN_REPLAY_CHILD_RESPONSE,
+        )))
+        .expect("register child replay provider");
+    root.register_service::<ProviderRegistry>(providers)
+        .expect("register provider registry");
+
+    let engine = Arc::new(engine);
+    engine.init().await.expect("initialize initial replay engine");
+    let mut completed = root
+        .event_bus()
+        .subscribe(&topics::SESSION_TURN_COMPLETED, ScopeFilter::All)
+        .expect("subscribe to replay turn completions");
+    let run_engine = Arc::clone(&engine);
+    let engine_task = tokio::spawn(async move {
+        let run_result = run_engine.run().await;
+        let shutdown_result = run_engine.shutdown().await;
+        run_result.and(shutdown_result)
+    });
+    root.event_bus()
+        .publish(
+            &topics::SESSION_TURN_SUBMITTED,
+            &root,
+            "chatbot-turn-replay-test",
+            None,
+            TurnSubmittedEvent {
+                session_id: session_id.clone(),
+                turn_id: turn_id.clone(),
+                input: USER_INPUT.to_string(),
+                source_frontend: "chatbot-turn-replay-test".to_string(),
+            },
+        )
+        .await
+        .expect("publish root turn that spawns a child");
+    let completion = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let event = completed
+                .recv()
+                .await
+                .expect("turn completion channel remains open");
+            if event.payload.turn_id == turn_id {
+                break event.payload.as_ref().clone();
+            }
+        }
+    })
+    .await
+    .expect("root turn and accepted child answer complete");
+    assert_eq!(completion.status, TurnCompletionStatus::Completed);
+    assert_eq!(
+        completion.final_content.as_deref(),
+        Some(TURN_REPLAY_ROOT_RESPONSE)
+    );
+    assert_eq!(
+        root_provider
+            .calls
+            .load(std::sync::atomic::Ordering::Relaxed),
+        2,
+        "root made one spawn request and one post-child completion request"
+    );
+
+    let store = root
+        .require_service::<dyn SessionStore>()
+        .expect("JSONL session store service");
+    let lease = store
+        .lease_session(&session_id)
+        .await
+        .expect("acquire lease to inspect persisted replay provenance");
+    let root_agent_id = AgentId::new(format!("{}.agent-0", session_id.0));
+    let root_history = lease
+        .load_messages(&root_agent_id)
+        .await
+        .expect("load persisted root history");
+    let root_input = root_history
+        .iter()
+        .find(|message| message.role == Role::User && message.content == USER_INPUT)
+        .expect("persisted root input");
+    let root_input_anchor = turn_display_anchor(root_input);
+    assert_eq!(root_input_anchor.kind, rcode_protocol::TurnDisplayAnchorKind::ExecutionInput);
+    assert_eq!(root_input_anchor.session_id, session_id);
+    assert_eq!(root_input_anchor.agent_id, root_agent_id);
+    assert_eq!(root_input_anchor.turn_id, turn_id);
+    assert_eq!(root_input_anchor.record_id, root_input_anchor.root_record_id);
+    assert_eq!(root_input_anchor.parent_record_id, None);
+    assert_eq!(root_input_anchor.parent_agent_id, None);
+    assert_eq!(root_input_anchor.root_reply_ordinal, None);
+
+    let root_final = root_history
+        .iter()
+        .find(|message| {
+            message.role == Role::Assistant && message.content == TURN_REPLAY_ROOT_RESPONSE
+        })
+        .expect("persisted root final answer");
+    let root_final_anchor = turn_display_anchor(root_final);
+    assert_eq!(
+        root_final_anchor.kind,
+        rcode_protocol::TurnDisplayAnchorKind::FinalReply
+    );
+    assert_eq!(root_final_anchor.session_id, root_input_anchor.session_id);
+    assert_eq!(root_final_anchor.agent_id, root_input_anchor.agent_id);
+    assert_eq!(root_final_anchor.turn_id, root_input_anchor.turn_id);
+    assert_eq!(root_final_anchor.record_id, root_input_anchor.record_id);
+    assert_eq!(root_final_anchor.root_record_id, root_input_anchor.root_record_id);
+    assert_eq!(root_final_anchor.parent_record_id, None);
+    assert_eq!(root_final_anchor.parent_agent_id, None);
+    assert_eq!(root_final_anchor.root_reply_ordinal, None);
+
+    let child_registrations = lease
+        .list_child_conversations()
+        .await
+        .expect("read JSONL child registrations")
+        .expect("JSONL supports child enumeration");
+    assert_eq!(child_registrations.len(), 1);
+    let child_registration = &child_registrations[0];
+    assert_eq!(child_registration.parent_agent_id, root_agent_id);
+    let child_agent_id = child_registration.child_agent_id.clone();
+    let child_history = lease
+        .load_messages(&child_agent_id)
+        .await
+        .expect("load registered child history");
+    let child_input = child_history
+        .iter()
+        .find(|message| {
+            message.role == Role::User && message.content == TURN_REPLAY_CHILD_TASK
+        })
+        .expect("persisted child task input");
+    let child_input_anchor = turn_display_anchor(child_input);
+    let child_final = child_history
+        .iter()
+        .find(|message| {
+            message.role == Role::Assistant && message.content == TURN_REPLAY_CHILD_RESPONSE
+        })
+        .expect("persisted accepted child final answer");
+    let child_final_anchor = turn_display_anchor(child_final);
+    assert_eq!(
+        child_input_anchor.kind,
+        rcode_protocol::TurnDisplayAnchorKind::ExecutionInput
+    );
+    assert_eq!(
+        child_final_anchor.kind,
+        rcode_protocol::TurnDisplayAnchorKind::FinalReply
+    );
+    assert_eq!(child_input_anchor.session_id, session_id);
+    assert_eq!(child_input_anchor.agent_id, child_agent_id);
+    assert_eq!(child_input_anchor.record_id, child_final_anchor.record_id);
+    assert_eq!(child_input_anchor.root_record_id, root_input_anchor.record_id);
+    assert_eq!(
+        child_input_anchor.parent_record_id.as_deref(),
+        Some(root_input_anchor.record_id.as_str())
+    );
+    assert_eq!(
+        child_input_anchor.parent_agent_id.as_ref(),
+        Some(&root_agent_id)
+    );
+    assert_eq!(child_input_anchor.turn_id, child_final_anchor.turn_id);
+    assert_eq!(child_input_anchor.root_reply_ordinal, None);
+    assert_eq!(child_final_anchor.session_id, session_id);
+    assert_eq!(child_final_anchor.agent_id, child_agent_id);
+    assert_ne!(child_final_anchor.turn_id, turn_id);
+    assert_eq!(
+        child_final_anchor.parent_record_id.as_deref(),
+        Some(root_input_anchor.record_id.as_str())
+    );
+    assert_eq!(
+        child_final_anchor.parent_agent_id.as_ref(),
+        Some(&root_agent_id)
+    );
+    assert!(
+        child_final_anchor.root_reply_ordinal.unwrap_or_default() > 0,
+        "accepted child reply has a root-local display ordinal"
+    );
+
+    lease
+        .append_message(
+            &child_agent_id,
+            DialogMessage::assistant(TURN_REPLAY_UNMATCHED_CHILD_MESSAGE, Vec::new(), 2),
+        )
+        .await
+        .expect("append unmatched legacy answer to registered child history");
+    let unregistered_child_id = AgentId::new(format!("{}.legacy-child", session_id.0));
+    lease
+        .append_message(
+            &unregistered_child_id,
+            DialogMessage::assistant(TURN_REPLAY_UNREGISTERED_CHILD_MESSAGE, Vec::new(), 3),
+        )
+        .await
+        .expect("append legacy answer to unregistered child history");
+    lease.release().await.expect("release provenance inspection lease");
+
+    root.request_shutdown();
+    tokio::time::timeout(Duration::from_secs(5), engine_task)
+        .await
+        .expect("initial replay app shuts down")
+        .expect("initial replay engine task joins")
+        .expect("initial replay engine lifecycle succeeds");
+    drop(completed);
+    drop(store);
+    drop(root);
+    drop(engine);
+    drop(root_provider);
+
+    let engine = EngineBuilder::new()
+        .register_arc(rcode_agent_runtime::create_extension().expect("agent_runtime factory"))
+        .expect("register agent_runtime")
+        .register_arc(rcode_session_store::create_extension().expect("session_store factory"))
+        .expect("register session_store")
+        .register_arc(rcode_tool_runtime::create_extension().expect("tool_runtime factory"))
+        .expect("register tool_runtime")
+        .with_initial_config(turn_replay_config(data_dir))
+        .with_root_checkpoint_participation(CheckpointParticipation::Stateless)
+        .with_checkpoint_preparation_timeout(Duration::from_secs(30))
+        .with_shutdown_timeout(Duration::from_secs(5))
+        .build()
+        .expect("build reopened replay integration engine");
+    let root = engine.root_scope();
+    let checkpoint_service: Arc<dyn CheckpointBackend> = checkpoint_backend;
+    root.register_service::<dyn CheckpointBackend>(checkpoint_service)
+        .expect("register in-memory checkpoint backend");
+    let providers = Arc::new(ProviderRegistry::new());
+    providers
+        .register(Arc::new(RootReplayProvider {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        }))
+        .expect("register reopened root replay provider");
+    providers
+        .register(Arc::new(MockProvider::new(
+            TURN_REPLAY_CHILD_PROVIDER_ID,
+            TURN_REPLAY_CHILD_RESPONSE,
+        )))
+        .expect("register reopened child replay provider");
+    root.register_service::<ProviderRegistry>(providers)
+        .expect("register reopened provider registry");
+    let engine = Arc::new(engine);
+    engine.init().await.expect("reopen replay app from stored state");
+    let controller = root
+        .require_service::<dyn SessionController>()
+        .expect("reopened session controller");
+    let run_engine = Arc::clone(&engine);
+    let engine_task = tokio::spawn(async move {
+        let run_result = run_engine.run().await;
+        let shutdown_result = run_engine.shutdown().await;
+        run_result.and(shutdown_result)
+    });
+
+    let replay = controller
+        .load_session_replay(&session_id, 2_000)
+        .await
+        .expect("read anchored replay through reopened controller")
+        .expect("JSONL runtime supports session replay");
+    let ordinary_root_history = controller
+        .load_session_messages(&session_id)
+        .await
+        .expect("read ordinary root-only history");
+    assert_eq!(replay.root_messages, ordinary_root_history);
+    let replay_root_input = replay
+        .root_messages
+        .iter()
+        .find(|message| message.role == Role::User && message.content == USER_INPUT)
+        .expect("replayed root input");
+    let replay_root_anchor = turn_display_anchor(replay_root_input);
+    assert_eq!(replay_root_anchor, root_input_anchor);
+    let replay_root_final = replay
+        .root_messages
+        .iter()
+        .find(|message| {
+            message.role == Role::Assistant && message.content == TURN_REPLAY_ROOT_RESPONSE
+        })
+        .expect("replayed ordinary root final answer");
+    assert_eq!(turn_display_anchor(replay_root_final), root_final_anchor);
+
+    assert_eq!(replay.child_replies.len(), 1);
+    let child_reply = &replay.child_replies[0];
+    assert_eq!(child_reply.content, TURN_REPLAY_CHILD_RESPONSE);
+    assert_ne!(child_reply.content, TURN_REPLAY_UNMATCHED_CHILD_MESSAGE);
+    assert_ne!(child_reply.content, TURN_REPLAY_UNREGISTERED_CHILD_MESSAGE);
+    assert_eq!(child_reply.anchor, child_final_anchor);
+    assert_eq!(child_reply.anchor.agent_id, child_agent_id);
+    assert_eq!(
+        child_reply.anchor.root_record_id,
+        replay_root_anchor.record_id
+    );
+    assert_eq!(
+        child_reply.anchor.parent_record_id.as_deref(),
+        Some(replay_root_anchor.record_id.as_str())
+    );
+    assert_eq!(
+        child_reply.anchor.parent_agent_id.as_ref(),
+        Some(&root_agent_id)
+    );
+
+    let requested_record_ids = vec![
+        replay_root_anchor.record_id.clone(),
+        child_reply.anchor.record_id.clone(),
+        TURN_REPLAY_UNMATCHED_RECORD_ID.to_string(),
+    ];
+    let exact_metrics = controller
+        .load_turn_metrics_by_record_ids(&session_id, &requested_record_ids)
+        .await
+        .expect("read exact metrics for replay anchors")
+        .expect("JSONL runtime supports exact metrics lookup");
+    assert_eq!(exact_metrics.len(), 2);
+    let mut actual_record_ids: Vec<_> = exact_metrics
+        .iter()
+        .map(|view| view.record.record_id.clone())
+        .collect();
+    actual_record_ids.sort();
+    let mut expected_record_ids = vec![
+        replay_root_anchor.record_id.clone(),
+        child_reply.anchor.record_id.clone(),
+    ];
+    expected_record_ids.sort();
+    assert_eq!(actual_record_ids, expected_record_ids);
+
+    let root_metrics = exact_metrics
+        .iter()
+        .find(|view| view.record.record_id == replay_root_anchor.record_id)
+        .expect("root anchor matches its own committed journal row");
+    assert_eq!(root_metrics.record.agent_id, root_agent_id);
+    assert_eq!(root_metrics.record.turn_id, turn_id);
+    assert_eq!(root_metrics.record.parent_record_id, None);
+    assert_eq!(root_metrics.record.status, TurnCompletionStatus::Completed);
+    let child_metrics = exact_metrics
+        .iter()
+        .find(|view| view.record.record_id == child_reply.anchor.record_id)
+        .expect("child anchor matches its own committed journal row");
+    assert_eq!(child_metrics.record.agent_id, child_agent_id);
+    assert_eq!(child_metrics.record.turn_id, child_reply.anchor.turn_id);
+    assert_eq!(
+        child_metrics.record.parent_record_id.as_deref(),
+        child_reply.anchor.parent_record_id.as_deref()
+    );
+    assert_eq!(child_metrics.record.status, TurnCompletionStatus::Completed);
+
+    root.request_shutdown();
+    tokio::time::timeout(Duration::from_secs(5), engine_task)
+        .await
+        .expect("reopened replay app shuts down")
+        .expect("reopened replay engine task joins")
+        .expect("reopened replay engine lifecycle succeeds");
 }
 
 #[tokio::test]

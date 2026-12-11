@@ -1113,6 +1113,28 @@ fn turn_metrics_service_methods_default_to_unsupported() {
         .expect("unsupported controller page returns none"),
         None
     );
+    assert_eq!(
+        poll_ready(lease.list_child_conversations())
+            .expect("unsupported child listing returns none"),
+        None
+    );
+    let record_ids = vec!["record-1".to_string()];
+    assert_eq!(
+        poll_ready(lease.load_turn_metrics_by_record_ids(&record_ids))
+            .expect("unsupported exact metric lookup returns none"),
+        None
+    );
+
+    assert_eq!(
+        poll_ready(controller.load_turn_metrics_by_record_ids(&session_id, &record_ids))
+            .expect("unsupported controller exact metric lookup returns none"),
+        None
+    );
+    assert_eq!(
+        poll_ready(controller.load_session_replay(&session_id, 2_000))
+            .expect("unsupported session replay returns none"),
+        None
+    );
 }
 
 #[test]

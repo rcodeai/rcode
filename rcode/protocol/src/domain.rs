@@ -221,6 +221,171 @@ pub const TOOL_RESULT_OUTCOME_UNKNOWN: &str = "outcome_unknown";
 ///
 /// Spec: PROTO-API-01, PROTO-API-05
 pub const PROVIDER_CONTINUATION_KEY: &str = "provider_continuation";
+/// Reserved `DialogMessage.extra` key for a Runtime-authored input/final-reply display anchor.
+///
+/// Spec: PROTO-API-01
+pub const TURN_DISPLAY_ANCHOR_KEY: &str = "turn_display_anchor";
+
+/// The kind of message identified by a display anchor.
+///
+/// Spec: PROTO-API-01
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnDisplayAnchorKind {
+    ExecutionInput,
+    FinalReply,
+}
+
+/// Exact origin and execution provenance for one persisted input or accepted final reply.
+///
+/// Optional provenance fields are omitted when absent so legacy and root anchors retain a compact
+/// representation. Unknown fields are rejected: this metadata is an identity contract, not an
+/// open-ended extension slot.
+///
+/// Spec: PROTO-API-01
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TurnDisplayAnchor {
+    pub session_id: SessionId,
+    pub agent_id: AgentId,
+    pub turn_id: TurnId,
+    pub record_id: String,
+    pub root_record_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_record_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_agent_id: Option<AgentId>,
+    pub kind: TurnDisplayAnchorKind,
+    /// Present only on a child `FinalReply`; unique and nonwrapping within `root_record_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_reply_ordinal: Option<u64>,
+}
+
+impl TurnDisplayAnchor {
+    /// Checks the reserved message placement and the root/child provenance shape.
+    pub fn is_valid_for_message(&self, message: &DialogMessage) -> bool {
+        let is_child = match (
+            self.parent_record_id.as_ref(),
+            self.parent_agent_id.as_ref(),
+        ) {
+            (None, None) => false,
+            (Some(_), Some(_)) => true,
+            _ => return false,
+        };
+
+        if is_child {
+            if self.record_id == self.root_record_id {
+                return false;
+            }
+        } else if self.record_id != self.root_record_id || self.root_reply_ordinal.is_some() {
+            return false;
+        }
+
+        match self.kind {
+            TurnDisplayAnchorKind::ExecutionInput => {
+                self.root_reply_ordinal.is_none()
+                    && message.role == Role::User
+                    && message.tool_calls.is_empty()
+                    && message.tool_call_id.is_none()
+            }
+            TurnDisplayAnchorKind::FinalReply => {
+                let valid_ordinal = if is_child {
+                    self.root_reply_ordinal.is_some_and(|ordinal| ordinal > 0)
+                } else {
+                    self.root_reply_ordinal.is_none()
+                };
+                valid_ordinal
+                    && message.role == Role::Assistant
+                    && !message.content.is_empty()
+                    && message.tool_calls.is_empty()
+                    && message.tool_call_id.is_none()
+            }
+        }
+    }
+
+    /// Matches the exact owning execution identity without normalizing opaque identifiers.
+    pub fn matches_execution(
+        &self,
+        session_id: &SessionId,
+        agent_id: &AgentId,
+        turn_id: &TurnId,
+        record_id: &str,
+        root_record_id: &str,
+    ) -> bool {
+        &self.session_id == session_id
+            && &self.agent_id == agent_id
+            && &self.turn_id == turn_id
+            && self.record_id == record_id
+            && self.root_record_id == root_record_id
+    }
+
+    fn from_extra_value(value: &Value) -> Option<Self> {
+        let object = value.as_object()?;
+        if object.keys().any(|key| {
+            !matches!(
+                key.as_str(),
+                "session_id"
+                    | "agent_id"
+                    | "turn_id"
+                    | "record_id"
+                    | "root_record_id"
+                    | "parent_record_id"
+                    | "parent_agent_id"
+                    | "kind"
+                    | "root_reply_ordinal"
+            )
+        }) {
+            return None;
+        }
+
+        let session_id = SessionId(object.get("session_id")?.as_str()?.to_owned());
+        let agent_id = AgentId(object.get("agent_id")?.as_str()?.to_owned());
+        let turn_id = TurnId(object.get("turn_id")?.as_str()?.to_owned());
+        let record_id = object.get("record_id")?.as_str()?.to_owned();
+        let root_record_id = object.get("root_record_id")?.as_str()?.to_owned();
+        let kind = match object.get("kind")?.as_str()? {
+            "execution_input" => TurnDisplayAnchorKind::ExecutionInput,
+            "final_reply" => TurnDisplayAnchorKind::FinalReply,
+            _ => return None,
+        };
+        let parent_record_id = match object.get("parent_record_id") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(value)) => Some(value.clone()),
+            _ => return None,
+        };
+        let parent_agent_id = match object.get("parent_agent_id") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(value)) => Some(AgentId(value.clone())),
+            _ => return None,
+        };
+        let root_reply_ordinal = match object.get("root_reply_ordinal") {
+            None | Some(Value::Null) => None,
+            Some(value) => Some(value.as_u64()?),
+        };
+
+        Some(Self {
+            session_id,
+            agent_id,
+            turn_id,
+            record_id,
+            root_record_id,
+            parent_record_id,
+            parent_agent_id,
+            kind,
+            root_reply_ordinal,
+        })
+    }
+}
+
+impl DialogMessage {
+    /// Returns a strictly shaped, correctly placed anchor; absent or malformed metadata is ignored.
+    pub fn turn_display_anchor(&self) -> Option<TurnDisplayAnchor> {
+        let anchor =
+            TurnDisplayAnchor::from_extra_value(self.extra.get(TURN_DISPLAY_ANCHOR_KEY)?)?;
+        anchor.is_valid_for_message(self).then_some(anchor)
+    }
+}
+
 
 /// Borrowed debug projection that hides provider-native continuation payloads.
 pub(crate) struct DebugSafeExtra<'a>(pub(crate) &'a serde_json::Map<String, Value>);

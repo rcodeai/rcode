@@ -2,10 +2,8 @@
 
 use rcode_core::{
     ConfigReloadFailedEvent, ConfigReloadedEvent, CoreError, CoreResult, DeliveryMode,
-    EventReceiver, EventTopic, Scope, ScopeFilter, ScopeId,
+    EventEnvelope, EventReceiver, EventTopic, Scope, ScopeFilter, ScopeId,
 };
-#[cfg(feature = "tui")]
-use rcode_core::EventEnvelope;
 use rcode_protocol::topics;
 use rcode_protocol::{
     FrontendOutputDisplayEvent, LlmErrorEvent, LlmResponseChunkEvent, LlmResponseCompletedEvent,
@@ -16,6 +14,7 @@ use rcode_protocol::{
 #[cfg(feature = "tui")]
 use rcode_protocol::LlmThinkingChunkEvent;
 use std::sync::Arc;
+use std::collections::VecDeque;
 
 const SESSION_GENERATION_FENCE: EventTopic<()> =
     EventTopic::new("frontend_cli.internal.session_generation_fence", DeliveryMode::Reliable);
@@ -29,7 +28,27 @@ pub(crate) async fn session_generation_fence(scope: &Scope) -> CoreResult<u64> {
 
 pub(crate) struct SequencedBusEvent {
     pub(crate) id: u64,
+    pub(crate) scope_id: ScopeId,
+    pub(crate) scope_lineage: Arc<[ScopeId]>,
     pub(crate) event: BusEvent,
+    pub(crate) transcript_snapshot_lagged: bool,
+}
+
+fn sequence_event<T: Send + Sync + 'static>(
+    envelope: EventEnvelope<T>,
+    make_event: impl FnOnce(Arc<T>, ScopeId, String) -> BusEvent,
+) -> SequencedBusEvent {
+    let id = envelope.id;
+    let scope_id = envelope.scope_id;
+    let scope_lineage = envelope.scope_lineage;
+    let event = make_event(envelope.payload, scope_id, envelope.source);
+    SequencedBusEvent {
+        id,
+        scope_id,
+        scope_lineage,
+        event,
+        transcript_snapshot_lagged: false,
+    }
 }
 
 /// Domain event delivered to the renderer.
@@ -117,11 +136,11 @@ fn transcript_slot(event: &BusEvent) -> Option<TranscriptSlot> {
 #[cfg(feature = "tui")]
 #[derive(Default)]
 struct TranscriptHeads {
-    chunk: Option<(u64, BusEvent)>,
-    completed: Option<(u64, BusEvent)>,
-    thinking: Option<(u64, BusEvent)>,
-    turn_started: Option<(u64, BusEvent)>,
-    turn_completed: Option<(u64, BusEvent)>,
+    chunk: Option<SequencedBusEvent>,
+    completed: Option<SequencedBusEvent>,
+    thinking: Option<SequencedBusEvent>,
+    turn_started: Option<SequencedBusEvent>,
+    turn_completed: Option<SequencedBusEvent>,
 }
 
 #[cfg(feature = "tui")]
@@ -135,7 +154,7 @@ impl TranscriptHeads {
     }
 
     /// Stores one ready head; the blocking select only runs with no retained heads, so it is free.
-    fn acquire(&mut self, slot: TranscriptSlot, id: u64, event: BusEvent) {
+    fn acquire(&mut self, slot: TranscriptSlot, event: SequencedBusEvent) {
         let target = match slot {
             TranscriptSlot::Chunk => &mut self.chunk,
             TranscriptSlot::Completed => &mut self.completed,
@@ -144,20 +163,19 @@ impl TranscriptHeads {
             TranscriptSlot::TurnCompleted => &mut self.turn_completed,
         };
         debug_assert!(target.is_none(), "transcript head slot is acquired twice");
-        *target = Some((id, event));
+        *target = Some(event);
     }
 
     /// Removes and returns the retained head with the smallest envelope id.
     fn pop_min(&mut self) -> Option<SequencedBusEvent> {
-        let (id, slot) = self.earliest()?;
-        let head = match slot {
+        let (_, slot) = self.earliest()?;
+        match slot {
             TranscriptSlot::Chunk => self.chunk.take(),
             TranscriptSlot::Completed => self.completed.take(),
             TranscriptSlot::Thinking => self.thinking.take(),
             TranscriptSlot::TurnStarted => self.turn_started.take(),
             TranscriptSlot::TurnCompleted => self.turn_completed.take(),
-        };
-        head.map(|(_, event)| SequencedBusEvent { id, event })
+        }
     }
 
     fn earliest(&self) -> Option<(u64, TranscriptSlot)> {
@@ -169,9 +187,103 @@ impl TranscriptHeads {
             (TranscriptSlot::TurnCompleted, self.turn_completed.as_ref()),
         ]
         .into_iter()
-        .filter_map(|(slot, head)| head.map(|head| (head.0, slot)))
+        .filter_map(|(slot, head)| head.map(|head| (head.id, slot)))
         .min_by_key(|entry| entry.0)
     }
+}
+
+#[derive(Default)]
+struct StagedAnswerEvents {
+    chunks: VecDeque<SequencedBusEvent>,
+    completed: VecDeque<SequencedBusEvent>,
+    #[cfg(feature = "tui")]
+    thinking: VecDeque<SequencedBusEvent>,
+}
+
+impl StagedAnswerEvents {
+    fn is_empty(&self) -> bool {
+        self.chunks.is_empty()
+            && self.completed.is_empty()
+            && {
+                #[cfg(feature = "tui")]
+                {
+                    self.thinking.is_empty()
+                }
+                #[cfg(not(feature = "tui"))]
+                {
+                    true
+                }
+            }
+    }
+
+    #[cfg(feature = "tui")]
+    fn fill_heads(&mut self, heads: &mut TranscriptHeads) {
+        if heads.chunk.is_none() {
+            heads.chunk = self.chunks.pop_front();
+        }
+        if heads.completed.is_none() {
+            heads.completed = self.completed.pop_front();
+        }
+        if heads.thinking.is_none() {
+            heads.thinking = self.thinking.pop_front();
+        }
+    }
+}
+
+fn is_child_answer_event(
+    event: &SequencedBusEvent,
+    session_id: &rcode_protocol::SessionId,
+    child_agent_id: &rcode_protocol::AgentId,
+    child_scope: ScopeId,
+) -> bool {
+    let identity_matches = match &event.event {
+        BusEvent::LlmChunk(payload) => {
+            &payload.session_id == session_id && &payload.agent_id == child_agent_id
+        }
+        BusEvent::LlmCompleted(payload) => {
+            &payload.session_id == session_id && &payload.agent_id == child_agent_id
+        }
+        #[cfg(feature = "tui")]
+        BusEvent::LlmThinking(payload) => {
+            &payload.session_id == session_id && &payload.agent_id == child_agent_id
+        }
+        _ => false,
+    };
+    identity_matches
+        && event.scope_lineage.last().copied() == Some(event.scope_id)
+        && event.scope_lineage.iter().rev().nth(1).copied() == Some(child_scope)
+}
+
+fn partition_child_answer_events(
+    events: &mut VecDeque<SequencedBusEvent>,
+    session_id: &rcode_protocol::SessionId,
+    child_agent_id: &rcode_protocol::AgentId,
+    child_scope: ScopeId,
+    matching: &mut Vec<SequencedBusEvent>,
+) {
+    let mut unrelated = VecDeque::with_capacity(events.len());
+    while let Some(event) = events.pop_front() {
+        if is_child_answer_event(&event, session_id, child_agent_id, child_scope) {
+            matching.push(event);
+        } else {
+            unrelated.push_back(event);
+        }
+    }
+    *events = unrelated;
+}
+
+fn is_scoped_child_terminal(event: &SequencedBusEvent) -> bool {
+    matches!(&event.event, BusEvent::SubagentCompleted(_))
+        && event.scope_lineage.last().copied() == Some(event.scope_id)
+        && event.scope_lineage.len() >= 2
+}
+
+fn terminal_snapshot_lagged<T: Send + Sync + 'static>(
+    receiver: &EventReceiver<T>,
+    lagged_before: u64,
+    snapshot: &Option<Vec<EventEnvelope<T>>>,
+) -> bool {
+    receiver.lagged_count() > lagged_before || snapshot.is_none()
 }
 
 /// Pre-subscribed receivers for every non-thinking topic the frontend renders.
@@ -202,6 +314,9 @@ pub(crate) struct EventStreams {
     llm_thinking: EventReceiver<LlmThinkingChunkEvent>,
     #[cfg(feature = "tui")]
     heads: TranscriptHeads,
+    pending_child_terminal: Option<SequencedBusEvent>,
+    child_answer_prefix: VecDeque<SequencedBusEvent>,
+    staged_child_answers: StagedAnswerEvents,
 }
 
 impl EventStreams {
@@ -217,6 +332,9 @@ impl EventStreams {
             llm_thinking,
             #[cfg(feature = "tui")]
             heads: TranscriptHeads::default(),
+            pending_child_terminal: None,
+            child_answer_prefix: VecDeque::new(),
+            staged_child_answers: StagedAnswerEvents::default(),
         })
     }
 
@@ -226,43 +344,174 @@ impl EventStreams {
     /// and cancellation without losing envelopes.
     #[cfg(not(feature = "tui"))]
     pub(crate) async fn next(&mut self) -> CoreResult<Option<SequencedBusEvent>> {
-        self.domain.next().await.map(|(id, event)| Some(SequencedBusEvent { id, event }))
+        loop {
+            if let Some(event) = self.next_pending_child_delivery() {
+                return Ok(Some(event));
+            }
+            let event = self
+                .domain
+                .next(
+                    &mut self.staged_child_answers.chunks,
+                    &mut self.staged_child_answers.completed,
+                )
+                .await?;
+            if is_scoped_child_terminal(&event) {
+                self.stage_child_terminal(event);
+                continue;
+            }
+            return Ok(Some(event));
+        }
     }
 
     /// Awaits the next event including TUI-only thinking chunks.
     ///
-    /// Ready transcript events (answer chunks, answer completions, thinking fragments, turn
-    /// starts, and turn completions) are delivered in `EventBus` envelope-id order: every topic
-    /// contributes at most one retained head, and because each topic is FIFO the smallest head is
-    /// the next transcript event published. Losing heads are retained instead of dropped, so a
-    /// biased poll cannot hoist thinking ahead of an earlier answer chunk (`CTR-EVT-02`).
-    ///
-    /// Turn starts join the order so a turn's answer bookkeeping is reset before that turn's
-    /// chunks are rendered. Turn completions join it through their own branch, which keeps the
-    /// existing tool/subagent priority while ensuring a final event never jumps an already ready
-    /// same-turn chunk. Other lifecycle, config, and tool topics keep their previous priority;
-    /// events not yet ready carry no ordering promise.
+    /// Ready transcript heads retain the existing per-topic ready-head priority. A scoped child
+    /// terminal takes one bounded observer snapshot before it is delivered; only that child's
+    /// surviving earlier answer stream is pulled ahead of the terminal. Unrelated snapshot items
+    /// remain staged per topic until after the terminal, and are served before another terminal
+    /// can add a second batch.
     #[cfg(feature = "tui")]
     pub(crate) async fn next(&mut self) -> CoreResult<Option<SequencedBusEvent>> {
-        if !self.heads.is_empty() {
-            self.fill_heads().await;
-            let event = self.heads.pop_min().expect("a retained transcript head is queued");
-            return Ok(Some(event));
-        }
-        let (id, event) = tokio::select! {
-            biased;
-            envelope = self.llm_thinking.recv() => {
-                let envelope = envelope.ok_or_else(|| closed("llm.thinking.chunk"))?;
-                (envelope.id, BusEvent::LlmThinking(envelope.payload))
+        loop {
+            if let Some(event) = self.next_pending_child_delivery() {
+                return Ok(Some(event));
             }
-            next = self.domain.next() => next?,
+            if !self.heads.is_empty() {
+                self.staged_child_answers.fill_heads(&mut self.heads);
+                self.fill_heads().await;
+                return Ok(Some(self.heads.pop_min().expect("a retained transcript head is queued")));
+            }
+            if let Some(thinking) = self.staged_child_answers.thinking.pop_front() {
+                self.heads.acquire(TranscriptSlot::Thinking, thinking);
+                self.staged_child_answers.fill_heads(&mut self.heads);
+                self.fill_heads().await;
+                return Ok(Some(self.heads.pop_min().expect("a staged transcript head is queued")));
+            }
+            let sequenced = tokio::select! {
+                biased;
+                envelope = self.llm_thinking.recv() => {
+                    let envelope = envelope.ok_or_else(|| closed("llm.thinking.chunk"))?;
+                    sequence_event(envelope, |payload, _, _| BusEvent::LlmThinking(payload))
+                }
+                next = self.domain.next(
+                    &mut self.staged_child_answers.chunks,
+                    &mut self.staged_child_answers.completed,
+                ) => next?,
+            };
+            if is_scoped_child_terminal(&sequenced) {
+                self.stage_child_terminal(sequenced);
+                continue;
+            }
+            let Some(slot) = transcript_slot(&sequenced.event) else {
+                return Ok(Some(sequenced));
+            };
+            self.heads.acquire(slot, sequenced);
+            self.staged_child_answers.fill_heads(&mut self.heads);
+            self.fill_heads().await;
+            return Ok(Some(self.heads.pop_min().expect("an acquired transcript head is queued")));
+        }
+    }
+    fn next_pending_child_delivery(&mut self) -> Option<SequencedBusEvent> {
+        self.child_answer_prefix
+            .pop_front()
+            .or_else(|| self.pending_child_terminal.take())
+    }
+
+    /// Commits snapshots into bounded local ownership without an await/cancellation point.
+    fn stage_child_terminal(&mut self, mut terminal: SequencedBusEvent) {
+        debug_assert!(self.pending_child_terminal.is_none());
+        debug_assert!(self.child_answer_prefix.is_empty());
+        debug_assert!(self.staged_child_answers.is_empty());
+        let BusEvent::SubagentCompleted(payload) = &terminal.event else {
+            unreachable!("only subagent terminal events are staged");
         };
-        let Some(slot) = transcript_slot(&event) else {
-            return Ok(Some(SequencedBusEvent { id, event }));
-        };
-        self.heads.acquire(slot, id, event);
-        self.fill_heads().await;
-        Ok(Some(self.heads.pop_min().expect("an acquired transcript head is queued")))
+        let session_id = payload.session_id.clone();
+        let child_agent_id = payload.child_agent_id.clone();
+        let child_scope = terminal.scope_id;
+
+        #[cfg(feature = "tui")]
+        {
+            if let Some(head) = self.heads.chunk.take() {
+                self.staged_child_answers.chunks.push_back(head);
+            }
+            if let Some(head) = self.heads.completed.take() {
+                self.staged_child_answers.completed.push_back(head);
+            }
+            if let Some(head) = self.heads.thinking.take() {
+                self.staged_child_answers.thinking.push_back(head);
+            }
+        }
+
+        let chunk_lagged_before = self.domain.llm_chunk.lagged_count();
+        let completed_lagged_before = self.domain.llm_completed.lagged_count();
+        #[cfg(feature = "tui")]
+        let thinking_lagged_before = self.llm_thinking.lagged_count();
+        let chunks = self.domain.llm_chunk.drain_observer_snapshot();
+        let completions = self.domain.llm_completed.drain_observer_snapshot();
+        #[cfg(feature = "tui")]
+        let thinking = self.llm_thinking.drain_observer_snapshot();
+        let incomplete = terminal_snapshot_lagged(
+            &self.domain.llm_chunk,
+            chunk_lagged_before,
+            &chunks,
+        ) || terminal_snapshot_lagged(
+            &self.domain.llm_completed,
+            completed_lagged_before,
+            &completions,
+        );
+        #[cfg(feature = "tui")]
+        let incomplete = incomplete
+            || terminal_snapshot_lagged(
+                &self.llm_thinking,
+                thinking_lagged_before,
+                &thinking,
+            );
+        for envelope in chunks.unwrap_or_default() {
+            self.staged_child_answers
+                .chunks
+                .push_back(sequence_event(envelope, |payload, _, _| BusEvent::LlmChunk(payload)));
+        }
+        for envelope in completions.unwrap_or_default() {
+            self.staged_child_answers.completed.push_back(sequence_event(
+                envelope,
+                |payload, _, _| BusEvent::LlmCompleted(payload),
+            ));
+        }
+        #[cfg(feature = "tui")]
+        for envelope in thinking.unwrap_or_default() {
+            self.staged_child_answers.thinking.push_back(sequence_event(
+                envelope,
+                |payload, _, _| BusEvent::LlmThinking(payload),
+            ));
+        }
+
+        let mut child_prefix = Vec::new();
+        partition_child_answer_events(
+            &mut self.staged_child_answers.chunks,
+            &session_id,
+            &child_agent_id,
+            child_scope,
+            &mut child_prefix,
+        );
+        partition_child_answer_events(
+            &mut self.staged_child_answers.completed,
+            &session_id,
+            &child_agent_id,
+            child_scope,
+            &mut child_prefix,
+        );
+        #[cfg(feature = "tui")]
+        partition_child_answer_events(
+            &mut self.staged_child_answers.thinking,
+            &session_id,
+            &child_agent_id,
+            child_scope,
+            &mut child_prefix,
+        );
+        child_prefix.sort_by_key(|event| event.id);
+        self.child_answer_prefix.extend(child_prefix);
+        terminal.transcript_snapshot_lagged = incomplete;
+        self.pending_child_terminal = Some(terminal);
     }
 
     /// Retains the oldest ready envelope of each fillable transcript topic.
@@ -273,25 +522,26 @@ impl EventStreams {
     async fn fill_heads(&mut self) {
         if self.heads.chunk.is_none() {
             if let Some(envelope) = try_recv(&mut self.domain.llm_chunk).await {
-                self.heads.chunk = Some((envelope.id, BusEvent::LlmChunk(envelope.payload)));
+                self.heads.chunk =
+                    Some(sequence_event(envelope, |payload, _, _| BusEvent::LlmChunk(payload)));
             }
         }
         if self.heads.completed.is_none() {
             if let Some(envelope) = try_recv(&mut self.domain.llm_completed).await {
                 self.heads.completed =
-                    Some((envelope.id, BusEvent::LlmCompleted(envelope.payload)));
+                    Some(sequence_event(envelope, |payload, _, _| BusEvent::LlmCompleted(payload)));
             }
         }
         if self.heads.turn_started.is_none() {
             if let Some(envelope) = try_recv(&mut self.domain.turn_started).await {
                 self.heads.turn_started =
-                    Some((envelope.id, BusEvent::TurnStarted(envelope.payload)));
+                    Some(sequence_event(envelope, |payload, _, _| BusEvent::TurnStarted(payload)));
             }
         }
         if self.heads.thinking.is_none() {
             if let Some(envelope) = try_recv(&mut self.llm_thinking).await {
                 self.heads.thinking =
-                    Some((envelope.id, BusEvent::LlmThinking(envelope.payload)));
+                    Some(sequence_event(envelope, |payload, _, _| BusEvent::LlmThinking(payload)));
             }
         }
     }
@@ -332,71 +582,119 @@ impl DomainStreams {
     /// The id lets TUI callers merge ready transcript events in `EventBus` order (`CTR-EVT-02`).
     /// Every `recv` is cancellation safe, so the run loop may race this future against input
     /// and cancellation without losing envelopes.
-    async fn next(&mut self) -> CoreResult<(u64, BusEvent)> {
+    async fn next(
+        &mut self,
+        staged_chunks: &mut VecDeque<SequencedBusEvent>,
+        staged_completed: &mut VecDeque<SequencedBusEvent>,
+    ) -> CoreResult<SequencedBusEvent> {
+        let has_staged_chunk = !staged_chunks.is_empty();
+        let has_staged_completed = !staged_completed.is_empty();
         tokio::select! {
             biased;
             envelope = self.session_created.recv() => envelope
-                .map(|envelope| (envelope.id, BusEvent::SessionCreated(envelope.payload)))
+                .map(|envelope| {
+                    sequence_event(envelope, |payload, _, _| BusEvent::SessionCreated(payload))
+                })
                 .ok_or_else(|| closed("session.created")),
             envelope = self.session_closed.recv() => envelope
-                .map(|envelope| (envelope.id, BusEvent::SessionClosed(envelope.payload)))
+                .map(|envelope| {
+                    sequence_event(envelope, |payload, _, _| BusEvent::SessionClosed(payload))
+                })
                 .ok_or_else(|| closed("session.closed")),
             envelope = self.session_metadata_updated.recv() => envelope
                 .map(|envelope| {
-                    (envelope.id, BusEvent::SessionMetadataUpdated(envelope.payload.meta.clone()))
+                    sequence_event(envelope, |payload, _, _| {
+                        BusEvent::SessionMetadataUpdated(payload.meta.clone())
+                    })
                 })
                 .ok_or_else(|| closed("session.metadata_updated")),
             envelope = self.turn_started.recv() => envelope
-                .map(|envelope| (envelope.id, BusEvent::TurnStarted(envelope.payload)))
+                .map(|envelope| {
+                    sequence_event(envelope, |payload, _, _| BusEvent::TurnStarted(payload))
+                })
                 .ok_or_else(|| closed("session.turn.started")),
+            event = async {
+                Ok::<_, CoreError>(
+                    staged_chunks.pop_front().expect("staged answer chunk is available"),
+                )
+            }, if has_staged_chunk => event,
             envelope = self.llm_chunk.recv() => envelope
-                .map(|envelope| (envelope.id, BusEvent::LlmChunk(envelope.payload)))
+                .map(|envelope| {
+                    sequence_event(envelope, |payload, _, _| BusEvent::LlmChunk(payload))
+                })
                 .ok_or_else(|| closed("llm.response.chunk")),
+            event = async {
+                Ok::<_, CoreError>(
+                    staged_completed
+                        .pop_front()
+                        .expect("staged answer completion is available"),
+                )
+            }, if has_staged_completed => event,
             envelope = self.llm_completed.recv() => envelope
-                .map(|envelope| (envelope.id, BusEvent::LlmCompleted(envelope.payload)))
+                .map(|envelope| {
+                    sequence_event(envelope, |payload, _, _| BusEvent::LlmCompleted(payload))
+                })
                 .ok_or_else(|| closed("llm.response.completed")),
             envelope = self.llm_error.recv() => envelope
-                .map(|envelope| (envelope.id, BusEvent::LlmError(envelope.payload)))
+                .map(|envelope| {
+                    sequence_event(envelope, |payload, _, _| BusEvent::LlmError(payload))
+                })
                 .ok_or_else(|| closed("llm.error")),
             envelope = self.tool_started.recv() => envelope
-                .map(|envelope| (envelope.id, BusEvent::ToolStarted(envelope.payload)))
+                .map(|envelope| {
+                    sequence_event(envelope, |payload, _, _| BusEvent::ToolStarted(payload))
+                })
                 .ok_or_else(|| closed("tool.call.started")),
             envelope = self.tool_output.recv() => envelope
-                .map(|envelope| (envelope.id, BusEvent::ToolOutput(envelope.payload)))
+                .map(|envelope| {
+                    sequence_event(envelope, |payload, _, _| BusEvent::ToolOutput(payload))
+                })
                 .ok_or_else(|| closed("tool.call.output_chunk")),
             envelope = self.tool_completed.recv() => envelope
-                .map(|envelope| (envelope.id, BusEvent::ToolCompleted(envelope.payload)))
+                .map(|envelope| {
+                    sequence_event(envelope, |payload, _, _| BusEvent::ToolCompleted(payload))
+                })
                 .ok_or_else(|| closed("tool.call.completed")),
             envelope = self.subagent_spawned.recv() => envelope
-                .map(|envelope| (envelope.id, BusEvent::SubagentSpawned(envelope.payload)))
+                .map(|envelope| {
+                    sequence_event(envelope, |payload, _, _| BusEvent::SubagentSpawned(payload))
+                })
                 .ok_or_else(|| closed("agent.subagent.spawned")),
             envelope = self.subagent_completed.recv() => envelope
-                .map(|envelope| (envelope.id, BusEvent::SubagentCompleted(envelope.payload)))
+                .map(|envelope| {
+                    sequence_event(envelope, |payload, _, _| BusEvent::SubagentCompleted(payload))
+                })
                 .ok_or_else(|| closed("agent.subagent.completed")),
             envelope = self.turn_completed.recv() => envelope
-                .map(|envelope| (envelope.id, BusEvent::TurnCompleted(envelope.payload)))
+                .map(|envelope| {
+                    sequence_event(envelope, |payload, _, _| BusEvent::TurnCompleted(payload))
+                })
                 .ok_or_else(|| closed("session.turn.completed")),
             envelope = self.status_bar_updated.recv() => envelope
                 .map(|envelope| {
-                    (
-                        envelope.id,
-                        BusEvent::StatusBarUpdated {
-                            payload: envelope.payload,
-                            scope_id: envelope.scope_id,
-                        },
-                    )
+                    sequence_event(envelope, |payload, scope_id, _| {
+                        BusEvent::StatusBarUpdated { payload, scope_id }
+                    })
                 })
                 .ok_or_else(|| closed("status_bar.updated")),
             envelope = self.output_display.recv() => envelope
                 .map(|envelope| {
-                    (envelope.id, BusEvent::OutputDisplay(envelope.payload, envelope.source))
+                    sequence_event(envelope, |payload, _, source| {
+                        BusEvent::OutputDisplay(payload, source)
+                    })
                 })
                 .ok_or_else(|| closed("frontend.output.display")),
             envelope = self.config_reloaded.recv() => envelope
-                .map(|envelope| (envelope.id, BusEvent::ConfigReloaded(envelope.payload)))
+                .map(|envelope| {
+                    sequence_event(envelope, |payload, _, _| BusEvent::ConfigReloaded(payload))
+                })
                 .ok_or_else(|| closed("config.reloaded")),
             envelope = self.config_reload_failed.recv() => envelope
-                .map(|envelope| (envelope.id, BusEvent::ConfigReloadFailed(envelope.payload)))
+                .map(|envelope| {
+                    sequence_event(envelope, |payload, _, _| {
+                        BusEvent::ConfigReloadFailed(payload)
+                    })
+                })
                 .ok_or_else(|| closed("config.reload.failed")),
         }
     }
@@ -429,8 +727,8 @@ mod tests {
     use rcode_protocol::topics;
     use rcode_protocol::{
         AgentId, DialogMessage, FinishReason, LlmResponseChunkEvent, LlmResponseCompletedEvent,
-        SessionId, TokenUsage, ToolOutputChunkEvent, TurnCompletionStatus, TurnId,
-        TurnStartedEvent,
+        SessionId, SubagentCompletedEvent, TokenUsage, ToolOutputChunkEvent, TurnCompletionStatus,
+        TurnId, TurnStartedEvent,
     };
 
     fn session() -> SessionId {
@@ -545,9 +843,10 @@ mod tests {
             BusEvent::LlmThinking(event) => format!("thinking:{}", event.delta),
             BusEvent::LlmChunk(event) => format!("chunk:{}", event.delta),
             BusEvent::LlmCompleted(_) => "completed".to_string(),
+            BusEvent::ToolOutput(event) => format!("tool:{}", event.chunk),
             BusEvent::TurnStarted(_) => "turn.started".to_string(),
             BusEvent::TurnCompleted(_) => "turn.completed".to_string(),
-            BusEvent::ToolOutput(event) => format!("tool:{}", event.chunk),
+            BusEvent::SubagentCompleted(event) => format!("subagent:{}", event.child_agent_id.0),
             _ => "unexpected".to_string(),
         }
     }
@@ -631,5 +930,261 @@ mod tests {
             take(&mut events, 2).await,
             vec!["tool:out".to_string(), "turn.completed".to_string()]
         );
+    }
+    #[tokio::test]
+    async fn child_terminal_snapshot_delivers_only_exact_child_prefix_first() {
+        let (scope, mut events) = streams();
+        let parent_scope = scope.fork();
+        let child_scope = parent_scope.fork();
+        let child_turn_scope = child_scope.fork();
+        let nested_scope = child_scope.fork();
+        let nested_turn_scope = nested_scope.fork();
+        let sibling_scope = parent_scope.fork();
+        let sibling_turn_scope = sibling_scope.fork();
+        let session_id = session();
+        let child_agent_id = agent();
+
+        publish(
+            &child_turn_scope,
+            &topics::LLM_RESPONSE_CHUNK,
+            LlmResponseChunkEvent {
+                session_id: session_id.clone(),
+                agent_id: child_agent_id.clone(),
+                turn_id: turn(),
+                delta: "child-prefix".to_string(),
+            },
+        )
+        .await;
+        publish(
+            &nested_turn_scope,
+            &topics::LLM_RESPONSE_CHUNK,
+            LlmResponseChunkEvent {
+                session_id: session_id.clone(),
+                agent_id: AgentId::new("grandchild"),
+                turn_id: turn(),
+                delta: "nested".to_string(),
+            },
+        )
+        .await;
+        publish(&child_turn_scope, &topics::LLM_RESPONSE_COMPLETED, completed()).await;
+        publish(
+            &sibling_turn_scope,
+            &topics::LLM_RESPONSE_CHUNK,
+            LlmResponseChunkEvent {
+                session_id: session_id.clone(),
+                agent_id: child_agent_id.clone(),
+                turn_id: turn(),
+                delta: "sibling".to_string(),
+            },
+        )
+        .await;
+        publish(&child_turn_scope, &topics::LLM_THINKING_CHUNK, thinking("child-thought")).await;
+        publish(
+            &child_turn_scope,
+            &topics::LLM_RESPONSE_CHUNK,
+            LlmResponseChunkEvent {
+                session_id: session_id.clone(),
+                agent_id: AgentId::new("wrong-agent"),
+                turn_id: turn(),
+                delta: "wrong-agent".to_string(),
+            },
+        )
+        .await;
+        publish(
+            &child_scope,
+            &topics::AGENT_SUBAGENT_COMPLETED,
+            SubagentCompletedEvent {
+                session_id,
+                parent_agent_id: AgentId::new("parent"),
+                child_agent_id: child_agent_id.clone(),
+                status: TurnCompletionStatus::Completed,
+                output: "done".to_string(),
+                total_usage: TokenUsage::default(),
+                turn_metrics: None,
+            },
+        )
+        .await;
+        let envelope = events
+            .domain
+            .subagent_completed
+            .recv()
+            .await
+            .expect("terminal is queued");
+        let terminal = sequence_event(envelope, |payload, _, _| {
+            BusEvent::SubagentCompleted(payload)
+        });
+        events.stage_child_terminal(terminal);
+
+        assert_eq!(
+            take(&mut events, 3).await,
+            vec![
+                "chunk:child-prefix".to_string(),
+                "completed".to_string(),
+                "thinking:child-thought".to_string(),
+            ]
+        );
+        let terminal = events.next().await.expect("stream is open").expect("terminal");
+        assert_eq!(label(terminal.event), "subagent:agent-1");
+        assert!(!terminal.transcript_snapshot_lagged);
+        assert_eq!(
+            take(&mut events, 3).await,
+            vec![
+                "chunk:nested".to_string(),
+                "chunk:sibling".to_string(),
+                "chunk:wrong-agent".to_string(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn unrelated_snapshot_answers_follow_normal_priority_without_duplication() {
+        let (scope, mut events) = streams();
+        let parent_scope = scope.fork();
+        let child_scope = parent_scope.fork();
+        let child_turn_scope = child_scope.fork();
+        let sibling_scope = parent_scope.fork();
+        let sibling_turn_scope = sibling_scope.fork();
+        let session_id = session();
+        let child_agent_id = agent();
+
+        publish(
+            &child_turn_scope,
+            &topics::LLM_RESPONSE_CHUNK,
+            LlmResponseChunkEvent {
+                session_id: session_id.clone(),
+                agent_id: child_agent_id.clone(),
+                turn_id: turn(),
+                delta: "child-prefix".to_string(),
+            },
+        )
+        .await;
+        publish(&parent_scope, &topics::SESSION_TURN_STARTED, started()).await;
+        publish(
+            &sibling_turn_scope,
+            &topics::LLM_RESPONSE_CHUNK,
+            LlmResponseChunkEvent {
+                session_id: session_id.clone(),
+                agent_id: child_agent_id.clone(),
+                turn_id: turn(),
+                delta: "unrelated".to_string(),
+            },
+        )
+        .await;
+        publish(
+            &child_scope,
+            &topics::AGENT_SUBAGENT_COMPLETED,
+            SubagentCompletedEvent {
+                session_id,
+                parent_agent_id: AgentId::new("parent"),
+                child_agent_id,
+                status: TurnCompletionStatus::Completed,
+                output: "done".to_string(),
+                total_usage: TokenUsage::default(),
+                turn_metrics: None,
+            },
+        )
+        .await;
+        publish(&parent_scope, &topics::SESSION_TURN_COMPLETED, turn_completed()).await;
+
+        let envelope = events
+            .domain
+            .subagent_completed
+            .recv()
+            .await
+            .expect("terminal is queued");
+        let terminal = sequence_event(envelope, |payload, _, _| {
+            BusEvent::SubagentCompleted(payload)
+        });
+        events.stage_child_terminal(terminal);
+
+        assert_eq!(
+            take(&mut events, 5).await,
+            vec![
+                "chunk:child-prefix".to_string(),
+                "subagent:agent-1".to_string(),
+                "turn.started".to_string(),
+                "chunk:unrelated".to_string(),
+                "turn.completed".to_string(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn lagged_child_snapshot_keeps_exact_survivors_and_marks_incomplete() {
+        let (scope, mut events) = streams();
+        let parent_scope = scope.fork();
+        let child_scope = parent_scope.fork();
+        let child_turn_scope = child_scope.fork();
+        for index in 0..=64 {
+            publish(
+                &child_turn_scope,
+                &topics::LLM_RESPONSE_CHUNK,
+                LlmResponseChunkEvent {
+                    session_id: session(),
+                    agent_id: agent(),
+                    turn_id: turn(),
+                    delta: format!("child-{index}"),
+                },
+            )
+            .await;
+        }
+        publish(
+            &child_scope,
+            &topics::AGENT_SUBAGENT_COMPLETED,
+            SubagentCompletedEvent {
+                session_id: session(),
+                parent_agent_id: AgentId::new("parent"),
+                child_agent_id: agent(),
+                status: TurnCompletionStatus::Completed,
+                output: "done".to_string(),
+                total_usage: TokenUsage::default(),
+                turn_metrics: None,
+            },
+        )
+        .await;
+        let envelope = events
+            .domain
+            .subagent_completed
+            .recv()
+            .await
+            .expect("terminal is queued");
+        let terminal = sequence_event(envelope, |payload, _, _| {
+            BusEvent::SubagentCompleted(payload)
+        });
+        events.stage_child_terminal(terminal);
+
+        let mut surviving_child_chunks = 0;
+        loop {
+            let event = events.next().await.expect("stream is open").expect("event");
+            match event.event {
+                BusEvent::LlmChunk(payload) => {
+                    assert_eq!(payload.session_id, session());
+                    assert_eq!(payload.agent_id, agent());
+                    surviving_child_chunks += 1;
+                }
+                BusEvent::SubagentCompleted(_) => {
+                    assert!(event.transcript_snapshot_lagged);
+                    break;
+                }
+                other => panic!("unexpected staged event: {}", label(other)),
+            }
+        }
+        assert!(surviving_child_chunks > 0);
+        assert!(surviving_child_chunks < 65);
+    }
+
+    #[tokio::test]
+    async fn cancelling_idle_next_does_not_consume_a_later_child_prefix() {
+        let (scope, mut events) = streams();
+        let mut pending = Box::pin(events.next());
+        tokio::select! {
+            biased;
+            _ = tokio::task::yield_now() => {}
+            _ = &mut pending => panic!("unexpected event before publication"),
+        }
+        drop(pending);
+
+        publish(&scope, &topics::LLM_RESPONSE_CHUNK, chunk("still queued")).await;
+        assert_eq!(take(&mut events, 1).await, vec!["chunk:still queued".to_string()]);
     }
 }

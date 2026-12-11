@@ -9,7 +9,9 @@ use crate::config::{
     parse_tui_color, CliConfig, TuiColor, TuiKeybindings, DEFAULT_PROMPT,
 };
 use crate::keys::{KeyAction, ParsedKeybindings};
-use crate::surface::{InputEvent, OutputKind, Surface, UiView};
+use crate::surface::{
+    AnswerOrigin, AnswerOutputHandle, InputEvent, OutputKind, Surface, UiView,
+};
 use async_trait::async_trait;
 use crossterm::event::{
     DisableMouseCapture, EnableMouseCapture, Event, KeyboardEnhancementFlags, KeyCode, KeyEvent,
@@ -24,16 +26,17 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use ratatui::{Frame, Terminal};
-use rcode_core::{CoreError, CoreResult};
+use rcode_core::{CoreError, CoreResult, ScopeId};
 use rcode_protocol::{
-    CompletionSession, LlmThinkingChunkEvent, SessionId, ThinkingDisplay, TurnId,
-    THINKING_DISPLAY_KEY,
+    AgentId, CompletionSession, LlmThinkingChunkEvent, SessionId, SessionReplay,
+    SessionReplayChildReply, ThinkingDisplay, TurnDisplayAnchor, TurnDisplayAnchorKind,
+    TurnId, TurnMetricsView, THINKING_DISPLAY_KEY,
 };
 use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::IsTerminal;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -45,6 +48,16 @@ const MAX_TRANSCRIPT_LINES: usize = 2_000;
 const TRIM_BATCH_LINES: usize = 512;
 const SCROLL_STEP: u16 = 3;
 const MAX_INPUT_LINES: usize = 6;
+
+static NEXT_TRANSCRIPT_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+fn next_transcript_generation() -> u64 {
+    NEXT_TRANSCRIPT_GENERATION
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |generation| {
+            generation.checked_add(1)
+        })
+        .expect("TUI transcript generation exhausted")
+}
 
 fn char_display_width(ch: char) -> usize {
     let mut utf8 = [0; 4];
@@ -216,6 +229,309 @@ fn format_status_templates(
             rendered.push(item);
         }
     }
+}
+
+fn append_styled_text(target: &mut StyledText, source: &StyledText) {
+    for span in &source.spans {
+        target.push(&source.text[span.start..span.end], span.style);
+    }
+}
+
+fn format_turn_footer(
+    metrics: &TurnMetricsView,
+    templates: &[String],
+) -> Option<StyledText> {
+    if templates.is_empty() {
+        return None;
+    }
+    let base_style = Style::default().fg(Color::DarkGray);
+    let mut substitutions = Vec::with_capacity(templates.len());
+    let mut needs_metrics = Vec::with_capacity(templates.len());
+    let mut has_metric = false;
+    for template in templates {
+        let mut item_substitutions = BTreeMap::new();
+        let mut item_needs_metrics = false;
+        for token in rcode_protocol::scan_status_template(template) {
+            if let rcode_protocol::StatusTemplateToken::Placeholder(key) = token {
+                if rcode_protocol::turn_status_value_needs_metrics(key) {
+                    item_needs_metrics = true;
+                    if let Some(value) = rcode_protocol::project_turn_status_value(metrics, key) {
+                        has_metric = true;
+                        item_substitutions.insert(key.to_string(), value);
+                    }
+                }
+            }
+        }
+        needs_metrics.push(item_needs_metrics);
+        substitutions.push(item_substitutions);
+    }
+    if !has_metric {
+        return None;
+    }
+    let mut items = Vec::new();
+    for ((template, substitutions), needs_metrics) in
+        templates.iter().zip(substitutions).zip(needs_metrics)
+    {
+        if needs_metrics && substitutions.is_empty() {
+            continue;
+        }
+        let item = parse_styled_text(template, Some(&substitutions), base_style);
+        if !item.text.is_empty() {
+            items.push(item);
+        }
+    }
+    if items.is_empty() {
+        return None;
+    }
+
+    let mut rendered = StyledText::default();
+    for (index, item) in items.iter().enumerate() {
+        if index > 0 {
+            rendered.push(" · ", base_style);
+        }
+        append_styled_text(&mut rendered, item);
+    }
+    rendered.width = str_display_width(&rendered.text);
+    if !rendered.text.chars().any(char::is_control) {
+        return Some(rendered);
+    }
+    let mut sanitized = StyledText::default();
+    for span in &rendered.spans {
+        for character in rendered.text[span.start..span.end].chars() {
+            let mut encoded = [0; 4];
+            let displayed = if character.is_control() {
+                " "
+            } else {
+                character.encode_utf8(&mut encoded)
+            };
+            sanitized.push(displayed, span.style);
+        }
+    }
+    sanitized.width = str_display_width(&sanitized.text);
+    Some(sanitized)
+}
+
+fn reproject_turn_footers(streams: &mut TranscriptStreams, templates: &[String]) {
+    for answer in streams.answer_blocks.values_mut() {
+        answer.footer = answer
+            .metrics
+            .as_ref()
+            .and_then(|metrics| format_turn_footer(metrics, templates));
+    }
+}
+
+fn append_turn_footer<'a>(
+    visual_lines: &mut VisualBuffer<'a>,
+    streams: &'a TranscriptStreams,
+    block: u64,
+    width: usize,
+    last_is_layout: &mut bool,
+) {
+    let Some(footer) = streams
+        .answer_blocks
+        .get(&block)
+        .and_then(|answer| answer.footer.as_ref())
+    else {
+        return;
+    };
+    let wrapped = wrap_str_words(&footer.text, width);
+    if wrapped.is_empty() {
+        return;
+    }
+    if !*last_is_layout {
+        visual_lines.push(|| Line::raw(""));
+        *last_is_layout = true;
+    }
+    for text in wrapped {
+        visual_lines.push(|| styled_text_line(footer, text));
+        *last_is_layout = false;
+    }
+    visual_lines.push(|| Line::raw(""));
+    *last_is_layout = true;
+}
+
+fn valid_final_anchor_shape(anchor: &TurnDisplayAnchor) -> bool {
+    anchor.kind == TurnDisplayAnchorKind::FinalReply
+        && match (
+            anchor.parent_record_id.as_ref(),
+            anchor.parent_agent_id.as_ref(),
+        ) {
+            (None, None) => {
+                anchor.record_id == anchor.root_record_id
+                    && anchor.root_reply_ordinal.is_none()
+            }
+            (Some(_), Some(_)) => {
+                anchor.record_id != anchor.root_record_id
+                    && anchor.root_reply_ordinal.is_some_and(|ordinal| ordinal > 0)
+            }
+            _ => false,
+        }
+}
+
+fn answer_source_matches(
+    lines: &[TuiLine],
+    block: u64,
+    answer: &AnswerBlock,
+    accepted_content: &str,
+) -> bool {
+    if !answer.source_complete {
+        return false;
+    }
+    let expected = accepted_content.as_bytes();
+    let mut offset = 0;
+    let mut source_count = 0;
+    for line in lines.iter().filter(|line| line.block == Some(block)) {
+        let Some(source) = line.text.get(line.prefix_len..) else {
+            return false;
+        };
+        if source_count > 0 {
+            if expected.get(offset) != Some(&b'\n') {
+                return false;
+            }
+            offset += 1;
+        }
+        let source = source.as_bytes();
+        if expected.get(offset..offset.saturating_add(source.len())) != Some(source) {
+            return false;
+        }
+        offset += source.len();
+        source_count += 1;
+    }
+    if source_count == 0 {
+        return false;
+    }
+    if answer.source_ends_with_newline {
+        if expected.get(offset) != Some(&b'\n') {
+            return false;
+        }
+        offset += 1;
+    }
+    offset == expected.len()
+}
+
+fn mark_final_reply_in(
+    lines: &[TuiLine],
+    streams: &mut TranscriptStreams,
+    session_id: &SessionId,
+    block: u64,
+    anchor: TurnDisplayAnchor,
+    accepted_content: &str,
+    templates: &[String],
+) -> bool {
+    if !valid_final_anchor_shape(&anchor)
+        || anchor.session_id != *session_id
+        || !lines.iter().any(|line| line.block == Some(block))
+    {
+        return false;
+    }
+    let Some(answer) = streams.answer_blocks.get_mut(&block) else {
+        return false;
+    };
+    let Some(origin) = answer.origin.as_ref() else {
+        return false;
+    };
+    if origin.session_id != anchor.session_id
+        || origin.agent_id != anchor.agent_id
+        || origin.turn_id != anchor.turn_id
+        || !answer_source_matches(lines, block, answer, accepted_content)
+    {
+        return false;
+    }
+    if let Some(existing) = answer.anchor.as_ref() {
+        return existing == &anchor;
+    }
+    answer.anchor = Some(anchor);
+    answer.footer = answer
+        .metrics
+        .as_ref()
+        .and_then(|metrics| format_turn_footer(metrics, templates));
+    true
+}
+
+fn metric_matches_anchor(
+    session_id: &SessionId,
+    anchor: &TurnDisplayAnchor,
+    metrics: &TurnMetricsView,
+) -> bool {
+    valid_final_anchor_shape(anchor)
+        && anchor.session_id == *session_id
+        && metrics.record.record_id == anchor.record_id
+        && metrics.record.parent_record_id == anchor.parent_record_id
+        && metrics.record.agent_id == anchor.agent_id
+        && metrics.record.turn_id == anchor.turn_id
+}
+
+fn hydrate_metrics_in(
+    lines: &[TuiLine],
+    streams: &mut TranscriptStreams,
+    session_id: &SessionId,
+    metrics: &[TurnMetricsView],
+    templates: &[String],
+) {
+    for (block, answer) in &mut streams.answer_blocks {
+        let retained = lines.iter().any(|line| line.block == Some(*block));
+        if !retained || !answer.source_complete {
+            answer.source_complete = false;
+            answer.anchor = None;
+            answer.metrics = None;
+            answer.footer = None;
+            continue;
+        }
+        if let Some(anchor) = answer.anchor.as_ref() {
+            if let Some(metric) = metrics
+                .iter()
+                .find(|metric| metric_matches_anchor(session_id, anchor, metric))
+            {
+                answer.metrics = Some(metric.clone());
+            }
+        }
+        answer.footer = answer
+            .metrics
+            .as_ref()
+            .and_then(|metric| format_turn_footer(metric, templates));
+    }
+}
+
+fn retained_answer_record_ids(
+    lines: &[TuiLine],
+    streams: &TranscriptStreams,
+    session_id: &SessionId,
+) -> Vec<String> {
+    let ordered = streams.display_order.get_or_init(|| {
+        if lines.windows(2).all(|pair| pair[0].display_order <= pair[1].display_order) {
+            Vec::new()
+        } else {
+            let mut indices = (0..lines.len()).collect::<Vec<_>>();
+            indices.sort_unstable_by_key(|&index| (lines[index].display_order, index));
+            indices
+        }
+    });
+    let mut seen_blocks = HashSet::new();
+    let mut seen_records = HashSet::new();
+    let mut record_ids = Vec::new();
+    for position in 0..lines.len() {
+        let line = &lines[ordered.get(position).copied().unwrap_or(position)];
+        let Some(block) = line.block else {
+            continue;
+        };
+        if !seen_blocks.insert(block) {
+            continue;
+        }
+        let Some(anchor) = streams
+            .answer_blocks
+            .get(&block)
+            .and_then(|answer| answer.anchor.as_ref())
+        else {
+            continue;
+        };
+        if !valid_final_anchor_shape(anchor) || anchor.session_id != *session_id {
+            continue;
+        }
+        if seen_records.insert(anchor.record_id.clone()) {
+            record_ids.push(anchor.record_id.clone());
+        }
+    }
+    record_ids
 }
 
 fn parse_prompt(prompt: &str, prompt_explicit: bool) -> StyledText {
@@ -616,6 +932,30 @@ fn refresh_all_markdown_blocks(lines: &mut [TuiLine], highlight: bool) {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct AnswerStreamKey {
+    agent_id: Option<AgentId>,
+    turn_scope: Option<ScopeId>,
+    turn_id: TurnId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AnswerIdentity {
+    session_id: SessionId,
+    agent_id: AgentId,
+    turn_scope: ScopeId,
+    turn_id: TurnId,
+}
+
+struct AnswerBlock {
+    origin: Option<AnswerIdentity>,
+    anchor: Option<TurnDisplayAnchor>,
+    metrics: Option<TurnMetricsView>,
+    footer: Option<StyledText>,
+    source_complete: bool,
+    source_ends_with_newline: bool,
+}
+
 #[derive(Clone)]
 struct StreamCursor {
     block: u64,
@@ -624,6 +964,8 @@ struct StreamCursor {
     turn: Option<Arc<TurnId>>,
     open_line: bool,
     carry: markdown::Carry,
+    source_complete: bool,
+    source_ends_with_newline: bool,
 }
 
 #[derive(Default)]
@@ -631,7 +973,8 @@ struct TranscriptStreams {
     next_block: u64,
     display_order: OnceCell<Vec<usize>>,
     generic: Option<StreamCursor>,
-    answers: HashMap<TurnId, StreamCursor>,
+    answers: HashMap<AnswerStreamKey, StreamCursor>,
+    answer_blocks: HashMap<u64, AnswerBlock>,
     thinking: HashMap<TurnId, StreamCursor>,
     tools: HashMap<(TurnId, String), StreamCursor>,
     last_finished_order: Option<u64>,
@@ -647,6 +990,8 @@ impl TranscriptStreams {
             turn: turn.map(|turn| Arc::new(turn.clone())),
             open_line: false,
             carry: markdown::Carry::default(),
+            source_complete: true,
+            source_ends_with_newline: false,
         }
     }
 
@@ -683,11 +1028,27 @@ impl TranscriptStreams {
         }
     }
 
+    fn finish_answer(
+        &mut self,
+        lines: &mut [TuiLine],
+        key: &AnswerStreamKey,
+        highlight: bool,
+    ) {
+        if let Some(cursor) = self.answers.remove(key) {
+            finish_stream_block(lines, cursor.block, highlight);
+        }
+    }
+
     fn finish_turn(&mut self, lines: &mut [TuiLine], turn: &TurnId, highlight: bool) {
-        for cursor in [self.answers.remove(turn), self.thinking.remove(turn)]
-            .into_iter()
-            .flatten()
-        {
+        self.answers.retain(|key, cursor| {
+            if key.agent_id.is_none() && key.turn_scope.is_none() && &key.turn_id == turn {
+                finish_stream_block(lines, cursor.block, highlight);
+                false
+            } else {
+                true
+            }
+        });
+        if let Some(cursor) = self.thinking.remove(turn) {
             finish_stream_block(lines, cursor.block, highlight);
         }
         self.tools.retain(|(active_turn, _), cursor| {
@@ -701,8 +1062,8 @@ impl TranscriptStreams {
     }
 }
 
-#[derive(Default)]
 struct SessionTranscript {
+    generation: u64,
     lines: Vec<TuiLine>,
     stream_open: bool,
     streams: TranscriptStreams,
@@ -710,9 +1071,33 @@ struct SessionTranscript {
     history_seeded: bool,
 }
 
+impl Default for SessionTranscript {
+    fn default() -> Self {
+        Self {
+            generation: next_transcript_generation(),
+            lines: Vec::new(),
+            stream_open: false,
+            streams: TranscriptStreams::default(),
+            scroll: 0,
+            history_seeded: false,
+        }
+    }
+}
+
 struct TrimmedSources {
     dirty: Vec<u64>,
     evicted: Vec<(u64, markdown::Carry)>,
+}
+fn mark_answer_source_incomplete(streams: &mut TranscriptStreams, block: u64) {
+    if let Some(answer) = streams.answer_blocks.get_mut(&block) {
+        answer.source_complete = false;
+        answer.anchor = None;
+        answer.metrics = None;
+        answer.footer = None;
+    }
+    if let Some(cursor) = streams.cursor_mut(block) {
+        cursor.source_complete = false;
+    }
 }
 
 fn trim_transcript_lines(
@@ -777,6 +1162,28 @@ fn trim_transcript_lines(
     trimmed
 }
 
+fn retire_evicted_stream_block(
+    streams: &mut TranscriptStreams,
+    block: u64,
+    carry: markdown::Carry,
+) {
+    let scoped_answer = streams
+        .answer_blocks
+        .remove(&block)
+        .is_some_and(|answer| answer.origin.is_some());
+    if scoped_answer && streams.cursor_for_block(block).is_some() {
+        streams.next_block += 1;
+        let replacement = streams.next_block;
+        if let Some(cursor) = streams.cursor_mut(block) {
+            cursor.block = replacement;
+            cursor.carry = carry;
+            cursor.source_complete = false;
+        }
+        streams.display_order.take();
+    } else {
+        streams.set_carry(block, carry);
+    }
+}
 fn apply_trim(
     lines: &mut [TuiLine],
     streams: &mut TranscriptStreams,
@@ -784,8 +1191,11 @@ fn apply_trim(
     highlight: bool,
     skip_refresh: Option<u64>,
 ) {
+    for block in &trimmed.dirty {
+        mark_answer_source_incomplete(streams, *block);
+    }
     for (block, carry) in trimmed.evicted {
-        streams.set_carry(block, carry);
+        retire_evicted_stream_block(streams, block, carry);
     }
     for block in trimmed.dirty {
         if Some(block) != skip_refresh {
@@ -807,8 +1217,8 @@ fn append_stream_block(
     }
     let original_len = lines.len();
     let mut inserted = false;
-    let block = cursor.block;
-    let last = lines.iter().rposition(|line| line.block == Some(block));
+    let mut block = cursor.block;
+    let mut last = lines.iter().rposition(|line| line.block == Some(block));
     let mut pending_carry = if last.is_none() {
         Some(std::mem::take(&mut cursor.carry))
     } else {
@@ -838,8 +1248,10 @@ fn append_stream_block(
             lines.push(line);
             inserted = true;
         }
+        let was_open_line = cursor.open_line;
+        cursor.open_line = segments.peek().is_none();
         if first
-            && cursor.open_line
+            && was_open_line
             && segments.peek().is_some()
             && seal_pending_code(lines, block)
         {
@@ -847,21 +1259,61 @@ fn append_stream_block(
         }
         if lines.len() > MAX_TRANSCRIPT_LINES + TRIM_BATCH_LINES {
             let trimmed = trim_transcript_lines(lines, streams, Some(&*cursor));
-            for (evicted, carry) in trimmed.evicted {
-                streams.set_carry(evicted, carry);
+            for dirty_block in &trimmed.dirty {
+                mark_answer_source_incomplete(streams, *dirty_block);
+                if *dirty_block == block {
+                    cursor.source_complete = false;
+                }
             }
+            for (evicted, carry) in trimmed.evicted {
+                if evicted == block {
+                    streams.answer_blocks.remove(&evicted);
+                    streams.next_block += 1;
+                    block = streams.next_block;
+                    cursor.block = block;
+                    cursor.carry = carry;
+                    cursor.source_complete = false;
+                    cursor.open_line = false;
+                    pending_carry = Some(std::mem::take(&mut cursor.carry));
+                    streams.display_order.take();
+                } else {
+                    retire_evicted_stream_block(streams, evicted, carry);
+                }
+            }
+            last = lines.iter().rposition(|line| line.block == Some(block));
             dirty.extend(trimmed.dirty);
         }
         first = false;
     }
     if lines.len() > MAX_TRANSCRIPT_LINES {
         let trimmed = trim_transcript_lines(lines, streams, Some(&*cursor));
+        for dirty_block in &trimmed.dirty {
+            mark_answer_source_incomplete(streams, *dirty_block);
+            if *dirty_block == block {
+                cursor.source_complete = false;
+            }
+        }
         for (evicted, carry) in trimmed.evicted {
-            streams.set_carry(evicted, carry);
+            if evicted == block {
+                streams.answer_blocks.remove(&evicted);
+                streams.next_block += 1;
+                block = streams.next_block;
+                cursor.block = block;
+                cursor.carry = carry;
+                cursor.source_complete = false;
+                cursor.open_line = false;
+                streams.display_order.take();
+            } else {
+                retire_evicted_stream_block(streams, evicted, carry);
+            }
         }
         dirty.extend(trimmed.dirty);
     }
+    if let Some(carry) = pending_carry.take() {
+        cursor.carry = carry;
+    }
     cursor.open_line = !content.ends_with('\n');
+    cursor.source_ends_with_newline = content.ends_with('\n');
     dirty.remove(&block);
     for dirty_block in dirty {
         refresh_markdown_block(lines, dirty_block, highlight);
@@ -880,7 +1332,13 @@ fn push_thinking_transcript(
     if content.is_empty() {
         return;
     }
-    let before = streams.answers.get(turn).map(|cursor| cursor.display_order.0);
+    let before = streams
+        .answers
+        .iter()
+        .filter_map(|(key, cursor)| {
+            (&key.turn_id == turn).then_some(cursor.display_order.0)
+        })
+        .min();
     if !streams.thinking.contains_key(turn) {
         let mut cursor = streams.new_cursor(LineKind::Thinking, Some(turn));
         cursor.display_order = (before.unwrap_or(cursor.block), 0);
@@ -904,35 +1362,79 @@ fn push_answer_transcript(
     content: &str,
     stream_chunk: bool,
     highlight: bool,
-) {
+    origin: Option<AnswerIdentity>,
+    anchor: Option<TurnDisplayAnchor>,
+) -> Option<u64> {
     if content.is_empty() {
-        return;
+        return None;
     }
     let after = streams.thinking.get(turn).map(|cursor| cursor.display_order.0);
-    let appended = if stream_chunk {
-        if !streams.answers.contains_key(turn) {
+    let agent_id = origin
+        .as_ref()
+        .map(|origin| origin.agent_id.clone())
+        .or_else(|| anchor.as_ref().map(|anchor| anchor.agent_id.clone()));
+    let turn_scope = origin.as_ref().map(|origin| origin.turn_scope);
+    let key = AnswerStreamKey {
+        agent_id,
+        turn_scope,
+        turn_id: turn.clone(),
+    };
+    let (block, source_complete, source_ends_with_newline) = if stream_chunk {
+        if !streams.answers.contains_key(&key) {
             let mut cursor = streams.new_cursor(LineKind::Text, Some(turn));
             cursor.display_order = (after.unwrap_or(cursor.block), 1);
-            streams.answers.insert(turn.clone(), cursor);
+            streams.answers.insert(key.clone(), cursor);
         }
         let mut cursor = streams
             .answers
-            .remove(turn)
+            .remove(&key)
             .expect("answer cursor exists");
         let appended = append_stream_block(lines, streams, &mut cursor, content, true, highlight);
-        streams.answers.insert(turn.clone(), cursor);
-        appended
+        let block = cursor.block;
+        let source_complete = cursor.source_complete;
+        let source_ends_with_newline = cursor.source_ends_with_newline;
+        streams.answers.insert(key, cursor);
+        if appended {
+            streams.display_order.take();
+        }
+        (block, source_complete, source_ends_with_newline)
     } else {
-        if let Some(cursor) = streams.answers.remove(turn) {
+        if let Some(cursor) = streams.answers.remove(&key) {
             finish_stream_block(lines, cursor.block, highlight);
         }
         let mut cursor = streams.new_cursor(LineKind::Text, Some(turn));
         cursor.display_order = (after.unwrap_or(cursor.block), 1);
-        append_stream_block(lines, streams, &mut cursor, content, true, highlight)
+        let appended = append_stream_block(lines, streams, &mut cursor, content, true, highlight);
+        let block = cursor.block;
+        if appended {
+            streams.display_order.take();
+        }
+        (
+            block,
+            cursor.source_complete,
+            cursor.source_ends_with_newline,
+        )
     };
-    if appended {
-        streams.display_order.take();
+    if origin.is_some() || anchor.is_some() {
+        let answer_block = streams.answer_blocks.entry(block).or_insert_with(|| AnswerBlock {
+            origin: None,
+            anchor: None,
+            metrics: None,
+            footer: None,
+            source_complete,
+            source_ends_with_newline,
+        });
+        answer_block.origin = origin;
+        answer_block.anchor = anchor;
+        answer_block.metrics = None;
+        answer_block.footer = None;
+        answer_block.source_complete = source_complete;
+        answer_block.source_ends_with_newline = source_ends_with_newline;
     }
+    lines
+        .iter()
+        .any(|line| line.block == Some(block))
+        .then_some(block)
 }
 
 fn push_tool_transcript(
@@ -1108,14 +1610,14 @@ fn push_user_transcript(
         if lines.len() > MAX_TRANSCRIPT_LINES + TRIM_BATCH_LINES {
             let trimmed = trim_transcript_lines(lines, streams, None);
             for (block, carry) in trimmed.evicted {
-                streams.set_carry(block, carry);
+                retire_evicted_stream_block(streams, block, carry);
             }
             dirty.extend(trimmed.dirty);
         }
     }
     let trimmed = trim_transcript_lines(lines, streams, None);
     for (block, carry) in trimmed.evicted {
-        streams.set_carry(block, carry);
+        retire_evicted_stream_block(streams, block, carry);
     }
     dirty.extend(trimmed.dirty);
     dirty.remove(&cursor.block);
@@ -1126,6 +1628,175 @@ fn push_user_transcript(
     streams.display_order.take();
 }
 
+fn valid_root_input_anchor(anchor: &TurnDisplayAnchor, session_id: &SessionId) -> bool {
+    anchor.session_id == *session_id
+        && anchor.kind == TurnDisplayAnchorKind::ExecutionInput
+        && anchor.record_id == anchor.root_record_id
+        && anchor.parent_record_id.is_none()
+        && anchor.parent_agent_id.is_none()
+        && anchor.root_reply_ordinal.is_none()
+}
+
+fn valid_root_final_anchor(anchor: &TurnDisplayAnchor, session_id: &SessionId) -> bool {
+    anchor.session_id == *session_id
+        && anchor.kind == TurnDisplayAnchorKind::FinalReply
+        && anchor.record_id == anchor.root_record_id
+        && anchor.parent_record_id.is_none()
+        && anchor.parent_agent_id.is_none()
+        && anchor.root_reply_ordinal.is_none()
+}
+
+fn valid_child_final_anchor(anchor: &TurnDisplayAnchor, session_id: &SessionId) -> bool {
+    anchor.session_id == *session_id
+        && anchor.kind == TurnDisplayAnchorKind::FinalReply
+        && anchor.record_id != anchor.root_record_id
+        && anchor.parent_record_id.is_some()
+        && anchor.parent_agent_id.is_some()
+        && anchor.root_reply_ordinal.is_some_and(|ordinal| ordinal > 0)
+}
+
+fn root_input_anchors(
+    session_id: &SessionId,
+    messages: &[rcode_protocol::DialogMessage],
+) -> HashMap<String, TurnDisplayAnchor> {
+    let mut anchors = HashMap::new();
+    let mut counts = HashMap::<String, usize>::new();
+    for message in messages {
+        let Some(anchor) = message.turn_display_anchor() else {
+            continue;
+        };
+        if message.role == rcode_protocol::Role::User
+            && valid_root_input_anchor(&anchor, session_id)
+        {
+            *counts.entry(anchor.record_id.clone()).or_default() += 1;
+            anchors.entry(anchor.record_id.clone()).or_insert(anchor);
+        }
+    }
+    anchors.retain(|record_id, _| counts.get(record_id) == Some(&1));
+    anchors
+}
+
+fn unique_root_final_anchors(
+    session_id: &SessionId,
+    messages: &[rcode_protocol::DialogMessage],
+    roots: &HashMap<String, TurnDisplayAnchor>,
+) -> HashMap<usize, TurnDisplayAnchor> {
+    let mut input_positions = HashMap::new();
+    for (index, message) in messages.iter().enumerate() {
+        if message.role != rcode_protocol::Role::User {
+            continue;
+        }
+        let Some(anchor) = message.turn_display_anchor() else {
+            continue;
+        };
+        if roots.get(&anchor.record_id) == Some(&anchor)
+            && valid_root_input_anchor(&anchor, session_id)
+        {
+            input_positions.entry(anchor.record_id).or_insert(index);
+        }
+    }
+
+    let mut candidates = Vec::new();
+    let mut counts = HashMap::<String, usize>::new();
+    for (index, message) in messages.iter().enumerate() {
+        if message.role != rcode_protocol::Role::Assistant {
+            continue;
+        }
+        let Some(anchor) = message.turn_display_anchor() else {
+            continue;
+        };
+        let Some(input_index) = input_positions.get(&anchor.record_id) else {
+            continue;
+        };
+        if !valid_root_final_anchor(&anchor, session_id)
+            || !roots.contains_key(&anchor.record_id)
+        {
+            continue;
+        }
+        *counts.entry(anchor.record_id.clone()).or_default() += 1;
+        let root = &roots[&anchor.record_id];
+        if *input_index < index
+            && anchor.agent_id == root.agent_id
+            && anchor.turn_id == root.turn_id
+        {
+            candidates.push((index, anchor));
+        }
+    }
+    candidates
+        .into_iter()
+        .filter(|(_, anchor)| counts.get(&anchor.record_id) == Some(&1))
+        .collect()
+}
+
+fn replay_children_by_root<'a>(
+    session_id: &SessionId,
+    roots: &HashMap<String, TurnDisplayAnchor>,
+    child_replies: &'a [SessionReplayChildReply],
+) -> HashMap<String, Vec<&'a SessionReplayChildReply>> {
+    let mut record_counts = HashMap::<&str, usize>::new();
+    for reply in child_replies {
+        if valid_child_final_anchor(&reply.anchor, session_id) {
+            *record_counts
+                .entry(reply.anchor.record_id.as_str())
+                .or_default() += 1;
+        }
+    }
+
+    let mut grouped = HashMap::<String, Vec<&SessionReplayChildReply>>::new();
+    for reply in child_replies {
+        let anchor = &reply.anchor;
+        if reply.content.is_empty() || !valid_child_final_anchor(anchor, session_id) {
+            continue;
+        }
+        if !roots.contains_key(&anchor.root_record_id)
+            || record_counts.get(anchor.record_id.as_str()) != Some(&1)
+        {
+            continue;
+        }
+        grouped
+            .entry(anchor.root_record_id.clone())
+            .or_default()
+            .push(reply);
+    }
+
+    for replies in grouped.values_mut() {
+        let mut ordinal_counts = HashMap::<u64, usize>::new();
+        for reply in replies.iter() {
+            if let Some(ordinal) = reply.anchor.root_reply_ordinal {
+                *ordinal_counts.entry(ordinal).or_default() += 1;
+            }
+        }
+        replies.retain(|reply| {
+            reply
+                .anchor
+                .root_reply_ordinal
+                .is_some_and(|ordinal| ordinal_counts.get(&ordinal) == Some(&1))
+        });
+        replies.sort_unstable_by_key(|reply| reply.anchor.root_reply_ordinal.unwrap_or_default());
+    }
+    grouped
+}
+
+fn seed_replay_child_reply(
+    lines: &mut Vec<TuiLine>,
+    streams: &mut TranscriptStreams,
+    reply: &SessionReplayChildReply,
+    highlight: bool,
+) {
+    if let Some(block) = push_answer_transcript(
+        lines,
+        streams,
+        &reply.anchor.turn_id,
+        &reply.content,
+        false,
+        highlight,
+        None,
+        Some(reply.anchor.clone()),
+    ) {
+        finish_stream_block(lines, block, highlight);
+    }
+}
+
 fn seed_transcript_history(
     lines: &mut Vec<TuiLine>,
     stream_open: &mut bool,
@@ -1133,7 +1804,9 @@ fn seed_transcript_history(
     scroll: &mut u16,
     history_seeded: &mut bool,
     prompt: &Arc<StyledText>,
+    session_id: &SessionId,
     messages: &[rcode_protocol::DialogMessage],
+    child_replies: &[SessionReplayChildReply],
     highlight: bool,
 ) {
     if *history_seeded {
@@ -1141,7 +1814,46 @@ fn seed_transcript_history(
     }
     *history_seeded = true;
     if lines.is_empty() {
-        for message in messages {
+        let roots = root_input_anchors(session_id, messages);
+        let root_finals = unique_root_final_anchors(session_id, messages, &roots);
+        let mut children = replay_children_by_root(session_id, &roots, child_replies);
+        let mut active_root: Option<TurnDisplayAnchor> = None;
+        let mut pending_children: Vec<&SessionReplayChildReply> = Vec::new();
+        let mut children_inserted = true;
+        for (message_index, message) in messages.iter().enumerate() {
+            if message.role == rcode_protocol::Role::User {
+                if !children_inserted {
+                    for reply in &pending_children {
+                        seed_replay_child_reply(lines, streams, reply, highlight);
+                    }
+                }
+                active_root = message
+                    .turn_display_anchor()
+                    .filter(|anchor| valid_root_input_anchor(anchor, session_id))
+                    .filter(|anchor| roots.contains_key(&anchor.record_id));
+                pending_children = active_root
+                    .as_ref()
+                    .and_then(|anchor| children.remove(&anchor.record_id))
+                    .unwrap_or_default();
+                children_inserted = pending_children.is_empty();
+            }
+            if message.role == rcode_protocol::Role::Assistant && !children_inserted {
+                let matching_final = root_finals
+                    .get(&message_index)
+                    .zip(active_root.as_ref())
+                    .is_some_and(|(final_anchor, root)| {
+                        final_anchor.record_id == root.record_id
+                            && final_anchor.agent_id == root.agent_id
+                            && final_anchor.turn_id == root.turn_id
+                    });
+                if matching_final {
+                    for reply in &pending_children {
+                        seed_replay_child_reply(lines, streams, reply, highlight);
+                    }
+                    children_inserted = true;
+                }
+            }
+
             match message.role {
                 rcode_protocol::Role::User => {
                     finish_transcript_block(lines, streams, highlight);
@@ -1154,15 +1866,39 @@ fn seed_transcript_history(
                         .get(THINKING_DISPLAY_KEY)
                         .and_then(|value| serde_json::from_value::<ThinkingDisplay>(value.clone()).ok())
                         .filter(|display| !display.text.is_empty());
+                    let anchor = root_finals.get(&message_index).cloned();
                     if let Some(display) = &thinking {
                         streams.finish_turn(lines, &display.turn_id, highlight);
                         push_thinking_transcript(
                             lines, streams, &display.turn_id, &display.text, highlight,
                         );
-                        push_answer_transcript(
-                            lines, streams, &display.turn_id, &message.content, false, highlight,
-                        );
+                        if let Some(block) = push_answer_transcript(
+                            lines,
+                            streams,
+                            &display.turn_id,
+                            &message.content,
+                            false,
+                            highlight,
+                            None,
+                            anchor,
+                        ) {
+                            finish_stream_block(lines, block, highlight);
+                        }
                         streams.finish_turn(lines, &display.turn_id, highlight);
+                    } else if let Some(anchor) = anchor {
+                        let turn_id = anchor.turn_id.clone();
+                        if let Some(block) = push_answer_transcript(
+                            lines,
+                            streams,
+                            &turn_id,
+                            &message.content,
+                            false,
+                            highlight,
+                            None,
+                            Some(anchor),
+                        ) {
+                            finish_stream_block(lines, block, highlight);
+                        }
                     } else {
                         push_transcript(
                             lines, stream_open, streams, scroll, OutputKind::Content,
@@ -1195,6 +1931,11 @@ fn seed_transcript_history(
                     finish_transcript_block(lines, streams, highlight);
                 }
                 rcode_protocol::Role::Tool | rcode_protocol::Role::System => {}
+            }
+        }
+        if !children_inserted {
+            for reply in &pending_children {
+                seed_replay_child_reply(lines, streams, reply, highlight);
             }
         }
         finish_transcript_block(lines, streams, highlight);
@@ -1252,6 +1993,7 @@ struct TuiModel {
     lines: Vec<TuiLine>,
     stream_open: bool,
     streams: TranscriptStreams,
+    transcript_generation: u64,
     show_thinking: bool,
     input: String,
     cursor: usize,
@@ -1276,6 +2018,7 @@ struct TuiModel {
     history_file: Option<PathBuf>,
     top_status_bar: Vec<String>,
     status_bar: Vec<String>,
+    turn_footer: Vec<String>,
     status_items: BTreeMap<String, String>,
     rendered_top_status: Vec<StyledText>,
     rendered_status: Vec<StyledText>,
@@ -1292,6 +2035,7 @@ impl TuiModel {
             lines: Vec::new(),
             stream_open: false,
             streams: TranscriptStreams::default(),
+            transcript_generation: next_transcript_generation(),
             show_thinking: config.show_thinking,
             input: String::new(),
             cursor: 0,
@@ -1316,6 +2060,7 @@ impl TuiModel {
             history_file: config.history_file.clone(),
             top_status_bar: Vec::new(),
             status_bar: Vec::new(),
+            turn_footer: config.turn_footer.clone(),
             status_items: BTreeMap::new(),
             rendered_top_status: Vec::new(),
             rendered_status: Vec::new(),
@@ -1329,7 +2074,6 @@ impl TuiModel {
         model.refresh_status_bars();
         model
     }
-
     fn set_config(&mut self, config: &CliConfig, prompt_explicit: bool) -> bool {
         self.set_prompt(&config.prompt, prompt_explicit);
         let highlight_changed = self.highlight != config.enable_syntax_highlighting;
@@ -1343,6 +2087,11 @@ impl TuiModel {
         if status_bar_changed {
             self.status_bar.clone_from(&config.status_bar);
         }
+        let turn_footer_changed = self.turn_footer != config.turn_footer;
+        if turn_footer_changed {
+            self.turn_footer.clone_from(&config.turn_footer);
+            self.refresh_all_turn_footers();
+        }
         self.divider_color = validated_divider_color(config);
         if self.bindings_source.as_ref() != Some(&config.keybindings) {
             self.bindings_source = Some(config.keybindings.clone());
@@ -1354,12 +2103,21 @@ impl TuiModel {
         top_status_bar_changed || status_bar_changed
     }
 
+
     fn refresh_projection_highlight(&mut self) {
         let highlight = self.highlight;
         refresh_all_markdown_blocks(&mut self.lines, highlight);
         refresh_all_markdown_blocks(&mut self.global_transcript.lines, highlight);
         for transcript in self.session_transcripts.values_mut() {
             refresh_all_markdown_blocks(&mut transcript.lines, highlight);
+        }
+    }
+
+    fn refresh_all_turn_footers(&mut self) {
+        reproject_turn_footers(&mut self.streams, &self.turn_footer);
+        reproject_turn_footers(&mut self.global_transcript.streams, &self.turn_footer);
+        for transcript in self.session_transcripts.values_mut() {
+            reproject_turn_footers(&mut transcript.streams, &self.turn_footer);
         }
     }
 
@@ -1441,6 +2199,66 @@ impl TuiModel {
         }
     }
 
+
+    fn write_answer(
+        &mut self,
+        origin: &AnswerOrigin,
+        destination: Option<&SessionId>,
+        content: &str,
+        stream_chunk: bool,
+    ) -> Option<(u64, u64)> {
+        if destination != Some(&origin.session_id) {
+            self.push_turn_for_session(
+                destination,
+                &origin.turn_id,
+                OutputKind::Content,
+                content,
+                stream_chunk,
+            );
+            return None;
+        }
+        let answer_origin = AnswerIdentity {
+            session_id: origin.session_id.clone(),
+            agent_id: origin.agent_id.clone(),
+            turn_scope: origin.turn_scope,
+            turn_id: origin.turn_id.clone(),
+        };
+        if self.focused_session_id.as_deref() == Some(origin.session_id.0.as_str()) {
+            let block = push_answer_transcript(
+                &mut self.lines,
+                &mut self.streams,
+                &origin.turn_id,
+                content,
+                stream_chunk,
+                self.highlight,
+                Some(answer_origin),
+                None,
+            );
+            if !content.is_empty() {
+                self.scroll = 0;
+            }
+            block.map(|block| (self.transcript_generation, block))
+        } else {
+            let transcript = self
+                .session_transcripts
+                .entry(origin.session_id.0.clone())
+                .or_default();
+            let block = push_answer_transcript(
+                &mut transcript.lines,
+                &mut transcript.streams,
+                &origin.turn_id,
+                content,
+                stream_chunk,
+                self.highlight,
+                Some(answer_origin),
+                None,
+            );
+            if !content.is_empty() {
+                transcript.scroll = 0;
+            }
+            block.map(|block| (transcript.generation, block))
+        }
+    }
     fn push(&mut self, kind: OutputKind, content: &str, stream_chunk: bool) {
         push_transcript(
             &mut self.lines,
@@ -1510,26 +2328,30 @@ impl TuiModel {
         } else if session_id.is_none()
             || session_id.map(|id| id.0.as_str()) == self.focused_session_id.as_deref()
         {
-            push_answer_transcript(
+            let _ = push_answer_transcript(
                 &mut self.lines,
                 &mut self.streams,
                 turn_id,
                 content,
                 stream_chunk,
                 self.highlight,
+                None,
+                None,
             );
             if !content.is_empty() {
                 self.scroll = 0;
             }
         } else if let Some(session_id) = session_id {
             let transcript = self.session_transcripts.entry(session_id.0.clone()).or_default();
-            push_answer_transcript(
+            let _ = push_answer_transcript(
                 &mut transcript.lines,
                 &mut transcript.streams,
                 turn_id,
                 content,
                 stream_chunk,
                 self.highlight,
+                None,
+                None,
             );
             if !content.is_empty() {
                 transcript.scroll = 0;
@@ -1658,6 +2480,51 @@ impl TuiModel {
         }
     }
 
+    fn finish_answer_stream_in(
+        &mut self,
+        session_id: Option<&SessionId>,
+        key: &AnswerStreamKey,
+    ) {
+        match session_id {
+            Some(id) if self.focused_session_id.as_deref() == Some(id.0.as_str()) => {
+                self.streams
+                    .finish_answer(&mut self.lines, key, self.highlight);
+            }
+            Some(id) => {
+                if let Some(transcript) = self.session_transcripts.get_mut(&id.0) {
+                    transcript
+                        .streams
+                        .finish_answer(&mut transcript.lines, key, self.highlight);
+                }
+            }
+            None => {
+                self.streams
+                    .finish_answer(&mut self.lines, key, self.highlight);
+            }
+        }
+    }
+
+    fn finish_answer_stream(
+        &mut self,
+        origin: &AnswerOrigin,
+        destination: Option<&SessionId>,
+    ) {
+        let scoped_key = AnswerStreamKey {
+            agent_id: Some(origin.agent_id.clone()),
+            turn_scope: Some(origin.turn_scope),
+            turn_id: origin.turn_id.clone(),
+        };
+        self.finish_answer_stream_in(Some(&origin.session_id), &scoped_key);
+        if destination != Some(&origin.session_id) {
+            let legacy_key = AnswerStreamKey {
+                agent_id: None,
+                turn_scope: None,
+                turn_id: origin.turn_id.clone(),
+            };
+            self.finish_answer_stream_in(destination, &legacy_key);
+        }
+    }
+
     fn finish_turn_stream_for_session(&mut self, session_id: Option<&SessionId>, turn: &TurnId) {
         match session_id {
             Some(id) if self.focused_session_id.as_deref() == Some(id.0.as_str()) => {
@@ -1665,7 +2532,12 @@ impl TuiModel {
             }
             Some(id) => {
                 if let Some(transcript) = self.session_transcripts.get_mut(&id.0) {
-                    finish_turn_transcript(&mut transcript.lines, &mut transcript.streams, turn, self.highlight);
+                    finish_turn_transcript(
+                        &mut transcript.lines,
+                        &mut transcript.streams,
+                        turn,
+                        self.highlight,
+                    );
                 }
             }
             None if self.focused_session_id.is_none() => {
@@ -1681,7 +2553,6 @@ impl TuiModel {
             }
         }
     }
-
     fn finish_session_block(&mut self, session_id: Option<&SessionId>) {
         if session_id.is_none()
             || session_id.map(|id| id.0.as_str()) == self.focused_session_id.as_deref()
@@ -1710,6 +2581,7 @@ impl TuiModel {
         }
 
         let current = SessionTranscript {
+            generation: self.transcript_generation,
             lines: std::mem::take(&mut self.lines),
             stream_open: self.stream_open,
             streams: std::mem::take(&mut self.streams),
@@ -1726,6 +2598,7 @@ impl TuiModel {
             Some(session_id) => self.session_transcripts.remove(&session_id.0).unwrap_or_default(),
             None => std::mem::take(&mut self.global_transcript),
         };
+        self.transcript_generation = transcript.generation;
         self.lines = transcript.lines;
         self.stream_open = transcript.stream_open;
         self.streams = transcript.streams;
@@ -1755,7 +2628,9 @@ impl TuiModel {
                 &mut self.scroll,
                 &mut self.current_history_seeded,
                 &prompt,
+                session_id,
                 messages,
+                &[],
                 self.highlight,
             );
         } else {
@@ -1767,8 +2642,112 @@ impl TuiModel {
                 &mut transcript.scroll,
                 &mut transcript.history_seeded,
                 &prompt,
+                session_id,
                 messages,
+                &[],
                 self.highlight,
+            );
+        }
+    }
+
+    fn seed_session_replay(
+        &mut self,
+        session_id: &SessionId,
+        replay: SessionReplay,
+    ) -> Vec<String> {
+        let prompt = Arc::clone(&self.prompt_text);
+        if self.focused_session_id.as_deref() == Some(session_id.0.as_str()) {
+            seed_transcript_history(
+                &mut self.lines,
+                &mut self.stream_open,
+                &mut self.streams,
+                &mut self.scroll,
+                &mut self.current_history_seeded,
+                &prompt,
+                session_id,
+                &replay.root_messages,
+                &replay.child_replies,
+                self.highlight,
+            );
+            retained_answer_record_ids(&self.lines, &self.streams, session_id)
+        } else {
+            let transcript = self.session_transcripts.entry(session_id.0.clone()).or_default();
+            seed_transcript_history(
+                &mut transcript.lines,
+                &mut transcript.stream_open,
+                &mut transcript.streams,
+                &mut transcript.scroll,
+                &mut transcript.history_seeded,
+                &prompt,
+                session_id,
+                &replay.root_messages,
+                &replay.child_replies,
+                self.highlight,
+            );
+            retained_answer_record_ids(&transcript.lines, &transcript.streams, session_id)
+        }
+    }
+
+    fn mark_final_reply(
+        &mut self,
+        session_id: &SessionId,
+        transcript_generation: u64,
+        block: u64,
+        anchor: TurnDisplayAnchor,
+        accepted_content: &str,
+    ) -> bool {
+        if !valid_final_anchor_shape(&anchor) || anchor.session_id != *session_id {
+            return false;
+        }
+        if self.focused_session_id.as_deref() == Some(session_id.0.as_str()) {
+            self.transcript_generation == transcript_generation
+                && mark_final_reply_in(
+                    &self.lines,
+                    &mut self.streams,
+                    session_id,
+                    block,
+                    anchor,
+                    accepted_content,
+                    &self.turn_footer,
+                )
+        } else {
+            self.session_transcripts
+                .get_mut(&session_id.0)
+                .filter(|transcript| transcript.generation == transcript_generation)
+                .is_some_and(|transcript| {
+                    mark_final_reply_in(
+                        &transcript.lines,
+                        &mut transcript.streams,
+                        session_id,
+                        block,
+                        anchor,
+                        accepted_content,
+                        &self.turn_footer,
+                    )
+                })
+        }
+    }
+
+    fn hydrate_turn_footer_metrics(
+        &mut self,
+        session_id: &SessionId,
+        metrics: Vec<TurnMetricsView>,
+    ) {
+        if self.focused_session_id.as_deref() == Some(session_id.0.as_str()) {
+            hydrate_metrics_in(
+                &self.lines,
+                &mut self.streams,
+                session_id,
+                &metrics,
+                &self.turn_footer,
+            );
+        } else if let Some(transcript) = self.session_transcripts.get_mut(&session_id.0) {
+            hydrate_metrics_in(
+                &transcript.lines,
+                &mut transcript.streams,
+                session_id,
+                &metrics,
+                &self.turn_footer,
             );
         }
     }
@@ -2469,6 +3448,7 @@ impl TuiModel {
                 .entry(block)
                 .or_insert_with(|| line.prompt.as_deref());
             let emitted = block_emitted.entry(block).or_insert(0);
+            let mut answer_visible = false;
             if let Some(items) = &line.rows {
                 for item in items {
                     match item {
@@ -2480,6 +3460,9 @@ impl TuiModel {
                             };
                             for text in wrapped {
                                 if !text.trim().is_empty() {
+                                    if line.answer {
+                                        answer_visible = true;
+                                    }
                                     visual_lines.observe_visible(
                                         line.kind,
                                         line.answer,
@@ -2523,6 +3506,9 @@ impl TuiModel {
                                 for row in table.layout_row(row_index, table_width) {
                                     for text in wrap_str_verbatim(&row.text, table_width) {
                                         if !text.trim().is_empty() {
+                                            if line.answer {
+                                                answer_visible = true;
+                                            }
                                             visual_lines.observe_visible(
                                                 line.kind,
                                                 line.answer,
@@ -2563,6 +3549,9 @@ impl TuiModel {
                 let wrapped = wrap_str_words(line.text.as_str(), width);
                 for text in wrapped {
                     if !text.trim().is_empty() {
+                        if line.answer {
+                            answer_visible = true;
+                        }
                         visual_lines.observe_visible(
                             line.kind,
                             line.answer,
@@ -2575,6 +3564,15 @@ impl TuiModel {
                     *emitted += 1;
                     last_is_layout = false;
                 }
+            }
+            if line.answer && answer_visible {
+                append_turn_footer(
+                    &mut visual_lines,
+                    &self.streams,
+                    block,
+                    width,
+                    &mut last_is_layout,
+                );
             }
         }
         visual_lines.into_parts()
@@ -3044,6 +4042,44 @@ impl<B: Backend + Send> Surface for TuiSurface<B> {
         self.draw()
     }
 
+    async fn write_answer(
+        &mut self,
+        origin: &AnswerOrigin,
+        destination: Option<&SessionId>,
+        content: &str,
+        stream_chunk: bool,
+    ) -> CoreResult<Option<AnswerOutputHandle>> {
+        let handle = self
+            .model
+            .write_answer(origin, destination, content, stream_chunk)
+            .map(|(transcript_id, block_id)| AnswerOutputHandle {
+                session_id: origin.session_id.clone(),
+                transcript_id,
+                block_id,
+            });
+        self.draw()?;
+        Ok(handle)
+    }
+
+    async fn mark_final_reply(
+        &mut self,
+        handle: &AnswerOutputHandle,
+        anchor: TurnDisplayAnchor,
+        accepted_content: &str,
+    ) -> CoreResult<bool> {
+        let marked = self.model.mark_final_reply(
+            &handle.session_id,
+            handle.transcript_id,
+            handle.block_id,
+            anchor,
+            accepted_content,
+        );
+        if marked {
+            self.draw()?;
+        }
+        Ok(marked)
+    }
+
     async fn write_session_tool(
         &mut self,
         session_id: Option<&SessionId>,
@@ -3072,6 +4108,25 @@ impl<B: Backend + Send> Surface for TuiSurface<B> {
         self.draw()
     }
 
+    async fn seed_session_replay(
+        &mut self,
+        session_id: &SessionId,
+        replay: SessionReplay,
+    ) -> CoreResult<Vec<String>> {
+        let record_ids = self.model.seed_session_replay(session_id, replay);
+        self.draw()?;
+        Ok(record_ids)
+    }
+
+    async fn hydrate_turn_footer_metrics(
+        &mut self,
+        session_id: &SessionId,
+        metrics: Vec<TurnMetricsView>,
+    ) -> CoreResult<()> {
+        self.model.hydrate_turn_footer_metrics(session_id, metrics);
+        self.draw()
+    }
+
 
     async fn forget_session(&mut self, session_id: &SessionId) -> CoreResult<()> {
         self.model.forget_session(session_id);
@@ -3089,6 +4144,15 @@ impl<B: Backend + Send> Surface for TuiSurface<B> {
     ) -> CoreResult<()> {
         self.model.finish_stream_for_session(session_id);
         Ok(())
+    }
+
+    async fn finish_answer_stream(
+        &mut self,
+        origin: &AnswerOrigin,
+        destination: Option<&SessionId>,
+    ) -> CoreResult<()> {
+        self.model.finish_answer_stream(origin, destination);
+        self.draw()
     }
 
     async fn finish_turn_stream(
@@ -3296,6 +4360,126 @@ mod tests {
             extra: serde_json::Map::new(),
         }
     }
+
+    fn scope_id() -> ScopeId {
+        rcode_core::Scope::new_root(rcode_core::ConfigDocument::new()).id()
+    }
+
+    fn answer_origin(
+        session_id: &SessionId,
+        agent_id: &AgentId,
+        turn_id: &TurnId,
+        turn_scope: ScopeId,
+    ) -> AnswerOrigin {
+        AnswerOrigin {
+            session_id: session_id.clone(),
+            agent_id: agent_id.clone(),
+            turn_scope,
+            turn_id: turn_id.clone(),
+        }
+    }
+
+    fn root_anchor(
+        session_id: &SessionId,
+        agent_id: &AgentId,
+        turn_id: &TurnId,
+        record_id: &str,
+        kind: TurnDisplayAnchorKind,
+    ) -> TurnDisplayAnchor {
+        TurnDisplayAnchor {
+            session_id: session_id.clone(),
+            agent_id: agent_id.clone(),
+            turn_id: turn_id.clone(),
+            record_id: record_id.to_string(),
+            root_record_id: record_id.to_string(),
+            parent_record_id: None,
+            parent_agent_id: None,
+            kind,
+            root_reply_ordinal: None,
+        }
+    }
+
+    fn child_anchor(
+        session_id: &SessionId,
+        agent_id: &AgentId,
+        turn_id: &TurnId,
+        record_id: &str,
+        root_record_id: &str,
+        parent_agent_id: &AgentId,
+        ordinal: u64,
+    ) -> TurnDisplayAnchor {
+        TurnDisplayAnchor {
+            session_id: session_id.clone(),
+            agent_id: agent_id.clone(),
+            turn_id: turn_id.clone(),
+            record_id: record_id.to_string(),
+            root_record_id: root_record_id.to_string(),
+            parent_record_id: Some(root_record_id.to_string()),
+            parent_agent_id: Some(parent_agent_id.clone()),
+            kind: TurnDisplayAnchorKind::FinalReply,
+            root_reply_ordinal: Some(ordinal),
+        }
+    }
+
+    fn replay_message(
+        role: rcode_protocol::Role,
+        content: &str,
+        anchor: Option<TurnDisplayAnchor>,
+    ) -> rcode_protocol::DialogMessage {
+        let mut extra = serde_json::Map::new();
+        if let Some(anchor) = anchor {
+            extra.insert(
+                rcode_protocol::TURN_DISPLAY_ANCHOR_KEY.to_string(),
+                serde_json::to_value(anchor).expect("serializes display anchor"),
+            );
+        }
+        rcode_protocol::DialogMessage {
+            role,
+            content: content.to_string(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            timestamp_ms: 1,
+            extra,
+        }
+    }
+
+    fn footer_metrics(anchor: &TurnDisplayAnchor, output_tokens: u64) -> TurnMetricsView {
+        let mut totals = rcode_protocol::TurnMetricsTotals {
+            completed_responses: 1,
+            ..Default::default()
+        };
+        totals.output_tokens = rcode_protocol::TurnMetricCount {
+            known_sum: output_tokens,
+            reported_responses: 1,
+            overflowed: false,
+        };
+        TurnMetricsView {
+            record: rcode_protocol::TurnMetricsRecord {
+                record_id: anchor.record_id.clone(),
+                parent_record_id: anchor.parent_record_id.clone(),
+                agent_id: anchor.agent_id.clone(),
+                turn_id: anchor.turn_id.clone(),
+                status: rcode_protocol::TurnCompletionStatus::Completed,
+                completed_at_ms: 1_700_000_000_000,
+                duration_ms: 1_000,
+                totals,
+            },
+            total_tokens: None,
+        }
+    }
+
+    fn test_surface(config: &CliConfig) -> TuiSurface<TestBackend> {
+        let terminal = Terminal::new(TestBackend::new(40, 12)).expect("test terminal");
+        let (_sender, keys) = mpsc::unbounded_channel();
+        TuiSurface {
+            terminal,
+            model: TuiModel::new(config),
+            keys,
+            stop: Arc::new(AtomicBool::new(false)),
+            mouse_capture_enabled: false,
+            _guard: None,
+        }
+    }
     fn shared_test_command_specs() -> Vec<rcode_protocol::CommandSpec> {
         let mut specs = rcode_protocol::CommandRegistry::default().specs();
         specs.push(rcode_protocol::CommandSpec {
@@ -3449,6 +4633,1014 @@ mod tests {
         model.transcript_visual_lines(80).into_iter().map(|line| {
             line.spans.into_iter().map(|span| (span.content.into_owned(), span.style)).collect()
         }).collect()
+    }
+
+    #[tokio::test]
+    async fn live_turn_footer_uses_exact_answer_handle_and_status_styles() {
+        let mut config = CliConfig::default();
+        config.top_status_bar.clear();
+        config.status_bar.clear();
+        config.turn_footer = vec!["{bold}output: {turn_output_tokens} tokens{reset}".to_string()];
+        let session_id = SessionId::new("footer-live-session");
+        let turn_id = TurnId::new("footer-live-turn");
+        let agent_id = AgentId::new("footer-live-agent");
+        let origin = answer_origin(&session_id, &agent_id, &turn_id, scope_id());
+        let anchor = root_anchor(
+            &session_id,
+            &agent_id,
+            &turn_id,
+            "footer-live-record",
+            TurnDisplayAnchorKind::FinalReply,
+        );
+        let other_agent = AgentId::new("other-agent");
+        let other_origin = answer_origin(&session_id, &other_agent, &turn_id, scope_id());
+        let other_anchor = root_anchor(
+            &session_id,
+            &other_agent,
+            &turn_id,
+            "other-record",
+            TurnDisplayAnchorKind::FinalReply,
+        );
+        let reused_origin = answer_origin(&session_id, &agent_id, &turn_id, scope_id());
+        let reused_anchor = root_anchor(
+            &session_id,
+            &agent_id,
+            &turn_id,
+            "footer-live-reused-record",
+            TurnDisplayAnchorKind::FinalReply,
+        );
+        let mut surface = test_surface(&config);
+        surface.model.focus_session(Some(&session_id));
+        let handle = surface
+            .write_answer(&origin, Some(&session_id), "A", true)
+            .await
+            .expect("writes the first answer")
+            .expect("first answer handle");
+        let other_handle = surface
+            .write_answer(&other_origin, Some(&session_id), "B", true)
+            .await
+            .expect("writes the colliding turn's other answer")
+            .expect("second answer handle");
+        let continued_handle = surface
+            .write_answer(&origin, Some(&session_id), "1", true)
+            .await
+            .expect("continues the first answer")
+            .expect("first answer handle remains available");
+        let other_continued_handle = surface
+            .write_answer(&other_origin, Some(&session_id), "2", true)
+            .await
+            .expect("continues the second answer")
+            .expect("second answer handle remains available");
+        let reused_handle = surface
+            .write_answer(&reused_origin, Some(&session_id), "C", true)
+            .await
+            .expect("starts a reused turn in a distinct scope")
+            .expect("reused turn answer handle");
+        assert_eq!(continued_handle.block_id, handle.block_id);
+        assert_eq!(other_continued_handle.block_id, other_handle.block_id);
+        assert_ne!(handle.block_id, other_handle.block_id);
+        assert_ne!(handle.block_id, reused_handle.block_id);
+
+        surface
+            .finish_answer_stream(&origin, Some(&session_id))
+            .await
+            .expect("finishes only the first scoped answer");
+        let other_key = AnswerStreamKey {
+            agent_id: Some(other_agent.clone()),
+            turn_scope: Some(other_origin.turn_scope),
+            turn_id: turn_id.clone(),
+        };
+        let reused_key = AnswerStreamKey {
+            agent_id: Some(agent_id.clone()),
+            turn_scope: Some(reused_origin.turn_scope),
+            turn_id: turn_id.clone(),
+        };
+        assert!(!surface.model.streams.answers.contains_key(&AnswerStreamKey {
+            agent_id: Some(agent_id.clone()),
+            turn_scope: Some(origin.turn_scope),
+            turn_id: turn_id.clone(),
+        }));
+        assert!(surface.model.streams.answers.contains_key(&other_key));
+        assert!(surface.model.streams.answers.contains_key(&reused_key));
+        surface
+            .finish_answer_stream(&other_origin, Some(&session_id))
+            .await
+            .expect("finishes the other agent's scoped answer");
+        assert!(surface.model.streams.answers.contains_key(&reused_key));
+        surface
+            .finish_answer_stream(&reused_origin, Some(&session_id))
+            .await
+            .expect("finishes the reused turn's distinct scope");
+
+        assert!(!surface
+            .mark_final_reply(&handle, other_anchor.clone(), "A1")
+            .await
+            .expect("rejects another agent's final reply"));
+        assert!(!surface
+            .mark_final_reply(&other_handle, anchor.clone(), "B2")
+            .await
+            .expect("rejects another block's final reply"));
+        assert!(!surface
+            .mark_final_reply(&reused_handle, reused_anchor, "rewritten")
+            .await
+            .expect("rejects output that differs from the accepted final"));
+        assert!(surface
+            .mark_final_reply(&handle, anchor.clone(), "A1")
+            .await
+            .expect("marks the accepted first reply"));
+        assert!(surface
+            .mark_final_reply(&handle, anchor.clone(), "A1")
+            .await
+            .expect("repeated completion is idempotent"));
+        assert!(surface
+            .mark_final_reply(&other_handle, other_anchor.clone(), "B2")
+            .await
+            .expect("marks the accepted second reply"));
+        surface
+            .hydrate_turn_footer_metrics(&session_id, vec![footer_metrics(&anchor, 123)])
+            .await
+            .expect("hydrates the first exact metric");
+        let first_projection = transcript_text(&surface.model, 20);
+        assert!(first_projection.iter().any(|line| line == "output: 123 tokens"));
+        assert!(!first_projection.iter().any(|line| line == "output: 456 tokens"));
+        surface
+            .hydrate_turn_footer_metrics(
+                &session_id,
+                vec![footer_metrics(&other_anchor, 456)],
+            )
+            .await
+            .expect("hydrates a disjoint exact metric");
+        surface
+            .finish_session_block(Some(&session_id))
+            .await
+            .expect("finishes the transcript block");
+
+        assert_eq!(
+            transcript_text(&surface.model, 20),
+            vec![
+                "A1",
+                "",
+                "output: 123 tokens",
+                "",
+                "B2",
+                "",
+                "output: 456 tokens",
+                "",
+                "C",
+                "",
+            ]
+        );
+        let rendered = surface.model.transcript_visual_lines(20);
+        for row in [2, 6] {
+            assert!(rendered[row]
+                .spans
+                .iter()
+                .any(|span| span.style.add_modifier.contains(Modifier::BOLD)));
+        }
+        let buffer = render_buffer_at(&mut surface.model, 20, 13);
+        assert_eq!(buffer_row_text(&buffer, 0).trim_end(), "A1");
+        assert_eq!(buffer_row_text(&buffer, 1).trim_end(), "");
+        assert_eq!(buffer_row_text(&buffer, 2).trim_end(), "output: 123 tokens");
+        assert_eq!(buffer_row_text(&buffer, 3).trim_end(), "");
+        assert_eq!(buffer_row_text(&buffer, 4).trim_end(), "B2");
+        assert_eq!(buffer_row_text(&buffer, 5).trim_end(), "");
+        assert_eq!(buffer_row_text(&buffer, 6).trim_end(), "output: 456 tokens");
+        assert_eq!(buffer_row_text(&buffer, 7).trim_end(), "");
+        assert_eq!(buffer_row_text(&buffer, 8).trim_end(), "C");
+        assert_eq!(buffer_row_text(&buffer, 9).trim_end(), "");
+        for row in [2, 6] {
+            assert!(buffer
+                .cell((0, row))
+                .is_some_and(|cell| cell.modifier.contains(Modifier::BOLD)));
+        }
+    }
+
+    #[test]
+    fn interleaved_scoped_answer_footers_follow_projected_rows() {
+        let mut config = CliConfig::default();
+        config.top_status_bar.clear();
+        config.status_bar.clear();
+        config.show_thinking = true;
+        config.turn_footer = vec!["output: {turn_output_tokens} tokens".to_string()];
+        let session_id = SessionId::new("footer-interleaved-session");
+        let turn_id = TurnId::new("footer-interleaved-turn");
+        let agent_a = AgentId::new("footer-interleaved-agent-a");
+        let agent_b = AgentId::new("footer-interleaved-agent-b");
+        let origin_a = answer_origin(&session_id, &agent_a, &turn_id, scope_id());
+        let origin_b = answer_origin(&session_id, &agent_b, &turn_id, scope_id());
+        let anchor_a = root_anchor(
+            &session_id,
+            &agent_a,
+            &turn_id,
+            "footer-interleaved-record-a",
+            TurnDisplayAnchorKind::FinalReply,
+        );
+        let anchor_b = root_anchor(
+            &session_id,
+            &agent_b,
+            &turn_id,
+            "footer-interleaved-record-b",
+            TurnDisplayAnchorKind::FinalReply,
+        );
+        let mut model = TuiModel::new(&config);
+        model.focus_session(Some(&session_id));
+        model.push_thinking_for_session(&session_id, &turn_id, "reason");
+        let (generation, block_a) = model
+            .write_answer(&origin_a, Some(&session_id), "alpha\n", true)
+            .expect("retains the first answer row");
+        let (_, block_b) = model
+            .write_answer(&origin_b, Some(&session_id), "bravo\n", true)
+            .expect("retains the second answer row");
+        model
+            .write_answer(&origin_a, Some(&session_id), "alpha-tail\n", true)
+            .expect("continues the first answer after the second starts");
+        model
+            .write_answer(&origin_b, Some(&session_id), "bravo-tail\n", true)
+            .expect("continues the second answer after the first continues");
+        assert_ne!(block_a, block_b);
+        model.finish_answer_stream(&origin_a, Some(&session_id));
+        model.finish_answer_stream(&origin_b, Some(&session_id));
+        assert!(model.mark_final_reply(
+            &session_id,
+            generation,
+            block_a,
+            anchor_a.clone(),
+            "alpha\nalpha-tail\n",
+        ));
+        assert!(model.mark_final_reply(
+            &session_id,
+            generation,
+            block_b,
+            anchor_b.clone(),
+            "bravo\nbravo-tail\n",
+        ));
+        model.hydrate_turn_footer_metrics(
+            &session_id,
+            vec![
+                footer_metrics(&anchor_a, 11),
+                footer_metrics(&anchor_b, 22),
+            ],
+        );
+        model.finish_turn_stream_for_session(Some(&session_id), &turn_id);
+        model.finish_session_block(Some(&session_id));
+
+        assert_eq!(
+            transcript_text(&model, 32),
+            vec![
+                "reason",
+                "",
+                "alpha",
+                "alpha-tail",
+                "",
+                "output: 11 tokens",
+                "",
+                "bravo",
+                "bravo-tail",
+                "",
+                "output: 22 tokens",
+                "",
+            ]
+        );
+        let buffer = render_buffer_at(&mut model, 32, 24);
+        let rows = (0..buffer.area.height)
+            .map(|row| buffer_row_text(&buffer, row).trim_end().to_string())
+            .collect::<Vec<_>>();
+        let row = |text: &str| {
+            rows.iter()
+                .position(|line| line == text)
+                .expect("projected TestBackend row")
+        };
+        let alpha_tail = row("alpha-tail");
+        let footer_a = row("output: 11 tokens");
+        let bravo = row("bravo");
+        let bravo_tail = row("bravo-tail");
+        let footer_b = row("output: 22 tokens");
+        assert_eq!(rows[alpha_tail + 1], "");
+        assert_eq!(footer_a, alpha_tail + 2);
+        assert_eq!(rows[footer_a + 1], "");
+        assert!(footer_a < bravo);
+        assert_eq!(rows[bravo_tail + 1], "");
+        assert_eq!(footer_b, bravo_tail + 2);
+        assert_eq!(rows[footer_b + 1], "");
+    }
+
+    #[tokio::test]
+    async fn redirected_answer_output_never_receives_a_turn_footer_handle() {
+        let mut config = CliConfig::default();
+        config.turn_footer = vec!["{turn_output_tokens}".to_string()];
+        let origin_session = SessionId::new("footer-origin-session");
+        let foreign_session = SessionId::new("footer-foreign-session");
+        let agent_id = AgentId::new("footer-redirect-agent");
+        let turn_id = TurnId::new("footer-redirect-turn");
+        let origin = answer_origin(&origin_session, &agent_id, &turn_id, scope_id());
+        let mut surface = test_surface(&config);
+        surface.model.focus_session(Some(&origin_session));
+
+        assert!(surface
+            .write_answer(
+                &origin,
+                Some(&foreign_session),
+                "foreign transcript answer",
+                false,
+            )
+            .await
+            .expect("routes to the foreign session")
+            .is_none());
+        surface.model.focus_session(Some(&foreign_session));
+        assert!(surface
+            .write_answer(&origin, None, "global transcript answer", false)
+            .await
+            .expect("routes without an originating session")
+            .is_none());
+        let rendered = transcript_text(&surface.model, 80);
+        assert!(rendered
+            .iter()
+            .any(|line| line.contains("foreign transcript answer")));
+        assert!(rendered
+            .iter()
+            .any(|line| line.contains("global transcript answer")));
+        assert!(!rendered.iter().any(|line| line.contains("tokens")));
+    }
+
+    #[test]
+    fn turn_footer_hot_reload_reprojects_parked_data_with_wrapping() {
+        let mut config = CliConfig::default();
+        config.top_status_bar.clear();
+        config.status_bar.clear();
+        config.turn_footer = vec!["output: {turn_output_tokens} tokens".to_string()];
+        let session_id = SessionId::new("footer-parked-session");
+        let other_session = SessionId::new("footer-other-session");
+        let turn_id = TurnId::new("footer-parked-turn");
+        let agent_id = AgentId::new("footer-parked-agent");
+        let origin = answer_origin(&session_id, &agent_id, &turn_id, scope_id());
+        let anchor = root_anchor(
+            &session_id,
+            &agent_id,
+            &turn_id,
+            "footer-parked-record",
+            TurnDisplayAnchorKind::FinalReply,
+        );
+        let mut model = TuiModel::new(&config);
+        model.focus_session(Some(&session_id));
+        let (generation, block) = model
+            .write_answer(&origin, Some(&session_id), "A", true)
+            .expect("retains the visible answer block");
+        assert!(model.mark_final_reply(
+            &session_id,
+            generation,
+            block,
+            anchor.clone(),
+            "A",
+        ));
+        model.hydrate_turn_footer_metrics(&session_id, vec![footer_metrics(&anchor, 123456789)]);
+        model.finish_session_block(Some(&session_id));
+        assert_eq!(
+            transcript_text(&model, 80),
+            vec!["A", "", "output: 123456789 tokens", ""]
+        );
+        model.focus_session(Some(&other_session));
+
+        let mut reloaded = config.clone();
+        reloaded.turn_footer = vec![
+            "{bold}界 output: {turn_output_tokens} tokens{reset}".to_string(),
+        ];
+        apply_thinking_view(
+            &mut model,
+            &reloaded,
+            &[session("footer-parked-session", None), session("footer-other-session", None)],
+            Some(&other_session),
+            false,
+        );
+        model.focus_session(Some(&session_id));
+
+        assert_eq!(
+            transcript_text(&model, 15),
+            vec!["A", "", "界 output:", "123456789", "tokens", ""]
+        );
+        let buffer = render_buffer_at(&mut model, 15, 9);
+        assert_eq!(buffer_row_text(&buffer, 0).trim_end(), "A");
+        assert_eq!(buffer_row_text(&buffer, 1).trim_end(), "");
+        assert_eq!(buffer_row_text(&buffer, 2).trim_end(), "界  output:");
+        assert_eq!(buffer_row_text(&buffer, 3).trim_end(), "123456789");
+        assert_eq!(buffer_row_text(&buffer, 4).trim_end(), "tokens");
+        assert_eq!(buffer_row_text(&buffer, 5).trim_end(), "");
+        for row in [2, 3, 4] {
+            assert!(buffer
+                .cell((0, row))
+                .is_some_and(|cell| cell.modifier.contains(Modifier::BOLD)));
+        }
+        let mut disabled = reloaded.clone();
+        disabled.turn_footer.clear();
+        apply_thinking_view(
+            &mut model,
+            &disabled,
+            &[session("footer-parked-session", None), session("footer-other-session", None)],
+            Some(&other_session),
+            false,
+        );
+        model.focus_session(Some(&session_id));
+        assert_eq!(transcript_text(&model, 7), vec!["A", ""]);
+    }
+
+    #[test]
+    fn typed_replay_orders_child_replies_and_preserves_legacy_without_metrics() {
+        let mut config = CliConfig::default();
+        config.turn_footer = vec![
+            "Stats".to_string(),
+            "output: {turn_output_tokens} tokens".to_string(),
+        ];
+        let session_id = SessionId::new("footer-replay-session");
+        let root_agent = AgentId::new("footer-replay-root");
+        let root_turn = TurnId::new("footer-replay-root-turn");
+        let second_root_turn = TurnId::new("footer-replay-second-root-turn");
+        let root_input = root_anchor(
+            &session_id,
+            &root_agent,
+            &root_turn,
+            "root-record",
+            TurnDisplayAnchorKind::ExecutionInput,
+        );
+        let root_final = root_anchor(
+            &session_id,
+            &root_agent,
+            &root_turn,
+            "root-record",
+            TurnDisplayAnchorKind::FinalReply,
+        );
+        let second_root_input = root_anchor(
+            &session_id,
+            &root_agent,
+            &second_root_turn,
+            "second-root-record",
+            TurnDisplayAnchorKind::ExecutionInput,
+        );
+        let child_late = child_anchor(
+            &session_id,
+            &AgentId::new("child-late-agent"),
+            &TurnId::new("child-late-turn"),
+            "child-late-record",
+            "root-record",
+            &root_agent,
+            2,
+        );
+        let child_early = child_anchor(
+            &session_id,
+            &AgentId::new("child-early-agent"),
+            &TurnId::new("child-early-turn"),
+            "child-early-record",
+            "root-record",
+            &root_agent,
+            1,
+        );
+        let child_without_root_final = child_anchor(
+            &session_id,
+            &AgentId::new("child-end-agent"),
+            &TurnId::new("child-end-turn"),
+            "child-end-record",
+            "second-root-record",
+            &root_agent,
+            1,
+        );
+        let mut nested_child = child_anchor(
+            &session_id,
+            &AgentId::new("nested-child-agent"),
+            &TurnId::new("nested-child-turn"),
+            "nested-child-record",
+            "root-record",
+            &AgentId::new("intermediate-agent"),
+            3,
+        );
+        nested_child.parent_record_id = Some("intermediate-record".to_string());
+        let replay = SessionReplay {
+            root_messages: vec![
+                replay_message(rcode_protocol::Role::User, "root prompt", Some(root_input)),
+                replay_message(
+                    rcode_protocol::Role::Assistant,
+                    "root final",
+                    Some(root_final.clone()),
+                ),
+                replay_message(rcode_protocol::Role::User, "legacy prompt", None),
+                replay_message(rcode_protocol::Role::Assistant, "legacy answer", None),
+                replay_message(
+                    rcode_protocol::Role::User,
+                    "second root prompt",
+                    Some(second_root_input),
+                ),
+            ],
+            child_replies: vec![
+                SessionReplayChildReply {
+                    content: "child late".to_string(),
+                    anchor: child_late.clone(),
+                },
+                SessionReplayChildReply {
+                    content: "child early".to_string(),
+                    anchor: child_early.clone(),
+                },
+                SessionReplayChildReply {
+                    content: "child without root final".to_string(),
+                    anchor: child_without_root_final.clone(),
+                },
+                SessionReplayChildReply {
+                    content: "nested child".to_string(),
+                    anchor: nested_child.clone(),
+                },
+            ],
+        };
+        let mut model = TuiModel::new(&config);
+        model.focus_session(Some(&session_id));
+        let retained_ids = model.seed_session_replay(&session_id, replay);
+        assert_eq!(
+            retained_ids,
+            vec![
+                "child-early-record",
+                "child-late-record",
+                "nested-child-record",
+                "root-record",
+                "child-end-record",
+            ]
+        );
+        let source = transcript_text(&model, 80);
+        let position = |text: &str| {
+            source
+                .iter()
+                .position(|line| line.contains(text))
+                .expect("replayed transcript line")
+        };
+        assert!(position("child early") < position("child late"));
+        assert!(position("child late") < position("nested child"));
+        assert!(position("nested child") < position("root final"));
+        assert!(position("root final") < position("legacy prompt"));
+        assert!(position("legacy answer") < position("second root prompt"));
+        assert!(position("second root prompt") < position("child without root final"));
+        assert!(source.iter().any(|line| line.contains("nested child")));
+
+        model.hydrate_turn_footer_metrics(&session_id, Vec::new());
+        let without_metrics = transcript_text(&model, 80);
+        assert!(without_metrics.iter().any(|line| line.contains("child early")));
+        assert!(without_metrics.iter().any(|line| line.contains("legacy answer")));
+        assert!(!without_metrics.iter().any(|line| line.contains("tokens")));
+        assert!(!without_metrics.iter().any(|line| line.contains("Stats")));
+        let mut mismatched_metrics = footer_metrics(&child_early, 111);
+        mismatched_metrics.record.parent_record_id = Some("wrong-parent-record".to_string());
+        model.hydrate_turn_footer_metrics(&session_id, vec![mismatched_metrics]);
+        assert!(!transcript_text(&model, 80)
+            .iter()
+            .any(|line| line.contains("111 tokens")));
+
+        model.hydrate_turn_footer_metrics(&session_id, vec![footer_metrics(&child_early, 111)]);
+        let projected = transcript_text(&model, 80);
+        let early = projected
+            .iter()
+            .position(|line| line.contains("child early"))
+            .expect("child reply remains visible");
+        let footer = projected
+            .iter()
+            .position(|line| line == "Stats · output: 111 tokens")
+            .expect("only the exact child metric is projected");
+        assert!(early < footer);
+        assert!(projected.iter().any(|line| line.contains("legacy answer")));
+    }
+
+    #[test]
+    fn replay_badges_require_unique_root_pairs_and_accept_nested_children() {
+        let mut config = CliConfig::default();
+        config.top_status_bar.clear();
+        config.status_bar.clear();
+        config.turn_footer = vec![
+            "Stats".to_string(),
+            "output: {turn_output_tokens} tokens".to_string(),
+        ];
+        let session_id = SessionId::new("footer-replay-pair-session");
+        let root_agent = AgentId::new("footer-replay-pair-root");
+        let duplicate_turn = TurnId::new("footer-replay-duplicate-turn");
+        let mismatch_turn = TurnId::new("footer-replay-mismatch-turn");
+        let duplicate_input_turn = TurnId::new("footer-replay-duplicate-input-turn");
+        let nested_turn = TurnId::new("footer-replay-nested-turn");
+        let duplicate_input = root_anchor(
+            &session_id,
+            &root_agent,
+            &duplicate_turn,
+            "duplicate-final-record",
+            TurnDisplayAnchorKind::ExecutionInput,
+        );
+        let duplicate_final = root_anchor(
+            &session_id,
+            &root_agent,
+            &duplicate_turn,
+            "duplicate-final-record",
+            TurnDisplayAnchorKind::FinalReply,
+        );
+        let mismatch_input = root_anchor(
+            &session_id,
+            &root_agent,
+            &mismatch_turn,
+            "mismatch-record",
+            TurnDisplayAnchorKind::ExecutionInput,
+        );
+        let mismatch_final = root_anchor(
+            &session_id,
+            &AgentId::new("wrong-root-agent"),
+            &mismatch_turn,
+            "mismatch-record",
+            TurnDisplayAnchorKind::FinalReply,
+        );
+        let duplicate_input_pair = root_anchor(
+            &session_id,
+            &root_agent,
+            &duplicate_input_turn,
+            "duplicate-input-record",
+            TurnDisplayAnchorKind::ExecutionInput,
+        );
+        let duplicate_input_final = root_anchor(
+            &session_id,
+            &root_agent,
+            &duplicate_input_turn,
+            "duplicate-input-record",
+            TurnDisplayAnchorKind::FinalReply,
+        );
+        let nested_input = root_anchor(
+            &session_id,
+            &root_agent,
+            &nested_turn,
+            "nested-root-record",
+            TurnDisplayAnchorKind::ExecutionInput,
+        );
+        let nested_final = root_anchor(
+            &session_id,
+            &root_agent,
+            &nested_turn,
+            "nested-root-record",
+            TurnDisplayAnchorKind::FinalReply,
+        );
+        let mut nested_child = child_anchor(
+            &session_id,
+            &AgentId::new("nested-reply-agent"),
+            &TurnId::new("nested-reply-turn"),
+            "nested-child-record",
+            "nested-root-record",
+            &AgentId::new("intermediate-agent"),
+            1,
+        );
+        nested_child.parent_record_id = Some("intermediate-record".to_string());
+        let replay = SessionReplay {
+            root_messages: vec![
+                replay_message(
+                    rcode_protocol::Role::User,
+                    "duplicate final prompt",
+                    Some(duplicate_input),
+                ),
+                replay_message(
+                    rcode_protocol::Role::Assistant,
+                    "duplicate final one",
+                    Some(duplicate_final.clone()),
+                ),
+                replay_message(
+                    rcode_protocol::Role::Assistant,
+                    "duplicate final two",
+                    Some(duplicate_final.clone()),
+                ),
+                replay_message(
+                    rcode_protocol::Role::User,
+                    "mismatch prompt",
+                    Some(mismatch_input),
+                ),
+                replay_message(
+                    rcode_protocol::Role::Assistant,
+                    "mismatched root final",
+                    Some(mismatch_final.clone()),
+                ),
+                replay_message(
+                    rcode_protocol::Role::User,
+                    "duplicate input first",
+                    Some(duplicate_input_pair.clone()),
+                ),
+                replay_message(
+                    rcode_protocol::Role::User,
+                    "duplicate input second",
+                    Some(duplicate_input_pair),
+                ),
+                replay_message(
+                    rcode_protocol::Role::Assistant,
+                    "duplicate input final",
+                    Some(duplicate_input_final.clone()),
+                ),
+                replay_message(
+                    rcode_protocol::Role::User,
+                    "nested prompt",
+                    Some(nested_input),
+                ),
+                replay_message(
+                    rcode_protocol::Role::Assistant,
+                    "nested root final",
+                    Some(nested_final.clone()),
+                ),
+                replay_message(rcode_protocol::Role::User, "legacy prompt", None),
+                replay_message(rcode_protocol::Role::Assistant, "legacy answer", None),
+            ],
+            child_replies: vec![SessionReplayChildReply {
+                content: "nested child reply".to_string(),
+                anchor: nested_child.clone(),
+            }],
+        };
+        let mut model = TuiModel::new(&config);
+        model.focus_session(Some(&session_id));
+        let retained_ids = model.seed_session_replay(&session_id, replay);
+        assert_eq!(
+            retained_ids,
+            vec!["nested-child-record", "nested-root-record"]
+        );
+        model.hydrate_turn_footer_metrics(
+            &session_id,
+            vec![
+                footer_metrics(&duplicate_final, 101),
+                footer_metrics(&mismatch_final, 202),
+                footer_metrics(&duplicate_input_final, 303),
+                footer_metrics(&nested_child, 404),
+                footer_metrics(&nested_final, 505),
+            ],
+        );
+        let source = transcript_text(&model, 32);
+        for ordinary in [
+            "duplicate final one",
+            "duplicate final two",
+            "mismatched root final",
+            "duplicate input final",
+            "legacy answer",
+        ] {
+            assert!(source.iter().any(|line| line.contains(ordinary)));
+        }
+        for invalid in ["101 tokens", "202 tokens", "303 tokens"] {
+            assert!(!source.iter().any(|line| line.contains(invalid)));
+        }
+        assert!(source.iter().any(|line| line == "Stats · output: 404 tokens"));
+        assert!(source.iter().any(|line| line == "Stats · output: 505 tokens"));
+        let child = source
+            .iter()
+            .position(|line| line.contains("nested child reply"))
+            .expect("nested child reply remains visible");
+        let child_footer = source
+            .iter()
+            .position(|line| line == "Stats · output: 404 tokens")
+            .expect("nested child receives its exact footer");
+        let root_final = source
+            .iter()
+            .position(|line| line.contains("nested root final"))
+            .expect("nested root final remains visible");
+        assert!(child < child_footer && child_footer < root_final);
+
+        let buffer = render_buffer_at(&mut model, 32, 40);
+        let rows = (0..buffer.area.height)
+            .map(|row| buffer_row_text(&buffer, row).trim_end().to_string())
+            .collect::<Vec<_>>();
+        assert!(rows.iter().any(|line| line == "duplicate final one"));
+        assert!(rows.iter().any(|line| line == "mismatched root final"));
+        assert!(rows.iter().any(|line| line == "Stats · output: 404 tokens"));
+        assert!(rows.iter().any(|line| line == "Stats · output: 505 tokens"));
+        assert!(!rows.iter().any(|line| line.contains("101 tokens")));
+        assert!(!rows.iter().any(|line| line.contains("202 tokens")));
+        assert!(!rows.iter().any(|line| line.contains("303 tokens")));
+    }
+
+    #[test]
+    fn turn_footer_requires_visible_rows_and_keeps_literal_items_in_test_backend() {
+        let mut config = CliConfig::default();
+        config.top_status_bar.clear();
+        config.status_bar.clear();
+        config.turn_footer = vec![
+            "Stats".to_string(),
+            "output: {turn_output_tokens} tokens".to_string(),
+            "cached {turn_cache_read_input_tokens}".to_string(),
+        ];
+        let hidden_session = SessionId::new("footer-hidden-session");
+        let hidden_agent = AgentId::new("footer-hidden-agent");
+        let hidden_turn = TurnId::new("footer-hidden-turn");
+        let hidden_anchor = root_anchor(
+            &hidden_session,
+            &hidden_agent,
+            &hidden_turn,
+            "footer-hidden-record",
+            TurnDisplayAnchorKind::FinalReply,
+        );
+        let hidden_origin =
+            answer_origin(&hidden_session, &hidden_agent, &hidden_turn, scope_id());
+        let mut hidden_model = TuiModel::new(&config);
+        hidden_model.focus_session(Some(&hidden_session));
+        let (generation, block) = hidden_model
+            .write_answer(&hidden_origin, Some(&hidden_session), "```", false)
+            .expect("retains the hidden answer source");
+        assert!(hidden_model.mark_final_reply(
+            &hidden_session,
+            generation,
+            block,
+            hidden_anchor.clone(),
+            "```",
+        ));
+        hidden_model.hydrate_turn_footer_metrics(
+            &hidden_session,
+            vec![footer_metrics(&hidden_anchor, 99)],
+        );
+        assert!(transcript_text(&hidden_model, 18).is_empty());
+        let hidden_buffer = render_buffer_at(&mut hidden_model, 18, 12);
+        for row in 0..hidden_buffer.area.height {
+            let text = buffer_row_text(&hidden_buffer, row);
+            assert!(!text.contains("Stats"));
+            assert!(!text.contains("99 tokens"));
+        }
+
+        let visible_session = SessionId::new("footer-visible-session");
+        let visible_agent = AgentId::new("footer-visible-agent");
+        let visible_turn = TurnId::new("footer-visible-turn");
+        let visible_anchor = root_anchor(
+            &visible_session,
+            &visible_agent,
+            &visible_turn,
+            "footer-visible-record",
+            TurnDisplayAnchorKind::FinalReply,
+        );
+        let visible_origin =
+            answer_origin(&visible_session, &visible_agent, &visible_turn, scope_id());
+        let mut visible_model = TuiModel::new(&config);
+        visible_model.focus_session(Some(&visible_session));
+        let (generation, block) = visible_model
+            .write_answer(&visible_origin, Some(&visible_session), "answer", false)
+            .expect("retains the visible answer source");
+        assert!(visible_model.mark_final_reply(
+            &visible_session,
+            generation,
+            block,
+            visible_anchor.clone(),
+            "answer",
+        ));
+        visible_model.finish_session_block(Some(&visible_session));
+        assert_eq!(transcript_text(&visible_model, 32), vec!["answer", ""]);
+        visible_model.hydrate_turn_footer_metrics(
+            &visible_session,
+            vec![footer_metrics(&visible_anchor, 7)],
+        );
+        assert_eq!(
+            transcript_text(&visible_model, 32),
+            vec!["answer", "", "Stats · output: 7 tokens", ""]
+        );
+        let default_templates = CliConfig::default().turn_footer;
+        let default_footer = format_turn_footer(
+            &footer_metrics(&visible_anchor, 7),
+            &default_templates,
+        )
+        .expect("default items include available metrics");
+        assert_eq!(default_footer.text, "out 7 · 1 s · 7.0 tps");
+        let buffer = render_buffer_at(&mut visible_model, 18, 12);
+        let rows = (0..buffer.area.height)
+            .map(|row| buffer_row_text(&buffer, row).trim_end().to_string())
+            .collect::<Vec<_>>();
+        let answer_row = rows
+            .iter()
+            .position(|line| line == "answer")
+            .expect("answer row is rendered");
+        let footer_row = rows
+            .iter()
+            .position(|line| line == "Stats · output: 7")
+            .expect("footer wraps using the ordinary word wrapper");
+        assert_eq!(footer_row, answer_row + 2);
+        assert_eq!(rows[footer_row + 1], "tokens");
+        assert_eq!(rows[footer_row + 2], "");
+    }
+
+    #[test]
+    fn trimmed_answer_handles_are_invalidated_and_repeated_marks_are_idempotent() {
+        let mut config = CliConfig::default();
+        config.turn_footer = vec!["{turn_output_tokens}".to_string()];
+        let session_id = SessionId::new("footer-retention-session");
+        let agent_id = AgentId::new("footer-retention-agent");
+        let turn_id = TurnId::new("footer-retention-turn");
+        let origin = answer_origin(&session_id, &agent_id, &turn_id, scope_id());
+        let anchor = root_anchor(
+            &session_id,
+            &agent_id,
+            &turn_id,
+            "footer-retention-record",
+            TurnDisplayAnchorKind::FinalReply,
+        );
+        let mut model = TuiModel::new(&config);
+        model.focus_session(Some(&session_id));
+        let (generation, block) = model
+            .write_answer(&origin, Some(&session_id), "old answer", true)
+            .expect("retains the initial answer");
+        for _ in 0..(MAX_TRANSCRIPT_LINES / 2 + 2) {
+            model.push_for_session(
+                Some(&session_id),
+                OutputKind::Notice,
+                "recent output",
+                false,
+            );
+        }
+        assert!(!model.mark_final_reply(
+            &session_id,
+            generation,
+            block,
+            anchor.clone(),
+            "old answer",
+        ));
+
+        let (continued_generation, continued_block) = model
+            .write_answer(&origin, Some(&session_id), "new answer", true)
+            .expect("returns the retained replacement block");
+        assert_eq!(continued_generation, generation);
+        assert_ne!(continued_block, block);
+        assert!(!model.mark_final_reply(
+            &session_id,
+            continued_generation,
+            continued_block,
+            anchor.clone(),
+            "new answer",
+        ));
+        model.finish_answer_stream(&origin, Some(&session_id));
+
+        let fresh_origin = answer_origin(&session_id, &agent_id, &turn_id, scope_id());
+        let (new_generation, new_block) = model
+            .write_answer(&fresh_origin, Some(&session_id), "new answer", true)
+            .expect("retains a complete answer in the new scope");
+        assert_eq!(new_generation, generation);
+        assert_ne!(new_block, block);
+        assert!(model.mark_final_reply(
+            &session_id,
+            new_generation,
+            new_block,
+            anchor.clone(),
+            "new answer",
+        ));
+        assert!(model.mark_final_reply(
+            &session_id,
+            new_generation,
+            new_block,
+            anchor.clone(),
+            "new answer",
+        ));
+        let other_session = SessionId::new("footer-retention-other-session");
+        model.focus_session(Some(&other_session));
+        model.forget_session(&session_id);
+        model.focus_session(Some(&session_id));
+        assert_ne!(model.transcript_generation, generation);
+        assert!(!model.mark_final_reply(
+            &session_id,
+            generation,
+            new_block,
+            anchor,
+            "new answer",
+        ));
+    }
+
+    #[test]
+    fn replay_returns_only_anchors_whose_answer_sources_survive_retention() {
+        let config = CliConfig::default();
+        let session_id = SessionId::new("footer-replay-retention-session");
+        let root_agent = AgentId::new("footer-replay-retention-root");
+        let mut root_messages = Vec::with_capacity(1_400);
+        for index in 0..700 {
+            let turn_id = TurnId::new(format!("retention-turn-{index}"));
+            let record_id = format!("retention-record-{index}");
+            let input = root_anchor(
+                &session_id,
+                &root_agent,
+                &turn_id,
+                &record_id,
+                TurnDisplayAnchorKind::ExecutionInput,
+            );
+            let final_reply = root_anchor(
+                &session_id,
+                &root_agent,
+                &turn_id,
+                &record_id,
+                TurnDisplayAnchorKind::FinalReply,
+            );
+            root_messages.push(replay_message(
+                rcode_protocol::Role::User,
+                &format!("prompt {index}"),
+                Some(input),
+            ));
+            root_messages.push(replay_message(
+                rcode_protocol::Role::Assistant,
+                &format!("answer {index}"),
+                Some(final_reply),
+            ));
+        }
+
+        let mut model = TuiModel::new(&config);
+        model.focus_session(Some(&session_id));
+        let retained_ids = model.seed_session_replay(
+            &session_id,
+            SessionReplay {
+                root_messages,
+                child_replies: Vec::new(),
+            },
+        );
+        assert!(retained_ids.len() < 700);
+        assert!(!retained_ids
+            .iter()
+            .any(|record_id| record_id == "retention-record-0"));
+        assert_eq!(
+            retained_ids.last().map(String::as_str),
+            Some("retention-record-699")
+        );
     }
 
     #[test]
@@ -4330,29 +6522,34 @@ mod tests {
         let turn = TurnId::new("pending-code-answer");
         let flood_turn = TurnId::new("pending-code-flood");
         let mut model = TuiModel::new(&config);
+        let answer_key = AnswerStreamKey {
+            agent_id: None,
+            turn_scope: None,
+            turn_id: turn.clone(),
+        };
         model.focus_session(Some(&session));
         model.push_turn_for_session(
             Some(&session), &turn, OutputKind::Content, "```rust\nlet message = \"", true,
         );
-        let block = model.streams.answers.get(&turn).unwrap().block;
+        let block = model.streams.answers.get(&answer_key).unwrap().block;
         model.push_tool_for_session(
             Some(&session), &flood_turn, "flood", OutputKind::Content,
             &"filler\n".repeat(MAX_TRANSCRIPT_LINES + 5), true,
         );
         assert!(model.lines.iter().all(|line| line.block != Some(block)));
-        assert!(model.streams.answers.get(&turn).unwrap().carry.has_pending_code());
+        assert!(model.streams.answers.get(&answer_key).unwrap().carry.has_pending_code());
 
         model.push_turn_for_session(Some(&session), &turn, OutputKind::Content, "hel", true);
         let first = model.lines.iter().find(|line| line.block == Some(block)).unwrap();
         assert!(first.carry.has_pending_code());
-        assert!(!model.streams.answers.get(&turn).unwrap().carry.has_pending_code());
+        assert!(!model.streams.answers.get(&answer_key).unwrap().carry.has_pending_code());
 
         model.push_turn_for_session(
             Some(&session), &turn, OutputKind::Content, "lo\";\nlet next = 1;", true,
         );
         let first = model.lines.iter().find(|line| line.block == Some(block)).unwrap();
         assert!(!first.carry.has_pending_code());
-        assert!(!model.streams.answers.get(&turn).unwrap().carry.has_pending_code());
+        assert!(!model.streams.answers.get(&answer_key).unwrap().carry.has_pending_code());
 
         let mut reference = TuiModel::new(&config);
         reference.push(
@@ -4381,6 +6578,21 @@ mod tests {
         let tool = TurnId::new("tool-finished");
         let discarded = TurnId::new("discarded");
         let flood = TurnId::new("flood");
+        let answer_replaced_key = AnswerStreamKey {
+            agent_id: None,
+            turn_scope: None,
+            turn_id: answer_replaced.clone(),
+        };
+        let answer_finished_key = AnswerStreamKey {
+            agent_id: None,
+            turn_scope: None,
+            turn_id: answer_finished.clone(),
+        };
+        let discarded_key = AnswerStreamKey {
+            agent_id: None,
+            turn_scope: None,
+            turn_id: discarded.clone(),
+        };
         let code = "```rust\nlet message = \"";
         let mut model = TuiModel::new(&config);
         model.focus_session(Some(&session));
@@ -4388,9 +6600,9 @@ mod tests {
         model.push(OutputKind::Content, code, true);
         let generic_block = model.streams.generic.as_ref().unwrap().block;
         model.push_turn_for_session(Some(&session), &answer_replaced, OutputKind::Content, code, true);
-        let replaced_block = model.streams.answers.get(&answer_replaced).unwrap().block;
+        let replaced_block = model.streams.answers.get(&answer_replaced_key).unwrap().block;
         model.push_turn_for_session(Some(&session), &answer_finished, OutputKind::Content, code, true);
-        let finished_block = model.streams.answers.get(&answer_finished).unwrap().block;
+        let finished_block = model.streams.answers.get(&answer_finished_key).unwrap().block;
         model.push_thinking_for_session(&session, &thinking, code);
         let thinking_block = model.streams.thinking.get(&thinking).unwrap().block;
         model.push_tool_for_session(Some(&session), &tool, "finish", OutputKind::Content, code, true);
@@ -4398,7 +6610,7 @@ mod tests {
         model.push_tool_for_session(Some(&session), &tool, "replace", OutputKind::Content, code, true);
         let tool_replaced_block = model.streams.tools.get(&(tool.clone(), "replace".to_string())).unwrap().block;
         model.push_turn_for_session(Some(&session), &discarded, OutputKind::Content, code, true);
-        let discarded_block = model.streams.answers.get(&discarded).unwrap().block;
+        let discarded_block = model.streams.answers.get(&discarded_key).unwrap().block;
         let blocks = [generic_block, replaced_block, finished_block, thinking_block, tool_finished_block, tool_replaced_block];
 
         model.push_tool_for_session(
@@ -4406,9 +6618,9 @@ mod tests {
             &"filler\n".repeat(MAX_TRANSCRIPT_LINES + 5), true,
         );
         assert!(model.lines.iter().all(|line| !blocks.contains(&line.block.unwrap_or(0))));
-        assert!(model.streams.answers.get(&discarded).unwrap().carry.has_pending_code());
+        assert!(model.streams.answers.get(&discarded_key).unwrap().carry.has_pending_code());
         model.finish_turn_stream_for_session(Some(&session), &discarded);
-        assert!(!model.streams.answers.contains_key(&discarded));
+        assert!(!model.streams.answers.contains_key(&discarded_key));
         assert!(model.lines.iter().all(|line| line.block != Some(discarded_block)));
 
         model.push(OutputKind::Content, "hello", true);

@@ -100,6 +100,20 @@ fn sample_turn_metrics_view() -> TurnMetricsView {
     }))
 }
 
+fn root_turn_display_anchor(kind: TurnDisplayAnchorKind) -> TurnDisplayAnchor {
+    TurnDisplayAnchor {
+        session_id: SessionId::new("session/opaque"),
+        agent_id: AgentId::new("agent/root"),
+        turn_id: TurnId::new("turn reused"),
+        record_id: "record/root:1".to_string(),
+        root_record_id: "record/root:1".to_string(),
+        parent_record_id: None,
+        parent_agent_id: None,
+        kind,
+        root_reply_ordinal: None,
+    }
+}
+
 #[test]
 fn identifiers_roundtrip() {
     let session = SessionId::new("session-1");
@@ -332,6 +346,157 @@ fn conversation_dtos_roundtrip() {
     .expect("legacy assistant message without metadata stays readable");
     assert!(!legacy.extra.contains_key(THINKING_DISPLAY_KEY));
     assert_roundtrip(legacy);
+}
+
+#[test]
+fn turn_display_anchor_shape_origin_and_legacy_handling() {
+    assert_eq!(TURN_DISPLAY_ANCHOR_KEY, "turn_display_anchor");
+    let anchor = root_turn_display_anchor(TurnDisplayAnchorKind::ExecutionInput);
+    assert_roundtrip(anchor.clone());
+    assert_eq!(
+        serde_json::to_value(&anchor).expect("serialize anchor"),
+        json!({
+            "session_id": "session/opaque",
+            "agent_id": "agent/root",
+            "turn_id": "turn reused",
+            "record_id": "record/root:1",
+            "root_record_id": "record/root:1",
+            "kind": "execution_input"
+        })
+    );
+
+    let mut message = DialogMessage::user("accepted input", 1);
+    message.extra.insert(
+        TURN_DISPLAY_ANCHOR_KEY.to_string(),
+        serde_json::to_value(&anchor).expect("serialize message anchor"),
+    );
+    message
+        .extra
+        .insert("custom".to_string(), json!({"retained": true}));
+    assert_eq!(message.turn_display_anchor(), Some(anchor.clone()));
+    let wire = serde_json::to_value(&message).expect("serialize anchored message");
+    assert_eq!(wire["extra"]["custom"], json!({"retained": true}));
+    assert_eq!(wire["extra"][TURN_DISPLAY_ANCHOR_KEY]["record_id"], "record/root:1");
+    let decoded: DialogMessage =
+        serde_json::from_value(wire).expect("deserialize anchored message");
+    assert_eq!(decoded.turn_display_anchor(), Some(anchor.clone()));
+
+    assert!(anchor.matches_execution(
+        &SessionId::new("session/opaque"),
+        &AgentId::new("agent/root"),
+        &TurnId::new("turn reused"),
+        "record/root:1",
+        "record/root:1",
+    ));
+    assert!(!anchor.matches_execution(
+        &SessionId::new("session/opaque"),
+        &AgentId::new("agent/fork"),
+        &TurnId::new("turn reused"),
+        "record/root:1",
+        "record/root:1",
+    ));
+    assert!(!anchor.matches_execution(
+        &SessionId::new("different-session"),
+        &AgentId::new("agent/root"),
+        &TurnId::new("turn reused"),
+        "record/root:1",
+        "record/root:1",
+    ));
+    assert!(!anchor.matches_execution(
+        &SessionId::new("session/opaque"),
+        &AgentId::new("agent/root"),
+        &TurnId::new("different-turn"),
+        "record/root:1",
+        "record/root:1",
+    ));
+    assert!(!anchor.matches_execution(
+        &SessionId::new("session/opaque"),
+        &AgentId::new("agent/root"),
+        &TurnId::new("turn reused"),
+        "different-record",
+        "record/root:1",
+    ));
+    assert!(!anchor.matches_execution(
+        &SessionId::new("session/opaque"),
+        &AgentId::new("agent/root"),
+        &TurnId::new("turn reused"),
+        "record/root:1",
+        "different-root",
+    ));
+
+    let legacy = DialogMessage::user("older input", 2);
+    assert_eq!(legacy.turn_display_anchor(), None);
+    let mut malformed = legacy.clone();
+    malformed
+        .extra
+        .insert(TURN_DISPLAY_ANCHOR_KEY.to_string(), json!([]));
+    assert_eq!(malformed.turn_display_anchor(), None);
+
+    let mut unknown_field = serde_json::to_value(&anchor).expect("serialize anchor");
+    unknown_field
+        .as_object_mut()
+        .expect("anchor serializes as object")
+        .insert("unexpected".to_string(), json!(true));
+    assert!(serde_json::from_value::<TurnDisplayAnchor>(unknown_field.clone()).is_err());
+    let mut malformed = legacy.clone();
+    malformed
+        .extra
+        .insert(TURN_DISPLAY_ANCHOR_KEY.to_string(), unknown_field);
+    assert_eq!(malformed.turn_display_anchor(), None);
+
+    let assistant = DialogMessage::assistant("final answer", Vec::new(), 3);
+    let final_anchor = root_turn_display_anchor(TurnDisplayAnchorKind::FinalReply);
+    assert!(final_anchor.is_valid_for_message(&assistant));
+    assert!(!anchor.is_valid_for_message(&assistant));
+    assert!(!final_anchor.is_valid_for_message(&DialogMessage::assistant(
+        "",
+        Vec::new(),
+        4,
+    )));
+    assert!(!final_anchor.is_valid_for_message(&DialogMessage::assistant(
+        "has tools",
+        vec![sample_call()],
+        5,
+    )));
+
+    let child_final = TurnDisplayAnchor {
+        agent_id: AgentId::new("agent/child"),
+        record_id: "record/child:1".to_string(),
+        parent_record_id: Some("record/root:1".to_string()),
+        parent_agent_id: Some(AgentId::new("agent/root")),
+        root_reply_ordinal: Some(1),
+        ..final_anchor
+    };
+    assert!(child_final.is_valid_for_message(&assistant));
+    let child_without_ordinal = TurnDisplayAnchor {
+        root_reply_ordinal: None,
+        ..child_final.clone()
+    };
+    assert!(!child_without_ordinal.is_valid_for_message(&assistant));
+    let child_input = TurnDisplayAnchor {
+        kind: TurnDisplayAnchorKind::ExecutionInput,
+        root_reply_ordinal: None,
+        ..child_final.clone()
+    };
+    let child_task = DialogMessage::user("child task", 6);
+    assert!(child_input.is_valid_for_message(&child_task));
+    assert!(!child_input.is_valid_for_message(&assistant));
+    let child_input_with_ordinal = TurnDisplayAnchor {
+        root_reply_ordinal: Some(1),
+        ..child_input
+    };
+    assert!(!child_input_with_ordinal.is_valid_for_message(&child_task));
+
+    let child_same_as_root = TurnDisplayAnchor {
+        record_id: "record/root:1".to_string(),
+        ..child_final.clone()
+    };
+    assert!(!child_same_as_root.is_valid_for_message(&assistant));
+    let partial_parent = TurnDisplayAnchor {
+        parent_agent_id: None,
+        ..child_final
+    };
+    assert!(!partial_parent.is_valid_for_message(&assistant));
 }
 
 #[test]
