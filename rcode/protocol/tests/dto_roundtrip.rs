@@ -926,7 +926,7 @@ fn tool_llm_subagent_and_metrics_dtos_roundtrip() {
             output_tokens: 4,
             measured: TokenMeasurements::default(),
         },
-        stream_output_duration_ns: None,
+        request_output_duration_ns: None,
         extra: args(&[("provider_request_id", json!("req-7"))]),
     });
 
@@ -1020,35 +1020,59 @@ fn tool_llm_subagent_and_metrics_dtos_roundtrip() {
 }
 
 #[test]
-fn llm_response_stream_output_timing_is_optional_and_positive() {
+fn llm_response_request_output_timing_is_optional_and_positive() {
     let response = LlmResponse {
         message: DialogMessage::assistant("answer", Vec::new(), 1),
         finish_reason: FinishReason::Stop,
-        usage: TokenUsage::default(),
-        stream_output_duration_ns: Some(NonZeroU64::new(123_456).expect("positive duration")),
+        usage: TokenUsage {
+            input_tokens: 560,
+            output_tokens: 120,
+            measured: TokenMeasurements {
+                input_tokens: Some(560),
+                output_tokens: Some(120),
+                ..TokenMeasurements::default()
+            },
+        },
+        request_output_duration_ns: Some(
+            NonZeroU64::new(2_500_000_000).expect("positive buffered request duration"),
+        ),
         extra: Map::new(),
     };
     let encoded = serde_json::to_value(&response).expect("serialize measured response");
-    assert_eq!(encoded["stream_output_duration_ns"], json!(123_456));
+    assert_eq!(encoded["request_output_duration_ns"], json!(2_500_000_000u64));
+    assert!(encoded.get("stream_output_duration_ns").is_none());
     let decoded = serde_json::from_value::<LlmResponse>(encoded.clone())
         .expect("deserialize measured response");
     assert_eq!(decoded, response);
 
-    let mut old_shape = encoded;
-    old_shape
-        .as_object_mut()
-        .expect("response serializes as an object")
-        .remove("stream_output_duration_ns");
-    let legacy: LlmResponse =
-        serde_json::from_value(old_shape).expect("old response shape remains readable");
-    assert_eq!(legacy.stream_output_duration_ns, None);
-    assert!(serde_json::to_value(legacy)
-        .expect("serialize legacy response")
-        .get("stream_output_duration_ns")
+    let without_timing = LlmResponse {
+        request_output_duration_ns: None,
+        ..response.clone()
+    };
+    let encoded_without_timing =
+        serde_json::to_value(&without_timing).expect("serialize untimed response");
+    assert!(encoded_without_timing
+        .get("request_output_duration_ns")
         .is_none());
+    let decoded_without_timing = serde_json::from_value::<LlmResponse>(encoded_without_timing)
+        .expect("deserialize response without timing");
+    assert_eq!(decoded_without_timing.request_output_duration_ns, None);
+
+    let mut legacy_shape = encoded;
+    let legacy_object = legacy_shape
+        .as_object_mut()
+        .expect("response serializes as an object");
+    legacy_object.remove("request_output_duration_ns");
+    legacy_object.insert("stream_output_duration_ns".to_string(), json!(1));
+    let legacy: LlmResponse =
+        serde_json::from_value(legacy_shape).expect("old response shape remains readable");
+    assert_eq!(legacy.request_output_duration_ns, None);
+    let encoded_legacy = serde_json::to_value(legacy).expect("serialize legacy response");
+    assert!(encoded_legacy.get("request_output_duration_ns").is_none());
+    assert!(encoded_legacy.get("stream_output_duration_ns").is_none());
 
     let mut zero_duration = serde_json::to_value(&response).expect("serialize measured response");
-    zero_duration["stream_output_duration_ns"] = json!(0);
+    zero_duration["request_output_duration_ns"] = json!(0);
     assert!(serde_json::from_value::<LlmResponse>(zero_duration).is_err());
 }
 
@@ -1294,36 +1318,37 @@ fn turn_metrics_saturate_token_sums_and_mark_overflow() {
 }
 
 #[test]
-fn turn_metrics_pair_distinct_stream_output_attempts() {
+fn turn_metrics_pair_distinct_successful_request_outputs() {
     let mut totals = TurnMetricsTotals::default();
-    totals.observe_provider_with_stream_output(
+    totals.observe_provider_with_request_output(
         TokenMeasurements {
             input_tokens: Some(10),
             output_tokens: Some(2),
             cache_read_input_tokens: Some(3),
             cache_write_input_tokens: None,
         },
-        Some(NonZeroU64::new(11).expect("positive duration")),
+        Some(NonZeroU64::new(250_000_000).expect("positive request duration")),
     );
-    totals.observe_provider_with_stream_output(
+    totals.observe_provider_with_request_output(
         TokenMeasurements {
             input_tokens: Some(4),
             output_tokens: Some(5),
             cache_read_input_tokens: Some(1),
             cache_write_input_tokens: None,
         },
-        Some(NonZeroU64::new(19).expect("positive duration")),
+        Some(NonZeroU64::new(750_000_000).expect("positive request duration")),
     );
 
     assert_eq!(
-        totals.stream_output,
-        Some(TurnStreamOutputMetrics {
+        totals.request_output,
+        Some(TurnRequestOutputMetrics {
             output_tokens: 7,
-            duration_ns: 30,
+            duration_ns: 1_000_000_000,
             reported_responses: 2,
             overflowed: false,
         })
     );
+    assert_eq!(totals.stream_output, None);
     assert_eq!(totals.completed_responses, 2);
     assert_eq!(totals.output_tokens, metric_count(7, 2, false));
     assert_eq!(totals.uncached_input_tokens, metric_count(10, 2, false));
@@ -1334,27 +1359,24 @@ fn turn_metrics_pair_distinct_stream_output_attempts() {
 }
 
 #[test]
-fn turn_metrics_do_not_pair_stream_output_without_positive_complete_measurements() {
+fn turn_metrics_do_not_pair_request_output_without_positive_complete_measurements() {
     let duration = Some(NonZeroU64::new(5).expect("positive duration"));
     let mut totals = TurnMetricsTotals::default();
-    totals.observe_provider_with_stream_output(
+    totals.observe_provider_with_request_output(
         TokenMeasurements {
             output_tokens: Some(0),
             ..TokenMeasurements::default()
         },
         duration,
     );
-    totals.observe_provider_with_stream_output(
+    totals.observe_provider_with_request_output(
         TokenMeasurements {
             output_tokens: Some(4),
             ..TokenMeasurements::default()
         },
         None,
     );
-    totals.observe_provider_with_stream_output(
-        TokenMeasurements::default(),
-        duration,
-    );
+    totals.observe_provider_with_request_output(TokenMeasurements::default(), duration);
     totals.observe_provider(TokenMeasurements {
         output_tokens: Some(2),
         ..TokenMeasurements::default()
@@ -1362,22 +1384,23 @@ fn turn_metrics_do_not_pair_stream_output_without_positive_complete_measurements
 
     assert_eq!(totals.completed_responses, 4);
     assert_eq!(totals.output_tokens, metric_count(6, 3, false));
+    assert_eq!(totals.request_output, None);
     assert_eq!(totals.stream_output, None);
 }
 
 #[test]
-fn turn_metrics_stream_output_pair_sums_saturate_and_mark_overflow() {
-    let initial = TurnStreamOutputMetrics {
+fn turn_metrics_request_output_pair_sums_saturate_and_mark_overflow() {
+    let initial = TurnRequestOutputMetrics {
         output_tokens: u64::MAX,
         duration_ns: u64::MAX,
         reported_responses: u64::MAX,
         overflowed: false,
     };
     let mut totals = TurnMetricsTotals {
-        stream_output: Some(initial),
+        request_output: Some(initial),
         ..TurnMetricsTotals::default()
     };
-    totals.observe_provider_with_stream_output(
+    totals.observe_provider_with_request_output(
         TokenMeasurements {
             output_tokens: Some(1),
             ..TokenMeasurements::default()
@@ -1385,15 +1408,24 @@ fn turn_metrics_stream_output_pair_sums_saturate_and_mark_overflow() {
         Some(NonZeroU64::new(1).expect("positive duration")),
     );
     assert_eq!(
-        totals.stream_output,
-        Some(TurnStreamOutputMetrics {
+        totals.request_output,
+        Some(TurnRequestOutputMetrics {
             output_tokens: u64::MAX,
             duration_ns: u64::MAX,
             reported_responses: u64::MAX,
             overflowed: true,
         })
     );
+}
 
+#[test]
+fn turn_metrics_legacy_stream_output_merges_as_raw_summary_data() {
+    let initial = TurnStreamOutputMetrics {
+        output_tokens: u64::MAX,
+        duration_ns: u64::MAX,
+        reported_responses: u64::MAX,
+        overflowed: false,
+    };
     let root = TurnMetricsRecord {
         totals: TurnMetricsTotals {
             stream_output: Some(initial),
@@ -1427,10 +1459,11 @@ fn turn_metrics_stream_output_pair_sums_saturate_and_mark_overflow() {
             overflowed: true,
         })
     );
+    assert_eq!(summary.totals.request_output, None);
 }
 
 #[test]
-fn turn_metrics_summary_merges_stream_output_across_old_unreported_and_child_records() {
+fn turn_metrics_summary_merges_request_output_across_legacy_unreported_and_child_records() {
     let legacy_totals: TurnMetricsTotals = serde_json::from_value(json!({
         "completed_responses": 1,
         "tool_successes": 0,
@@ -1439,9 +1472,15 @@ fn turn_metrics_summary_merges_stream_output_across_old_unreported_and_child_rec
         "output_tokens": metric_count(1, 1, false),
         "cache_read_input_tokens": metric_count(0, 1, false),
         "cache_write_input_tokens": metric_count(0, 1, false),
+        "stream_output": {
+            "output_tokens": 1_000_000,
+            "duration_ns": 1,
+            "reported_responses": 1,
+            "overflowed": false
+        }
     }))
-    .expect("legacy totals without stream output remain readable");
-    assert_eq!(legacy_totals.stream_output, None);
+    .expect("legacy totals without request output remain readable");
+    assert_eq!(legacy_totals.request_output, None);
     let unreported_totals = {
         let mut totals = TurnMetricsTotals::default();
         totals.observe_provider(TokenMeasurements {
@@ -1452,12 +1491,12 @@ fn turn_metrics_summary_merges_stream_output_across_old_unreported_and_child_rec
     };
     let measured_root_totals = {
         let mut totals = TurnMetricsTotals::default();
-        totals.observe_provider_with_stream_output(
+        totals.observe_provider_with_request_output(
             TokenMeasurements {
                 output_tokens: Some(3),
                 ..TokenMeasurements::default()
             },
-            Some(NonZeroU64::new(4).expect("positive duration")),
+            Some(NonZeroU64::new(4_000_000_000).expect("positive request duration")),
         );
         totals
     };
@@ -1471,12 +1510,12 @@ fn turn_metrics_summary_merges_stream_output_across_old_unreported_and_child_rec
     };
     let measured_child_totals = {
         let mut totals = TurnMetricsTotals::default();
-        totals.observe_provider_with_stream_output(
+        totals.observe_provider_with_request_output(
             TokenMeasurements {
                 output_tokens: Some(5),
                 ..TokenMeasurements::default()
             },
-            Some(NonZeroU64::new(8).expect("positive duration")),
+            Some(NonZeroU64::new(8_000_000_000).expect("positive request duration")),
         );
         totals
     };
@@ -1508,20 +1547,39 @@ fn turn_metrics_summary_merges_stream_output_across_old_unreported_and_child_rec
 
     assert_eq!(summary.root_turns, 3);
     assert_eq!(summary.subagent_turns, 2);
+    assert_eq!(summary.totals.completed_responses, 5);
     assert_eq!(
-        summary.totals.stream_output,
-        Some(TurnStreamOutputMetrics {
+        summary.totals.request_output,
+        Some(TurnRequestOutputMetrics {
             output_tokens: 8,
-            duration_ns: 12,
+            duration_ns: 12_000_000_000,
             reported_responses: 2,
             overflowed: false,
         })
     );
     assert_eq!(
-        summary.subagent_totals.unwrap().stream_output,
+        summary.totals.stream_output,
         Some(TurnStreamOutputMetrics {
+            output_tokens: 1_000_000,
+            duration_ns: 1,
+            reported_responses: 1,
+            overflowed: false,
+        })
+    );
+    let aggregate_view = TurnMetricsView::from(turn_metrics_record(summary.totals));
+    assert_eq!(
+        project_turn_status_value(
+            &aggregate_view,
+            "turn_estimated_output_tokens_per_second"
+        ),
+        None,
+        "legacy and unmeasured responses leave paired request coverage incomplete"
+    );
+    assert_eq!(
+        summary.subagent_totals.unwrap().request_output,
+        Some(TurnRequestOutputMetrics {
             output_tokens: 5,
-            duration_ns: 8,
+            duration_ns: 8_000_000_000,
             reported_responses: 1,
             overflowed: false,
         })
@@ -1813,7 +1871,7 @@ fn turn_metrics_summary_merges_children_and_tracks_last_root_in_append_order() {
 }
 
 #[test]
-fn turn_metrics_stream_output_serde_is_additive() {
+fn turn_metrics_request_output_serde_is_additive_and_legacy_stream_output_stays_raw() {
     let old_shape: TurnMetricsTotals = serde_json::from_value(json!({
         "completed_responses": 1,
         "tool_successes": 0,
@@ -1822,22 +1880,46 @@ fn turn_metrics_stream_output_serde_is_additive() {
         "output_tokens": metric_count(2, 1, false),
         "cache_read_input_tokens": metric_count(1, 1, false),
         "cache_write_input_tokens": metric_count(0, 1, false),
+        "stream_output": {
+            "output_tokens": 1_000_000,
+            "duration_ns": 1,
+            "reported_responses": 1,
+            "overflowed": false
+        }
     }))
-    .expect("legacy totals without stream output remain readable");
-    assert_eq!(old_shape.stream_output, None);
-    assert!(serde_json::to_value(old_shape)
-        .expect("serialize totals without paired measurements")
-        .get("stream_output")
-        .is_none());
+    .expect("legacy totals without request output remain readable");
+    assert_eq!(old_shape.request_output, None);
+    let encoded_old_shape =
+        serde_json::to_value(old_shape).expect("serialize totals without a request pair");
+    assert!(encoded_old_shape.get("request_output").is_none());
+    assert_eq!(
+        encoded_old_shape["stream_output"],
+        json!({
+            "output_tokens": 1_000_000,
+            "duration_ns": 1,
+            "reported_responses": 1,
+            "overflowed": false
+        })
+    );
 
-    let measured = TurnMetricsTotals {
-        stream_output: Some(TurnStreamOutputMetrics {
-            output_tokens: 2,
-            duration_ns: 17,
-            reported_responses: 1,
-            overflowed: false,
-        }),
-        ..TurnMetricsTotals::default()
-    };
-    assert_roundtrip(measured);
+    let mut totals = TurnMetricsTotals::default();
+    totals.observe_provider_with_request_output(
+        TokenMeasurements {
+            output_tokens: Some(120),
+            ..TokenMeasurements::default()
+        },
+        Some(NonZeroU64::new(2_500_000_000).expect("positive request duration")),
+    );
+    let record = turn_metrics_record(totals);
+    assert_eq!(
+        serde_json::to_value(&record).expect("serialize measured record")["totals"]
+            ["request_output"],
+        json!({
+            "output_tokens": 120,
+            "duration_ns": 2_500_000_000u64,
+            "reported_responses": 1,
+            "overflowed": false
+        })
+    );
+    assert_roundtrip(record);
 }

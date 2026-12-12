@@ -26,7 +26,7 @@ use rcode_protocol::{
     ToolCallRequest, ToolCallResult, ToolCallStartedEvent, ToolOutputChunkEvent,
     TurnCompletedEvent, TurnCompletionStatus, TurnId, TurnMetricCount, TurnMetricsPage,
     TurnMetricsRecord, TurnMetricsTotals, TurnMetricsView, TurnStartedEvent,
-    TurnStreamOutputMetrics,
+    TurnRequestOutputMetrics, TurnStreamOutputMetrics,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -3120,7 +3120,7 @@ fn api_measured_turn_metrics_record(
 ) -> TurnMetricsRecord {
     let mut record =
         api_turn_metrics_record(record_id, parent_record_id, agent_id, turn_id, true);
-    record.totals.stream_output = Some(TurnStreamOutputMetrics {
+    record.totals.request_output = Some(TurnRequestOutputMetrics {
         output_tokens: 7,
         duration_ns: 570_000_000,
         reported_responses: 2,
@@ -4373,17 +4373,24 @@ async fn status_turn_get_projects_exact_root_and_child_records() {
         api_live_status(&meta, session_scope.id(), false, false, Some(0)),
         None,
     );
+    let mut historical_child_record = api_turn_metrics_record(
+        "footer-child-record",
+        Some("footer-root-record"),
+        "agent-child",
+        "turn-child",
+        false,
+    );
+    historical_child_record.totals.stream_output = Some(TurnStreamOutputMetrics {
+        output_tokens: 7,
+        duration_ns: 1,
+        reported_responses: 1,
+        overflowed: false,
+    });
     controller.set_turn_metrics_records(
         session_id,
         Some(vec![
             api_measured_turn_metrics_record("footer-root-record", None, "agent-root", "turn-root"),
-            api_turn_metrics_record(
-                "footer-child-record",
-                Some("footer-root-record"),
-                "agent-child",
-                "turn-child",
-                false,
-            ),
+            historical_child_record,
         ]),
     );
     scope
@@ -7701,7 +7708,7 @@ impl LlmProvider for MockTextProvider {
                 output_tokens: 2,
                 ..TokenUsage::default()
             },
-            stream_output_duration_ns: None,
+            request_output_duration_ns: None,
             extra: serde_json::Map::new(),
         })
     }

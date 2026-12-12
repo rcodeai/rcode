@@ -520,14 +520,14 @@ async fn streams_reasoning_and_answer_deltas_in_provider_order() {
 }
 
 #[tokio::test]
-async fn chat_done_without_finish_reason_keeps_output_timing() {
-    let (generation_gate_tx, generation_gate_rx) = tokio::sync::oneshot::channel();
+async fn chat_done_without_finish_reason_records_request_timing() {
+    let (terminal_gate_tx, terminal_gate_rx) = tokio::sync::oneshot::channel();
     let server = MockServer::start(vec![Reply::sse_staged(
         vec![frame(json!({
             "choices": [{"index": 0, "delta": {"content": "first"}}]
         }))],
         vec![(
-            generation_gate_rx,
+            terminal_gate_rx,
             vec![
                 frame(json!({
                     "choices": [{"index": 0, "delta": {"content": "second"}}]
@@ -557,9 +557,9 @@ async fn chat_done_without_finish_reason_keeps_output_timing() {
             .expect("first generated delta"),
         LlmStreamEvent::TextDelta("first".to_string())
     );
-    generation_gate_tx
+    terminal_gate_tx
         .send(())
-        .expect("release later generation read");
+        .expect("release stream through terminal frame");
     assert_eq!(
         stream
             .next()
@@ -580,7 +580,7 @@ async fn chat_done_without_finish_reason_keeps_output_timing() {
     assert_eq!(response.message.content, "firstsecond");
     assert_eq!(response.finish_reason, FinishReason::Stop);
     assert_eq!(response.usage.measured.output_tokens, Some(2));
-    assert!(response.stream_output_duration_ns.is_some());
+    assert!(response.request_output_duration_ns.is_some());
     assert!(stream.next().await.is_none());
 }
 

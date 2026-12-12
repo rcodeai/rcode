@@ -216,7 +216,7 @@ impl ResponsesProvider {
             redirect_mode,
         } = self.prepare_request(req, true, cache)?;
         let idle_timeout_ms = self.wire.effective_timeout_ms(req);
-        let response = self
+        let (response, dispatched_at) = self
             .wire
             .send_stream_with_redirect_mode(scope, req, &body, "Responses", redirect_mode)
             .await?;
@@ -239,6 +239,7 @@ impl ResponsesProvider {
                 continuation,
                 approval,
             ),
+            dispatched_at,
         );
         Ok((stream, candidate))
     }
@@ -1279,7 +1280,7 @@ fn parse_terminal_response(
             message,
             finish_reason,
             usage,
-            stream_output_duration_ns: None,
+            request_output_duration_ns: None,
             extra,
         },
         output_items: std::mem::take(&mut projection.items),
@@ -1790,14 +1791,6 @@ impl ResponsesAssembler {
         let output_index = self.ensure_item(Some(item_id), output_index, Some(item_kind))?;
         let delta = required_string(&self.provider_id, value, "delta", kind)?;
         let state = self.items.get_mut(&output_index).expect("inserted Responses item");
-        let generation_output = !delta.is_empty()
-            && state.complete_item.is_none()
-            && (if thinking {
-                self.dialect == ResponsesDialect::Deepseek
-                    && !state.thinking_done.contains_key(&part_index)
-            } else {
-                !state.text_done.contains_key(&part_index)
-            });
         if thinking {
             state.thinking_parts.entry(part_index).or_default().push_str(delta);
             Ok(Assembled {
@@ -1806,8 +1799,7 @@ impl ResponsesAssembler {
                 } else {
                     vec![AssembledDelta::Thinking(delta.to_string())]
                 },
-                completed: None,
-                generation_output,
+                ..Assembled::default()
             })
         } else {
             state.text_parts.entry(part_index).or_default().push_str(delta);
@@ -1817,8 +1809,7 @@ impl ResponsesAssembler {
                 } else {
                     vec![AssembledDelta::Text(delta.to_string())]
                 },
-                completed: None,
-                generation_output,
+                ..Assembled::default()
             })
         }
     }
@@ -1877,7 +1868,7 @@ impl ResponsesAssembler {
         let index = self.output_index(value, self.dialect.is_openai())?;
         let output_index = self.ensure_item(Some(item_id), index, Some("function_call"))?;
         let state = self.items.get_mut(&output_index).expect("inserted Responses item");
-        let generation_output = if done {
+        if done {
             let arguments = required_string(
                 &self.provider_id,
                 value,
@@ -1899,7 +1890,6 @@ impl ResponsesAssembler {
                 }
             }
             state.arguments_done = Some(arguments.to_string());
-            false
         } else {
             let delta = required_string(
                 &self.provider_id,
@@ -1908,11 +1898,8 @@ impl ResponsesAssembler {
                 "Responses function-call arguments-delta event",
             )?;
             state.arguments.push_str(delta);
-            !delta.is_empty()
-                && state.arguments_done.is_none()
-                && state.complete_item.is_none()
-        };
-        Ok(Assembled { generation_output, ..Assembled::default() })
+        }
+        Ok(Assembled::default())
     }
 
     fn content_part(&mut self, value: &Value, done: bool) -> CoreResult<Assembled> {
@@ -1988,13 +1975,6 @@ impl ResponsesAssembler {
             state.text_done.insert(part_index, text);
             return Ok(Assembled::default());
         }
-        let generation_output = !text.is_empty()
-            && state.complete_item.is_none()
-            && !state.text_done.contains_key(&part_index)
-            && !state
-                .text_parts
-                .get(&part_index)
-                .is_some_and(|indexed_text| !indexed_text.is_empty());
         if !text.is_empty() {
             state
                 .text_parts
@@ -2008,8 +1988,7 @@ impl ResponsesAssembler {
             } else {
                 vec![AssembledDelta::Text(text)]
             },
-            completed: None,
-            generation_output,
+            ..Assembled::default()
         })
     }
 
@@ -2097,8 +2076,7 @@ impl ResponsesAssembler {
             } else {
                 vec![AssembledDelta::Thinking(text)]
             },
-            completed: None,
-            generation_output: false,
+            ..Assembled::default()
         })
     }
 
@@ -2492,7 +2470,10 @@ impl SseAssembler for ResponsesAssembler {
                 self.terminal_seen = true;
                 self.terminal_completed = kind == "response.completed";
                 self.terminal_response = Some(parsed.response);
-                Ok(Assembled::default())
+                Ok(Assembled {
+                    terminal_received: true,
+                    ..Assembled::default()
+                })
             }
             other => Err(external(format!(
                 "{} returned unsupported {:#?} Responses SSE event '{other}'",
@@ -3181,13 +3162,13 @@ mod prompt_cache_tests {
     }
 }
 #[cfg(test)]
-mod generation_output_tests {
+mod indexed_state_tests {
     use super::*;
 
-    const PROVIDER_ID: &str = "responses-generation-output-test";
+    const PROVIDER_ID: &str = "responses-indexed-state-test";
 
-    fn assembler(dialect: ResponsesDialect) -> ResponsesAssembler {
-        ResponsesAssembler::new(PROVIDER_ID.to_string(), dialect, None, None)
+    fn assembler() -> ResponsesAssembler {
+        ResponsesAssembler::new(PROVIDER_ID.to_string(), ResponsesDialect::Openai, None, None)
     }
 
     fn handle(
@@ -3204,252 +3185,47 @@ mod generation_output_tests {
             .expect("assemble Responses event")
     }
 
-    fn event(dialect: ResponsesDialect, kind: &str, payload: Value) -> Assembled {
-        handle(&mut assembler(dialect), kind, payload)
-    }
-
-    fn added_item(dialect: ResponsesDialect, item: Value) -> Assembled {
-        event(
-            dialect,
-            "response.output_item.added",
-            json!({"output_index": 0, "item": item}),
-        )
-    }
-
     #[test]
-    fn classifies_only_nonempty_native_generation_fragments() {
-        assert!(event(
-            ResponsesDialect::Openai,
-            "response.output_text.delta",
-            json!({
-                "item_id": "msg",
-                "output_index": 0,
-                "content_index": 0,
-                "delta": "answer",
-            }),
-        )
-        .generation_output);
-        assert!(event(
-            ResponsesDialect::Openai,
-            "response.refusal.delta",
-            json!({
-                "item_id": "msg",
-                "output_index": 0,
-                "content_index": 0,
-                "delta": "refusal",
-            }),
-        )
-        .generation_output);
-        assert!(!event(
-            ResponsesDialect::Openai,
-            "response.output_text.delta",
-            json!({
-                "item_id": "msg",
-                "output_index": 0,
-                "content_index": 0,
-                "delta": "",
-            }),
-        )
-        .generation_output);
-        assert!(!event(
-            ResponsesDialect::Openai,
-            "response.reasoning_summary_text.delta",
-            json!({
-                "item_id": "reasoning",
-                "output_index": 0,
-                "summary_index": 0,
-                "delta": "recap",
-            }),
-        )
-        .generation_output);
-        assert!(event(
-            ResponsesDialect::Deepseek,
-            "response.reasoning_text.delta",
-            json!({
-                "item_id": "reasoning",
-                "output_index": 0,
-                "content_index": 0,
-                "delta": "reasoning",
-            }),
-        )
-        .generation_output);
-        assert!(!event(
-            ResponsesDialect::Deepseek,
-            "response.reasoning_text.delta",
-            json!({
-                "item_id": "reasoning",
-                "output_index": 0,
-                "content_index": 0,
-                "delta": "",
-            }),
-        )
-        .generation_output);
-        assert!(event(
-            ResponsesDialect::Openai,
-            "response.function_call_arguments.delta",
-            json!({
-                "item_id": "call",
-                "output_index": 0,
-                "delta": "{\"path\":",
-            }),
-        )
-        .generation_output);
-        assert!(!event(
-            ResponsesDialect::Openai,
-            "response.function_call_arguments.delta",
-            json!({
-                "item_id": "call",
-                "output_index": 0,
-                "delta": "",
-            }),
-        )
-        .generation_output);
-    }
-
-    #[test]
-    fn populated_parent_item_announcements_are_not_generation_output() {
-        assert!(!added_item(
-            ResponsesDialect::Openai,
-            json!({
-                "id": "msg",
-                "type": "message",
-                "role": "assistant",
-                "content": [{"type": "output_text", "text": "parent snapshot"}],
-            }),
-        )
-        .generation_output);
-        assert!(!added_item(
-            ResponsesDialect::Openai,
-            json!({
-                "id": "call-item",
-                "type": "function_call",
-                "call_id": "call",
-                "name": "read_file",
-                "arguments": "{\"path\":\"notes.txt\"}",
-            }),
-        )
-        .generation_output);
-        assert!(!added_item(
-            ResponsesDialect::Deepseek,
-            json!({
-                "id": "reasoning",
-                "type": "reasoning",
-                "content": [{"type": "reasoning_text", "text": "initial reasoning"}],
-            }),
-        )
-        .generation_output);
-        assert!(!added_item(
-            ResponsesDialect::Openai,
-            json!({
-                "id": "reasoning",
-                "type": "reasoning",
-                "summary": [{"type": "summary_text", "text": "recap"}],
-            }),
-        )
-        .generation_output);
-    }
-    #[test]
-    fn classifies_nonempty_authoritative_content_parts_once() {
-        let mut assembler = assembler(ResponsesDialect::Openai);
-        let text_part = json!({
-            "item_id": "msg",
-            "output_index": 0,
-            "content_index": 0,
-            "part": {"type": "output_text", "text": "initial"},
-        });
-        assert!(handle(
+    fn validated_terminal_frame_is_the_only_deferred_terminal_marker() {
+        let mut assembler = assembler();
+        let progress = handle(
             &mut assembler,
-            "response.content_part.added",
-            text_part.clone(),
-        )
-        .generation_output);
-        assert!(!handle(
-            &mut assembler,
-            "response.content_part.added",
-            text_part,
-        )
-        .generation_output);
-        assert!(handle(
-            &mut assembler,
-            "response.content_part.added",
-            json!({
-                "item_id": "msg",
-                "output_index": 0,
-                "content_index": 1,
-                "part": {"type": "refusal", "refusal": "declined"},
-            }),
-        )
-        .generation_output);
-        assert!(!event(
-            ResponsesDialect::Openai,
-            "response.content_part.added",
-            json!({
-                "item_id": "msg",
-                "output_index": 0,
-                "content_index": 0,
-                "part": {"type": "output_text", "text": ""},
-            }),
-        )
-        .generation_output);
-    }
+            "response.created",
+            json!({"response": {
+                "id": "resp",
+                "status": "in_progress",
+                "output": [],
+            }}),
+        );
+        assert!(!progress.terminal_received);
 
-    #[test]
-    fn done_terminal_annotation_and_eof_replays_never_classify_as_output() {
-        assert!(!event(
-            ResponsesDialect::Openai,
-            "response.output_text.done",
-            json!({
-                "item_id": "msg",
-                "output_index": 0,
-                "content_index": 0,
-                "text": "replay",
-            }),
-        )
-        .generation_output);
-        assert!(!event(
-            ResponsesDialect::Openai,
-            "response.function_call_arguments.done",
-            json!({
-                "item_id": "call",
-                "output_index": 0,
-                "arguments": "{\"path\":\"notes.txt\"}",
-            }),
-        )
-        .generation_output);
-        assert!(!event(
-            ResponsesDialect::Openai,
-            "response.output_text.annotation.added",
-            json!({
-                "item_id": "msg",
-                "output_index": 0,
-                "annotation": {"type": "url_citation"},
-            }),
-        )
-        .generation_output);
-
-        let mut assembler = assembler(ResponsesDialect::Openai);
-        let terminal = json!({
-            "id": "resp",
-            "status": "completed",
-            "output": [{
-                "id": "msg",
-                "type": "message",
-                "status": "completed",
-                "role": "assistant",
-                "content": [{"type": "output_text", "text": "terminal"}],
-            }],
-        });
-        assert!(!handle(
+        let terminal = handle(
             &mut assembler,
             "response.completed",
-            json!({"response": terminal}),
-        )
-        .generation_output);
-        assert!(!assembler.on_eof().expect("finish terminal stream").generation_output);
+            json!({"response": {
+                "id": "resp",
+                "status": "completed",
+                "output": [],
+            }}),
+        );
+        assert!(terminal.terminal_received);
+
+        let sentinel = assembler
+            .handle(SseEvent {
+                event: None,
+                data: "[DONE]".to_string(),
+            })
+            .expect("accept optional OpenAI sentinel");
+        assert!(!sentinel.terminal_received);
+
+        let completed = assembler.on_eof().expect("complete after clean EOF");
+        assert!(!completed.terminal_received);
+        assert!(completed.completed.is_some());
     }
+
     #[test]
-    fn counts_authoritative_indexed_initial_content_and_real_delta() {
-        let mut assembler = assembler(ResponsesDialect::Openai);
+    fn indexed_initial_content_and_deltas_match_the_terminal_snapshot() {
+        let mut assembler = assembler();
         let initial_item = json!({
             "id": "msg",
             "type": "message",
@@ -3457,13 +3233,12 @@ mod generation_output_tests {
             "role": "assistant",
             "content": [{"type": "output_text", "text": "initial"}],
         });
-        assert!(!handle(
+        handle(
             &mut assembler,
             "response.output_item.added",
             json!({"output_index": 0, "item": initial_item.clone()}),
-        )
-        .generation_output);
-        assert!(handle(
+        );
+        handle(
             &mut assembler,
             "response.content_part.added",
             json!({
@@ -3472,15 +3247,13 @@ mod generation_output_tests {
                 "content_index": 0,
                 "part": {"type": "output_text", "text": "initial"},
             }),
-        )
-        .generation_output);
-        assert!(!handle(
+        );
+        handle(
             &mut assembler,
             "response.output_item.added",
             json!({"output_index": 0, "item": initial_item}),
-        )
-        .generation_output);
-        assert!(handle(
+        );
+        handle(
             &mut assembler,
             "response.output_text.delta",
             json!({
@@ -3489,8 +3262,7 @@ mod generation_output_tests {
                 "content_index": 0,
                 "delta": " append",
             }),
-        )
-        .generation_output);
+        );
 
         let final_item = json!({
             "id": "msg",
@@ -3499,7 +3271,7 @@ mod generation_output_tests {
             "role": "assistant",
             "content": [{"type": "output_text", "text": "initial append"}],
         });
-        assert!(!handle(
+        handle(
             &mut assembler,
             "response.output_text.done",
             json!({
@@ -3508,9 +3280,8 @@ mod generation_output_tests {
                 "content_index": 0,
                 "text": "initial append",
             }),
-        )
-        .generation_output);
-        assert!(!handle(
+        );
+        handle(
             &mut assembler,
             "response.content_part.done",
             json!({
@@ -3519,32 +3290,37 @@ mod generation_output_tests {
                 "content_index": 0,
                 "part": {"type": "output_text", "text": "initial append"},
             }),
-        )
-        .generation_output);
-        assert!(!handle(
+        );
+        handle(
             &mut assembler,
             "response.output_item.done",
             json!({"output_index": 0, "item": final_item.clone()}),
-        )
-        .generation_output);
-        assert!(!handle(
+        );
+        handle(
             &mut assembler,
             "response.completed",
-            json!({
-                "response": {
-                    "id": "resp",
-                    "status": "completed",
-                    "output": [final_item],
-                },
-            }),
-        )
-        .generation_output);
-        assert!(!assembler.on_eof().expect("validate terminal output").generation_output);
+            json!({"response": {
+                "id": "resp",
+                "status": "completed",
+                "output": [final_item],
+            }}),
+        );
+        assert_eq!(
+            assembler
+                .on_eof()
+                .expect("validate terminal output")
+                .completed
+                .expect("completed response")
+                .message
+                .content,
+            "initial append"
+        );
     }
+
     #[test]
     fn parent_item_snapshot_does_not_constrain_terminal_content() {
-        let mut assembler = assembler(ResponsesDialect::Openai);
-        assert!(!handle(
+        let mut assembler = assembler();
+        handle(
             &mut assembler,
             "response.output_item.added",
             json!({
@@ -3556,9 +3332,8 @@ mod generation_output_tests {
                     "content": [{"type": "output_text", "text": "x"}],
                 },
             }),
-        )
-        .generation_output);
-        assert!(!handle(
+        );
+        handle(
             &mut assembler,
             "response.completed",
             json!({
@@ -3574,8 +3349,7 @@ mod generation_output_tests {
                     }],
                 },
             }),
-        )
-        .generation_output);
+        );
         assert_eq!(
             assembler
                 .on_eof()
@@ -3589,8 +3363,8 @@ mod generation_output_tests {
     }
 
     #[test]
-    fn repeated_parent_item_after_done_is_not_timing_evidence() {
-        let mut assembler = assembler(ResponsesDialect::Openai);
+    fn repeated_parent_item_after_done_remains_valid() {
+        let mut assembler = assembler();
         let item = json!({
             "id": "msg",
             "type": "message",
@@ -3598,25 +3372,22 @@ mod generation_output_tests {
             "role": "assistant",
             "content": [{"type": "output_text", "text": "snapshot"}],
         });
-        assert!(!handle(
+        handle(
             &mut assembler,
             "response.output_item.added",
             json!({"output_index": 0, "item": item.clone()}),
-        )
-        .generation_output);
-        assert!(!handle(
+        );
+        handle(
             &mut assembler,
             "response.output_item.done",
             json!({"output_index": 0, "item": item.clone()}),
-        )
-        .generation_output);
-        assert!(!handle(
+        );
+        handle(
             &mut assembler,
             "response.output_item.added",
             json!({"output_index": 0, "item": item.clone()}),
-        )
-        .generation_output);
-        assert!(!handle(
+        );
+        handle(
             &mut assembler,
             "response.completed",
             json!({
@@ -3626,15 +3397,23 @@ mod generation_output_tests {
                     "output": [item],
                 },
             }),
-        )
-        .generation_output);
-        assert!(assembler.on_eof().is_ok());
+        );
+        assert_eq!(
+            assembler
+                .on_eof()
+                .expect("validate repeated parent item")
+                .completed
+                .expect("completed response")
+                .message
+                .content,
+            "snapshot"
+        );
     }
 
     #[test]
-    fn accepts_identity_only_message_announcement_then_validates_real_delta() {
-        let mut assembler = assembler(ResponsesDialect::Openai);
-        assert!(!handle(
+    fn accepts_identity_only_announcement_then_validates_real_delta() {
+        let mut assembler = assembler();
+        handle(
             &mut assembler,
             "response.output_item.added",
             json!({
@@ -3646,9 +3425,8 @@ mod generation_output_tests {
                     "role": "assistant",
                 },
             }),
-        )
-        .generation_output);
-        assert!(handle(
+        );
+        handle(
             &mut assembler,
             "response.output_text.delta",
             json!({
@@ -3657,8 +3435,7 @@ mod generation_output_tests {
                 "content_index": 0,
                 "delta": "genuine output",
             }),
-        )
-        .generation_output);
+        );
 
         let terminal_item = json!({
             "id": "msg",
@@ -3667,7 +3444,7 @@ mod generation_output_tests {
             "role": "assistant",
             "content": [{"type": "output_text", "text": "genuine output"}],
         });
-        assert!(!handle(
+        handle(
             &mut assembler,
             "response.output_text.done",
             json!({
@@ -3676,15 +3453,13 @@ mod generation_output_tests {
                 "content_index": 0,
                 "text": "genuine output",
             }),
-        )
-        .generation_output);
-        assert!(!handle(
+        );
+        handle(
             &mut assembler,
             "response.output_item.done",
             json!({"output_index": 0, "item": terminal_item.clone()}),
-        )
-        .generation_output);
-        assert!(!handle(
+        );
+        handle(
             &mut assembler,
             "response.completed",
             json!({
@@ -3694,8 +3469,7 @@ mod generation_output_tests {
                     "output": [terminal_item],
                 },
             }),
-        )
-        .generation_output);
+        );
         assert_eq!(
             assembler
                 .on_eof()
@@ -3707,10 +3481,11 @@ mod generation_output_tests {
             "genuine output"
         );
     }
+
     #[test]
-    fn content_part_replay_after_text_done_does_not_count_as_generation_output() {
-        let mut assembler = assembler(ResponsesDialect::Openai);
-        assert!(!handle(
+    fn content_part_replay_after_text_done_preserves_indexed_output() {
+        let mut assembler = assembler();
+        handle(
             &mut assembler,
             "response.output_text.done",
             json!({
@@ -3719,9 +3494,8 @@ mod generation_output_tests {
                 "content_index": 1,
                 "text": "B",
             }),
-        )
-        .generation_output);
-        assert!(handle(
+        );
+        handle(
             &mut assembler,
             "response.output_text.delta",
             json!({
@@ -3730,9 +3504,8 @@ mod generation_output_tests {
                 "content_index": 0,
                 "delta": "A",
             }),
-        )
-        .generation_output);
-        assert!(!handle(
+        );
+        handle(
             &mut assembler,
             "response.content_part.added",
             json!({
@@ -3741,9 +3514,8 @@ mod generation_output_tests {
                 "content_index": 1,
                 "part": {"type": "output_text", "text": "B"},
             }),
-        )
-        .generation_output);
-        assert!(!handle(
+        );
+        handle(
             &mut assembler,
             "response.completed",
             json!({
@@ -3762,112 +3534,16 @@ mod generation_output_tests {
                     }],
                 },
             }),
-        )
-        .generation_output);
+        );
         assert_eq!(
             assembler
                 .on_eof()
-                .expect("validate independent output and done-part replay")
+                .expect("validate indexed done-part replay")
                 .completed
                 .expect("completed response")
                 .message
                 .content,
             "AB"
         );
-    }
-
-    #[test]
-    fn done_part_and_item_snapshots_suppress_late_same_index_fragments() {
-        let mut openai = assembler(ResponsesDialect::Openai);
-        assert!(!handle(
-            &mut openai,
-            "response.output_text.done",
-            json!({
-                "item_id": "msg",
-                "output_index": 0,
-                "content_index": 0,
-                "text": "done",
-            }),
-        )
-        .generation_output);
-        assert!(!handle(
-            &mut openai,
-            "response.output_text.delta",
-            json!({
-                "item_id": "msg",
-                "output_index": 0,
-                "content_index": 0,
-                "delta": "done",
-            }),
-        )
-        .generation_output);
-        assert!(!handle(
-            &mut openai,
-            "response.refusal.done",
-            json!({
-                "item_id": "refusal",
-                "output_index": 1,
-                "content_index": 0,
-                "refusal": "denied",
-            }),
-        )
-        .generation_output);
-        assert!(!handle(
-            &mut openai,
-            "response.refusal.delta",
-            json!({
-                "item_id": "refusal",
-                "output_index": 1,
-                "content_index": 0,
-                "delta": "denied",
-            }),
-        )
-        .generation_output);
-
-        let mut deepseek = assembler(ResponsesDialect::Deepseek);
-        assert!(!handle(
-            &mut deepseek,
-            "response.reasoning_text.done",
-            json!({
-                "item_id": "reasoning",
-                "output_index": 0,
-                "content_index": 0,
-                "text": "reasoning",
-            }),
-        )
-        .generation_output);
-        assert!(!handle(
-            &mut deepseek,
-            "response.reasoning_text.delta",
-            json!({
-                "item_id": "reasoning",
-                "output_index": 0,
-                "content_index": 0,
-                "delta": "reasoning",
-            }),
-        )
-        .generation_output);
-
-        let mut tools = assembler(ResponsesDialect::Openai);
-        assert!(!handle(
-            &mut tools,
-            "response.function_call_arguments.done",
-            json!({
-                "item_id": "call",
-                "output_index": 0,
-                "arguments": "{\"path\":\"notes.txt\"}",
-            }),
-        )
-        .generation_output);
-        assert!(!handle(
-            &mut tools,
-            "response.function_call_arguments.delta",
-            json!({
-                "item_id": "call",
-                "output_index": 0,
-                "delta": "{\"path\":\"notes.txt\"}",
-            }),
-        )
-        .generation_output);
     }
 }

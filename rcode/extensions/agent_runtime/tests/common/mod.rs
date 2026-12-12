@@ -340,7 +340,7 @@ pub fn text_response(content: &str) -> LlmResponse {
             output_tokens: 5,
             measured: Default::default(),
         },
-        stream_output_duration_ns: None,
+        request_output_duration_ns: None,
         extra: serde_json::Map::new(),
     }
 }
@@ -355,7 +355,7 @@ pub fn tool_response(content: &str, calls: Vec<ToolCallRequest>) -> LlmResponse 
             output_tokens: 4,
             measured: Default::default(),
         },
-        stream_output_duration_ns: None,
+        request_output_duration_ns: None,
         extra: serde_json::Map::new(),
     }
 }

@@ -492,18 +492,18 @@ pub fn project_turn_status_value(view: &crate::TurnMetricsView, key: &str) -> Op
         TurnStatusKey::DurationMs => lower_bound_counter(view.record.duration_ms).into_owned(),
         TurnStatusKey::DurationSeconds => turn_duration_seconds_value(view.record.duration_ms),
         TurnStatusKey::EstimatedOutputTokensPerSecond => {
-            let stream_output = totals.stream_output?;
+            let request_output = totals.request_output?;
             if !exact_turn_metric_coverage(
-                stream_output.reported_responses,
+                request_output.reported_responses,
                 totals.completed_responses,
-                stream_output.overflowed,
-            ) || stream_output.output_tokens == 0
-                || stream_output.duration_ns == 0
+                request_output.overflowed,
+            ) || request_output.output_tokens == 0
+                || request_output.duration_ns == 0
             {
                 return None;
             }
-            let numerator = u128::from(stream_output.output_tokens) * 10_000_000_000;
-            let denominator = u128::from(stream_output.duration_ns);
+            let numerator = u128::from(request_output.output_tokens) * 10_000_000_000;
+            let denominator = u128::from(request_output.duration_ns);
             let rate_tenths = (numerator + denominator / 2) / denominator;
             format!("{}.{}", rate_tenths / 10, rate_tenths % 10)
         }
@@ -623,7 +623,7 @@ mod tests {
     use super::*;
     use crate::{
         AgentId, TurnCompletionStatus, TurnId, TurnMetricCount, TurnMetricsRecord,
-        TurnMetricsSummary, TurnMetricsTotals, TurnStreamOutputMetrics,
+        TurnMetricsSummary, TurnMetricsTotals, TurnRequestOutputMetrics, TurnStreamOutputMetrics,
     };
     use std::borrow::Cow;
     fn turn_metrics_view(
@@ -1017,7 +1017,7 @@ mod tests {
                 completed_responses: 2,
                 input_tokens: exact_count(0),
                 output_tokens: exact_count(9),
-                stream_output: Some(TurnStreamOutputMetrics {
+                request_output: Some(TurnRequestOutputMetrics {
                     output_tokens: 9,
                     duration_ns: 56_000_000,
                     reported_responses: 2,
@@ -1161,7 +1161,7 @@ mod tests {
                 reported_responses: u64::MAX,
                 overflowed: false,
             },
-            stream_output: Some(TurnStreamOutputMetrics {
+            request_output: Some(TurnRequestOutputMetrics {
                 output_tokens: 17,
                 duration_ns: 20,
                 reported_responses: u64::MAX,
@@ -1226,7 +1226,7 @@ mod tests {
             turn_metrics_view(
                 TurnMetricsTotals {
                     completed_responses,
-                    stream_output: Some(TurnStreamOutputMetrics {
+                    request_output: Some(TurnRequestOutputMetrics {
                         output_tokens,
                         duration_ns,
                         reported_responses: completed_responses,
@@ -1275,18 +1275,18 @@ mod tests {
     }
 
     #[test]
-    fn turn_footer_estimated_rate_requires_complete_positive_stream_pairs() {
+    fn turn_footer_estimated_rate_requires_complete_positive_request_pairs() {
         let exact_output = TurnMetricCount {
             known_sum: 12,
             reported_responses: 1,
             overflowed: false,
         };
-        let make_view = |completed_responses, stream_output| {
+        let make_view = |completed_responses, request_output| {
             turn_metrics_view(
                 TurnMetricsTotals {
                     completed_responses,
                     output_tokens: exact_output,
-                    stream_output,
+                    request_output,
                     ..TurnMetricsTotals::default()
                 },
                 0,
@@ -1295,7 +1295,7 @@ mod tests {
             )
         };
         let pair = |output_tokens, duration_ns, reported_responses, overflowed| {
-            Some(TurnStreamOutputMetrics {
+            Some(TurnRequestOutputMetrics {
                 output_tokens,
                 duration_ns,
                 reported_responses,
@@ -1310,6 +1310,7 @@ mod tests {
             make_view(0, pair(12, 1_000_000_000, 0, false)),
             make_view(1, pair(0, 1_000_000_000, 1, false)),
             make_view(1, pair(12, 0, 1, false)),
+            make_view(1, pair(12, 1_000_000_000, 0, false)),
         ];
         for view in invalid_views {
             assert_eq!(
@@ -1320,6 +1321,66 @@ mod tests {
                 None
             );
         }
+    }
+
+    #[test]
+    fn turn_footer_estimated_rate_ignores_legacy_stream_spans_and_incomplete_mixes() {
+        let legacy_only = turn_metrics_view(
+            TurnMetricsTotals {
+                completed_responses: 1,
+                output_tokens: TurnMetricCount {
+                    known_sum: u64::MAX,
+                    reported_responses: 1,
+                    overflowed: false,
+                },
+                stream_output: Some(TurnStreamOutputMetrics {
+                    output_tokens: u64::MAX,
+                    duration_ns: 1,
+                    reported_responses: 1,
+                    overflowed: false,
+                }),
+                ..TurnMetricsTotals::default()
+            },
+            0,
+            0,
+            None,
+        );
+        assert_eq!(
+            project_turn_status_value(
+                &legacy_only,
+                "turn_estimated_output_tokens_per_second"
+            ),
+            None
+        );
+
+        let mixed = turn_metrics_view(
+            TurnMetricsTotals {
+                completed_responses: 2,
+                request_output: Some(TurnRequestOutputMetrics {
+                    output_tokens: 12,
+                    duration_ns: 1_000_000_000,
+                    reported_responses: 1,
+                    overflowed: false,
+                }),
+                stream_output: Some(TurnStreamOutputMetrics {
+                    output_tokens: u64::MAX,
+                    duration_ns: 1,
+                    reported_responses: 2,
+                    overflowed: false,
+                }),
+                ..TurnMetricsTotals::default()
+            },
+            0,
+            0,
+            None,
+        );
+        assert_eq!(
+            project_turn_status_value(
+                &mixed,
+                "turn_estimated_output_tokens_per_second"
+            ),
+            None
+        );
     }
 
 }

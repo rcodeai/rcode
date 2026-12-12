@@ -750,7 +750,7 @@ mod tests {
                 output_tokens: 1,
                 measured: Default::default(),
             },
-            stream_output_duration_ns: None,
+            request_output_duration_ns: None,
             extra: serde_json::Map::new(),
         }
     }
@@ -764,7 +764,7 @@ mod tests {
                 output_tokens: 1,
                 measured: Default::default(),
             },
-            stream_output_duration_ns: None,
+            request_output_duration_ns: None,
             extra: serde_json::Map::new(),
         }
     }

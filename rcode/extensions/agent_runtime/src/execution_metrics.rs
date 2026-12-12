@@ -160,13 +160,13 @@ impl ExecutionMetrics {
         })
     }
 
-    pub(crate) fn observe_provider_with_stream_output(
+    pub(crate) fn observe_provider_with_request_output(
         &self,
         measurements: TokenMeasurements,
-        stream_output_duration_ns: Option<NonZeroU64>,
+        request_output_duration_ns: Option<NonZeroU64>,
     ) {
         lock_or_recover(&self.totals)
-            .observe_provider_with_stream_output(measurements, stream_output_duration_ns);
+            .observe_provider_with_request_output(measurements, request_output_duration_ns);
     }
 
     pub(crate) fn observe_tools(&self, results: &[ToolCallResult]) {

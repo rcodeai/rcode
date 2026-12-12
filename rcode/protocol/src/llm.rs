@@ -74,7 +74,7 @@ pub struct LlmResponse {
     pub finish_reason: FinishReason,
     pub usage: TokenUsage,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stream_output_duration_ns: Option<NonZeroU64>,
+    pub request_output_duration_ns: Option<NonZeroU64>,
     #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
     pub extra: serde_json::Map<String, Value>,
 }
@@ -84,7 +84,7 @@ impl std::fmt::Debug for LlmResponse {
         f.debug_struct("LlmResponse")
             .field("message", &self.message)
             .field("finish_reason", &self.finish_reason)
-            .field("stream_output_duration_ns", &self.stream_output_duration_ns)
+            .field("request_output_duration_ns", &self.request_output_duration_ns)
             .field("usage", &self.usage)
             .field("extra", &DebugSafeExtra(&self.extra))
             .finish()

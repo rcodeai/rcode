@@ -831,210 +831,57 @@ async fn streams_initial_thinking_text_and_thinking_deltas_in_order() {
 }
 
 #[tokio::test]
-async fn stream_output_timing_tracks_only_anthropic_generation_content() {
-    let (generation_gate_tx, generation_gate_rx) = tokio::sync::oneshot::channel();
-    let frames = vec![
-        Reply::sse_staged(
-            vec![
-                frame(
-                    "message_start",
-                    json!({
-                        "type": "message_start",
-                        "message": {
-                            "id": "msg-text-thinking",
-                            "model": "claude-test",
-                            "role": "assistant",
-                            "usage": {"input_tokens": 1, "output_tokens": 0},
-                        },
-                    }),
-                ),
-                block_start(0, json!({"type": "text", "text": "Hello"})),
-            ],
-            vec![(
-                generation_gate_rx,
-                vec![
-                    block_delta(0, json!({"type": "text_delta", "text": " world"})),
-                    block_stop(0),
-                    block_start(
-                        1,
-                        json!({"type": "thinking", "thinking": "plan", "signature": "sig-1"}),
-                    ),
-                    block_delta(1, json!({"type": "thinking_delta", "thinking": " more"})),
-                    block_stop(1),
-                    frame(
-                        "message_delta",
-                        json!({
-                            "type": "message_delta",
-                            "delta": {"stop_reason": "end_turn"},
-                            "usage": {"output_tokens": 4},
-                        }),
-                    ),
-                    frame("message_stop", json!({"type": "message_stop"})),
-                ],
-            )],
+async fn stream_records_request_span_for_buffered_metadata_and_terminal() {
+    let response_body = [
+        frame(
+            "message_start",
+            json!({
+                "type": "message_start",
+                "message": {
+                    "id": "msg-buffered",
+                    "model": "claude-test",
+                    "role": "assistant",
+                    "usage": {"input_tokens": 1, "output_tokens": 0},
+                },
+            }),
         ),
-        Reply::sse(vec![
-            frame(
-                "message_start",
-                json!({
-                    "type": "message_start",
-                    "message": {
-                        "id": "msg-tool-only",
-                        "model": "claude-test",
-                        "role": "assistant",
-                        "usage": {"input_tokens": 1, "output_tokens": 0},
-                    },
-                }),
-            ),
-            block_start(
-                0,
-                json!({"type": "tool_use", "id": "toolu-delta", "name": "shell", "input": {}}),
-            ),
-            block_delta(
-                0,
-                json!({"type": "input_json_delta", "partial_json": "{\"cmd\":\"from-delta\"}"}),
-            ),
-            block_stop(0),
-            block_start(
-                1,
-                json!({
-                    "type": "tool_use",
-                    "id": "toolu-initial",
-                    "name": "shell",
-                    "input": {"cmd": "from-initial"},
-                }),
-            ),
-            block_stop(1),
-            frame(
-                "message_delta",
-                json!({
-                    "type": "message_delta",
-                    "delta": {"stop_reason": "tool_use"},
-                    "usage": {"output_tokens": 5},
-                }),
-            ),
-            frame("message_stop", json!({"type": "message_stop"})),
-        ]),
-        Reply::sse(vec![
-            frame(
-                "message_start",
-                json!({
-                    "type": "message_start",
-                    "message": {
-                        "id": "msg-empty",
-                        "model": "claude-test",
-                        "role": "assistant",
-                        "usage": {"input_tokens": 1, "output_tokens": 0},
-                    },
-                }),
-            ),
-            block_start(0, json!({"type": "text", "text": ""})),
-            block_delta(0, json!({"type": "text_delta", "text": ""})),
-            block_delta(
-                0,
-                json!({
-                    "type": "citations_delta",
-                    "citation": {
-                        "type": "char_location",
-                        "start_char_index": 0,
-                        "end_char_index": 0,
-                        "cited_text": "",
-                    },
-                }),
-            ),
-            block_stop(0),
-            block_start(
-                1,
-                json!({"type": "thinking", "thinking": "", "signature": ""}),
-            ),
-            block_delta(1, json!({"type": "thinking_delta", "thinking": ""})),
-            block_delta(1, json!({"type": "signature_delta", "signature": "sig-only"})),
-            block_stop(1),
-            block_start(
-                2,
-                json!({"type": "tool_use", "id": "toolu-empty", "name": "shell", "input": {}}),
-            ),
-            block_delta(
-                2,
-                json!({"type": "input_json_delta", "partial_json": ""}),
-            ),
-            block_stop(2),
-            frame(
-                "message_delta",
-                json!({
-                    "type": "message_delta",
-                    "delta": {"stop_reason": "tool_use"},
-                    "usage": {"output_tokens": 0},
-                }),
-            ),
-            frame("message_stop", json!({"type": "message_stop"})),
-        ]),
-    ];
-    let server = MockServer::start(frames).await;
+        block_start(0, json!({"type": "text", "text": "Hello"})),
+        block_stop(0),
+        frame(
+            "message_delta",
+            json!({
+                "type": "message_delta",
+                "delta": {"stop_reason": "end_turn"},
+                "usage": {"output_tokens": 4},
+            }),
+        ),
+        frame("message_stop", json!({"type": "message_stop"})),
+    ]
+    .concat();
+    let server = MockServer::start(vec![Reply::sse(vec![response_body])]).await;
     let env = env();
     let provider = provider_with_scope(&server, &env, "anthropic-account-a");
     let scope = Scope::new_root(ConfigDocument::new());
-    let mut responses = Vec::new();
 
     let mut stream = provider
-        .stream(
-            &scope,
-            &request_with_prior_tool_exchange(0, "anthropic-account-a"),
-        )
+        .stream(&scope, &request(0))
         .await
         .expect("start Anthropic stream");
-    assert_eq!(
-        stream
-            .next()
-            .await
-            .expect("first stream event")
-            .expect("stream event"),
-        LlmStreamEvent::TextDelta("Hello".to_string())
-    );
-    generation_gate_tx
-        .send(())
-        .expect("release staged generation output");
+    let mut events = Vec::new();
     while let Some(event) = stream.next().await {
-        if let LlmStreamEvent::Completed(response) = event.expect("stream event") {
-            responses.push(response);
-        }
+        events.push(event.expect("stream event"));
     }
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0], LlmStreamEvent::TextDelta("Hello".to_string()));
+    let LlmStreamEvent::Completed(response) = &events[1] else {
+        panic!("expected terminal Completed event, got {:?}", events[1]);
+    };
 
-    for _ in 0..2 {
-        let mut stream = provider
-            .stream(
-                &scope,
-                &request_with_prior_tool_exchange(0, "anthropic-account-a"),
-            )
-            .await
-            .expect("start Anthropic stream");
-        while let Some(event) = stream.next().await {
-            if let LlmStreamEvent::Completed(response) = event.expect("stream event") {
-                responses.push(response);
-            }
-        }
-    }
-
-    assert_eq!(responses.len(), 3);
-    assert_eq!(responses[0].message.content, "Hello world");
-    assert_eq!(responses[0].extra["thinking"], json!("plan more"));
-    assert!(responses[0].stream_output_duration_ns.is_some());
-    assert!(responses[1].message.content.is_empty());
-    assert_eq!(responses[1].message.tool_calls.len(), 2);
-    assert_eq!(
-        responses[1].message.tool_calls[0].arguments["cmd"],
-        json!("from-delta")
-    );
-    assert_eq!(
-        responses[1].message.tool_calls[1].arguments["cmd"],
-        json!("from-initial")
-    );
-    assert!(responses[2].message.content.is_empty());
-    assert_eq!(responses[2].message.tool_calls.len(), 1);
-    assert!(responses[2].message.tool_calls[0].arguments.is_empty());
-    assert!(responses[2].extra.get("thinking").is_none());
-    assert!(responses[2].stream_output_duration_ns.is_none());
-    assert_eq!(server.request_count(), 3);
+    assert_eq!(response.message.content, "Hello");
+    assert_eq!(response.finish_reason, FinishReason::Stop);
+    assert_eq!(response.usage.output_tokens, 4);
+    assert!(response.request_output_duration_ns.is_some());
+    assert_eq!(server.request_count(), 1);
 }
 
 

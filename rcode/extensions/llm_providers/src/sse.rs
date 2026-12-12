@@ -171,56 +171,53 @@ pub(crate) struct Assembled {
     pub deltas: Vec<AssembledDelta>,
     /// Terminal assembled response, emitted as `LlmStreamEvent::Completed`.
     pub completed: Option<LlmResponse>,
-    /// Whether this accepted frame contains actual generated-output fragments.
-    pub generation_output: bool,
+    /// Whether this accepted frame contains a validated terminal whose response is deferred.
+    pub terminal_received: bool,
 }
 
 impl Assembled {
     pub(crate) fn completed(response: LlmResponse) -> Self {
-        Self { deltas: Vec::new(), completed: Some(response), generation_output: false }
-    }
-}
-
-#[derive(Default)]
-struct OutputReceiveSpan {
-    first_generation_output_at: Option<Instant>,
-    last_generation_output_at: Option<Instant>,
-}
-
-impl OutputReceiveSpan {
-    fn observe(&mut self, generation_output: bool, read_at: Instant) {
-        if !generation_output {
-            return;
+        Self {
+            deltas: Vec::new(),
+            completed: Some(response),
+            terminal_received: false,
         }
-        self.first_generation_output_at.get_or_insert(read_at);
-        self.last_generation_output_at = Some(read_at);
-    }
-
-    fn duration_ns(&self) -> Option<NonZeroU64> {
-        let first = self.first_generation_output_at?;
-        let last = self.last_generation_output_at?;
-        let nanos = u64::try_from(last.checked_duration_since(first)?.as_nanos()).ok()?;
-        NonZeroU64::new(nanos)
-    }
-
-    fn stamp_response(&self, response: &mut LlmResponse) {
-        response.stream_output_duration_ns = self.duration_ns();
     }
 }
 
 fn accept_assembly(
-    output_span: &mut OutputReceiveSpan,
+    terminal_received_at: &mut Option<Instant>,
     assembly: CoreResult<Assembled>,
     read_at: Option<Instant>,
 ) -> CoreResult<Assembled> {
-    let mut assembly = assembly?;
-    if let Some(read_at) = read_at {
-        output_span.observe(assembly.generation_output, read_at);
-    }
-    if let Some(response) = assembly.completed.as_mut() {
-        output_span.stamp_response(response);
+    let assembly = assembly?;
+    if assembly.terminal_received || assembly.completed.is_some() {
+        if let Some(read_at) = read_at {
+            terminal_received_at.get_or_insert(read_at);
+        }
     }
     Ok(assembly)
+}
+
+fn checked_duration_ns(duration: Duration) -> Option<NonZeroU64> {
+    NonZeroU64::new(u64::try_from(duration.as_nanos()).ok()?)
+}
+
+fn request_output_duration_ns(
+    dispatched_at: Instant,
+    terminal_received_at: Option<Instant>,
+) -> Option<NonZeroU64> {
+    let terminal_received_at = terminal_received_at?;
+    checked_duration_ns(terminal_received_at.checked_duration_since(dispatched_at)?)
+}
+
+fn stamp_request_output_duration(
+    response: &mut LlmResponse,
+    dispatched_at: Instant,
+    terminal_received_at: Option<Instant>,
+) {
+    response.request_output_duration_ns =
+        request_output_duration_ns(dispatched_at, terminal_received_at);
 }
 
 pub(crate) trait SseAssembler: Send {
@@ -247,6 +244,7 @@ pub(crate) fn stream_response<A>(
     response: reqwest::Response,
     idle_timeout_ms: Option<u64>,
     assembler: A,
+    dispatched_at: Instant,
 ) -> LlmEventStream
 where
     A: SseAssembler + 'static,
@@ -262,7 +260,8 @@ where
         pending_error: None,
         finished: false,
         idle_timeout_ms,
-        output_span: OutputReceiveSpan::default(),
+        dispatched_at,
+        terminal_received_at: None,
     };
     Box::pin(futures_util::stream::unfold(driver, |mut driver| async move {
         let event = driver.next_event().await;
@@ -281,7 +280,8 @@ struct StreamDriver<A: SseAssembler> {
     pending_error: Option<CoreError>,
     finished: bool,
     idle_timeout_ms: Option<u64>,
-    output_span: OutputReceiveSpan,
+    dispatched_at: Instant,
+    terminal_received_at: Option<Instant>,
 }
 
 impl<A: SseAssembler> StreamDriver<A> {
@@ -366,10 +366,19 @@ impl<A: SseAssembler> StreamDriver<A> {
                     if self.assembler.requires_eof() {
                         let assembly =
                             self.decoder.finish().and_then(|()| self.assembler.on_eof());
-                        match accept_assembly(&mut self.output_span, assembly, None) {
+                        match accept_assembly(
+                            &mut self.terminal_received_at,
+                            assembly,
+                            None,
+                        ) {
                             Ok(assembled) => {
                                 self.pending.extend(assembled.deltas);
-                                if let Some(response) = assembled.completed {
+                                if let Some(mut response) = assembled.completed {
+                                    stamp_request_output_duration(
+                                        &mut response,
+                                        self.dispatched_at,
+                                        self.terminal_received_at,
+                                    );
                                     self.terminal = Some(response);
                                 } else {
                                     self.pending_error = Some(external(format!(
@@ -404,13 +413,18 @@ impl<A: SseAssembler> StreamDriver<A> {
                     for event in events {
                         let assembly = self.assembler.handle(event);
                         match accept_assembly(
-                            &mut self.output_span,
+                            &mut self.terminal_received_at,
                             assembly,
                             Some(read_at),
                         ) {
                             Ok(assembled) => {
                                 self.pending.extend(assembled.deltas);
-                                if let Some(response) = assembled.completed {
+                                if let Some(mut response) = assembled.completed {
+                                    stamp_request_output_duration(
+                                        &mut response,
+                                        self.dispatched_at,
+                                        self.terminal_received_at,
+                                    );
                                     self.terminal = Some(response);
                                     self.response = None;
                                     break;
@@ -436,7 +450,10 @@ impl<A: SseAssembler> StreamDriver<A> {
 }
 #[cfg(test)]
 mod tests {
-    use super::{accept_assembly, Assembled, OutputReceiveSpan, SseDecoder};
+    use super::{
+        accept_assembly, checked_duration_ns, request_output_duration_ns,
+        stamp_request_output_duration, Assembled, AssembledDelta, SseDecoder,
+    };
 
     #[test]
     fn finish_requires_complete_sse_frame_boundaries() {
@@ -489,97 +506,152 @@ mod tests {
         assert!(error.is_some());
     }
     #[test]
-    fn output_span_uses_generation_frame_read_times_and_validated_terminal() {
+    fn request_output_duration_uses_dispatch_and_terminal_read() {
+        use rcode_protocol::{
+            DialogMessage, FinishReason, LlmResponse, TokenMeasurements, TokenUsage,
+        };
+        use std::num::NonZeroU64;
+        use std::time::{Duration, Instant};
+
+        fn at(base: Instant, nanos: u64) -> Instant {
+            base.checked_add(Duration::from_nanos(nanos))
+                .expect("controlled instant")
+        }
+
+        fn response() -> LlmResponse {
+            LlmResponse {
+                message: DialogMessage::assistant("output", Vec::new(), 0),
+                finish_reason: FinishReason::Stop,
+                usage: TokenUsage {
+                    output_tokens: 6,
+                    measured: TokenMeasurements {
+                        output_tokens: Some(6),
+                        ..TokenMeasurements::default()
+                    },
+                    ..TokenUsage::default()
+                },
+                extra: serde_json::Map::new(),
+                request_output_duration_ns: None,
+            }
+        }
+
+        fn completed_after_reads(dispatched_at: Instant, read_times: &[Instant]) -> LlmResponse {
+            let mut terminal_received_at = None;
+            for (index, read_at) in read_times.iter().copied().enumerate() {
+                let completed = index + 1 == read_times.len();
+                let assembly = Assembled {
+                    deltas: vec![AssembledDelta::Text("output".to_string())],
+                    completed: completed.then(response),
+                    ..Assembled::default()
+                };
+                let assembled = accept_assembly(
+                    &mut terminal_received_at,
+                    Ok(assembly),
+                    Some(read_at),
+                )
+                .expect("accept buffered read");
+                if let Some(mut response) = assembled.completed {
+                    stamp_request_output_duration(
+                        &mut response,
+                        dispatched_at,
+                        terminal_received_at,
+                    );
+                    return response;
+                }
+            }
+            panic!("test reads include a terminal frame");
+        }
+
+        let dispatched_at = Instant::now();
+        let terminal_at = at(dispatched_at, 2_000_000_000);
+        let single_read = completed_after_reads(dispatched_at, &[terminal_at]);
+        let rapid_reads = completed_after_reads(
+            dispatched_at,
+            &[at(dispatched_at, 1_997_000_000), terminal_at],
+        );
+        let expected = NonZeroU64::new(2_000_000_000);
+        assert_eq!(single_read.request_output_duration_ns, expected);
+        assert_eq!(
+            rapid_reads.request_output_duration_ns,
+            single_read.request_output_duration_ns
+        );
+        assert_eq!(rapid_reads.usage, single_read.usage);
+    }
+
+    #[test]
+    fn deferred_completion_uses_terminal_receipt_before_validated_eof() {
         use rcode_protocol::{DialogMessage, FinishReason, LlmResponse, TokenUsage};
         use std::num::NonZeroU64;
         use std::time::{Duration, Instant};
 
         fn at(base: Instant, nanos: u64) -> Instant {
-            base.checked_add(Duration::from_nanos(nanos)).expect("controlled instant")
+            base.checked_add(Duration::from_nanos(nanos))
+                .expect("controlled instant")
         }
 
-        fn generation_assembly() -> Assembled {
-            Assembled { generation_output: true, ..Assembled::default() }
-        }
+        let dispatched_at = Instant::now();
+        let terminal_at = at(dispatched_at, 2_000_000_000);
+        let mut terminal_received_at = None;
+        accept_assembly(
+            &mut terminal_received_at,
+            Ok(Assembled {
+                terminal_received: true,
+                ..Assembled::default()
+            }),
+            Some(terminal_at),
+        )
+        .expect("accept validated terminal");
+        accept_assembly(
+            &mut terminal_received_at,
+            Ok(Assembled::default()),
+            Some(at(dispatched_at, 5_000_000_000)),
+        )
+        .expect("accept delayed terminal tail");
 
-        fn response() -> LlmResponse {
-            LlmResponse {
+        let mut response = accept_assembly(
+            &mut terminal_received_at,
+            Ok(Assembled::completed(LlmResponse {
                 message: DialogMessage::assistant("", Vec::new(), 0),
                 finish_reason: FinishReason::Stop,
                 usage: TokenUsage::default(),
                 extra: serde_json::Map::new(),
-                stream_output_duration_ns: None,
-            }
-        }
-
-        let base = Instant::now();
-        let mut decoder = SseDecoder::new();
-        let mut span = OutputReceiveSpan::default();
-
-        let (events, error) = decoder.push_preserving_complete_frames(
-            b"data: generated one\n\ndata: generated two\n\ndata: metadata\n\ndata: split",
+                request_output_duration_ns: None,
+            })),
+            None,
+        )
+        .expect("validate EOF")
+        .completed
+        .expect("strict terminal response");
+        stamp_request_output_duration(&mut response, dispatched_at, terminal_received_at);
+        assert_eq!(
+            response.request_output_duration_ns,
+            NonZeroU64::new(2_000_000_000)
         );
-        assert!(error.is_none());
-        assert_eq!(events.len(), 3);
-        for event in events {
-            let assembly = if event.data.starts_with("generated") {
-                generation_assembly()
-            } else {
-                Assembled::default()
-            };
-            accept_assembly(&mut span, Ok(assembly), Some(base)).expect("accept batched frame");
-        }
-        assert_eq!(span.duration_ns(), None);
+    }
 
-        let split_read = at(base, 17);
-        let (events, error) = decoder.push_preserving_complete_frames(b"\n\n");
-        assert!(error.is_none());
-        assert_eq!(events.len(), 1);
-        accept_assembly(&mut span, Ok(generation_assembly()), Some(split_read))
-            .expect("accept split frame on dispatching read");
+    #[test]
+    fn request_output_duration_requires_an_accepted_positive_representable_interval() {
+        use std::time::{Duration, Instant};
 
-        let before_parse_error = at(base, 29);
-        let (events, error) = decoder.push_preserving_complete_frames(b"data: generated before error\n\n\xff\n");
-        assert!(error.is_some());
-        assert_eq!(events.len(), 1);
-        accept_assembly(&mut span, Ok(generation_assembly()), Some(before_parse_error))
-            .expect("accept complete frame before parse error");
+        let dispatched_at = Instant::now();
+        assert_eq!(request_output_duration_ns(dispatched_at, None), None);
+        assert_eq!(
+            request_output_duration_ns(dispatched_at, Some(dispatched_at)),
+            None
+        );
+        assert_eq!(
+            checked_duration_ns(Duration::from_nanos(u64::MAX) + Duration::from_nanos(1)),
+            None
+        );
 
-        let no_generation_read = at(base, 90);
-        accept_assembly(&mut span, Ok(Assembled::default()), Some(no_generation_read))
-            .expect("accept non-generation frame");
-        assert_eq!(span.duration_ns(), NonZeroU64::new(29));
-
+        let mut terminal_received_at = None;
         assert!(accept_assembly(
-            &mut span,
+            &mut terminal_received_at,
             Err(super::external("invalid terminal")),
-            Some(no_generation_read),
+            Some(dispatched_at + Duration::from_secs(1)),
         )
         .is_err());
-        assert_eq!(span.duration_ns(), NonZeroU64::new(29));
-
-        let mut valid_tail = SseDecoder::new();
-        valid_tail.push(b"data: terminal tail\n\n").expect("decode terminal tail");
-        valid_tail.finish().expect("validate complete EOF tail");
-        let completed = accept_assembly(
-            &mut span,
-            Ok(Assembled::completed(response())),
-            None,
-        )
-        .expect("accept validated terminal")
-        .completed
-        .expect("terminal response");
-        assert_eq!(completed.stream_output_duration_ns, NonZeroU64::new(29));
-
-        let no_generation = accept_assembly(
-            &mut OutputReceiveSpan::default(),
-            Ok(Assembled::completed(response())),
-            None,
-        )
-        .expect("accept terminal without generation output")
-        .completed
-        .expect("terminal response");
-        assert_eq!(no_generation.stream_output_duration_ns, None);
+        assert_eq!(terminal_received_at, None);
     }
 }
 

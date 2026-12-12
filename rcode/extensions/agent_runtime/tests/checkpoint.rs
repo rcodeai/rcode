@@ -2095,6 +2095,12 @@ async fn legacy_v2_checkpoint_restores_history_and_metrics_without_child_registr
                     "reported_responses": 1,
                     "overflowed": false,
                 },
+                "stream_output": {
+                    "output_tokens": 11,
+                    "duration_ns": 100000000,
+                    "reported_responses": 2,
+                    "overflowed": false,
+                },
             },
         }]);
         let fallback_session = old_v2["fallback"]["sessions"][0]
@@ -2149,6 +2155,28 @@ async fn legacy_v2_checkpoint_restores_history_and_metrics_without_child_registr
         assert_eq!(summary.totals.cache_read_input_tokens.known_sum, 5);
         assert_eq!(summary.totals.cache_write_input_tokens.known_sum, 2);
 
+        let legacy_stream_output = summary
+            .totals
+            .stream_output
+            .as_ref()
+            .expect("legacy stream output remains raw");
+        assert_eq!(legacy_stream_output.output_tokens, 11);
+        assert_eq!(legacy_stream_output.duration_ns, 100_000_000);
+        assert_eq!(legacy_stream_output.reported_responses, 2);
+        assert!(!legacy_stream_output.overflowed);
+        assert!(summary.totals.request_output.is_none());
+        let legacy_view = rcode_protocol::TurnMetricsView {
+            record: summary.last_root_turn.clone().expect("legacy root turn"),
+            total_tokens: None,
+        };
+        assert_eq!(
+            rcode_protocol::project_turn_status_value(
+                &legacy_view,
+                "turn_estimated_output_tokens_per_second",
+            ),
+            None,
+            "legacy stream output must not become projected TPS"
+        );
         extension
             .quiesce(&root, QuiescePhase::StopIngress)
             .await
@@ -2170,6 +2198,12 @@ async fn legacy_v2_checkpoint_restores_history_and_metrics_without_child_registr
         let round_trip_session = &round_trip["fallback"]["sessions"][0];
         assert_eq!(round_trip_session["agents"], expected_agents);
         assert_eq!(round_trip_session["turn_metrics"], expected_turn_metrics);
+        assert!(
+            round_trip_session["turn_metrics"][0]["totals"]
+                .get("request_output")
+                .is_none(),
+            "legacy checkpoint must not acquire request-output data"
+        );
         assert_eq!(
             round_trip_session["child_conversations"],
             serde_json::json!([]),

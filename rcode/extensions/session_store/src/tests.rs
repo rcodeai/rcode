@@ -23,12 +23,12 @@ use rcode_core::{
     TOPIC_CONFIG_RELOADED, TOPIC_CONFIG_RESTART_REQUIRED,
 };
 use rcode_protocol::{
-    AgentId, ChildConversation, ContextMode, DialogMessage, NativeContinuationDialect,
-    ProviderContinuation, Role, SessionController, SessionId, SessionMeta, SessionStore,
-    ThinkingDisplay, TokenMeasurements, ToolCallRequest, ToolCallResult, TurnCompletionStatus,
-    TurnId, TurnMetricsRecord, TurnMetricsSummary, TurnMetricsTotals,
-    PROVIDER_CONTINUATION_KEY, THINKING_DISPLAY_KEY, TOOL_RESULT_IS_ERROR_KEY,
-    TOOL_RESULT_OUTCOME_KEY, TOOL_RESULT_OUTCOME_UNKNOWN,
+    project_turn_status_value, AgentId, ChildConversation, ContextMode, DialogMessage,
+    NativeContinuationDialect, ProviderContinuation, Role, SessionController, SessionId,
+    SessionMeta, SessionStore, ThinkingDisplay, TokenMeasurements, ToolCallRequest, ToolCallResult,
+    TurnCompletionStatus, TurnId, TurnMetricsRecord, TurnMetricsSummary, TurnMetricsTotals,
+    TurnStreamOutputMetrics, PROVIDER_CONTINUATION_KEY, THINKING_DISPLAY_KEY,
+    TOOL_RESULT_IS_ERROR_KEY, TOOL_RESULT_OUTCOME_KEY, TOOL_RESULT_OUTCOME_UNKNOWN,
 };
 use rcode_protocol::prompt_cache::{
     PromptCacheBinding, PromptCacheStrategy, SessionPromptCache, MAX_PROMPT_CACHE_BYTES,
@@ -5076,16 +5076,22 @@ async fn exercise_turn_metrics_page_contract(
         turn_metrics_record("child-before-root", Some("root-record"), &child_before_root_agent);
     let mut root = turn_metrics_record("root-record", None, &root_agent);
     root.totals = TurnMetricsTotals::default();
-    root.totals.observe_provider_with_stream_output(
+    root.totals.observe_provider_with_request_output(
         TokenMeasurements {
             input_tokens: Some(10),
             output_tokens: Some(4),
             cache_read_input_tokens: Some(2),
             cache_write_input_tokens: Some(3),
         },
-        Some(NonZeroU64::new(1_000).expect("positive stream output duration")),
+        Some(NonZeroU64::new(1_000_000_000).expect("positive request output duration")),
     );
     root.totals.tool_successes = 1;
+    child_before_root.totals.stream_output = Some(TurnStreamOutputMetrics {
+        output_tokens: 4,
+        duration_ns: 1_000,
+        reported_responses: 1,
+        overflowed: false,
+    });
     child_before_root.turn_id = TurnId::new("repeated-turn");
     root.turn_id = TurnId::new("repeated-turn");
     assert!(lease
@@ -5108,6 +5114,17 @@ async fn exercise_turn_metrics_page_contract(
     let mut child_after_root =
         turn_metrics_record("child-after-root", Some("root-record"), &child_before_root_agent);
     child_after_root.turn_id = TurnId::new("repeated-turn");
+    child_after_root.totals = TurnMetricsTotals::default();
+    child_after_root.totals.observe_provider_with_request_output(
+        TokenMeasurements {
+            input_tokens: Some(10),
+            output_tokens: Some(4),
+            cache_read_input_tokens: Some(2),
+            cache_write_input_tokens: Some(3),
+        },
+        Some(NonZeroU64::new(2_000_000_000).expect("positive request output duration")),
+    );
+    child_after_root.totals.tool_successes = 1;
     assert!(lease
         .record_turn_metrics(&child_after_root)
         .await
@@ -5187,6 +5204,19 @@ async fn jsonl_turn_metrics_page_reopens_and_validates_full_journal() {
     let journal_path = session_dir.join("turns.jsonl");
     let meta_path = session_dir.join("meta.json");
     let valid_journal = std::fs::read(&journal_path).expect("read valid page journal");
+    let persisted_legacy: Value = serde_json::from_slice(
+        valid_journal.split(|byte| *byte == b'\n').next().expect("legacy journal row"),
+    )
+    .expect("decode persisted legacy journal row");
+    assert_eq!(
+        persisted_legacy["totals"]["stream_output"]["duration_ns"],
+        json!(1_000),
+        "the legacy receive span remains in the JSONL journal"
+    );
+    assert!(
+        persisted_legacy["totals"].get("request_output").is_none(),
+        "legacy receive spans are not backfilled into request-output metrics"
+    );
     drop(harness);
 
     let reopened = setup(config).await;
@@ -5204,7 +5234,25 @@ async fn jsonl_turn_metrics_page_reopens_and_validates_full_journal() {
             .collect::<Vec<_>>(),
         vec!["child-before-root", "root-record", "child-after-root"]
     );
-    let persisted_totals = &reopened_page.records[1].record.totals;
+    let legacy_totals = &reopened_page.records[0].record.totals;
+    let legacy_stream_output =
+        legacy_totals.stream_output.as_ref().expect("persisted legacy stream output");
+    assert_eq!(legacy_stream_output.output_tokens, 4);
+    assert_eq!(legacy_stream_output.duration_ns, 1_000);
+    assert_eq!(legacy_stream_output.reported_responses, 1);
+    assert!(!legacy_stream_output.overflowed);
+    assert_eq!(legacy_totals.request_output, None);
+    assert_eq!(
+        project_turn_status_value(
+            &reopened_page.records[0],
+            "turn_estimated_output_tokens_per_second"
+        ),
+        None,
+        "legacy stream output does not produce an estimated rate"
+    );
+
+    let root_view = &reopened_page.records[1];
+    let persisted_totals = &root_view.record.totals;
     assert_eq!(persisted_totals.input_tokens.known_sum, 10);
     assert_eq!(persisted_totals.input_tokens.reported_responses, 1);
     assert_eq!(persisted_totals.cache_read_input_tokens.known_sum, 2);
@@ -5212,23 +5260,42 @@ async fn jsonl_turn_metrics_page_reopens_and_validates_full_journal() {
     assert_eq!(persisted_totals.cache_write_input_tokens.known_sum, 3);
     assert_eq!(persisted_totals.uncached_input_tokens.known_sum, 8);
     assert_eq!(persisted_totals.uncached_input_tokens.reported_responses, 1);
-    let persisted_stream_output =
-        persisted_totals.stream_output.as_ref().expect("persisted paired stream output");
-    assert_eq!(persisted_stream_output.output_tokens, 4);
-    assert_eq!(persisted_stream_output.duration_ns, 1_000);
-    assert_eq!(persisted_stream_output.reported_responses, 1);
-    assert!(!persisted_stream_output.overflowed);
+    let root_request_output =
+        persisted_totals.request_output.as_ref().expect("persisted request-output pair");
+    assert_eq!(root_request_output.output_tokens, 4);
+    assert_eq!(root_request_output.duration_ns, 1_000_000_000);
+    assert_eq!(root_request_output.reported_responses, 1);
+    assert!(!root_request_output.overflowed);
+    assert_eq!(
+        project_turn_status_value(root_view, "turn_estimated_output_tokens_per_second"),
+        Some("4.0".to_string())
+    );
+
     let reopened_summary = lease
         .summarize_turn_metrics()
         .await
         .expect("summarize reopened metrics")
         .expect("official store supports turn metrics");
     let summary_stream_output =
-        reopened_summary.totals.stream_output.as_ref().expect("summarized stream output");
+        reopened_summary.totals.stream_output.as_ref().expect("summarized legacy stream output");
     assert_eq!(summary_stream_output.output_tokens, 4);
     assert_eq!(summary_stream_output.duration_ns, 1_000);
     assert_eq!(summary_stream_output.reported_responses, 1);
     assert!(!summary_stream_output.overflowed);
+    let summary_request_output =
+        reopened_summary.totals.request_output.as_ref().expect("summarized request output");
+    assert_eq!(summary_request_output.output_tokens, 8);
+    assert_eq!(summary_request_output.duration_ns, 3_000_000_000);
+    assert_eq!(summary_request_output.reported_responses, 2);
+    assert!(!summary_request_output.overflowed);
+    assert_eq!(reopened_summary.totals.completed_responses, 3);
+    assert_eq!(
+        project_turn_status_value(
+            &reopened_page.records[2],
+            "turn_estimated_output_tokens_per_second"
+        ),
+        Some("2.0".to_string())
+    );
     lease.release().await.expect("release reopened page lease");
 
     let mut corrupt = valid_journal.clone();

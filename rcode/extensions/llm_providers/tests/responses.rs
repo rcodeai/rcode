@@ -595,6 +595,7 @@ async fn openai_sse_assembles_indexed_items_and_completed_terminal() {
         panic!("expected OpenAI Responses terminal, got {:?}", events[2]);
     };
     assert_eq!(response.message.content, "Hello.");
+    assert!(response.request_output_duration_ns.is_some());
     assert_eq!(response.finish_reason, FinishReason::ToolCalls);
     assert_eq!(response.message.tool_calls[0].id, "call_stream");
     assert_eq!(response.message.tool_calls[0].name, "read_file");
@@ -687,7 +688,7 @@ async fn openai_complete_uses_completed_terminal_reasoning_summary_as_thinking()
         response.extra["thinking"],
         json!("Top-level complete summary.")
     );
-    assert!(response.stream_output_duration_ns.is_none());
+    assert!(response.request_output_duration_ns.is_none());
 }
 
 #[tokio::test]

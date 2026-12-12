@@ -173,7 +173,7 @@ impl OpenAiCompatProvider {
             self.native_continuation.as_ref(),
         )?;
         let idle_timeout_ms = self.wire.effective_timeout_ms(req);
-        let response = self
+        let (response, dispatched_at) = self
             .wire
             .send_stream_with_redirect_mode(
                 scope,
@@ -194,6 +194,7 @@ impl OpenAiCompatProvider {
                 self.chat_protocol,
                 prepared.native_continuation,
             ),
+            dispatched_at,
         );
         Ok((stream, response_matches_endpoint))
     }
@@ -902,7 +903,7 @@ fn parse_completion(
         message,
         finish_reason,
         usage,
-        stream_output_duration_ns: None,
+        request_output_duration_ns: None,
         extra,
     })
 }
@@ -1216,7 +1217,7 @@ impl OpenAiAssembler {
             message,
             finish_reason,
             usage: self.usage,
-            stream_output_duration_ns: None,
+            request_output_duration_ns: None,
             extra,
         })
     }
@@ -1269,7 +1270,6 @@ impl SseAssembler for OpenAiAssembler {
         }
 
         let mut deltas = Vec::new();
-        let mut generation_output = false;
         if let Some(choice) = chunk.choices.into_iter().next() {
             let delta = choice.delta;
             if self.native_continuation.is_some() {
@@ -1300,7 +1300,6 @@ impl SseAssembler for OpenAiAssembler {
                             }
                         }
                         if !fragment.is_empty() {
-                            generation_output = true;
                             self.thinking.push_str(&fragment);
                             deltas.push(AssembledDelta::Thinking(fragment));
                         }
@@ -1347,7 +1346,6 @@ impl SseAssembler for OpenAiAssembler {
                             }
                         }
                         if !content.is_empty() {
-                            generation_output = true;
                             self.text.push_str(&content);
                             deltas.push(AssembledDelta::Text(content));
                         }
@@ -1400,9 +1398,6 @@ impl SseAssembler for OpenAiAssembler {
                             accumulator.arguments_present = true;
                             match arguments {
                                 Value::String(fragment) => {
-                                    if !fragment.is_empty() {
-                                        generation_output = true;
-                                    }
                                     accumulator.arguments.push_str(&fragment);
                                 }
                                 Value::Null => {
@@ -1429,70 +1424,17 @@ impl SseAssembler for OpenAiAssembler {
         }
         Ok(Assembled {
             deltas,
-            completed: None,
-            generation_output,
+            ..Assembled::default()
         })
     }
 }
 #[cfg(test)]
 mod tests {
-    use super::{Assembled, ChatProtocol, OpenAiAssembler, SseAssembler, SseEvent};
-    use serde_json::{json, Value};
-
-    fn assembled(data: &str) -> Assembled {
-        let mut assembler =
-            OpenAiAssembler::new("openai_compat".to_string(), ChatProtocol::Generic, None);
-        assembler
-            .handle(SseEvent {
-                event: None,
-                data: data.to_string(),
-            })
-            .expect("valid Chat frame")
-    }
-
-    fn generation_output(value: Value) -> bool {
-        assembled(&value.to_string()).generation_output
-    }
+    use super::{ChatProtocol, OpenAiAssembler, SseAssembler, SseEvent};
+    use serde_json::json;
 
     #[test]
-    fn generation_output_tracks_only_actual_generated_fragments() {
-        assert!(generation_output(
-            json!({"choices": [{"delta": {"content": "answer"}}]})
-        ));
-        assert!(generation_output(
-            json!({"choices": [{"delta": {"reasoning_content": "trace"}}]})
-        ));
-        assert!(generation_output(json!({
-            "choices": [{"delta": {"tool_calls": [{
-                "index": 0,
-                "function": {"arguments": r#"{"path":"a.txt"}"#}
-            }]}}]
-        })));
-
-        assert!(!generation_output(json!({
-            "id": "chatcmpl-metadata",
-            "model": "model",
-            "choices": [{
-                "delta": {
-                    "role": "assistant",
-                    "content": "",
-                    "reasoning_content": "",
-                    "unsupported": "ignored",
-                    "tool_calls": [{
-                        "index": 0,
-                        "id": "call-metadata",
-                        "type": "function",
-                        "function": {"name": "", "arguments": ""}
-                    }]
-                },
-                "finish_reason": "stop"
-            }],
-            "usage": {"prompt_tokens": 1, "completion_tokens": 1}
-        })));
-        assert!(!assembled("[DONE]").generation_output);
-    }
-    #[test]
-    fn non_string_tool_argument_snapshots_never_count_as_generation_output() {
+    fn tool_argument_snapshots_and_fragments_assemble() {
         let mut assembler =
             OpenAiAssembler::new("openai_compat".to_string(), ChatProtocol::Generic, None);
         let initial_empty_snapshot = json!({
@@ -1504,13 +1446,12 @@ mod tests {
             }]
         })
         .to_string();
-        let initial_empty = assembler
+        assembler
             .handle(SseEvent {
                 event: None,
                 data: initial_empty_snapshot,
             })
             .expect("valid empty initial tool arguments");
-        assert!(!initial_empty.generation_output);
         assert_eq!(
             assembler.calls.get(&0).expect("tool call accumulator").arguments,
             "{}"
@@ -1525,19 +1466,18 @@ mod tests {
             }]
         })
         .to_string();
-        let replacement = assembler
+        assembler
             .handle(SseEvent {
                 event: None,
                 data: replacement_snapshot,
             })
             .expect("valid replacement tool arguments");
-        assert!(!replacement.generation_output);
         assert_eq!(
             assembler.calls.get(&0).expect("tool call accumulator").arguments,
             r#"{"x":1}"#
         );
 
-        let first_string_fragment = assembler
+        assembler
             .handle(SseEvent {
                 event: None,
                 data: json!({
@@ -1551,8 +1491,7 @@ mod tests {
                 .to_string(),
             })
             .expect("valid initial string argument fragment");
-        assert!(first_string_fragment.generation_output);
-        let string_append = assembler
+        assembler
             .handle(SseEvent {
                 event: None,
                 data: json!({
@@ -1566,7 +1505,6 @@ mod tests {
                 .to_string(),
             })
             .expect("valid appended string argument fragment");
-        assert!(string_append.generation_output);
         assert_eq!(
             assembler.calls.get(&1).expect("string tool call accumulator").arguments,
             r#"{"y":2}"#

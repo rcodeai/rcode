@@ -83,6 +83,46 @@ pub struct TurnStreamOutputMetrics {
 }
 
 impl TurnStreamOutputMetrics {
+
+    fn merge(&mut self, other: &Self) {
+        match self.output_tokens.checked_add(other.output_tokens) {
+            Some(sum) => self.output_tokens = sum,
+            None => {
+                self.output_tokens = u64::MAX;
+                self.overflowed = true;
+            }
+        }
+        match self.duration_ns.checked_add(other.duration_ns) {
+            Some(sum) => self.duration_ns = sum,
+            None => {
+                self.duration_ns = u64::MAX;
+                self.overflowed = true;
+            }
+        }
+        match self.reported_responses.checked_add(other.reported_responses) {
+            Some(count) => self.reported_responses = count,
+            None => {
+                self.reported_responses = u64::MAX;
+                self.overflowed = true;
+            }
+        }
+        self.overflowed |= other.overflowed;
+    }
+}
+
+/// Paired output-token and successful streamed-request duration totals for responses with both
+/// measurements.
+///
+/// `reported_responses` counts only pairs with positive output tokens and request duration.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnRequestOutputMetrics {
+    pub output_tokens: u64,
+    pub duration_ns: u64,
+    pub reported_responses: u64,
+    pub overflowed: bool,
+}
+
+impl TurnRequestOutputMetrics {
     fn observe(&mut self, output_tokens: u64, duration_ns: NonZeroU64) {
         match self.output_tokens.checked_add(output_tokens) {
             Some(sum) => self.output_tokens = sum,
@@ -133,6 +173,7 @@ impl TurnStreamOutputMetrics {
     }
 }
 
+
 /// Exclusive metrics accumulated for one turn execution.
 ///
 /// Spec: PROTO-API-06
@@ -149,6 +190,9 @@ pub struct TurnMetricsTotals {
     pub uncached_input_tokens: TurnMetricCount,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stream_output: Option<TurnStreamOutputMetrics>,
+
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_output: Option<TurnRequestOutputMetrics>,
 }
 
 impl TurnMetricsTotals {
@@ -176,21 +220,21 @@ impl TurnMetricsTotals {
         }
     }
 
-    /// Adds one completed provider response and its paired positive streamed output measurement,
-    /// when both output tokens and stream duration are available.
-    pub fn observe_provider_with_stream_output(
+    /// Adds one completed provider response and its paired positive successful-request output
+    /// measurement, when both output tokens and request duration are available.
+    pub fn observe_provider_with_request_output(
         &mut self,
         measurements: TokenMeasurements,
-        stream_output_duration_ns: Option<NonZeroU64>,
+        request_output_duration_ns: Option<NonZeroU64>,
     ) {
         self.observe_provider(measurements);
 
         if let (Some(output_tokens), Some(duration_ns)) = (
             measurements.output_tokens.filter(|tokens| *tokens > 0),
-            stream_output_duration_ns,
+            request_output_duration_ns,
         ) {
-            self.stream_output
-                .get_or_insert_with(TurnStreamOutputMetrics::default)
+            self.request_output
+                .get_or_insert_with(TurnRequestOutputMetrics::default)
                 .observe(output_tokens, duration_ns);
         }
     }
@@ -213,6 +257,12 @@ impl TurnMetricsTotals {
             match &mut self.stream_output {
                 Some(stream_output) => stream_output.merge(&other),
                 None => self.stream_output = Some(other),
+            }
+        }
+        if let Some(other) = other.request_output {
+            match &mut self.request_output {
+                Some(request_output) => request_output.merge(&other),
+                None => self.request_output = Some(other),
             }
         }
     }

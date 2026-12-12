@@ -116,7 +116,7 @@ enum ProviderCacheCandidate {
 struct LlmSuccess {
     response: LlmResponse,
     thinking_streamed: bool,
-    stream_output_duration_ns: Option<NonZeroU64>,
+    request_output_duration_ns: Option<NonZeroU64>,
     cache_candidate: Option<ProviderCacheCandidate>,
 }
 
@@ -135,7 +135,7 @@ struct ProviderAttempt {
     request: LlmRequest,
     provider: Arc<dyn LlmProvider>,
     capability: Option<NativeContinuationCapability>,
-    stream_output_duration_ns: Option<NonZeroU64>,
+    request_output_duration_ns: Option<NonZeroU64>,
     cache_candidate: Option<ProviderCacheCandidate>,
 }
 
@@ -1119,7 +1119,7 @@ impl RuntimeCore {
                                 ),
                                 finish_reason: FinishReason::Stop,
                                 usage: TokenUsage::default(),
-                                stream_output_duration_ns: None,
+                                request_output_duration_ns: None,
                                 extra: serde_json::Map::new(),
                             }
                         }));
@@ -1276,7 +1276,7 @@ impl RuntimeCore {
                             request,
                             provider: provider_impl,
                             capability,
-                            stream_output_duration_ns: success.stream_output_duration_ns,
+                            request_output_duration_ns: success.request_output_duration_ns,
                             cache_candidate: success.cache_candidate,
                         });
                         break;
@@ -1351,9 +1351,9 @@ impl RuntimeCore {
             let provider_usage = response.usage.measured;
             let trusted_finish_reason = response.finish_reason;
             if let Some(attempt) = attempt.as_ref() {
-                execution_metrics.observe_provider_with_stream_output(
+                execution_metrics.observe_provider_with_request_output(
                     provider_usage,
-                    attempt.stream_output_duration_ns,
+                    attempt.request_output_duration_ns,
                 );
             }
 
@@ -1650,7 +1650,7 @@ impl RuntimeCore {
                             .map(|cached| LlmSuccess {
                                 response: cached.response,
                                 thinking_streamed: false,
-                                stream_output_duration_ns: None,
+                                request_output_duration_ns: None,
                                 cache_candidate: cached
                                     .candidate
                                     .map(ProviderCacheCandidate::Immediate),
@@ -1808,11 +1808,11 @@ impl RuntimeCore {
 
         match collected {
             Some(response) => {
-                let stream_output_duration_ns = response.stream_output_duration_ns;
+                let request_output_duration_ns = response.request_output_duration_ns;
                 Ok(LlmSuccess {
                     response,
                     thinking_streamed,
-                    stream_output_duration_ns,
+                    request_output_duration_ns,
                     cache_candidate: candidate,
                 })
             }

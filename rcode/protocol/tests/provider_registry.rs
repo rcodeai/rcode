@@ -40,7 +40,7 @@ impl LlmProvider for StubProvider {
             message: DialogMessage::assistant(self.id, Vec::new(), 1),
             finish_reason: FinishReason::Stop,
             usage: TokenUsage::default(),
-            stream_output_duration_ns: None,
+            request_output_duration_ns: None,
             extra: Map::new(),
         })
     }

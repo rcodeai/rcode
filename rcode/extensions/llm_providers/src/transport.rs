@@ -17,7 +17,7 @@ use std::fmt;
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Authentication header style used by a provider (`LLM-API-03`).
 #[allow(dead_code)]
@@ -436,7 +436,7 @@ impl WireClient {
         body: &Value,
         operation: &'static str,
         redirect_mode: RedirectMode,
-    ) -> CoreResult<Response> {
+    ) -> CoreResult<(Response, Instant)> {
         let timeout_ms = self.effective_timeout_ms(req);
         let max_retries = self.effective_retries(req);
         let operation_started = tokio::time::Instant::now();
@@ -451,10 +451,16 @@ impl WireClient {
                             "text/event-stream",
                             operation,
                             redirect_mode,
+                            true,
                         )
                         .await
                     {
-                        Ok(response) => return Ok(Ok(response)),
+                        Ok((response, Some(dispatched_at))) => {
+                            return Ok(Ok((response, dispatched_at)));
+                        }
+                        Ok((_, None)) => {
+                            unreachable!("stream attempt captures its dispatch timestamp")
+                        }
                         Err(failure) if failure.retryable && retries < max_retries => {
                             retries += 1;
                             self.log_retry(retries, max_retries);
@@ -545,13 +551,14 @@ impl WireClient {
     where
         F: Fn(&[u8]) -> CoreResult<T>,
     {
-        let response = self
+        let (response, _) = self
             .attempt_response(
                 scope,
                 body,
                 "application/json",
                 operation,
                 redirect_mode,
+                false,
             )
             .await?;
         let response_url_matches = self.cache_response_matches(&response);
@@ -571,7 +578,8 @@ impl WireClient {
         accept: &'static str,
         operation: &'static str,
         redirect_mode: RedirectMode,
-    ) -> Result<Response, WireFailure> {
+        capture_dispatch_at: bool,
+    ) -> Result<(Response, Option<Instant>), WireFailure> {
         let (request, credential) = self
             .request(body, redirect_mode)
             .map_err(WireFailure::fatal)?;
@@ -579,6 +587,11 @@ impl WireClient {
         let redirect_epoch_before = match redirect_mode {
             RedirectMode::Normal => Some(self.client.redirect_epoch.load(Ordering::SeqCst)),
             RedirectMode::Disabled => None,
+        };
+        let dispatched_at = if capture_dispatch_at {
+            Some(Instant::now())
+        } else {
+            None
         };
         let mut response = cancel_or(scope, request.send())
             .await?
@@ -597,7 +610,7 @@ impl WireClient {
         if !status.is_success() {
             return Err(self.status_failure(status, response, operation, credential));
         }
-        Ok(response)
+        Ok((response, dispatched_at))
     }
     fn request(
         &self,
@@ -1369,6 +1382,7 @@ mod prompt_cache_tests {
     use std::sync::Arc;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::{TcpListener, TcpStream};
+    use tokio::sync::oneshot;
     use tokio::task::JoinHandle;
 
     fn policy(scope: &str, explicit_writes: bool) -> PromptCacheConfig {
@@ -1901,6 +1915,98 @@ mod prompt_cache_tests {
         (format!("http://{address}/v1"), server)
     }
 
+    async fn retrying_stream_server() -> (
+        String,
+        oneshot::Receiver<Instant>,
+        oneshot::Sender<()>,
+        JoinHandle<usize>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (failure_ready_tx, failure_ready_rx) = oneshot::channel();
+        let (continue_failure_tx, continue_failure_rx) = oneshot::channel();
+        let mut first_attempt_handshake = Some((failure_ready_tx, continue_failure_rx));
+        let server = tokio::spawn(async move {
+            for index in 0..2 {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(stream);
+                let mut request_line = String::new();
+                reader.read_line(&mut request_line).await.unwrap();
+                loop {
+                    let mut header = String::new();
+                    reader.read_line(&mut header).await.unwrap();
+                    if header.trim().is_empty() {
+                        break;
+                    }
+                }
+                let mut stream = reader.into_inner();
+                if index == 0 {
+                    let (failure_ready_tx, continue_failure_rx) = first_attempt_handshake
+                        .take()
+                        .expect("only the first attempt waits for test synchronization");
+                    failure_ready_tx
+                        .send(Instant::now())
+                        .expect("test waits for the first response");
+                    continue_failure_rx
+                        .await
+                        .expect("test releases the first response");
+                    stream
+                        .write_all(
+                            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await
+                        .unwrap();
+                } else {
+                    stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await
+                        .unwrap();
+                }
+                stream.shutdown().await.unwrap();
+            }
+            2
+        });
+        (
+            format!("http://{address}/v1"),
+            failure_ready_rx,
+            continue_failure_tx,
+            server,
+        )
+    }
+
+    #[tokio::test]
+    async fn stream_dispatch_timestamp_excludes_failed_attempt_and_retry_backoff() {
+        let (base_url, failure_ready, continue_failure, server) =
+            retrying_stream_server().await;
+        let wire = loopback_wire(&base_url);
+        let scope = Scope::new_root(ConfigDocument::new());
+        let mut req = request();
+        req.max_retries = Some(1);
+        let send = tokio::spawn(async move {
+            wire.send_stream_with_redirect_mode(
+                &scope,
+                &req,
+                &json!({}),
+                "retry timestamp test",
+                RedirectMode::Normal,
+            )
+            .await
+        });
+
+        let failed_attempt_before_response = failure_ready.await.expect("first request reached server");
+        continue_failure.send(()).expect("release first response");
+        let (response, dispatched_at) = send
+            .await
+            .expect("stream request task")
+            .expect("retry succeeds");
+        assert!(response.status().is_success());
+        assert!(dispatched_at >= failed_attempt_before_response);
+        assert_eq!(server.await.unwrap(), 2);
+    }
+
+
 
     #[tokio::test]
     async fn prompt_cache_redirect_mode_disables_following_and_reports_effective_url() {
@@ -1942,7 +2048,7 @@ mod prompt_cache_tests {
         let (base_url, server) = redirect_server(2, true).await;
         let wire = loopback_wire(&base_url);
         let scope = Scope::new_root(ConfigDocument::new());
-        let response = wire
+        let (response, _) = wire
             .send_stream_with_redirect_mode(
                 &scope,
                 &request(),
@@ -1994,7 +2100,7 @@ mod prompt_cache_tests {
         let (base_url, server) = redirect_server(1, false).await;
         let wire = loopback_wire(&base_url);
         let scope = Scope::new_root(ConfigDocument::new());
-        let response = wire
+        let (response, _) = wire
             .send_stream_with_redirect_mode(
                 &scope,
                 &request(),
@@ -2013,7 +2119,7 @@ mod prompt_cache_tests {
         let (base_url, server) = same_url_303_server().await;
         let wire = loopback_wire(&base_url);
         let scope = Scope::new_root(ConfigDocument::new());
-        let response = wire
+        let (response, _) = wire
             .send_stream_with_redirect_mode(
                 &scope,
                 &request(),

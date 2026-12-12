@@ -189,12 +189,12 @@ When a stored session is reopened, registered child final replies are replayed u
 | `turn_uncached_input_tokens` | Numeric input-minus-cache-read count only when both measurements are reported; missing pairs are unreported, and cache-write input remains included. This records completed-response measurements, not a count specific to the current prompt; a truthful lower bound has a leading `≥`. |
 | `turn_output_tokens` | Numeric output-token count; a truthful lower bound has a leading `≥`. |
 | `turn_cache_read_input_tokens` | Numeric cache-read input-token count only; a truthful lower bound has a leading `≥`. |
-| `turn_cache_write_input_tokens` | Numeric cache-write input-token count; a truthful lower bound has a leading `≥`. |
+| `turn_cache_write_input_tokens` | Numeric cache-write input-token count only; a truthful lower bound has a leading `≥`. |
 | `turn_total_tokens` | Numeric total-token count, available only when the exact total is recorded. |
 | `turn_completed_at_ms` | Numeric completion timestamp in milliseconds since the Unix epoch. |
 | `turn_duration_ms` | Numeric execution duration in milliseconds; a saturated duration has a leading `≥`. |
 | `turn_duration_seconds` | Duration derived from `turn_duration_ms` in seconds, with up to three decimal places, trailing zeros trimmed, and `≥` for a saturated duration. |
-| `turn_estimated_output_tokens_per_second` | Estimated output rate from paired reported output tokens and measured native stream spans, rounded to one decimal place (ties upward). The value is numeric only; it is unavailable without complete, nonsaturated pair coverage and positive sums. |
+| `turn_estimated_output_tokens_per_second` | Estimated request-throughput rate: matched normalized provider-reported output tokens divided by successful streamed HTTP request durations, rounded to one decimal place (ties upward). The value is numeric only; it is unavailable without complete, nonsaturated pair coverage and positive sums. |
 
 To display the optional uncached-input metric, use a custom footer; the shared default remains unchanged:
 
@@ -207,11 +207,13 @@ Built-in `{turn_*}` values contain only numbers (including a decimal point where
 
 Token counts are unknown when no completed responses reported that dimension; unknown values render empty, never as zero. Counts with incomplete response coverage, overflow, or saturation are lower bounds and render with `≥`; a reported exact zero remains `0`. The total appears only when the exact total is available.
 
-The estimated rate is available only with a nonzero, nonsaturated accepted-completion count, one valid pair for every accepted completed response, positive paired output-token and duration sums, and no overflow. It divides reported output tokens by the measured native stream span for those same responses and rounds to one decimal place, ties upward.
+The estimated rate uses only accepted real provider completions. For each response, Runtime pairs its positive normalized provider-reported output-token count with that same response's positive successful-request duration before `LLM_AFTER_RESPONSE` can mutate it. A value is available only when there is a pair for every accepted provider completion in the turn, the nonzero completion count is nonsaturated, both paired sums are positive, and neither sum overflowed. Non-streaming completions and streamed completions without a positive output-and-duration pair remain in the coverage denominator, so they leave the rate unavailable; failed attempts and synthetic completions are excluded.
 
-A short or coalesced accepted stream without a positive measured span, or an accepted non-streaming response, contributes no pair and leaves coverage incomplete. Synthetic completions and failed attempts are excluded from accepted-completion coverage. Missing pairs on any accepted completion, incomplete coverage, and legacy records without stream data leave the value empty. The rate never falls back to whole-execution `duration_ms`.
+The request duration starts immediately before dispatch of the successful HTTP attempt, after request preparation and any retry backoff, and ends at the body read that completes its accepted native terminal frame. It includes network delivery, provider queueing and prefill, hidden work, and proxy delivery; it excludes prior failed attempts and their retry backoff, runtime admission-queue waits, and tool execution between requests. This is one request-level interval, not a sum of visible fragment gaps: one buffered read can contain the accepted terminal and still yields the full dispatch-to-terminal duration, so buffering does not collapse the denominator. For Responses, `Completed` still waits for successful clean-EOF/tail validation, but that post-terminal validation time is excluded; invalid tail data means no accepted response or pair. The estimate is a client-side request-throughput approximation, not model decode speed or whole-execution time, and never falls back to `turn_duration_ms`.
 
-This is a client-side estimate: network delivery, hidden reasoning, buffering, chunking, and pull-driven delivery can affect the measured span. It is distinct from whole-execution time and is not a server-reported generation rate. Custom-footer owners must replace `{turn_output_tokens_per_second}` with `{turn_estimated_output_tokens_per_second}`; the old key is unrecognized and substitutes nothing, so its label or unit can remain bare if another value or literal keeps the footer visible. Unknown placeholders are filtered out, and a footer with no known values is omitted.
+Legacy raw `stream_output` metrics remain preserved and readable in turn-metric records, but new observations do not populate that field and the footer never projects it. It is not converted or backfilled into `request_output`; legacy records without request-output pairs therefore have no estimated rate, and journals/checkpoints are not rewritten.
+
+Custom-footer owners must replace `{turn_output_tokens_per_second}` with `{turn_estimated_output_tokens_per_second}`; the old key is obsolete, unrecognized, and substitutes nothing. Unknown placeholders are filtered out, and a footer with no known values is omitted.
 
 
 

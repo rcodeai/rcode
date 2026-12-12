@@ -229,7 +229,7 @@ fn short_circuit_llm<'a>(
 ) -> BoxFuture<'a, CoreResult<HookOutcome>> {
     Box::pin(async move {
         let mut response = common::text_response("cached-llm");
-        response.stream_output_duration_ns = NonZeroU64::new(23);
+        response.request_output_duration_ns = NonZeroU64::new(23);
         payload.short_circuit_response = Some(response);
         Ok(HookOutcome::ShortCircuit)
     })
@@ -356,12 +356,12 @@ fn add_completed_thinking<'a>(
     })
 }
 
-fn mutate_stream_output_timing<'a>(
+fn mutate_request_output_timing<'a>(
     _scope: &'a Scope,
     payload: &'a mut LlmResponseHookPayload,
 ) -> BoxFuture<'a, CoreResult<HookOutcome>> {
     Box::pin(async move {
-        payload.response.stream_output_duration_ns = NonZeroU64::new(17);
+        payload.response.request_output_duration_ns = NonZeroU64::new(17);
         payload.response.message.content = "hook-mutated".to_string();
         Ok(HookOutcome::Continue)
     })
@@ -1275,6 +1275,7 @@ async fn llm_before_request_short_circuit_persists_the_cached_response() {
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].totals.completed_responses, 0);
         assert!(records[0].totals.stream_output.is_none());
+        assert!(records[0].totals.request_output.is_none());
         assert_eq!(records[0].totals.input_tokens.reported_responses, 0);
         let event = responses.recv().await.expect("cached response event");
         assert_eq!(event.payload.message.content, "cached-llm");
@@ -4397,7 +4398,7 @@ async fn prompt_cache_store_errors_do_not_change_successful_turn() {
 }
 
 #[tokio::test]
-async fn streamed_native_output_timing_is_persisted_before_response_hooks() {
+async fn streamed_native_request_output_timing_is_persisted_before_response_hooks() {
     within(async {
         let config = AgentRuntimeConfig {
             default_provider: "native".to_string(),
@@ -4418,7 +4419,7 @@ async fn streamed_native_output_timing_is_persisted_before_response_hooks() {
                         cache_read_input_tokens: None,
                         cache_write_input_tokens: None,
                     };
-                    response.stream_output_duration_ns = NonZeroU64::new(800_000_000);
+                    response.request_output_duration_ns = NonZeroU64::new(800_000_000);
                     Ok(response)
                 })
             },
@@ -4439,7 +4440,7 @@ async fn streamed_native_output_timing_is_persisted_before_response_hooks() {
             root.register_service::<dyn SessionStore>(as_store(store_setup))
                 .expect("register session store");
             root.hooks()
-                .register(&hooks::LLM_AFTER_RESPONSE, 0, mutate_stream_output_timing)
+                .register(&hooks::LLM_AFTER_RESPONSE, 0, mutate_request_output_timing)
                 .expect("register response mutation hook");
         })
         .await;
@@ -4457,15 +4458,16 @@ async fn streamed_native_output_timing_is_persisted_before_response_hooks() {
         assert_eq!(records.len(), 1);
         let record = &records[0];
         assert_eq!(record.totals.completed_responses, 1);
-        let stream_output = record
+        let request_output = record
             .totals
-            .stream_output
+            .request_output
             .as_ref()
-            .expect("accepted stream output measurement");
-        assert_eq!(stream_output.output_tokens, 9);
-        assert_eq!(stream_output.duration_ns, 800_000_000);
-        assert_eq!(stream_output.reported_responses, 1);
-        assert!(!stream_output.overflowed);
+            .expect("accepted request output measurement");
+        assert_eq!(request_output.output_tokens, 9);
+        assert_eq!(request_output.duration_ns, 800_000_000);
+        assert_eq!(request_output.reported_responses, 1);
+        assert!(!request_output.overflowed);
+        assert!(record.totals.stream_output.is_none());
         assert_eq!(record.totals.input_tokens.known_sum, 3);
         assert_eq!(provider.call_count(), 1);
         harness.stop().await;
@@ -4489,7 +4491,7 @@ async fn live_root_metrics_are_exclusive_and_hook_identity_safe() {
             > {
                 Box::pin(async move {
                     let mut response = common::text_response("measured response");
-                    response.stream_output_duration_ns = NonZeroU64::new(500_000_000);
+                    response.request_output_duration_ns = NonZeroU64::new(500_000_000);
                     response.usage.measured = match index {
                         0 => TokenMeasurements {
                             input_tokens: Some(4),
@@ -4550,6 +4552,7 @@ async fn live_root_metrics_are_exclusive_and_hook_identity_safe() {
         assert_eq!(full_metrics.record.totals.output_tokens.reported_responses, 1);
         assert_eq!(full_metrics.record.totals.cache_read_input_tokens.known_sum, 2);
         assert!(full_metrics.record.totals.stream_output.is_none());
+        assert!(full_metrics.record.totals.request_output.is_none());
         assert_eq!(full_metrics.total_tokens, Some(9));
         assert_eq!(full.total_usage.input_tokens, 3);
         assert_eq!(full.total_usage.output_tokens, 5);
@@ -4564,6 +4567,7 @@ async fn live_root_metrics_are_exclusive_and_hook_identity_safe() {
         assert_eq!(partial_metrics.record.totals.input_tokens.reported_responses, 1);
         assert_eq!(partial_metrics.record.totals.output_tokens.reported_responses, 0);
         assert!(partial_metrics.record.totals.stream_output.is_none());
+        assert!(partial_metrics.record.totals.request_output.is_none());
         assert_eq!(partial_metrics.total_tokens, None);
         assert_ne!(partial_metrics.record.record_id, "hook-forged-record");
 
@@ -4575,6 +4579,7 @@ async fn live_root_metrics_are_exclusive_and_hook_identity_safe() {
         assert_eq!(zero_metrics.record.totals.input_tokens.reported_responses, 1);
         assert_eq!(zero_metrics.total_tokens, Some(0));
         assert!(zero_metrics.record.totals.stream_output.is_none());
+        assert!(zero_metrics.record.totals.request_output.is_none());
         assert_ne!(zero_metrics.record.record_id, "hook-forged-record");
 
         *retarget.lock().unwrap() = true;

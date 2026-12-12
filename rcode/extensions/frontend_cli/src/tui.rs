@@ -4492,12 +4492,12 @@ mod tests {
     fn measured_footer_metrics(
         anchor: &TurnDisplayAnchor,
         output_tokens: u64,
-        stream_duration_ns: u64,
+        request_duration_ns: u64,
     ) -> TurnMetricsView {
         let mut metrics = footer_metrics(anchor, output_tokens);
-        metrics.record.totals.stream_output = Some(rcode_protocol::TurnStreamOutputMetrics {
+        metrics.record.totals.request_output = Some(rcode_protocol::TurnRequestOutputMetrics {
             output_tokens,
-            duration_ns: stream_duration_ns,
+            duration_ns: request_duration_ns,
             reported_responses: 1,
             overflowed: false,
         });
@@ -5600,7 +5600,15 @@ mod tests {
             "answer",
         ));
         model.finish_session_block(Some(&session_id));
-        model.hydrate_turn_footer_metrics(&session_id, vec![footer_metrics(&anchor, 7)]);
+        let mut unmeasured_metrics = footer_metrics(&anchor, 7);
+        unmeasured_metrics.record.totals.stream_output =
+            Some(rcode_protocol::TurnStreamOutputMetrics {
+                output_tokens: 7,
+                duration_ns: 1,
+                reported_responses: 1,
+                overflowed: false,
+            });
+        model.hydrate_turn_footer_metrics(&session_id, vec![unmeasured_metrics]);
 
         assert_eq!(
             transcript_text(&model, 18),
@@ -5614,7 +5622,7 @@ mod tests {
             );
         }
 
-        // The recorded turn duration is one second; the paired stream observation is half a second.
+        // The recorded turn duration is one second; the paired request timing is half a second.
         model.hydrate_turn_footer_metrics(
             &session_id,
             vec![measured_footer_metrics(&anchor, 7, 500_000_000)],

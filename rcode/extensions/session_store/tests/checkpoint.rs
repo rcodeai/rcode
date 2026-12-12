@@ -13,9 +13,10 @@ use rcode_core::{
     Extension, Scope,
 };
 use rcode_protocol::{
-    AgentId, ChildConversation, ContextMode, DialogMessage, Role, SessionController, SessionId,
-    SessionMeta, SessionStore, TokenMeasurements, ToolCallRequest, ToolCallResult,
-    TurnCompletionStatus, TurnId, TurnMetricsRecord, TurnMetricsSummary, TurnMetricsTotals,
+    project_turn_status_value, AgentId, ChildConversation, ContextMode, DialogMessage, Role,
+    SessionController, SessionId, SessionMeta, SessionStore, TokenMeasurements, ToolCallRequest,
+    ToolCallResult, TurnCompletionStatus, TurnId, TurnMetricsRecord, TurnMetricsSummary,
+    TurnMetricsTotals, TurnStreamOutputMetrics,
 };
 use rcode_session_store::SessionStoreExtension;
 use serde::Deserialize;
@@ -547,10 +548,16 @@ async fn memory_checkpoint_v2_round_trips_the_ordered_turn_journal() {
     create_session(&harness.store, rich_meta(&session, 100)).await;
     let root = AgentId::new(ROOT_AGENT);
     let child = AgentId::new(SUB_AGENT);
-    let records = vec![
+    let mut records = vec![
         metrics_record("root-metrics", None, &root, 110),
         metrics_record("child-metrics", Some("root-metrics"), &child, 120),
     ];
+    records[0].totals.stream_output = Some(TurnStreamOutputMetrics {
+        output_tokens: 3,
+        duration_ns: 1_000,
+        reported_responses: 1,
+        overflowed: false,
+    });
     append_turn_metrics(&harness.store, &session, &records).await;
 
     let payload = capture_payload(&harness).await;
@@ -577,9 +584,33 @@ async fn memory_checkpoint_v2_round_trips_the_ordered_turn_journal() {
     let lease = must_complete(restored.store.lease_session(&session))
         .await
         .expect("lease restored metrics session");
+    let summary = lease
+        .summarize_turn_metrics()
+        .await
+        .expect("summary after restore")
+        .expect("official store supports turn metrics");
+    assert_eq!(summary, expected);
+    assert!(summary.totals.request_output.is_none());
+    let legacy_stream_output =
+        summary.totals.stream_output.as_ref().expect("restored legacy stream output");
+    assert_eq!(legacy_stream_output.output_tokens, 3);
+    assert_eq!(legacy_stream_output.duration_ns, 1_000);
+    assert_eq!(legacy_stream_output.reported_responses, 1);
+    assert!(!legacy_stream_output.overflowed);
+    let page = lease
+        .load_turn_metrics_page(None, 64)
+        .await
+        .expect("load restored metrics page")
+        .expect("official store supports metrics pages");
+    let legacy_view = page.records.first().expect("restored root metrics record");
+    assert_eq!(legacy_view.record.totals.request_output, None);
     assert_eq!(
-        lease.summarize_turn_metrics().await.expect("summary after restore"),
-        Some(expected)
+        project_turn_status_value(
+            legacy_view,
+            "turn_estimated_output_tokens_per_second"
+        ),
+        None,
+        "legacy stream output does not produce an estimated rate after checkpoint restore"
     );
     must_complete(lease.release()).await.expect("release restored metrics lease");
 }

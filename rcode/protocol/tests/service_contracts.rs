@@ -213,7 +213,7 @@ impl LlmProvider for StubProvider {
                 output_tokens: 2,
                 measured: TokenMeasurements::default(),
             },
-            stream_output_duration_ns: None,
+            request_output_duration_ns: None,
             extra: Map::new(),
         })
     }
@@ -223,7 +223,7 @@ impl LlmProvider for StubProvider {
             message: DialogMessage::assistant(req.model.clone(), Vec::new(), 1),
             finish_reason: FinishReason::Stop,
             usage: TokenUsage::default(),
-            stream_output_duration_ns: None,
+            request_output_duration_ns: None,
             extra: Map::new(),
         };
         let events = vec![

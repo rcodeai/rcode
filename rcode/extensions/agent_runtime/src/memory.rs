@@ -605,6 +605,7 @@ mod tests {
                 cache_write_input_tokens: empty_count,
                 uncached_input_tokens: empty_count,
                 stream_output: None,
+                request_output: None,
             },
         }
     }

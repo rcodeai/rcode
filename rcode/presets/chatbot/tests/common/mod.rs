@@ -75,7 +75,7 @@ impl LlmProvider for MockProvider {
                 message: DialogMessage::assistant(content, Vec::new(), 1),
                 finish_reason: FinishReason::Stop,
                 usage: TokenUsage::default(),
-                stream_output_duration_ns: None,
+                request_output_duration_ns: None,
                 extra: serde_json::Map::new(),
             })
         })
@@ -101,7 +101,7 @@ impl LlmProvider for MockProvider {
             message: DialogMessage::assistant(self.response.clone(), Vec::new(), 1),
             finish_reason: FinishReason::Stop,
             usage: TokenUsage::default(),
-            stream_output_duration_ns: None,
+            request_output_duration_ns: None,
             extra: serde_json::Map::new(),
         })));
         Box::pin(async move { Ok(Box::pin(MockStream(events)) as LlmEventStream) })

@@ -169,6 +169,7 @@ mod tests {
                 overflowed: false,
             },
             stream_output: None,
+            request_output: None,
         };
         let child_totals = TurnMetricsTotals {
             completed_responses: 2,
@@ -200,6 +201,7 @@ mod tests {
                 overflowed: false,
             },
             stream_output: None,
+            request_output: None,
         };
         let mut summary = TurnMetricsSummary {
             root_turns: 2,
