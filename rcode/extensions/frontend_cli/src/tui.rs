@@ -338,16 +338,12 @@ fn append_turn_footer<'a>(
     if wrapped.is_empty() {
         return;
     }
-    if !*last_is_layout {
-        visual_lines.push(|| Line::raw(""));
-        *last_is_layout = true;
-    }
+    visual_lines.emit_layout_blank(last_is_layout);
     for text in wrapped {
         visual_lines.push(|| styled_text_line(footer, text));
         *last_is_layout = false;
     }
-    visual_lines.push(|| Line::raw(""));
-    *last_is_layout = true;
+    visual_lines.emit_layout_blank(last_is_layout);
 }
 
 fn valid_final_anchor_shape(anchor: &TurnDisplayAnchor) -> bool {
@@ -819,23 +815,11 @@ impl<'a> VisualBuffer<'a> {
         }
     }
 
-    fn observe_visible(
-        &mut self,
-        kind: LineKind,
-        answer: bool,
-        turn: Option<&'a str>,
-        pending: &mut Option<&'a str>,
-        last_is_layout: &mut bool,
-    ) {
-        if kind == LineKind::Thinking {
-            *pending = turn;
-            return;
-        }
-        if answer && turn.is_some() && *pending == turn && !*last_is_layout {
+    fn emit_layout_blank(&mut self, last_is_layout: &mut bool) {
+        if !*last_is_layout {
             self.push(|| Line::raw(""));
             *last_is_layout = true;
         }
-        *pending = None;
     }
 
     fn into_parts(self) -> (usize, Vec<Line<'a>>) {
@@ -1557,6 +1541,22 @@ fn push_transcript(
     stream_chunk: bool,
     highlight: bool,
 ) {
+    push_transcript_with_answer(
+        lines, stream_open, streams, scroll, kind, content, stream_chunk, highlight, false,
+    );
+}
+
+fn push_transcript_with_answer(
+    lines: &mut Vec<TuiLine>,
+    stream_open: &mut bool,
+    streams: &mut TranscriptStreams,
+    scroll: &mut u16,
+    kind: OutputKind,
+    content: &str,
+    stream_chunk: bool,
+    highlight: bool,
+    answer: bool,
+) {
     if content.is_empty() {
         return;
     }
@@ -1574,7 +1574,7 @@ fn push_transcript(
             streams.new_cursor(kind, None)
         }
     };
-    if append_stream_block(lines, streams, &mut cursor, content, false, highlight) {
+    if append_stream_block(lines, streams, &mut cursor, content, answer, highlight) {
         streams.display_order.take();
     }
     *stream_open = stream_chunk && cursor.open_line;
@@ -1900,9 +1900,16 @@ fn seed_transcript_history(
                             finish_stream_block(lines, block, highlight);
                         }
                     } else {
-                        push_transcript(
-                            lines, stream_open, streams, scroll, OutputKind::Content,
-                            &message.content, false, highlight,
+                        push_transcript_with_answer(
+                            lines,
+                            stream_open,
+                            streams,
+                            scroll,
+                            OutputKind::Content,
+                            &message.content,
+                            false,
+                            highlight,
+                            true,
                         );
                     }
                     for call in &message.tool_calls {
@@ -3398,7 +3405,6 @@ impl TuiModel {
         }
         let mut visual_lines = VisualBuffer::new(limit);
         let mut hinted_turns: HashSet<&str> = HashSet::new();
-        let mut pending_thinking: Option<&str> = None;
         let mut block_prompts: HashMap<u64, Option<&StyledText>> = HashMap::new();
         let mut block_emitted: HashMap<u64, usize> = HashMap::new();
         let mut last_is_layout = false;
@@ -3414,37 +3420,20 @@ impl TuiModel {
         for index in 0..self.lines.len() {
             let line = &self.lines[ordered.get(index).copied().unwrap_or(index)];
             if line.block.is_none() {
-                if !last_is_layout {
-                    visual_lines.push(|| Line::raw(""));
-                    last_is_layout = true;
-                }
+                visual_lines.emit_layout_blank(&mut last_is_layout);
                 continue;
             }
             let turn_key = line.turn.as_deref().map(|turn| turn.0.as_str());
-            let active_thinking_cursor = line
-                .turn
-                .as_deref()
-                .and_then(|turn| self.streams.thinking.get(turn));
             if line.kind == LineKind::Thinking && !self.show_thinking {
                 let Some(turn) = turn_key else {
                     continue;
                 };
                 if hinted_turns.insert(turn) {
-                    visual_lines.observe_visible(
-                        LineKind::Thinking,
-                        false,
-                        Some(turn),
-                        &mut pending_thinking,
-                        &mut last_is_layout,
-                    );
                     for text in wrap_str_words(THINKING_HINT, width) {
                         visual_lines.push(|| thinking_hint_line(text));
                     }
                     last_is_layout = false;
-                    if active_thinking_cursor.is_some() {
-                        visual_lines.push(|| Line::raw(""));
-                        last_is_layout = true;
-                    }
+                    visual_lines.emit_layout_blank(&mut last_is_layout);
                 }
                 continue;
             }
@@ -3452,20 +3441,12 @@ impl TuiModel {
                 continue;
             }
             let block = line.block.expect("block line");
-            let active_answer = line
-                .answer
-                && self
-                    .streams
-                    .answers
-                    .values()
-                    .any(|cursor| cursor.block == block);
-            let active_thinking = active_thinking_cursor
-                .is_some_and(|cursor| cursor.block == block);
             let prompt = *block_prompts
                 .entry(block)
                 .or_insert_with(|| line.prompt.as_deref());
             let emitted = block_emitted.entry(block).or_insert(0);
             let mut answer_visible = false;
+            let mut visible_text = false;
             if let Some(items) = &line.rows {
                 for item in items {
                     match item {
@@ -3477,16 +3458,10 @@ impl TuiModel {
                             };
                             for text in wrapped {
                                 if !text.trim().is_empty() {
+                                    visible_text = true;
                                     if line.answer {
                                         answer_visible = true;
                                     }
-                                    visual_lines.observe_visible(
-                                        line.kind,
-                                        line.answer,
-                                        turn_key,
-                                        &mut pending_thinking,
-                                        &mut last_is_layout,
-                                    );
                                 }
                                 visual_lines.push(|| row_line(row, text, self.highlight));
                                 *emitted += 1;
@@ -3506,13 +3481,7 @@ impl TuiModel {
                                 let prompt = prompt.expect("table prompt exists");
                                 for text in wrap_str_words(&prompt.text, width) {
                                     if !text.trim().is_empty() {
-                                        visual_lines.observe_visible(
-                                            LineKind::Text,
-                                            false,
-                                            None,
-                                            &mut pending_thinking,
-                                            &mut last_is_layout,
-                                        );
+                                        visible_text = true;
                                     }
                                     visual_lines.push(|| styled_text_line(prompt, text));
                                     *emitted += 1;
@@ -3523,16 +3492,10 @@ impl TuiModel {
                                 for row in table.layout_row(row_index, table_width) {
                                     for text in wrap_str_verbatim(&row.text, table_width) {
                                         if !text.trim().is_empty() {
+                                            visible_text = true;
                                             if line.answer {
                                                 answer_visible = true;
                                             }
-                                            visual_lines.observe_visible(
-                                                line.kind,
-                                                line.answer,
-                                                turn_key,
-                                                &mut pending_thinking,
-                                                &mut last_is_layout,
-                                            );
                                         }
                                         let first_visual = *emitted == 0;
                                         visual_lines.push(|| {
@@ -3566,16 +3529,10 @@ impl TuiModel {
                 let wrapped = wrap_str_words(line.text.as_str(), width);
                 for text in wrapped {
                     if !text.trim().is_empty() {
+                        visible_text = true;
                         if line.answer {
                             answer_visible = true;
                         }
-                        visual_lines.observe_visible(
-                            line.kind,
-                            line.answer,
-                            turn_key,
-                            &mut pending_thinking,
-                            &mut last_is_layout,
-                        );
                     }
                     visual_lines.push(|| Line::from(vec![Span::styled(text, line.kind.style())]));
                     *emitted += 1;
@@ -3591,9 +3548,8 @@ impl TuiModel {
                     &mut last_is_layout,
                 );
             }
-            if (active_answer || active_thinking) && *emitted > 0 && !last_is_layout {
-                visual_lines.push(|| Line::raw(""));
-                last_is_layout = true;
+            if (line.kind == LineKind::Thinking || line.answer) && visible_text {
+                visual_lines.emit_layout_blank(&mut last_is_layout);
             }
         }
         visual_lines.into_parts()
@@ -4516,6 +4472,55 @@ mod tests {
             _guard: None,
         }
     }
+    fn assert_visible_tail_after(rows: &[String], text: &str) {
+        let row = rows
+            .iter()
+            .position(|row| row == text)
+            .unwrap_or_else(|| panic!("missing visible row {text:?}"));
+        assert_eq!(
+            rows.get(row + 1).map(String::as_str),
+            Some(""),
+            "visible row {text:?} has one generated trailing blank"
+        );
+    }
+
+    fn assert_model_tail_after(model: &TuiModel, text: &str, width: usize) {
+        assert_visible_tail_after(&transcript_text(model, width), text);
+    }
+
+    fn assert_test_backend_tail(surface: &TuiSurface<TestBackend>, text: &str) {
+        let buffer = surface.terminal.backend().buffer();
+        let rows = (0..buffer.area.height)
+            .map(|row| buffer_row_text(buffer, row).trim_end().to_string())
+            .collect::<Vec<_>>();
+        assert_visible_tail_after(&rows, text);
+    }
+
+    async fn write_partial_surface_turn(
+        surface: &mut TuiSurface<TestBackend>,
+        session_id: &SessionId,
+        agent_id: &AgentId,
+        turn_id: &TurnId,
+        thinking: &str,
+        answer: &str,
+    ) -> AnswerOrigin {
+        surface
+            .write_thinking(&LlmThinkingChunkEvent {
+                session_id: session_id.clone(),
+                agent_id: agent_id.clone(),
+                turn_id: turn_id.clone(),
+                delta: thinking.to_string(),
+            })
+            .await
+            .expect("writes partial thinking");
+        let origin = answer_origin(session_id, agent_id, turn_id, scope_id());
+        assert!(surface
+            .write_answer(&origin, Some(session_id), answer, true)
+            .await
+            .expect("writes partial answer")
+            .is_some());
+        origin
+    }
     fn shared_test_command_specs() -> Vec<rcode_protocol::CommandSpec> {
         let mut specs = rcode_protocol::CommandRegistry::default().specs();
         specs.push(rcode_protocol::CommandSpec {
@@ -5238,7 +5243,16 @@ mod tests {
         assert!(position("root final") < position("legacy prompt"));
         assert!(position("legacy answer") < position("second root prompt"));
         assert!(position("second root prompt") < position("child without root final"));
-        assert!(source.iter().any(|line| line.contains("nested child")));
+        for reply in [
+            "child early",
+            "child late",
+            "nested child",
+            "root final",
+            "legacy answer",
+            "child without root final",
+        ] {
+            assert_model_tail_after(&model, reply, 80);
+        }
 
         model.hydrate_turn_footer_metrics(&session_id, Vec::new());
         let without_metrics = transcript_text(&model, 80);
@@ -5246,6 +5260,16 @@ mod tests {
         assert!(without_metrics.iter().any(|line| line.contains("legacy answer")));
         assert!(!without_metrics.iter().any(|line| line.contains("tokens")));
         assert!(!without_metrics.iter().any(|line| line.contains("Stats")));
+        for reply in [
+            "child early",
+            "child late",
+            "nested child",
+            "root final",
+            "legacy answer",
+            "child without root final",
+        ] {
+            assert_visible_tail_after(&without_metrics, reply);
+        }
         let mut mismatched_metrics = footer_metrics(&child_early, 111);
         mismatched_metrics.record.parent_record_id = Some("wrong-parent-record".to_string());
         model.hydrate_turn_footer_metrics(&session_id, vec![mismatched_metrics]);
@@ -5265,6 +5289,16 @@ mod tests {
             .expect("only the exact child metric is projected");
         assert!(early < footer);
         assert!(projected.iter().any(|line| line.contains("legacy answer")));
+        for reply in [
+            "child early",
+            "child late",
+            "nested child",
+            "root final",
+            "legacy answer",
+            "child without root final",
+        ] {
+            assert_visible_tail_after(&projected, reply);
+        }
     }
 
     #[test]
@@ -5788,7 +5822,7 @@ mod tests {
     }
 
     #[test]
-    fn active_answer_tail_moves_with_chunks_and_closes_without_source_rows() {
+    fn visible_answer_tail_persists_after_stream_close_without_source_rows() {
         let mut config = CliConfig::default();
         config.top_status_bar.clear();
         config.status_bar.clear();
@@ -5838,8 +5872,206 @@ mod tests {
         assert_eq!(model.lines.len(), source_line_count);
         assert_eq!(
             transcript_text(&model, 8),
-            vec!["alpha", "beta", "gamma"]
+            vec!["alpha", "beta", "gamma", ""]
         );
+    }
+    #[tokio::test]
+    async fn llm_error_cleanup_keeps_partial_block_tails_after_completion_and_parking() {
+        let mut config = CliConfig::default();
+        config.top_status_bar.clear();
+        config.status_bar.clear();
+        config.turn_footer.clear();
+        config.show_thinking = true;
+        let session_id = SessionId::new("error-tail-session");
+        let other_session = SessionId::new("error-tail-other-session");
+        let agent_id = AgentId::new("error-tail-agent");
+        let turn_id = TurnId::new("error-tail-turn");
+        let mut surface = test_surface(&config);
+        surface.model.focus_session(Some(&session_id));
+        let origin = write_partial_surface_turn(
+            &mut surface,
+            &session_id,
+            &agent_id,
+            &turn_id,
+            "reason",
+            "partial answer",
+        )
+        .await;
+        assert_eq!(
+            transcript_text(&surface.model, 40),
+            vec!["reason", "", "partial answer", ""]
+        );
+        assert_test_backend_tail(&surface, "reason");
+        assert_test_backend_tail(&surface, "partial answer");
+
+        // LlmError closes the legacy session stream before its non-streaming error notice,
+        // then finish_turn_output closes turn-scoped streams.
+        surface
+            .finish_session_stream(Some(&session_id))
+            .await
+            .expect("finishes the session stream before the error");
+        surface
+            .write_session(
+                Some(&session_id),
+                OutputKind::Error,
+                "llm error: provider failed",
+                false,
+            )
+            .await
+            .expect("writes the LLM error notice");
+        surface
+            .finish_turn_stream(Some(&session_id), &turn_id)
+            .await
+            .expect("finishes turn output after the error");
+        surface.draw().expect("renders the error cleanup");
+        assert_eq!(
+            transcript_text(&surface.model, 40),
+            vec![
+                "reason",
+                "",
+                "partial answer",
+                "",
+                "llm error: provider failed",
+            ]
+        );
+        assert_test_backend_tail(&surface, "partial answer");
+
+        // Failed TurnCompleted closes the exact answer stream, suppresses the duplicate error,
+        // finishes the session block, and leaves the retained projection unchanged.
+        surface
+            .finish_answer_stream(&origin, Some(&session_id))
+            .await
+            .expect("closes the answer stream");
+        surface
+            .finish_session_stream(Some(&session_id))
+            .await
+            .expect("finishes the session stream");
+        surface
+            .finish_turn_stream(Some(&session_id), &turn_id)
+            .await
+            .expect("finishes turn output");
+        surface
+            .finish_session_block(Some(&session_id))
+            .await
+            .expect("finishes the session block");
+        assert!(surface.model.streams.answers.is_empty());
+        assert!(surface.model.streams.thinking.is_empty());
+        assert_eq!(
+            transcript_text(&surface.model, 40),
+            vec![
+                "reason",
+                "",
+                "partial answer",
+                "",
+                "llm error: provider failed",
+                "",
+            ]
+        );
+        assert_test_backend_tail(&surface, "partial answer");
+        assert_test_backend_tail(&surface, "llm error: provider failed");
+
+        let retained = transcript_text(&surface.model, 40);
+        surface.model.focus_session(Some(&other_session));
+        surface.model.focus_session(Some(&session_id));
+        surface.draw().expect("renders the parked transcript after refocus");
+        assert_eq!(transcript_text(&surface.model, 40), retained);
+        assert_test_backend_tail(&surface, "partial answer");
+    }
+
+    #[tokio::test]
+    async fn cancellation_cleanup_keeps_partial_block_tails_and_notice_order() {
+        let mut config = CliConfig::default();
+        config.top_status_bar.clear();
+        config.status_bar.clear();
+        config.turn_footer.clear();
+        config.show_thinking = true;
+        let session_id = SessionId::new("cancel-tail-session");
+        let agent_id = AgentId::new("cancel-tail-agent");
+        let turn_id = TurnId::new("cancel-tail-turn");
+        let mut surface = test_surface(&config);
+        surface.model.focus_session(Some(&session_id));
+        let origin = write_partial_surface_turn(
+            &mut surface,
+            &session_id,
+            &agent_id,
+            &turn_id,
+            "reason",
+            "partial answer",
+        )
+        .await;
+        assert_test_backend_tail(&surface, "partial answer");
+
+        surface
+            .finish_session_stream(Some(&session_id))
+            .await
+            .expect("finishes the session stream before the error");
+        surface
+            .write_session(
+                Some(&session_id),
+                OutputKind::Error,
+                "llm error: LLM call cancelled",
+                false,
+            )
+            .await
+            .expect("writes the cancellation error notice");
+        surface
+            .finish_turn_stream(Some(&session_id), &turn_id)
+            .await
+            .expect("finishes turn output after the cancellation error");
+        surface.draw().expect("renders the cancellation error");
+        assert_eq!(
+            transcript_text(&surface.model, 40),
+            vec![
+                "reason",
+                "",
+                "partial answer",
+                "",
+                "llm error: LLM call cancelled",
+            ]
+        );
+
+        // TurnCompleted(Cancelled) closes the answer, then writes its notice before the final
+        // turn/session markers.
+        surface
+            .finish_answer_stream(&origin, Some(&session_id))
+            .await
+            .expect("closes the answer stream");
+        surface
+            .finish_session_stream(Some(&session_id))
+            .await
+            .expect("finishes the session stream");
+        surface
+            .write_session(
+                Some(&session_id),
+                OutputKind::Notice,
+                "turn cancelled.",
+                false,
+            )
+            .await
+            .expect("writes the completion cancellation notice");
+        surface
+            .finish_turn_stream(Some(&session_id), &turn_id)
+            .await
+            .expect("finishes turn output");
+        surface
+            .finish_session_block(Some(&session_id))
+            .await
+            .expect("finishes the session block");
+        assert_eq!(
+            transcript_text(&surface.model, 40),
+            vec![
+                "reason",
+                "",
+                "partial answer",
+                "",
+                "llm error: LLM call cancelled",
+                "turn cancelled.",
+                "",
+            ]
+        );
+        assert_test_backend_tail(&surface, "reason");
+        assert_test_backend_tail(&surface, "partial answer");
+        assert_test_backend_tail(&surface, "turn cancelled.");
     }
 
     #[test]
@@ -5880,6 +6112,7 @@ mod tests {
             .is_some_and(|cell| cell.modifier.contains(Modifier::BOLD)));
 
         model.finish_turn_stream_for_session(Some(&session), &turn);
+        assert_eq!(transcript_text(&model, 80), vec!["reason", "", "answer", ""]);
         model.push_thinking_for_session(&session, &turn, "next thought");
         model.push_turn_for_session(
             Some(&session),
@@ -5890,17 +6123,33 @@ mod tests {
         );
         assert_eq!(
             transcript_text(&model, 80),
-            vec!["reason", "", "answer", "next thought", "", "next answer"]
+            vec![
+                "reason",
+                "",
+                "answer",
+                "",
+                "next thought",
+                "",
+                "next answer",
+                "",
+            ]
         );
         model.show_thinking = false;
         assert_eq!(
             transcript_text(&model, 80),
-            vec![THINKING_HINT, "", "answer", "next answer"]
+            vec![
+                THINKING_HINT,
+                "",
+                "answer",
+                "",
+                "next answer",
+                "",
+            ]
         );
     }
 
     #[test]
-    fn thinking_separator_stops_at_unrelated_visible_output() {
+    fn visible_block_tails_survive_interleaved_output() {
         let mut config = CliConfig::default();
         config.show_thinking = true;
         let session = SessionId::new("spacing-interleaved");
@@ -5916,7 +6165,10 @@ mod tests {
         model.push_turn_for_session(
             Some(&session), &first, OutputKind::Content, "answer", false,
         );
-        assert_eq!(transcript_text(&model, 80), vec!["reason", "other", "answer"]);
+        assert_eq!(
+            transcript_text(&model, 80),
+            vec!["reason", "", "other", "", "answer", ""]
+        );
 
         let mut hidden = TuiModel::new(&config);
         hidden.focus_session(Some(&session));
@@ -5927,7 +6179,10 @@ mod tests {
         hidden.push_turn_for_session(
             Some(&session), &first, OutputKind::Content, "answer", false,
         );
-        assert_eq!(transcript_text(&hidden, 80), vec!["reason", "", "answer"]);
+        assert_eq!(
+            transcript_text(&hidden, 80),
+            vec!["reason", "", "answer", ""]
+        );
 
         let mut layout = TuiModel::new(&config);
         layout.focus_session(Some(&session));
@@ -5937,7 +6192,10 @@ mod tests {
         layout.push_turn_for_session(
             Some(&session), &first, OutputKind::Content, "answer", false,
         );
-        assert_eq!(transcript_text(&layout, 80), vec!["reason", "", "answer"]);
+        assert_eq!(
+            transcript_text(&layout, 80),
+            vec!["reason", "", "answer", ""]
+        );
     }
 
     #[test]
@@ -5995,7 +6253,7 @@ mod tests {
         );
     }
     #[test]
-    fn hidden_thinking_does_not_add_an_answer_separator() {
+    fn hidden_thinking_has_no_tail_but_visible_answer_keeps_one() {
         let mut config = CliConfig::default();
         config.show_thinking = true;
         let session = SessionId::new("hidden-thinking");
@@ -6006,7 +6264,7 @@ mod tests {
         model.push_turn_for_session(Some(&session), &turn, OutputKind::Content, "answer", true);
         assert_eq!(transcript_text(&model, 80), vec!["answer", ""]);
         model.finish_turn_stream_for_session(Some(&session), &turn);
-        assert_eq!(transcript_text(&model, 80), vec!["answer"]);
+        assert_eq!(transcript_text(&model, 80), vec!["answer", ""]);
     }
 
     #[tokio::test]
@@ -6048,7 +6306,10 @@ mod tests {
         surface.finish_turn_stream(Some(&focused_session), &turn).await.unwrap();
         surface.write_session_turn(Some(&focused_session), &turn, OutputKind::Content, "**fresh**", true)
             .await.unwrap();
-        assert_eq!(transcript_text(&surface.model, 80), vec!["literal", "fresh"]);
+        assert_eq!(
+            transcript_text(&surface.model, 80),
+            vec!["literal", "", "fresh", ""]
+        );
         let lines = surface.model.transcript_visual_lines(80);
         let fresh = lines.iter().flat_map(|line| &line.spans)
             .find(|span| span.content.as_ref() == "fresh").unwrap();
@@ -6059,7 +6320,10 @@ mod tests {
         surface.finish_turn_stream(Some(&focused_session), &turn).await.unwrap();
         surface.write_session_turn(Some(&focused_session), &turn, OutputKind::Content, "**after fence**", false)
             .await.unwrap();
-        assert_eq!(transcript_text(&surface.model, 80), vec!["literal", "fresh", "code", "after fence"]);
+        assert_eq!(
+            transcript_text(&surface.model, 80),
+            vec!["literal", "", "fresh", "", "code", "", "after fence", ""]
+        );
         let lines = surface.model.transcript_visual_lines(80);
         let code = lines.iter().flat_map(|line| &line.spans)
             .find(|span| span.content.as_ref() == "code").unwrap();
@@ -6186,7 +6450,10 @@ mod tests {
         model.finish_turn_stream_for_session(Some(&first_session), &first_turn);
         model.push_turn_for_session(Some(&first_session), &first_turn, OutputKind::Content, "**同一回合**", true);
         model.push_turn_for_session(Some(&first_session), &later_turn, OutputKind::Content, "**后续**", true);
-        assert_eq!(transcript_text(&model, 80), vec!["**原样**", "另一", "同一回合", "后续"]);
+        assert_eq!(
+            transcript_text(&model, 80),
+            vec!["**原样**", "", "另一", "", "同一回合", "", "后续", ""]
+        );
         let spans = model.transcript_visual_lines(80);
         let literal = spans.iter().flat_map(|line| &line.spans)
             .find(|span| span.content.as_ref() == "**原样**").unwrap();
@@ -6199,7 +6466,7 @@ mod tests {
         }
 
         model.focus_session(Some(&second_session));
-        assert_eq!(transcript_text(&model, 80), vec!["other"]);
+        assert_eq!(transcript_text(&model, 80), vec!["other", ""]);
         assert_eq!(model.transcript_visual_lines(80)[0].spans[0].style.fg, Some(Color::Cyan));
         model.finish_turn_stream_for_session(Some(&second_session), &first_turn);
         model.push_turn_for_session(Some(&second_session), &later_turn, OutputKind::Content, "**normal**", false);
@@ -6259,7 +6526,7 @@ mod tests {
         let mut model = TuiModel::new(&config);
         model.focus_session(Some(&session));
         model.push_turn_for_session(Some(&session), &turn, OutputKind::Content, "**跨行\n", true);
-        assert_eq!(transcript_text(&model, 80), vec!["**跨行"]);
+        assert_eq!(transcript_text(&model, 80), vec!["**跨行", ""]);
         model.push_turn_for_session(Some(&session), &other_turn, OutputKind::Content, "**other", true);
         model.finish_turn_stream_for_session(Some(&session), &turn);
         model.finish_session_block(Some(&session));
@@ -6273,7 +6540,7 @@ mod tests {
         multiline.focus_session(Some(&session));
         multiline.push_turn_for_session(Some(&session), &turn, OutputKind::Content, "**跨行\n", true);
         multiline.push_turn_for_session(Some(&session), &turn, OutputKind::Content, "格式**", true);
-        assert_eq!(transcript_text(&multiline, 80), vec!["跨行", "格式"]);
+        assert_eq!(transcript_text(&multiline, 80), vec!["跨行", "格式", ""]);
         for line in multiline.transcript_visual_lines(80) {
             assert!(line.spans.iter().all(|span| span.style.add_modifier.contains(Modifier::BOLD)));
         }
@@ -6284,7 +6551,10 @@ mod tests {
             Some(&session), &turn, OutputKind::Content,
             "**before <plain-text>**literal**</plain-text>\nafter**", false,
         );
-        assert_eq!(transcript_text(&plain, 80), vec!["before **literal**", "after"]);
+        assert_eq!(
+            transcript_text(&plain, 80),
+            vec!["before **literal**", "after", ""]
+        );
         let lines = plain.transcript_visual_lines(80);
         let literal = lines.iter().flat_map(|line| &line.spans)
             .find(|span| span.content.as_ref().contains("**literal**")).unwrap();
@@ -6653,10 +6923,14 @@ mod tests {
                 "• two",
                 "",
                 "answer",
+                "",
             ]
         );
         model.show_thinking = false;
-        assert_eq!(transcript_text(&model, 80), vec![THINKING_HINT, "", "answer"]);
+        assert_eq!(
+            transcript_text(&model, 80),
+            vec![THINKING_HINT, "", "answer", ""]
+        );
 
         let mut empty = TuiModel::new(&config);
         empty.focus_session(Some(&session));
@@ -6669,7 +6943,7 @@ mod tests {
             "only answer",
             true,
         );
-        assert_eq!(transcript_text(&empty, 80), vec!["only answer"]);
+        assert_eq!(transcript_text(&empty, 80), vec!["only answer", ""]);
     }
 
     #[test]
@@ -6966,7 +7240,7 @@ mod tests {
         model.push_turn_for_session(Some(&session), &turn, OutputKind::Content, " more", true);
         assert_eq!(
             transcript_text(&model, 80),
-            vec!["reason", "", "answer more"],
+            vec!["reason", "", "answer more", ""],
             "the visible thinking boundary is independent of the completed model call"
         );
 
@@ -6976,7 +7250,7 @@ mod tests {
         model.push_turn_for_session(Some(&session), &turn, OutputKind::Content, "reply", false);
         assert_eq!(
             transcript_text(&model, 80),
-            vec!["reason", "", "answer more", "second", "", "reply"]
+            vec!["reason", "", "answer more", "", "second", "", "reply", ""]
         );
     }
 
@@ -8254,7 +8528,10 @@ mod tests {
         model.push_thinking_for_session(&session_id, &turn_id, "mid");
         model.push_thinking_for_session(&session_id, &turn_id, " more");
         model.push_turn_for_session(Some(&session_id), &turn_id, OutputKind::Content, "de\n```", true);
-        assert_eq!(transcript_text(&model, 80), vec!["mid more", "", "code"]);
+        assert_eq!(
+            transcript_text(&model, 80),
+            vec!["mid more", "", "code", ""]
+        );
         let buffer = render_buffer(&mut model);
         let code_row = (0..buffer.area.height)
             .find(|&y| buffer_row_text(&buffer, y).trim() == "code")
@@ -8273,7 +8550,7 @@ mod tests {
         whole.focus_session(Some(&session_id));
         whole.push_thinking_for_session(&session_id, &turn_id, "alpha\n\nbeta");
         assert_eq!(transcript_styles(&chunked), transcript_styles(&whole));
-        assert_eq!(transcript_text(&whole, 80), vec!["alpha", "", "beta"]);
+        assert_eq!(transcript_text(&whole, 80), vec!["alpha", "", "beta", ""]);
 
         let mut trimmed = TuiModel::new(&config);
         trimmed.focus_session(Some(&session_id));
@@ -8311,12 +8588,15 @@ mod tests {
         assert_eq!(surviving_turns.len(), 1);
         assert_eq!(
             model.transcript_visual_lines(80).len(),
-            1,
-            "one folded hint covers the surviving turn"
+            2,
+            "one folded hint and its trailing blank cover the surviving turn"
         );
 
         apply_thinking_view(&mut model, &config, &[], Some(&session_id), true);
-        assert_eq!(model.transcript_visual_lines(80).len(), MAX_TRANSCRIPT_LINES);
+        assert_eq!(
+            model.transcript_visual_lines(80).len(),
+            MAX_TRANSCRIPT_LINES + 1
+        );
     }
 
     #[test]
@@ -8581,6 +8861,24 @@ mod tests {
         assert!(collapsed.iter().all(|line| !line.contains("idea")));
         assert!(collapsed.iter().any(|line| line.contains("answer one")));
         assert!(collapsed.iter().any(|line| line.contains("answer two")));
+        for answer in [
+            "answer one",
+            "answer two",
+            "malformed answer",
+            "empty answer",
+            "plain answer",
+        ] {
+            assert_model_tail_after(&model, answer, 80);
+        }
+        for (index, row) in collapsed.iter().enumerate() {
+            if row == THINKING_HINT {
+                assert_eq!(
+                    collapsed.get(index + 1).map(String::as_str),
+                    Some(""),
+                    "collapsed hints keep their generated trailing blank"
+                );
+            }
+        }
 
         apply_thinking_view(&mut model, &config, &[], Some(&session_id), true);
         let expanded = visible_text(&model);
@@ -8591,6 +8889,8 @@ mod tests {
                 "{text} is visible after expanding"
             );
         }
+        assert_visible_tail_after(&expanded, "second idea");
+        assert_visible_tail_after(&expanded, "fourth idea");
 
         apply_thinking_view(&mut model, &config, &[], Some(&session_id), false);
         assert_eq!(
