@@ -248,7 +248,7 @@ fn selected_template(
 fn selected_turn_template(
     config: &ConfigSnapshot,
 ) -> Result<Vec<String>, StatusTemplateError> {
-    let raw = match config.raw_section("frontend_cli") {
+    let raw = match config.raw_section("frontend") {
         None => None,
         Some(Value::Object(section)) => section.get("turn_footer"),
         Some(_) => return Err(StatusTemplateError::ExpectedStringArray),
@@ -260,7 +260,7 @@ fn status_template_raw<'a>(
     config: &'a ConfigSnapshot,
     bar: Bar,
 ) -> Result<Option<&'a Value>, StatusTemplateError> {
-    match config.raw_section("frontend_cli") {
+    match config.raw_section("frontend") {
         None => Ok(None),
         Some(Value::Object(section)) => Ok(section.get(bar.field())),
         Some(_) => Err(StatusTemplateError::ExpectedStringArray),

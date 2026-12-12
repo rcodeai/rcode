@@ -5,7 +5,7 @@ description: Configure daemon transports, request limits, and scheduled prompts.
 
 # Daemon frontend configuration
 
-`[frontend_daemon]` controls the daemon's JSON-RPC transport, connection and request limits, and optional scheduled prompts. If the section is absent, the daemon uses its built-in defaults. **If you include `[frontend_daemon]`, you must provide `transport` and all four limit fields below; only `schedules` is optional.** This is a whole-section rule, not a partial-table override.
+`[frontend.daemon]` controls the daemon's JSON-RPC transport, connection and request limits, and optional scheduled prompts. If the section is absent, the daemon uses its built-in defaults. **If you include `[frontend.daemon]`, you must provide `transport` and all four limit fields below; only `schedules` is optional.** This is a whole-section rule, not a partial-table override. Shared status-bar and turn-footer templates are configured in `[frontend]`; see [shared frontend configuration](/configuration/frontend).
 
 | Setting | Type and default | Behavior and constraints | Reload |
 | --- | --- | --- | --- |
@@ -14,16 +14,16 @@ description: Configure daemon transports, request limits, and scheduled prompts.
 | `max_frame_bytes` | Integer; `1048576` (1 MiB) | Maximum size of one incoming JSON-RPC frame. Must be at least `1024` bytes. | Hot reload. |
 | `max_requests_per_second` | Integer; `20` | Per-connection request-rate limit, in requests per second. Must be at least `1`. Updated for existing connections without disconnecting them. | Hot reload. |
 | `max_request_burst` | Integer; `40` | Per-connection burst capacity. Must be at least `1`. Updated for existing connections without disconnecting them. | Hot reload. |
-| `schedules` | Array of tables; empty by default | Optional repeated `[[frontend_daemon.schedules]]` entries for periodic prompts. All schedule fields are required; `interval_secs` must be at least `1`. | Hot reload; changed schedules recreate their timers. |
+| `schedules` | Array of tables; empty by default | Optional repeated `[[frontend.daemon.schedules]]` entries for periodic prompts. All schedule fields are required; `interval_secs` must be at least `1`. | Hot reload; changed schedules recreate their timers. |
 
 ## Transport examples
 
-Each example is a complete `[frontend_daemon]` section, including all required limits.
+Each example is a complete `[frontend.daemon]` section, including all required limits.
 
 ### Loopback TCP (default)
 
 ```toml
-[frontend_daemon]
+[frontend.daemon]
 transport = { type = "tcp_loopback", port = 7878 }
 max_connections = 64
 max_frame_bytes = 1048576
@@ -42,7 +42,7 @@ Replace the `transport` line in the complete section above with this value; keep
 ### Standard input/output (NDJSON)
 
 ```toml
-[frontend_daemon]
+[frontend.daemon]
 transport = { type = "stdio_ndjson" }
 max_connections = 64
 max_frame_bytes = 1048576
@@ -55,7 +55,7 @@ When using `stdio_ndjson`, do not write diagnostic text to stdout: the client ex
 ### Unix domain socket
 
 ```toml
-[frontend_daemon]
+[frontend.daemon]
 transport = { type = "unix_socket", path = "/tmp/rcode-daemon.sock" }
 max_connections = 64
 max_frame_bytes = 1048576
@@ -67,17 +67,17 @@ This transport is supported on Unix systems only.
 
 ## Scheduled prompts
 
-Add one `[[frontend_daemon.schedules]]` table per periodic prompt, after the complete `[frontend_daemon]` section. The first prompt is submitted after one full interval; it does not run immediately at startup. Reloading a changed schedule list stops the old timers and creates timers for the new list.
+Add one `[[frontend.daemon.schedules]]` table per periodic prompt, after the complete `[frontend.daemon]` section. The first prompt is submitted after one full interval; it does not run immediately at startup. Reloading a changed schedule list stops the old timers and creates timers for the new list.
 
 ```toml
-[frontend_daemon]
+[frontend.daemon]
 transport = { type = "tcp_loopback", port = 7878 }
 max_connections = 64
 max_frame_bytes = 1048576
 max_requests_per_second = 20
 max_request_burst = 40
 
-[[frontend_daemon.schedules]]
+[[frontend.daemon.schedules]]
 id = "hourly-check-in"
 session_id = "replace-with-an-existing-session-id"
 interval_secs = 3600

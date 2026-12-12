@@ -691,6 +691,7 @@ fn all_event_payloads_roundtrip() {
     assert_roundtrip(LlmResponseChunkEvent {
         session_id: session_id.clone(),
         agent_id: agent_id.clone(),
+        llm_call_id: None,
         turn_id: turn_id.clone(),
         delta: "partial output".to_string(),
     });
@@ -713,6 +714,7 @@ fn all_event_payloads_roundtrip() {
     assert_roundtrip(LlmResponseCompletedEvent {
         session_id: session_id.clone(),
         agent_id: agent_id.clone(),
+        llm_call_id: None,
         turn_id: turn_id.clone(),
         message: DialogMessage {
             extra: completed_extra,
@@ -779,6 +781,93 @@ fn all_event_payloads_roundtrip() {
         key: Some("branch".to_string()),
     });
     assert_roundtrip(StatusBarUpdatedEvent { session_id: None, key: None });
+}
+
+#[test]
+fn llm_response_events_roundtrip_optional_call_identity() {
+    let session_id = SessionId::new("session-1");
+    let agent_id = AgentId::new("agent-root");
+    let turn_id = TurnId::new("turn-1");
+    let chunk_none = LlmResponseChunkEvent {
+        session_id: session_id.clone(),
+        agent_id: agent_id.clone(),
+        llm_call_id: None,
+        turn_id: turn_id.clone(),
+        delta: "partial output".to_string(),
+    };
+    let chunk_legacy_json = json!({
+        "session_id": session_id.clone(),
+        "agent_id": agent_id.clone(),
+        "turn_id": turn_id.clone(),
+        "delta": "partial output",
+    });
+    assert_eq!(
+        serde_json::to_value(&chunk_none).expect("chunk event serializes"),
+        chunk_legacy_json
+    );
+    assert_roundtrip(chunk_none.clone());
+    let legacy_chunk: LlmResponseChunkEvent =
+        serde_json::from_value(chunk_legacy_json.clone()).expect("legacy chunk deserializes");
+    assert_eq!(legacy_chunk, chunk_none);
+    assert_eq!(
+        serde_json::to_value(legacy_chunk).expect("legacy chunk reserializes"),
+        chunk_legacy_json
+    );
+
+    let identified_chunk = LlmResponseChunkEvent {
+        llm_call_id: Some(17),
+        ..chunk_none
+    };
+    let identified_chunk_json =
+        serde_json::to_value(&identified_chunk).expect("identified chunk serializes");
+    assert_eq!(identified_chunk_json["llm_call_id"].as_u64(), Some(17));
+    assert_roundtrip(identified_chunk);
+
+    let message = DialogMessage::assistant("final output", Vec::new(), 99);
+    let usage = TokenUsage {
+        input_tokens: 10,
+        output_tokens: 2,
+        ..TokenUsage::default()
+    };
+    let completed_none = LlmResponseCompletedEvent {
+        session_id: session_id.clone(),
+        agent_id: agent_id.clone(),
+        turn_id: turn_id.clone(),
+        llm_call_id: None,
+        message: message.clone(),
+        finish_reason: FinishReason::Stop,
+        usage,
+    };
+    let completed_legacy_json = json!({
+        "session_id": session_id,
+        "agent_id": agent_id,
+        "turn_id": turn_id,
+        "message": message,
+        "finish_reason": "stop",
+        "usage": usage,
+    });
+    assert_eq!(
+        serde_json::to_value(&completed_none).expect("completed event serializes"),
+        completed_legacy_json
+    );
+    assert_roundtrip(completed_none.clone());
+    let legacy_completed: LlmResponseCompletedEvent =
+        serde_json::from_value(completed_legacy_json.clone())
+            .expect("legacy completed event deserializes");
+    assert_eq!(legacy_completed, completed_none);
+    assert_eq!(
+        serde_json::to_value(legacy_completed).expect("legacy completed event reserializes"),
+        completed_legacy_json
+    );
+
+    let identified_completed = LlmResponseCompletedEvent {
+        llm_call_id: Some(17),
+        ..completed_none
+    };
+    let identified_completed_json =
+        serde_json::to_value(&identified_completed).expect("identified completion serializes");
+    assert_eq!(identified_completed_json["llm_call_id"].as_u64(), Some(17));
+    assert_roundtrip(identified_completed);
 }
 
 #[test]

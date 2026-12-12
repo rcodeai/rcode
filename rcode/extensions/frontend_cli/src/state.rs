@@ -2,7 +2,7 @@
 //!
 //! Spec: CLI-API-03, CLI-ACC-01, CLI-ACC-02
 
-use crate::config::CliConfig;
+use crate::config::ResolvedFrontendConfig;
 use crate::history::History;
 use rcode_protocol::{SessionId, SessionMeta, TurnId};
 use std::collections::{HashMap, HashSet};
@@ -15,7 +15,7 @@ use uuid::Uuid;
 /// Per-session domain state never lives here; this is focus/display bookkeeping only
 /// (`CLI-API-03`, `EXT-INV-05`).
 pub(crate) struct CliState {
-    pub(crate) config: CliConfig,
+    pub(crate) config: ResolvedFrontendConfig,
     pub(crate) sessions: Vec<SessionMeta>,
     pub(crate) focused: Option<SessionId>,
     /// Turns submitted by this frontend, keyed by session; used to match completions.
@@ -35,7 +35,7 @@ pub(crate) struct CliState {
 impl Default for CliState {
     fn default() -> Self {
         Self {
-            config: CliConfig::default(),
+            config: ResolvedFrontendConfig::default(),
             sessions: Vec::new(),
             focused: None,
             active_turns: HashMap::new(),

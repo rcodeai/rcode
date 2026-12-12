@@ -35,7 +35,7 @@ pub use io::CliIo;
 
 use crate::bus::EventStreams;
 use crate::checkpoint::{DrainControl, HistoryCheckpointParticipant};
-use crate::config::{read_section, system_home, CONFIG_NAMESPACE};
+use crate::config::{read_section, system_home, ResolvedFrontendConfig, CONFIG_NAMESPACE};
 use crate::plain::PlainSurface;
 use crate::runtime::Ui;
 use crate::state::{lock, CliState};
@@ -237,7 +237,7 @@ impl Extension for FrontendCliExtension {
 fn load_config(
     scope: &Scope,
     resolution: &ConfigResolutionContext,
-) -> CoreResult<CliConfig> {
+) -> CoreResult<ResolvedFrontendConfig> {
     read_section(scope.config().raw_section(CONFIG_NAMESPACE), resolution)
         .map_err(|error| CoreError::Config(error.to_string()))
 }
@@ -298,7 +298,7 @@ fn stdio_terminal_available() -> bool {
     false
 }
 
-/// `config.validate` validator for the `"frontend_cli"` namespace (`CLI-API-02`).
+/// `config.validate` validator for CLI-owned settings under `"frontend.cli"` and shared settings
 fn validate_config(
     payload: &mut ConfigValidationPayload,
     resolution: &ConfigResolutionContext,
@@ -418,7 +418,7 @@ mod tests {
         let mut document = rcode_core::ConfigDocument::new();
         document.insert(
             CONFIG_NAMESPACE.to_string(),
-            serde_json::json!({ "history_file": "~/state/cli-history" }),
+            serde_json::json!({ "cli": { "history_file": "~/state/cli-history" } }),
         );
         let scope = Scope::new_root(document);
         let extension = FrontendCliExtension::with_home(None);
@@ -432,7 +432,7 @@ mod tests {
         let mut document = rcode_core::ConfigDocument::new();
         document.insert(
             CONFIG_NAMESPACE.to_string(),
-            serde_json::json!({ "history_file": "~/state/cli-history" }),
+            serde_json::json!({ "cli": { "history_file": "~/state/cli-history" } }),
         );
         let scope = Scope::new_root(document);
         let extension = FrontendCliExtension::with_home(Some(std::path::PathBuf::from(
@@ -440,9 +440,26 @@ mod tests {
         )));
         extension.init(&scope).await.expect("home reference resolves");
         assert_eq!(
-            lock(&extension.state).config.history_file,
+            lock(&extension.state).config.cli.history_file,
             Some(std::path::PathBuf::from("/home/user/state/cli-history"))
         );
+    }
+
+    #[tokio::test]
+    async fn init_ignores_the_legacy_frontend_cli_namespace() {
+        let mut document = rcode_core::ConfigDocument::new();
+        document.insert(
+            "frontend_cli".to_string(),
+            serde_json::json!({ "prompt": "legacy> " }),
+        );
+        let scope = Scope::new_root(document);
+        let extension = FrontendCliExtension::with_home(Some(std::path::PathBuf::from(
+            "/home/user",
+        )));
+
+        extension.init(&scope).await.expect("legacy namespace is ignored");
+
+        assert_eq!(lock(&extension.state).config.cli.prompt, crate::config::DEFAULT_PROMPT);
     }
 
     #[tokio::test]
@@ -453,7 +470,7 @@ mod tests {
         )));
         extension.init(&scope).await.expect("default path resolves");
         assert_eq!(
-            lock(&extension.state).config.local_state_dir,
+            lock(&extension.state).config.cli.local_state_dir,
             std::path::PathBuf::from("/home/user/.rcode/local")
         );
         assert!(scope.config().raw_section(CONFIG_NAMESPACE).is_none());

@@ -53,7 +53,7 @@ The chatbot preset already supplies the JSONL session-store defaults (`backend =
 | Command | Action |
 | --- | --- |
 | `/help` | Show the command list. |
-| `/config` | Show the active `[frontend_cli]` configuration. |
+| `/config` | Show the flat resolved CLI settings and shared frontend templates. |
 | `/new [title]` | Create a session with an optional title and focus it. |
 | `/sessions` | List known sessions and show which one is focused. |
 | `/switch <id>` | Focus a known session by its ID. |
@@ -82,13 +82,13 @@ The default bindings are:
 | `Up` / `Down` | Navigate input history; while the completion popup is open, move through candidates. |
 | `PageUp` / `PageDown` | Scroll the transcript up or down. |
 
-For a TUI-enabled build, customize these bindings in `~/.rcode/shared/config.toml` (or the explicitly selected file) under `[frontend_cli.keybindings]`:
+For a TUI-enabled build, customize these bindings in `~/.rcode/shared/config.toml` (or the explicitly selected file) under `[frontend.cli.keybindings]`:
 
 ```toml
-[frontend_cli]
+[frontend.cli]
 enable_mouse_scroll = true
 
-[frontend_cli.keybindings]
+[frontend.cli.keybindings]
 submit = "enter"
 newline = "shift+enter"
 clear_input = "ctrl+c"
@@ -109,6 +109,6 @@ The TUI provides floating slash-command completions and usage hints above the pr
 
 On TUI startup, `rcode` enables Kitty keyboard disambiguation (`DISAMBIGUATE_ESCAPE_CODES`), so terminals supporting the Kitty keyboard protocol—such as Kitty, Ghostty, WezTerm, Alacritty, iTerm2 with CSI-u, and Windows Terminal—can distinguish `Shift+Enter` from `Enter`. If your terminal or multiplexer does not forward modified `Enter` chords (for example, macOS Terminal.app or `tmux` without `extended-keys`), rebind `submit` (for example, `submit = "ctrl+s"`), which automatically defaults `newline` to `"enter"`, or set an explicit chord for `newline`.
 
-Mouse-wheel transcript scrolling is optional and disabled by default. Set `enable_mouse_scroll = true` in `[frontend_cli]` to enable it; the setting hot-reloads.
+Mouse-wheel transcript scrolling is optional and disabled by default. Set `enable_mouse_scroll = true` in `[frontend.cli]` to enable it; the setting hot-reloads.
 
 For optional terminal-native mouse selection examples, see [Terminal-native mouse selection](/configuration/frontend-cli#terminal-native-mouse-selection).

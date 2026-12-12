@@ -51,8 +51,8 @@ fn initial_config(data_dir: &Path, history_file: &Path, checkpoint_dir: &Path) -
         }),
     );
     config.insert(
-        "frontend_cli".to_string(),
-        serde_json::json!({"history_file": history_file.to_string_lossy()}),
+        "frontend".to_string(),
+        serde_json::json!({"cli": {"history_file": history_file.to_string_lossy()}}),
     );
     config.insert(
         "checkpoint".to_string(),

@@ -36,11 +36,11 @@ mod unix {
         } else {
             // Avoid the fixed default TCP port without overriding any session-store default.
             command
-                .env("RCODE__FRONTEND_DAEMON__TRANSPORT__TYPE", "stdio_ndjson")
-                .env("RCODE__FRONTEND_DAEMON__MAX_CONNECTIONS", "64")
-                .env("RCODE__FRONTEND_DAEMON__MAX_FRAME_BYTES", "1048576")
-                .env("RCODE__FRONTEND_DAEMON__MAX_REQUESTS_PER_SECOND", "20")
-                .env("RCODE__FRONTEND_DAEMON__MAX_REQUEST_BURST", "40");
+                .env("RCODE__FRONTEND__DAEMON__TRANSPORT__TYPE", "stdio_ndjson")
+                .env("RCODE__FRONTEND__DAEMON__MAX_CONNECTIONS", "64")
+                .env("RCODE__FRONTEND__DAEMON__MAX_FRAME_BYTES", "1048576")
+                .env("RCODE__FRONTEND__DAEMON__MAX_REQUESTS_PER_SECOND", "20")
+                .env("RCODE__FRONTEND__DAEMON__MAX_REQUEST_BURST", "40");
         }
         for &(name, value) in overrides {
             command.env(name, value);
@@ -185,7 +185,7 @@ mod unix {
             path,
             format!(
                 concat!(
-                    "[frontend_daemon]\n",
+                    "[frontend.daemon]\n",
                     "transport = {{ type = \"stdio_ndjson\" }}\n",
                     "max_connections = 64\n",
                     "max_frame_bytes = 1048576\n",

@@ -1,4 +1,5 @@
 use super::*;
+use crate::config::SharedFrontendTemplates;
 use async_trait::async_trait;
 use rcode_core::{ConfigDocument, ScopeFilter};
 use rcode_protocol::{
@@ -394,10 +395,10 @@ impl Surface for TestSurface {
         let _ = self.views.send(ViewSnapshot {
             focused: view.focused.cloned(),
             sessions: view.sessions.iter().map(|meta| meta.session_id.clone()).collect(),
-            local_state_dir: view.config.local_state_dir.clone(),
+            local_state_dir: view.config.cli.local_state_dir.clone(),
             status: (*view.status_items).clone(),
-            top_status_bar: view.config.top_status_bar.clone(),
-            bottom_status_bar: view.config.status_bar.clone(),
+            top_status_bar: view.config.shared.top_status_bar.clone(),
+            bottom_status_bar: view.config.shared.status_bar.clone(),
             sync_count,
         });
         Ok(())
@@ -714,6 +715,7 @@ impl SharedCommand for TestCloseCommand {
                     agent_id: AgentId::new("agent-0"),
                     turn_id: TurnId::new("turn-old"),
                     delta: "late deleted content".to_string(),
+                    llm_call_id: None,
                 },
             ).await?;
         }
@@ -777,8 +779,8 @@ impl Harness {
             local_state_dir: directory.to_path_buf(),
             ..CliConfig::default()
         };
-        let mut document = ConfigDocument::new();
-        document.insert(CONFIG_NAMESPACE.to_string(), serde_json::to_value(config).expect("config serializes"));
+        let document =
+            frontend_config_document(&config, &SharedFrontendTemplates::default());
         let scope = Scope::new_root(document);
         let controller = Arc::new(TestController {
             live: Mutex::new(live),
@@ -941,14 +943,19 @@ impl Harness {
                 .expect("configuration freezes before template reload");
             self.config_frozen = true;
         }
-        let mut config = lock(&self.state).config.clone();
-        config.top_status_bar = top;
-        config.status_bar = bottom;
-        let mut document = ConfigDocument::new();
-        document.insert(
-            CONFIG_NAMESPACE.to_string(),
-            serde_json::to_value(config).expect("config serializes"),
-        );
+        let (config, turn_footer) = {
+            let state = lock(&self.state);
+            (
+                state.config.cli.clone(),
+                state.config.shared.turn_footer.clone(),
+            )
+        };
+        let shared = SharedFrontendTemplates {
+            top_status_bar: top,
+            status_bar: bottom,
+            turn_footer,
+        };
+        let document = frontend_config_document(&config, &shared);
         self.scope
             .config_store()
             .propose_reload(&self.scope, document)
@@ -969,6 +976,33 @@ impl Harness {
         tokio::time::timeout(WAIT, self.task).await
             .expect("frontend exits").expect("frontend task joins").expect("frontend succeeds");
     }
+}
+
+fn frontend_config_document(
+    config: &CliConfig,
+    shared: &SharedFrontendTemplates,
+) -> ConfigDocument {
+    let mut frontend = Map::new();
+    frontend.insert(
+        "cli".to_string(),
+        serde_json::to_value(config).expect("CLI config serializes"),
+    );
+    frontend.insert(
+        "top_status_bar".to_string(),
+        serde_json::to_value(&shared.top_status_bar).expect("top template serializes"),
+    );
+    frontend.insert(
+        "status_bar".to_string(),
+        serde_json::to_value(&shared.status_bar).expect("status template serializes"),
+    );
+    frontend.insert(
+        "turn_footer".to_string(),
+        serde_json::to_value(&shared.turn_footer).expect("footer template serializes"),
+    );
+
+    let mut document = ConfigDocument::new();
+    document.insert(CONFIG_NAMESPACE.to_string(), Value::Object(frontend));
+    document
 }
 
 fn state_file(directory: &Path) -> PathBuf { directory.join("frontend-cli-state.json") }
@@ -1413,8 +1447,8 @@ async fn hot_directory_switch_does_not_migrate_state_or_change_focus() {
     let old = std::fs::read(state_file(&first)).expect("startup state exists");
     harness.scope.config_store().freeze_startup().expect("configuration freezes");
     let config = CliConfig { local_state_dir: second.clone(), ..CliConfig::default() };
-    let mut document = ConfigDocument::new();
-    document.insert(CONFIG_NAMESPACE.to_string(), serde_json::to_value(config).expect("config serializes"));
+    let document =
+        frontend_config_document(&config, &SharedFrontendTemplates::default());
     harness.scope.config_store().propose_reload(&harness.scope, document).await.expect("directory reload commits");
     let view = harness.next_view(|view| view.local_state_dir == second).await;
     assert_eq!(view.focused, Some(a.session_id));
@@ -1626,6 +1660,7 @@ async fn a_new_session_can_reuse_an_id_after_deleted_events_are_discarded() {
         LlmResponseChunkEvent {
             session_id: a.session_id,
             agent_id: AgentId::new("agent-new"),
+            llm_call_id: None,
             turn_id: TurnId::new("turn-new"),
             delta: "new incarnation content".to_string(),
         },
@@ -2270,6 +2305,7 @@ async fn first_external_attach_answer_and_terminal_bind_before_status_event() {
                 session_id: session.session_id.clone(),
                 agent_id: agent_id.clone(),
                 turn_id: turn_id.clone(),
+                llm_call_id: None,
                 message,
                 finish_reason: rcode_protocol::FinishReason::Stop,
                 usage: rcode_protocol::TokenUsage::default(),

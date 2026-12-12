@@ -115,6 +115,7 @@ enum ProviderCacheCandidate {
 /// One successful provider attempt plus whether that attempt already streamed thinking.
 struct LlmSuccess {
     response: LlmResponse,
+    llm_call_id: u64,
     thinking_streamed: bool,
     request_output_duration_ns: Option<NonZeroU64>,
     cache_candidate: Option<ProviderCacheCandidate>,
@@ -135,6 +136,7 @@ struct ProviderAttempt {
     request: LlmRequest,
     provider: Arc<dyn LlmProvider>,
     capability: Option<NativeContinuationCapability>,
+    llm_call_id: u64,
     request_output_duration_ns: Option<NonZeroU64>,
     cache_candidate: Option<ProviderCacheCandidate>,
 }
@@ -1010,6 +1012,7 @@ impl RuntimeCore {
         let mut last_content: Option<String> = None;
         let mut pinned_provider: Option<PinnedNativeProvider> = None;
         let mut committed_native: Vec<CommittedNativeState> = Vec::new();
+        let mut next_llm_call_id = Some(0_u64);
 
         for iteration in 1..=max_iterations.max(1) {
             if turn_scope.cancellation().is_cancelled() {
@@ -1266,6 +1269,7 @@ impl RuntimeCore {
                         &request,
                         prompt_cache.context(),
                         config,
+                        &mut next_llm_call_id,
                     )
                     .await
                 {
@@ -1276,6 +1280,7 @@ impl RuntimeCore {
                             request,
                             provider: provider_impl,
                             capability,
+                            llm_call_id: success.llm_call_id,
                             request_output_duration_ns: success.request_output_duration_ns,
                             cache_candidate: success.cache_candidate,
                         });
@@ -1536,6 +1541,7 @@ impl RuntimeCore {
                     session_id: session.session_id.clone(),
                     agent_id: agent.agent_id.clone(),
                     turn_id: turn_id.clone(),
+                    llm_call_id: attempt.as_ref().map(|attempt| attempt.llm_call_id),
                     message: assistant,
                     finish_reason: response.finish_reason,
                     usage: response.usage,
@@ -1616,6 +1622,7 @@ impl RuntimeCore {
         request: &LlmRequest,
         cache_context: &PromptCacheContext,
         config: &AgentRuntimeConfig,
+        next_llm_call_id: &mut Option<u64>,
     ) -> Result<LlmSuccess, LlmFailure> {
         let timeout_ms = config.request_timeout_ms;
         let mut attempt = 0u32;
@@ -1624,6 +1631,21 @@ impl RuntimeCore {
             if turn_scope.cancellation().is_cancelled() {
                 return Err(LlmFailure::Cancelled);
             }
+            let llm_call_id = match *next_llm_call_id {
+                Some(id) => {
+                    *next_llm_call_id = id.checked_add(1);
+                    id
+                }
+                None => {
+                    return Err(LlmFailure::Error {
+                        error: CoreError::LimitExceeded {
+                            resource: "llm_call_id".to_string(),
+                            limit: usize::MAX,
+                        },
+                        emitted_progress,
+                    });
+                }
+            };
             let result = if config.stream_responses {
                 self.stream_llm(
                     turn_scope,
@@ -1634,6 +1656,7 @@ impl RuntimeCore {
                     request,
                     cache_context,
                     timeout_ms,
+                    llm_call_id,
                 )
                 .await
             } else {
@@ -1649,6 +1672,7 @@ impl RuntimeCore {
                         Ok(response) => response
                             .map(|cached| LlmSuccess {
                                 response: cached.response,
+                                llm_call_id,
                                 thinking_streamed: false,
                                 request_output_duration_ns: None,
                                 cache_candidate: cached
@@ -1701,6 +1725,7 @@ impl RuntimeCore {
         request: &LlmRequest,
         cache_context: &PromptCacheContext,
         timeout_ms: u64,
+        llm_call_id: u64,
     ) -> Result<LlmSuccess, LlmFailure> {
         let stream = tokio::select! {
             biased;
@@ -1750,6 +1775,7 @@ impl RuntimeCore {
                                 session_id: session.session_id.clone(),
                                 agent_id: agent.agent_id.clone(),
                                 turn_id: turn_id.clone(),
+                                llm_call_id: Some(llm_call_id),
                                 delta,
                             },
                         )
@@ -1811,6 +1837,7 @@ impl RuntimeCore {
                 let request_output_duration_ns = response.request_output_duration_ns;
                 Ok(LlmSuccess {
                     response,
+                    llm_call_id,
                     thinking_streamed,
                     request_output_duration_ns,
                     cache_candidate: candidate,

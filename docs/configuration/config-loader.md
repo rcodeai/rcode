@@ -16,7 +16,7 @@ The `[config_loader]` table supports partial TOML overrides. Omitted values keep
 | `path` | Optional path override; unset by default (then uses the default home path) | Selects the TOML file before the loader reads it. Set it with `RCODE_CONFIG` or `RCODE__CONFIG_LOADER__PATH`; **do not put `path` in the selected TOML file**, because the loader must know the file location before reading that file. | **Restart required.** The selected path and watcher target are fixed for the process lifetime. |
 | `watch_enabled` | Boolean; `true` | Watches the selected file for changes and reloads it automatically. Set to `false` to disable automatic watching; manual reload triggers remain available. | Hot reload. |
 | `debounce_ms` | Integer; `200` | Coalesces bursts of file-system change events. Must be at least `20` milliseconds. | Hot reload. |
-| `env_prefix` | String; `"RCODE__"` | Prefix for ordinary structured environment overrides such as `RCODE__FRONTEND_CLI__SHOW_TOOL_OUTPUT`. An empty string disables those overrides. The fixed path selectors `RCODE_CONFIG` and `RCODE__CONFIG_LOADER__PATH` remain available. | Hot reload. It cannot itself be changed with a structured environment override. |
+| `env_prefix` | String; `"RCODE__"` | Prefix for ordinary structured environment overrides such as `RCODE__FRONTEND__CLI__SHOW_TOOL_OUTPUT`. An empty string disables those overrides. The fixed path selectors `RCODE_CONFIG` and `RCODE__CONFIG_LOADER__PATH` remain available. | Hot reload. It cannot itself be changed with a structured environment override. |
 
 For example, configure watching and debounce behavior in TOML, and choose the file separately in the shell:
 
@@ -29,8 +29,8 @@ env_prefix = "RCODE__"
 
 ```sh
 export RCODE_CONFIG="/path/to/custom-config.toml"
-# Ordinary structured environment overrides use the configured prefix.
-export RCODE__FRONTEND_CLI__SHOW_TOOL_OUTPUT=false
+export RCODE__FRONTEND__TOP_STATUS_BAR='["{session}"]'
+export RCODE__FRONTEND__CLI__SHOW_TOOL_OUTPUT=false
 ```
 
 `RCODE__CONFIG_LOADER__PATH` is an alternative file selector if you do not set `RCODE_CONFIG`:

@@ -48,12 +48,13 @@ Each value is parsed as JSON first. If it is not valid JSON, it is used as a pla
 ```sh
 export RCODE__LLM_PROVIDERS__PROVIDERS__OPENAI__KIND=openai
 export RCODE__AGENT_RUNTIME__MAX_RETRIES=0
-export RCODE__FRONTEND_CLI__SHOW_TOOL_OUTPUT=false
+export RCODE__FRONTEND__TOP_STATUS_BAR='["{session}"]'
+export RCODE__FRONTEND__CLI__SHOW_TOOL_OUTPUT=false
 export RCODE__TOOL_RUNTIME__ALLOWED_COMMANDS='["git","rg"]'
 export RCODE__SESSION_STORE__MAX_MESSAGES_PER_CONTEXT=200
 ```
 
-The first variable targets `llm_providers.providers.openai.kind`; `openai` is not JSON, so it falls back to a string. `0` becomes an integer, `false` a boolean, and the quoted allowlist a string array. Structured rcode overrides are read only by presets that include `rcode-config-loader`.
+The `RCODE__FRONTEND__TOP_STATUS_BAR` variable targets `frontend.top_status_bar`; its JSON array sets the template to `["{session}"]`. `false` becomes a boolean, `0` an integer, and the quoted allowlist a string array. Structured rcode overrides are read only by presets that include `rcode-config-loader`.
 
 ## Command-based string values
 
@@ -71,10 +72,11 @@ These sections support partial TOML tables: include only the values you want to 
 - `[agent_runtime]`
 - `[checkpoint]`
 - `[config_loader]`
-- `[frontend_cli]`
+- `[frontend]` for shared status-bar and turn-footer templates
+- `[frontend.cli]`
 - `[observability]`
 
-By contrast, `[tool_runtime]` uses built-in defaults when omitted and requires all 8 fields when present. `[frontend_daemon]` also requires a complete table when present. See the individual pages for copyable complete examples.
+`[tool_runtime]` uses built-in defaults when omitted and requires all 8 fields when present. `[frontend.daemon]` uses built-in defaults when omitted; if present, it requires `transport` and all four limit fields, while `schedules` is optional. See the individual pages for copyable complete examples.
 
 `[session_store]` has a different rule: the effective configuration must contain both `backend` and `fsync_on_append`. The chatbot and daemon `PresetDefaults` provide `backend = "jsonl"` and `fsync_on_append = true`, so a table in either preset can change only optional settings. A custom preset without those preset values must provide both fields itself; this section does not have a whole-section built-in default.
 
@@ -92,7 +94,7 @@ These settings require a process restart to take effect:
 | `checkpoint.directory` | The checkpoint storage location is fixed for the running process. |
 | `session_store.backend` | Changing the persistence implementation cannot replace the active store safely. |
 | `session_store.data_dir` | Existing sessions and the active store keep using the current storage location. |
-| `frontend_daemon.transport` | The daemon's listening or input/output transport is already configured. |
+| `frontend.daemon.transport` | The daemon's listening or input/output transport is already configured. |
 | `observability.format` | The logging output format is initialized for the process. |
 | `observability.log_file` | The active log destination is already open/configured. |
 
@@ -100,7 +102,7 @@ Other settings documented on the configuration pages are hot-reloadable. Some ha
 
 ## Configuration sections
 
-Each page documents one section, including its defaults, constraints, examples, and reload behavior.
+The pages below document the shared frontend templates and each configuration component's settings, including defaults, constraints, examples, and reload behavior.
 
 | Section | Page | What it controls |
 | --- | --- | --- |
@@ -110,6 +112,7 @@ Each page documents one section, including its defaults, constraints, examples, 
 | `tool_runtime` | [Tool runtime](/configuration/tool-runtime) | Workspace boundaries, built-in tools, and executable allowlists. |
 | `checkpoint` | [Checkpoint](/configuration/checkpoint) | Graceful checkpoint storage and restore behavior. |
 | `config_loader` | [Config loader](/configuration/config-loader) | Config file watching, reload timing, and environment prefix. |
-| `frontend_cli` | [CLI frontend](/configuration/frontend-cli) | Interactive terminal behavior. |
-| `frontend_daemon` | [Daemon frontend](/configuration/frontend-daemon) | Daemon transport, request limits, and server behavior. |
+| `frontend` | [Frontend](/configuration/frontend) | Shared status-bar and per-turn footer templates. |
+| `frontend.cli` | [CLI frontend](/configuration/frontend-cli) | Interactive terminal behavior. |
+| `frontend.daemon` | [Daemon frontend](/configuration/frontend-daemon) | Daemon transport, request limits, and server behavior. |
 | `observability` | [Observability](/configuration/observability) | Log verbosity, output format, and log destination. |

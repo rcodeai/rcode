@@ -216,9 +216,9 @@ fn configured_history_path(
     resolution: &ConfigResolutionContext,
 ) -> CoreResult<Option<PathBuf>> {
     read_section(scope.config().raw_section(CONFIG_NAMESPACE), resolution)
-        .map(|config| config.history_file)
+        .map(|config| config.cli.history_file)
         .map_err(|_| CoreError::Config(
-            "invalid 'frontend_cli' checkpoint configuration".to_string(),
+            "invalid 'frontend.cli' checkpoint configuration".to_string(),
         ))
 }
 

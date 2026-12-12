@@ -756,6 +756,7 @@ mod tests {
         LlmResponseChunkEvent {
             session_id: session(),
             agent_id: agent(),
+            llm_call_id: None,
             turn_id: turn(),
             delta: delta.to_string(),
         }
@@ -766,6 +767,7 @@ mod tests {
             session_id: session(),
             agent_id: agent(),
             turn_id: turn(),
+            llm_call_id: None,
             message: DialogMessage::assistant("X", Vec::new(), 0),
             finish_reason: FinishReason::Stop,
             usage: TokenUsage::default(),
@@ -873,12 +875,45 @@ mod tests {
     async fn ready_transcript_events_merge_by_envelope_id() {
         let (scope, mut events) = streams();
         publish(&scope, &topics::LLM_THINKING_CHUNK, thinking("A")).await;
-        publish(&scope, &topics::LLM_RESPONSE_CHUNK, chunk("X")).await;
+        let mut identified_chunk = chunk("X");
+        identified_chunk.llm_call_id = Some(41);
+        publish(&scope, &topics::LLM_RESPONSE_CHUNK, identified_chunk).await;
         publish(&scope, &topics::LLM_THINKING_CHUNK, thinking("B")).await;
-        publish(&scope, &topics::LLM_RESPONSE_COMPLETED, completed()).await;
+        let mut identified_completion = completed();
+        identified_completion.llm_call_id = Some(41);
+        publish(
+            &scope,
+            &topics::LLM_RESPONSE_COMPLETED,
+            identified_completion,
+        )
+        .await;
 
+        let mut labels = Vec::new();
+        for index in 0..4 {
+            let event = events
+                .next()
+                .await
+                .expect("stream is open")
+                .expect("an event");
+            match index {
+                1 => match &event.event {
+                    BusEvent::LlmChunk(payload) => {
+                        assert_eq!(payload.llm_call_id, Some(41));
+                    }
+                    _ => panic!("ready answer chunk is delivered as a typed LLM event"),
+                },
+                3 => match &event.event {
+                    BusEvent::LlmCompleted(payload) => {
+                        assert_eq!(payload.llm_call_id, Some(41));
+                    }
+                    _ => panic!("ready answer completion is delivered as a typed LLM event"),
+                },
+                _ => {}
+            }
+            labels.push(label(event.event));
+        }
         assert_eq!(
-            take(&mut events, 4).await,
+            labels,
             vec![
                 "thinking:A".to_string(),
                 "chunk:X".to_string(),
@@ -950,6 +985,7 @@ mod tests {
             LlmResponseChunkEvent {
                 session_id: session_id.clone(),
                 agent_id: child_agent_id.clone(),
+                llm_call_id: None,
                 turn_id: turn(),
                 delta: "child-prefix".to_string(),
             },
@@ -961,6 +997,7 @@ mod tests {
             LlmResponseChunkEvent {
                 session_id: session_id.clone(),
                 agent_id: AgentId::new("grandchild"),
+                llm_call_id: None,
                 turn_id: turn(),
                 delta: "nested".to_string(),
             },
@@ -973,6 +1010,7 @@ mod tests {
             LlmResponseChunkEvent {
                 session_id: session_id.clone(),
                 agent_id: child_agent_id.clone(),
+                llm_call_id: None,
                 turn_id: turn(),
                 delta: "sibling".to_string(),
             },
@@ -985,6 +1023,7 @@ mod tests {
             LlmResponseChunkEvent {
                 session_id: session_id.clone(),
                 agent_id: AgentId::new("wrong-agent"),
+                llm_call_id: None,
                 turn_id: turn(),
                 delta: "wrong-agent".to_string(),
             },
@@ -1053,6 +1092,7 @@ mod tests {
             LlmResponseChunkEvent {
                 session_id: session_id.clone(),
                 agent_id: child_agent_id.clone(),
+                llm_call_id: None,
                 turn_id: turn(),
                 delta: "child-prefix".to_string(),
             },
@@ -1065,6 +1105,7 @@ mod tests {
             LlmResponseChunkEvent {
                 session_id: session_id.clone(),
                 agent_id: child_agent_id.clone(),
+                llm_call_id: None,
                 turn_id: turn(),
                 delta: "unrelated".to_string(),
             },
@@ -1122,6 +1163,7 @@ mod tests {
                 LlmResponseChunkEvent {
                     session_id: session(),
                     agent_id: agent(),
+                    llm_call_id: None,
                     turn_id: turn(),
                     delta: format!("child-{index}"),
                 },

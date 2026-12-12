@@ -103,6 +103,13 @@ impl HookRegistry {
         }
         Ok(())
     }
+    /// Atomically checks for a registered handler under `key.name()` (`CORE-API-05`).
+    /// This name-based query is conservative across payload types and does not invoke
+    /// handlers or reserve the result against later registration.
+    pub fn has_handlers<P: Send + 'static>(&self, key: &HookKey<P>) -> bool {
+        let inner = lock_or_recover(&self.inner);
+        inner.slots.contains_key(key.name())
+    }
     /// Runs every hook registered under `key` against the in-flight payload (`CORE-ACC-02`).
     pub async fn trigger<P: Send + 'static>(
         &self,

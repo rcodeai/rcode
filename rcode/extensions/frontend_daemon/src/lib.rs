@@ -34,8 +34,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
 use std::time::Duration as StdDuration;
 
-/// Configuration namespace owned by this extension (`DMN-API-02`).
-pub(crate) const CONFIG_NAMESPACE: &str = "frontend_daemon";
+/// Raw parent namespace containing shared and component-owned frontend settings.
+pub(crate) const FRONTEND_CONFIG_NAMESPACE: &str = "frontend";
+/// Canonical nested configuration path owned by this extension (`DMN-API-02`).
+pub(crate) const CONFIG_NAMESPACE: &str = "frontend.daemon";
+const DAEMON_CONFIG_SECTION: &str = "daemon";
 /// Canonical extension identity (`DMN-API-01`).
 pub(crate) const EXTENSION_NAME: &str = "frontend_daemon";
 /// `source_frontend` recorded on every submitted turn (`DMN-API-03`).
@@ -203,7 +206,7 @@ pub struct ScheduledTrigger {
     pub enabled: bool,
 }
 
-/// Hot-reloadable `"frontend_daemon"` configuration (`DMN-API-02`).
+/// Hot-reloadable `[frontend.daemon]` configuration (`DMN-API-02`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DaemonConfig {
     pub transport: DaemonTransport,
@@ -273,12 +276,28 @@ impl DaemonConfig {
     }
 }
 
-/// Restart equivalence for `["frontend_daemon", "transport"]` (`DMN-API-04`, `DMN-DEC-06`).
+/// Resolves the optional daemon child from the raw shared frontend section.
 ///
-/// An absent `"frontend_daemon"` section uses the default transport. A present section must
-/// declare a valid transport. Serde ignores unknown transport fields and tag/field order;
-/// Unix socket paths compare lexically through `Path` equality without canonicalization or
-/// any filesystem/socket I/O (`CORE-API-07`).
+/// Shared-only `[frontend]` settings do not make the daemon child present.
+fn daemon_section(frontend: Option<&Value>) -> CoreResult<Option<&Value>> {
+    let Some(frontend) = frontend else {
+        return Ok(None);
+    };
+    let frontend = frontend.as_object().ok_or_else(|| {
+        CoreError::Config(format!(
+            "configuration section '{CONFIG_NAMESPACE}' requires the parent '{FRONTEND_CONFIG_NAMESPACE}' section to be an object"
+        ))
+    })?;
+    Ok(frontend.get(DAEMON_CONFIG_SECTION))
+}
+
+/// Restart equivalence for `["frontend", "daemon", "transport"]`
+/// (`DMN-API-04`, `DMN-DEC-06`).
+///
+/// An absent `[frontend.daemon]` section uses the default transport. A present section must
+/// declare a valid transport and the complete required daemon schema. Serde ignores unknown
+/// transport fields and tag/field order; Unix socket paths compare lexically through `Path`
+/// equality without canonicalization or any filesystem/socket I/O (`CORE-API-07`).
 fn transport_comparator(
     active: &ConfigDocument,
     desired: &ConfigDocument,
@@ -287,17 +306,21 @@ fn transport_comparator(
     Ok(normalized_transport(active, path)? == normalized_transport(desired, path)?)
 }
 
-/// Resolves the hot numeric unit fields in a local copy of the owner's section.
+/// Resolves the hot numeric unit fields in a local copy of the daemon child.
 fn resolve_numeric_fields(resolved: &mut ConfigDocument) -> CoreResult<()> {
     if let Some(value) = resolved.get_mut("max_frame_bytes") {
-        let bytes = ByteSizeResolver::new().resolve_usize(value, "max_frame_bytes")?;
+        let bytes = ByteSizeResolver::new()
+            .resolve_usize(value, "frontend.daemon.max_frame_bytes")?;
         *value = Value::from(bytes as u64);
     }
     if let Some(schedules) = resolved.get_mut("schedules").and_then(Value::as_array_mut) {
         let resolver = DurationResolver::new(DurationUnit::Seconds);
         for trigger in schedules {
             if let Some(value) = trigger.get_mut("interval_secs") {
-                let seconds = resolver.resolve(value, "interval_secs")?;
+                let seconds = resolver.resolve(
+                    value,
+                    "frontend.daemon.schedules[*].interval_secs",
+                )?;
                 *value = Value::from(seconds);
             }
         }
@@ -305,7 +328,7 @@ fn resolve_numeric_fields(resolved: &mut ConfigDocument) -> CoreResult<()> {
     Ok(())
 }
 
-/// Normalizes one document's `"frontend_daemon".transport` under the declared serde schema.
+/// Normalizes one document's `[frontend.daemon].transport` under the declared serde schema.
 ///
 /// The owner validates hot fields separately. Only the raw transport is deserialized here;
 /// no field resolvers run in the comparator (`DMN-DEC-08`).
@@ -314,26 +337,47 @@ fn normalized_transport(
     path: &ConfigPath,
 ) -> CoreResult<DaemonTransport> {
     let segments = path.segments();
-    if segments.len() != 2
-        || segments[0] != CONFIG_NAMESPACE
-        || segments[1] != "transport"
+    if segments.len() != 3
+        || segments[0] != FRONTEND_CONFIG_NAMESPACE
+        || segments[1] != DAEMON_CONFIG_SECTION
+        || segments[2] != "transport"
     {
-        return Err(CoreError::Config(
-            "frontend_daemon transport comparator received an unexpected path".to_string(),
-        ));
+        return Err(CoreError::Config(format!(
+            "{CONFIG_NAMESPACE}.transport comparator received an unexpected path"
+        )));
     }
-    let Some(section) = document.get(CONFIG_NAMESPACE) else {
+    let Some(section) = daemon_section(document.get(FRONTEND_CONFIG_NAMESPACE))? else {
         return Ok(DaemonConfig::default().transport);
     };
+    let section = section.as_object().ok_or_else(|| {
+        CoreError::Config(format!(
+            "configuration section '{CONFIG_NAMESPACE}' must be an object"
+        ))
+    })?;
+    for field in [
+        "transport",
+        "max_connections",
+        "max_frame_bytes",
+        "max_requests_per_second",
+        "max_request_burst",
+    ] {
+        if !section.contains_key(field) {
+            return Err(CoreError::Config(format!(
+                "invalid configuration section '{CONFIG_NAMESPACE}': missing required field '{field}'"
+            )));
+        }
+    }
     section
         .get("transport")
         .and_then(|transport| DaemonTransport::deserialize(transport).ok())
         .ok_or_else(|| {
-            CoreError::Config(format!("{CONFIG_NAMESPACE}.transport is not a valid daemon transport"))
+            CoreError::Config(format!(
+                "{CONFIG_NAMESPACE}.transport is not a valid daemon transport"
+            ))
         })
 }
 
-/// Resolves one raw `"frontend_daemon"` section through the owner-static field resolvers before
+/// Resolves one raw `[frontend.daemon]` child through the owner-static field resolvers before
 /// ordinary numeric deserialization. Raw snapshots and comparator inputs are never mutated.
 pub(crate) fn resolve_config(
     section: &Value,
@@ -354,7 +398,7 @@ pub(crate) fn resolve_config(
         .and_then(|transport| transport.get("path"))
         .map(|path| {
             PathResolver::new(PathExpansion::ExpandHome)
-                .resolve(path, "transport.path", context)
+                .resolve(path, "frontend.daemon.transport.path", context)
                 .map(|path| DaemonTransport::UnixSocket { path })
         })
         .transpose()?;
@@ -372,16 +416,17 @@ pub(crate) fn resolve_config(
     Ok(config)
 }
 
-/// Parses the daemon's configuration from one commit-linearized snapshot (`DMN-API-04`).
+/// Parses daemon configuration from one commit-linearized snapshot (`DMN-API-04`).
 ///
-/// An absent `"frontend_daemon"` section normalizes to [`DaemonConfig::default`]; a present
-/// malformed section is an error. Admission and the commit observer use this over the effective
-/// snapshot, never over the raw desired or pending values (`CORE-API-07`).
+/// An absent `[frontend.daemon]` child normalizes to [`DaemonConfig::default`], including when
+/// `[frontend]` exists only for shared templates. A present malformed child is an error.
+/// Admission and the commit observer use this over the effective snapshot, never over raw
+/// desired or pending values (`CORE-API-07`).
 pub(crate) fn config_from_snapshot(
     snapshot: &ConfigSnapshot,
     context: &ConfigResolutionContext,
 ) -> CoreResult<Arc<DaemonConfig>> {
-    let config = match snapshot.raw_section(CONFIG_NAMESPACE) {
+    let config = match daemon_section(snapshot.raw_section(FRONTEND_CONFIG_NAMESPACE))? {
         None => DaemonConfig::default(),
         Some(section) => resolve_config(section, context)?,
     };
@@ -684,7 +729,7 @@ impl Extension for FrontendDaemonExtension {
     // counts, partial frames, request handlers and response writers, token buckets and session
     // subscriptions, lifecycle/status notification buffers, scheduler generations/timers, the bound
     // listener, `bound_endpoint()`, and the observer-refreshed config cache. A committed
-    // generation therefore carries no `frontend_daemon` payload.
+    // generation therefore carries no `[frontend.daemon]` payload.
     fn checkpoint_participation(&self) -> CheckpointParticipation {
         CheckpointParticipation::Stateless
     }
@@ -710,7 +755,7 @@ impl Extension for FrontendDaemonExtension {
                 validate_daemon_reload(Arc::clone(&hook_context), scope, payload)
             })?;
         scope.config_store().declare_restart_required_with_comparator(
-            ConfigPath::new([CONFIG_NAMESPACE, "transport"])?,
+            ConfigPath::new([FRONTEND_CONFIG_NAMESPACE, DAEMON_CONFIG_SECTION, "transport"])?,
             TRANSPORT_COMPARATOR_ID,
             transport_comparator,
         )?;
@@ -833,7 +878,7 @@ pub fn create_extension() -> CoreResult<Arc<dyn Extension>> {
     Ok(Arc::new(FrontendDaemonExtension::new()))
 }
 
-/// `config.validate` gatekeeper for the `"frontend_daemon"` namespace (`DMN-API-02`).
+/// `config.validate` gatekeeper for the `[frontend.daemon]` section (`DMN-API-02`).
 fn validate_daemon_reload<'a>(
     context: Arc<ConfigResolutionContext>,
     _scope: &'a Scope,

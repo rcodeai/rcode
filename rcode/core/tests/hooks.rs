@@ -3,6 +3,7 @@
 //!
 //! CTR-INV-07: each test builds an isolated `Scope`/`HookRegistry`; hooks are plain functions.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use rcode_core::{
     BoxFuture, ConfigDocument, CoreError, CoreResult, HookErrorPolicy, HookKey, HookOutcome,
     HookRegistry, Scope,
@@ -118,6 +119,55 @@ fn narrow<'a>(_scope: &'a Scope, payload: &'a mut u32) -> BoxFuture<'a, CoreResu
     })
 }
 
+static PRESENCE_HOOK_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+fn counted_presence<'a>(
+    _scope: &'a Scope,
+    payload: &'a mut u32,
+) -> BoxFuture<'a, CoreResult<HookOutcome>> {
+    PRESENCE_HOOK_CALLS.fetch_add(1, Ordering::SeqCst);
+    *payload += 1;
+    Box::pin(async { Ok(HookOutcome::Continue) })
+}
+
+#[test]
+fn has_handlers_matches_names_across_payload_types() {
+    const WIDE: HookKey<u64> = HookKey::new("test.presence", HookErrorPolicy::FailFast);
+    const NARROW: HookKey<u32> = HookKey::new("test.presence", HookErrorPolicy::FailFast);
+    const OTHER_NAME: HookKey<u64> = HookKey::new("test.other_presence", HookErrorPolicy::FailFast);
+
+    let registry = HookRegistry::new();
+    assert!(!registry.has_handlers(&WIDE));
+    assert!(!registry.has_handlers(&OTHER_NAME));
+
+    registry.register(&WIDE, 0, uneven).unwrap();
+
+    assert!(registry.has_handlers(&WIDE));
+    assert!(registry.has_handlers(&NARROW));
+    assert!(!registry.has_handlers(&OTHER_NAME));
+}
+
+#[tokio::test]
+async fn has_handlers_does_not_invoke_callbacks_or_mutate_payloads() {
+    const KEY: HookKey<u32> = HookKey::new("test.presence_callback", HookErrorPolicy::FailFast);
+    PRESENCE_HOOK_CALLS.store(0, Ordering::SeqCst);
+    let scope = scope();
+    let registry = scope.hooks();
+    registry.register(&KEY, 0, counted_presence).unwrap();
+    let mut payload = 41;
+
+    assert!(registry.has_handlers(&KEY));
+    assert_eq!(PRESENCE_HOOK_CALLS.load(Ordering::SeqCst), 0);
+    assert_eq!(payload, 41);
+
+    assert_eq!(
+        registry.trigger(&KEY, &scope, &mut payload).await.unwrap(),
+        HookOutcome::Continue
+    );
+    assert_eq!(PRESENCE_HOOK_CALLS.load(Ordering::SeqCst), 1);
+    assert_eq!(payload, 42);
+}
+
 #[tokio::test]
 async fn hooks_run_in_ascending_priority_with_registration_tie_break() {
     let scope = scope();
@@ -216,6 +266,7 @@ async fn hook_payload_type_is_bound_per_name() {
     let scope = scope();
     let registry = scope.hooks();
     registry.register(&WIDE, 0, uneven).unwrap();
+    assert!(registry.has_handlers(&NARROW));
 
     match registry.register(&NARROW, 0, narrow) {
         Err(CoreError::HookTypeMismatch { hook, expected }) => {
@@ -243,6 +294,7 @@ async fn hook_payload_type_is_bound_per_name() {
 async fn unregistered_hook_key_continues() {
     const UNUSED: HookKey<u32> = HookKey::new("test.unused", HookErrorPolicy::FailFast);
     let scope = scope();
+    assert!(!scope.hooks().has_handlers(&UNUSED));
     let mut payload = 1u32;
     let outcome = scope
         .hooks()
@@ -269,4 +321,56 @@ fn standalone_registry_is_independent_of_scope() {
         assert_eq!(outcome, HookOutcome::Continue);
     });
     assert_eq!(payload.order, vec![1]);
+}
+
+#[test]
+fn handler_presence_is_shared_by_clones_and_forked_scopes_only() {
+    let root = scope();
+    let fork = root.fork();
+    let nested = fork.fork();
+    let sibling = root.fork();
+    let independent_root = scope();
+    let independent_registry = HookRegistry::new();
+    let registry_clone = root.hooks().clone();
+
+    assert!(!root.hooks().has_handlers(&ORDER_KEY));
+    assert!(!fork.hooks().has_handlers(&ORDER_KEY));
+    assert!(!independent_root.hooks().has_handlers(&ORDER_KEY));
+    assert!(!independent_registry.has_handlers(&ORDER_KEY));
+
+    fork.hooks().register(&ORDER_KEY, 0, first).unwrap();
+
+    assert!(root.hooks().has_handlers(&ORDER_KEY));
+    assert!(fork.hooks().has_handlers(&ORDER_KEY));
+    assert!(nested.hooks().has_handlers(&ORDER_KEY));
+    assert!(sibling.hooks().has_handlers(&ORDER_KEY));
+    assert!(registry_clone.has_handlers(&ORDER_KEY));
+    assert!(!independent_root.hooks().has_handlers(&ORDER_KEY));
+    assert!(!independent_registry.has_handlers(&ORDER_KEY));
+}
+
+#[tokio::test]
+async fn handler_presence_observes_controlled_registration_order_without_a_lease() {
+    const KEY: HookKey<u64> = HookKey::new("test.presence_order", HookErrorPolicy::FailFast);
+    let registry = HookRegistry::new();
+    let observed_before_registration = registry.has_handlers(&KEY);
+    assert!(!observed_before_registration);
+
+    let registration_registry = registry.clone();
+    let (registered_tx, registered_rx) = std::sync::mpsc::channel();
+    let registration_thread = std::thread::spawn(move || {
+        registration_registry.register(&KEY, 0, uneven).unwrap();
+        registered_tx.send(()).unwrap();
+    });
+    registered_rx.recv().expect("registration completed");
+    registration_thread.join().expect("registration thread");
+
+    assert!(!observed_before_registration);
+    assert!(registry.has_handlers(&KEY));
+    let mut payload = 5;
+    assert_eq!(
+        registry.trigger(&KEY, &scope(), &mut payload).await.unwrap(),
+        HookOutcome::Continue
+    );
+    assert_eq!(payload, 6);
 }

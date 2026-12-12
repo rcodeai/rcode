@@ -5,9 +5,14 @@
 The daemon frontend defaults to `TcpLoopback { port: 7878 }`. Configure another transport in `~/.rcode/shared/config.toml` (or select a file explicitly with `RCODE_CONFIG`) when needed:
 
 ```toml
-frontend_daemon.transport = { type = "stdio_ndjson" }
-# Or: frontend_daemon.transport = { type = "unix_socket", path = "/tmp/rcode-daemon.sock" }
-# Or: frontend_daemon.transport = { type = "tcp_loopback", port = 7878 }
+[frontend.daemon]
+transport = { type = "stdio_ndjson" }
+max_connections = 64
+max_frame_bytes = 1048576
+max_requests_per_second = 20
+max_request_burst = 40
+# Or: transport = { type = "unix_socket", path = "/tmp/rcode-daemon.sock" }
+# Or: transport = { type = "tcp_loopback", port = 7878 }
 ```
 
 With `StdioNdjson`, stdout is reserved exclusively for newline-delimited JSON-RPC frames. Keep application and tracing logs on stderr (the default) or configure `observability.log_file`; never write logs to stdout.

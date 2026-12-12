@@ -6,7 +6,8 @@
 
 use crate::commands::LOCAL_COMMAND_SPECS;
 use crate::config::{
-    parse_tui_color, CliConfig, TuiColor, TuiKeybindings, DEFAULT_PROMPT,
+    parse_tui_color, CliConfig, ResolvedFrontendConfig, SharedFrontendTemplates, TuiColor,
+    TuiKeybindings, DEFAULT_PROMPT,
 };
 use crate::keys::{KeyAction, ParsedKeybindings};
 use crate::surface::{
@@ -426,6 +427,21 @@ fn mark_final_reply_in(
     let Some(origin) = answer.origin.as_ref() else {
         return false;
     };
+    if let Some(llm_call_id) = origin.llm_call_id {
+        let key = AnswerStreamKey {
+            agent_id: Some(origin.agent_id.clone()),
+            turn_scope: Some(origin.turn_scope),
+            turn_id: origin.turn_id.clone(),
+            llm_call_id: Some(llm_call_id),
+        };
+        if streams
+            .answers
+            .get(&key)
+            .is_some_and(|cursor| cursor.block != block)
+        {
+            return false;
+        }
+    }
     if origin.session_id != anchor.session_id
         || origin.agent_id != anchor.agent_id
         || origin.turn_id != anchor.turn_id
@@ -921,6 +937,7 @@ struct AnswerStreamKey {
     agent_id: Option<AgentId>,
     turn_scope: Option<ScopeId>,
     turn_id: TurnId,
+    llm_call_id: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -929,6 +946,7 @@ struct AnswerIdentity {
     agent_id: AgentId,
     turn_scope: ScopeId,
     turn_id: TurnId,
+    llm_call_id: Option<u64>,
 }
 
 struct AnswerBlock {
@@ -938,6 +956,93 @@ struct AnswerBlock {
     footer: Option<StyledText>,
     source_complete: bool,
     source_ends_with_newline: bool,
+}
+
+fn answer_identity_can_correspond(source: &AnswerIdentity, target: &AnswerIdentity) -> bool {
+    source.session_id == target.session_id
+        && source.agent_id == target.agent_id
+        && source.turn_scope == target.turn_scope
+        && source.turn_id == target.turn_id
+        && source
+            .llm_call_id
+            .map_or(true, |call_id| Some(call_id) == target.llm_call_id)
+}
+
+fn answer_stream_key_can_correspond(key: &AnswerStreamKey, target: &AnswerIdentity) -> bool {
+    key.turn_id == target.turn_id
+        && key
+            .agent_id
+            .as_ref()
+            .map_or(true, |agent_id| agent_id == &target.agent_id)
+        && key
+            .turn_scope
+            .map_or(true, |turn_scope| turn_scope == target.turn_scope)
+        && key
+            .llm_call_id
+            .map_or(true, |call_id| Some(call_id) == target.llm_call_id)
+}
+
+fn answer_block_may_correspond(
+    streams: &TranscriptStreams,
+    block: u64,
+    target: &AnswerIdentity,
+) -> bool {
+    let mut known_unrelated = false;
+    if let Some(answer) = streams.answer_blocks.get(&block) {
+        if let Some(origin) = answer.origin.as_ref() {
+            if answer_identity_can_correspond(origin, target) {
+                return true;
+            }
+            known_unrelated = true;
+        } else if let Some(anchor) = answer.anchor.as_ref() {
+            if anchor.session_id == target.session_id
+                && anchor.agent_id == target.agent_id
+                && anchor.turn_id == target.turn_id
+            {
+                return true;
+            }
+            known_unrelated = true;
+        }
+    }
+
+    let mut has_cursor_identity = false;
+    for (key, cursor) in &streams.answers {
+        if cursor.block == block {
+            has_cursor_identity = true;
+            if answer_stream_key_can_correspond(key, target) {
+                return true;
+            }
+        }
+    }
+    !known_unrelated && !has_cursor_identity
+}
+
+fn has_ambiguous_answer_source(
+    lines: &[TuiLine],
+    streams: &TranscriptStreams,
+    target_block: u64,
+    target_key: &AnswerStreamKey,
+    target: &AnswerIdentity,
+) -> bool {
+    for line in lines
+        .iter()
+        .filter(|line| line.answer && line.turn.as_deref() == Some(&target.turn_id))
+    {
+        let Some(block) = line.block else {
+            return true;
+        };
+        if block != target_block && answer_block_may_correspond(streams, block, target) {
+            return true;
+        }
+    }
+
+    streams.answers.iter().any(|(key, cursor)| {
+        if key == target_key && cursor.block == target_block {
+            return false;
+        }
+        cursor.block == target_block
+            || (key.turn_id == target.turn_id && answer_stream_key_can_correspond(key, target))
+    })
 }
 
 #[derive(Clone)]
@@ -1025,7 +1130,7 @@ impl TranscriptStreams {
 
     fn finish_turn(&mut self, lines: &mut [TuiLine], turn: &TurnId, highlight: bool) {
         self.answers.retain(|key, cursor| {
-            if key.agent_id.is_none() && key.turn_scope.is_none() && &key.turn_id == turn {
+            if &key.turn_id == turn {
                 finish_stream_block(lines, cursor.block, highlight);
                 false
             } else {
@@ -1188,6 +1293,13 @@ fn apply_trim(
     }
 }
 
+fn stream_source_segments<'a>(content: &'a str) -> impl Iterator<Item = (&'a str, bool)> + 'a {
+    content.split_inclusive('\n').map(|segment| match segment.strip_suffix('\n') {
+        Some(text) => (text, true),
+        None => (segment, false),
+    })
+}
+
 fn append_stream_block(
     lines: &mut Vec<TuiLine>,
     streams: &mut TranscriptStreams,
@@ -1209,12 +1321,9 @@ fn append_stream_block(
         None
     };
     let mut dirty = HashSet::new();
-    let mut segments = content.split('\n').peekable();
+    let mut segments = stream_source_segments(content).peekable();
     let mut first = true;
-    while let Some(segment) = segments.next() {
-        if segment.is_empty() && segments.peek().is_none() {
-            break;
-        }
+    while let Some((segment, ends_with_newline)) = segments.next() {
         if first && cursor.open_line && last.is_some() {
             lines[last.expect("open line exists")].text.push_str(segment);
         } else {
@@ -1233,12 +1342,8 @@ fn append_stream_block(
             inserted = true;
         }
         let was_open_line = cursor.open_line;
-        cursor.open_line = segments.peek().is_none();
-        if first
-            && was_open_line
-            && segments.peek().is_some()
-            && seal_pending_code(lines, block)
-        {
+        cursor.open_line = segments.peek().is_none() && !ends_with_newline;
+        if first && was_open_line && ends_with_newline && seal_pending_code(lines, block) {
             cursor.carry = markdown::Carry::default();
         }
         if lines.len() > MAX_TRANSCRIPT_LINES + TRIM_BATCH_LINES {
@@ -1306,6 +1411,137 @@ fn append_stream_block(
     lines.len() != original_len || inserted
 }
 
+fn reconcile_answer_stream_in(
+    lines: &mut Vec<TuiLine>,
+    streams: &mut TranscriptStreams,
+    origin: &AnswerOrigin,
+    handle: &AnswerOutputHandle,
+    content: &str,
+    highlight: bool,
+) -> bool {
+    if content.is_empty() || handle.session_id != origin.session_id {
+        return false;
+    }
+
+    let key = AnswerStreamKey {
+        agent_id: Some(origin.agent_id.clone()),
+        turn_scope: Some(origin.turn_scope),
+        turn_id: origin.turn_id.clone(),
+        llm_call_id: origin.llm_call_id,
+    };
+    let Some(cursor) = streams.answers.get(&key) else {
+        return false;
+    };
+    let Some(answer) = streams.answer_blocks.get(&handle.block_id) else {
+        return false;
+    };
+    let Some(identity) = answer.origin.as_ref() else {
+        return false;
+    };
+    if cursor.block != handle.block_id
+        || cursor.kind != LineKind::Text
+        || cursor.turn.as_deref() != Some(&origin.turn_id)
+        || !cursor.source_complete
+        || !answer.source_complete
+        || answer.anchor.is_some()
+        || identity.session_id != origin.session_id
+        || identity.agent_id != origin.agent_id
+        || identity.turn_scope != origin.turn_scope
+        || identity.turn_id != origin.turn_id
+        || identity.llm_call_id != origin.llm_call_id
+        || cursor.source_ends_with_newline != answer.source_ends_with_newline
+        || cursor.open_line == cursor.source_ends_with_newline
+    {
+        return false;
+    }
+
+    let block = handle.block_id;
+    let mut source_count = 0;
+    for line in lines.iter().filter(|line| line.block == Some(block)) {
+        if !line.answer
+            || line.kind != cursor.kind
+            || line.turn.as_deref() != Some(&origin.turn_id)
+            || line.display_order != cursor.display_order
+            || line.prefix_len != 0
+        {
+            return false;
+        }
+        source_count += 1;
+    }
+    if source_count == 0 {
+        return false;
+    }
+    if answer_source_matches(lines, block, answer, content) {
+        return true;
+    }
+    if origin.llm_call_id.is_none()
+        || has_ambiguous_answer_source(lines, streams, block, &key, identity)
+    {
+        return false;
+    }
+
+    let replacement_count = stream_source_segments(content).count();
+    let Some(replacement_len) = lines
+        .len()
+        .checked_sub(source_count)
+        .and_then(|retained| retained.checked_add(replacement_count))
+    else {
+        return false;
+    };
+    if replacement_len > MAX_TRANSCRIPT_LINES {
+        return false;
+    }
+
+    let display_order = cursor.display_order;
+    let kind = cursor.kind;
+    let turn = cursor.turn.clone();
+    let source_ends_with_newline = content.ends_with('\n');
+    let mut replacement = Vec::with_capacity(replacement_count);
+    for (segment, _) in stream_source_segments(content) {
+        replacement.push(TuiLine::source(
+            segment.to_string(),
+            kind,
+            turn.as_ref().map(Arc::clone),
+            block,
+            display_order,
+            true,
+        ));
+    }
+
+    let mut final_replacement = Some(replacement.pop().expect("nonempty content has a source row"));
+    let mut replacement = replacement.into_iter();
+    let old_lines = std::mem::take(lines);
+    let mut reconciled = Vec::with_capacity(replacement_len);
+    let mut source_slot = 0;
+    for line in old_lines {
+        if line.block == Some(block) {
+            source_slot += 1;
+            if source_slot == source_count {
+                reconciled.extend(replacement.by_ref());
+                reconciled.push(final_replacement.take().expect("target source has a last slot"));
+            } else if let Some(replacement_line) = replacement.next() {
+                reconciled.push(replacement_line);
+            }
+        } else {
+            reconciled.push(line);
+        }
+    }
+    debug_assert_eq!(source_slot, source_count);
+    *lines = reconciled;
+
+    streams.display_order.take();
+    if let Some(answer) = streams.answer_blocks.get_mut(&block) {
+        answer.source_ends_with_newline = source_ends_with_newline;
+    }
+    if let Some(cursor) = streams.answers.get_mut(&key) {
+        cursor.open_line = !source_ends_with_newline;
+        cursor.carry = markdown::Carry::default();
+        cursor.source_ends_with_newline = source_ends_with_newline;
+    }
+    refresh_markdown_block(lines, block, highlight);
+    true
+}
+
 fn push_thinking_transcript(
     lines: &mut Vec<TuiLine>,
     streams: &mut TranscriptStreams,
@@ -1362,6 +1598,7 @@ fn push_answer_transcript(
         agent_id,
         turn_scope,
         turn_id: turn.clone(),
+        llm_call_id: origin.as_ref().and_then(|origin| origin.llm_call_id),
     };
     let (block, source_complete, source_ends_with_newline) = if stream_chunk {
         if !streams.answers.contains_key(&key) {
@@ -2037,7 +2274,15 @@ struct TuiModel {
 }
 
 impl TuiModel {
+    #[cfg(test)]
     fn new(config: &CliConfig) -> Self {
+        Self::new_with_templates(config, &SharedFrontendTemplates::default())
+    }
+
+    fn new_with_templates(
+        config: &CliConfig,
+        shared: &SharedFrontendTemplates,
+    ) -> Self {
         let mut model = Self {
             lines: Vec::new(),
             stream_open: false,
@@ -2067,7 +2312,7 @@ impl TuiModel {
             history_file: config.history_file.clone(),
             top_status_bar: Vec::new(),
             status_bar: Vec::new(),
-            turn_footer: config.turn_footer.clone(),
+            turn_footer: shared.turn_footer.clone(),
             status_items: BTreeMap::new(),
             rendered_top_status: Vec::new(),
             rendered_status: Vec::new(),
@@ -2077,26 +2322,31 @@ impl TuiModel {
             selected_index: 0,
             popup_dismissed: false,
         };
-        model.set_config(config, false);
+        model.set_config(config, shared, false);
         model.refresh_status_bars();
         model
     }
-    fn set_config(&mut self, config: &CliConfig, prompt_explicit: bool) -> bool {
+    fn set_config(
+        &mut self,
+        config: &CliConfig,
+        shared: &SharedFrontendTemplates,
+        prompt_explicit: bool,
+    ) -> bool {
         self.set_prompt(&config.prompt, prompt_explicit);
         let highlight_changed = self.highlight != config.enable_syntax_highlighting;
         self.highlight = config.enable_syntax_highlighting;
         self.mouse_scroll_enabled = config.enable_mouse_scroll;
-        let top_status_bar_changed = self.top_status_bar != config.top_status_bar;
+        let top_status_bar_changed = self.top_status_bar != shared.top_status_bar;
         if top_status_bar_changed {
-            self.top_status_bar.clone_from(&config.top_status_bar);
+            self.top_status_bar.clone_from(&shared.top_status_bar);
         }
-        let status_bar_changed = self.status_bar != config.status_bar;
+        let status_bar_changed = self.status_bar != shared.status_bar;
         if status_bar_changed {
-            self.status_bar.clone_from(&config.status_bar);
+            self.status_bar.clone_from(&shared.status_bar);
         }
-        let turn_footer_changed = self.turn_footer != config.turn_footer;
+        let turn_footer_changed = self.turn_footer != shared.turn_footer;
         if turn_footer_changed {
-            self.turn_footer.clone_from(&config.turn_footer);
+            self.turn_footer.clone_from(&shared.turn_footer);
             self.refresh_all_turn_footers();
         }
         self.divider_color = validated_divider_color(config);
@@ -2151,14 +2401,14 @@ impl TuiModel {
     }
 
     fn apply_view(&mut self, view: &UiView<'_>) {
-        let history_file_changed = self.history_file != view.config.history_file;
+        let history_file_changed = self.history_file != view.config.cli.history_file;
         let history_replaced = self.history.as_slice() != view.history
             && !view.history.starts_with(self.history.as_slice());
         if self.history.as_slice() != view.history {
             self.history.clear();
             self.history.extend(view.history.iter().cloned());
         }
-        self.history_file.clone_from(&view.config.history_file);
+        self.history_file.clone_from(&view.config.cli.history_file);
         if history_file_changed
             || history_replaced
             || self.history.is_empty()
@@ -2195,7 +2445,8 @@ impl TuiModel {
             view.active_turns.contains_key(session_id) || view.busy.contains(session_id)
         });
         self.show_thinking = view.show_thinking;
-        let status_bars_changed = self.set_config(view.config, view.prompt_explicit);
+        let status_bars_changed =
+            self.set_config(&view.config.cli, &view.config.shared, view.prompt_explicit);
         if status_items_changed || status_bars_changed {
             self.refresh_status_bars();
         }
@@ -2229,6 +2480,7 @@ impl TuiModel {
             agent_id: origin.agent_id.clone(),
             turn_scope: origin.turn_scope,
             turn_id: origin.turn_id.clone(),
+            llm_call_id: origin.llm_call_id,
         };
         if self.focused_session_id.as_deref() == Some(origin.session_id.0.as_str()) {
             let block = push_answer_transcript(
@@ -2266,6 +2518,45 @@ impl TuiModel {
             block.map(|block| (transcript.generation, block))
         }
     }
+    fn reconcile_answer_stream(
+        &mut self,
+        origin: &AnswerOrigin,
+        handle: &AnswerOutputHandle,
+        content: &str,
+    ) -> bool {
+        if handle.session_id != origin.session_id {
+            return false;
+        }
+        if self.focused_session_id.as_deref() == Some(origin.session_id.0.as_str()) {
+            if self.transcript_generation != handle.transcript_id {
+                return false;
+            }
+            reconcile_answer_stream_in(
+                &mut self.lines,
+                &mut self.streams,
+                origin,
+                handle,
+                content,
+                self.highlight,
+            )
+        } else {
+            let Some(transcript) = self.session_transcripts.get_mut(&origin.session_id.0) else {
+                return false;
+            };
+            if transcript.generation != handle.transcript_id {
+                return false;
+            }
+            reconcile_answer_stream_in(
+                &mut transcript.lines,
+                &mut transcript.streams,
+                origin,
+                handle,
+                content,
+                self.highlight,
+            )
+        }
+    }
+
     fn push(&mut self, kind: OutputKind, content: &str, stream_chunk: bool) {
         push_transcript(
             &mut self.lines,
@@ -2520,6 +2811,7 @@ impl TuiModel {
             agent_id: Some(origin.agent_id.clone()),
             turn_scope: Some(origin.turn_scope),
             turn_id: origin.turn_id.clone(),
+            llm_call_id: origin.llm_call_id,
         };
         self.finish_answer_stream_in(Some(&origin.session_id), &scoped_key);
         if destination != Some(&origin.session_id) {
@@ -2527,6 +2819,7 @@ impl TuiModel {
                 agent_id: None,
                 turn_scope: None,
                 turn_id: origin.turn_id.clone(),
+                llm_call_id: None,
             };
             self.finish_answer_stream_in(destination, &legacy_key);
         }
@@ -3926,7 +4219,7 @@ pub(crate) struct TuiSurface<B: Backend + Send = CrosstermBackend<std::io::Stdou
 }
 
 impl TuiSurface<CrosstermBackend<std::io::Stdout>> {
-    pub(crate) fn start(config: &CliConfig) -> CoreResult<Self> {
+    pub(crate) fn start(config: &ResolvedFrontendConfig) -> CoreResult<Self> {
         if !terminal_available() {
             return Err(CoreError::External {
                 extension: crate::EXTENSION_NAME.to_string(),
@@ -3934,7 +4227,7 @@ impl TuiSurface<CrosstermBackend<std::io::Stdout>> {
             });
         }
         let guard = TerminalGuard::enter()?;
-        if config.enable_mouse_scroll {
+        if config.cli.enable_mouse_scroll {
             execute!(std::io::stdout(), EnableMouseCapture)?;
         }
         let terminal = Terminal::new(CrosstermBackend::new(std::io::stdout()))?;
@@ -3943,10 +4236,10 @@ impl TuiSurface<CrosstermBackend<std::io::Stdout>> {
         spawn_key_reader(sender, Arc::clone(&stop))?;
         let mut surface = Self {
             terminal,
-            model: TuiModel::new(config),
+            model: TuiModel::new_with_templates(&config.cli, &config.shared),
             keys,
             stop,
-            mouse_capture_enabled: config.enable_mouse_scroll,
+            mouse_capture_enabled: config.cli.enable_mouse_scroll,
             _guard: Some(guard),
         };
         surface.draw()?;
@@ -4036,6 +4329,14 @@ impl<B: Backend + Send> Surface for TuiSurface<B> {
             });
         self.draw()?;
         Ok(handle)
+    }
+    async fn reconcile_answer_stream(
+        &mut self,
+        origin: &AnswerOrigin,
+        handle: &AnswerOutputHandle,
+        content: &str,
+    ) -> CoreResult<bool> {
+        Ok(self.model.reconcile_answer_stream(origin, handle, content))
     }
 
     async fn mark_final_reply(
@@ -4195,7 +4496,7 @@ impl<B: Backend + Send> Surface for TuiSurface<B> {
     }
 
     fn sync(&mut self, view: &UiView<'_>) -> CoreResult<()> {
-        let mouse_capture_enabled = view.config.enable_mouse_scroll;
+        let mouse_capture_enabled = view.config.cli.enable_mouse_scroll;
         if mouse_capture_enabled != self.mouse_capture_enabled {
             if !cfg!(test) {
                 if mouse_capture_enabled {
@@ -4353,6 +4654,23 @@ mod tests {
             agent_id: agent_id.clone(),
             turn_scope,
             turn_id: turn_id.clone(),
+            llm_call_id: None,
+        }
+    }
+
+    fn identified_answer_origin(
+        session_id: &SessionId,
+        agent_id: &AgentId,
+        turn_id: &TurnId,
+        turn_scope: ScopeId,
+        llm_call_id: u64,
+    ) -> AnswerOrigin {
+        AnswerOrigin {
+            session_id: session_id.clone(),
+            agent_id: agent_id.clone(),
+            turn_scope,
+            turn_id: turn_id.clone(),
+            llm_call_id: Some(llm_call_id),
         }
     }
 
@@ -4461,11 +4779,18 @@ mod tests {
     }
 
     fn test_surface(config: &CliConfig) -> TuiSurface<TestBackend> {
+        test_surface_with_templates(config, &SharedFrontendTemplates::default())
+    }
+
+    fn test_surface_with_templates(
+        config: &CliConfig,
+        shared: &SharedFrontendTemplates,
+    ) -> TuiSurface<TestBackend> {
         let terminal = Terminal::new(TestBackend::new(40, 12)).expect("test terminal");
         let (_sender, keys) = mpsc::unbounded_channel();
         TuiSurface {
             terminal,
-            model: TuiModel::new(config),
+            model: TuiModel::new_with_templates(config, shared),
             keys,
             stop: Arc::new(AtomicBool::new(false)),
             mouse_capture_enabled: false,
@@ -4559,11 +4884,35 @@ mod tests {
         prompt_explicit: bool,
         status_items: &BTreeMap<String, String>,
     ) {
+        apply_test_view_with_shared_status(
+            model,
+            config,
+            &SharedFrontendTemplates::default(),
+            sessions,
+            history,
+            prompt_explicit,
+            status_items,
+        );
+    }
+
+    fn apply_test_view_with_shared_status(
+        model: &mut TuiModel,
+        config: &CliConfig,
+        shared: &SharedFrontendTemplates,
+        sessions: &[SessionMeta],
+        history: &[String],
+        prompt_explicit: bool,
+        status_items: &BTreeMap<String, String>,
+    ) {
+        let resolved = ResolvedFrontendConfig {
+            cli: config.clone(),
+            shared: shared.clone(),
+        };
         let active_turns = HashMap::new();
         let busy = HashSet::new();
         let command_specs = shared_test_command_specs();
         let view = UiView {
-            config,
+            config: &resolved,
             command_specs: &command_specs,
             sessions,
             focused: None,
@@ -4584,12 +4933,34 @@ mod tests {
         focused: Option<&SessionId>,
         show_thinking: bool,
     ) {
+        apply_thinking_view_with_templates(
+            model,
+            config,
+            &SharedFrontendTemplates::default(),
+            sessions,
+            focused,
+            show_thinking,
+        );
+    }
+
+    fn apply_thinking_view_with_templates(
+        model: &mut TuiModel,
+        config: &CliConfig,
+        shared: &SharedFrontendTemplates,
+        sessions: &[SessionMeta],
+        focused: Option<&SessionId>,
+        show_thinking: bool,
+    ) {
         let active_turns = HashMap::new();
         let busy = HashSet::new();
         let status_items = BTreeMap::new();
         let command_specs = shared_test_command_specs();
+        let resolved = ResolvedFrontendConfig {
+            cli: config.clone(),
+            shared: shared.clone(),
+        };
         let view = UiView {
-            config,
+            config: &resolved,
             command_specs: &command_specs,
             sessions,
             focused,
@@ -4678,10 +5049,11 @@ mod tests {
 
     #[tokio::test]
     async fn live_turn_footer_uses_exact_answer_handle_and_status_styles() {
-        let mut config = CliConfig::default();
-        config.top_status_bar.clear();
-        config.status_bar.clear();
-        config.turn_footer = vec!["{bold}output: {turn_output_tokens} tokens{reset}".to_string()];
+        let config = CliConfig::default();
+        let mut shared = SharedFrontendTemplates::default();
+        shared.top_status_bar.clear();
+        shared.status_bar.clear();
+        shared.turn_footer = vec!["{bold}output: {turn_output_tokens} tokens{reset}".to_string()];
         let session_id = SessionId::new("footer-live-session");
         let turn_id = TurnId::new("footer-live-turn");
         let agent_id = AgentId::new("footer-live-agent");
@@ -4710,7 +5082,7 @@ mod tests {
             "footer-live-reused-record",
             TurnDisplayAnchorKind::FinalReply,
         );
-        let mut surface = test_surface(&config);
+        let mut surface = test_surface_with_templates(&config, &shared);
         surface.model.focus_session(Some(&session_id));
         let handle = surface
             .write_answer(&origin, Some(&session_id), "A", true)
@@ -4750,16 +5122,19 @@ mod tests {
             agent_id: Some(other_agent.clone()),
             turn_scope: Some(other_origin.turn_scope),
             turn_id: turn_id.clone(),
+            llm_call_id: None,
         };
         let reused_key = AnswerStreamKey {
             agent_id: Some(agent_id.clone()),
             turn_scope: Some(reused_origin.turn_scope),
             turn_id: turn_id.clone(),
+            llm_call_id: None,
         };
         assert!(!surface.model.streams.answers.contains_key(&AnswerStreamKey {
             agent_id: Some(agent_id.clone()),
             turn_scope: Some(origin.turn_scope),
             turn_id: turn_id.clone(),
+            llm_call_id: None,
         }));
         assert!(surface.model.streams.answers.contains_key(&other_key));
         assert!(surface.model.streams.answers.contains_key(&reused_key));
@@ -4859,10 +5234,11 @@ mod tests {
     #[test]
     fn interleaved_scoped_answer_footers_follow_projected_rows() {
         let mut config = CliConfig::default();
-        config.top_status_bar.clear();
-        config.status_bar.clear();
+        let mut shared = SharedFrontendTemplates::default();
+        shared.top_status_bar.clear();
+        shared.status_bar.clear();
         config.show_thinking = true;
-        config.turn_footer = vec!["output: {turn_output_tokens} tokens".to_string()];
+        shared.turn_footer = vec!["output: {turn_output_tokens} tokens".to_string()];
         let session_id = SessionId::new("footer-interleaved-session");
         let turn_id = TurnId::new("footer-interleaved-turn");
         let agent_a = AgentId::new("footer-interleaved-agent-a");
@@ -4883,7 +5259,7 @@ mod tests {
             "footer-interleaved-record-b",
             TurnDisplayAnchorKind::FinalReply,
         );
-        let mut model = TuiModel::new(&config);
+        let mut model = TuiModel::new_with_templates(&config, &shared);
         model.focus_session(Some(&session_id));
         model.push_thinking_for_session(&session_id, &turn_id, "reason");
         let (generation, block_a) = model
@@ -4995,16 +5371,591 @@ mod tests {
         assert_eq!(rows[footer_b + 1], "");
     }
 
+
+    #[tokio::test]
+    async fn live_answer_reconciliation_repairs_interleaved_fenced_answer_before_normal_anchor() {
+        let config = CliConfig::default();
+        let mut shared = SharedFrontendTemplates::default();
+        shared.top_status_bar.clear();
+        shared.status_bar.clear();
+        shared.turn_footer.clear();
+        let session_id = SessionId::new("reconcile-live-session");
+        let turn_id = TurnId::new("reconcile-live-turn");
+        let agent_a = AgentId::new("reconcile-live-agent-a");
+        let agent_b = AgentId::new("reconcile-live-agent-b");
+        let scope = scope_id();
+        let origin_a = identified_answer_origin(&session_id, &agent_a, &turn_id, scope, 1);
+        let origin_b = identified_answer_origin(&session_id, &agent_b, &turn_id, scope, 2);
+        let accepted = "```rust\nfn main() {}\n```\nDone\n";
+        let mut surface = test_surface_with_templates(&config, &shared);
+        surface.model.focus_session(Some(&session_id));
+
+        let handle = surface
+            .write_answer(&origin_a, Some(&session_id), "```rust\n", true)
+            .await
+            .expect("writes the first answer fragment")
+            .expect("retains the first answer handle");
+        surface
+            .write_answer(&origin_b, Some(&session_id), "sibling\n", true)
+            .await
+            .expect("writes the interleaved sibling");
+        surface
+            .write_answer(&origin_a, Some(&session_id), "fn main() {}", true)
+            .await
+            .expect("continues the first answer without its closing fence");
+
+        let old_source = surface
+            .model
+            .lines
+            .iter()
+            .filter(|line| line.block == Some(handle.block_id))
+            .map(|line| line.text.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            old_source,
+            vec!["```rust".to_string(), "fn main() {}".to_string()]
+        );
+        assert!(!surface.model.streams.answer_blocks[&handle.block_id]
+            .source_ends_with_newline);
+        let key = AnswerStreamKey {
+            agent_id: Some(agent_a.clone()),
+            turn_scope: Some(scope),
+            turn_id: turn_id.clone(),
+            llm_call_id: Some(1),
+        };
+        let original_order = surface.model.streams.answers[&key].display_order;
+        let backend_before = {
+            let buffer = surface.terminal.backend().buffer();
+            (0..buffer.area.height)
+                .map(|row| buffer_row_text(buffer, row).trim_end().to_string())
+                .collect::<Vec<_>>()
+        };
+
+        assert!(surface
+            .reconcile_answer_stream(&origin_a, &handle, accepted)
+            .await
+            .expect("repairs the retained answer"));
+        assert_eq!(surface.model.streams.answers[&key].block, handle.block_id);
+        assert_eq!(
+            surface.model.streams.answers[&key].display_order,
+            original_order
+        );
+        let repaired_source = surface
+            .model
+            .lines
+            .iter()
+            .filter(|line| line.block == Some(handle.block_id))
+            .map(|line| line.text.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            repaired_source,
+            vec![
+                "```rust".to_string(),
+                "fn main() {}".to_string(),
+                "```".to_string(),
+                "Done".to_string(),
+            ]
+        );
+        let answer = &surface.model.streams.answer_blocks[&handle.block_id];
+        assert!(answer_source_matches(
+            &surface.model.lines,
+            handle.block_id,
+            answer,
+            accepted
+        ));
+        assert!(answer.source_ends_with_newline);
+        assert!(!surface.model.streams.answers[&key].open_line);
+        let projection = transcript_text(&surface.model, 80);
+        let code_row = projection
+            .iter()
+            .position(|row| row.contains("fn main() {}"))
+            .expect("projects the completed code block");
+        let done_row = projection
+            .iter()
+            .position(|row| row == "Done")
+            .expect("projects the accepted post-fence text");
+        let sibling_row = projection
+            .iter()
+            .position(|row| row == "sibling")
+            .expect("keeps the neighboring answer");
+        assert_eq!(
+            projection
+                .iter()
+                .filter(|row| row.contains("fn main() {}"))
+                .count(),
+            1
+        );
+        assert!(code_row < done_row && done_row < sibling_row);
+        let backend_after_reconcile = {
+            let buffer = surface.terminal.backend().buffer();
+            (0..buffer.area.height)
+                .map(|row| buffer_row_text(buffer, row).trim_end().to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(backend_after_reconcile, backend_before);
+
+        let lines_ptr = surface.model.lines.as_ptr();
+        assert!(surface
+            .reconcile_answer_stream(&origin_a, &handle, accepted)
+            .await
+            .expect("accepts already-matching content without rebuilding it"));
+        assert_eq!(surface.model.lines.as_ptr(), lines_ptr);
+
+        let anchor = root_anchor(
+            &session_id,
+            &agent_a,
+            &turn_id,
+            "reconcile-live-record",
+            TurnDisplayAnchorKind::FinalReply,
+        );
+        assert!(surface
+            .mark_final_reply(&handle, anchor.clone(), accepted)
+            .await
+            .expect("marks the exact repaired final reply"));
+        assert!(!surface
+            .reconcile_answer_stream(&origin_a, &handle, "overwritten\n")
+            .await
+            .expect("does not rewrite an already anchored answer"));
+        assert_eq!(
+            surface.model.streams.answer_blocks[&handle.block_id].anchor.as_ref(),
+            Some(&anchor)
+        );
+        surface
+            .finish_answer_stream(&origin_a, Some(&session_id))
+            .await
+            .expect("closes and draws the repaired answer");
+
+        let buffer = surface.terminal.backend().buffer();
+        let rows = (0..buffer.area.height)
+            .map(|row| buffer_row_text(buffer, row).trim_end().to_string())
+            .collect::<Vec<_>>();
+        let row = |text: &str| {
+            rows.iter()
+                .position(|line| line == text)
+                .expect("rendered TestBackend row")
+        };
+        assert!(row("fn main() {}") < row("Done"));
+        assert!(row("Done") < row("sibling"));
+    }
+
+    #[test]
+    fn answer_reconciliation_uses_only_exact_parked_origin_and_generation() {
+        let config = CliConfig::default();
+        let session_id = SessionId::new("reconcile-parked-session");
+        let other_session = SessionId::new("reconcile-parked-other");
+        let agent_id = AgentId::new("reconcile-parked-agent");
+        let turn_id = TurnId::new("reconcile-parked-turn");
+        let origin = identified_answer_origin(&session_id, &agent_id, &turn_id, scope_id(), 7);
+        let mut model = TuiModel::new(&config);
+        model.focus_session(Some(&session_id));
+        let (generation, block_id) = model
+            .write_answer(&origin, Some(&session_id), "partial", true)
+            .expect("retains the live answer");
+        let handle = AnswerOutputHandle {
+            session_id: session_id.clone(),
+            transcript_id: generation,
+            block_id,
+        };
+        model.focus_session(Some(&other_session));
+
+        let wrong_agent = identified_answer_origin(
+            &session_id,
+            &AgentId::new("reconcile-wrong-agent"),
+            &turn_id,
+            origin.turn_scope,
+            7,
+        );
+        let wrong_turn = identified_answer_origin(
+            &session_id,
+            &agent_id,
+            &TurnId::new("reconcile-wrong-turn"),
+            origin.turn_scope,
+            7,
+        );
+        let wrong_scope = identified_answer_origin(&session_id, &agent_id, &turn_id, scope_id(), 7);
+        let wrong_session = identified_answer_origin(
+            &SessionId::new("reconcile-wrong-session"),
+            &agent_id,
+            &turn_id,
+            origin.turn_scope,
+            7,
+        );
+        for wrong_origin in [&wrong_agent, &wrong_turn, &wrong_scope, &wrong_session] {
+            assert!(!model.reconcile_answer_stream(wrong_origin, &handle, "complete"));
+        }
+        assert!(!model
+            .session_transcripts
+            .contains_key(&wrong_session.session_id.0));
+        let parked = model
+            .session_transcripts
+            .get(&session_id.0)
+            .expect("the target transcript remains parked");
+        assert!(answer_source_matches(
+            &parked.lines,
+            block_id,
+            &parked.streams.answer_blocks[&block_id],
+            "partial"
+        ));
+        assert!(model.reconcile_answer_stream(&origin, &handle, "complete\n"));
+        let parked = model
+            .session_transcripts
+            .get(&session_id.0)
+            .expect("reconciles the existing parked transcript");
+        assert!(answer_source_matches(
+            &parked.lines,
+            block_id,
+            &parked.streams.answer_blocks[&block_id],
+            "complete\n"
+        ));
+
+        model.focus_session(Some(&session_id));
+        assert_eq!(transcript_text(&model, 40), vec!["complete", ""]);
+        model.focus_session(Some(&other_session));
+        model.forget_session(&session_id);
+        assert!(!model.session_transcripts.contains_key(&session_id.0));
+        assert!(!model.reconcile_answer_stream(&origin, &handle, "stale"));
+        assert!(!model.session_transcripts.contains_key(&session_id.0));
+        model.focus_session(Some(&session_id));
+        assert_ne!(model.transcript_generation, generation);
+        assert!(!model.reconcile_answer_stream(&origin, &handle, "stale"));
+        assert!(model.lines.is_empty());
+    }
+
+    #[test]
+    fn answer_reconciliation_rejects_partial_and_over_budget_sources() {
+        let config = CliConfig::default();
+        let session_id = SessionId::new("reconcile-retention-session");
+        let agent_id = AgentId::new("reconcile-retention-agent");
+        let turn_id = TurnId::new("reconcile-retention-turn");
+        let origin = identified_answer_origin(&session_id, &agent_id, &turn_id, scope_id(), 8);
+        let mut partial = TuiModel::new(&config);
+        partial.focus_session(Some(&session_id));
+        let (generation, block_id) = partial
+            .write_answer(&origin, Some(&session_id), "one\ntwo\nthree\n", true)
+            .expect("retains the complete initial source");
+        let handle = AnswerOutputHandle {
+            session_id: session_id.clone(),
+            transcript_id: generation,
+            block_id,
+        };
+        let filler = vec!["filler"; MAX_TRANSCRIPT_LINES - 2].join("\n");
+        partial.push_for_session(Some(&session_id), OutputKind::Notice, &filler, true);
+        assert!(!partial.streams.answer_blocks[&block_id].source_complete);
+        let retained_before = partial
+            .lines
+            .iter()
+            .filter(|line| line.block == Some(block_id))
+            .map(|line| line.text.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(retained_before.len(), 2);
+        assert!(!partial.reconcile_answer_stream(&origin, &handle, "reconstructed\n"));
+        assert_eq!(
+            partial
+                .lines
+                .iter()
+                .filter(|line| line.block == Some(block_id))
+                .map(|line| line.text.clone())
+                .collect::<Vec<_>>(),
+            retained_before
+        );
+
+        let over_budget_session = SessionId::new("reconcile-over-budget-session");
+        let over_budget_origin = identified_answer_origin(
+            &over_budget_session,
+            &agent_id,
+            &turn_id,
+            scope_id(),
+            9,
+        );
+        let mut over_budget = TuiModel::new(&config);
+        over_budget.focus_session(Some(&over_budget_session));
+        let (generation, block_id) = over_budget
+            .write_answer(
+                &over_budget_origin,
+                Some(&over_budget_session),
+                "keep",
+                true,
+            )
+            .expect("retains the small live source");
+        let handle = AnswerOutputHandle {
+            session_id: over_budget_session.clone(),
+            transcript_id: generation,
+            block_id,
+        };
+        let too_many_lines = "x\n".repeat(MAX_TRANSCRIPT_LINES + 1);
+        assert!(!over_budget.reconcile_answer_stream(
+            &over_budget_origin,
+            &handle,
+            &too_many_lines
+        ));
+        assert!(!over_budget.reconcile_answer_stream(&over_budget_origin, &handle, ""));
+        assert_eq!(over_budget.lines.len(), 1);
+        assert!(answer_source_matches(
+            &over_budget.lines,
+            block_id,
+            &over_budget.streams.answer_blocks[&block_id],
+            "keep"
+        ));
+    }
+
+    #[test]
+    fn answer_reconciliation_keeps_turn_spacer_after_interleaved_generic_output() {
+        let config = CliConfig::default();
+        let session_id = SessionId::new("reconcile-spacer-session");
+        let agent_id = AgentId::new("reconcile-spacer-agent");
+        let turn_id = TurnId::new("reconcile-spacer-turn");
+        let origin = identified_answer_origin(&session_id, &agent_id, &turn_id, scope_id(), 10);
+        let make_model = |final_fragment: &str| {
+            let mut model = TuiModel::new(&config);
+            model.focus_session(Some(&session_id));
+            let (generation, block_id) = model
+                .write_answer(&origin, Some(&session_id), "first\n", true)
+                .expect("retains the first answer row");
+            model.push_for_session(
+                Some(&session_id),
+                OutputKind::Notice,
+                "generic output\n",
+                false,
+            );
+            model
+                .write_answer(&origin, Some(&session_id), final_fragment, true)
+                .expect("retains the later answer rows");
+            (
+                model,
+                AnswerOutputHandle {
+                    session_id: session_id.clone(),
+                    transcript_id: generation,
+                    block_id,
+                },
+            )
+        };
+
+        for (partial_tail, complete_tail, accepted) in [
+            ("discarded\nfinal\n", "final\n", "first\nfinal\n"),
+            ("final\n", "middle\nfinal\n", "first\nmiddle\nfinal\n"),
+        ] {
+            let (mut partial, handle) = make_model(partial_tail);
+            let (mut complete, _) = make_model(complete_tail);
+            assert!(partial.reconcile_answer_stream(&origin, &handle, accepted));
+
+            partial.finish_answer_stream(&origin, Some(&session_id));
+            partial.finish_turn_stream_for_session(Some(&session_id), &turn_id);
+            partial.finish_session_block(Some(&session_id));
+            complete.finish_answer_stream(&origin, Some(&session_id));
+            complete.finish_turn_stream_for_session(Some(&session_id), &turn_id);
+            complete.finish_session_block(Some(&session_id));
+
+            assert_eq!(
+                transcript_text(&partial, 80),
+                transcript_text(&complete, 80),
+                "spacer projection should match the fully delivered answer"
+            );
+        }
+    }
+
+    #[test]
+    fn missing_call_completion_keeps_later_call_repair_separate() {
+        let config = CliConfig::default();
+        let mut shared = SharedFrontendTemplates::default();
+        shared.top_status_bar.clear();
+        shared.status_bar.clear();
+        shared.turn_footer.clear();
+        let session_id = SessionId::new("reconcile-calls-session");
+        let agent_id = AgentId::new("reconcile-calls-agent");
+        let turn_id = TurnId::new("reconcile-calls-turn");
+        let turn_scope = scope_id();
+        let origin_a =
+            identified_answer_origin(&session_id, &agent_id, &turn_id, turn_scope, 101);
+        let origin_b =
+            identified_answer_origin(&session_id, &agent_id, &turn_id, turn_scope, 102);
+        let mut model = TuiModel::new_with_templates(&config, &shared);
+        model.focus_session(Some(&session_id));
+
+        let (generation, block_a) = model
+            .write_answer(&origin_a, Some(&session_id), "A partial", true)
+            .expect("retains the first call's partial source");
+        assert_eq!(
+            model.write_answer(&origin_a, Some(&session_id), " A tail", true),
+            Some((generation, block_a)),
+            "chunks of one identified call share one block"
+        );
+        let (_, block_b) = model
+            .write_answer(&origin_b, Some(&session_id), "B partial", true)
+            .expect("retains the later call's partial source");
+        assert_ne!(block_a, block_b);
+        assert_eq!(
+            model.write_answer(&origin_b, Some(&session_id), " B tail", true),
+            Some((generation, block_b)),
+            "the later call continues only its own block"
+        );
+        let handle_b = AnswerOutputHandle {
+            session_id: session_id.clone(),
+            transcript_id: generation,
+            block_id: block_b,
+        };
+
+        assert!(model.reconcile_answer_stream(&origin_b, &handle_b, "B corrected\n"));
+        let source_a = model
+            .lines
+            .iter()
+            .filter(|line| line.block == Some(block_a))
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>();
+        let source_b = model
+            .lines
+            .iter()
+            .filter(|line| line.block == Some(block_b))
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(source_a, vec!["A partial A tail"]);
+        assert_eq!(source_b, vec!["B corrected"]);
+        let visible = transcript_text(&model, 80);
+        assert!(visible.iter().any(|line| line == "A partial A tail"));
+        assert!(visible.iter().any(|line| line == "B corrected"));
+        assert!(!visible.iter().any(|line| line.contains("B partial")));
+        assert!(!visible.iter().any(|line| line.contains("A partial A tailB")));
+    }
+
+    #[test]
+    fn fallback_legacy_answer_blocks_scoped_repair_but_keeps_exact_footer() {
+        let config = CliConfig::default();
+        let mut shared = SharedFrontendTemplates::default();
+        shared.top_status_bar.clear();
+        shared.status_bar.clear();
+        shared.turn_footer = vec!["output: {turn_output_tokens} tokens".to_string()];
+        let session_id = SessionId::new("reconcile-legacy-session");
+        let agent_id = AgentId::new("reconcile-legacy-agent");
+        let turn_id = TurnId::new("reconcile-legacy-turn");
+        let mut model = TuiModel::new_with_templates(&config, &shared);
+        model.focus_session(Some(&session_id));
+        model.push_turn_for_session(
+            Some(&session_id),
+            &turn_id,
+            OutputKind::Content,
+            "legacy fallback",
+            true,
+        );
+        let legacy_block = model.streams.answers[&AnswerStreamKey {
+            agent_id: None,
+            turn_scope: None,
+            turn_id: turn_id.clone(),
+            llm_call_id: None,
+        }]
+            .block;
+        let origin = identified_answer_origin(&session_id, &agent_id, &turn_id, scope_id(), 201);
+        let (generation, scoped_block) = model
+            .write_answer(&origin, Some(&session_id), "scoped partial", true)
+            .expect("starts a scoped call after the legacy fallback");
+        let handle = AnswerOutputHandle {
+            session_id: session_id.clone(),
+            transcript_id: generation,
+            block_id: scoped_block,
+        };
+        let legacy_before = model
+            .lines
+            .iter()
+            .filter(|line| line.block == Some(legacy_block))
+            .map(|line| line.text.clone())
+            .collect::<Vec<_>>();
+        assert!(!model.reconcile_answer_stream(&origin, &handle, "scoped corrected"));
+        assert_eq!(
+            model
+                .lines
+                .iter()
+                .filter(|line| line.block == Some(legacy_block))
+                .map(|line| line.text.clone())
+                .collect::<Vec<_>>(),
+            legacy_before
+        );
+        assert!(transcript_text(&model, 80)
+            .iter()
+            .any(|line| line == "legacy fallback"));
+
+        let footer_turn = TurnId::new("reconcile-legacy-footer-turn");
+        let footer_origin = answer_origin(&session_id, &agent_id, &footer_turn, scope_id());
+        let footer_anchor = root_anchor(
+            &session_id,
+            &agent_id,
+            &footer_turn,
+            "reconcile-legacy-footer-record",
+            TurnDisplayAnchorKind::FinalReply,
+        );
+        let (generation, footer_block) = model
+            .write_answer(&footer_origin, Some(&session_id), "legacy exact answer", false)
+            .expect("retains an ID-less exact answer");
+        assert!(model.mark_final_reply(
+            &session_id,
+            generation,
+            footer_block,
+            footer_anchor.clone(),
+            "legacy exact answer",
+        ));
+        model.hydrate_turn_footer_metrics(
+            &session_id,
+            vec![footer_metrics(&footer_anchor, 23)],
+        );
+        assert!(transcript_text(&model, 80)
+            .iter()
+            .any(|line| line == "output: 23 tokens"));
+    }
+
+    #[test]
+    fn answer_reconciliation_preserves_carriage_returns_and_terminal_newline() {
+        let config = CliConfig::default();
+        let session_id = SessionId::new("reconcile-cr-session");
+        let agent_id = AgentId::new("reconcile-cr-agent");
+        let turn_id = TurnId::new("reconcile-cr-turn");
+        let origin = identified_answer_origin(&session_id, &agent_id, &turn_id, scope_id(), 11);
+        let mut model = TuiModel::new(&config);
+        model.focus_session(Some(&session_id));
+        let (generation, block_id) = model
+            .write_answer(&origin, Some(&session_id), "old", true)
+            .expect("retains the live answer");
+        let handle = AnswerOutputHandle {
+            session_id,
+            transcript_id: generation,
+            block_id,
+        };
+        let accepted = "first\r\nsecond\r\n";
+
+        assert!(model.reconcile_answer_stream(&origin, &handle, accepted));
+        assert_eq!(
+            model
+                .lines
+                .iter()
+                .filter(|line| line.block == Some(block_id))
+                .map(|line| line.text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["first\r", "second\r"]
+        );
+        let answer = &model.streams.answer_blocks[&block_id];
+        assert!(answer_source_matches(
+            &model.lines,
+            block_id,
+            answer,
+            accepted
+        ));
+        assert!(answer.source_ends_with_newline);
+        assert!(!model.streams.answers[&AnswerStreamKey {
+            agent_id: Some(agent_id),
+            turn_scope: Some(origin.turn_scope),
+            turn_id,
+            llm_call_id: Some(11),
+        }]
+            .open_line);
+    }
+
     #[tokio::test]
     async fn redirected_answer_output_never_receives_a_turn_footer_handle() {
-        let mut config = CliConfig::default();
-        config.turn_footer = vec!["{turn_output_tokens}".to_string()];
+        let config = CliConfig::default();
+        let mut shared = SharedFrontendTemplates::default();
+        shared.turn_footer = vec!["{turn_output_tokens}".to_string()];
         let origin_session = SessionId::new("footer-origin-session");
         let foreign_session = SessionId::new("footer-foreign-session");
         let agent_id = AgentId::new("footer-redirect-agent");
         let turn_id = TurnId::new("footer-redirect-turn");
         let origin = answer_origin(&origin_session, &agent_id, &turn_id, scope_id());
-        let mut surface = test_surface(&config);
+        let mut surface = test_surface_with_templates(&config, &shared);
         surface.model.focus_session(Some(&origin_session));
 
         assert!(surface
@@ -5035,10 +5986,11 @@ mod tests {
 
     #[test]
     fn turn_footer_hot_reload_reprojects_parked_data_with_wrapping() {
-        let mut config = CliConfig::default();
-        config.top_status_bar.clear();
-        config.status_bar.clear();
-        config.turn_footer = vec!["output: {turn_output_tokens} tokens".to_string()];
+        let config = CliConfig::default();
+        let mut shared = SharedFrontendTemplates::default();
+        shared.top_status_bar.clear();
+        shared.status_bar.clear();
+        shared.turn_footer = vec!["output: {turn_output_tokens} tokens".to_string()];
         let session_id = SessionId::new("footer-parked-session");
         let other_session = SessionId::new("footer-other-session");
         let turn_id = TurnId::new("footer-parked-turn");
@@ -5051,7 +6003,7 @@ mod tests {
             "footer-parked-record",
             TurnDisplayAnchorKind::FinalReply,
         );
-        let mut model = TuiModel::new(&config);
+        let mut model = TuiModel::new_with_templates(&config, &shared);
         model.focus_session(Some(&session_id));
         let (generation, block) = model
             .write_answer(&origin, Some(&session_id), "A", true)
@@ -5071,13 +6023,15 @@ mod tests {
         );
         model.focus_session(Some(&other_session));
 
-        let mut reloaded = config.clone();
-        reloaded.turn_footer = vec![
+        let reloaded = config.clone();
+        let mut reloaded_shared = shared.clone();
+        reloaded_shared.turn_footer = vec![
             "{bold}界 output: {turn_output_tokens} tokens{reset}".to_string(),
         ];
-        apply_thinking_view(
+        apply_thinking_view_with_templates(
             &mut model,
             &reloaded,
+            &reloaded_shared,
             &[session("footer-parked-session", None), session("footer-other-session", None)],
             Some(&other_session),
             false,
@@ -5100,11 +6054,13 @@ mod tests {
                 .cell((0, row))
                 .is_some_and(|cell| cell.modifier.contains(Modifier::BOLD)));
         }
-        let mut disabled = reloaded.clone();
-        disabled.turn_footer.clear();
-        apply_thinking_view(
+        let disabled = reloaded.clone();
+        let mut disabled_shared = reloaded_shared.clone();
+        disabled_shared.turn_footer.clear();
+        apply_thinking_view_with_templates(
             &mut model,
             &disabled,
+            &disabled_shared,
             &[session("footer-parked-session", None), session("footer-other-session", None)],
             Some(&other_session),
             false,
@@ -5115,8 +6071,9 @@ mod tests {
 
     #[test]
     fn typed_replay_orders_child_replies_and_preserves_legacy_without_metrics() {
-        let mut config = CliConfig::default();
-        config.turn_footer = vec![
+        let config = CliConfig::default();
+        let mut shared = SharedFrontendTemplates::default();
+        shared.turn_footer = vec![
             "Stats".to_string(),
             "output: {turn_output_tokens} tokens".to_string(),
         ];
@@ -5217,7 +6174,7 @@ mod tests {
                 },
             ],
         };
-        let mut model = TuiModel::new(&config);
+        let mut model = TuiModel::new_with_templates(&config, &shared);
         model.focus_session(Some(&session_id));
         let retained_ids = model.seed_session_replay(&session_id, replay);
         assert_eq!(
@@ -5303,10 +6260,11 @@ mod tests {
 
     #[test]
     fn replay_badges_require_unique_root_pairs_and_accept_nested_children() {
-        let mut config = CliConfig::default();
-        config.top_status_bar.clear();
-        config.status_bar.clear();
-        config.turn_footer = vec![
+        let config = CliConfig::default();
+        let mut shared = SharedFrontendTemplates::default();
+        shared.top_status_bar.clear();
+        shared.status_bar.clear();
+        shared.turn_footer = vec![
             "Stats".to_string(),
             "output: {turn_output_tokens} tokens".to_string(),
         ];
@@ -5442,7 +6400,7 @@ mod tests {
                 anchor: nested_child.clone(),
             }],
         };
-        let mut model = TuiModel::new(&config);
+        let mut model = TuiModel::new_with_templates(&config, &shared);
         model.focus_session(Some(&session_id));
         let retained_ids = model.seed_session_replay(&session_id, replay);
         assert_eq!(
@@ -5503,10 +6461,11 @@ mod tests {
 
     #[test]
     fn turn_footer_requires_visible_rows_and_keeps_literal_items_in_test_backend() {
-        let mut config = CliConfig::default();
-        config.top_status_bar.clear();
-        config.status_bar.clear();
-        config.turn_footer = vec![
+        let config = CliConfig::default();
+        let mut shared = SharedFrontendTemplates::default();
+        shared.top_status_bar.clear();
+        shared.status_bar.clear();
+        shared.turn_footer = vec![
             "Stats".to_string(),
             "output: {turn_output_tokens} tokens".to_string(),
             "cached {turn_cache_read_input_tokens}".to_string(),
@@ -5523,7 +6482,7 @@ mod tests {
         );
         let hidden_origin =
             answer_origin(&hidden_session, &hidden_agent, &hidden_turn, scope_id());
-        let mut hidden_model = TuiModel::new(&config);
+        let mut hidden_model = TuiModel::new_with_templates(&config, &shared);
         hidden_model.focus_session(Some(&hidden_session));
         let (generation, block) = hidden_model
             .write_answer(&hidden_origin, Some(&hidden_session), "```", false)
@@ -5559,7 +6518,7 @@ mod tests {
         );
         let visible_origin =
             answer_origin(&visible_session, &visible_agent, &visible_turn, scope_id());
-        let mut visible_model = TuiModel::new(&config);
+        let mut visible_model = TuiModel::new_with_templates(&config, &shared);
         visible_model.focus_session(Some(&visible_session));
         let (generation, block) = visible_model
             .write_answer(&visible_origin, Some(&visible_session), "answer", false)
@@ -5581,7 +6540,7 @@ mod tests {
             transcript_text(&visible_model, 32),
             vec!["answer", "", "Stats · output: 7 tokens", ""]
         );
-        let default_templates = CliConfig::default().turn_footer;
+        let default_templates = SharedFrontendTemplates::default().turn_footer;
         let default_footer = format_turn_footer(
             &measured_footer_metrics(&visible_anchor, 7, 500_000_000),
             &default_templates,
@@ -5607,9 +6566,10 @@ mod tests {
 
     #[test]
     fn default_turn_footer_omits_unmeasured_rate_and_wraps_measured_rate_in_test_backend() {
-        let mut config = CliConfig::default();
-        config.top_status_bar.clear();
-        config.status_bar.clear();
+        let config = CliConfig::default();
+        let mut shared = SharedFrontendTemplates::default();
+        shared.top_status_bar.clear();
+        shared.status_bar.clear();
         let session_id = SessionId::new("footer-default-session");
         let agent_id = AgentId::new("footer-default-agent");
         let turn_id = TurnId::new("footer-default-turn");
@@ -5621,7 +6581,7 @@ mod tests {
             "footer-default-record",
             TurnDisplayAnchorKind::FinalReply,
         );
-        let mut model = TuiModel::new(&config);
+        let mut model = TuiModel::new_with_templates(&config, &shared);
         model.focus_session(Some(&session_id));
         let (generation, block) = model
             .write_answer(&origin, Some(&session_id), "answer", false)
@@ -5685,8 +6645,9 @@ mod tests {
 
     #[test]
     fn trimmed_answer_handles_are_invalidated_and_repeated_marks_are_idempotent() {
-        let mut config = CliConfig::default();
-        config.turn_footer = vec!["{turn_output_tokens}".to_string()];
+        let config = CliConfig::default();
+        let mut shared = SharedFrontendTemplates::default();
+        shared.turn_footer = vec!["{turn_output_tokens}".to_string()];
         let session_id = SessionId::new("footer-retention-session");
         let agent_id = AgentId::new("footer-retention-agent");
         let turn_id = TurnId::new("footer-retention-turn");
@@ -5698,7 +6659,7 @@ mod tests {
             "footer-retention-record",
             TurnDisplayAnchorKind::FinalReply,
         );
-        let mut model = TuiModel::new(&config);
+        let mut model = TuiModel::new_with_templates(&config, &shared);
         model.focus_session(Some(&session_id));
         let (generation, block) = model
             .write_answer(&origin, Some(&session_id), "old answer", true)
@@ -5823,15 +6784,16 @@ mod tests {
 
     #[test]
     fn visible_answer_tail_persists_after_stream_close_without_source_rows() {
-        let mut config = CliConfig::default();
-        config.top_status_bar.clear();
-        config.status_bar.clear();
-        config.turn_footer.clear();
+        let config = CliConfig::default();
+        let mut shared = SharedFrontendTemplates::default();
+        shared.top_status_bar.clear();
+        shared.status_bar.clear();
+        shared.turn_footer.clear();
         let session_id = SessionId::new("active-answer-tail-session");
         let turn_id = TurnId::new("active-answer-tail-turn");
         let agent_id = AgentId::new("active-answer-tail-agent");
         let origin = answer_origin(&session_id, &agent_id, &turn_id, scope_id());
-        let mut model = TuiModel::new(&config);
+        let mut model = TuiModel::new_with_templates(&config, &shared);
         model.focus_session(Some(&session_id));
 
         assert!(model
@@ -5878,15 +6840,16 @@ mod tests {
     #[tokio::test]
     async fn llm_error_cleanup_keeps_partial_block_tails_after_completion_and_parking() {
         let mut config = CliConfig::default();
-        config.top_status_bar.clear();
-        config.status_bar.clear();
-        config.turn_footer.clear();
+        let mut shared = SharedFrontendTemplates::default();
+        shared.top_status_bar.clear();
+        shared.status_bar.clear();
+        shared.turn_footer.clear();
         config.show_thinking = true;
         let session_id = SessionId::new("error-tail-session");
         let other_session = SessionId::new("error-tail-other-session");
         let agent_id = AgentId::new("error-tail-agent");
         let turn_id = TurnId::new("error-tail-turn");
-        let mut surface = test_surface(&config);
+        let mut surface = test_surface_with_templates(&config, &shared);
         surface.model.focus_session(Some(&session_id));
         let origin = write_partial_surface_turn(
             &mut surface,
@@ -5981,14 +6944,15 @@ mod tests {
     #[tokio::test]
     async fn cancellation_cleanup_keeps_partial_block_tails_and_notice_order() {
         let mut config = CliConfig::default();
-        config.top_status_bar.clear();
-        config.status_bar.clear();
-        config.turn_footer.clear();
+        let mut shared = SharedFrontendTemplates::default();
+        shared.top_status_bar.clear();
+        shared.status_bar.clear();
+        shared.turn_footer.clear();
         config.show_thinking = true;
         let session_id = SessionId::new("cancel-tail-session");
         let agent_id = AgentId::new("cancel-tail-agent");
         let turn_id = TurnId::new("cancel-tail-turn");
-        let mut surface = test_surface(&config);
+        let mut surface = test_surface_with_templates(&config, &shared);
         surface.model.focus_session(Some(&session_id));
         let origin = write_partial_surface_turn(
             &mut surface,
@@ -6077,11 +7041,12 @@ mod tests {
     #[test]
     fn thinking_and_answer_have_one_display_separator() {
         let mut config = CliConfig::default();
-        config.top_status_bar.clear();
-        config.status_bar.clear();
-        config.turn_footer.clear();
+        let mut shared = SharedFrontendTemplates::default();
+        shared.top_status_bar.clear();
+        shared.status_bar.clear();
+        shared.turn_footer.clear();
         config.show_thinking = true;
-        let mut model = TuiModel::new(&config);
+        let mut model = TuiModel::new_with_templates(&config, &shared);
         let session = SessionId::new("spacing-session");
         let turn = TurnId::new("spacing-turn");
         model.focus_session(Some(&session));
@@ -6270,14 +7235,17 @@ mod tests {
     #[tokio::test]
     async fn newline_terminated_answer_completion_closes_its_parser_block() {
         let mut config = CliConfig::default();
-        config.enable_syntax_highlighting = true;
+        let resolved = ResolvedFrontendConfig {
+            cli: config,
+            shared: SharedFrontendTemplates::default(),
+        };
         let focused_session = SessionId::new("completed-stream");
         let turn = TurnId::new("completed-turn");
         let terminal = Terminal::new(TestBackend::new(80, 12)).expect("test terminal");
         let (_sender, keys) = mpsc::unbounded_channel();
         let mut surface = TuiSurface {
             terminal,
-            model: TuiModel::new(&config),
+            model: TuiModel::new(&resolved.cli),
             keys,
             stop: Arc::new(AtomicBool::new(false)),
             mouse_capture_enabled: false,
@@ -6289,7 +7257,7 @@ mod tests {
         let status_items = BTreeMap::new();
         let command_specs = shared_test_command_specs();
         let view = UiView {
-            config: &config,
+            config: &resolved,
             command_specs: &command_specs,
             sessions: &sessions,
             focused: Some(&focused_session),
@@ -7031,6 +7999,7 @@ mod tests {
             agent_id: None,
             turn_scope: None,
             turn_id: turn.clone(),
+            llm_call_id: None,
         };
         model.focus_session(Some(&session));
         model.push_turn_for_session(
@@ -7087,16 +8056,19 @@ mod tests {
             agent_id: None,
             turn_scope: None,
             turn_id: answer_replaced.clone(),
+            llm_call_id: None,
         };
         let answer_finished_key = AnswerStreamKey {
             agent_id: None,
             turn_scope: None,
             turn_id: answer_finished.clone(),
+            llm_call_id: None,
         };
         let discarded_key = AnswerStreamKey {
             agent_id: None,
             turn_scope: None,
             turn_id: discarded.clone(),
+            llm_call_id: None,
         };
         let code = "```rust\nlet message = \"";
         let mut model = TuiModel::new(&config);
@@ -7294,7 +8266,7 @@ mod tests {
             .any(|item| matches!(item, markdown::Item::Table(_))));
 
         config.enable_syntax_highlighting = true;
-        model.set_config(&config, false);
+        model.set_config(&config, &SharedFrontendTemplates::default(), false);
         model.push(OutputKind::Content, "```rust\nlet word = \"text\";\n```", false);
         let enabled = model.transcript_visual_lines(80);
         let enabled_code = enabled
@@ -7309,7 +8281,7 @@ mod tests {
             .any(|span| span.style.fg != Some(Color::Cyan)));
 
         config.enable_syntax_highlighting = false;
-        model.set_config(&config, false);
+        model.set_config(&config, &SharedFrontendTemplates::default(), false);
         let disabled = model.transcript_visual_lines(80);
         let disabled_code = disabled
             .iter()
@@ -7373,7 +8345,7 @@ mod tests {
         }
 
         config.enable_syntax_highlighting = false;
-        live.set_config(&config, false);
+        live.set_config(&config, &SharedFrontendTemplates::default(), false);
         let disabled = live.transcript_visual_lines(80);
         for token in ["interface", "User", "string"] {
             let span = disabled
@@ -7385,7 +8357,7 @@ mod tests {
         }
 
         config.enable_syntax_highlighting = true;
-        live.set_config(&config, false);
+        live.set_config(&config, &SharedFrontendTemplates::default(), false);
         assert_eq!(transcript_styles(&live), enabled);
     }
 
@@ -7516,21 +8488,23 @@ mod tests {
     fn divider_uses_default_named_and_hex_colors() {
         let defaults: CliConfig = serde_json::from_value(serde_json::json!({}))
             .expect("omitted TUI settings use their defaults");
+        let shared_defaults = SharedFrontendTemplates::default();
         assert_eq!(defaults.divider_color, "dark_gray");
         assert_eq!(
-            defaults.top_status_bar,
+            shared_defaults.top_status_bar,
             rcode_protocol::DEFAULT_TOP_STATUS_TEMPLATE
                 .iter()
                 .map(|template| (*template).to_string())
                 .collect::<Vec<_>>()
         );
 
-        let mut default_model = TuiModel::new(&defaults);
+        let mut default_model =
+            TuiModel::new_with_templates(&defaults, &shared_defaults);
         let default_buffer = render_buffer_at(&mut default_model, 40, 8);
         assert!(buffer_row_has_color(&default_buffer, 1, Color::DarkGray));
         assert!(buffer_row_has_color(&default_buffer, 5, Color::DarkGray));
         assert_eq!(
-            defaults.status_bar,
+            shared_defaults.status_bar,
             vec![
                 "{turn_status}".to_string(),
                 "{background_busy}".to_string(),
@@ -7577,8 +8551,9 @@ mod tests {
 
     #[test]
     fn status_templates_filter_empty_values_and_keep_provider_text_literal() {
-        let mut config = CliConfig::default();
-        config.status_bar = vec![
+        let config = CliConfig::default();
+        let mut shared = SharedFrontendTemplates::default();
+        shared.status_bar = vec![
             "{missing}".to_string(),
             "config v{config_version}".to_string(),
             "{model}".to_string(),
@@ -7587,7 +8562,7 @@ mod tests {
             "{empty}".to_string(),
             "{control}".to_string(),
         ];
-        config.top_status_bar.clone_from(&config.status_bar);
+        shared.top_status_bar.clone_from(&shared.status_bar);
         let status_items = BTreeMap::from([
             ("config_version".to_string(), "42".to_string()),
             ("model".to_string(), "{rust}{bold} literal".to_string()),
@@ -7597,10 +8572,11 @@ mod tests {
                 "first\r\nsecond\u{0085}\tend".to_string(),
             ),
         ]);
-        let mut model = TuiModel::new(&config);
-        apply_test_view_with_status(
+        let mut model = TuiModel::new_with_templates(&config, &shared);
+        apply_test_view_with_shared_status(
             &mut model,
             &config,
+            &shared,
             &[],
             &[],
             false,
@@ -7624,13 +8600,15 @@ mod tests {
                 .contains(Modifier::BOLD));
         }
 
-        let mut updated_config = config.clone();
-        updated_config.status_bar = vec!["{model}".to_string()];
-        updated_config.top_status_bar = vec!["top: {model}".to_string()];
+        let updated_config = config.clone();
+        let mut updated_shared = shared.clone();
+        updated_shared.status_bar = vec!["{model}".to_string()];
+        updated_shared.top_status_bar = vec!["top: {model}".to_string()];
         let updated_items = BTreeMap::from([("model".to_string(), "updated".to_string())]);
-        apply_test_view_with_status(
+        apply_test_view_with_shared_status(
             &mut model,
             &updated_config,
+            &updated_shared,
             &[],
             &[],
             false,
@@ -7657,11 +8635,12 @@ mod tests {
 
     #[test]
     fn compact_layout_preserves_bottom_before_top_and_divider() {
-        let mut config = CliConfig::default();
-        config.top_status_bar = vec!["TOP".to_string()];
-        config.status_bar = vec!["BOTTOM".to_string()];
+        let config = CliConfig::default();
+        let mut shared = SharedFrontendTemplates::default();
+        shared.top_status_bar = vec!["TOP".to_string()];
+        shared.status_bar = vec!["BOTTOM".to_string()];
 
-        let mut normal_model = TuiModel::new(&config);
+        let mut normal_model = TuiModel::new_with_templates(&config, &shared);
         let normal = render_buffer_at(&mut normal_model, 40, 8);
         assert_eq!(buffer_row_text(&normal, 0).trim_end(), "TOP");
         assert!(buffer_row_text(&normal, 1).contains('─'));
@@ -7669,7 +8648,7 @@ mod tests {
         assert_eq!(buffer_row_text(&normal, 6).trim_end(), "BOTTOM");
 
         for (height, status_row) in [(4, 2), (3, 1), (2, 0)] {
-            let mut model = TuiModel::new(&config);
+            let mut model = TuiModel::new_with_templates(&config, &shared);
             let buffer = render_buffer_at(&mut model, 40, height);
             assert_eq!(
                 buffer_row_text(&buffer, status_row).trim_end(),
@@ -7690,15 +8669,15 @@ mod tests {
             );
         }
 
-        let mut one_row_model = TuiModel::new(&config);
+        let mut one_row_model = TuiModel::new_with_templates(&config, &shared);
         let one_row = render_buffer_at(&mut one_row_model, 40, 1);
         assert!(buffer_row_text(&one_row, 0).contains("rcode> "));
         assert!(!buffer_row_text(&one_row, 0).contains("BOTTOM"));
         assert!(!buffer_row_text(&one_row, 0).contains('─'));
 
-        let mut hidden_top_config = config.clone();
-        hidden_top_config.top_status_bar.clear();
-        let mut hidden_top_model = TuiModel::new(&hidden_top_config);
+        let mut hidden_shared = shared.clone();
+        hidden_shared.top_status_bar.clear();
+        let mut hidden_top_model = TuiModel::new_with_templates(&config, &hidden_shared);
         let hidden_top = render_buffer_at(&mut hidden_top_model, 40, 8);
         assert_eq!(buffer_row_text(&hidden_top, 6).trim_end(), "BOTTOM");
         assert!(!buffer_row_text(&hidden_top, 1).contains('─'));
@@ -7972,10 +8951,11 @@ mod tests {
     }
     #[test]
     fn completion_popup_at_compact_height_preserves_bottom_status_and_input() {
-        let mut config = CliConfig::default();
-        config.top_status_bar = vec!["TOP".to_string()];
-        config.status_bar = vec!["BOTTOM".to_string()];
-        let mut model = TuiModel::new(&config);
+        let config = CliConfig::default();
+        let mut shared = SharedFrontendTemplates::default();
+        shared.top_status_bar = vec!["TOP".to_string()];
+        shared.status_bar = vec!["BOTTOM".to_string()];
+        let mut model = TuiModel::new_with_templates(&config, &shared);
         type_input(&mut model, "/help");
         let hint = model.completion_popup().expect("command completion hint").hint;
 
@@ -8043,7 +9023,11 @@ mod tests {
     #[test]
     fn renders_status_transcript_and_prompt_without_session_ids() {
         let config = CliConfig::default();
-        let mut model = TuiModel::new(&config);
+        let resolved = ResolvedFrontendConfig {
+            cli: config,
+            shared: SharedFrontendTemplates::default(),
+        };
+        let mut model = TuiModel::new(&resolved.cli);
         let sessions = vec![session("session-1", Some("alpha")), session("session-2", None)];
         let focused = Some(&sessions[0].session_id);
         let active_turns = HashMap::new();
@@ -8053,7 +9037,7 @@ mod tests {
             ("session".to_string(), "alpha".to_string()),
         ]);
         let view = UiView {
-            config: &config,
+            config: &resolved,
             command_specs: &[],
             sessions: &sessions,
             focused,
@@ -8108,12 +9092,16 @@ mod tests {
         config.enable_syntax_highlighting = true;
         config.keybindings.submit = "ctrl+s".to_string();
         config.keybindings.cancel_turn = "esc".to_string();
+        let resolved = ResolvedFrontendConfig {
+            cli: config,
+            shared: SharedFrontendTemplates::default(),
+        };
         let sessions = Vec::new();
         let active_turns = HashMap::new();
         let busy = HashSet::new();
         let status_items = BTreeMap::from([("config_version".to_string(), "7".to_string())]);
         let view = UiView {
-            config: &config,
+            config: &resolved,
             command_specs: &[],
             sessions: &sessions,
             focused: None,
@@ -8325,7 +9313,11 @@ mod tests {
     #[test]
     fn busy_state_is_flagged_and_actions_remain_available() {
         let config = CliConfig::default();
-        let mut model = TuiModel::new(&config);
+        let resolved = ResolvedFrontendConfig {
+            cli: config,
+            shared: SharedFrontendTemplates::default(),
+        };
+        let mut model = TuiModel::new(&resolved.cli);
         let sessions = vec![session("session-1", None)];
         let focused = Some(&sessions[0].session_id);
         let mut active_turns = HashMap::new();
@@ -8339,7 +9331,7 @@ mod tests {
             ("config_version".to_string(), "1".to_string()),
         ]);
         let view = UiView {
-            config: &config,
+            config: &resolved,
             command_specs: &[],
             sessions: &sessions,
             history: &[],
@@ -9467,21 +10459,25 @@ mod tests {
         );
         let mut config = CliConfig::default();
         config.enable_mouse_scroll = true;
+        let resolved = ResolvedFrontendConfig {
+            cli: config,
+            shared: SharedFrontendTemplates::default(),
+        };
 
-        pty_normal_drop(&config);
+        pty_normal_drop(&resolved);
         println!("RCODE_PTY_CASE:normal_drop");
 
-        pty_async_cancellation(&config);
+        pty_async_cancellation(&resolved);
         println!("RCODE_PTY_CASE:async_cancel");
 
-        pty_panic_unwind(&config);
+        pty_panic_unwind(&resolved);
         println!("RCODE_PTY_CASE:panic");
 
         println!("{}", PTY_SENTINEL);
     }
 
     #[cfg(unix)]
-    fn pty_normal_drop(config: &CliConfig) {
+    fn pty_normal_drop(config: &ResolvedFrontendConfig) {
         let surface = TuiSurface::start(config).expect("normal PTY surface starts");
         assert!(pty_raw_mode_enabled(), "normal PTY surface enables raw mode");
         drop(surface);
@@ -9492,7 +10488,7 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn pty_async_cancellation(config: &CliConfig) {
+    fn pty_async_cancellation(config: &ResolvedFrontendConfig) {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .expect("PTY test runtime");
@@ -9530,7 +10526,7 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn pty_panic_unwind(config: &CliConfig) {
+    fn pty_panic_unwind(config: &ResolvedFrontendConfig) {
         let started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let started_in_surface = std::sync::Arc::clone(&started);
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

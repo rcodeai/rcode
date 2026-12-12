@@ -46,7 +46,7 @@ pub(crate) const HELP_TEXT: &str = concat!(
     "commands:\n",
     define_help_entries!(
         ("/help", "show this help", "              "),
-        ("/config", "show the active frontend_cli configuration", "            "),
+        ("/config", "show flat resolved CLI settings and shared frontend templates", "            "),
         ("/model [spec|fallbacks|reset]", "show or update session model and fallbacks", "        "),
         ("/new [title]", "create and focus a new session", "       "),
         ("/sessions", "list known sessions", "          "),
@@ -64,7 +64,7 @@ pub(crate) const HELP_TEXT: &str = concat!(
     "commands:\n",
     define_help_entries!(
         ("/help", "show this help", "              "),
-        ("/config", "show the active frontend_cli configuration", "            "),
+        ("/config", "show flat resolved CLI settings and shared frontend templates", "            "),
         ("/model [spec|fallbacks|reset]", "show or update session model and fallbacks", "        "),
         ("/new [title]", "create and focus a new session", "       "),
         ("/sessions", "list known sessions", "          "),
@@ -84,7 +84,7 @@ pub(crate) const LOCAL_COMMAND_SPECS: &[CommandSpec] = &[
         name: "/config",
         aliases: &[],
         usage: "/config",
-        summary: "show the active frontend_cli configuration",
+        summary: "show flat resolved CLI settings and shared frontend templates",
         takes_argument: false,
         arg_kind: CommandArgKind::None,
     },

@@ -7,7 +7,7 @@
 
 use crate::{
     create_extension, lock_or_recover, BoundEndpoint, DaemonConfig, DaemonTransport,
-    FrontendDaemonExtension, MonotonicClock, ScheduledTrigger, TestDispatchGate, CONFIG_NAMESPACE,
+    FrontendDaemonExtension, MonotonicClock, ScheduledTrigger, TestDispatchGate,
 };
 use rcode_core::{
     CheckpointBackend, CheckpointData, CheckpointParticipation, CheckpointStaging,
@@ -65,7 +65,18 @@ fn document(config: &DaemonConfig) -> ConfigDocument {
 }
 
 fn raw_daemon_document(section: Value) -> ConfigDocument {
-    ConfigDocument::from_iter([(CONFIG_NAMESPACE.to_string(), section)])
+    ConfigDocument::from_iter([(
+        "frontend".to_string(),
+        json!({"daemon": section}),
+    )])
+}
+
+fn daemon_section_mut(document: &mut ConfigDocument) -> &mut Value {
+    document
+        .get_mut("frontend")
+        .and_then(Value::as_object_mut)
+        .and_then(|frontend| frontend.get_mut("daemon"))
+        .expect("nested daemon config section")
 }
 
 fn root_document(value: Value) -> ConfigDocument {
@@ -76,7 +87,7 @@ fn root_document(value: Value) -> ConfigDocument {
 }
 
 fn transport_path() -> ConfigPath {
-    ConfigPath::new([CONFIG_NAMESPACE, "transport"]).expect("transport config path")
+    ConfigPath::new(["frontend", "daemon", "transport"]).expect("transport config path")
 }
 
 /// Validates the generated `turn-<uuid>` shape without pinning the random value
@@ -598,6 +609,7 @@ impl ConfigReloader for MockReloader {
 fn spawn_fake_runtime(
     scope: &Scope,
     chunks_per_turn: usize,
+    include_call_events: bool,
 ) -> tokio::task::JoinHandle<()> {
     let mut submitted = scope
         .event_bus()
@@ -615,6 +627,11 @@ fn spawn_fake_runtime(
                 let chunk = LlmResponseChunkEvent {
                     session_id: session_id.clone(),
                     agent_id: agent_id.clone(),
+                    llm_call_id: if include_call_events && index == 0 {
+                        Some(1)
+                    } else {
+                        None
+                    },
                     turn_id: turn_id.clone(),
                     delta: format!("delta-{index}-{}", session_id.0),
                 };
@@ -626,6 +643,89 @@ fn spawn_fake_runtime(
                         "test_runtime",
                         None,
                         chunk,
+                    )
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            if include_call_events {
+                let child_scope = event_scope.fork();
+                let child_agent_id = AgentId::new(format!("subagent-{}", session_id.0));
+                let child_turn_id = TurnId::new(format!("child-{}", turn_id.0));
+                let child_chunk = LlmResponseChunkEvent {
+                    session_id: session_id.clone(),
+                    agent_id: child_agent_id.clone(),
+                    llm_call_id: Some(1),
+                    turn_id: child_turn_id.clone(),
+                    delta: format!("child-delta-{}", session_id.0),
+                };
+                if child_scope
+                    .event_bus()
+                    .publish(
+                        &topics::LLM_RESPONSE_CHUNK,
+                        &child_scope,
+                        "test_runtime",
+                        None,
+                        child_chunk,
+                    )
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                let completions: [(Option<u64>, &str); 3] = [
+                    (Some(1), "accepted-streamed-message"),
+                    (Some(2), "accepted-nonstream-message"),
+                    (None, "synthetic-only-message"),
+                ];
+                for (llm_call_id, content) in completions {
+                    let completed = rcode_protocol::LlmResponseCompletedEvent {
+                        session_id: session_id.clone(),
+                        agent_id: agent_id.clone(),
+                        turn_id: turn_id.clone(),
+                        llm_call_id,
+                        message: DialogMessage::assistant(content, Vec::new(), 0),
+                        finish_reason: FinishReason::Stop,
+                        usage: TokenUsage::default(),
+                    };
+                    if event_scope
+                        .event_bus()
+                        .publish(
+                            &topics::LLM_RESPONSE_COMPLETED,
+                            &event_scope,
+                            "test_runtime",
+                            None,
+                            completed,
+                        )
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+                let child_completed = rcode_protocol::LlmResponseCompletedEvent {
+                    session_id: session_id.clone(),
+                    agent_id: child_agent_id,
+                    turn_id: child_turn_id,
+                    llm_call_id: Some(1),
+                    message: DialogMessage::assistant(
+                        "accepted-child-message",
+                        Vec::new(),
+                        0,
+                    ),
+                    finish_reason: FinishReason::Stop,
+                    usage: TokenUsage::default(),
+                };
+                if child_scope
+                    .event_bus()
+                    .publish(
+                        &topics::LLM_RESPONSE_COMPLETED,
+                        &child_scope,
+                        "test_runtime",
+                        None,
+                        child_completed,
                     )
                     .await
                     .is_err()
@@ -978,9 +1078,31 @@ fn assert_isolated_stream(
         let method = notification["method"].as_str().expect("notification method");
         methods.insert(method.to_string());
         if method == "turn.chunk" {
+            let params = notification["params"]
+                .as_object()
+                .expect("chunk params object");
+            assert!(
+                ["session_id", "agent_id", "turn_id", "delta"]
+                    .iter()
+                    .all(|field| params.contains_key(*field)),
+                "turn.chunk includes the legacy payload fields"
+            );
+            let call_id = params.get("llm_call_id");
+            assert_eq!(
+                params.len(),
+                if call_id.is_some() { 5 } else { 4 },
+                "turn.chunk includes only the optional call identity in addition to legacy fields"
+            );
+            if let Some(call_id) = call_id {
+                assert!(
+                    call_id.as_u64().is_some(),
+                    "turn.chunk call identity is a JSON unsigned integer"
+                );
+            }
             chunks.push(
-                notification["params"]["delta"]
-                    .as_str()
+                params
+                    .get("delta")
+                    .and_then(Value::as_str)
                     .expect("chunk delta")
                     .to_string(),
             );
@@ -1006,6 +1128,188 @@ fn assert_isolated_stream(
     assert!(!notifications
         .iter()
         .any(|notification| notification_session(notification) == Some(forbidden_session)));
+}
+fn assert_call_identity_notifications(notifications: &[Value], expected_session: &str) {
+    let chunks: Vec<_> = notifications
+        .iter()
+        .filter(|notification| notification["method"].as_str() == Some("turn.chunk"))
+        .collect();
+    assert_eq!(
+        chunks.len(),
+        3,
+        "the fixture emits root and child identified chunks plus a legacy chunk"
+    );
+    let root_agent = format!("agent-{expected_session}");
+    let child_agent = format!("subagent-{expected_session}");
+
+    let identified_chunk = notifications
+        .iter()
+        .find(|notification| {
+            notification["method"].as_str() == Some("turn.chunk")
+                && notification["params"]["llm_call_id"].as_u64() == Some(1)
+                && notification["params"]["agent_id"].as_str() == Some(root_agent.as_str())
+        })
+        .expect("root identified chunk is forwarded");
+    let identified_chunk_params = identified_chunk["params"]
+        .as_object()
+        .expect("identified chunk params object");
+    assert_eq!(identified_chunk_params.len(), 5);
+    assert!(
+        [
+            "session_id",
+            "agent_id",
+            "turn_id",
+            "llm_call_id",
+            "delta",
+        ]
+        .iter()
+        .all(|field| identified_chunk_params.contains_key(*field))
+    );
+    assert_eq!(identified_chunk_params["llm_call_id"].as_u64(), Some(1));
+    assert_eq!(
+        notification_session(identified_chunk),
+        Some(expected_session)
+    );
+
+    let legacy_delta = format!("delta-1-{expected_session}");
+    let legacy_chunk = notifications
+        .iter()
+        .find(|notification| {
+            notification["method"].as_str() == Some("turn.chunk")
+                && notification["params"]["delta"].as_str() == Some(legacy_delta.as_str())
+        })
+        .expect("legacy chunk is forwarded");
+    let legacy_params = legacy_chunk["params"]
+        .as_object()
+        .expect("legacy chunk params object");
+    assert_eq!(legacy_params.len(), 4);
+    assert!(!legacy_params.contains_key("llm_call_id"));
+
+    let call_completions: Vec<_> = notifications
+        .iter()
+        .filter(|notification| {
+            notification["method"].as_str() == Some("turn.call.completed")
+        })
+        .collect();
+    assert_eq!(
+        call_completions.len(),
+        3,
+        "the ID-less synthetic completion is not forwarded"
+    );
+    let mut call_ids: Vec<_> = call_completions
+        .iter()
+        .map(|notification| {
+            let params = notification["params"]
+                .as_object()
+                .expect("call completion params object");
+            assert_eq!(params.len(), 4, "call completion is metadata-only");
+            assert!(
+                ["session_id", "agent_id", "turn_id", "llm_call_id"]
+                    .iter()
+                    .all(|field| params.contains_key(*field))
+            );
+            params["llm_call_id"]
+                .as_u64()
+                .expect("call identity is a JSON unsigned integer")
+        })
+        .collect();
+    call_ids.sort_unstable();
+    assert_eq!(call_ids, vec![1, 1, 2]);
+
+    let streamed_completion = notifications
+        .iter()
+        .find(|notification| {
+            notification["method"].as_str() == Some("turn.call.completed")
+                && notification["params"]["llm_call_id"].as_u64() == Some(1)
+                && notification["params"]["agent_id"].as_str() == Some(root_agent.as_str())
+        })
+        .expect("root streamed call completion is forwarded");
+    let streamed_params = streamed_completion["params"]
+        .as_object()
+        .expect("streamed completion params object");
+    assert_eq!(
+        notification_session(streamed_completion),
+        Some(expected_session)
+    );
+    for field in ["session_id", "agent_id", "turn_id"] {
+        assert_eq!(
+            identified_chunk_params.get(field),
+            streamed_params.get(field),
+            "chunk and accepted completion retain the same {field}"
+        );
+    }
+    let child_chunk = notifications
+        .iter()
+        .find(|notification| {
+            notification["method"].as_str() == Some("turn.chunk")
+                && notification["params"]["llm_call_id"].as_u64() == Some(1)
+                && notification["params"]["agent_id"].as_str() == Some(child_agent.as_str())
+        })
+        .expect("child identified chunk is forwarded");
+    let child_chunk_params = child_chunk["params"]
+        .as_object()
+        .expect("child chunk params object");
+    let child_completion = notifications
+        .iter()
+        .find(|notification| {
+            notification["method"].as_str() == Some("turn.call.completed")
+                && notification["params"]["llm_call_id"].as_u64() == Some(1)
+                && notification["params"]["agent_id"].as_str() == Some(child_agent.as_str())
+        })
+        .expect("child call completion is forwarded independently of the root ID");
+    let child_completion_params = child_completion["params"]
+        .as_object()
+        .expect("child completion params object");
+    assert_eq!(notification_session(child_completion), Some(expected_session));
+    for field in ["session_id", "agent_id", "turn_id"] {
+        assert_eq!(
+            child_chunk_params.get(field),
+            child_completion_params.get(field),
+            "child chunk and completion retain the same {field}"
+        );
+    }
+    assert_ne!(
+        child_completion_params["agent_id"],
+        streamed_params["agent_id"]
+    );
+    assert_ne!(
+        child_completion_params["turn_id"],
+        streamed_params["turn_id"]
+    );
+
+    let nonstream_completion = notifications
+        .iter()
+        .find(|notification| {
+            notification["method"].as_str() == Some("turn.call.completed")
+                && notification["params"]["llm_call_id"].as_u64() == Some(2)
+                && notification["params"]["agent_id"].as_str() == Some(root_agent.as_str())
+        })
+        .expect("non-streaming accepted completion is forwarded");
+    assert!(!chunks.iter().any(|notification| {
+        notification["params"]["llm_call_id"].as_u64() == Some(2)
+    }));
+
+    let last_chunk = notifications
+        .iter()
+        .enumerate()
+        .filter(|(_, notification)| notification["method"].as_str() == Some("turn.chunk"))
+        .map(|(index, _)| index)
+        .max()
+        .expect("chunks are present");
+    let first_call_completion = notifications
+        .iter()
+        .position(|notification| {
+            notification["method"].as_str() == Some("turn.call.completed")
+        })
+        .expect("call completion is present");
+    assert!(
+        last_chunk < first_call_completion,
+        "ready chunks precede call completion notifications"
+    );
+    assert_eq!(
+        notification_session(nonstream_completion),
+        Some(expected_session)
+    );
 }
 
 fn session_meta(session_id: &str) -> SessionMeta {
@@ -1112,7 +1416,7 @@ async fn tcp_ephemeral_endpoint_isolates_client_session_streams() {
     assert_eq!(addr.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
     assert_ne!(addr.port(), 0, "ephemeral port must be resolved in init");
 
-    let runtime = spawn_fake_runtime(&scope, 2);
+    let runtime = spawn_fake_runtime(&scope, 2, true);
     let run_task = spawn_run(&extension, &scope);
 
     let mut alpha = tcp_client(addr).await;
@@ -1129,6 +1433,8 @@ async fn tcp_ephemeral_endpoint_isolates_client_session_streams() {
 
     assert_isolated_stream(&alpha_notifications, &alpha_session, &beta_session);
     assert_isolated_stream(&beta_notifications, &beta_session, &alpha_session);
+    assert_call_identity_notifications(&alpha_notifications, &alpha_session);
+    assert_call_identity_notifications(&beta_notifications, &beta_session);
     assert_eq!(
         alpha_response["result"]["session_id"].as_str(),
         Some(alpha_session.as_str())
@@ -1185,7 +1491,7 @@ async fn stdio_ndjson_rpc_methods_generate_and_preserve_turn_ids() {
     extension.init(&scope).await.expect("init daemon");
     assert_eq!(extension.bound_endpoint(), Some(BoundEndpoint::Stdio));
 
-    let runtime = spawn_fake_runtime(&scope, 1);
+    let runtime = spawn_fake_runtime(&scope, 1, false);
     let (client_stream, server_stream) = tokio::io::duplex(1 << 20);
     let (server_reader, server_writer) = tokio::io::split(server_stream);
     let serve_extension = Arc::clone(&extension);
@@ -2391,7 +2697,7 @@ async fn max_connections_shrink_grandfathers_existing_connections_and_recovers()
         .freeze_startup()
         .expect("freeze config store");
     let addr = tcp_endpoint(extension.as_ref());
-    let runtime = spawn_fake_runtime(&scope, 2);
+    let runtime = spawn_fake_runtime(&scope, 2, false);
     let run_task = spawn_run(&extension, &scope);
 
     // Three connections fill the initial limit, each answering one request.
@@ -2513,7 +2819,7 @@ async fn session_lifecycle_notifications_are_scoped_and_not_replayed() {
     let extension = Arc::new(FrontendDaemonExtension::new());
     extension.init(&scope).await.expect("init daemon");
     let addr = tcp_endpoint(extension.as_ref());
-    let runtime = spawn_fake_runtime(&scope, 1);
+    let runtime = spawn_fake_runtime(&scope, 1, false);
     let run_task = spawn_run(&extension, &scope);
 
     let mut alpha = tcp_client(addr).await;
@@ -3058,14 +3364,15 @@ fn api_test_config() -> DaemonConfig {
     }
 }
 
-fn api_test_document(config: &DaemonConfig, frontend_cli: Value) -> ConfigDocument {
-    ConfigDocument::from_iter([
-        (
-            CONFIG_NAMESPACE.to_string(),
+fn api_test_document(config: &DaemonConfig, mut frontend: Value) -> ConfigDocument {
+    frontend
+        .as_object_mut()
+        .expect("shared frontend config object")
+        .insert(
+            "daemon".to_string(),
             serde_json::to_value(config).expect("serialize daemon config"),
-        ),
-        ("frontend_cli".to_string(), frontend_cli),
-    ])
+        );
+    ConfigDocument::from_iter([("frontend".to_string(), frontend)])
 }
 
 
@@ -4093,6 +4400,90 @@ async fn stored_session_discovery_and_attach_are_passive_and_narrow() {
 
     scope.request_shutdown();
     finish_run(run_task).await.expect("daemon shutdown");
+}
+
+#[tokio::test]
+async fn standalone_frontend_status_templates_project_and_reject_invalid_shapes() {
+    let session_id = "standalone-frontend-session";
+    let session = SessionId::new(session_id);
+    let scope = Scope::new_root(root_document(json!({
+        "frontend": {
+            "top_status_bar": ["{session}"],
+            "status_bar": ["{background_busy}"],
+            "turn_footer": ["{turn_output_tokens}"],
+        },
+        "frontend_cli": {
+            "top_status_bar": ["legacy top"],
+            "status_bar": ["legacy bottom"],
+            "turn_footer": ["legacy footer"],
+        }
+    })));
+    let session_scope = scope.fork();
+    let mut meta = session_meta(session_id);
+    meta.title = Some("Standalone title".to_string());
+    let controller = Arc::new(ApiTestController::new(scope.id(), Vec::new()));
+    controller.add_live(
+        meta.clone(),
+        api_live_status(&meta, session_scope.id(), true, false, Some(2)),
+        None,
+    );
+    let mut record =
+        api_turn_metrics_record("standalone-record", None, "agent-root", "turn-root", true);
+    record.totals.output_tokens.known_sum = 9;
+    controller.set_turn_metrics_records(session_id, Some(vec![record]));
+    scope
+        .register_service::<dyn SessionController>(controller.clone())
+        .expect("register session controller");
+
+    let top = crate::status_api::read(&scope, crate::status_api::Bar::Top, &session)
+        .await
+        .expect("read standalone shared top template");
+    assert_eq!(top["template"], json!(["{session}"]));
+    assert_eq!(top["values"], json!({"session": "Standalone title"}));
+
+    let bottom = crate::status_api::read(&scope, crate::status_api::Bar::Bottom, &session)
+        .await
+        .expect("read standalone shared bottom template");
+    assert_eq!(bottom["template"], json!(["{background_busy}"]));
+    assert!(
+        !bottom["values"]["background_busy"]
+            .as_str()
+            .unwrap_or_default()
+            .is_empty()
+    );
+    assert!(crate::status_api::mentions_background_busy(
+        &scope,
+        crate::status_api::Bar::Bottom
+    ));
+
+    let footer = crate::status_api::turn_status_get(
+        &scope,
+        &session,
+        "standalone-record".to_string(),
+    )
+    .await
+    .expect("read standalone shared turn footer");
+    assert_eq!(footer["template"], json!(["{turn_output_tokens}"]));
+    assert_eq!(footer["values"], json!({"turn_output_tokens": "9"}));
+
+    let malformed = Scope::new_root(root_document(json!({
+        "frontend": { "top_status_bar": "private-invalid-template" },
+        "frontend_cli": { "top_status_bar": ["{session}"] }
+    })));
+    let error = crate::status_api::read(&malformed, crate::status_api::Bar::Top, &session)
+        .await
+        .expect_err("malformed standalone shared template must fail");
+    match error {
+        CoreError::External { message, .. } => {
+            assert_eq!(message, "status template unavailable");
+            assert!(!message.contains("private-invalid-template"));
+        }
+        other => panic!("unexpected status template error: {other}"),
+    }
+    assert!(!crate::status_api::mentions_background_busy(
+        &malformed,
+        crate::status_api::Bar::Top
+    ));
 }
 
 #[tokio::test]
@@ -5317,6 +5708,7 @@ async fn status_watch_routes_scoped_hints_and_fences_replaced_sessions() {
     let chunk = LlmResponseChunkEvent {
         session_id: SessionId::new("session-a"),
         agent_id: AgentId::new("agent-watch"),
+        llm_call_id: None,
         turn_id: TurnId::new("turn-watch"),
         delta: "conversation-secret".to_string(),
     };
@@ -6486,6 +6878,16 @@ async fn overlapping_create_windows_attribute_each_notification_by_receipt() {
 fn transport_comparator_normalizes_absent_sections_and_serde_unknowns() {
     let path = transport_path();
     let absent = ConfigDocument::new();
+    let shared_only = ConfigDocument::from_iter([(
+        "frontend".to_string(),
+        json!({"top_status_bar": ["{session}"]}),
+    )]);
+    assert!(
+        crate::transport_comparator(&absent, &shared_only, &path)
+            .expect("a shared-only frontend normalizes to the default daemon transport"),
+        "shared frontend fields without a daemon child must not change transport equivalence"
+    );
+
 
     let mut default_section = serde_json::to_value(DaemonConfig::default())
         .expect("serialize default daemon config")
@@ -6501,11 +6903,7 @@ fn transport_comparator_normalizes_absent_sections_and_serde_unknowns() {
         }),
     );
     default_section.insert("future_section_field".to_string(), json!("ignored"));
-    let mut explicit_default = ConfigDocument::new();
-    explicit_default.insert(
-        CONFIG_NAMESPACE.to_string(),
-        Value::Object(default_section),
-    );
+    let explicit_default = raw_daemon_document(Value::Object(default_section));
     assert!(
         crate::transport_comparator(&absent, &explicit_default, &path)
             .expect("absent section normalizes to the default transport"),
@@ -6528,8 +6926,7 @@ fn transport_comparator_normalizes_absent_sections_and_serde_unknowns() {
         .as_object_mut()
         .expect("daemon config object")
         .remove("transport");
-    let mut missing_transport_root = ConfigDocument::new();
-    missing_transport_root.insert(CONFIG_NAMESPACE.to_string(), missing_transport);
+    let missing_transport_root = raw_daemon_document(missing_transport);
     assert!(
         crate::transport_comparator(&absent, &missing_transport_root, &path).is_err(),
         "a present section without transport is a schema error, not an implicit default"
@@ -6538,12 +6935,29 @@ fn transport_comparator_normalizes_absent_sections_and_serde_unknowns() {
     let mut invalid_transport = serde_json::to_value(DaemonConfig::default())
         .expect("serialize default daemon config");
     invalid_transport["transport"] = json!({ "type": "tcp_loopback", "port": "not-a-port" });
-    let mut invalid_transport_root = ConfigDocument::new();
-    invalid_transport_root.insert(CONFIG_NAMESPACE.to_string(), invalid_transport);
+    let invalid_transport_root = raw_daemon_document(invalid_transport);
     assert!(
         crate::transport_comparator(&absent, &invalid_transport_root, &path).is_err(),
         "an invalid transport schema must fail comparison"
     );
+    for field in [
+        "max_connections",
+        "max_frame_bytes",
+        "max_requests_per_second",
+        "max_request_burst",
+    ] {
+        let mut incomplete = serde_json::to_value(DaemonConfig::default())
+            .expect("serialize default daemon config");
+        incomplete
+            .as_object_mut()
+            .expect("daemon config object")
+            .remove(field);
+        assert!(
+            crate::transport_comparator(&absent, &raw_daemon_document(incomplete), &path)
+                .is_err(),
+            "a present daemon child missing {field} must fail schema comparison"
+        );
+    }
 }
 
 #[cfg(unix)]
@@ -6627,18 +7041,20 @@ async fn schema_equivalent_transport_change_applies_without_rebinding() {
         .expect("subscribe config.restart_required");
 
     let candidate = root_document(json!({
-        "frontend_daemon": {
-            "transport": {
-                "port": 0,
-                "type": "tcp_loopback",
-                "future_transport_field": { "ignored": true },
-            },
-            "max_connections": 8,
-            "max_frame_bytes": 16 * 1024,
-            "max_requests_per_second": 20,
-            "max_request_burst": 40,
-            "schedules": [],
-            "future_section_field": "ignored",
+        "frontend": {
+            "daemon": {
+                "transport": {
+                    "port": 0,
+                    "type": "tcp_loopback",
+                    "future_transport_field": { "ignored": true },
+                },
+                "max_connections": 8,
+                "max_frame_bytes": 16 * 1024,
+                "max_requests_per_second": 20,
+                "max_request_burst": 40,
+                "schedules": [],
+                "future_section_field": "ignored",
+            }
         }
     }));
     let outcome = scope
@@ -6789,12 +7205,14 @@ async fn present_section_without_transport_is_rejected_by_schema_validation() {
         .subscribe(&TOPIC_CONFIG_RELOAD_FAILED, ScopeFilter::All)
         .expect("subscribe config.reload.failed");
     let candidate = root_document(json!({
-        "frontend_daemon": {
-            "max_connections": 8,
-            "max_frame_bytes": 16 * 1024,
-            "max_requests_per_second": 20,
-            "max_request_burst": 40,
-            "schedules": [],
+        "frontend": {
+            "daemon": {
+                "max_connections": 8,
+                "max_frame_bytes": 16 * 1024,
+                "max_requests_per_second": 20,
+                "max_request_burst": 40,
+                "schedules": [],
+            }
         }
     }));
     let error = scope
@@ -6857,9 +7275,7 @@ async fn unix_transport_lexical_equivalence_applies_and_aliases_stay_pending() {
             .to_string_lossy()
     ));
     let mut candidate = document(&config);
-    candidate
-        .get_mut(CONFIG_NAMESPACE)
-        .expect("daemon config section")
+    daemon_section_mut(&mut candidate)
         .get_mut("transport")
         .expect("transport object")
         .as_object_mut()
@@ -6885,9 +7301,7 @@ async fn unix_transport_lexical_equivalence_applies_and_aliases_stay_pending() {
     let alias = directory.path().join("rcode-daemon-alias.sock");
     std::os::unix::fs::symlink(&path, &alias).expect("create symlink alias");
     let mut candidate = document(&config);
-    candidate
-        .get_mut(CONFIG_NAMESPACE)
-        .expect("daemon config section")
+    daemon_section_mut(&mut candidate)
         .get_mut("transport")
         .expect("transport object")
         .as_object_mut()
@@ -6914,9 +7328,7 @@ async fn unix_transport_lexical_equivalence_applies_and_aliases_stay_pending() {
 
     let other = directory.path().join("rcode-daemon-other.sock");
     let mut candidate = document(&config);
-    candidate
-        .get_mut(CONFIG_NAMESPACE)
-        .expect("daemon config section")
+    daemon_section_mut(&mut candidate)
         .get_mut("transport")
         .expect("transport object")
         .as_object_mut()
@@ -6940,9 +7352,7 @@ async fn unix_transport_lexical_equivalence_applies_and_aliases_stay_pending() {
     );
 
     let mut revert = document(&config);
-    revert
-        .get_mut(CONFIG_NAMESPACE)
-        .expect("daemon config section")
+    daemon_section_mut(&mut revert)
         .get_mut("transport")
         .expect("transport object")
         .as_object_mut()
@@ -6970,6 +7380,52 @@ async fn unix_transport_lexical_equivalence_applies_and_aliases_stay_pending() {
     );
 }
 
+#[test]
+fn shared_only_frontend_and_legacy_namespace_use_daemon_defaults() {
+    let scope = Scope::new_root(root_document(json!({
+        "frontend": {
+            "top_status_bar": ["{session}"],
+            "status_bar": [],
+            "turn_footer": [],
+        },
+        "frontend_daemon": {
+            "transport": { "type": "tcp_loopback", "port": 1234 },
+            "max_connections": 8,
+            "max_frame_bytes": 4096,
+            "max_requests_per_second": 30,
+            "max_request_burst": 60,
+        }
+    })));
+    let config = crate::config_from_snapshot(
+        &scope.config(),
+        &rcode_core::ConfigResolutionContext::new(None),
+    )
+    .expect("shared-only frontend must leave the daemon config absent");
+    assert_eq!(config.as_ref(), &DaemonConfig::default());
+}
+
+#[test]
+fn present_daemon_child_requires_transport_and_all_four_limits() {
+    let context = rcode_core::ConfigResolutionContext::new(None);
+    for field in [
+        "transport",
+        "max_connections",
+        "max_frame_bytes",
+        "max_requests_per_second",
+        "max_request_burst",
+    ] {
+        let mut section = serde_json::to_value(DaemonConfig::default())
+            .expect("serialize default daemon config");
+        section
+            .as_object_mut()
+            .expect("daemon config object")
+            .remove(field);
+        assert!(
+            crate::resolve_config(&section, &context).is_err(),
+            "a present daemon child missing {field} must fail deserialization"
+        );
+    }
+}
 // --- DMN-API-01/02: factory identity, defaults, and init-time validation ---
 
 #[test]
@@ -7575,7 +8031,7 @@ async fn admitted_turn_completes_after_virtual_time_exceeds_the_5s_teardown_cap(
         .freeze_startup()
         .expect("freeze config store");
     let addr = tcp_endpoint(extension.as_ref());
-    let runtime = spawn_fake_runtime(&scope, 0);
+    let runtime = spawn_fake_runtime(&scope, 0, false);
     let run_task = spawn_run(&extension, &scope);
 
     let mut client = tcp_client(addr).await;
@@ -7672,7 +8128,7 @@ tool_batch_timeout_ms = 5000
 auto_create_session = false
 mailbox_capacity = 32
 
-[frontend_daemon]
+[frontend.daemon]
 transport = {{ type = "tcp_loopback", port = 0 }}
 max_connections = 8
 max_frame_bytes = 1048576
@@ -8188,7 +8644,8 @@ async fn unit_strings_and_expand_home_resolve_at_startup_without_mutating_raw_sn
 
     let raw_section = scope
         .config()
-        .raw_section(CONFIG_NAMESPACE)
+        .raw_section("frontend")
+        .and_then(|frontend| frontend.get("daemon"))
         .expect("raw daemon section")
         .clone();
     assert_eq!(raw_section["max_frame_bytes"], json!("2KiB"));

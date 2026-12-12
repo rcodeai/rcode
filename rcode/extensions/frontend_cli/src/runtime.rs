@@ -60,7 +60,10 @@ type ScopedAnswerKey = (
     ScopeId,
     Option<ScopeId>,
     Option<ScopeId>,
+    Option<u64>,
 );
+#[cfg(feature = "tui")]
+type ScopedAnswerTurnKey = (SessionId, AgentId, TurnId, ScopeId, Option<ScopeId>, Option<ScopeId>);
 type ToolOutputKey = (SessionId, TurnId, String);
 type ChildTerminalKey = (SessionId, ScopeId);
 
@@ -206,6 +209,7 @@ fn scoped_answer_key(
     turn_scope: ScopeId,
     parent_scope: Option<ScopeId>,
     session_scope: Option<ScopeId>,
+    llm_call_id: Option<u64>,
 ) -> ScopedAnswerKey {
     (
         session_id.clone(),
@@ -214,10 +218,11 @@ fn scoped_answer_key(
         turn_scope,
         parent_scope,
         session_scope,
+        llm_call_id,
     )
 }
 
-fn scoped_answer_key_matches(
+fn scoped_answer_key_matches_turn(
     key: &ScopedAnswerKey,
     session_id: &SessionId,
     agent_id: &AgentId,
@@ -420,6 +425,9 @@ pub(crate) struct Ui {
     streamed_answers: HashSet<ScopedAnswerKey>,
     /// Exact turn scopes whose latest provider response was rendered for root fallback dedup.
     rendered_answers: HashSet<ScopedAnswerKey>,
+    /// Latest accepted answer visibility signal for turn fallback, separate from per-call repair state.
+    #[cfg(feature = "tui")]
+    latest_completed_answer_rendered: HashMap<ScopedAnswerTurnKey, (u64, bool)>,
     /// Recently written counterpart notices; bounded so eviction can only leave duplicates visible.
     recent_error_notices: VecDeque<RecentErrorNotice>,
     /// Live closes fence only diagnostic receipt matching; event handling remains unaffected.
@@ -510,6 +518,8 @@ impl Ui {
             live_session_count_cache: None,
             streamed_answers: HashSet::new(),
             rendered_answers: HashSet::new(),
+            #[cfg(feature = "tui")]
+            latest_completed_answer_rendered: HashMap::new(),
             recent_error_notices: VecDeque::new(),
             live_close_watermarks: VecDeque::new(),
             evicted_live_close_floor: None,
@@ -927,10 +937,10 @@ impl Ui {
         }
         let directory = {
             let state = lock(&self.state);
-            if self.local_state_dir.as_deref() == Some(state.config.local_state_dir.as_path()) {
+            if self.local_state_dir.as_deref() == Some(state.config.cli.local_state_dir.as_path()) {
                 return Ok(None);
             }
-            state.config.local_state_dir.clone()
+            state.config.cli.local_state_dir.clone()
         };
         let loaded = LocalState::load(&directory);
         self.local_state_dir = Some(directory);
@@ -980,7 +990,7 @@ impl Ui {
         Ok(())
     }
 
-    /// Applies the latest committed `"frontend_cli"` snapshot without restarting (`CLI-ACC-03`).
+    /// Applies the latest committed `"frontend.cli"` snapshot without restarting (`CLI-ACC-03`).
     fn apply_config(&mut self) -> CoreResult<()> {
         let snapshot = self.scope.config();
         #[cfg(feature = "tui")]
@@ -993,7 +1003,7 @@ impl Ui {
             Err(error) => {
                 tracing::warn!(
                     %error,
-                    "invalid 'frontend_cli' configuration; keeping previous values"
+                    "invalid 'frontend.cli' configuration; keeping previous values"
                 );
                 return Ok(());
             }
@@ -1018,7 +1028,7 @@ impl Ui {
     async fn initialize_history(&mut self) -> CoreResult<()> {
         let (configured, already_initialized) = {
             let state = lock(&self.state);
-            (state.config.history_file.clone(), state.history_initialized)
+            (state.config.cli.history_file.clone(), state.history_initialized)
         };
         if already_initialized {
             // A checkpoint restore already seeded the active in-memory sink; startup must not
@@ -1056,7 +1066,7 @@ impl Ui {
             let state = lock(&self.state);
             (
                 state.history_initialized,
-                state.config.history_file.clone(),
+                state.config.cli.history_file.clone(),
                 state.history_last_configured.clone(),
             )
         };
@@ -1115,7 +1125,7 @@ impl Ui {
     /// The single explicit `/reload` recovery load, never automatic (`CLI-API-04`,
     /// `CLI-ACC-06`, `CLI-ACC-11`).
     async fn retry_history_after_reload(&mut self) -> CoreResult<()> {
-        let configured = lock(&self.state).config.history_file.clone();
+        let configured = lock(&self.state).config.cli.history_file.clone();
         let Some(path) = configured else {
             return Ok(());
         };
@@ -1189,8 +1199,8 @@ impl Ui {
             return;
         }
 
-        let top_template = &state.config.top_status_bar;
-        let bottom_template = &state.config.status_bar;
+        let top_template = &state.config.shared.top_status_bar;
+        let bottom_template = &state.config.shared.status_bar;
         let summary = state.focused.is_some()
             && top_template
                 .iter()
@@ -1413,11 +1423,13 @@ impl Ui {
             history: state.history.entries(),
             focused: state.focused.as_ref(),
             #[cfg(feature = "tui")]
-            show_thinking: self.thinking_override.unwrap_or(state.config.show_thinking),
+            show_thinking: self.thinking_override.unwrap_or(state.config.cli.show_thinking),
             #[cfg(feature = "tui")]
             prompt_explicit: self
                 .parsed_config_snapshot
                 .raw_section(CONFIG_NAMESPACE)
+                .and_then(|section| section.as_object())
+                .and_then(|section| section.get("cli"))
                 .and_then(|section| section.as_object())
                 .is_some_and(|section| section.contains_key("prompt")),
             #[cfg(feature = "tui")]
@@ -1455,16 +1467,16 @@ impl Ui {
 
 
     fn show_tool_output(&self) -> bool {
-        lock(&self.state).config.show_tool_output
+        lock(&self.state).config.cli.show_tool_output
     }
 
     fn show_subagent_tree(&self) -> bool {
-        lock(&self.state).config.show_subagent_tree
+        lock(&self.state).config.cli.show_subagent_tree
     }
 
     async fn show_prompt(&mut self) -> CoreResult<()> {
         self.finish_stream().await?;
-        let prompt = lock(&self.state).config.prompt.clone();
+        let prompt = lock(&self.state).config.cli.prompt.clone();
         self.surface.show_prompt(&prompt).await
     }
 
@@ -1526,6 +1538,8 @@ impl Ui {
             self.answer_output_handle_order
                 .retain(|key| &key.0 != session_id);
             self.answer_state_event_ids
+                .retain(|key, _| &key.0 != session_id);
+            self.latest_completed_answer_rendered
                 .retain(|key, _| &key.0 != session_id);
             self.pending_turn_footer_records
                 .retain(|key, _| &key.0 != session_id);
@@ -1606,50 +1620,201 @@ impl Ui {
             .is_some_and(|terminal_id| event_id >= *terminal_id)
     }
 
-    fn find_answer_state_key(
+    fn answer_state_keys(&self) -> Vec<ScopedAnswerKey> {
+        let mut keys = Vec::new();
+        #[cfg(feature = "tui")]
+        {
+            let mut observed = self.answer_state_event_ids.iter().collect::<Vec<_>>();
+            observed.sort_by_key(|(_, event_id)| **event_id);
+            keys.extend(observed.into_iter().map(|(key, _)| key.clone()));
+            for key in &self.answer_output_handle_order {
+                if !keys.contains(key) {
+                    keys.push(key.clone());
+                }
+            }
+        }
+        for key in self
+            .streamed_answers
+            .iter()
+            .chain(self.rendered_answers.iter())
+            .chain(self.answer_output_handles.keys())
+        {
+            if !keys.contains(key) {
+                keys.push(key.clone());
+            }
+        }
+        keys
+    }
+
+    fn answer_state_keys_for_turn(
         &self,
         session_id: &SessionId,
         agent_id: &AgentId,
         turn_id: &TurnId,
         turn_scope: ScopeId,
         parent_scope: Option<ScopeId>,
-    ) -> Option<ScopedAnswerKey> {
-        let matches = |key: &&ScopedAnswerKey| {
-            scoped_answer_key_matches(
-                key,
-                session_id,
-                agent_id,
-                turn_id,
-                turn_scope,
-                parent_scope,
-            )
-        };
-        let from_sets = self
-            .streamed_answers
-            .iter()
-            .chain(self.rendered_answers.iter())
-            .find(matches)
-            .cloned();
-        #[cfg(feature = "tui")]
-        {
-            from_sets.or_else(|| {
-                self.answer_output_handles
-                    .keys()
-                    .find(|key| {
-                        scoped_answer_key_matches(
-                            key,
-                            session_id,
-                            agent_id,
-                            turn_id,
-                            turn_scope,
-                            parent_scope,
-                        )
-                    })
-                    .cloned()
+        session_scope: Option<ScopeId>,
+    ) -> Vec<ScopedAnswerKey> {
+        self.answer_state_keys()
+            .into_iter()
+            .filter(|key| {
+                scoped_answer_key_matches_turn(
+                    key,
+                    session_id,
+                    agent_id,
+                    turn_id,
+                    turn_scope,
+                    parent_scope,
+                ) && (key.5 == session_scope || key.5.is_none())
             })
+            .collect()
+    }
+    #[cfg(feature = "tui")]
+    fn remember_latest_completed_answer_rendered(
+        &mut self,
+        key: &ScopedAnswerKey,
+        event_id: u64,
+        rendered: bool,
+    ) {
+        let turn_key = (
+            key.0.clone(),
+            key.1.clone(),
+            key.2.clone(),
+            key.3,
+            key.4,
+            key.5,
+        );
+        if self
+            .latest_completed_answer_rendered
+            .get(&turn_key)
+            .is_some_and(|(latest_event_id, _)| event_id < *latest_event_id)
+        {
+            return;
         }
-        #[cfg(not(feature = "tui"))]
-        from_sets
+        if !self.latest_completed_answer_rendered.contains_key(&turn_key)
+            && self.latest_completed_answer_rendered.len() >= MAX_SCOPED_ANSWER_STATES
+        {
+            let oldest = self
+                .latest_completed_answer_rendered
+                .iter()
+                .min_by_key(|(_, (event_id, _))| *event_id)
+                .map(|(key, _)| key.clone());
+            if let Some(oldest) = oldest {
+                self.latest_completed_answer_rendered.remove(&oldest);
+            }
+        }
+        self.latest_completed_answer_rendered
+            .insert(turn_key, (event_id, rendered));
+    }
+
+    #[cfg(feature = "tui")]
+    fn take_latest_completed_answer_rendered_for_turn(
+        &mut self,
+        session_id: &SessionId,
+        agent_id: &AgentId,
+        turn_id: &TurnId,
+        turn_scope: ScopeId,
+        parent_scope: Option<ScopeId>,
+        session_scope: Option<ScopeId>,
+    ) -> Option<bool> {
+        let matches_turn = |key: &ScopedAnswerTurnKey| {
+            &key.0 == session_id
+                && &key.1 == agent_id
+                && &key.2 == turn_id
+                && key.3 == turn_scope
+                && key.4 == parent_scope
+                && (key.5 == session_scope || key.5.is_none())
+        };
+        let latest = self
+            .latest_completed_answer_rendered
+            .iter()
+            .filter(|(key, _)| matches_turn(key))
+            .map(|(_, (event_id, rendered))| (*event_id, *rendered))
+            .max_by_key(|(event_id, _)| *event_id)
+            .map(|(_, rendered)| rendered);
+        self.latest_completed_answer_rendered
+            .retain(|key, _| !matches_turn(key));
+        latest
+    }
+
+    #[cfg(feature = "tui")]
+    fn clear_latest_completed_answer_rendered_for_child(
+        &mut self,
+        session_id: &SessionId,
+        child_scope: ScopeId,
+        session_scope: Option<ScopeId>,
+    ) {
+        self.latest_completed_answer_rendered
+            .retain(|key, _| {
+                &key.0 != session_id
+                    || key.4 != Some(child_scope)
+                    || session_scope.is_some_and(|scope| key.5 != Some(scope))
+            });
+    }
+
+    #[cfg(feature = "tui")]
+    fn clear_latest_completed_answer_rendered_for_session_scope(
+        &mut self,
+        session_id: &SessionId,
+        session_scope: ScopeId,
+    ) {
+        self.latest_completed_answer_rendered
+            .retain(|key, _| &key.0 != session_id || key.5 != Some(session_scope));
+    }
+
+
+    #[cfg(feature = "tui")]
+    fn answer_call_state_is_unambiguous(&self, key: &ScopedAnswerKey) -> bool {
+        let Some(call_id) = key.6 else {
+            return false;
+        };
+        let mut found_exact = false;
+        for candidate in self.answer_state_keys() {
+            if !scoped_answer_key_matches_turn(
+                &candidate,
+                &key.0,
+                &key.1,
+                &key.2,
+                key.3,
+                key.4,
+            ) || (candidate.6 != Some(call_id) && candidate.6.is_some())
+            {
+                continue;
+            }
+            if candidate == *key {
+                found_exact = true;
+            } else {
+                return false;
+            }
+        }
+        found_exact
+    }
+
+    #[cfg(feature = "tui")]
+    fn answer_call_state_is_unambiguous_for_footer(&self, key: &ScopedAnswerKey) -> bool {
+        let Some(call_id) = key.6 else {
+            return false;
+        };
+        let mut found_exact = false;
+        for candidate in self.answer_state_keys() {
+            if !scoped_answer_key_matches_turn(
+                &candidate,
+                &key.0,
+                &key.1,
+                &key.2,
+                key.3,
+                key.4,
+            ) || candidate.6 != Some(call_id)
+            {
+                continue;
+            }
+            if candidate == *key {
+                found_exact = true;
+            } else {
+                return false;
+            }
+        }
+        found_exact
     }
 
     #[cfg(feature = "tui")]
@@ -1754,6 +1919,7 @@ impl Ui {
             agent_id: key.1.clone(),
             turn_id: key.2.clone(),
             turn_scope: key.3,
+            llm_call_id: key.6,
         }
     }
 
@@ -1849,6 +2015,10 @@ impl Ui {
             self.live_session_scopes.remove(session_id);
             self.clear_child_terminal_cursors(session_id);
         }
+        self.clear_latest_completed_answer_rendered_for_session_scope(
+            session_id,
+            session_scope,
+        );
         let answer_keys = self
             .answer_state_event_ids
             .keys()
@@ -1955,6 +2125,12 @@ impl Ui {
                     .await?;
             }
         }
+        #[cfg(feature = "tui")]
+        self.clear_latest_completed_answer_rendered_for_child(
+            session_id,
+            child_scope,
+            session_scope,
+        );
         #[cfg(feature = "tui")]
         {
             self.pending_turn_footer_records.retain(|key, pending| {
@@ -2671,7 +2847,9 @@ impl Ui {
             kind == OutputKind::Content && session_id.as_ref() == Some(&origin.session_id)
         });
         #[cfg(feature = "tui")]
-        let answer_is_origin_scoped = answer_is_origin_scoped && answer_scope_context.is_some();
+        let answer_is_origin_scoped = answer_is_origin_scoped
+            && (answer_scope_context.is_some()
+                || answer_origin.is_some_and(|origin| origin.llm_call_id.is_some()));
         #[cfg(not(feature = "tui"))]
         let _ = answer_scope_context;
         if answer_is_origin_scoped {
@@ -2689,6 +2867,7 @@ impl Ui {
                     origin.turn_scope,
                     context.parent_scope,
                     Some(context.session_scope),
+                    origin.llm_call_id,
                 );
                 self.remember_answer_state(&key, context.event_id).await?;
                 if let Some(handle) = handle {
@@ -2977,41 +3156,48 @@ impl Ui {
                 if focused {
                     self.refresh_summary_hydration();
                 }
-                let key = self
-                    .find_answer_state_key(
-                        &session_id,
+                let answer_keys = self.answer_state_keys_for_turn(
+                    &session_id,
+                    &payload.agent_id,
+                    &payload.turn_id,
+                    scope_id,
+                    parent_scope,
+                    session_scope,
+                );
+                let mut had_final_text = false;
+                for key in &answer_keys {
+                    let rendered = self.rendered_answers.remove(key);
+                    let streamed = self.streamed_answers.remove(key);
+                    had_final_text |= rendered || streamed;
+                    #[cfg(feature = "tui")]
+                    self.answer_state_event_ids.remove(key);
+                }
+                #[cfg(feature = "tui")]
+                let latest_accepted_answer_rendered =
+                    self.take_latest_completed_answer_rendered_for_turn(
+                        &payload.session_id,
                         &payload.agent_id,
                         &payload.turn_id,
                         scope_id,
                         parent_scope,
-                    )
-                    .unwrap_or_else(|| {
-                        scoped_answer_key(
-                            &session_id,
-                            &payload.agent_id,
-                            &payload.turn_id,
-                            scope_id,
-                            parent_scope,
-                            session_scope,
-                        )
-                    });
-                let rendered = self.rendered_answers.remove(&key);
-                let streamed = self.streamed_answers.remove(&key);
+                        session_scope,
+                    );
                 #[cfg(feature = "tui")]
-                self.answer_state_event_ids.remove(&key);
-                let had_final_text = rendered || streamed;
+                let had_final_text = if self.surface.supports_status_bar() {
+                    latest_accepted_answer_rendered.unwrap_or(had_final_text)
+                } else {
+                    had_final_text
+                };
                 if !focused && !self.surface.isolates_session_transcripts() {
                     return Ok(false);
                 }
                 #[cfg(feature = "tui")]
-                {
-                    let had_answer_stream = self.take_answer_output_handle(&key).is_some();
-                    if had_answer_stream || streamed || rendered {
-                        let origin = Self::answer_origin_for_key(&key);
-                        self.surface
-                            .finish_answer_stream(&origin, Some(&session_id))
-                            .await?;
-                    }
+                for key in answer_keys {
+                    self.take_answer_output_handle(&key);
+                    let origin = Self::answer_origin_for_key(&key);
+                    self.surface
+                        .finish_answer_stream(&origin, Some(&session_id))
+                        .await?;
                 }
                 self.finish_stream_for(Some(&session_id)).await?;
                 match payload.status {
@@ -3113,31 +3299,44 @@ impl Ui {
             }
             BusEvent::TurnStarted(payload) => {
                 let parent_scope = scope_lineage.iter().rev().nth(1).copied();
-                let key = self
-                    .find_answer_state_key(
-                        &payload.session_id,
-                        &payload.agent_id,
-                        &payload.turn_id,
-                        scope_id,
-                        parent_scope,
-                    )
-                    .unwrap_or_else(|| {
-                        scoped_answer_key(
-                            &payload.session_id,
-                            &payload.agent_id,
-                            &payload.turn_id,
-                            scope_id,
-                            parent_scope,
-                            None,
-                        )
-                    });
                 #[cfg(feature = "tui")]
-                {
-                    self.take_answer_output_handle(&key);
-                    self.answer_state_event_ids.remove(&key);
+                let session_scope = self.current_session_scope_for_event(
+                    &payload.session_id,
+                    scope_id,
+                    &scope_lineage,
+                );
+                #[cfg(not(feature = "tui"))]
+                let session_scope = None;
+                let answer_keys = self.answer_state_keys_for_turn(
+                    &payload.session_id,
+                    &payload.agent_id,
+                    &payload.turn_id,
+                    scope_id,
+                    parent_scope,
+                    session_scope,
+                );
+                for key in answer_keys {
+                    self.rendered_answers.remove(&key);
+                    self.streamed_answers.remove(&key);
+                    #[cfg(feature = "tui")]
+                    {
+                        self.take_answer_output_handle(&key);
+                        self.answer_state_event_ids.remove(&key);
+                        let origin = Self::answer_origin_for_key(&key);
+                        self.surface
+                            .finish_answer_stream(&origin, Some(&payload.session_id))
+                            .await?;
+                    }
                 }
-                self.streamed_answers.remove(&key);
-                self.rendered_answers.remove(&key);
+                #[cfg(feature = "tui")]
+                self.take_latest_completed_answer_rendered_for_turn(
+                    &payload.session_id,
+                    &payload.agent_id,
+                    &payload.turn_id,
+                    scope_id,
+                    parent_scope,
+                    session_scope,
+                );
                 lock(&self.state).busy.insert(payload.session_id.clone());
                 Ok(false)
             }
@@ -3172,11 +3371,20 @@ impl Ui {
                     self.answer_scope_context(&payload.session_id, scope_id, &scope_lineage, event_id);
                 #[cfg(not(feature = "tui"))]
                 let answer_scope_context: Option<AnswerScopeContext> = None;
+                #[cfg(feature = "tui")]
+                let llm_call_id = if self.surface.supports_status_bar() {
+                    payload.llm_call_id
+                } else {
+                    None
+                };
+                #[cfg(not(feature = "tui"))]
+                let llm_call_id = None;
                 let origin = AnswerOrigin {
                     session_id: payload.session_id.clone(),
                     agent_id: payload.agent_id.clone(),
                     turn_id: payload.turn_id.clone(),
                     turn_scope: scope_id,
+                    llm_call_id,
                 };
                 let key = scoped_answer_key(
                     &payload.session_id,
@@ -3185,6 +3393,7 @@ impl Ui {
                     scope_id,
                     parent_scope,
                     answer_scope_context.map(|context| context.session_scope),
+                    llm_call_id,
                 );
                 let wrote = self
                     .render_answer_content(
@@ -3198,7 +3407,12 @@ impl Ui {
                 if wrote {
                     self.streamed_answers.insert(key.clone());
                     #[cfg(feature = "tui")]
-                    self.remember_answer_state(&key, event_id).await?;
+                    {
+                        self.remember_answer_state(&key, event_id).await?;
+                        if self.surface.supports_status_bar() {
+                            self.remember_latest_completed_answer_rendered(&key, event_id, true);
+                        }
+                    }
                 }
                 Ok(focused && wrote)
             }
@@ -3226,30 +3440,30 @@ impl Ui {
                     self.answer_scope_context(&payload.session_id, scope_id, &scope_lineage, event_id);
                 #[cfg(not(feature = "tui"))]
                 let answer_scope_context: Option<AnswerScopeContext> = None;
+                #[cfg(feature = "tui")]
+                let llm_call_id = if self.surface.supports_status_bar() {
+                    payload.llm_call_id
+                } else {
+                    None
+                };
+                #[cfg(not(feature = "tui"))]
+                let llm_call_id = None;
                 let origin = AnswerOrigin {
                     session_id: payload.session_id.clone(),
                     agent_id: payload.agent_id.clone(),
                     turn_id: payload.turn_id.clone(),
                     turn_scope: scope_id,
+                    llm_call_id,
                 };
-                let key = self
-                    .find_answer_state_key(
-                        &payload.session_id,
-                        &payload.agent_id,
-                        &payload.turn_id,
-                        scope_id,
-                        parent_scope,
-                    )
-                    .unwrap_or_else(|| {
-                        scoped_answer_key(
-                            &payload.session_id,
-                            &payload.agent_id,
-                            &payload.turn_id,
-                            scope_id,
-                            parent_scope,
-                            answer_scope_context.map(|context| context.session_scope),
-                        )
-                    });
+                let key = scoped_answer_key(
+                    &payload.session_id,
+                    &payload.agent_id,
+                    &payload.turn_id,
+                    scope_id,
+                    parent_scope,
+                    answer_scope_context.map(|context| context.session_scope),
+                    llm_call_id,
+                );
                 if !focused && !self.surface.isolates_session_transcripts() {
                     #[cfg(feature = "tui")]
                     self.take_answer_output_handle(&key);
@@ -3260,6 +3474,24 @@ impl Ui {
                 // Only this call's own stream chunks suppress its completion text; a later
                 // call in the same turn (for example after a tool result) still renders.
                 let streamed = self.streamed_answers.remove(&key);
+                #[cfg(feature = "tui")]
+                let had_unbound_same_call_state =
+                    if answer_scope_context.is_some() {
+                        let unbound_key = scoped_answer_key(
+                            &payload.session_id,
+                            &payload.agent_id,
+                            &payload.turn_id,
+                            scope_id,
+                            parent_scope,
+                            None,
+                            llm_call_id,
+                        );
+                        self.streamed_answers.contains(&unbound_key)
+                    } else {
+                        false
+                    };
+                #[cfg(feature = "tui")]
+                let streamed = streamed || had_unbound_same_call_state;
                 let mut rendered = streamed;
                 let mut wrote = self
                     .finish_stream_for(Some(&payload.session_id))
@@ -3282,7 +3514,45 @@ impl Ui {
                     let handle = self.take_answer_output_handle(&key);
                     let had_handle = handle.is_some();
                     if let (Some(handle), Some(context)) = (handle.as_ref(), answer_scope_context) {
-                        if key.5 == Some(context.session_scope) {
+                        if streamed
+                            && llm_call_id.is_some()
+                            && !had_unbound_same_call_state
+                            && self.answer_call_state_is_unambiguous(&key)
+                            && !payload.message.content.is_empty()
+                            && self.surface.supports_status_bar()
+                            && handle.session_id == origin.session_id
+                            && key.0 == origin.session_id
+                            && key.1 == origin.agent_id
+                            && key.2 == origin.turn_id
+                            && key.3 == origin.turn_scope
+                            && key.4 == context.parent_scope
+                            && key.5 == Some(context.session_scope)
+                            && key.6 == origin.llm_call_id
+                            && self
+                                .live_session_scopes
+                                .get(&origin.session_id)
+                                .is_some_and(|live| live.scope_id == context.session_scope)
+                        {
+                            if !self
+                                .scope
+                                .hooks()
+                                .has_handlers(&hooks::FRONTEND_ON_OUTPUT_DISPLAY)
+                            {
+                                self.surface
+                                    .reconcile_answer_stream(
+                                        &origin,
+                                        handle,
+                                        &payload.message.content,
+                                    )
+                                    .await?;
+                            }
+                        }
+
+                        if key.5 == Some(context.session_scope)
+                            && !had_unbound_same_call_state
+                            && (llm_call_id.is_none()
+                                || self.answer_call_state_is_unambiguous_for_footer(&key))
+                        {
                             if let Some(anchor) =
                                 payload.message.turn_display_anchor().filter(|anchor| {
                                     anchor.kind == TurnDisplayAnchorKind::FinalReply
@@ -3322,33 +3592,14 @@ impl Ui {
                     #[cfg(feature = "tui")]
                     self.answer_state_event_ids.remove(&key);
                 }
+                #[cfg(feature = "tui")]
+                if self.surface.supports_status_bar() {
+                    self.remember_latest_completed_answer_rendered(&key, event_id, rendered);
+                }
                 Ok(focused && wrote)
             }
             BusEvent::LlmError(payload) => {
-                let parent_scope = scope_lineage.iter().rev().nth(1).copied();
                 let focused = self.is_focused(&payload.session_id);
-                let key = self
-                    .find_answer_state_key(
-                        &payload.session_id,
-                        &payload.agent_id,
-                        &payload.turn_id,
-                        scope_id,
-                        parent_scope,
-                    )
-                    .unwrap_or_else(|| {
-                        scoped_answer_key(
-                            &payload.session_id,
-                            &payload.agent_id,
-                            &payload.turn_id,
-                            scope_id,
-                            parent_scope,
-                            None,
-                        )
-                    });
-                #[cfg(feature = "tui")]
-                self.take_answer_output_handle(&key);
-                #[cfg(not(feature = "tui"))]
-                self.answer_output_handles.remove(&key);
                 if !focused && !self.surface.isolates_session_transcripts() {
                     return Ok(false);
                 }
@@ -3951,9 +4202,9 @@ impl Ui {
     async fn show_config(&mut self) -> CoreResult<()> {
         let rendered = {
             let state = lock(&self.state);
-            serde_json::to_string_pretty(&state.config).map_err(|error| {
+            serde_json::to_string_pretty(&state.config.display()).map_err(|error| {
                 CoreError::Config(format!(
-                    "unable to render frontend_cli configuration: {error}"
+                    "unable to render frontend configuration: {error}"
                 ))
             })?
         };
@@ -4279,7 +4530,7 @@ impl Ui {
         }
         let current = self
             .thinking_override
-            .unwrap_or_else(|| lock(&self.state).config.show_thinking);
+            .unwrap_or_else(|| lock(&self.state).config.cli.show_thinking);
         let enabled = match argument.as_deref() {
             None => !current,
             Some("on") => true,
@@ -4843,6 +5094,7 @@ mod transcript_isolation_tests {
                 turn_scope.id(),
                 Some(child_scope.id()),
                 None,
+                None,
             );
             let event_id = (index as u64) * 2;
             assert!(
@@ -4852,6 +5104,7 @@ mod transcript_isolation_tests {
                         session_id: session_id.clone(),
                         agent_id: child_agent_id.clone(),
                         turn_id: turn_id.clone(),
+                        llm_call_id: None,
                         delta: "reply".to_string(),
                     })),
                     turn_scope.id(),
@@ -5215,9 +5468,9 @@ mod transcript_isolation_tests {
             session_id: id.clone(),
             agent_id: AgentId::new("agent-0"),
             turn_id: TurnId::new("turn-reused"),
+            llm_call_id: None,
             delta: delta.to_string(),
         }));
-
         assert!(!ui.handle_sequenced_event(9, stale_created()).await.expect("old creation is ignored"));
         assert!(!ui.handle_sequenced_event(11, chunk("old output")).await.expect("deleted output is ignored"));
         assert!(ui.handle_sequenced_event(20, stale_created()).await.expect("new generation is created"));
@@ -5358,6 +5611,7 @@ mod transcript_isolation_tests {
                 session_id: background.clone(),
                 agent_id: AgentId::new("agent-0"),
                 turn_id: TurnId::new("turn-1"),
+                llm_call_id: None,
                 delta: "background chunk".to_string(),
             })))
             .await
@@ -5433,6 +5687,7 @@ mod thinking_tests {
         TurnMetricsView,
     };
     use std::time::Duration;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[derive(Default)]
     struct ThinkingLog {
@@ -5443,6 +5698,9 @@ mod thinking_tests {
         answer_blocks: HashMap<u64, String>,
         marked_replies: Vec<(AnswerOutputHandle, TurnDisplayAnchor)>,
         hydrated_metrics: Vec<(SessionId, Vec<TurnMetricsView>)>,
+        answer_block_origins: HashMap<u64, AnswerOrigin>,
+        reconciliations: Vec<(AnswerOrigin, AnswerOutputHandle, String, bool)>,
+        answer_lifecycle: Vec<(&'static str, u64)>,
     }
 
     struct ThinkingSurface {
@@ -5518,6 +5776,11 @@ mod thinking_tests {
                 .expect("thinking log lock")
                 .answer_blocks
                 .insert(self.next_answer_block_id, content.to_string());
+            self.log
+                .lock()
+                .expect("thinking log lock")
+                .answer_block_origins
+                .insert(self.next_answer_block_id, origin.clone());
             Ok(Some(AnswerOutputHandle {
                 session_id: origin.session_id.clone(),
                 transcript_id: 1,
@@ -5538,8 +5801,45 @@ mod thinking_tests {
                 return Ok(false);
             }
             log.marked_replies.push((handle.clone(), anchor));
+            log.answer_lifecycle.push(("anchor", handle.block_id));
             Ok(true)
         }
+        async fn reconcile_answer_stream(
+            &mut self,
+            origin: &AnswerOrigin,
+            handle: &AnswerOutputHandle,
+            content: &str,
+        ) -> CoreResult<bool> {
+            let mut log = self.log.lock().expect("thinking log lock");
+            let changed = if handle.session_id == origin.session_id
+                && handle.transcript_id == 1
+                && !content.is_empty()
+                && log.answer_block_origins.get(&handle.block_id) == Some(origin)
+            {
+                log.answer_blocks.get_mut(&handle.block_id).is_some_and(|source| {
+                    if source.as_str() == content {
+                        false
+                    } else {
+                        source.clear();
+                        source.push_str(content);
+                        true
+                    }
+                })
+            } else {
+                false
+            };
+            log.reconciliations.push((
+                origin.clone(),
+                handle.clone(),
+                content.to_string(),
+                changed,
+            ));
+            if changed {
+                log.answer_lifecycle.push(("reconcile", handle.block_id));
+            }
+            Ok(changed)
+        }
+
 
         async fn hydrate_turn_footer_metrics(
             &mut self,
@@ -5569,6 +5869,23 @@ mod thinking_tests {
         async fn finish_stream(&mut self) -> CoreResult<()> {
             Ok(())
         }
+        async fn finish_answer_stream(
+            &mut self,
+            origin: &AnswerOrigin,
+            _destination: Option<&SessionId>,
+        ) -> CoreResult<()> {
+            let mut log = self.log.lock().expect("thinking log lock");
+            let block_id = log
+                .answer_block_origins
+                .iter()
+                .find(|(_, block_origin)| *block_origin == origin)
+                .map(|(block_id, _)| *block_id);
+            if let Some(block_id) = block_id {
+                log.answer_lifecycle.push(("close", block_id));
+            }
+            Ok(())
+        }
+
 
         async fn show_prompt(&mut self, _prompt: &str) -> CoreResult<()> {
             Ok(())
@@ -5588,6 +5905,15 @@ mod thinking_tests {
         }
     }
 
+    fn frontend_config_value(config: &CliConfig) -> serde_json::Value {
+        serde_json::json!({
+            "top_status_bar": rcode_protocol::DEFAULT_TOP_STATUS_TEMPLATE,
+            "status_bar": rcode_protocol::DEFAULT_BOTTOM_STATUS_TEMPLATE,
+            "turn_footer": rcode_protocol::DEFAULT_TURN_FOOTER_TEMPLATE,
+            "cli": config
+        })
+    }
+
     fn scope_with(show_thinking: bool) -> Scope {
         let config = CliConfig {
             show_thinking,
@@ -5595,8 +5921,8 @@ mod thinking_tests {
         };
         let mut document = ConfigDocument::new();
         document.insert(
-            "frontend_cli".to_string(),
-            serde_json::to_value(&config).expect("CLI config serializes"),
+            "frontend".to_string(),
+            frontend_config_value(&config),
         );
         Scope::new_root(document)
     }
@@ -5624,7 +5950,7 @@ mod thinking_tests {
 
     fn display_show_thinking(ui: &Ui) -> bool {
         ui.thinking_override
-            .unwrap_or_else(|| lock(&ui.state).config.show_thinking)
+            .unwrap_or_else(|| lock(&ui.state).config.cli.show_thinking)
     }
 
     #[tokio::test]
@@ -5641,7 +5967,7 @@ mod thinking_tests {
             .expect("thinking off applies");
         assert_eq!(ui.thinking_override, Some(false));
         assert!(
-            lock(&ui.state).config.show_thinking,
+            lock(&ui.state).config.cli.show_thinking,
             "a local command must never mutate configuration"
         );
         assert!(!display_show_thinking(&ui));
@@ -5664,8 +5990,8 @@ mod thinking_tests {
         };
         let mut document = ConfigDocument::new();
         document.insert(
-            "frontend_cli".to_string(),
-            serde_json::to_value(&reloaded).expect("CLI config serializes"),
+            "frontend".to_string(),
+            frontend_config_value(&reloaded),
         );
         scope
             .config_store()
@@ -5789,6 +6115,7 @@ mod thinking_tests {
             session_id: session.clone(),
             agent_id: AgentId::new(agent),
             turn_id: TurnId::new(turn),
+            llm_call_id: None,
             message: DialogMessage::assistant(content, tool_calls, timestamp_ms),
             finish_reason,
             usage: TokenUsage::default(),
@@ -5805,6 +6132,39 @@ mod thinking_tests {
             error: None,
             total_usage: TokenUsage::default(),
             turn_metrics: None,
+        }))
+    }
+    fn answer_chunk(
+        session: &SessionId,
+        agent_id: &AgentId,
+        turn_id: &TurnId,
+        llm_call_id: Option<u64>,
+        delta: &str,
+    ) -> BusEvent {
+        BusEvent::LlmChunk(Arc::new(LlmResponseChunkEvent {
+            session_id: session.clone(),
+            agent_id: agent_id.clone(),
+            turn_id: turn_id.clone(),
+            llm_call_id,
+            delta: delta.to_string(),
+        }))
+    }
+
+    fn answer_response(
+        session: &SessionId,
+        agent_id: &AgentId,
+        turn_id: &TurnId,
+        llm_call_id: Option<u64>,
+        content: &str,
+    ) -> BusEvent {
+        BusEvent::LlmCompleted(Arc::new(LlmResponseCompletedEvent {
+            session_id: session.clone(),
+            agent_id: agent_id.clone(),
+            turn_id: turn_id.clone(),
+            llm_call_id,
+            message: DialogMessage::assistant(content, Vec::new(), 1),
+            finish_reason: FinishReason::Stop,
+            usage: TokenUsage::default(),
         }))
     }
 
@@ -5846,10 +6206,21 @@ mod thinking_tests {
         turn_id: &TurnId,
         message: DialogMessage,
     ) -> BusEvent {
+        anchored_response_with_call_id(session_id, agent_id, turn_id, None, message)
+    }
+
+    fn anchored_response_with_call_id(
+        session_id: &SessionId,
+        agent_id: &AgentId,
+        turn_id: &TurnId,
+        llm_call_id: Option<u64>,
+        message: DialogMessage,
+    ) -> BusEvent {
         BusEvent::LlmCompleted(Arc::new(LlmResponseCompletedEvent {
             session_id: session_id.clone(),
             agent_id: agent_id.clone(),
             turn_id: turn_id.clone(),
+            llm_call_id,
             message,
             finish_reason: FinishReason::Stop,
             usage: TokenUsage::default(),
@@ -5966,6 +6337,7 @@ mod thinking_tests {
                 session_id: session.clone(),
                 agent_id: AgentId::new("agent-0"),
                 turn_id: TurnId::new("turn-1"),
+                llm_call_id: None,
                 delta: "streamed".to_string(),
             })))
             .await
@@ -6014,6 +6386,1221 @@ mod thinking_tests {
             .map(|(_, content, _)| content.as_str())
             .collect();
         assert_eq!(writes, vec!["streamed", "other"]);
+    }
+
+
+    #[tokio::test]
+    async fn retained_partial_answers_reconcile_before_anchor_and_close() {
+        let scope = scope_with(false);
+        let session = SessionId::new("s-1");
+        let state = Arc::new(Mutex::new(CliState::default()));
+        lock(&state).focused = Some(session.clone());
+        let log = Arc::new(Mutex::new(ThinkingLog::default()));
+        let mut ui = ui(&scope, Arc::clone(&state), Arc::clone(&log), true);
+        let session_scope = scope.fork();
+        let root_agent_scope = session_scope.fork();
+        let root_turn_scope = root_agent_scope.fork();
+        let child_agent_scope = root_agent_scope.fork();
+        let child_turn_scope = child_agent_scope.fork();
+        ui.live_session_scopes.insert(
+            session.clone(),
+            LiveSessionScope::new(session_scope.id(), 0),
+        );
+
+        let root_agent = AgentId::new("root-agent");
+        let root_turn = TurnId::new("root-turn");
+        let root_origin = AnswerOrigin {
+            session_id: session.clone(),
+            agent_id: root_agent.clone(),
+            turn_id: root_turn.clone(),
+            turn_scope: root_turn_scope.id(),
+            llm_call_id: Some(11),
+        };
+        assert!(ui
+            .handle_event_in_scope(
+                1,
+                BusEvent::LlmChunk(Arc::new(LlmResponseChunkEvent {
+                    session_id: session.clone(),
+                    agent_id: root_agent.clone(),
+                    turn_id: root_turn.clone(),
+                    llm_call_id: Some(11),
+                    delta: "root partial".to_string(),
+                })),
+                root_turn_scope.id(),
+                root_turn_scope.lineage(),
+            )
+            .await
+            .expect("root partial answer streams"));
+        let root_anchor = final_reply_anchor(
+            &session,
+            &root_agent,
+            &root_turn,
+            "root-record",
+            "root-record",
+            None,
+            None,
+            None,
+        );
+        ui.handle_event_in_scope(
+            2,
+            anchored_response_with_call_id(
+                &session,
+                &root_agent,
+                &root_turn,
+                Some(11),
+                anchored_message("root completed", root_anchor.clone()),
+            ),
+            root_turn_scope.id(),
+            root_turn_scope.lineage(),
+        )
+        .await
+        .expect("root completion reconciles");
+
+        let child_agent = AgentId::new("child-agent");
+        let child_turn = TurnId::new("child-turn");
+        let child_origin = AnswerOrigin {
+            session_id: session.clone(),
+            agent_id: child_agent.clone(),
+            turn_id: child_turn.clone(),
+            turn_scope: child_turn_scope.id(),
+            llm_call_id: Some(22),
+        };
+        assert!(ui
+            .handle_event_in_scope(
+                3,
+                BusEvent::LlmChunk(Arc::new(LlmResponseChunkEvent {
+                    session_id: session.clone(),
+                    agent_id: child_agent.clone(),
+                    turn_id: child_turn.clone(),
+                    llm_call_id: Some(22),
+                    delta: "child partial".to_string(),
+                })),
+                child_turn_scope.id(),
+                child_turn_scope.lineage(),
+            )
+            .await
+            .expect("child partial answer streams"));
+        let child_anchor = final_reply_anchor(
+            &session,
+            &child_agent,
+            &child_turn,
+            "child-record",
+            "child-record",
+            None,
+            None,
+            None,
+        );
+        ui.handle_event_in_scope(
+            4,
+            anchored_response_with_call_id(
+                &session,
+                &child_agent,
+                &child_turn,
+                Some(22),
+                anchored_message("child completed", child_anchor.clone()),
+            ),
+            child_turn_scope.id(),
+            child_turn_scope.lineage(),
+        )
+        .await
+        .expect("child completion reconciles");
+
+        let root_handle = AnswerOutputHandle {
+            session_id: session.clone(),
+            transcript_id: 1,
+            block_id: 1,
+        };
+        let child_handle = AnswerOutputHandle {
+            session_id: session.clone(),
+            transcript_id: 1,
+            block_id: 2,
+        };
+        let log = log.lock().expect("thinking log lock");
+        assert_eq!(
+            log.reconciliations,
+            vec![
+                (
+                    root_origin,
+                    root_handle.clone(),
+                    "root completed".to_string(),
+                    true,
+                ),
+                (
+                    child_origin,
+                    child_handle.clone(),
+                    "child completed".to_string(),
+                    true,
+                ),
+            ]
+        );
+        assert_eq!(
+            log.answer_blocks.get(&root_handle.block_id).map(String::as_str),
+            Some("root completed")
+        );
+        assert_eq!(
+            log.answer_blocks.get(&child_handle.block_id).map(String::as_str),
+            Some("child completed")
+        );
+        assert_eq!(log.marked_replies.len(), 2);
+        assert_eq!(log.marked_replies[0], (root_handle, root_anchor));
+        assert_eq!(log.marked_replies[1], (child_handle, child_anchor));
+        assert_eq!(
+            log.answer_lifecycle,
+            vec![
+                ("reconcile", 1),
+                ("anchor", 1),
+                ("close", 1),
+                ("reconcile", 2),
+                ("anchor", 2),
+                ("close", 2),
+            ]
+        );
+        assert_eq!(
+            log.answer_writes
+                .iter()
+                .map(|(_, _, content, _)| content.as_str())
+                .collect::<Vec<_>>(),
+            vec!["root partial", "child partial"]
+        );
+        assert_eq!(log.writes.len(), 2, "completion does not redisplay the answer");
+    }
+
+
+    #[tokio::test]
+    async fn identified_completion_reconciles_only_its_own_call_state() {
+        let scope = scope_with(false);
+        let session = SessionId::new("s-1");
+        let state = Arc::new(Mutex::new(CliState::default()));
+        lock(&state).focused = Some(session.clone());
+        let log = Arc::new(Mutex::new(ThinkingLog::default()));
+        let mut ui = ui(&scope, Arc::clone(&state), Arc::clone(&log), true);
+        let session_scope = scope.fork();
+        let agent_scope = session_scope.fork();
+        let turn_scope = agent_scope.fork();
+        ui.live_session_scopes.insert(
+            session.clone(),
+            LiveSessionScope::new(session_scope.id(), 0),
+        );
+        let agent = AgentId::new("agent-0");
+        let turn = TurnId::new("turn-1");
+        let call_a = scoped_answer_key(
+            &session,
+            &agent,
+            &turn,
+            turn_scope.id(),
+            Some(agent_scope.id()),
+            Some(session_scope.id()),
+            Some(10),
+        );
+        let call_b = scoped_answer_key(
+            &session,
+            &agent,
+            &turn,
+            turn_scope.id(),
+            Some(agent_scope.id()),
+            Some(session_scope.id()),
+            Some(11),
+        );
+        ui.handle_event_in_scope(
+            1,
+            answer_chunk(&session, &agent, &turn, Some(10), "A partial"),
+            turn_scope.id(),
+            turn_scope.lineage(),
+        )
+        .await
+        .expect("call A chunk is displayed");
+        ui.handle_event_in_scope(
+            2,
+            answer_chunk(&session, &agent, &turn, Some(11), "B partial"),
+            turn_scope.id(),
+            turn_scope.lineage(),
+        )
+        .await
+        .expect("call B chunk is displayed independently");
+        ui.handle_event_in_scope(
+            3,
+            answer_response(&session, &agent, &turn, Some(11), "B accepted"),
+            turn_scope.id(),
+            turn_scope.lineage(),
+        )
+        .await
+        .expect("call B completion reconciles its own source");
+
+        let log = log.lock().expect("thinking log lock");
+        assert_eq!(
+            log.reconciliations,
+            vec![(
+                AnswerOrigin {
+                    session_id: session.clone(),
+                    agent_id: agent.clone(),
+                    turn_id: turn.clone(),
+                    turn_scope: turn_scope.id(),
+                    llm_call_id: Some(11),
+                },
+                AnswerOutputHandle {
+                    session_id: session.clone(),
+                    transcript_id: 1,
+                    block_id: 2,
+                },
+                "B accepted".to_string(),
+                true,
+            )]
+        );
+        assert_eq!(log.answer_blocks.get(&1).map(String::as_str), Some("A partial"));
+        assert_eq!(log.answer_blocks.get(&2).map(String::as_str), Some("B accepted"));
+        assert_eq!(
+            log.answer_lifecycle,
+            vec![("reconcile", 2), ("close", 2)],
+            "ordinary completion closes only its own call cursor"
+        );
+        drop(log);
+        assert!(ui.streamed_answers.contains(&call_a));
+        assert!(!ui.streamed_answers.contains(&call_b));
+        assert!(ui.answer_output_handles.contains_key(&call_a));
+        assert!(!ui.answer_output_handles.contains_key(&call_b));
+    }
+
+    #[tokio::test]
+    async fn idless_completion_keeps_legacy_display_without_reconciliation() {
+        let scope = scope_with(false);
+        let session = SessionId::new("s-1");
+        let state = Arc::new(Mutex::new(CliState::default()));
+        lock(&state).focused = Some(session.clone());
+        let log = Arc::new(Mutex::new(ThinkingLog::default()));
+        let mut ui = ui(&scope, Arc::clone(&state), Arc::clone(&log), true);
+        let session_scope = scope.fork();
+        let agent_scope = session_scope.fork();
+        let turn_scope = agent_scope.fork();
+        ui.live_session_scopes.insert(
+            session.clone(),
+            LiveSessionScope::new(session_scope.id(), 0),
+        );
+        let agent = AgentId::new("agent-0");
+        let turn = TurnId::new("turn-1");
+        ui.handle_event_in_scope(
+            1,
+            answer_chunk(&session, &agent, &turn, None, "legacy partial"),
+            turn_scope.id(),
+            turn_scope.lineage(),
+        )
+        .await
+        .expect("legacy chunk is displayed");
+        ui.handle_event_in_scope(
+            2,
+            answer_response(&session, &agent, &turn, None, "legacy accepted"),
+            turn_scope.id(),
+            turn_scope.lineage(),
+        )
+        .await
+        .expect("legacy completion follows the old deduplication path");
+
+        let log = log.lock().expect("thinking log lock");
+        assert!(log.reconciliations.is_empty());
+        assert_eq!(log.answer_blocks.get(&1).map(String::as_str), Some("legacy partial"));
+        assert!(log.answer_lifecycle.contains(&("close", 1)));
+    }
+
+    #[tokio::test]
+    async fn differing_call_id_does_not_consume_another_calls_stream() {
+        let scope = scope_with(false);
+        let session = SessionId::new("s-1");
+        let state = Arc::new(Mutex::new(CliState::default()));
+        lock(&state).focused = Some(session.clone());
+        let log = Arc::new(Mutex::new(ThinkingLog::default()));
+        let mut ui = ui(&scope, Arc::clone(&state), Arc::clone(&log), true);
+        let session_scope = scope.fork();
+        let agent_scope = session_scope.fork();
+        let turn_scope = agent_scope.fork();
+        ui.live_session_scopes.insert(
+            session.clone(),
+            LiveSessionScope::new(session_scope.id(), 0),
+        );
+        let agent = AgentId::new("agent-0");
+        let turn = TurnId::new("turn-1");
+        let call_a = scoped_answer_key(
+            &session,
+            &agent,
+            &turn,
+            turn_scope.id(),
+            Some(agent_scope.id()),
+            Some(session_scope.id()),
+            Some(20),
+        );
+        ui.handle_event_in_scope(
+            1,
+            answer_chunk(&session, &agent, &turn, Some(20), "A partial"),
+            turn_scope.id(),
+            turn_scope.lineage(),
+        )
+        .await
+        .expect("call A chunk is displayed");
+        ui.handle_event_in_scope(
+            2,
+            answer_chunk(&session, &agent, &turn, Some(21), "B partial"),
+            turn_scope.id(),
+            turn_scope.lineage(),
+        )
+        .await
+        .expect("call B streams independently");
+        ui.handle_event_in_scope(
+            3,
+            answer_response(&session, &agent, &turn, Some(21), "B accepted"),
+            turn_scope.id(),
+            turn_scope.lineage(),
+        )
+        .await
+        .expect("call B reconciles its own stream");
+
+        let log = log.lock().expect("thinking log lock");
+        assert_eq!(
+            log.reconciliations,
+            vec![(
+                AnswerOrigin {
+                    session_id: session.clone(),
+                    agent_id: agent.clone(),
+                    turn_id: turn.clone(),
+                    turn_scope: turn_scope.id(),
+                    llm_call_id: Some(21),
+                },
+                AnswerOutputHandle {
+                    session_id: session.clone(),
+                    transcript_id: 1,
+                    block_id: 2,
+                },
+                "B accepted".to_string(),
+                true,
+            )]
+        );
+        assert_eq!(log.answer_blocks.get(&1).map(String::as_str), Some("A partial"));
+        assert_eq!(log.answer_blocks.get(&2).map(String::as_str), Some("B accepted"));
+        drop(log);
+        assert!(ui.streamed_answers.contains(&call_a));
+        assert!(ui.answer_output_handles.contains_key(&call_a));
+
+    }
+    #[tokio::test]
+    async fn late_bound_call_state_is_ambiguous_for_reconciliation() {
+        let scope = scope_with(false);
+        let session = SessionId::new("s-1");
+        let state = Arc::new(Mutex::new(CliState::default()));
+        lock(&state).focused = Some(session.clone());
+        let log = Arc::new(Mutex::new(ThinkingLog::default()));
+        let mut ui = ui(&scope, Arc::clone(&state), Arc::clone(&log), true);
+        let session_scope = scope.fork();
+        let agent_scope = session_scope.fork();
+        let turn_scope = agent_scope.fork();
+        let agent = AgentId::new("agent-0");
+        let turn = TurnId::new("turn-1");
+        let unbound_key = scoped_answer_key(
+            &session,
+            &agent,
+            &turn,
+            turn_scope.id(),
+            Some(agent_scope.id()),
+            None,
+            Some(30),
+        );
+        ui.handle_event_in_scope(
+            1,
+            answer_chunk(&session, &agent, &turn, Some(30), "unbound partial"),
+            turn_scope.id(),
+            turn_scope.lineage(),
+        )
+        .await
+        .expect("unbound identified chunk is displayed");
+
+        ui.live_session_scopes.insert(
+            session.clone(),
+            LiveSessionScope::new(session_scope.id(), 0),
+        );
+        let bound_key = scoped_answer_key(
+            &session,
+            &agent,
+            &turn,
+            turn_scope.id(),
+            Some(agent_scope.id()),
+            Some(session_scope.id()),
+            Some(30),
+        );
+        ui.handle_event_in_scope(
+            2,
+            answer_chunk(&session, &agent, &turn, Some(30), "bound partial"),
+            turn_scope.id(),
+            turn_scope.lineage(),
+        )
+        .await
+        .expect("late-bound chunk creates a separately tracked binding");
+        ui.handle_event_in_scope(
+            3,
+            answer_response(&session, &agent, &turn, Some(30), "accepted"),
+            turn_scope.id(),
+            turn_scope.lineage(),
+        )
+        .await
+        .expect("ambiguous bindings do not authorize reconciliation");
+
+        {
+            let log = log.lock().expect("thinking log lock");
+            assert!(log.reconciliations.is_empty());
+        }
+        assert!(ui.streamed_answers.contains(&unbound_key));
+        assert!(ui.answer_state_event_ids.contains_key(&unbound_key));
+        assert!(!ui.streamed_answers.contains(&bound_key));
+        ui.handle_event_in_scope(
+            4,
+            completion(&session, "agent-0", "turn-1", "accepted"),
+            turn_scope.id(),
+            turn_scope.lineage(),
+        )
+        .await
+        .expect("turn terminal retires every call binding");
+        assert!(ui.streamed_answers.is_empty());
+        assert!(ui.rendered_answers.is_empty());
+        assert!(ui.answer_output_handles.is_empty());
+        assert!(ui.answer_state_event_ids.is_empty());
+    }
+    #[tokio::test]
+    async fn single_late_bound_call_suppresses_completion_without_repair() {
+        let scope = scope_with(false);
+        let session = SessionId::new("s-1");
+        let state = Arc::new(Mutex::new(CliState::default()));
+        lock(&state).focused = Some(session.clone());
+        let log = Arc::new(Mutex::new(ThinkingLog::default()));
+        let mut ui = ui(&scope, Arc::clone(&state), Arc::clone(&log), true);
+        let session_scope = scope.fork();
+        let agent_scope = session_scope.fork();
+        let turn_scope = agent_scope.fork();
+        let agent = AgentId::new("agent-0");
+        let turn = TurnId::new("turn-1");
+        let unbound_key = scoped_answer_key(
+            &session,
+            &agent,
+            &turn,
+            turn_scope.id(),
+            Some(agent_scope.id()),
+            None,
+            Some(40),
+        );
+        ui.handle_event_in_scope(
+            1,
+            answer_chunk(&session, &agent, &turn, Some(40), "unbound partial"),
+            turn_scope.id(),
+            turn_scope.lineage(),
+        )
+        .await
+        .expect("unbound call chunk is displayed");
+        ui.live_session_scopes.insert(
+            session.clone(),
+            LiveSessionScope::new(session_scope.id(), 0),
+        );
+        let bound_key = scoped_answer_key(
+            &session,
+            &agent,
+            &turn,
+            turn_scope.id(),
+            Some(agent_scope.id()),
+            Some(session_scope.id()),
+            Some(40),
+        );
+        let anchor = final_reply_anchor(
+            &session,
+            &agent,
+            &turn,
+            "record",
+            "record",
+            None,
+            None,
+            None,
+        );
+        ui.handle_event_in_scope(
+            2,
+            anchored_response_with_call_id(
+                &session,
+                &agent,
+                &turn,
+                Some(40),
+                anchored_message("accepted", anchor),
+            ),
+            turn_scope.id(),
+            turn_scope.lineage(),
+        )
+        .await
+        .expect("same-call completion is deduplicated without a bound block");
+
+        {
+            let log = log.lock().expect("thinking log lock");
+            assert!(log.reconciliations.is_empty());
+            assert!(log.marked_replies.is_empty());
+            assert_eq!(log.answer_blocks.len(), 1);
+            assert_eq!(log.answer_blocks.get(&1).map(String::as_str), Some("unbound partial"));
+            assert_eq!(log.answer_writes.len(), 1);
+            assert_eq!(log.answer_writes[0].2.as_str(), "unbound partial");
+            assert!(log.answer_writes[0].3);
+        }
+        assert!(ui.streamed_answers.contains(&unbound_key));
+        assert!(ui.rendered_answers.contains(&bound_key));
+
+        ui.handle_event_in_scope(
+            3,
+            completion(&session, "agent-0", "turn-1", "accepted"),
+            turn_scope.id(),
+            turn_scope.lineage(),
+        )
+        .await
+        .expect("turn terminal retires both call bindings");
+        assert!(ui.streamed_answers.is_empty());
+        assert!(ui.rendered_answers.is_empty());
+        assert!(ui.answer_output_handles.is_empty());
+        assert!(ui.answer_state_event_ids.is_empty());
+        assert!(ui.latest_completed_answer_rendered.is_empty());
+    }
+
+    #[tokio::test]
+    async fn late_bound_idless_completion_deduplicates_without_footer_mark() {
+        let scope = scope_with(false);
+        let session = SessionId::new("s-1");
+        let state = Arc::new(Mutex::new(CliState::default()));
+        lock(&state).focused = Some(session.clone());
+        let log = Arc::new(Mutex::new(ThinkingLog::default()));
+        let mut ui = ui(&scope, Arc::clone(&state), Arc::clone(&log), true);
+        let session_scope = scope.fork();
+        let agent_scope = session_scope.fork();
+        let turn_scope = agent_scope.fork();
+        let agent = AgentId::new("agent-0");
+        let turn = TurnId::new("turn-1");
+        let unbound_key = scoped_answer_key(
+            &session,
+            &agent,
+            &turn,
+            turn_scope.id(),
+            Some(agent_scope.id()),
+            None,
+            None,
+        );
+        ui.handle_event_in_scope(
+            1,
+            answer_chunk(&session, &agent, &turn, None, "legacy partial"),
+            turn_scope.id(),
+            turn_scope.lineage(),
+        )
+        .await
+        .expect("unbound ID-less chunk is displayed");
+        ui.live_session_scopes.insert(
+            session.clone(),
+            LiveSessionScope::new(session_scope.id(), 0),
+        );
+        let anchor = final_reply_anchor(
+            &session,
+            &agent,
+            &turn,
+            "record",
+            "record",
+            None,
+            None,
+            None,
+        );
+        ui.handle_event_in_scope(
+            2,
+            anchored_response_with_call_id(
+                &session,
+                &agent,
+                &turn,
+                None,
+                anchored_message("accepted complete", anchor),
+            ),
+            turn_scope.id(),
+            turn_scope.lineage(),
+        )
+        .await
+        .expect("bound ID-less completion deduplicates legacy output");
+
+        assert!(ui.streamed_answers.contains(&unbound_key));
+        ui.handle_event_in_scope(
+            3,
+            completion(&session, "agent-0", "turn-1", "accepted complete"),
+            turn_scope.id(),
+            turn_scope.lineage(),
+        )
+        .await
+        .expect("turn terminal retires the legacy binding");
+        assert!(ui.streamed_answers.is_empty());
+        assert!(ui.rendered_answers.is_empty());
+        assert!(ui.answer_state_event_ids.is_empty());
+        assert!(ui.latest_completed_answer_rendered.is_empty());
+
+        let log = log.lock().expect("thinking log lock");
+        assert!(log.reconciliations.is_empty());
+        assert!(log.marked_replies.is_empty());
+        assert_eq!(
+            log.writes
+                .iter()
+                .filter(|(_, content, stream_chunk)| {
+                    content == "legacy partial" && *stream_chunk
+                })
+                .count(),
+            1
+        );
+        assert!(
+            !log.writes
+                .iter()
+                .any(|(_, content, _)| content == "accepted complete")
+        );
+    }
+
+    #[tokio::test]
+    async fn bound_idless_final_renders_after_unbound_completed_marker() {
+        let scope = scope_with(false);
+        let session = SessionId::new("s-1");
+        let state = Arc::new(Mutex::new(CliState::default()));
+        lock(&state).focused = Some(session.clone());
+        let log = Arc::new(Mutex::new(ThinkingLog::default()));
+        let mut ui = ui(&scope, Arc::clone(&state), Arc::clone(&log), true);
+        let session_scope = scope.fork();
+        let agent_scope = session_scope.fork();
+        let turn_scope = agent_scope.fork();
+        let agent = AgentId::new("agent-0");
+        let turn = TurnId::new("turn-1");
+        let unbound_key = scoped_answer_key(
+            &session,
+            &agent,
+            &turn,
+            turn_scope.id(),
+            Some(agent_scope.id()),
+            None,
+            None,
+        );
+        let tool_call = ToolCallRequest {
+            id: "call-tool-loop".to_string(),
+            name: "shell".to_string(),
+            arguments: serde_json::Map::new(),
+        };
+        ui.handle_event_in_scope(
+            1,
+            completed_response(
+                &session,
+                "agent-0",
+                "turn-1",
+                "checking tools",
+                FinishReason::ToolCalls,
+                vec![tool_call],
+                1,
+            ),
+            turn_scope.id(),
+            turn_scope.lineage(),
+        )
+        .await
+        .expect("unbound ID-less tool-loop completion is displayed");
+        assert!(ui.rendered_answers.contains(&unbound_key));
+        assert!(!ui.streamed_answers.contains(&unbound_key));
+
+        ui.live_session_scopes.insert(
+            session.clone(),
+            LiveSessionScope::new(session_scope.id(), 0),
+        );
+        ui.handle_event_in_scope(
+            2,
+            answer_response(&session, &agent, &turn, None, "final accepted"),
+            turn_scope.id(),
+            turn_scope.lineage(),
+        )
+        .await
+        .expect("bound ID-less final completion is displayed");
+        {
+            let log = log.lock().expect("thinking log lock");
+            assert_eq!(
+                log.answer_writes
+                    .iter()
+                    .filter(|(_, _, content, stream_chunk)| {
+                        content == "final accepted" && !stream_chunk
+                    })
+                    .count(),
+                1
+            );
+        }
+
+        ui.handle_event_in_scope(
+            3,
+            completion(&session, "agent-0", "turn-1", "final accepted"),
+            turn_scope.id(),
+            turn_scope.lineage(),
+        )
+        .await
+        .expect("turn terminal does not duplicate the final answer");
+        assert!(ui.rendered_answers.is_empty());
+        assert!(ui.answer_state_event_ids.is_empty());
+        assert!(ui.latest_completed_answer_rendered.is_empty());
+
+        let log = log.lock().expect("thinking log lock");
+        assert_eq!(
+            log.writes
+                .iter()
+                .filter(|(_, content, stream_chunk)| {
+                    content == "checking tools" && !stream_chunk
+                })
+                .count(),
+            1
+        );
+        assert_eq!(
+            log.writes
+                .iter()
+                .filter(|(_, content, stream_chunk)| {
+                    content == "final accepted" && !stream_chunk
+                })
+                .count(),
+            1
+        );
+    }
+
+
+    #[tokio::test]
+    async fn idless_tool_loop_marker_does_not_block_identified_final_footer() {
+        let scope = scope_with(false);
+        let session = SessionId::new("s-1");
+        let state = Arc::new(Mutex::new(CliState::default()));
+        lock(&state).focused = Some(session.clone());
+        let log = Arc::new(Mutex::new(ThinkingLog::default()));
+        let mut ui = ui(&scope, Arc::clone(&state), Arc::clone(&log), true);
+        let session_scope = scope.fork();
+        let agent_scope = session_scope.fork();
+        let turn_scope = agent_scope.fork();
+        ui.live_session_scopes.insert(
+            session.clone(),
+            LiveSessionScope::new(session_scope.id(), 0),
+        );
+        let agent = AgentId::new("agent-0");
+        let turn = TurnId::new("turn-1");
+        let tool_call = ToolCallRequest {
+            id: "call-tool-loop".to_string(),
+            name: "shell".to_string(),
+            arguments: serde_json::Map::new(),
+        };
+        ui.handle_event_in_scope(
+            1,
+            completed_response(
+                &session,
+                "agent-0",
+                "turn-1",
+                "checking tools",
+                FinishReason::ToolCalls,
+                vec![tool_call],
+                1,
+            ),
+            turn_scope.id(),
+            turn_scope.lineage(),
+        )
+        .await
+        .expect("synthetic ID-less tool-loop reply displays");
+        ui.handle_event_in_scope(
+            2,
+            answer_chunk(&session, &agent, &turn, Some(51), "final accepted"),
+            turn_scope.id(),
+            turn_scope.lineage(),
+        )
+        .await
+        .expect("identified final call streams");
+        let anchor = final_reply_anchor(
+            &session,
+            &agent,
+            &turn,
+            "final-record",
+            "final-record",
+            None,
+            None,
+            None,
+        );
+        ui.handle_event_in_scope(
+            3,
+            anchored_response_with_call_id(
+                &session,
+                &agent,
+                &turn,
+                Some(51),
+                anchored_message("final accepted", anchor.clone()),
+            ),
+            turn_scope.id(),
+            turn_scope.lineage(),
+        )
+        .await
+        .expect("identified completion marks its validated final footer");
+
+        let log = log.lock().expect("thinking log lock");
+        assert!(log.reconciliations.is_empty());
+        assert_eq!(
+            log.marked_replies,
+            vec![(
+                AnswerOutputHandle {
+                    session_id: session.clone(),
+                    transcript_id: 1,
+                    block_id: 2,
+                },
+                anchor,
+            )]
+        );
+        assert_eq!(log.answer_blocks.get(&1).map(String::as_str), Some("checking tools"));
+        assert_eq!(log.answer_blocks.get(&2).map(String::as_str), Some("final accepted"));
+    }
+
+    #[tokio::test]
+    async fn latest_completed_call_controls_turn_fallback_after_hook_suppression() {
+        let scope = scope_with(false);
+        let session = SessionId::new("s-1");
+        let state = Arc::new(Mutex::new(CliState::default()));
+        lock(&state).focused = Some(session.clone());
+        let log = Arc::new(Mutex::new(ThinkingLog::default()));
+        let mut ui = ui(&scope, Arc::clone(&state), Arc::clone(&log), true);
+        let session_scope = scope.fork();
+        let agent_scope = session_scope.fork();
+        let turn_scope = agent_scope.fork();
+        ui.live_session_scopes.insert(
+            session.clone(),
+            LiveSessionScope::new(session_scope.id(), 0),
+        );
+        let hook_calls = Arc::new(AtomicUsize::new(0));
+        let hook_calls_for_handler = Arc::clone(&hook_calls);
+        scope
+            .hooks()
+            .register(
+                &hooks::FRONTEND_ON_OUTPUT_DISPLAY,
+                0,
+                move |_scope, payload| {
+                    let hook_calls = Arc::clone(&hook_calls_for_handler);
+                    Box::pin(async move {
+                        if payload.content == "final response"
+                            && hook_calls.fetch_add(1, Ordering::SeqCst) == 0
+                        {
+                            payload.content.clear();
+                        }
+                        Ok(HookOutcome::Continue)
+                    })
+                },
+            )
+            .expect("output hook registers");
+        let agent = AgentId::new("agent-0");
+        let turn = TurnId::new("turn-1");
+        ui.handle_event_in_scope(
+            1,
+            answer_chunk(&session, &agent, &turn, Some(101), "tool-loop partial"),
+            turn_scope.id(),
+            turn_scope.lineage(),
+        )
+        .await
+        .expect("earlier call streams");
+        ui.handle_event_in_scope(
+            2,
+            answer_response(&session, &agent, &turn, Some(101), "tool-loop response"),
+            turn_scope.id(),
+            turn_scope.lineage(),
+        )
+        .await
+        .expect("earlier call completes");
+        ui.handle_event_in_scope(
+            3,
+            answer_response(&session, &agent, &turn, Some(102), "final response"),
+            turn_scope.id(),
+            turn_scope.lineage(),
+        )
+        .await
+        .expect("latest call is suppressed by its first display hook");
+        ui.handle_event_in_scope(
+            4,
+            completion(&session, "agent-0", "turn-1", "final response"),
+            turn_scope.id(),
+            turn_scope.lineage(),
+        )
+        .await
+        .expect("turn fallback re-enters the output hook");
+
+        assert_eq!(hook_calls.load(Ordering::SeqCst), 2);
+        let log = log.lock().expect("thinking log lock");
+        assert_eq!(
+            log.writes
+                .iter()
+                .filter(|(_, content, stream_chunk)| {
+                    content == "final response" && !stream_chunk
+                })
+                .count(),
+            1
+        );
+        drop(log);
+        assert!(ui.latest_completed_answer_rendered.is_empty());
+    }
+
+    #[tokio::test]
+    async fn later_visible_chunk_overrides_older_unrendered_completion_for_turn_fallback() {
+        let scope = scope_with(false);
+        let session = SessionId::new("s-1");
+        let state = Arc::new(Mutex::new(CliState::default()));
+        lock(&state).focused = Some(session.clone());
+        let log = Arc::new(Mutex::new(ThinkingLog::default()));
+        let mut ui = ui(&scope, Arc::clone(&state), Arc::clone(&log), true);
+        let session_scope = scope.fork();
+        let agent_scope = session_scope.fork();
+        let turn_scope = agent_scope.fork();
+        ui.live_session_scopes.insert(
+            session.clone(),
+            LiveSessionScope::new(session_scope.id(), 0),
+        );
+        let tool_call = ToolCallRequest {
+            id: "call-tool-only".to_string(),
+            name: "shell".to_string(),
+            arguments: serde_json::Map::new(),
+        };
+        ui.handle_event_in_scope(
+            1,
+            completed_response(
+                &session,
+                "agent-0",
+                "turn-1",
+                "",
+                FinishReason::ToolCalls,
+                vec![tool_call],
+                1,
+            ),
+            turn_scope.id(),
+            turn_scope.lineage(),
+        )
+        .await
+        .expect("tool-only completion has no rendered answer");
+        let agent = AgentId::new("agent-0");
+        let turn = TurnId::new("turn-1");
+        ui.handle_event_in_scope(
+            2,
+            answer_chunk(&session, &agent, &turn, Some(61), "later visible response"),
+            turn_scope.id(),
+            turn_scope.lineage(),
+        )
+        .await
+        .expect("later call's visible chunk is accepted");
+        ui.handle_event_in_scope(
+            3,
+            completion(&session, "agent-0", "turn-1", "later visible response"),
+            turn_scope.id(),
+            turn_scope.lineage(),
+        )
+        .await
+        .expect("turn terminal does not duplicate the later visible chunk");
+
+        let log = log.lock().expect("thinking log lock");
+        assert_eq!(log.answer_writes.len(), 1);
+        assert_eq!(
+            log.answer_writes[0].2.as_str(),
+            "later visible response"
+        );
+        assert!(log.answer_writes[0].3);
+        assert!(!log.writes.iter().any(|(_, content, stream_chunk)| {
+            content == "later visible response" && !stream_chunk
+        }));
+    }
+
+    #[tokio::test]
+    async fn plain_surface_in_tui_build_keeps_legacy_call_deduplication() {
+        use tokio::io::AsyncReadExt;
+
+        let scope = scope_with(false);
+        let session = SessionId::new("s-1");
+        let state = Arc::new(Mutex::new(CliState::default()));
+        lock(&state).focused = Some(session.clone());
+        let (mut output_reader, output_writer) = tokio::io::duplex(128);
+        let surface = crate::plain::PlainSurface::new(
+            Box::new(tokio::io::BufReader::new(tokio::io::empty())),
+            Box::new(output_writer),
+        );
+        let mut ui = Ui::new(
+            scope.clone(),
+            Arc::clone(&state),
+            Arc::new(DrainControl::new()),
+            Box::new(surface),
+            EventStreams::subscribe(&scope).expect("event subscriptions"),
+            Arc::new(ConfigResolutionContext::new(Some(PathBuf::from(
+                "/home/frontend-test",
+            )))),
+        );
+        let agent = AgentId::new("agent-0");
+        let turn = TurnId::new("turn-1");
+        let turn_scope = scope.fork();
+        ui.handle_event_in_scope(
+            1,
+            answer_chunk(&session, &agent, &turn, Some(201), "A streamed"),
+            turn_scope.id(),
+            turn_scope.lineage(),
+        )
+        .await
+        .expect("plain surface displays the first call's chunk");
+        ui.handle_event_in_scope(
+            2,
+            answer_response(&session, &agent, &turn, Some(202), "B accepted"),
+            turn_scope.id(),
+            turn_scope.lineage(),
+        )
+        .await
+        .expect("plain surface keeps turn-scoped no-ID deduplication");
+
+        assert!(ui.latest_completed_answer_rendered.is_empty());
+        drop(ui);
+        let mut output = Vec::new();
+        output_reader
+            .read_to_end(&mut output)
+            .await
+            .expect("plain output reaches EOF");
+        assert_eq!(String::from_utf8(output).expect("output is UTF-8"), "A streamed\n");
+    }
+
+    #[tokio::test]
+    async fn registered_identity_output_hook_blocks_live_reconciliation() {
+        let scope = scope_with(false);
+        let session = SessionId::new("s-1");
+        let state = Arc::new(Mutex::new(CliState::default()));
+        lock(&state).focused = Some(session.clone());
+        let log = Arc::new(Mutex::new(ThinkingLog::default()));
+        let mut ui = ui(&scope, Arc::clone(&state), Arc::clone(&log), true);
+        let session_scope = scope.fork();
+        let root_agent_scope = session_scope.fork();
+        let turn_scope = root_agent_scope.fork();
+        ui.live_session_scopes.insert(
+            session.clone(),
+            LiveSessionScope::new(session_scope.id(), 0),
+        );
+        let agent = AgentId::new("agent-0");
+        let turn = TurnId::new("turn-1");
+        assert!(ui
+            .handle_event_in_scope(
+                1,
+                BusEvent::LlmChunk(Arc::new(LlmResponseChunkEvent {
+                    session_id: session.clone(),
+                    agent_id: agent.clone(),
+                    turn_id: turn.clone(),
+                    llm_call_id: Some(51),
+                    delta: "partial".to_string(),
+                })),
+                turn_scope.id(),
+                turn_scope.lineage(),
+            )
+            .await
+            .expect("partial answer streams"));
+
+        let hook_calls = Arc::new(AtomicUsize::new(0));
+        let hook_calls_for_handler = Arc::clone(&hook_calls);
+        scope
+            .hooks()
+            .register(
+                &hooks::FRONTEND_ON_OUTPUT_DISPLAY,
+                0,
+                move |_scope, _payload| {
+                    hook_calls_for_handler.fetch_add(1, Ordering::SeqCst);
+                    Box::pin(async { Ok(HookOutcome::Continue) })
+                },
+            )
+            .expect("identity output hook registers before correction decision");
+        let anchor = final_reply_anchor(
+            &session,
+            &agent,
+            &turn,
+            "record",
+            "record",
+            None,
+            None,
+            None,
+        );
+        ui.handle_event_in_scope(
+            2,
+            anchored_response_with_call_id(
+                &session,
+                &agent,
+                &turn,
+                Some(51),
+                anchored_message("accepted completion", anchor),
+            ),
+            turn_scope.id(),
+            turn_scope.lineage(),
+        )
+        .await
+        .expect("completion leaves hook-owned output untouched");
+
+        assert_eq!(hook_calls.load(Ordering::SeqCst), 0);
+        let log = log.lock().expect("thinking log lock");
+        assert!(log.reconciliations.is_empty());
+        assert_eq!(log.answer_blocks.get(&1).map(String::as_str), Some("partial"));
+        assert!(log.marked_replies.is_empty());
+        assert_eq!(
+            log.answer_lifecycle,
+            vec![("close", 1)],
+            "the completion closes the original stream without invoking its display hook"
+        );
+        assert_eq!(log.answer_writes.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn stale_live_session_scope_does_not_reconcile_a_retained_answer() {
+        let scope = scope_with(false);
+        let session = SessionId::new("s-1");
+        let state = Arc::new(Mutex::new(CliState::default()));
+        lock(&state).focused = Some(session.clone());
+        let log = Arc::new(Mutex::new(ThinkingLog::default()));
+        let mut ui = ui(&scope, Arc::clone(&state), Arc::clone(&log), true);
+        let session_scope = scope.fork();
+        let root_agent_scope = session_scope.fork();
+        let turn_scope = root_agent_scope.fork();
+        ui.live_session_scopes.insert(
+            session.clone(),
+            LiveSessionScope::new(session_scope.id(), 0),
+        );
+        let agent = AgentId::new("agent-0");
+        let turn = TurnId::new("turn-1");
+        assert!(ui
+            .handle_event_in_scope(
+                1,
+                BusEvent::LlmChunk(Arc::new(LlmResponseChunkEvent {
+                    session_id: session.clone(),
+                    agent_id: agent.clone(),
+                    turn_id: turn.clone(),
+                    llm_call_id: Some(52),
+                    delta: "partial".to_string(),
+                })),
+                turn_scope.id(),
+                turn_scope.lineage(),
+            )
+            .await
+            .expect("partial answer streams"));
+        let replacement_session_scope = scope.fork();
+        ui.live_session_scopes.insert(
+            session.clone(),
+            LiveSessionScope::new(replacement_session_scope.id(), 1),
+        );
+
+        let anchor = final_reply_anchor(
+            &session,
+            &agent,
+            &turn,
+            "record",
+            "record",
+            None,
+            None,
+            None,
+        );
+        assert!(!ui
+            .handle_event_in_scope(
+                2,
+                    anchored_response_with_call_id(
+                        &session,
+                        &agent,
+                        &turn,
+                        Some(52),
+                        anchored_message("accepted completion", anchor),
+                    ),
+                turn_scope.id(),
+                turn_scope.lineage(),
+            )
+            .await
+            .expect("stale completion is fenced before stream cleanup"));
+
+        let log = log.lock().expect("thinking log lock");
+        assert!(log.reconciliations.is_empty());
+        assert_eq!(log.answer_blocks.get(&1).map(String::as_str), Some("partial"));
+        assert!(log.marked_replies.is_empty());
+        assert!(
+            log.answer_lifecycle.is_empty(),
+            "the stale event is rejected before anchor or stream closure"
+        );
     }
 
     #[tokio::test]
@@ -6069,6 +7656,7 @@ mod thinking_tests {
                     session_id: session.clone(),
                     agent_id: agent.clone(),
                     turn_id: turn.clone(),
+                    llm_call_id: None,
                     delta: "streamed".to_string(),
                 })),
                 turn_scope.id(),
@@ -6107,6 +7695,7 @@ mod thinking_tests {
                 session_id: session.clone(),
                 agent_id: agent.clone(),
                 turn_id: turn.clone(),
+                llm_call_id: None,
                 delta: "clean".to_string(),
             })),
             turn_scope.id(),
@@ -6186,6 +7775,7 @@ mod thinking_tests {
                         agent_id: agent.clone(),
                         turn_id: turn.clone(),
                         turn_scope: turn_scope.id(),
+                        llm_call_id: None,
                     },
                     Some(session.clone()),
                     "streamed visible".to_string(),
@@ -6197,6 +7787,7 @@ mod thinking_tests {
                         agent_id: agent,
                         turn_id: turn,
                         turn_scope: turn_scope.id(),
+                        llm_call_id: None,
                     },
                     Some(session.clone()),
                     "clean".to_string(),
@@ -6206,6 +7797,16 @@ mod thinking_tests {
         );
         assert_eq!(log.marked_replies.len(), 1);
         assert_eq!(log.marked_replies[0].1, clean_anchor);
+        assert!(
+            log.reconciliations.is_empty(),
+            "registered output hooks prevent raw replacement"
+        );
+        assert!(
+            log.answer_blocks
+                .values()
+                .any(|content| content == "streamed visible"),
+            "hook-mutated streamed text remains the retained source"
+        );
         assert!(log.writes.iter().any(|(destination, content, _)| {
             destination.as_ref() == Some(&redirected) && content == "redirected"
         }));
@@ -6267,6 +7868,7 @@ mod thinking_tests {
                 session_id: session.clone(),
                 agent_id: child_agent.clone(),
                 turn_id: shared_turn.clone(),
+                llm_call_id: None,
                 delta: "new child reply".to_string(),
             })),
             sibling_turn_scope.id(),

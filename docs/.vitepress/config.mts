@@ -33,8 +33,9 @@ export default defineConfig({
         { text: '[tool_runtime]', link: '/configuration/tool-runtime' },
         { text: '[checkpoint]', link: '/configuration/checkpoint' },
         { text: '[config_loader]', link: '/configuration/config-loader' },
-        { text: '[frontend_cli]', link: '/configuration/frontend-cli' },
-        { text: '[frontend_daemon]', link: '/configuration/frontend-daemon' },
+        { text: '[frontend]', link: '/configuration/frontend' },
+        { text: '[frontend.cli]', link: '/configuration/frontend-cli' },
+        { text: '[frontend.daemon]', link: '/configuration/frontend-daemon' },
         { text: '[observability]', link: '/configuration/observability' },
       ],
       '/developer/': [

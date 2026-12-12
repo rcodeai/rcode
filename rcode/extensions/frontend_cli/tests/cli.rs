@@ -10,7 +10,7 @@ use rcode_core::{
     ConfigReloadStatus, ConfigReloader, CoreError, CoreResult, Engine, EngineBuilder, EventTopic,
     Extension, HookOutcome, InMemoryCheckpointBackend, InterruptSignalPayload,
     ParticipantSnapshot, QuiescePhase, Scope, ScopeFilter, CHECKPOINT_FORMAT_VERSION,
-    HOOK_SIGNAL_INTERRUPT,
+    HOOK_CONFIG_VALIDATE, HOOK_SIGNAL_INTERRUPT,
 };
 use rcode_frontend_cli::{create_extension, CliConfig, CliIo, FrontendCliExtension};
 #[cfg(feature = "tui")]
@@ -476,11 +476,33 @@ fn reload_outcome(
 // --- Harness helpers ---
 
 fn config_document(config: &CliConfig) -> ConfigDocument {
-    let mut document = ConfigDocument::new();
-    document.insert(
-        "frontend_cli".to_string(),
+    config_document_with_shared(
+        config,
+        serde_json::to_value(rcode_protocol::DEFAULT_TOP_STATUS_TEMPLATE)
+            .expect("default top template serializes"),
+        serde_json::to_value(rcode_protocol::DEFAULT_BOTTOM_STATUS_TEMPLATE)
+            .expect("default status template serializes"),
+        serde_json::to_value(rcode_protocol::DEFAULT_TURN_FOOTER_TEMPLATE)
+            .expect("default footer template serializes"),
+    )
+}
+
+fn config_document_with_shared(
+    config: &CliConfig,
+    top_status_bar: serde_json::Value,
+    status_bar: serde_json::Value,
+    turn_footer: serde_json::Value,
+) -> ConfigDocument {
+    let mut frontend = serde_json::Map::new();
+    frontend.insert(
+        "cli".to_string(),
         serde_json::to_value(config).expect("CLI config serializes"),
     );
+    frontend.insert("top_status_bar".to_string(), top_status_bar);
+    frontend.insert("status_bar".to_string(), status_bar);
+    frontend.insert("turn_footer".to_string(), turn_footer);
+    let mut document = ConfigDocument::new();
+    document.insert("frontend".to_string(), serde_json::Value::Object(frontend));
     document
 }
 
@@ -488,15 +510,26 @@ fn config_document(config: &CliConfig) -> ConfigDocument {
 fn keybindings_document(keybindings: serde_json::Value) -> ConfigDocument {
     let mut document = ConfigDocument::new();
     document.insert(
-        "frontend_cli".to_string(),
-        serde_json::json!({ "keybindings": keybindings }),
+        "frontend".to_string(),
+        serde_json::json!({ "cli": { "keybindings": keybindings } }),
     );
     document
+}
+
+fn active_cli_config(scope: &Scope) -> CliConfig {
+    let cli = scope
+        .config()
+        .raw_section("frontend")
+        .and_then(|frontend| frontend.get("cli"))
+        .cloned()
+        .expect("frontend.cli config exists");
+    serde_json::from_value(cli).expect("active CLI config deserializes")
 }
 
 fn scope_with(config: &CliConfig) -> Scope {
     Scope::new_root(config_document(config))
 }
+
 
 fn install_controller(scope: &Scope) -> Arc<MockController> {
     let controller = Arc::new(MockController::default());
@@ -1266,6 +1299,7 @@ async fn submits_focused_turn_and_isolates_background_events() {
         rcode_protocol::LlmResponseChunkEvent {
             session_id: session_two.clone(),
             agent_id: AgentId::new("agent-2"),
+            llm_call_id: None,
             turn_id: TurnId::new("background-turn"),
             delta: "background-delta ".to_string(),
         },
@@ -1278,6 +1312,7 @@ async fn submits_focused_turn_and_isolates_background_events() {
             session_id: session_one.clone(),
             agent_id: AgentId::new("agent-1"),
             turn_id: turn_id.clone(),
+            llm_call_id: None,
             delta: "focused-delta ".to_string(),
         },
     )
@@ -2148,6 +2183,7 @@ async fn switches_focus_while_a_turn_keeps_running_in_the_background() {
         rcode_protocol::LlmResponseChunkEvent {
             session_id: session_one.clone(),
             agent_id: AgentId::new("agent-1"),
+            llm_call_id: None,
             turn_id: turn_id.clone(),
             delta: "background-from-alpha ".to_string(),
         },
@@ -2159,6 +2195,7 @@ async fn switches_focus_while_a_turn_keeps_running_in_the_background() {
         rcode_protocol::LlmResponseChunkEvent {
             session_id: session_two.clone(),
             agent_id: AgentId::new("agent-3"),
+            llm_call_id: None,
             turn_id: TurnId::new("beta-turn"),
             delta: "beta-delta ".to_string(),
         },
@@ -2257,6 +2294,7 @@ async fn first_normal_prompt_creates_and_focuses_a_titleless_session() {
         rcode_protocol::LlmResponseChunkEvent {
             session_id: SessionId::new("s-1"),
             agent_id: AgentId::new("agent-1"),
+            llm_call_id: None,
             turn_id: turn_id.clone(),
             delta: "working".to_string(),
         },
@@ -2450,6 +2488,7 @@ async fn output_display_hook_shapes_rendered_event_content() {
         rcode_protocol::LlmResponseChunkEvent {
             session_id: session_id.clone(),
             agent_id: AgentId::new("agent-1"),
+            llm_call_id: None,
             turn_id: turn_id.clone(),
             delta: "hook me".to_string(),
         },
@@ -2633,9 +2672,17 @@ async fn hot_reload_updates_config_live_and_persists_history_on_shutdown() {
     };
     scope
         .config_store()
-        .propose_reload(&scope, config_document(&updated))
+        .propose_reload(
+            &scope,
+            config_document_with_shared(
+                &updated,
+                serde_json::json!(["resolved shared top"]),
+                serde_json::json!(["resolved shared bottom"]),
+                serde_json::json!(["resolved shared footer"]),
+            ),
+        )
         .await
-        .expect("valid frontend_cli config reloads");
+        .expect("valid frontend config reloads");
     terminal.wait_for("config reloaded: v1 -> v2").await;
     terminal.wait_for("live> ").await;
 
@@ -2692,9 +2739,20 @@ async fn hot_reload_updates_config_live_and_persists_history_on_shutdown() {
     terminal.wait_for("[subagent] child-1 spawned: audit").await;
 
     terminal.send_line("/config").await;
+    terminal.wait_for("config v2\n").await;
     terminal.wait_for("\"enable_syntax_highlighting\": true").await;
     terminal.wait_for("\"enable_mouse_scroll\": true").await;
     terminal.wait_for("\"prompt\": \"live> \"").await;
+    for resolved_template in [
+        "\"top_status_bar\": [",
+        "\"resolved shared top\"",
+        "\"status_bar\": [",
+        "\"resolved shared bottom\"",
+        "\"turn_footer\": [",
+        "\"resolved shared footer\"",
+    ] {
+        terminal.wait_for(resolved_template).await;
+    }
     terminal.send_line("/help").await;
     terminal.wait_for("commands:").await;
     terminal.send_line("/exit").await;
@@ -3053,11 +3111,9 @@ async fn invalid_frontend_cli_config_is_rejected_by_the_validate_hook() {
     assert!(!valid.local_state_dir.exists(), "validation performs no I/O");
 
     let mut document = ConfigDocument::new();
-    let mut section = serde_json::Map::new();
-    section.insert("prompt".to_string(), serde_json::Value::from(7));
     document.insert(
-        "frontend_cli".to_string(),
-        serde_json::Value::Object(section),
+        "frontend".to_string(),
+        serde_json::json!({ "cli": { "prompt": 7 } }),
     );
     let error = scope
         .config_store()
@@ -3066,6 +3122,90 @@ async fn invalid_frontend_cli_config_is_rejected_by_the_validate_hook() {
         .expect_err("non-string prompt is rejected");
     assert!(matches!(error, CoreError::ConfigReloadRejected { .. }));
     assert_eq!(scope.config().version(), 2);
+    let mut invalid_shared = ConfigDocument::new();
+    invalid_shared.insert(
+        "frontend".to_string(),
+        serde_json::json!({ "top_status_bar": ["safe", 7] }),
+    );
+    let error = scope
+        .config_store()
+        .propose_reload(&scope, invalid_shared)
+        .await
+        .expect_err("malformed shared template is rejected");
+    assert!(matches!(error, CoreError::ConfigReloadRejected { .. }));
+    assert_eq!(scope.config().version(), 2);
+
+
+    extension.shutdown(&scope).await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn cli_validator_checks_frontend_in_desired_and_effective_candidates() {
+    let mut initial = config_document(&CliConfig::default());
+    initial.insert("external".to_string(), serde_json::json!({ "restart": 1 }));
+    let scope = Scope::new_root(initial);
+    let extension: Arc<dyn Extension> = Arc::new(FrontendCliExtension::new());
+    extension.init(&scope).await.expect("init registers validation");
+    let restart_path =
+        ConfigPath::new(["external", "restart"]).expect("restart path is valid");
+    scope
+        .config_store()
+        .declare_restart_required(restart_path.clone())
+        .expect("restart path is declared before startup closes");
+
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let observed_candidates = Arc::clone(&observed);
+    scope
+        .hooks()
+        .register(&HOOK_CONFIG_VALIDATE, 1, move |_scope, payload| {
+            let restart = payload
+                .candidate
+                .raw_section("external")
+                .and_then(|external| external.get("restart"))
+                .and_then(|value| value.as_u64());
+            let has_frontend_settings = payload
+                .candidate
+                .raw_section("frontend")
+                .is_some_and(|frontend| {
+                    frontend.get("cli").is_some_and(|cli| cli.is_object())
+                        && frontend
+                            .get("top_status_bar")
+                            .is_some_and(|templates| templates.is_array())
+                });
+            observed_candidates
+                .lock()
+                .expect("validation observations lock")
+                .push((restart, has_frontend_settings));
+            Box::pin(async { Ok(HookOutcome::Continue) })
+        })
+        .expect("validation observer registers");
+    freeze_reload(&scope);
+
+    let desired = CliConfig::default();
+    let mut desired_document = config_document_with_shared(
+        &desired,
+        serde_json::json!(["reloaded shared template"]),
+        serde_json::to_value(rcode_protocol::DEFAULT_BOTTOM_STATUS_TEMPLATE)
+            .expect("default status template serializes"),
+        serde_json::to_value(rcode_protocol::DEFAULT_TURN_FOOTER_TEMPLATE)
+            .expect("default footer template serializes"),
+    );
+    desired_document.insert("external".to_string(), serde_json::json!({ "restart": 2 }));
+    let outcome = scope
+        .config_store()
+        .propose_reload(&scope, desired_document)
+        .await
+        .expect("both desired and effective frontend candidates validate");
+
+    assert_eq!(outcome.pending_paths, vec![restart_path]);
+    assert_eq!(
+        *observed.lock().expect("validation observations lock"),
+        vec![(Some(2), true), (Some(1), true)]
+    );
+    assert_eq!(
+        scope.config().raw_section("external").expect("external section")["restart"],
+        1
+    );
 
     extension.shutdown(&scope).await.expect("shutdown");
 }
@@ -3122,11 +3262,7 @@ async fn tui_keybindings_are_validated_at_startup_and_reload() {
         .await
         .expect_err("duplicate key chords are rejected");
     assert!(matches!(error, CoreError::ConfigReloadRejected { .. }));
-    let active = scope
-        .config()
-        .section::<CliConfig>("frontend_cli")
-        .expect("active CLI config")
-        .expect("CLI section present");
+    let active = active_cli_config(&scope);
     assert_eq!(active.keybindings, TuiKeybindings::default());
     assert_eq!(scope.config().version(), 1);
     let outcome = scope
@@ -3141,11 +3277,7 @@ async fn tui_keybindings_are_validated_at_startup_and_reload() {
         .await
         .expect("distinct priority tiers may share a key chord");
     assert_eq!(outcome.status, ConfigReloadStatus::Applied);
-    let active = scope
-        .config()
-        .section::<CliConfig>("frontend_cli")
-        .expect("active CLI config")
-        .expect("CLI section present");
+    let active = active_cli_config(&scope);
     assert_eq!(active.keybindings.clear_input, "ctrl+q");
     assert_eq!(active.keybindings.quit, "ctrl+q");
     assert_eq!(scope.config().version(), 2);
@@ -3159,11 +3291,7 @@ async fn tui_keybindings_are_validated_at_startup_and_reload() {
         .await
         .expect("partial submit binding validates with its derived newline chord");
     assert_eq!(outcome.status, ConfigReloadStatus::Applied);
-    let active = scope
-        .config()
-        .section::<CliConfig>("frontend_cli")
-        .expect("active CLI config")
-        .expect("CLI section present");
+    let active = active_cli_config(&scope);
     assert_eq!(active.keybindings.submit, "ctrl+s");
     assert_eq!(active.keybindings.newline, "enter");
     assert_eq!(scope.config().version(), 3);

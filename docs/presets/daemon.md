@@ -20,7 +20,7 @@ The default configuration file is `~/.rcode/shared/config.toml` (`$HOME/.rcode/s
 
 ## Transports
 
-Choose the transport with `frontend_daemon.transport` as described in the [frontend daemon configuration](/configuration/frontend-daemon):
+Choose the transport with `frontend.daemon.transport` as described in the [frontend daemon configuration](/configuration/frontend-daemon):
 
 | Type | TOML value | Behavior |
 | --- | --- | --- |
@@ -28,14 +28,14 @@ Choose the transport with `frontend_daemon.transport` as described in the [front
 | `stdio_ndjson` | `{ type = "stdio_ndjson" }` | Reads and writes one JSON-RPC frame per line on standard input/output. **Standard output is reserved exclusively for protocol frames.** Logs go to stderr by default, or to the path set by `observability.log_file` (see [observability configuration](/configuration/observability)). |
 | `unix_socket` | `{ type = "unix_socket", path = "/tmp/rcode-daemon.sock" }` | Available on Unix systems. The socket file is cleaned up when the daemon exits. |
 
-## `frontend_daemon` configuration
+## `frontend.daemon` configuration
 
-> **Important:** if you define a `[frontend_daemon]` table, provide all five fields shown below. Only `schedules` is optional. Omitting a field such as `max_connections` from a present table makes that configuration invalid. If the whole `[frontend_daemon]` section is absent, the daemon uses its built-in defaults.
+> **Important:** if you define a `[frontend.daemon]` table, provide all five fields shown below. Only `schedules` is optional. Omitting a field such as `max_connections` from a present table makes that configuration invalid. If the whole `[frontend.daemon]` section is absent, the daemon uses its built-in defaults.
 
 This complete example uses the default transport and limits:
 
 ```toml
-[frontend_daemon]
+[frontend.daemon]
 transport = { type = "tcp_loopback", port = 7878 }
 max_connections = 64
 max_frame_bytes = 1048576
@@ -47,10 +47,10 @@ To choose another transport, replace the `transport` value with one of the value
 
 ## Scheduled triggers
 
-Add one `[[frontend_daemon.schedules]]` table for each periodic prompt. Each table requires `id` (string), `session_id` (string), `interval_secs` (integer of at least `1`), `prompt` (string), and `enabled` (boolean). Add the schedule after the complete `[frontend_daemon]` settings above:
+Add one `[[frontend.daemon.schedules]]` table for each periodic prompt. Each table requires `id` (string), `session_id` (string), `interval_secs` (integer of at least `1`), `prompt` (string), and `enabled` (boolean). Add the schedule after the complete `[frontend.daemon]` settings above:
 
 ```toml
-[[frontend_daemon.schedules]]
+[[frontend.daemon.schedules]]
 id = "hourly-check-in"
 session_id = "replace-with-an-existing-session-id"
 interval_secs = 3600
@@ -75,7 +75,7 @@ A server notification has a `method` and `params` but no `id`. With `stdio_ndjso
 | Method | Parameters | Result |
 | --- | --- | --- |
 | `health` | None; use `{}` or omit `params`. | Object with `status: "ok"`, `config_version` (integer), and `metrics` (`AgentMetrics` object or `null`). When present, metrics contain `total_turns`, `total_input_tokens`, `total_output_tokens`, `total_tool_calls`, `failed_tool_calls`, `total_subagents_spawned`, `config_reloads_succeeded`, and `config_reloads_failed`. |
-| `status.get` | Optional `session_id` (string); omitted means providers receive `None`. | Object `{ items: map, rendered: string[] }`: `items` maps each provider that returns a value, including `""`, by key; `rendered` contains only non-empty values in key order. If no registry is registered, both are empty. See [TUI status-bar keys](/configuration/frontend-cli#tui-formatting-and-status-bar). |
+| `status.get` | Optional `session_id` (string); omitted means providers receive `None`. | Object `{ items: map, rendered: string[] }`: `items` maps each provider that returns a value, including `""`, by key; `rendered` contains only non-empty values in key order. If no registry is registered, both are empty. See [status bar providers](/developer/extensions#status-bar-providers). |
 | `session.create` | Optional `title` (string) and `metadata` (string-to-string object). | The created session metadata: `session_id`, `title`, and `created_at_ms`; empty `tags`, `metadata`, or `extra` fields may be omitted. The connection is subscribed to the new session. |
 | `session.list` | None; use `{}` or omit `params`. | Array of session metadata objects. |
 | `session.stored.list` | None; use `{}` or omit `params`. | Array of `{ session_id: string, title: string | null }` objects. |
@@ -98,7 +98,7 @@ The existing `session.list` source selection and result shape remain unchanged. 
 
 `session.stored.list` passively discovers stored sessions and returns only `session_id` and a safe `title` (`null` when absent). It does not acquire a session lease, attach a session, create lifecycle events, or write data. Titles have control characters replaced, and a title exposing the full session ID is replaced with an ID-free generic label; tags, metadata, `extra`, and configuration are not returned. `session.attach` explicitly and idempotently reactivates an existing stored session in this daemon process; its controller metadata read may wait for the session lease. It never creates a session or turn, emits no `session.created`, and does not subscribe the connection to the ordinary session event stream. Only successful `session.create` and `turn.submit` establish that stream subscription.
 
-Each `status.<bar>.get` and `status.<bar>.watch` requires an explicit `session_id` for a live session; neither attaches it. `get` selects the current effective `frontend_cli.top_status_bar` or `frontend_cli.status_bar` template and returns only recognized safe values selected by that template. Unsupported or unavailable values are omitted rather than guessed as zero. Data is requested on demand: `background_busy` is included in the live snapshot only when its token is selected, summary-backed values trigger a summary read only when selected (and that read may wait for the session journal lease), and `live_session_count` queries active sessions only when selected. Literal, escaped, and unknown tokens do not trigger a summary read. These methods do not create turns, write configuration, or subscribe to conversation events. A watch is connection-local, holds at most 64 distinct `(bar, session_id)` pairs across both bars, and a repeated watch for the same pair is idempotent; active pairs are not evicted. Its acknowledgment is not a snapshot, so call `get` separately. `unwatch` removes only the specified pair and does not require a live target. The daemon's private session scope IDs are never included in wire results, hints, or errors.
+Each `status.<bar>.get` and `status.<bar>.watch` requires an explicit `session_id` for a live session; neither attaches it. `get` selects the current effective `frontend.top_status_bar` or `frontend.status_bar` template and returns only recognized safe values selected by that template. Unsupported or unavailable values are omitted rather than guessed as zero. Data is requested on demand: `background_busy` is included in the live snapshot only when its token is selected, summary-backed values trigger a summary read only when selected (and that read may wait for the session journal lease), and `live_session_count` queries active sessions only when selected. Literal, escaped, and unknown tokens do not trigger a summary read. These methods do not create turns, write configuration, or subscribe to conversation events. A watch is connection-local, holds at most 64 distinct `(bar, session_id)` pairs across both bars, and a repeated watch for the same pair is idempotent; active pairs are not evicted. Its acknowledgment is not a snapshot, so call `get` separately. `unwatch` removes only the specified pair and does not require a live target. The daemon's private session scope IDs are never included in wire results, hints, or errors.
 
 Only `session.stored.list`, `session.attach`, `turn.metrics.list`, `status.turn.get`, and the new `status.{top,bottom}.{get,watch,unwatch}` methods require server-assigned official local transport provenance: the daemon's `TcpLoopback` listener, its configured Unix-socket listener, or its own `StdioNdjson` streams. Client parameters cannot claim this provenance; generic/custom transports are denied before parameter parsing or service lookup. This is a transport gate, not authentication: loopback is not peer authentication, and these methods do not add broader authorization or change existing methods. Denied requests receive a fixed value-free error and denied ID-less notifications are dropped. Errors for these new methods do not reflect request values, titles, provider values, or underlying error text.
 
@@ -108,13 +108,13 @@ A `TurnCompletedEvent` result contains `session_id`, `agent_id`, `turn_id`, `sta
 
 In each record, optional `totals.request_output` contains the raw paired request-output totals: `output_tokens`, `duration_ns`, `reported_responses`, and `overflowed`; it is omitted when there are no pairs. Historical `totals.stream_output` retains its existing raw shape and data, but new observations do not populate it, it is never projected into the rate, and it is not converted or backfilled into `request_output`.
 
-`status.turn.get` requires an explicit live `session_id` and exact `record_id`; it uses the current effective `frontend_cli.turn_footer` or the shared Protocol default when absent. Its strict parameter object accepts no other fields. It reads one exact committed record from the requested session, fenced by the same live `ScopeId` before and after the controller read, and never attaches or watches. An explicit empty template disables values, but the requested record must still resolve. Only selected known values are returned as raw numeric strings; `≥` marks a measured lower bound. Labels and units belong in the template. Unsupported or missing records, stale scopes, invalid templates, and responses over 128 KiB return a fixed value-free error. An official-local ID-less call is ignored after provenance checking, without parameter parsing or a controller read.
+`status.turn.get` requires an explicit live `session_id` and exact `record_id`; it uses the current effective `frontend.turn_footer` or the shared Protocol default when absent. Its strict parameter object accepts no other fields. It reads one exact committed record from the requested session, fenced by the same live `ScopeId` before and after the controller read, and never attaches or watches. An explicit empty template disables values, but the requested record must still resolve. Only selected known values are returned as raw numeric strings; `≥` marks a measured lower bound. Labels and units belong in the template. Unsupported or missing records, stale scopes, invalid templates, and responses over 128 KiB return a fixed value-free error. An official-local ID-less call is ignored after provenance checking, without parameter parsing or a controller read.
 
 `turn_estimated_output_tokens_per_second` divides positive normalized provider-reported output tokens by the positive successful-request duration for those same accepted provider completions, rounded to one decimal place (ties upward). It is available only with one pair for every accepted provider completion in the turn, a nonzero nonsaturated completion count, positive sums, and no overflow. Accepted non-streaming completions and streamed completions missing either positive value remain in the coverage denominator without a pair, so the rate is absent; failed attempts and synthetic completions are excluded. Legacy raw `stream_output` is preserved in records but never used for this projection, so legacy records without `request_output` do not produce a rate.
 
 The request duration starts immediately before dispatch of the successful HTTP attempt, after request preparation and any retry backoff, and ends at the body read that completes its accepted native terminal frame. It includes network delivery, provider queueing and prefill, hidden work, and proxy delivery; it excludes failed attempts and their backoff, runtime admission-queue waits, and tool execution between requests. A single buffered read may contain the terminal without collapsing the denominator: the measure is the entire dispatch-to-terminal request interval, not a sum of visible fragment gaps. For Responses, the clean-EOF/tail validation must still succeed before `Completed` is published, but its post-terminal time is excluded; invalid tail data produces no accepted pair. This is a client-side request-throughput approximation, not model decode speed or whole-execution time, and it never falls back to `duration_ms`.
 
-`status.turn.get` returns the value as raw numeric text (for example, `3.1`, without `~`); the shared default template remains `~{turn_estimated_output_tokens_per_second} tps`, rendering `~3.1 tps`. Custom-footer owners must replace `{turn_output_tokens_per_second}` with `{turn_estimated_output_tokens_per_second}`; the old key is obsolete and is omitted from `values`. See [Per-turn reply footer](/configuration/frontend-cli#per-turn-reply-footer) for the frontend template details.
+`status.turn.get` returns the value as raw numeric text (for example, `3.1`, without `~`); the shared default template remains `~{turn_estimated_output_tokens_per_second} tps`, rendering `~3.1 tps`. Custom-footer owners must replace `{turn_output_tokens_per_second}` with `{turn_estimated_output_tokens_per_second}`; the old key is obsolete and is omitted from `values`. See [per-turn footer placeholders](/configuration/frontend#per-turn-footer-placeholders) for shared template details.
 
 ### Examples
 
@@ -249,11 +249,12 @@ The default `turn_footer` supplies its own labels and units; `values` contains n
 
 ### Server notifications
 
-Ordinary conversation events (`turn.chunk`, `tool.event`, `subagent.event`, `session.created`, and `session.closed`) are forwarded only to connections subscribed to that session by a successful `session.create` or `turn.submit`; earlier events are not replayed. `session.attach` and bar watches do not create an ordinary session-event subscription.
+Ordinary conversation notifications (`turn.chunk`, `turn.call.completed`, `tool.event`, `subagent.event`, `session.created`, and `session.closed`) are sent only to connections subscribed to that session by a successful `session.create` or `turn.submit`; earlier events are never replayed. `session.attach` and bar watches do not create an ordinary session-event subscription. `turn.call.completed` is sent only for accepted real LLM completions with a present call ID and contains metadata only; accepted non-streaming calls may have no preceding chunk. The forwarder prioritizes ready chunks before call-completion notifications and both before the aggregate `turn.submit` response, but independent observer streams remain best-effort and this is not a total-order or delivery guarantee.
 
 | Notification | `params` |
 | --- | --- |
-| `turn.chunk` | The response-chunk event payload for the subscribed session. |
+| `turn.chunk` | `{ session_id, agent_id, turn_id, delta }`, plus `llm_call_id` as an unsigned JSON integer only when present. |
+| `turn.call.completed` | Exactly `{ session_id, agent_id, turn_id, llm_call_id }`, with `llm_call_id` as an unsigned JSON integer; no message, finish reason, or usage data. |
 | `tool.event` | Object containing the event `topic` and `payload`. |
 | `subagent.event` | Object containing the event `topic` and `payload`; child completion payloads may include optional `turn_metrics`. |
 | `session.created` | `{ "session_id": "..." }`. |

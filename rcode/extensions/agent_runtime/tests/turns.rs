@@ -740,6 +740,7 @@ async fn multi_iteration_tool_loop_preserves_batch_and_history_order() {
             default_provider: "fake".to_string(),
             default_model: "m".to_string(),
             max_tool_iterations: 4,
+            stream_responses: true,
             ..AgentRuntimeConfig::default()
         };
         let responder: Respond = Arc::new(
@@ -821,6 +822,7 @@ async fn multi_iteration_tool_loop_preserves_batch_and_history_order() {
             .hooks()
             .register(&hooks::LLM_BEFORE_REQUEST, 0, record_llm_request)
             .unwrap();
+        let mut response_chunks = harness.observe(&topics::LLM_RESPONSE_CHUNK);
         let mut response_events = harness.observe(&topics::LLM_RESPONSE_COMPLETED);
         let meta = harness.create_session().await;
         let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
@@ -903,6 +905,22 @@ async fn multi_iteration_tool_loop_preserves_batch_and_history_order() {
             .recv()
             .await
             .expect("second completed response event");
+        let first_chunk = response_chunks.recv().await.expect("first answer chunk");
+        let second_chunk = response_chunks.recv().await.expect("second answer chunk");
+        assert_eq!(
+            first_chunk.payload.llm_call_id,
+            first_response.payload.llm_call_id
+        );
+        assert_eq!(
+            second_chunk.payload.llm_call_id,
+            second_response.payload.llm_call_id
+        );
+        assert_eq!(first_chunk.payload.llm_call_id, Some(0));
+        assert_eq!(second_chunk.payload.llm_call_id, Some(1));
+        assert_ne!(
+            first_chunk.payload.llm_call_id,
+            second_chunk.payload.llm_call_id
+        );
         assert_eq!(display_of(&second_response.payload.message), None);
 
         let requests = provider.requests();
@@ -1278,6 +1296,7 @@ async fn llm_before_request_short_circuit_persists_the_cached_response() {
         assert!(records[0].totals.request_output.is_none());
         assert_eq!(records[0].totals.input_tokens.reported_responses, 0);
         let event = responses.recv().await.expect("cached response event");
+        assert_eq!(event.payload.llm_call_id, None);
         assert_eq!(event.payload.message.content, "cached-llm");
         let entries = store.session_messages(&meta.session_id);
         let assistant = entries[0]
@@ -1328,11 +1347,17 @@ async fn llm_errors_retry_then_succeed_and_fail_with_events_and_hooks() {
         .await;
         let meta = harness.create_session().await;
         let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        let mut response_events = harness.observe(&topics::LLM_RESPONSE_COMPLETED);
         harness.submit(&meta.session_id, "retry", "hi").await;
         let done = Harness::next_completion(&mut completed, &TurnId::new("retry")).await;
         assert_eq!(done.status, TurnCompletionStatus::Completed);
         assert_eq!(done.final_content.as_deref(), Some("recovered"));
         assert_eq!(provider.call_count(), 2);
+        let response = response_events
+            .recv()
+            .await
+            .expect("recovered provider response event");
+        assert_eq!(response.payload.llm_call_id, Some(1));
         let records = store.turn_metrics(&meta.session_id);
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].totals.completed_responses, 1);
@@ -1463,6 +1488,8 @@ async fn streamed_deltas_and_turn_events_are_ordered_and_scoped() {
         assert_eq!(request_event.payload.message_count, 1);
         assert_eq!(chunk_event.payload.delta, "hello");
         assert_eq!(response_event.payload.message.content, "hello");
+        assert_eq!(chunk_event.payload.llm_call_id, Some(0));
+        assert_eq!(response_event.payload.llm_call_id, chunk_event.payload.llm_call_id);
         assert_eq!(completed_event.payload.status, TurnCompletionStatus::Completed);
 
         for lineage in [
@@ -3199,6 +3226,7 @@ async fn malformed_hook_tool_history_skips_candidate_and_rebuilds_fallback_reque
         lease.release().await.expect("release seeded history");
 
         let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        let mut response_events = harness.observe(&topics::LLM_RESPONSE_COMPLETED);
         harness
             .submit(&meta.session_id, "candidate-local-history", "next")
             .await;
@@ -3208,6 +3236,11 @@ async fn malformed_hook_tool_history_skips_candidate_and_rebuilds_fallback_reque
         )
         .await;
         assert_eq!(done.status, TurnCompletionStatus::Completed);
+        let response = response_events
+            .recv()
+            .await
+            .expect("fallback provider response event");
+        assert_eq!(response.payload.llm_call_id, Some(0));
         assert_eq!(primary.call_count(), 0);
         assert_eq!(fallback.call_count(), 1);
         let fallback_request = fallback.request(0);

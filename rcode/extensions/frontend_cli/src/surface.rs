@@ -1,6 +1,6 @@
 //! Frontend surface abstraction shared by the plain terminal and optional TUI renderers.
 
-use crate::config::CliConfig;
+use crate::config::ResolvedFrontendConfig;
 use async_trait::async_trait;
 use rcode_core::{CoreResult, ScopeId};
 use rcode_protocol::{CommandSpec, SessionId, SessionMeta, TurnId};
@@ -18,6 +18,7 @@ pub(crate) struct AnswerOrigin {
     pub(crate) agent_id: rcode_protocol::AgentId,
     pub(crate) turn_id: TurnId,
     pub(crate) turn_scope: ScopeId,
+    pub(crate) llm_call_id: Option<u64>,
 }
 
 /// Opaque identity of an answer block owned by one session transcript.
@@ -54,7 +55,7 @@ pub(crate) enum InputEvent {
 /// Immutable, lock-guarded view of frontend state for surface synchronization.
 #[cfg_attr(not(feature = "tui"), allow(dead_code))]
 pub(crate) struct UiView<'a> {
-    pub(crate) config: &'a CliConfig,
+    pub(crate) config: &'a ResolvedFrontendConfig,
     pub(crate) command_specs: &'a [CommandSpec],
     pub(crate) sessions: &'a [SessionMeta],
     pub(crate) history: &'a [String],
@@ -128,6 +129,17 @@ pub(crate) trait Surface: Send {
         .await?;
         Ok(None)
     }
+    /// Reconciles accepted text with its already-retained streamed answer (`CLI-API-03`).
+    #[cfg(feature = "tui")]
+    async fn reconcile_answer_stream(
+        &mut self,
+        _origin: &AnswerOrigin,
+        _handle: &AnswerOutputHandle,
+        _content: &str,
+    ) -> CoreResult<bool> {
+        Ok(false)
+    }
+
 
     /// Marks the answer block with its validated durable final-reply identity.
     #[cfg(feature = "tui")]

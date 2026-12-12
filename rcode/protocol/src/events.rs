@@ -148,6 +148,8 @@ pub struct LlmRequestSentEvent {
 pub struct LlmResponseChunkEvent {
     pub session_id: SessionId,
     pub agent_id: AgentId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub llm_call_id: Option<u64>,
     pub turn_id: TurnId,
     pub delta: String,
 }
@@ -171,6 +173,8 @@ pub struct LlmResponseCompletedEvent {
     pub session_id: SessionId,
     pub agent_id: AgentId,
     pub turn_id: TurnId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub llm_call_id: Option<u64>,
     pub message: DialogMessage,
     pub finish_reason: FinishReason,
     pub usage: TokenUsage,

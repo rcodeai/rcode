@@ -1,7 +1,7 @@
-//! Hot-reloadable `"frontend_cli"` configuration (`CLI-API-02`, `CLI-ACC-03`).
+//! Hot-reloadable `[frontend.cli]` configuration (`CLI-API-02`, `CLI-ACC-03`).
 //!
-//! Every field is optional on disk: a partial `[frontend_cli]` table merges onto
-//! [`CliConfig::default`] instead of failing deserialization.
+//! CLI-owned fields are optional and merge onto [`CliConfig::default`]. Shared status templates
+//! are read independently from the parent `[frontend]` table.
 
 use rcode_core::{
     ConfigResolutionContext, ConfigValueError, PathExpansion, PathResolver,
@@ -15,19 +15,21 @@ use serde_json::Value;
 use std::fmt;
 use std::path::PathBuf;
 
-/// Configuration namespace owned by this extension (`CLI-API-02`).
-pub(crate) const CONFIG_NAMESPACE: &str = "frontend_cli";
+/// Parent configuration namespace containing CLI-owned settings under `frontend.cli`.
+pub(crate) const CONFIG_NAMESPACE: &str = "frontend";
 
 pub(crate) const DEFAULT_PROMPT: &str = "rcode> ";
 const DEFAULT_LOCAL_STATE_DIR: &str = "~/.rcode/local";
 
+const HISTORY_FILE_KEY: &str = "history_file";
 /// Static raw-field label used by value-free resolution failures.
-const HISTORY_FILE_FIELD: &str = "history_file";
+const HISTORY_FILE_FIELD: &str = "frontend.cli.history_file";
 
 /// The declared `ExpandHome` resolution policy for `history_file`.
 const HISTORY_FILE_RESOLVER: PathResolver = PathResolver::new(PathExpansion::ExpandHome);
 
-const LOCAL_STATE_DIR_FIELD: &str = "local_state_dir";
+const LOCAL_STATE_DIR_KEY: &str = "local_state_dir";
+const LOCAL_STATE_DIR_FIELD: &str = "frontend.cli.local_state_dir";
 const LOCAL_STATE_DIR_RESOLVER: PathResolver = PathResolver::new(PathExpansion::ExpandHome);
 
 /// Samples the process home directory once for the owner's resolution lifetime.
@@ -45,14 +47,15 @@ pub(crate) fn system_home() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-/// Resolves a present, non-null raw `history_file` through the declared `ExpandHome` policy.
+/// Resolves a present, non-null raw `frontend.cli.history_file` through the declared
+/// `ExpandHome` policy.
 pub(crate) fn resolve_history_file(
     section: &Value,
     context: &ConfigResolutionContext,
 ) -> Result<Option<PathBuf>, ConfigValueError> {
     let field = section
         .as_object()
-        .and_then(|section| section.get(HISTORY_FILE_FIELD));
+        .and_then(|section| section.get(HISTORY_FILE_KEY));
     match field {
         None | Some(Value::Null) => Ok(None),
         Some(value) => HISTORY_FILE_RESOLVER
@@ -65,8 +68,10 @@ pub(crate) fn resolve_history_file(
 /// merged configuration.
 #[derive(Debug)]
 pub(crate) enum ConfigReadError {
-    /// The raw section could not be deserialized as [`CliConfig`].
-    Section,
+    /// A section could not be deserialized as [`CliConfig`].
+    Section(&'static str),
+    /// A shared template field had the wrong shape.
+    Field(&'static str),
     /// A present raw field failed the declared resolver.
     Value(ConfigValueError),
     /// The resolved merged configuration failed owner validation.
@@ -76,57 +81,69 @@ pub(crate) enum ConfigReadError {
 impl fmt::Display for ConfigReadError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Section => {
-                write!(formatter, "invalid '{CONFIG_NAMESPACE}' configuration section")
-            }
+            Self::Section(path) => write!(formatter, "invalid '{path}' configuration section"),
+            Self::Field(path) => write!(formatter, "invalid '{path}' configuration value"),
             Self::Value(error) => write!(formatter, "{error}"),
             Self::Validation(reason) => write!(formatter, "{reason}"),
         }
     }
 }
 
-/// Reads and resolves one raw `"frontend_cli"` section, including owner-resolved defaults.
+/// Reads the parent `[frontend]` table and resolves its optional CLI child.
 pub(crate) fn read_section(
     section: Option<&Value>,
     context: &ConfigResolutionContext,
-) -> Result<CliConfig, ConfigReadError> {
-    let status_templates = section
-        .map(|section| {
-            let object = section.as_object();
-            let top_status_bar = status_template_from_raw(
-                object.and_then(|object| object.get("top_status_bar")),
-                DEFAULT_TOP_STATUS_TEMPLATE,
-            )
-            .map_err(|_| ConfigReadError::Section)?;
-            let status_bar = status_template_from_raw(
-                object.and_then(|object| object.get("status_bar")),
-                DEFAULT_BOTTOM_STATUS_TEMPLATE,
-            )
-            .map_err(|_| ConfigReadError::Section)?;
-            let turn_footer = status_template_from_raw(
-                object.and_then(|object| object.get("turn_footer")),
-                DEFAULT_TURN_FOOTER_TEMPLATE,
-            )
-            .map_err(|_| ConfigReadError::Section)?;
-            Ok::<_, ConfigReadError>((top_status_bar, status_bar, turn_footer))
-        })
-        .transpose()?;
-    let mut config = match section {
-        Some(section) => CliConfig::deserialize(section.clone()).map_err(|_| ConfigReadError::Section)?,
+) -> Result<ResolvedFrontendConfig, ConfigReadError> {
+    let object = match section {
+        Some(section) => Some(
+            section
+                .as_object()
+                .ok_or(ConfigReadError::Section("frontend"))?,
+        ),
+        None => None,
+    };
+    let top_status_bar = status_template_from_raw(
+        object.and_then(|object| object.get("top_status_bar")),
+        DEFAULT_TOP_STATUS_TEMPLATE,
+    )
+    .map_err(|_| ConfigReadError::Field("frontend.top_status_bar"))?;
+    let status_bar = status_template_from_raw(
+        object.and_then(|object| object.get("status_bar")),
+        DEFAULT_BOTTOM_STATUS_TEMPLATE,
+    )
+    .map_err(|_| ConfigReadError::Field("frontend.status_bar"))?;
+    let turn_footer = status_template_from_raw(
+        object.and_then(|object| object.get("turn_footer")),
+        DEFAULT_TURN_FOOTER_TEMPLATE,
+    )
+    .map_err(|_| ConfigReadError::Field("frontend.turn_footer"))?;
+
+    let cli_section = object.and_then(|object| object.get("cli"));
+    let cli = match cli_section {
+        Some(section) if !section.is_object() => {
+            return Err(ConfigReadError::Section("frontend.cli"));
+        }
+        Some(section) => CliConfig::deserialize(section)
+            .map_err(|_| ConfigReadError::Section("frontend.cli"))?,
         None => CliConfig::default(),
     };
-    if let Some((top_status_bar, status_bar, turn_footer)) = status_templates {
-        config.top_status_bar = top_status_bar;
-        config.status_bar = status_bar;
-        config.turn_footer = turn_footer;
+    let mut config = ResolvedFrontendConfig {
+        cli,
+        shared: SharedFrontendTemplates {
+            top_status_bar,
+            status_bar,
+            turn_footer,
+        },
+    };
+
+    if let Some(section) = cli_section {
+        config.cli.history_file =
+            resolve_history_file(section, context).map_err(ConfigReadError::Value)?;
     }
-    if let Some(section) = section {
-        config.history_file = resolve_history_file(section, context).map_err(ConfigReadError::Value)?;
-    }
-    let local_state_dir = section
+    let local_state_dir = cli_section
         .and_then(Value::as_object)
-        .and_then(|section| section.get(LOCAL_STATE_DIR_FIELD));
-    config.local_state_dir = match local_state_dir {
+        .and_then(|section| section.get(LOCAL_STATE_DIR_KEY));
+    config.cli.local_state_dir = match local_state_dir {
         Some(value) => LOCAL_STATE_DIR_RESOLVER.resolve(value, LOCAL_STATE_DIR_FIELD, context),
         None => LOCAL_STATE_DIR_RESOLVER.resolve(
             &Value::String(DEFAULT_LOCAL_STATE_DIR.to_string()),
@@ -135,7 +152,7 @@ pub(crate) fn read_section(
         ),
     }
     .map_err(ConfigReadError::Value)?;
-    config.validate().map_err(ConfigReadError::Validation)?;
+    config.cli.validate().map_err(ConfigReadError::Validation)?;
     Ok(config)
 }
 
@@ -219,12 +236,6 @@ pub struct CliConfig {
     pub show_tool_output: bool,
     /// Expands retained provider thinking in TUI mode (`CLI-API-07`).
     pub show_thinking: bool,
-    /// Top status-bar templates resolved by the TUI (`CLI-API-07`).
-    pub top_status_bar: Vec<String>,
-    /// Status-bar templates resolved by the TUI (`CLI-API-07`).
-    pub status_bar: Vec<String>,
-    /// Independent per-turn reply footer templates in TUI mode (`CLI-API-07`).
-    pub turn_footer: Vec<String>,
     /// Named or hexadecimal divider color (`CLI-API-07`).
     pub divider_color: String,
     /// TUI key chords; compiled only with the opt-in `tui` feature (`CLI-EXC-03`).
@@ -243,6 +254,23 @@ impl Default for CliConfig {
             show_subagent_tree: true,
             show_tool_output: true,
             show_thinking: false,
+            divider_color: "dark_gray".to_string(),
+            #[cfg(feature = "tui")]
+            keybindings: TuiKeybindings::default(),
+        }
+    }
+}
+/// Shared templates read from the parent `[frontend]` table.
+#[derive(Debug, Clone)]
+pub(crate) struct SharedFrontendTemplates {
+    pub(crate) top_status_bar: Vec<String>,
+    pub(crate) status_bar: Vec<String>,
+    pub(crate) turn_footer: Vec<String>,
+}
+
+impl Default for SharedFrontendTemplates {
+    fn default() -> Self {
+        Self {
             top_status_bar: DEFAULT_TOP_STATUS_TEMPLATE
                 .iter()
                 .map(|template| (*template).to_string())
@@ -255,27 +283,62 @@ impl Default for CliConfig {
                 .iter()
                 .map(|template| (*template).to_string())
                 .collect(),
-            divider_color: "dark_gray".to_string(),
-            #[cfg(feature = "tui")]
-            keybindings: TuiKeybindings::default(),
         }
     }
 }
+
+/// CLI settings together with the shared frontend templates resolved for the active config.
+#[derive(Debug, Clone)]
+pub(crate) struct ResolvedFrontendConfig {
+    pub(crate) cli: CliConfig,
+    pub(crate) shared: SharedFrontendTemplates,
+}
+
+impl Default for ResolvedFrontendConfig {
+    fn default() -> Self {
+        Self {
+            cli: CliConfig::default(),
+            shared: SharedFrontendTemplates::default(),
+        }
+    }
+}
+
+/// Borrowed, flat `/config` display. This is output-only and is not a configuration input shape.
+#[derive(Serialize)]
+pub(crate) struct ResolvedConfigDisplay<'a> {
+    #[serde(flatten)]
+    cli: &'a CliConfig,
+    top_status_bar: &'a [String],
+    status_bar: &'a [String],
+    turn_footer: &'a [String],
+}
+
+impl ResolvedFrontendConfig {
+    pub(crate) fn display(&self) -> ResolvedConfigDisplay<'_> {
+        ResolvedConfigDisplay {
+            cli: &self.cli,
+            top_status_bar: &self.shared.top_status_bar,
+            status_bar: &self.shared.status_bar,
+            turn_footer: &self.shared.turn_footer,
+        }
+    }
+}
+
 
 impl CliConfig {
     /// Validates a merged configuration section before it may become active (`CLI-API-02`).
     pub(crate) fn validate(&self) -> Result<(), String> {
         if let Some(path) = &self.history_file {
             if path.as_os_str().is_empty() {
-                return Err("frontend_cli.history_file must not be empty".to_string());
+                return Err("frontend.cli.history_file must not be empty".to_string());
             }
         }
         if self.local_state_dir.as_os_str().is_empty() {
-            return Err("frontend_cli.local_state_dir must not be empty".to_string());
+            return Err("frontend.cli.local_state_dir must not be empty".to_string());
         }
         if parse_tui_color(&self.divider_color).is_none() {
             return Err(
-                "frontend_cli.divider_color must be a supported named color or #RRGGBB"
+                "frontend.cli.divider_color must be a supported named color or #RRGGBB"
                     .to_string(),
             );
         }
@@ -373,7 +436,15 @@ mod tests {
         ConfigResolutionContext::new(home.map(PathBuf::from))
     }
 
-    fn read(raw: Value, home: Option<&str>) -> Result<CliConfig, ConfigReadError> {
+    fn read(raw: Value, home: Option<&str>) -> Result<ResolvedFrontendConfig, ConfigReadError> {
+        let frontend = json!({ "cli": raw });
+        read_section(Some(&frontend), &context(home))
+    }
+
+    fn read_frontend(
+        raw: Value,
+        home: Option<&str>,
+    ) -> Result<ResolvedFrontendConfig, ConfigReadError> {
         read_section(Some(&raw), &context(home))
     }
 
@@ -382,46 +453,79 @@ mod tests {
     fn syntax_highlighting_defaults_on_and_honors_explicit_false() {
         let absent = read_section(None, &context(Some("/home/user")))
             .expect("absent section uses defaults");
-        assert!(absent.enable_syntax_highlighting);
+        assert!(absent.cli.enable_syntax_highlighting);
 
         let omitted = read(json!({}), Some("/home/user"))
             .expect("missing field uses defaults");
-        assert!(omitted.enable_syntax_highlighting);
+        assert!(omitted.cli.enable_syntax_highlighting);
 
         let disabled = read(
             json!({ "enable_syntax_highlighting": false }),
             Some("/home/user"),
         )
         .expect("explicit false deserializes");
-        assert!(!disabled.enable_syntax_highlighting);
+        assert!(!disabled.cli.enable_syntax_highlighting);
+    }
+    #[test]
+    fn cli_config_serialization_contains_only_cli_fields() {
+        let config = serde_json::to_value(CliConfig::default()).expect("CLI config serializes");
+        assert!(config.get("prompt").is_some());
+        for shared_field in ["top_status_bar", "status_bar", "turn_footer"] {
+            assert!(
+                config.get(shared_field).is_none(),
+                "CLI config must not serialize shared field {shared_field}"
+            );
+        }
     }
     #[test]
     fn status_templates_use_shared_defaults_and_allow_empty_overrides() {
         let defaults =
             read_section(None, &context(Some("/home/user"))).expect("defaults resolve");
         assert_eq!(
-            defaults.top_status_bar,
+            defaults.shared.top_status_bar,
             DEFAULT_TOP_STATUS_TEMPLATE
                 .iter()
                 .map(|template| (*template).to_string())
                 .collect::<Vec<_>>()
         );
         assert_eq!(
-            defaults.status_bar,
+            defaults.shared.status_bar,
             DEFAULT_BOTTOM_STATUS_TEMPLATE
                 .iter()
                 .map(|template| (*template).to_string())
                 .collect::<Vec<_>>()
         );
 
-        let configured = read(
+        let configured = read_frontend(
             json!({ "top_status_bar": [], "status_bar": ["custom"] }),
             Some("/home/user"),
         )
         .expect("empty top template is valid");
-        assert!(configured.top_status_bar.is_empty());
-        assert_eq!(configured.status_bar, vec!["custom"]);
+        assert!(configured.shared.top_status_bar.is_empty());
+        assert_eq!(configured.shared.status_bar, vec!["custom"]);
     }
+
+    #[test]
+    fn partial_cli_config_reads_shared_templates_from_the_frontend_parent() {
+        let config = read_frontend(
+            json!({
+                "top_status_bar": ["shared top"],
+                "status_bar": ["shared bottom"],
+                "turn_footer": ["shared footer"],
+                "cli": { "prompt": "custom> ", "top_status_bar": 7 }
+            }),
+            Some("/home/user"),
+        )
+        .expect("partial CLI and shared settings resolve independently");
+
+        assert_eq!(config.cli.prompt, "custom> ");
+        assert!(config.cli.history_file.is_none());
+        assert!(config.cli.enable_syntax_highlighting);
+        assert_eq!(config.shared.top_status_bar, vec!["shared top"]);
+        assert_eq!(config.shared.status_bar, vec!["shared bottom"]);
+        assert_eq!(config.shared.turn_footer, vec!["shared footer"]);
+    }
+
 
     #[test]
     fn turn_footer_uses_shared_default_and_allows_empty_override() {
@@ -431,53 +535,56 @@ mod tests {
             .collect::<Vec<_>>();
         let absent_section =
             read_section(None, &context(Some("/home/user"))).expect("defaults resolve");
-        assert_eq!(absent_section.turn_footer, expected);
+        assert_eq!(absent_section.shared.turn_footer, expected);
 
-        let omitted = read(json!({}), Some("/home/user")).expect("omitted footer uses default");
-        assert_eq!(omitted.turn_footer, expected);
+        let omitted = read_frontend(json!({}), Some("/home/user")).expect("omitted footer defaults");
+        assert_eq!(omitted.shared.turn_footer, expected);
 
-        let independently_configured = read(
+        let independently_configured = read_frontend(
             json!({ "top_status_bar": [], "status_bar": ["custom"] }),
             Some("/home/user"),
         )
         .expect("status bars and footer resolve independently");
-        assert_eq!(independently_configured.turn_footer, expected);
+        assert_eq!(independently_configured.shared.turn_footer, expected);
 
-        let disabled = read(
+        let disabled = read_frontend(
             json!({ "turn_footer": [], "status_bar": ["custom"] }),
             Some("/home/user"),
         )
         .expect("empty footer is valid");
-        assert!(disabled.turn_footer.is_empty());
-        assert_eq!(disabled.status_bar, vec!["custom"]);
+        assert!(disabled.shared.turn_footer.is_empty());
+        assert_eq!(disabled.shared.status_bar, vec!["custom"]);
     }
 
     #[test]
-    fn malformed_turn_footer_templates_are_rejected_value_free() {
+    fn malformed_turn_footer_templates_are_rejected_with_the_canonical_path() {
         for value in [json!(null), json!(["safe", 7]), json!(false), json!({})] {
-            let error = read(json!({ "turn_footer": value }), Some("/home/user"))
+            let error = read_frontend(json!({ "turn_footer": value }), Some("/home/user"))
                 .expect_err("invalid footer template rejects");
-            assert!(matches!(error, ConfigReadError::Section));
+            assert!(matches!(error, ConfigReadError::Field("frontend.turn_footer")));
             assert_eq!(
                 error.to_string(),
-                "invalid 'frontend_cli' configuration section"
+                "invalid 'frontend.turn_footer' configuration value"
             );
         }
     }
 
 
     #[test]
-    fn malformed_status_templates_are_rejected_value_free() {
-        for field in ["top_status_bar", "status_bar"] {
+    fn malformed_status_templates_are_rejected_with_the_canonical_path() {
+        for (field, path) in [
+            ("top_status_bar", "frontend.top_status_bar"),
+            ("status_bar", "frontend.status_bar"),
+        ] {
             for value in [json!(null), json!(["safe", 7]), json!(false)] {
                 let mut raw = serde_json::Map::new();
                 raw.insert(field.to_string(), value);
-                let error = read(Value::Object(raw), Some("/home/user"))
+                let error = read_frontend(Value::Object(raw), Some("/home/user"))
                     .expect_err("invalid status template rejects");
-                assert!(matches!(error, ConfigReadError::Section));
+                assert!(matches!(error, ConfigReadError::Field(actual) if actual == path));
                 assert_eq!(
                     error.to_string(),
-                    "invalid 'frontend_cli' configuration section"
+                    format!("invalid '{path}' configuration value")
                 );
             }
         }
@@ -490,7 +597,7 @@ mod tests {
         let config = read(json!({ "history_file": "~/state/cli-history" }), Some("/home/user"))
             .expect("resolution succeeds");
         assert_eq!(
-            config.history_file,
+            config.cli.history_file,
             Some(PathBuf::from("/home/user/state/cli-history"))
         );
     }
@@ -500,17 +607,17 @@ mod tests {
         let literal = read(json!({ "history_file": "~user/state/cli-history" }), Some("/home"))
             .expect("literal resolution succeeds");
         assert_eq!(
-            literal.history_file,
+            literal.cli.history_file,
             Some(PathBuf::from("~user/state/cli-history"))
         );
 
         let relative = read(json!({ "history_file": "state/cli-history" }), Some("/home"))
             .expect("relative resolution succeeds");
-        assert_eq!(relative.history_file, Some(PathBuf::from("state/cli-history")));
+        assert_eq!(relative.cli.history_file, Some(PathBuf::from("state/cli-history")));
 
         let disabled = read(json!({ "history_file": null, "local_state_dir": "/local" }), None)
             .expect("null disables persistence");
-        assert_eq!(disabled.history_file, None);
+        assert_eq!(disabled.cli.history_file, None);
     }
 
     #[test]
@@ -520,7 +627,8 @@ mod tests {
         assert!(matches!(
             error,
             ConfigReadError::Value(error)
-                if error.kind() == rcode_core::ConfigValueErrorKind::MissingHome
+                if error.field() == "frontend.cli.history_file"
+                    && error.kind() == rcode_core::ConfigValueErrorKind::MissingHome
         ));
 
         assert!(read(json!({ "history_file": "/abs/history", "local_state_dir": "/local" }), None).is_ok());
@@ -529,24 +637,25 @@ mod tests {
     #[test]
     fn local_state_directory_resolves_defaults_and_custom_paths() {
         let default = read_section(None, &context(Some("/home/user"))).expect("default resolves");
-        assert_eq!(default.local_state_dir, PathBuf::from("/home/user/.rcode/local"));
+        assert_eq!(default.cli.local_state_dir, PathBuf::from("/home/user/.rcode/local"));
         let custom = read(json!({ "local_state_dir": "~/custom" }), Some("/home/user"))
             .expect("custom home path resolves");
-        assert_eq!(custom.local_state_dir, PathBuf::from("/home/user/custom"));
+        assert_eq!(custom.cli.local_state_dir, PathBuf::from("/home/user/custom"));
         let relative = read(json!({ "local_state_dir": "relative/local" }), None)
             .expect("relative path remains literal");
-        assert_eq!(relative.local_state_dir, PathBuf::from("relative/local"));
+        assert_eq!(relative.cli.local_state_dir, PathBuf::from("relative/local"));
         assert!(read(json!({ "local_state_dir": "" }), Some("/home/user")).is_err());
         assert!(read_section(None, &context(None)).is_err());
         let literal = read(json!({ "local_state_dir": "~user/local" }), None)
             .expect("another user's tilde remains literal");
-        assert_eq!(literal.local_state_dir, PathBuf::from("~user/local"));
+        assert_eq!(literal.cli.local_state_dir, PathBuf::from("~user/local"));
         let raw = json!({ "local_state_dir": "~/private-location" });
-        let error = read_section(Some(&raw), &context(None)).expect_err("missing home rejects");
+        let frontend = json!({ "cli": raw });
+        let error = read_section(Some(&frontend), &context(None)).expect_err("missing home rejects");
         assert!(matches!(error, ConfigReadError::Value(error)
-            if error.field() == "local_state_dir" && error.kind() == rcode_core::ConfigValueErrorKind::MissingHome));
+            if error.field() == "frontend.cli.local_state_dir" && error.kind() == rcode_core::ConfigValueErrorKind::MissingHome));
         assert!(!error.to_string().contains("private-location"));
-        assert_eq!(raw["local_state_dir"], "~/private-location");
+        assert_eq!(frontend["cli"]["local_state_dir"], "~/private-location");
     }
 
     #[test]
@@ -560,10 +669,25 @@ mod tests {
     fn malformed_sections_are_value_free() {
         let error = read(json!({ "history_file": 7 }), Some("/home"))
             .expect_err("wrong type rejects");
-        assert!(matches!(error, ConfigReadError::Section));
+        assert!(matches!(
+            error,
+            ConfigReadError::Section("frontend.cli")
+        ));
         assert_eq!(
             error.to_string(),
-            "invalid 'frontend_cli' configuration section"
+            "invalid 'frontend.cli' configuration section"
         );
+
+        let error = read_frontend(json!(false), Some("/home"))
+            .expect_err("malformed frontend parent rejects");
+        assert!(matches!(error, ConfigReadError::Section("frontend")));
+        let error = read_frontend(json!({ "cli": ["rcode> "] }), Some("/home"))
+            .expect_err("array is not a CLI config object");
+        assert!(matches!(error, ConfigReadError::Section("frontend.cli")));
+        assert_eq!(
+            error.to_string(),
+            "invalid 'frontend.cli' configuration section"
+        );
+
     }
 }

@@ -20,6 +20,7 @@ use rcode_core::{
 use rcode_protocol::{
     complete_input, topics, AgentMetrics, CommandContext, CommandRegistry, CommandSpec,
     CompletionSession, LlmResponseChunkEvent, MetricsReader, ModelSpec, SessionClosedEvent,
+    LlmResponseCompletedEvent,
     SessionController, SessionCreatedEvent, SessionId, SessionMetadataUpdatedEvent, SessionStore,
     StatusBarRegistry, StatusBarUpdatedEvent, SubagentCompletedEvent, SubagentSpawnedEvent,
     ToolCallCompletedEvent, ToolCallStartedEvent, ToolOutputChunkEvent, TurnCompletedEvent, TurnId,
@@ -655,6 +656,7 @@ struct ConnectionSubscriptions {
     session_created: EventReceiver<SessionCreatedEvent>,
     session_closed: EventReceiver<SessionClosedEvent>,
     chunks: EventReceiver<LlmResponseChunkEvent>,
+    llm_completed: EventReceiver<LlmResponseCompletedEvent>,
     tool_started: EventReceiver<ToolCallStartedEvent>,
     tool_output: EventReceiver<ToolOutputChunkEvent>,
     tool_completed: EventReceiver<ToolCallCompletedEvent>,
@@ -675,6 +677,8 @@ impl ConnectionSubscriptions {
             session_closed: bus
                 .subscribe_observer(&topics::SESSION_CLOSED, ScopeFilter::All)?,
             chunks: bus.subscribe_observer(&topics::LLM_RESPONSE_CHUNK, ScopeFilter::All)?,
+            llm_completed: bus
+                .subscribe_observer(&topics::LLM_RESPONSE_COMPLETED, ScopeFilter::All)?,
             tool_started: bus.subscribe_observer(&topics::TOOL_CALL_STARTED, ScopeFilter::All)?,
             tool_output: bus
                 .subscribe_observer(&topics::TOOL_CALL_OUTPUT_CHUNK, ScopeFilter::All)?,
@@ -699,8 +703,8 @@ impl ConnectionSubscriptions {
 
 /// Routes session-scoped streaming notifications and deferred turn responses to one client.
 ///
-/// Streaming branches are polled before the completion branch (`biased`) so every chunk or
-/// tool/subagent event that was already published is written before the final response.
+/// The biased select prioritizes ready chunks before call-completion notifications and both
+/// observer paths before the reliable aggregate turn-completion branch.
 async fn forward_events(
     state: Arc<ConnectionState>,
     mut subscriptions: ConnectionSubscriptions,
@@ -731,8 +735,15 @@ async fn forward_events(
             event = subscriptions.chunks.recv() => {
                 let Some(event) = event else { break; };
                 let payload = event.payload.as_ref();
+                let params = TurnChunkNotificationParams {
+                    session_id: &payload.session_id,
+                    agent_id: &payload.agent_id,
+                    turn_id: &payload.turn_id,
+                    llm_call_id: payload.llm_call_id,
+                    delta: &payload.delta,
+                };
                 if state.is_subscribed(&payload.session_id)
-                    && !send_notification(&state.tx, &scope, "turn.chunk", payload).await
+                    && !send_notification(&state.tx, &scope, "turn.chunk", &params).await
                 {
                     break;
                 }
@@ -769,6 +780,13 @@ async fn forward_events(
             event = subscriptions.subagent_completed.recv() => {
                 let Some(event) = event else { break; };
                 if !forward_subagent_event(&state, &scope, event.topic, event.payload.as_ref()).await {
+                    break;
+                }
+                None
+            },
+            event = subscriptions.llm_completed.recv() => {
+                let Some(event) = event else { break; };
+                if !forward_call_completed(&state, event.id, event.payload.as_ref()) {
                     break;
                 }
                 None
@@ -1260,6 +1278,41 @@ fn try_send_session_notification(
         },
         Err(error) => {
             tracing::error!(%error, "failed to serialize daemon session notification");
+            true
+        }
+    }
+}
+/// Forwards an identified call completion without waiting for outbound queue capacity.
+fn forward_call_completed(
+    state: &ConnectionState,
+    event_id: u64,
+    payload: &LlmResponseCompletedEvent,
+) -> bool {
+    let Some(llm_call_id) = payload.llm_call_id else {
+        return true;
+    };
+    if !state.is_subscribed_after(&payload.session_id, event_id) {
+        return true;
+    }
+    let params = TurnCallCompletedNotificationParams {
+        session_id: &payload.session_id,
+        agent_id: &payload.agent_id,
+        turn_id: &payload.turn_id,
+        llm_call_id,
+    };
+    let frame = NotificationFrame {
+        jsonrpc: JSONRPC_VERSION,
+        method: "turn.call.completed",
+        params: &params,
+    };
+    match serde_json::to_vec(&frame) {
+        Ok(bytes) => match state.tx.try_send(Outbound::Frame(bytes)) {
+            Ok(()) => true,
+            Err(TrySendError::Full(_)) => true,
+            Err(TrySendError::Closed(_)) => false,
+        },
+        Err(error) => {
+            tracing::error!(%error, "failed to serialize daemon call completion notification");
             true
         }
     }
@@ -2655,6 +2708,25 @@ struct StatusNotificationParams<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     key: Option<&'a str>,
 }
+/// `turn.chunk` preserves the existing payload and omits an absent call identity.
+#[derive(Serialize)]
+struct TurnChunkNotificationParams<'a> {
+    session_id: &'a SessionId,
+    agent_id: &'a rcode_protocol::AgentId,
+    turn_id: &'a TurnId,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    llm_call_id: Option<u64>,
+    delta: &'a str,
+}
+
+/// Metadata-only projection for an accepted, call-identified LLM response.
+#[derive(Serialize)]
+struct TurnCallCompletedNotificationParams<'a> {
+    session_id: &'a SessionId,
+    agent_id: &'a rcode_protocol::AgentId,
+    turn_id: &'a TurnId,
+    llm_call_id: u64,
+}
 
 /// JSON-RPC 2.0 error payload with implementation-defined codes for daemon failures.
 #[derive(Debug, Clone, Serialize)]
@@ -2736,5 +2808,74 @@ impl From<CoreError> for RpcError {
 impl From<serde_json::Error> for RpcError {
     fn from(error: serde_json::Error) -> Self {
         Self::new(INTERNAL_ERROR, error.to_string())
+    }
+}
+
+#[cfg(test)]
+mod call_completion_regressions {
+    use super::*;
+
+    fn completion(session_id: SessionId) -> LlmResponseCompletedEvent {
+        LlmResponseCompletedEvent {
+            session_id,
+            agent_id: rcode_protocol::AgentId::new("agent-test"),
+            turn_id: TurnId::new("turn-test"),
+            llm_call_id: Some(7),
+            message: rcode_protocol::DialogMessage::assistant("", Vec::new(), 0),
+            finish_reason: rcode_protocol::FinishReason::Stop,
+            usage: rcode_protocol::TokenUsage::default(),
+        }
+    }
+
+    fn connection(
+        capacity: usize,
+        session_id: SessionId,
+        cutoff: u64,
+    ) -> (ConnectionState, mpsc::Receiver<Outbound>) {
+        let (tx, rx) = mpsc::channel::<Outbound>(capacity);
+        let (session_control, _session_control_rx) =
+            mpsc::channel::<SessionControl>(1);
+        let state = ConnectionState::new(tx, session_control);
+        state.insert_session(session_id, cutoff);
+        (state, rx)
+    }
+
+    #[test]
+    fn call_completion_drops_when_outbound_queue_is_full_without_blocking() {
+        let session_id = SessionId::new("session-test");
+        let (state, mut rx) = connection(1, session_id.clone(), 0);
+        assert!(state.tx.try_send(Outbound::Frame(vec![1])).is_ok());
+
+        assert!(forward_call_completed(
+            &state,
+            1,
+            &completion(session_id),
+        ));
+        assert!(matches!(rx.try_recv(), Ok(Outbound::Frame(frame)) if frame == vec![1]));
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+    }
+
+    #[test]
+    fn pre_cutoff_call_completion_is_suppressed() {
+        let session_id = SessionId::new("session-test");
+        let (state, mut rx) = connection(1, session_id.clone(), 5);
+
+        assert!(forward_call_completed(
+            &state,
+            4,
+            &completion(session_id.clone()),
+        ));
+        assert!(forward_call_completed(
+            &state,
+            5,
+            &completion(session_id),
+        ));
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
     }
 }

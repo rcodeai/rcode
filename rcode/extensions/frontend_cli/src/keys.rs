@@ -209,11 +209,11 @@ pub(crate) fn validate(bindings: &TuiKeybindings) -> Result<(), String> {
 
     for (name, text) in priority_1.iter().chain(priority_2.iter()) {
         if text.trim().is_empty() {
-            return Err(format!("frontend_cli.keybindings.{name} must not be empty"));
+            return Err(format!("frontend.cli.keybindings.{name} must not be empty"));
         }
         if parse_binding(text).is_none() {
             return Err(format!(
-                "frontend_cli.keybindings.{name} is not a supported key chord"
+                "frontend.cli.keybindings.{name} is not a supported key chord"
             ));
         }
     }
@@ -228,7 +228,7 @@ pub(crate) fn validate(bindings: &TuiKeybindings) -> Result<(), String> {
         for (right_name, right) in parsed_p2.iter().skip(index + 1) {
             if left == right {
                 return Err(format!(
-                    "frontend_cli.keybindings.{left_name} and .{right_name} must differ"
+                    "frontend.cli.keybindings.{left_name} and .{right_name} must differ"
                 ));
             }
         }

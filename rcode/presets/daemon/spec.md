@@ -52,7 +52,7 @@ Pre-composed headless multi-session background agent service binary (`presets/da
 ## Dependencies & Configuration
 
 - **Dependencies**: Listed in `PDMN-API-01` (including the explicit `rcode-checkpoint-support` dependency) plus `tokio` (`rt-multi-thread`, `macros`, `signal`).
-- **Configuration**: Standard config namespaces (`agent_runtime`, `session_store`, `llm_providers`, `tool_runtime`, `config_loader`, `frontend_daemon`, `observability`, `checkpoint`, plus any user extension namespaces) in `~/.rcode/shared/config.toml` (or the file selected by `RCODE_CONFIG`). The `checkpoint` section is optional and defaults to `directory = ~/.rcode/local/checkpoints` with namespace root `~/.rcode/local/checkpoints/daemon` and `retention = 3` (`CSP-API-02`).
+- **Configuration**: Standard config namespaces (`agent_runtime`, `session_store`, `llm_providers`, `tool_runtime`, `config_loader`, `frontend` for shared status templates (`PROTO-API-09`), `frontend.daemon` for daemon-specific settings (`DMN-API-02`), `observability`, `checkpoint`, plus any user extension namespaces) in `~/.rcode/shared/config.toml` (or the file selected by `RCODE_CONFIG`). The `checkpoint` section is optional and defaults to `directory = ~/.rcode/local/checkpoints` with namespace root `~/.rcode/local/checkpoints/daemon` and `retention = 3` (`CSP-API-02`).
 - **Status**: The checkpoint backend component's own status is owned by `checkpoint_support/spec.md`; this preset specification defines composition only and does not approve that component.
 
 ## Acceptance / Verification
@@ -68,4 +68,4 @@ Pre-composed headless multi-session background agent service binary (`presets/da
 
 | ID | Choice | Rejected Alternatives | Rationale |
 | :--- | :--- | :--- | :--- |
-| `PDMN-DEC-01` | Default `frontend_daemon` transport to `TcpLoopback` rather than `StdioNdjson` | Default `StdioNdjson` | Safe by default in interactive shells, background supervisors, and hybrid CLI+daemon compositions without accidentally seizing `stdin`/`stdout`. |
+| `PDMN-DEC-01` | Default `[frontend.daemon]` transport to `TcpLoopback` rather than `StdioNdjson` | Default `StdioNdjson` | Safe by default in interactive shells, background supervisors, and hybrid CLI+daemon compositions without accidentally seizing `stdin`/`stdout`. |
