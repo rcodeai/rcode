@@ -9,6 +9,100 @@ use rcode_core::Scope;
 use rcode_protocol::CommandInvocation;
 use std::fmt::Write as _;
 use std::sync::Arc;
+/// Private local output with semantic spans for the optional TUI.
+pub(crate) struct PrivateOutput {
+    pub(crate) text: String,
+    #[cfg(feature = "tui")]
+    pub(crate) styles: Vec<(std::ops::Range<usize>, PrivateRole)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PrivateRole {
+    Heading,
+    Path,
+    Label,
+    Value,
+    Notice,
+    Warning,
+    Error,
+}
+
+impl Default for PrivateOutput {
+    fn default() -> Self {
+        Self {
+            text: String::new(),
+            #[cfg(feature = "tui")]
+            styles: Vec::new(),
+        }
+    }
+}
+
+impl PrivateOutput {
+    pub(crate) fn with_role(text: &str, role: PrivateRole) -> Self {
+        let mut output = Self::default();
+        output.push_role(text, role);
+        output
+    }
+
+    fn push_str(&mut self, text: &str) {
+        self.text.push_str(text);
+    }
+
+    fn push_role(&mut self, text: &str, role: PrivateRole) {
+        self.push_with_role(role, |output| output.push_str(text));
+    }
+
+    fn push_safe_role(&mut self, value: &str, role: PrivateRole) {
+        self.push_with_role(role, |output| append_safe_text(output, value));
+    }
+
+    fn push_display_role(&mut self, value: impl std::fmt::Display, role: PrivateRole) {
+        self.push_with_role(role, |output| {
+            let _ = write!(output, "{value}");
+        });
+    }
+
+    fn push_with_role(&mut self, role: PrivateRole, append: impl FnOnce(&mut String)) {
+        #[cfg(feature = "tui")]
+        let start = self.text.len();
+        append(&mut self.text);
+        #[cfg(feature = "tui")]
+        {
+            let end = self.text.len();
+            if start < end {
+                self.styles.push((start..end, role));
+            }
+        }
+        #[cfg(not(feature = "tui"))]
+        let _ = role;
+    }
+}
+
+fn private_notice(text: &str) -> PrivateOutput {
+    PrivateOutput::with_role(text, PrivateRole::Notice)
+}
+
+fn private_error(text: &str) -> PrivateOutput {
+    PrivateOutput::with_role(text, PrivateRole::Error)
+}
+
+fn editor_error_output(error: &EditorError) -> PrivateOutput {
+    private_error(editor_error_message(error))
+}
+
+fn push_row_field_label(output: &mut PrivateOutput, label: &str) {
+    output.push_str("\n  ");
+    output.push_role(label, PrivateRole::Label);
+    output.push_str(" ");
+}
+
+fn push_status_field(output: &mut PrivateOutput, label: &str, value: impl std::fmt::Display) {
+    output.push_str("\n");
+    output.push_role(label, PrivateRole::Label);
+    output.push_str(" ");
+    output.push_display_role(value, PrivateRole::Value);
+}
+
 
 const CONFIG_UNAVAILABLE: &str = "Configuration editor is unavailable.";
 const NO_SAFE_SETTINGS: &str = "No safely presentable settings.";
@@ -26,14 +120,14 @@ pub(crate) struct LocalEditor {
 }
 
 impl LocalEditor {
-    /// Executes one already-parsed local `/config` invocation and returns private local text only.
+    /// Executes one already-parsed local `/config` invocation and returns private local output only.
     pub(crate) async fn execute(
         &mut self,
         scope: &Scope,
         invocation: &CommandInvocation,
-    ) -> String {
+    ) -> PrivateOutput {
         if invocation.command_name != "/config" {
-            return config_usage().to_string();
+            return private_notice(config_usage());
         }
 
         let action = argument(invocation, "action").map(|argument| argument.value.as_str());
@@ -52,76 +146,76 @@ impl LocalEditor {
                     argument(invocation, "path"),
                     argument(invocation, "value"),
                 ) else {
-                    return config_usage().to_string();
+                    return private_notice(config_usage());
                 };
                 self.set(scope, &path.value, &value.value).await
             }
             Some("unset") => {
                 let Some(path) = argument(invocation, "path") else {
-                    return config_usage().to_string();
+                    return private_notice(config_usage());
                 };
                 self.unset(scope, &path.value).await
             }
             Some("save") => match argument(invocation, "confirm") {
                 Some(confirm) if confirm.value == "confirm" => self.save(scope, true).await,
-                Some(_) => config_usage().to_string(),
+                Some(_) => private_notice(config_usage()),
                 None => self.save(scope, false).await,
             },
-            Some(_) => config_usage().to_string(),
+            Some(_) => private_notice(config_usage()),
         }
     }
 
-    async fn show(&self, scope: &Scope, path: Option<&str>) -> String {
+    async fn show(&self, scope: &Scope, path: Option<&str>) -> PrivateOutput {
         if let Some(editor) = scope.service::<dyn ConfigEditor>() {
             return match editor.inspect(path.map(str::to_owned)).await {
                 Ok(inspection) => render_inspection(&inspection, path.is_some()),
-                Err(error) => editor_error_message(&error).to_string(),
+                Err(error) => editor_error_output(&error),
             };
         }
         show_owner_defaults(scope, path).await
     }
 
-    async fn status(&self, scope: &Scope) -> String {
+    async fn status(&self, scope: &Scope) -> PrivateOutput {
         let Some(editor) = scope.service::<dyn ConfigEditor>() else {
-            return CONFIG_UNAVAILABLE.to_string();
+            return private_error(CONFIG_UNAVAILABLE);
         };
         match editor.status().await {
             Ok(status) => render_status(&status),
-            Err(error) => editor_error_message(&error).to_string(),
+            Err(error) => editor_error_output(&error),
         }
     }
 
-    async fn set(&self, scope: &Scope, path: &str, value: &str) -> String {
+    async fn set(&self, scope: &Scope, path: &str, value: &str) -> PrivateOutput {
         let Some(editor) = scope.service::<dyn ConfigEditor>() else {
-            return CONFIG_UNAVAILABLE.to_string();
+            return private_error(CONFIG_UNAVAILABLE);
         };
         match editor.set(path.to_owned(), value.to_owned()).await {
-            Ok(_outcome) => "Configuration change submitted.".to_string(),
-            Err(error) => editor_error_message(&error).to_string(),
+            Ok(_outcome) => private_notice("Configuration change submitted."),
+            Err(error) => editor_error_output(&error),
         }
     }
 
-    async fn unset(&self, scope: &Scope, path: &str) -> String {
+    async fn unset(&self, scope: &Scope, path: &str) -> PrivateOutput {
         let Some(editor) = scope.service::<dyn ConfigEditor>() else {
-            return CONFIG_UNAVAILABLE.to_string();
+            return private_error(CONFIG_UNAVAILABLE);
         };
         match editor.unset(path.to_owned()).await {
-            Ok(_outcome) => "Configuration change submitted.".to_string(),
-            Err(error) => editor_error_message(&error).to_string(),
+            Ok(_outcome) => private_notice("Configuration change submitted."),
+            Err(error) => editor_error_output(&error),
         }
     }
 
-    async fn save(&mut self, scope: &Scope, confirm: bool) -> String {
+    async fn save(&mut self, scope: &Scope, confirm: bool) -> PrivateOutput {
         let Some(editor) = scope.service::<dyn ConfigEditor>() else {
             if confirm {
                 self.pending_confirmation = None;
             }
-            return CONFIG_UNAVAILABLE.to_string();
+            return private_error(CONFIG_UNAVAILABLE);
         };
 
         let result = if confirm {
             let Some(token) = self.pending_confirmation.take() else {
-                return "No save confirmation is pending.".to_string();
+                return private_notice("No save confirmation is pending.");
             };
             editor.save(Some(token)).await
         } else {
@@ -134,18 +228,25 @@ impl LocalEditor {
             Ok(SaveOutcome::Saved {
                 entry_count,
                 saved_but_masked,
-            }) => format!(
-                "Saved {entry_count} entries; {saved_but_masked} remain in the live overlay."
-            ),
-            Ok(SaveOutcome::NoEntries) => "No configuration entries to save.".to_string(),
+            }) => {
+                let mut output = PrivateOutput::default();
+                output.push_with_role(PrivateRole::Notice, |text| {
+                    let _ = write!(
+                        text,
+                        "Saved {entry_count} entries; {saved_but_masked} remain in the live overlay."
+                    );
+                });
+                output
+            }
+            Ok(SaveOutcome::NoEntries) => private_notice("No configuration entries to save."),
             Ok(SaveOutcome::ConfirmationRequired { token, warnings }) if !confirm => {
                 self.pending_confirmation = Some(token);
                 render_save_confirmation(&warnings)
             }
             // A confirmation call consumes precisely the supplied token. A new/stale plan is
             // never retained or retried from this terminal path.
-            Ok(SaveOutcome::ConfirmationRequired { .. }) => INVALID_CONFIRMATION.to_string(),
-            Err(error) => editor_error_message(&error).to_string(),
+            Ok(SaveOutcome::ConfirmationRequired { .. }) => private_error(INVALID_CONFIRMATION),
+            Err(error) => editor_error_output(&error),
         }
     }
 }
@@ -175,12 +276,12 @@ pub(crate) async fn safe_completion_paths(scope: &Scope) -> Vec<String> {
         .collect()
 }
 
-async fn show_owner_defaults(scope: &Scope, path: Option<&str>) -> String {
+async fn show_owner_defaults(scope: &Scope, path: Option<&str>) -> PrivateOutput {
     let Some(registry) = scope.service::<BindingRegistry>() else {
         return no_safe_output(path.is_some());
     };
     let Ok(graph) = registry.verify() else {
-        return PRESENTATION_UNAVAILABLE.to_string();
+        return private_error(PRESENTATION_UNAVAILABLE);
     };
 
     let mut metadata: Vec<_> = graph.presentation_metadata_iter().cloned().collect();
@@ -208,11 +309,11 @@ async fn show_owner_defaults(scope: &Scope, path: Option<&str>) -> String {
         .collect();
     let batch = match PresentationBatch::new(entries, graph.clone()) {
         Ok(batch) => batch,
-        Err(_) => return PRESENTATION_UNAVAILABLE.to_string(),
+        Err(_) => return private_error(PRESENTATION_UNAVAILABLE),
     };
     let rows = match batch.dispatch(scope).await {
         Ok(rows) => rows,
-        Err(_) => return PRESENTATION_UNAVAILABLE.to_string(),
+        Err(_) => return private_error(PRESENTATION_UNAVAILABLE),
     };
     render_rows(&rows, false, path.is_some())
 }
@@ -225,50 +326,52 @@ fn config_usage() -> &'static str {
     "Usage: /config [show [path] | status | set <path> <value> | unset <path> | save [confirm]]"
 }
 
-fn no_safe_output(path_supplied: bool) -> String {
+fn no_safe_output(path_supplied: bool) -> PrivateOutput {
     if path_supplied {
-        NO_SAFE_SETTING.to_string()
+        private_error(NO_SAFE_SETTING)
     } else {
-        NO_SAFE_SETTINGS.to_string()
+        private_error(NO_SAFE_SETTINGS)
     }
 }
 
-fn render_inspection(inspection: &Inspection, path_supplied: bool) -> String {
+fn render_inspection(inspection: &Inspection, path_supplied: bool) -> PrivateOutput {
     render_rows(&inspection.rows, true, path_supplied)
 }
 
-fn render_rows(rows: &[PresentationRow], include_effective: bool, path_supplied: bool) -> String {
+fn render_rows(rows: &[PresentationRow], include_effective: bool, path_supplied: bool) -> PrivateOutput {
     if rows.is_empty() {
         return no_safe_output(path_supplied);
     }
 
-    let mut output = String::from("Safe configuration settings:");
+    let mut output = PrivateOutput::default();
+    output.push_role("Safe configuration settings:", PrivateRole::Heading);
     for row in rows {
-        output.push('\n');
-        output.push_str(&display_path(row.key.path().segments().iter().copied()));
+        output.push_str("\n");
+        let path = display_path(row.key.path().segments().iter().copied());
+        output.push_role(&path, PrivateRole::Path);
         if let Disclosure::Known(default) = &row.default {
-            output.push_str("\n  default: ");
+            push_row_field_label(&mut output, "default:");
             match default {
-                Some(value) => append_safe_text(&mut output, value.as_str()),
-                None => output.push_str("none"),
+                Some(value) => output.push_safe_role(value.as_str(), PrivateRole::Value),
+                None => output.push_role("none", PrivateRole::Value),
             }
         }
         if include_effective {
             if let Disclosure::Known(value) = &row.effective {
-                output.push_str("\n  effective: ");
-                append_safe_text(&mut output, value.as_str());
+                push_row_field_label(&mut output, "effective:");
+                output.push_safe_role(value.as_str(), PrivateRole::Value);
             }
             if let Disclosure::Known(apply) = row.apply {
-                output.push_str("\n  apply: ");
-                output.push_str(apply_label(apply));
+                push_row_field_label(&mut output, "apply:");
+                output.push_role(apply_label(apply), PrivateRole::Value);
             }
             if let Disclosure::Known(pending) = row.pending {
-                output.push_str("\n  pending: ");
-                output.push_str(if pending { "yes" } else { "no" });
+                push_row_field_label(&mut output, "pending:");
+                output.push_role(if pending { "yes" } else { "no" }, PrivateRole::Value);
             }
             if let Disclosure::Known(source) = row.source {
-                output.push_str("\n  source: ");
-                append_source_flags(&mut output, source);
+                push_row_field_label(&mut output, "source:");
+                output.push_with_role(PrivateRole::Value, |text| append_source_flags(text, source));
             }
         }
     }
@@ -306,19 +409,36 @@ fn append_unicode_escape(output: &mut String, character: char) {
     }
 }
 
-fn render_status(status: &EditorStatus) -> String {
-    format!(
-        "Configuration status:\nEffective version: {}\nPending restart paths: {}\nOverride hint: {}\nUnsaved entries: {}\nSaved-but-masked entries: {}",
-        status.effective_version,
+fn render_status(status: &EditorStatus) -> PrivateOutput {
+    let mut output = PrivateOutput::default();
+    output.push_role("Configuration status:", PrivateRole::Heading);
+    push_status_field(&mut output, "Effective version:", status.effective_version);
+    push_status_field(
+        &mut output,
+        "Pending restart paths:",
         status.pending_paths.len(),
+    );
+    push_status_field(
+        &mut output,
+        "Override hint:",
         override_hint_label(status.override_hint),
+    );
+    push_status_field(
+        &mut output,
+        "Unsaved entries:",
         status.save.unsaved_entries,
+    );
+    push_status_field(
+        &mut output,
+        "Saved-but-masked entries:",
         status.save.saved_but_masked_entries,
-    )
+    );
+    output
 }
 
-fn render_save_confirmation(warnings: &[SaveWarning]) -> String {
-    let mut output = String::from("Save confirmation required:");
+fn render_save_confirmation(warnings: &[SaveWarning]) -> PrivateOutput {
+    let mut output = PrivateOutput::default();
+    output.push_role("Save confirmation required:", PrivateRole::Heading);
     for warning in warnings {
         let message = match warning {
             SaveWarning::PlaintextCredential => "Credentials will be saved as plaintext.",
@@ -330,10 +450,17 @@ fn render_save_confirmation(warnings: &[SaveWarning]) -> String {
                 "Replacing values may lose existing formatting."
             }
         };
-        output.push_str("\n- ");
-        output.push_str(message);
+        output.push_str("\n");
+        output.push_with_role(PrivateRole::Warning, |text| {
+            text.push_str("- ");
+            text.push_str(message);
+        });
     }
-    output.push_str("\nRun /config save confirm to continue.");
+    output.push_str("\n");
+    output.push_role(
+        "Run /config save confirm to continue.",
+        PrivateRole::Notice,
+    );
     output
 }
 
@@ -464,23 +591,43 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "tui")]
+    fn assert_role(output: &PrivateOutput, role: PrivateRole, expected: &str) {
+        assert!(output.styles.iter().any(|(range, actual)| {
+            *actual == role && &output.text[range.clone()] == expected
+        }));
+    }
+
+    #[cfg(feature = "tui")]
+    fn assert_valid_role_ranges(output: &PrivateOutput) {
+        let mut previous_end = 0;
+        for (range, _) in &output.styles {
+            assert!(range.start < range.end);
+            assert!(range.start >= previous_end);
+            assert!(output.text.is_char_boundary(range.start));
+            assert!(output.text.is_char_boundary(range.end));
+            assert!(!output.text[range.clone()].contains('\n'));
+            previous_end = range.end;
+        }
+    }
+
     #[test]
     fn renders_owner_projected_rows_from_safe_cqc_disclosures() {
+        let rendered = render_rows(&[projected_row()], true, false);
         assert_eq!(
-            render_rows(&[projected_row()], true, false),
+            rendered.text,
             "Safe configuration settings:\nfrontend.cli.prompt\n  default: default prompt\n  effective: effective prompt\n  apply: immediate\n  pending: no\n  source: built-in default"
         );
     }
 
     #[test]
     fn absent_loader_rendering_uses_only_the_attested_default_disclosure() {
-        let row = projected_row();
-        let rendered = render_rows(&[row], false, false);
+        let rendered = render_rows(&[projected_row()], false, false);
         assert_eq!(
-            rendered,
+            rendered.text,
             "Safe configuration settings:\nfrontend.cli.prompt\n  default: default prompt"
         );
-        assert!(!rendered.contains("effective prompt"));
+        assert!(!rendered.text.contains("effective prompt"));
     }
 
     #[test]
@@ -496,11 +643,18 @@ mod tests {
         };
         let rendered = render_status(&status);
         assert_eq!(
-            rendered,
+            rendered.text,
             "Configuration status:\nEffective version: 7\nPending restart paths: 1\nOverride hint: present\nUnsaved entries: 2\nSaved-but-masked entries: 1"
         );
-        assert!(!rendered.contains("private"));
-        assert!(!rendered.contains("setting"));
+        assert!(!rendered.text.contains("private"));
+        assert!(!rendered.text.contains("setting"));
+        #[cfg(feature = "tui")]
+        {
+            assert_role(&rendered, PrivateRole::Heading, "Configuration status:");
+            assert_role(&rendered, PrivateRole::Label, "Effective version:");
+            assert_role(&rendered, PrivateRole::Value, "7");
+            assert_valid_role_ranges(&rendered);
+        }
     }
 
     #[test]
@@ -510,22 +664,78 @@ mod tests {
             SaveWarning::MaskedEntry,
         ]);
         assert_eq!(
-            rendered,
+            rendered.text,
             "Save confirmation required:\n- Sensitive values will be saved as plaintext.\n- Some settings are masked by higher-priority sources.\nRun /config save confirm to continue."
         );
-        assert!(!rendered.contains("path"));
-        assert!(!rendered.contains("value ="));
+        assert!(!rendered.text.contains("path"));
+        assert!(!rendered.text.contains("value ="));
+        #[cfg(feature = "tui")]
+        {
+            assert_role(
+                &rendered,
+                PrivateRole::Heading,
+                "Save confirmation required:",
+            );
+            assert_role(
+                &rendered,
+                PrivateRole::Warning,
+                "- Sensitive values will be saved as plaintext.",
+            );
+            assert_role(
+                &rendered,
+                PrivateRole::Notice,
+                "Run /config save confirm to continue.",
+            );
+            assert_valid_role_ranges(&rendered);
+        }
     }
 
     #[test]
     fn editor_errors_hide_terminal_observer_diagnostics() {
-        let rendered = editor_error_message(&EditorError::TerminalObserverPanic {
+        let rendered = editor_error_output(&EditorError::TerminalObserverPanic {
             observer_id: "private-observer",
             effective_version: 99,
         });
-        assert_eq!(rendered, "Configuration operation failed.");
-        assert!(!rendered.contains("private-observer"));
-        assert!(!rendered.contains("99"));
+        assert_eq!(rendered.text, "Configuration operation failed.");
+        assert!(!rendered.text.contains("private-observer"));
+        assert!(!rendered.text.contains("99"));
+        #[cfg(feature = "tui")]
+        assert_role(&rendered, PrivateRole::Error, "Configuration operation failed.");
+    }
+
+    #[cfg(feature = "tui")]
+    #[test]
+    fn styles_typed_fields_without_interpreting_value_markup() {
+        const PATH: FieldPath = FieldPath::new(&["frontend", "cli", "theme.{red}"]);
+        let mut row = projected_row();
+        row.key = PresentationKey::new("test.theme", PATH);
+        row.default = Disclosure::Known(Some(SafeDisplayValue::from_owner_projection(
+            "{red} **literal**\u{001b}é",
+        )));
+        let rendered = render_rows(&[row], false, false);
+
+        assert_eq!(
+            rendered.text,
+            "Safe configuration settings:\nfrontend.cli.\"theme.{red}\"\n  default: {red} **literal**\\u001Bé"
+        );
+        assert_eq!(rendered.styles.len(), 4);
+        assert_role(
+            &rendered,
+            PrivateRole::Heading,
+            "Safe configuration settings:",
+        );
+        assert_role(
+            &rendered,
+            PrivateRole::Path,
+            "frontend.cli.\"theme.{red}\"",
+        );
+        assert_role(&rendered, PrivateRole::Label, "default:");
+        assert_role(
+            &rendered,
+            PrivateRole::Value,
+            "{red} **literal**\\u001Bé",
+        );
+        assert_valid_role_ranges(&rendered);
     }
 
     #[test]
@@ -546,9 +756,9 @@ mod tests {
                 ..SourceFlags::default()
             }),
         };
-
+        let rendered = render_rows(&[row], true, false);
         assert_eq!(
-            render_rows(&[row], true, false),
+            rendered.text,
             r#"Safe configuration settings:
 frontend.cli."line\n\u001B[2J"
   default: first\u000Asecond\u001B[2J\u009B3m\u2028last
@@ -557,6 +767,8 @@ frontend.cli."line\n\u001B[2J"
   pending: no
   source: built-in default"#
         );
+        #[cfg(feature = "tui")]
+        assert_valid_role_ranges(&rendered);
     }
 
     #[test]

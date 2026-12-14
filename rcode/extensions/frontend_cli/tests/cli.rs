@@ -4435,15 +4435,16 @@ async fn startup_unreadable_history_is_not_retried_automatically_and_reload_reco
 
     let (io, mut terminal) = TerminalHarness::new();
     let (extension, handle) = start(&scope, io).await;
-    terminal.wait_for("could not be loaded").await;
-    assert_eq!(terminal.occurrences("could not be loaded"), 1);
+    let history_notice = "history file could not be loaded; history persistence disabled";
+    terminal.wait_for(history_notice).await;
+    assert_eq!(terminal.occurrences(history_notice), 1);
+    assert!(terminal.output.contains(history_notice));
     let path_text = path.display().to_string();
-    assert!(terminal.output.contains(path_text.as_str()));
 
     freeze_reload(&scope);
     terminal.send_line("/help").await;
     terminal.wait_for("commands:").await;
-    assert_eq!(terminal.occurrences("could not be loaded"), 1);
+    assert_eq!(terminal.occurrences(history_notice), 1);
 
     let mut unrelated = config.clone();
     unrelated.prompt = "next> ".to_string();
@@ -4456,19 +4457,21 @@ async fn startup_unreadable_history_is_not_retried_automatically_and_reload_reco
     .await;
     terminal.wait_for("next> ").await;
     terminal.drain_available();
-    assert_eq!(terminal.occurrences("could not be loaded"), 1);
+    assert_eq!(terminal.occurrences(history_notice), 1);
 
     terminal.send_line("/reload").await;
     terminal.wait_for("config reloaded: Partial (version 2)").await;
-    terminal.wait_for("server.port").await;
-    terminal.wait_for_occurrences("could not be loaded", 2).await;
-    assert!(!terminal.output.contains("config reload failed:"));
-    assert!(terminal.output.contains("history persistence disabled"));
+    terminal.wait_for_occurrences(history_notice, 2).await;
+    assert_eq!(terminal.occurrences(history_notice), 2);
+    assert!(!terminal.output.contains("config reload failed"));
+    assert!(terminal.output.contains(history_notice));
 
     std::fs::remove_dir(&path).expect("unreadable fixture is removable");
     write_history(&path, "alpha\n");
     terminal.send_line("/reload").await;
     terminal.wait_for("config reloaded: Unchanged (version 2)").await;
+    assert_eq!(terminal.occurrences(history_notice), 2);
+    assert!(!terminal.output.contains(path_text.as_str()));
     terminal.send_line("/exit").await;
 
     finish_run(handle).await;
@@ -4491,12 +4494,17 @@ async fn failed_explicit_reload_still_retries_history_once() {
     let (io, mut terminal) = TerminalHarness::new();
     let (extension, handle) = start(&scope, io).await;
     terminal.wait_for("could not be loaded").await;
+    assert!(terminal
+        .output
+        .contains("history file could not be loaded; history persistence disabled"));
+    let path_text = path.display().to_string();
     std::fs::remove_dir(&path).expect("unreadable fixture is removable");
     write_history(&path, "beta\n");
 
     terminal.send_line("/reload").await;
-    terminal.wait_for("config reload failed:").await;
-    terminal.wait_for("simulated reload failure").await;
+    terminal.wait_for("config reload failed").await;
+    assert!(!terminal.output.contains("simulated reload failure"));
+    assert!(!terminal.output.contains(path_text.as_str()));
     terminal.send_line("/exit").await;
 
     finish_run(handle).await;

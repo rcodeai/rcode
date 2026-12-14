@@ -15,7 +15,7 @@ Shared TUI status-bar and turn-footer templates are configured in `[frontend]`; 
 | `enable_syntax_highlighting` | Boolean; `true` | Enables fenced-code syntax highlighting in the TUI. It is relevant to builds compiled with `--features tui`; it has no visible effect in the plain line-oriented CLI. |
 | `show_subagent_tree` | Boolean; `true` | Shows subagent spawn and completion notices for the focused session. |
 | `show_tool_output` | Boolean; `true` | Shows tool start/completion notices and raw tool output chunks. Set it to `false` to reduce terminal noise. |
-| `enable_mouse_scroll` | Boolean; `false` | Enables mouse-wheel transcript scrolling in the TUI when true. Hot-reloadable. |
+| `enable_mouse_scroll` | Boolean; `false` | Enables mouse-wheel scrolling in the TUI when true: the wheel targets an open result overlay, or the transcript when no result is open. Hot-reloadable. |
 | `show_thinking` | Boolean; `false` | TUI-only display preference. When true, expands provider-supplied thinking text in the live and replayed transcript instead of one `thinking` hint per turn. Display-only and hot-reloadable; see [Thinking display](#thinking-display). |
 | `divider_color` | String; `"dark_gray"` | TUI divider color used for both separators: one below the top status bar and one above the bottom status bar. |
 
@@ -30,8 +30,8 @@ Shared TUI status-bar and turn-footer templates are configured in `[frontend]`; 
 | `clear_input` | `"ctrl+c"` | Clear a non-empty draft input without interrupting. |
 | `cancel_turn` | `"ctrl+c"` | Cancel the focused session's active turn. |
 | `next_session` | `"ctrl+n"` | Focus the next session. |
-| `scroll_up` | `"pageup"` | Scroll the transcript up. |
-| `scroll_down` | `"pagedown"` | Scroll the transcript down. |
+| `scroll_up` | `"pageup"` | Page the currently visible scrolling surface up. |
+| `scroll_down` | `"pagedown"` | Page the currently visible scrolling surface down. |
 | `quit` | `"ctrl+q"` | Request a graceful exit. |
 
 Write each binding as optional modifiers followed by one key name, separated by `+` (for example, `ctrl+shift+x` or `alt+left`). Modifier names are case-insensitive:
@@ -145,12 +145,16 @@ Built-in footer values, lower bounds, and unknown-placeholder behavior are docum
 
 ## TUI prompt completion and history
 
-Command recognition and completion require an unquoted, unescaped literal `/` after any leading Unicode whitespace (`PROTO-API-08`). Typing `/` opens floating command completions and usage hints above the prompt; a prefix such as `/switch ` shows matching completions. Press `Tab` to insert a completion into the input, including known session IDs for `/switch` and the explicit-target form of `/close`. `/close ` also offers `confirm` for the focused-session form, and after a target ID completion can offer the required `confirm` literal. While the popup is open, `Up` and `Down` select candidates; `Esc` dismisses it. Use the `newline` binding to enter multi-line input (`Shift+Enter` by default, or `Enter` if `submit` is set to something other than `enter` or `return`). With the popup closed, `Up` and `Down` move between input lines before navigating input history; moving past the newest entry restores the unsent draft.
+Command recognition and completion require an unquoted, unescaped literal `/` after any leading Unicode whitespace (`PROTO-API-08`). Typing `/` opens floating command completions and usage hints above the prompt; a prefix such as `/switch ` shows matching completions. Press `Tab` to insert a completion into the input, including known session IDs for `/switch` and the explicit-target form of `/close`. `/close ` also offers `confirm` for the focused-session form, and after a target ID completion can offer the required `confirm` literal. While the completion popup is open, `Up` and `Down` select candidates; `Esc` dismisses it. Use the `newline` binding to enter multi-line input (`Shift+Enter` by default, or `Enter` if `submit` is set to something other than `enter` or `return`). With the completion popup closed and no result overlay visible, `Up` and `Down` move between input lines before navigating input history; moving past the newest entry restores the unsent draft. While a result overlay is visible, its navigation keys do not navigate input history or move the transcript.
 Quoting does not change decoded argument values: `/close "confirm"` remains the focused-session form; `/close "confirm" confirm` explicitly targets a session whose ID is `confirm` (`AGT-API-09`).
 
 On TUI startup, `rcode` enables Kitty keyboard disambiguation (`DISAMBIGUATE_ESCAPE_CODES`), so terminals supporting the Kitty keyboard protocol—such as Kitty, Ghostty, WezTerm, Alacritty, iTerm2 with CSI-u, and Windows Terminal—can distinguish `Shift+Enter` from `Enter`. If your terminal or multiplexer does not forward modified `Enter` chords (for example, macOS Terminal.app or `tmux` without `extended-keys`), rebind `submit` (for example, `submit = "ctrl+s"`), which automatically defaults `newline` to `"enter"`, or set an explicit chord for `newline`.
 
-Transcript scrolling uses `PageUp` and `PageDown` by default. To scroll with the mouse wheel, set `enable_mouse_scroll = true` under `[frontend.cli]`; it is disabled by default and hot-reloadable.
+Transcript scrolling uses `PageUp` and `PageDown` by default. When a result overlay is open, and no configured action takes precedence, unmodified `Up` and `Down` scroll it by one visual row, `PageUp` and `PageDown` page it, and `Home` and `End` jump to its first and last viewport. Repeated arrow-key events from a held key each scroll one row. Configured `scroll_up` and `scroll_down` bindings page the currently visible surface with one row of overlap; while an overlay is open, they scroll only that result and leave the transcript position unchanged. Mouse-wheel capture is disabled by default; set `enable_mouse_scroll = true` to enable it, and wheel events then scroll the open result or, if none is open, the transcript by one row. If your terminal sends arrow-key events rather than mouse-wheel events, use `Up` and `Down` to inspect an open result without enabling mouse capture.
+
+At the bottom, the transcript follows new output. Scrolling up switches the focused session to manual reading: its position stays anchored through streamed output, turn completion, footer updates, session switches, and reflow when possible. Scroll back to the bottom or submit a new prompt to resume following.
+
+For a private `/config` result, the first non-navigation key press, bracketed paste, or captured mouse-button press dismisses the result and continues through normal input handling exactly once. A paste remains one draft edit and never submits automatically. The `/config` dismissal behavior is selected internally by its caller; there is no public setting for dismissal modes. Private results are not added to the transcript or input history. The viewer styles headings, paths, labels, values, warnings, and errors by role; displayed text remains literal and is never interpreted as markup.
 
 ### Terminal-native mouse selection
 

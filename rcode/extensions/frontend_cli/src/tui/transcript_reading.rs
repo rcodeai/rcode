@@ -1,0 +1,279 @@
+use super::*;
+
+const TRANSCRIPT_CACHE_MARGIN: usize = 1_024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct TranscriptAnchor {
+    pub(super) block: u64,
+    pub(super) source_line: usize,
+    pub(super) visual_row: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TranscriptReading {
+    FollowTail,
+    Manual(TranscriptAnchor),
+}
+
+impl Default for TranscriptReading {
+    fn default() -> Self {
+        Self::FollowTail
+    }
+}
+
+struct CachedVisualRow {
+    index: usize,
+    anchor: Option<TranscriptAnchor>,
+    line: Line<'static>,
+}
+
+#[derive(Default)]
+pub(super) struct TranscriptProjection {
+    valid: bool,
+    width: usize,
+    capacity: usize,
+    highlight: bool,
+    show_thinking: bool,
+    total: usize,
+    start: usize,
+    rows: Vec<CachedVisualRow>,
+}
+
+impl TranscriptProjection {
+    pub(super) fn invalidate(&mut self) {
+        self.valid = false;
+    }
+
+    fn matches(&self, model: &TuiModel, width: usize, height: usize) -> bool {
+        self.valid
+            && self.width == width
+            && self.capacity >= height
+            && self.highlight == model.highlight
+            && self.show_thinking == model.show_thinking
+    }
+
+    fn install(
+        &mut self,
+        width: usize,
+        capacity: usize,
+        highlight: bool,
+        show_thinking: bool,
+        total: usize,
+        rows: Vec<ProjectedVisualRow>,
+    ) {
+        self.width = width;
+        self.capacity = capacity;
+        self.highlight = highlight;
+        self.show_thinking = show_thinking;
+        self.total = total;
+        self.start = rows.first().map_or(total, |row| row.index);
+        self.rows.clear();
+        self.rows.extend(rows.into_iter().map(|row| CachedVisualRow {
+            index: row.index,
+            anchor: row.anchor,
+            line: row.line,
+        }));
+        self.valid = true;
+    }
+
+    fn row_index(&self, anchor: TranscriptAnchor) -> Option<usize> {
+        self.rows
+            .iter()
+            .find(|row| row.anchor == Some(anchor))
+            .map(|row| row.index)
+    }
+
+    fn row_anchor(&self, index: usize) -> Option<TranscriptAnchor> {
+        self.rows
+            .iter()
+            .find(|row| row.index == index)
+            .and_then(|row| row.anchor)
+    }
+}
+
+impl TuiModel {
+    fn projection_capacity(height: usize) -> usize {
+        height.saturating_add(TRANSCRIPT_CACHE_MARGIN.saturating_mul(2)).max(1)
+    }
+
+    fn build_transcript_projection(
+        &mut self,
+        width: usize,
+        height: usize,
+        anchor: Option<TranscriptAnchor>,
+        window_start: Option<usize>,
+    ) -> Option<usize> {
+        let capacity = Self::projection_capacity(height);
+        let (total, start, rows, matched_anchor, fallback_anchor) =
+            self.transcript_visual_projection(width, Some(capacity), anchor, window_start);
+
+        if anchor.is_some() && matched_anchor.is_none() {
+            if let Some(fallback_index) = fallback_anchor {
+                let start = fallback_index.saturating_sub(capacity / 2);
+                drop(rows);
+                let (total, _, rows, _, _) =
+                    self.transcript_visual_projection(width, Some(capacity), None, Some(start));
+                let anchor = rows
+                    .iter()
+                    .find(|row| row.index == fallback_index)
+                    .and_then(|row| row.anchor);
+                self.projection.install(
+                    width,
+                    capacity,
+                    self.highlight,
+                    self.show_thinking,
+                    total,
+                    rows,
+                );
+                if let Some(anchor) = anchor {
+                    self.reading = TranscriptReading::Manual(anchor);
+                    return Some(fallback_index);
+                }
+                self.reading = TranscriptReading::FollowTail;
+                return None;
+            }
+            self.reading = TranscriptReading::FollowTail;
+        }
+
+        let reading_index = matched_anchor.or_else(|| {
+            anchor.and_then(|anchor| {
+                rows.iter()
+                    .find(|row| row.anchor == Some(anchor))
+                    .map(|row| row.index)
+            })
+        });
+        self.projection.install(
+            width,
+            capacity,
+            self.highlight,
+            self.show_thinking,
+            total,
+            rows,
+        );
+        if let Some(index) = reading_index {
+            Some(index)
+        } else if matches!(self.reading, TranscriptReading::FollowTail) {
+            Some(visual_scroll_max(total, height))
+        } else {
+            let _ = start;
+            None
+        }
+    }
+
+    fn ensure_transcript_projection(&mut self, width: usize, height: usize) -> usize {
+        if !self.projection.matches(self, width, height) {
+            let anchor = match self.reading {
+                TranscriptReading::FollowTail => None,
+                TranscriptReading::Manual(anchor) => Some(anchor),
+            };
+            return self
+                .build_transcript_projection(width, height, anchor, None)
+                .unwrap_or_else(|| visual_scroll_max(self.projection.total, height));
+        }
+        match self.reading {
+            TranscriptReading::FollowTail => visual_scroll_max(self.projection.total, height),
+            TranscriptReading::Manual(anchor) => self
+                .projection
+                .row_index(anchor)
+                .unwrap_or_else(|| visual_scroll_max(self.projection.total, height)),
+        }
+    }
+
+    fn refill_transcript_window(&mut self, width: usize, height: usize, start: usize) {
+        let capacity = Self::projection_capacity(height);
+        let window_start = start.saturating_sub(TRANSCRIPT_CACHE_MARGIN);
+        let (total, _, rows, _, _) = self.transcript_visual_projection(
+            width,
+            Some(capacity),
+            None,
+            Some(window_start),
+        );
+        self.projection.install(
+            width,
+            capacity,
+            self.highlight,
+            self.show_thinking,
+            total,
+            rows,
+        );
+    }
+
+    pub(super) fn scroll_transcript(&mut self, motion: ScrollMotion) -> bool {
+        if self.viewport_width == 0 || self.viewport_height == 0 {
+            return false;
+        }
+        let width = self.viewport_width.max(1);
+        let height = self.viewport_height;
+        let start = self.ensure_transcript_projection(width, height);
+        let total = self.projection.total;
+        let max_start = visual_scroll_max(total, height);
+        let start = clamp_visual_scroll(start, total, height);
+        let target = clamp_visual_scroll(motion.apply(start, total, height), total, height);
+        let returns_to_tail = matches!(motion, ScrollMotion::Last)
+            || (matches!(motion, ScrollMotion::LineDown | ScrollMotion::PageDown)
+                && target == max_start);
+        if target == start && !(returns_to_tail && self.reading != TranscriptReading::FollowTail) {
+            return false;
+        }
+        if returns_to_tail {
+            self.reading = TranscriptReading::FollowTail;
+            return true;
+        }
+
+        let anchor = self
+            .projection
+            .row_anchor(target)
+            .or_else(|| {
+                self.refill_transcript_window(width, height, target);
+                self.projection.row_anchor(target)
+            });
+        if let Some(anchor) = anchor {
+            self.reading = TranscriptReading::Manual(anchor);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn render_transcript(&mut self, frame: &mut Frame, area: ratatui::layout::Rect) {
+        self.viewport_height = usize::from(area.height);
+        self.viewport_width = usize::from(area.width);
+        if area.width == 0 || area.height == 0 {
+            return;
+        }
+
+        let width = usize::from(area.width);
+        let height = usize::from(area.height);
+        let start = self.ensure_transcript_projection(width, height);
+        let start = clamp_visual_scroll(start, self.projection.total, height);
+        let cached_end = self.projection.start.saturating_add(self.projection.rows.len());
+        if start < self.projection.start || start.saturating_add(height) > cached_end {
+            self.refill_transcript_window(width, height, start);
+        }
+        if let TranscriptReading::Manual(anchor) = self.reading {
+            if self.projection.row_index(anchor) != Some(start) {
+                if let Some(anchor) = self.projection.row_anchor(start) {
+                    self.reading = TranscriptReading::Manual(anchor);
+                } else {
+                    self.refill_transcript_window(width, height, start);
+                    if let Some(anchor) = self.projection.row_anchor(start) {
+                        self.reading = TranscriptReading::Manual(anchor);
+                    } else {
+                        self.reading = TranscriptReading::FollowTail;
+                    }
+                }
+            }
+        }
+
+        let end = start.saturating_add(height).min(self.projection.total);
+        let local_start = start.saturating_sub(self.projection.start);
+        let local_end = end
+            .saturating_sub(self.projection.start)
+            .min(self.projection.rows.len());
+        let visible = self.projection.rows[local_start..local_end]
+            .iter()
+            .map(|row| row.line.clone())
+            .collect::<Vec<_>>();
+        frame.render_widget(Paragraph::new(visible), area);
+    }
+}

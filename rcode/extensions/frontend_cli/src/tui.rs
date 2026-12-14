@@ -24,7 +24,7 @@ use ratatui::backend::{Backend, CrosstermBackend};
 use ratatui::layout::{Constraint, Layout};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use ratatui::{Frame, Terminal};
 use rcode_core::{CoreError, CoreResult, ScopeId};
 use rcode_protocol::{
@@ -39,14 +39,15 @@ use std::io::IsTerminal;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::path::PathBuf;
+use std::ops::Range;
 use std::time::Duration;
 use tokio::sync::mpsc;
 
 mod markdown;
+mod transcript_reading;
 
 const MAX_TRANSCRIPT_LINES: usize = 2_000;
 const TRIM_BATCH_LINES: usize = 512;
-const SCROLL_STEP: u16 = 3;
 const MAX_INPUT_LINES: usize = 6;
 
 static NEXT_TRANSCRIPT_GENERATION: AtomicU64 = AtomicU64::new(1);
@@ -310,10 +311,11 @@ fn reproject_turn_footers(streams: &mut TranscriptStreams, templates: &[String])
     }
 }
 
-fn append_turn_footer<'a>(
-    visual_lines: &mut VisualBuffer<'a>,
-    streams: &'a TranscriptStreams,
+fn append_turn_footer(
+    visual_lines: &mut VisualBuffer,
+    streams: &TranscriptStreams,
     block: u64,
+    source_line: usize,
     width: usize,
     last_is_layout: &mut bool,
 ) {
@@ -330,7 +332,7 @@ fn append_turn_footer<'a>(
     }
     visual_lines.emit_layout_blank(last_is_layout);
     for text in wrapped {
-        visual_lines.push(|| styled_text_line(footer, text));
+        visual_lines.push_source(block, source_line, || styled_text_line(footer, text));
         *last_is_layout = false;
     }
     visual_lines.emit_layout_blank(last_is_layout);
@@ -688,6 +690,7 @@ struct TuiLine {
     prompt: Option<Arc<StyledText>>,
     turn: Option<Arc<TurnId>>,
     block: Option<u64>,
+    source_line: usize,
     // Paired thinking and answer blocks share a key only in the display projection.
     display_order: (u64, u8),
     prefix_len: usize,
@@ -703,6 +706,7 @@ impl TuiLine {
         kind: LineKind,
         turn: Option<Arc<TurnId>>,
         block: u64,
+        source_line: usize,
         display_order: (u64, u8),
         answer: bool,
     ) -> Self {
@@ -712,6 +716,7 @@ impl TuiLine {
             prompt: None,
             turn,
             block: Some(block),
+            source_line,
             display_order,
             prefix_len: 0,
             answer,
@@ -728,6 +733,7 @@ impl TuiLine {
             prompt: None,
             turn: None,
             block: None,
+            source_line: 0,
             display_order: (after_block, 2),
             prefix_len: 0,
             answer: false,
@@ -791,46 +797,580 @@ fn styled_text_line<'a>(styled: &'a StyledText, text: &'a str) -> Line<'a> {
     Line::from(spans)
 }
 
-struct VisualBuffer<'a> {
-    lines: VecDeque<Line<'a>>,
-    limit: Option<usize>,
-    total: usize,
+fn own_visual_line(line: Line<'_>) -> Line<'static> {
+    let Line {
+        spans,
+        style,
+        alignment,
+    } = line;
+    Line {
+        spans: spans
+            .into_iter()
+            .map(|span| Span::styled(span.content.into_owned(), span.style))
+            .collect(),
+        style,
+        alignment,
+    }
 }
 
-impl<'a> VisualBuffer<'a> {
-    fn new(limit: Option<usize>) -> Self {
+struct ProjectedVisualRow {
+    index: usize,
+    anchor: Option<transcript_reading::TranscriptAnchor>,
+    line: Line<'static>,
+}
+
+struct VisualBuffer {
+    rows: VecDeque<ProjectedVisualRow>,
+    limit: Option<usize>,
+    total: usize,
+    target: Option<transcript_reading::TranscriptAnchor>,
+    window_start: Option<usize>,
+    matched_anchor: Option<usize>,
+    same_source_fallback: Option<(usize, usize)>,
+    successor_fallback: Option<usize>,
+    predecessor_fallback: Option<usize>,
+    last_anchor: Option<transcript_reading::TranscriptAnchor>,
+}
+
+impl VisualBuffer {
+    fn for_projection(
+        limit: Option<usize>,
+        target: Option<transcript_reading::TranscriptAnchor>,
+        window_start: Option<usize>,
+    ) -> Self {
         Self {
-            lines: VecDeque::new(),
+            rows: VecDeque::new(),
             limit,
             total: 0,
+            target,
+            window_start,
+            matched_anchor: None,
+            same_source_fallback: None,
+            successor_fallback: None,
+            predecessor_fallback: None,
+            last_anchor: None,
         }
     }
 
-    fn push(&mut self, build: impl FnOnce() -> Line<'a>) {
-        self.total += 1;
-        match self.limit {
-            None => self.lines.push_back(build()),
-            Some(0) => {}
-            Some(limit) => {
-                if self.lines.len() == limit {
-                    self.lines.pop_front();
+    fn push<'a>(
+        &mut self,
+        anchor: Option<transcript_reading::TranscriptAnchor>,
+        build: impl FnOnce() -> Line<'a>,
+    ) {
+        let index = self.total;
+        self.total = self.total.saturating_add(1);
+        if let Some(anchor) = anchor {
+            self.last_anchor = Some(anchor);
+            if let Some(target) = self.target {
+                if anchor == target {
+                    self.matched_anchor.get_or_insert(index);
                 }
-                self.lines.push_back(build());
+                if anchor.block == target.block && anchor.source_line == target.source_line {
+                    let distance = anchor.visual_row.abs_diff(target.visual_row);
+                    if self.same_source_fallback.is_none_or(|(_, best)| distance < best) {
+                        self.same_source_fallback = Some((index, distance));
+                    }
+                } else if (anchor.block, anchor.source_line) > (target.block, target.source_line) {
+                    self.successor_fallback.get_or_insert(index);
+                } else if (anchor.block, anchor.source_line) < (target.block, target.source_line) {
+                    self.predecessor_fallback = Some(index);
+                }
             }
         }
+
+        let Some(limit) = self.limit else {
+            self.rows.push_back(ProjectedVisualRow {
+                index,
+                anchor,
+                line: own_visual_line(build()),
+            });
+            return;
+        };
+        if limit == 0 {
+            return;
+        }
+        let keep = if let Some(window_start) = self.window_start {
+            index >= window_start && index < window_start.saturating_add(limit)
+        } else if let Some(target_index) = self.matched_anchor {
+            let start = target_index.saturating_sub(limit / 2);
+            while self.rows.front().is_some_and(|row| row.index < start) {
+                self.rows.pop_front();
+            }
+            index >= start && index < start.saturating_add(limit)
+        } else {
+            true
+        };
+        if keep {
+            if self.window_start.is_none()
+                && self.matched_anchor.is_none()
+                && self.rows.len() == limit
+            {
+                self.rows.pop_front();
+            }
+            self.rows.push_back(ProjectedVisualRow {
+                index,
+                anchor,
+                line: own_visual_line(build()),
+            });
+        }
+    }
+
+    fn push_source<'a>(
+        &mut self,
+        block: u64,
+        source_line: usize,
+        build: impl FnOnce() -> Line<'a>,
+    ) {
+        let visual_row = self
+            .last_anchor
+            .filter(|anchor| anchor.block == block && anchor.source_line == source_line)
+            .map_or(0, |anchor| anchor.visual_row.saturating_add(1));
+        self.push(
+            Some(transcript_reading::TranscriptAnchor {
+                block,
+                source_line,
+                visual_row,
+            }),
+            build,
+        );
     }
 
     fn emit_layout_blank(&mut self, last_is_layout: &mut bool) {
         if !*last_is_layout {
-            self.push(|| Line::raw(""));
+            let anchor = self.last_anchor.map(|mut anchor| {
+                anchor.visual_row = anchor.visual_row.saturating_add(1);
+                anchor
+            });
+            self.push(anchor, || Line::raw(""));
             *last_is_layout = true;
         }
     }
 
-    fn into_parts(self) -> (usize, Vec<Line<'a>>) {
-        (self.total, self.lines.into_iter().collect())
+    fn into_projected_parts(
+        self,
+    ) -> (
+        usize,
+        usize,
+        Vec<ProjectedVisualRow>,
+        Option<usize>,
+        Option<usize>,
+    ) {
+        let start = self.rows.front().map_or(self.total, |row| row.index);
+        let fallback = self
+            .same_source_fallback
+            .map(|(index, _)| index)
+            .or(self.successor_fallback)
+            .or(self.predecessor_fallback)
+            .or_else(|| (self.total > 0).then(|| self.total - 1));
+        (
+            self.total,
+            start,
+            self.rows.into_iter().collect(),
+            self.matched_anchor,
+            fallback,
+        )
     }
 }
+fn visual_scroll_max(total: usize, height: usize) -> usize {
+    total.saturating_sub(height)
+}
+
+fn clamp_visual_scroll(offset: usize, total: usize, height: usize) -> usize {
+    offset.min(visual_scroll_max(total, height))
+}
+
+fn visual_row_range(total: usize, height: usize, start: usize) -> Range<usize> {
+    let start = clamp_visual_scroll(start, total, height);
+    start..start.saturating_add(height).min(total)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScrollMotion {
+    LineUp,
+    LineDown,
+    PageUp,
+    PageDown,
+    First,
+    Last,
+}
+
+impl ScrollMotion {
+    fn apply(self, start: usize, total: usize, height: usize) -> usize {
+        let start = clamp_visual_scroll(start, total, height);
+        let max = visual_scroll_max(total, height);
+        let page = height.saturating_sub(1).max(1);
+        match self {
+            Self::LineUp => start.saturating_sub(1),
+            Self::LineDown => start.saturating_add(1).min(max),
+            Self::PageUp => start.saturating_sub(page),
+            Self::PageDown => start.saturating_add(page).min(max),
+            Self::First => 0,
+            Self::Last => max,
+        }
+        .min(max)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PrivateFeedbackSource {
+    Result,
+    Notice(usize),
+}
+
+struct PrivateFeedbackRow {
+    source: PrivateFeedbackSource,
+    range: Range<usize>,
+}
+
+struct PrivateFeedbackAnchor {
+    source: PrivateFeedbackSource,
+    byte: usize,
+}
+
+struct PrivateNotice {
+    kind: crate::surface::PrivateNoticeKind,
+    output: crate::config_editor::PrivateOutput,
+    separated: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OverlayDismiss {
+    OtherInput,
+    Key(KeyCode, KeyModifiers),
+}
+impl Default for OverlayDismiss {
+    fn default() -> Self {
+        Self::Key(KeyCode::Esc, KeyModifiers::NONE)
+    }
+}
+
+
+type OverlayInputHandler = Box<dyn FnMut(Event) + Send + 'static>;
+
+struct OverlayPolicy {
+    dismiss: Option<OverlayDismiss>,
+    handler: Option<OverlayInputHandler>,
+}
+
+impl OverlayPolicy {
+    fn new(
+        dismiss: Option<OverlayDismiss>,
+        handler: Option<OverlayInputHandler>,
+    ) -> Self {
+        let handler = if matches!(dismiss, Some(OverlayDismiss::OtherInput)) {
+            assert!(
+                handler.is_none(),
+                "other-input overlays forward events through normal input handling"
+            );
+            None
+        } else {
+            Some(handler.expect("routed overlays require an input handler"))
+        };
+        Self { dismiss, handler }
+    }
+
+    fn other_input() -> Self {
+        Self::new(Some(OverlayDismiss::OtherInput), None)
+    }
+
+    fn closes_on_key(&self, key: &KeyEvent) -> bool {
+        matches!(
+            self.dismiss,
+            Some(OverlayDismiss::Key(code, modifiers))
+                if code == key.code && modifiers == key.modifiers
+        )
+    }
+
+    fn is_other_input(&self) -> bool {
+        matches!(self.dismiss, Some(OverlayDismiss::OtherInput))
+    }
+
+    fn route(&mut self, event: Event) {
+        self.handler
+            .as_mut()
+            .expect("routed overlays require an input handler")(event);
+    }
+
+    fn hint(&self) -> String {
+        match self.dismiss {
+            Some(OverlayDismiss::OtherInput) => String::from("Any other input closes"),
+            Some(OverlayDismiss::Key(code, modifiers)) => {
+                let mut chord = Vec::with_capacity(4);
+                if modifiers.contains(KeyModifiers::CONTROL) {
+                    chord.push(String::from("Ctrl"));
+                }
+                if modifiers.contains(KeyModifiers::ALT) {
+                    chord.push(String::from("Alt"));
+                }
+                if modifiers.contains(KeyModifiers::SHIFT) {
+                    chord.push(String::from("Shift"));
+                }
+                chord.push(match code {
+                    KeyCode::Char(' ') => String::from("Space"),
+                    KeyCode::Char(character) => character.to_string(),
+                    KeyCode::Esc => String::from("Esc"),
+                    other => format!("{other:?}"),
+                });
+                format!("Press {} to close", chord.join("+"))
+            }
+            None => String::from("No interactive close"),
+        }
+    }
+}
+
+fn overlay_motion_for_key(key: &KeyEvent) -> Option<ScrollMotion> {
+    if key.modifiers != KeyModifiers::NONE {
+        return None;
+    }
+    match key.code {
+        KeyCode::Up => Some(ScrollMotion::LineUp),
+        KeyCode::Down => Some(ScrollMotion::LineDown),
+        KeyCode::PageUp => Some(ScrollMotion::PageUp),
+        KeyCode::PageDown => Some(ScrollMotion::PageDown),
+        KeyCode::Home => Some(ScrollMotion::First),
+        KeyCode::End => Some(ScrollMotion::Last),
+        _ => None,
+    }
+}
+
+fn is_standalone_modifier(key: &KeyEvent) -> bool {
+    matches!(key.code, KeyCode::Modifier(_))
+}
+
+struct PrivateFeedback {
+    output: crate::config_editor::PrivateOutput,
+    notices: Vec<PrivateNotice>,
+    rows: Vec<PrivateFeedbackRow>,
+    width: usize,
+    height: usize,
+    scroll: usize,
+    policy: OverlayPolicy,
+    layout_dirty: bool,
+    pending_anchor: Option<PrivateFeedbackAnchor>,
+}
+
+impl PrivateFeedback {
+    fn new(
+        output: crate::config_editor::PrivateOutput,
+        policy: OverlayPolicy,
+    ) -> Self {
+        Self {
+            output,
+            notices: Vec::new(),
+            rows: Vec::new(),
+            width: 0,
+            height: 0,
+            scroll: 0,
+            policy,
+            layout_dirty: false,
+            pending_anchor: None,
+        }
+    }
+
+    fn push_notice(&mut self, kind: crate::surface::PrivateNoticeKind, text: &str) {
+        let existing = self.notices.iter().position(|notice| notice.kind == kind);
+        let separated = existing.map_or_else(
+            || !self.output.text.is_empty() || !self.notices.is_empty(),
+            |index| self.notices[index].separated,
+        );
+        if self.pending_anchor.is_none() {
+            self.pending_anchor = self.current_anchor();
+        }
+        let output = private_notice_output(kind, text, separated);
+        if let Some(index) = existing {
+            self.notices[index].output = output;
+        } else {
+            self.notices.push(PrivateNotice {
+                kind,
+                output,
+                separated,
+            });
+        }
+        self.layout_dirty = true;
+    }
+
+    fn current_anchor(&self) -> Option<PrivateFeedbackAnchor> {
+        self.rows.get(self.scroll).map(|row| PrivateFeedbackAnchor {
+            source: row.source,
+            byte: row.range.start,
+        })
+    }
+
+    fn anchor_row(&self, anchor: PrivateFeedbackAnchor) -> Option<usize> {
+        let mut last = None;
+        for (index, row) in self.rows.iter().enumerate() {
+            if row.source != anchor.source {
+                continue;
+            }
+            last = Some(index);
+            if row.range.contains(&anchor.byte) || row.range.start == anchor.byte {
+                return Some(index);
+            }
+        }
+        last
+    }
+
+    fn ensure_layout(&mut self, width: usize, height: usize) {
+        let width_changed = self.width != width;
+        if width_changed || self.layout_dirty {
+            let anchor = self
+                .pending_anchor
+                .take()
+                .or_else(|| self.current_anchor());
+            self.rows.clear();
+            if !self.output.text.is_empty() {
+                self.rows.extend(
+                    wrap_private_text(&self.output.text, width)
+                        .into_iter()
+                        .map(|range| PrivateFeedbackRow {
+                            source: PrivateFeedbackSource::Result,
+                            range,
+                        }),
+                );
+            }
+            for (index, notice) in self.notices.iter().enumerate() {
+                self.rows.extend(
+                    wrap_private_text(&notice.output.text, width)
+                        .into_iter()
+                        .map(|range| PrivateFeedbackRow {
+                            source: PrivateFeedbackSource::Notice(index),
+                            range,
+                        }),
+                );
+            }
+            self.width = width;
+            self.layout_dirty = false;
+            if let Some(anchor) = anchor {
+                if let Some(row) = self.anchor_row(anchor) {
+                    self.scroll = row;
+                }
+            }
+        }
+        self.height = height;
+        self.scroll = clamp_visual_scroll(self.scroll, self.rows.len(), height);
+    }
+
+    fn navigate(&mut self, motion: ScrollMotion) -> bool {
+        if self.height == 0 {
+            return false;
+        }
+        let next = motion.apply(self.scroll, self.rows.len(), self.height);
+        if next == self.scroll {
+            return false;
+        }
+        self.scroll = next;
+        true
+    }
+}
+
+fn private_notice_output(
+    kind: crate::surface::PrivateNoticeKind,
+    text: &str,
+    separated: bool,
+) -> crate::config_editor::PrivateOutput {
+    let mut output = crate::config_editor::PrivateOutput::default();
+    if separated {
+        output.text.push('\n');
+    }
+    let start = output.text.len();
+    output.text.push_str(&escape_private_block(text));
+    let role = match kind {
+        crate::surface::PrivateNoticeKind::ReloadSuccess => {
+            crate::config_editor::PrivateRole::Notice
+        }
+        crate::surface::PrivateNoticeKind::ReloadFailure
+        | crate::surface::PrivateNoticeKind::HistoryFailure => {
+            crate::config_editor::PrivateRole::Error
+        }
+    };
+    if start < output.text.len() {
+        output.styles.push((start..output.text.len(), role));
+    }
+    output
+}
+
+fn wrap_private_text(text: &str, max_width: usize) -> Vec<Range<usize>> {
+    let max_width = max_width.max(1);
+    let mut rows = Vec::new();
+    let mut line_start = 0;
+
+    for line in text.split('\n') {
+        let mut row_start = 0;
+        let mut offset = 0;
+        let mut width = 0usize;
+        for grapheme in Line::raw(line).styled_graphemes(Style::default()) {
+            let grapheme_width = str_display_width(grapheme.symbol);
+            if offset > row_start && width.saturating_add(grapheme_width) > max_width {
+                rows.push(line_start + row_start..line_start + offset);
+                row_start = offset;
+                width = 0;
+            }
+            width = width.saturating_add(grapheme_width);
+            offset += grapheme.symbol.len();
+        }
+        rows.push(line_start + row_start..line_start + line.len());
+        line_start += line.len() + 1;
+    }
+
+    rows
+}
+
+
+fn private_role_style(role: crate::config_editor::PrivateRole) -> Style {
+    match role {
+        crate::config_editor::PrivateRole::Heading => {
+            Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)
+        }
+        crate::config_editor::PrivateRole::Path => {
+            Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)
+        }
+        crate::config_editor::PrivateRole::Label => {
+            Style::default().fg(Color::Magenta).add_modifier(Modifier::BOLD)
+        }
+        crate::config_editor::PrivateRole::Value => Style::default(),
+        crate::config_editor::PrivateRole::Notice => Style::default().fg(Color::Cyan),
+        crate::config_editor::PrivateRole::Warning => {
+            Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)
+        }
+        crate::config_editor::PrivateRole::Error => {
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
+        }
+    }
+}
+
+fn private_feedback_line<'a>(
+    output: &'a crate::config_editor::PrivateOutput,
+    row: &Range<usize>,
+) -> Line<'a> {
+    let mut spans = Vec::new();
+    let mut cursor = row.start;
+    let style_start = output
+        .styles
+        .partition_point(|(range, _)| range.end <= row.start);
+    for (range, role) in &output.styles[style_start..] {
+        if range.start >= row.end {
+            break;
+        }
+        let start = range.start.max(row.start);
+        let end = range.end.min(row.end);
+        if start >= end {
+            continue;
+        }
+        if cursor < start {
+            spans.push(Span::raw(&output.text[cursor..start]));
+        }
+        spans.push(Span::styled(
+            &output.text[start..end],
+            private_role_style(*role),
+        ));
+        cursor = end;
+    }
+    if cursor < row.end {
+        spans.push(Span::raw(&output.text[cursor..row.end]));
+    }
+    Line::from(spans)
+}
+
 
 fn refresh_markdown_block(lines: &mut [TuiLine], block: u64, highlight: bool) {
     let indices = lines
@@ -1044,6 +1584,7 @@ struct StreamCursor {
     carry: markdown::Carry,
     source_complete: bool,
     source_ends_with_newline: bool,
+    next_source_line: usize,
 }
 
 #[derive(Default)]
@@ -1070,6 +1611,7 @@ impl TranscriptStreams {
             carry: markdown::Carry::default(),
             source_complete: true,
             source_ends_with_newline: false,
+            next_source_line: 0,
         }
     }
 
@@ -1145,7 +1687,7 @@ struct SessionTranscript {
     lines: Vec<TuiLine>,
     stream_open: bool,
     streams: TranscriptStreams,
-    scroll: u16,
+    reading: transcript_reading::TranscriptReading,
     history_seeded: bool,
 }
 
@@ -1156,7 +1698,7 @@ impl Default for SessionTranscript {
             lines: Vec::new(),
             stream_open: false,
             streams: TranscriptStreams::default(),
-            scroll: 0,
+            reading: transcript_reading::TranscriptReading::FollowTail,
             history_seeded: false,
         }
     }
@@ -1316,11 +1858,14 @@ fn append_stream_block(
         if first && cursor.open_line && last.is_some() {
             lines[last.expect("open line exists")].text.push_str(segment);
         } else {
+            let source_line = cursor.next_source_line;
+            cursor.next_source_line += 1;
             let mut line = TuiLine::source(
                 segment.to_string(),
                 cursor.kind,
                 cursor.turn.as_ref().map(Arc::clone),
                 block,
+                source_line,
                 cursor.display_order,
                 answer,
             );
@@ -1486,17 +2031,18 @@ fn reconcile_answer_stream_in(
     let turn = cursor.turn.clone();
     let source_ends_with_newline = content.ends_with('\n');
     let mut replacement = Vec::with_capacity(replacement_count);
-    for (segment, _) in stream_source_segments(content) {
+    for (source_line, (segment, _)) in stream_source_segments(content).enumerate() {
         replacement.push(TuiLine::source(
             segment.to_string(),
             kind,
             turn.as_ref().map(Arc::clone),
             block,
+            source_line,
             display_order,
             true,
         ));
-    }
 
+    }
     let mut final_replacement = Some(replacement.pop().expect("nonempty content has a source row"));
     let mut replacement = replacement.into_iter();
     let old_lines = std::mem::take(lines);
@@ -1526,6 +2072,7 @@ fn reconcile_answer_stream_in(
         cursor.open_line = !source_ends_with_newline;
         cursor.carry = markdown::Carry::default();
         cursor.source_ends_with_newline = source_ends_with_newline;
+        cursor.next_source_line = replacement_count;
     }
     refresh_markdown_block(lines, block, highlight);
     true
@@ -1761,14 +2308,13 @@ fn push_transcript(
     lines: &mut Vec<TuiLine>,
     stream_open: &mut bool,
     streams: &mut TranscriptStreams,
-    scroll: &mut u16,
     kind: OutputKind,
     content: &str,
     stream_chunk: bool,
     highlight: bool,
 ) {
     push_transcript_with_answer(
-        lines, stream_open, streams, scroll, kind, content, stream_chunk, highlight, false,
+        lines, stream_open, streams, kind, content, stream_chunk, highlight, false,
     );
 }
 
@@ -1776,7 +2322,6 @@ fn push_transcript_with_answer(
     lines: &mut Vec<TuiLine>,
     stream_open: &mut bool,
     streams: &mut TranscriptStreams,
-    scroll: &mut u16,
     kind: OutputKind,
     content: &str,
     stream_chunk: bool,
@@ -1807,7 +2352,6 @@ fn push_transcript_with_answer(
     if stream_chunk {
         streams.generic = Some(cursor);
     }
-    *scroll = 0;
 }
 
 fn push_user_transcript(
@@ -1827,6 +2371,7 @@ fn push_user_transcript(
             LineKind::Text,
             None,
             cursor.block,
+            index,
             cursor.display_order,
             false,
         );
@@ -2027,7 +2572,6 @@ fn seed_transcript_history(
     lines: &mut Vec<TuiLine>,
     stream_open: &mut bool,
     streams: &mut TranscriptStreams,
-    scroll: &mut u16,
     history_seeded: &mut bool,
     prompt: &Arc<StyledText>,
     session_id: &SessionId,
@@ -2130,7 +2674,6 @@ fn seed_transcript_history(
                             lines,
                             stream_open,
                             streams,
-                            scroll,
                             OutputKind::Content,
                             &message.content,
                             false,
@@ -2141,7 +2684,7 @@ fn seed_transcript_history(
                     for call in &message.tool_calls {
                         let notice = format!("[tool call] {}", call.name);
                         push_transcript(
-                            lines, stream_open, streams, scroll, OutputKind::Notice, &notice, false,
+                            lines, stream_open, streams, OutputKind::Notice, &notice, false,
                             highlight,
                         );
                         finish_transcript_block(lines, streams, highlight);
@@ -2150,16 +2693,14 @@ fn seed_transcript_history(
                 rcode_protocol::Role::Tool if !message.content.is_empty() => {
                     let notice = format!("[tool] {}", message.content);
                     push_transcript(
-                        lines, stream_open, streams, scroll, OutputKind::Notice, &notice, false,
-                        highlight,
+                        lines, stream_open, streams, OutputKind::Notice, &notice, false, highlight,
                     );
                     finish_transcript_block(lines, streams, highlight);
                 }
                 rcode_protocol::Role::System if !message.content.is_empty() => {
                     let notice = format!("[system] {}", message.content);
                     push_transcript(
-                        lines, stream_open, streams, scroll, OutputKind::Notice, &notice, false,
-                        highlight,
+                        lines, stream_open, streams, OutputKind::Notice, &notice, false, highlight,
                     );
                     finish_transcript_block(lines, streams, highlight);
                 }
@@ -2173,7 +2714,6 @@ fn seed_transcript_history(
         }
         finish_transcript_block(lines, streams, highlight);
     }
-    *scroll = 0;
     let trimmed = trim_transcript_lines(lines, streams, None);
     apply_trim(lines, streams, trimmed, highlight, None);
 }
@@ -2197,6 +2737,7 @@ struct CompletionPopup {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ModelKeyOutcome {
     Consumed,
+    NoRedraw,
     Input(InputEvent),
     Ignored,
 }
@@ -2205,6 +2746,7 @@ enum TerminalInput {
     Key(KeyEvent),
     Paste(String),
     MouseScroll(bool),
+    MouseDown(MouseEvent),
     Resize { _width: u16, _height: u16 },
 }
 
@@ -2217,7 +2759,8 @@ struct TuiModel {
     show_thinking: bool,
     input: String,
     cursor: usize,
-    scroll: u16,
+    reading: transcript_reading::TranscriptReading,
+    projection: transcript_reading::TranscriptProjection,
     current_history_seeded: bool,
     focused_session_id: Option<String>,
     global_transcript: SessionTranscript,
@@ -2247,7 +2790,7 @@ struct TuiModel {
     mouse_scroll_enabled: bool,
     selected_index: usize,
     popup_dismissed: bool,
-    private_feedback: Option<String>,
+    private_feedback: Option<PrivateFeedback>,
 }
 
 impl TuiModel {
@@ -2268,7 +2811,8 @@ impl TuiModel {
             show_thinking: config.show_thinking,
             input: String::new(),
             cursor: 0,
-            scroll: 0,
+            reading: transcript_reading::TranscriptReading::FollowTail,
+            projection: transcript_reading::TranscriptProjection::default(),
             current_history_seeded: false,
             focused_session_id: None,
             global_transcript: SessionTranscript::default(),
@@ -2346,6 +2890,7 @@ impl TuiModel {
         for transcript in self.session_transcripts.values_mut() {
             refresh_all_markdown_blocks(&mut transcript.lines, highlight);
         }
+        self.projection.invalidate();
     }
 
     fn refresh_all_turn_footers(&mut self) {
@@ -2354,6 +2899,7 @@ impl TuiModel {
         for transcript in self.session_transcripts.values_mut() {
             reproject_turn_footers(&mut transcript.streams, &self.turn_footer);
         }
+        self.projection.invalidate();
     }
 
     fn refresh_status_bars(&mut self) {
@@ -2469,7 +3015,10 @@ impl TuiModel {
         self.input_blocked = view.focused.map_or(false, |session_id| {
             view.active_turns.contains_key(session_id) || view.busy.contains(session_id)
         });
-        self.show_thinking = view.show_thinking;
+        if self.show_thinking != view.show_thinking {
+            self.show_thinking = view.show_thinking;
+            self.projection.invalidate();
+        }
         let status_bars_changed =
             self.set_config(&view.config.cli, &view.config.shared, view.prompt_explicit);
         if status_items_changed || status_bars_changed {
@@ -2519,7 +3068,7 @@ impl TuiModel {
                 None,
             );
             if !content.is_empty() {
-                self.scroll = 0;
+                self.projection.invalidate();
             }
             block.map(|block| (self.transcript_generation, block))
         } else {
@@ -2537,9 +3086,6 @@ impl TuiModel {
                 Some(answer_origin),
                 None,
             );
-            if !content.is_empty() {
-                transcript.scroll = 0;
-            }
             block.map(|block| (transcript.generation, block))
         }
     }
@@ -2556,14 +3102,18 @@ impl TuiModel {
             if self.transcript_generation != handle.transcript_id {
                 return false;
             }
-            reconcile_answer_stream_in(
+            let reconciled = reconcile_answer_stream_in(
                 &mut self.lines,
                 &mut self.streams,
                 origin,
                 handle,
                 content,
                 self.highlight,
-            )
+            );
+            if reconciled {
+                self.projection.invalidate();
+            }
+            reconciled
         } else {
             let Some(transcript) = self.session_transcripts.get_mut(&origin.session_id.0) else {
                 return false;
@@ -2587,7 +3137,6 @@ impl TuiModel {
             &mut self.lines,
             &mut self.stream_open,
             &mut self.streams,
-            &mut self.scroll,
             kind,
             content,
             stream_chunk,
@@ -2595,13 +3144,16 @@ impl TuiModel {
         );
         if kind == OutputKind::Notice && !stream_chunk && !content.is_empty() {
             finish_transcript_block(&mut self.lines, &mut self.streams, self.highlight);
-            self.scroll = 0;
+        }
+        if !content.is_empty() {
+            self.projection.invalidate();
         }
     }
 
     fn finish_stream(&mut self) {
         self.stream_open = false;
         finish_generic_transcript(&mut self.lines, &mut self.streams, self.highlight);
+        self.projection.invalidate();
     }
 
     fn push_for_session(
@@ -2621,7 +3173,6 @@ impl TuiModel {
                 &mut transcript.lines,
                 &mut transcript.stream_open,
                 &mut transcript.streams,
-                &mut transcript.scroll,
                 kind,
                 content,
                 stream_chunk,
@@ -2633,7 +3184,6 @@ impl TuiModel {
                     &mut transcript.streams,
                     self.highlight,
                 );
-                transcript.scroll = 0;
             }
         }
     }
@@ -2662,7 +3212,7 @@ impl TuiModel {
                 None,
             );
             if !content.is_empty() {
-                self.scroll = 0;
+                self.projection.invalidate();
             }
         } else if let Some(session_id) = session_id {
             let transcript = self.session_transcripts.entry(session_id.0.clone()).or_default();
@@ -2676,9 +3226,6 @@ impl TuiModel {
                 None,
                 None,
             );
-            if !content.is_empty() {
-                transcript.scroll = 0;
-            }
         }
     }
 
@@ -2704,9 +3251,7 @@ impl TuiModel {
                 stream_chunk,
                 self.highlight,
             );
-            if !content.is_empty() {
-                self.scroll = 0;
-            }
+            self.projection.invalidate();
         } else if let Some(session_id) = session_id {
             let transcript = self.session_transcripts.entry(session_id.0.clone()).or_default();
             push_tool_transcript(
@@ -2719,9 +3264,6 @@ impl TuiModel {
                 stream_chunk,
                 self.highlight,
             );
-            if !content.is_empty() {
-                transcript.scroll = 0;
-            }
         }
     }
 
@@ -2742,7 +3284,7 @@ impl TuiModel {
                 content,
                 self.highlight,
             );
-            self.scroll = 0;
+            self.projection.invalidate();
         } else {
             let transcript = self.session_transcripts.entry(session_id.0.clone()).or_default();
             push_thinking_transcript(
@@ -2752,7 +3294,6 @@ impl TuiModel {
                 content,
                 self.highlight,
             );
-            transcript.scroll = 0;
         }
     }
 
@@ -2776,6 +3317,7 @@ impl TuiModel {
         match session_id {
             Some(id) if self.focused_session_id.as_deref() == Some(id.0.as_str()) => {
                 finish_tool_transcript(&mut self.lines, &mut self.streams, turn_id, call_id, self.highlight);
+                self.projection.invalidate();
             }
             Some(id) => {
                 if let Some(transcript) = self.session_transcripts.get_mut(&id.0) {
@@ -2790,6 +3332,7 @@ impl TuiModel {
             }
             None if self.focused_session_id.is_none() => {
                 finish_tool_transcript(&mut self.lines, &mut self.streams, turn_id, call_id, self.highlight);
+                self.projection.invalidate();
             }
             None => {
                 finish_tool_transcript(
@@ -2812,6 +3355,7 @@ impl TuiModel {
             Some(id) if self.focused_session_id.as_deref() == Some(id.0.as_str()) => {
                 self.streams
                     .finish_answer(&mut self.lines, key, self.highlight);
+                self.projection.invalidate();
             }
             Some(id) => {
                 if let Some(transcript) = self.session_transcripts.get_mut(&id.0) {
@@ -2823,6 +3367,7 @@ impl TuiModel {
             None => {
                 self.streams
                     .finish_answer(&mut self.lines, key, self.highlight);
+                self.projection.invalidate();
             }
         }
     }
@@ -2854,6 +3399,7 @@ impl TuiModel {
         match session_id {
             Some(id) if self.focused_session_id.as_deref() == Some(id.0.as_str()) => {
                 finish_turn_transcript(&mut self.lines, &mut self.streams, turn, self.highlight);
+                self.projection.invalidate();
             }
             Some(id) => {
                 if let Some(transcript) = self.session_transcripts.get_mut(&id.0) {
@@ -2867,6 +3413,7 @@ impl TuiModel {
             }
             None if self.focused_session_id.is_none() => {
                 finish_turn_transcript(&mut self.lines, &mut self.streams, turn, self.highlight);
+                self.projection.invalidate();
             }
             None => {
                 finish_turn_transcript(
@@ -2885,7 +3432,7 @@ impl TuiModel {
             self.finish_stream();
             let after = self.streams.last_finished_order.take().unwrap_or(self.streams.next_block);
             finish_transcript_block_at(&mut self.lines, &mut self.streams, after, self.highlight);
-            self.scroll = 0;
+            self.projection.invalidate();
         } else if let Some(transcript) = session_id.and_then(|id| self.session_transcripts.get_mut(&id.0)) {
             transcript.stream_open = false;
             finish_generic_transcript(&mut transcript.lines, &mut transcript.streams, self.highlight);
@@ -2896,7 +3443,6 @@ impl TuiModel {
                 after,
                 self.highlight,
             );
-            transcript.scroll = 0;
         }
     }
 
@@ -2910,7 +3456,7 @@ impl TuiModel {
             lines: std::mem::take(&mut self.lines),
             stream_open: self.stream_open,
             streams: std::mem::take(&mut self.streams),
-            scroll: self.scroll,
+            reading: self.reading,
             history_seeded: self.current_history_seeded,
         };
         if let Some(focused_session_id) = self.focused_session_id.take() {
@@ -2927,7 +3473,8 @@ impl TuiModel {
         self.lines = transcript.lines;
         self.stream_open = transcript.stream_open;
         self.streams = transcript.streams;
-        self.scroll = transcript.scroll;
+        self.reading = transcript.reading;
+        self.projection.invalidate();
         self.current_history_seeded = transcript.history_seeded;
         self.focused_session_id = session_id.map(|session_id| session_id.0.clone());
     }
@@ -2946,11 +3493,11 @@ impl TuiModel {
     ) {
         let prompt = Arc::clone(&self.prompt_text);
         if self.focused_session_id.as_deref() == Some(session_id.0.as_str()) {
+            let previous_len = self.lines.len();
             seed_transcript_history(
                 &mut self.lines,
                 &mut self.stream_open,
                 &mut self.streams,
-                &mut self.scroll,
                 &mut self.current_history_seeded,
                 &prompt,
                 session_id,
@@ -2958,13 +3505,15 @@ impl TuiModel {
                 &[],
                 self.highlight,
             );
+            if self.lines.len() != previous_len {
+                self.projection.invalidate();
+            }
         } else {
             let transcript = self.session_transcripts.entry(session_id.0.clone()).or_default();
             seed_transcript_history(
                 &mut transcript.lines,
                 &mut transcript.stream_open,
                 &mut transcript.streams,
-                &mut transcript.scroll,
                 &mut transcript.history_seeded,
                 &prompt,
                 session_id,
@@ -2982,11 +3531,11 @@ impl TuiModel {
     ) -> Vec<String> {
         let prompt = Arc::clone(&self.prompt_text);
         if self.focused_session_id.as_deref() == Some(session_id.0.as_str()) {
+            let previous_len = self.lines.len();
             seed_transcript_history(
                 &mut self.lines,
                 &mut self.stream_open,
                 &mut self.streams,
-                &mut self.scroll,
                 &mut self.current_history_seeded,
                 &prompt,
                 session_id,
@@ -2994,6 +3543,9 @@ impl TuiModel {
                 &replay.child_replies,
                 self.highlight,
             );
+            if self.lines.len() != previous_len {
+                self.projection.invalidate();
+            }
             retained_answer_record_ids(&self.lines, &self.streams, session_id)
         } else {
             let transcript = self.session_transcripts.entry(session_id.0.clone()).or_default();
@@ -3001,7 +3553,6 @@ impl TuiModel {
                 &mut transcript.lines,
                 &mut transcript.stream_open,
                 &mut transcript.streams,
-                &mut transcript.scroll,
                 &mut transcript.history_seeded,
                 &prompt,
                 session_id,
@@ -3025,7 +3576,7 @@ impl TuiModel {
             return false;
         }
         if self.focused_session_id.as_deref() == Some(session_id.0.as_str()) {
-            self.transcript_generation == transcript_generation
+            let changed = self.transcript_generation == transcript_generation
                 && mark_final_reply_in(
                     &self.lines,
                     &mut self.streams,
@@ -3034,7 +3585,11 @@ impl TuiModel {
                     anchor,
                     accepted_content,
                     &self.turn_footer,
-                )
+                );
+            if changed {
+                self.projection.invalidate();
+            }
+            changed
         } else {
             self.session_transcripts
                 .get_mut(&session_id.0)
@@ -3066,6 +3621,7 @@ impl TuiModel {
                 &metrics,
                 &self.turn_footer,
             );
+            self.projection.invalidate();
         } else if let Some(transcript) = self.session_transcripts.get_mut(&session_id.0) {
             hydrate_metrics_in(
                 &transcript.lines,
@@ -3226,11 +3782,43 @@ impl TuiModel {
         if !self.mouse_scroll_enabled {
             return false;
         }
-        if scroll_up {
-            self.scroll_up();
+        self.navigate(if scroll_up {
+            ScrollMotion::LineUp
         } else {
-            self.scroll_down();
+            ScrollMotion::LineDown
+        })
+    }
+
+    fn handle_mouse_down(&mut self, mouse: MouseEvent) -> bool {
+        let other_input = self
+            .private_feedback
+            .as_ref()
+            .is_some_and(|feedback| feedback.policy.is_other_input());
+        if other_input {
+            self.private_feedback = None;
+            return true;
         }
+        let Some(feedback) = self.private_feedback.as_mut() else {
+            return false;
+        };
+        feedback.policy.route(Event::Mouse(mouse));
+        true
+    }
+
+    fn handle_paste(&mut self, text: String) -> bool {
+        let other_input = self
+            .private_feedback
+            .as_ref()
+            .is_some_and(|feedback| feedback.policy.is_other_input());
+        if other_input {
+            self.private_feedback = None;
+            let _ = self.insert_paste(&text);
+            return true;
+        }
+        let Some(feedback) = self.private_feedback.as_mut() else {
+            return self.insert_paste(&text);
+        };
+        feedback.policy.route(Event::Paste(text));
         true
     }
 
@@ -3306,7 +3894,127 @@ impl TuiModel {
     }
 
     fn handle_key(&mut self, key: &KeyEvent) -> ModelKeyOutcome {
-        self.private_feedback = None;
+        if key.kind == KeyEventKind::Release || is_standalone_modifier(key) {
+            return ModelKeyOutcome::Ignored;
+        }
+        if key.kind == KeyEventKind::Repeat && !self.is_navigation_repeat(key) {
+            return ModelKeyOutcome::NoRedraw;
+        }
+        if self.private_feedback.is_some() {
+            self.handle_overlay_key(key)
+        } else {
+            self.handle_key_without_overlay(key)
+        }
+    }
+
+    fn resolved_actions(&self, key: &KeyEvent) -> Vec<KeyAction> {
+        let matched = self.bindings.matching_actions(key);
+        let mut tier_start = 0;
+        while tier_start < matched.len() {
+            let priority = matched[tier_start].priority();
+            let mut tier_end = tier_start;
+            while tier_end < matched.len() && matched[tier_end].priority() == priority {
+                tier_end += 1;
+            }
+            let mut resolved = Vec::with_capacity(tier_end - tier_start);
+            for action in &matched[tier_start..tier_end] {
+                if *action != KeyAction::ClearInput || !self.input.is_empty() {
+                    resolved.push(*action);
+                }
+            }
+            if !resolved.is_empty() {
+                return resolved;
+            }
+            tier_start = tier_end;
+        }
+        Vec::new()
+    }
+
+    fn is_navigation_repeat(&self, key: &KeyEvent) -> bool {
+        if self
+            .private_feedback
+            .as_ref()
+            .is_some_and(|feedback| feedback.policy.closes_on_key(key))
+        {
+            return false;
+        }
+        let actions = self.resolved_actions(key);
+        if actions.is_empty() {
+            overlay_motion_for_key(key).is_some()
+        } else {
+            actions.iter().all(|action| {
+                matches!(action, KeyAction::ScrollUp | KeyAction::ScrollDown)
+            })
+        }
+    }
+
+    fn handle_overlay_key(&mut self, key: &KeyEvent) -> ModelKeyOutcome {
+        if key.kind == KeyEventKind::Press
+            && self
+                .private_feedback
+                .as_ref()
+                .is_some_and(|feedback| feedback.policy.closes_on_key(key))
+        {
+            self.private_feedback = None;
+            return ModelKeyOutcome::Consumed;
+        }
+
+        let actions = self.resolved_actions(key);
+        let only_navigation = !actions.is_empty()
+            && actions.iter().all(|action| {
+                matches!(action, KeyAction::ScrollUp | KeyAction::ScrollDown)
+            });
+        if only_navigation {
+            let motion = match actions[0] {
+                KeyAction::ScrollUp => ScrollMotion::PageUp,
+                KeyAction::ScrollDown => ScrollMotion::PageDown,
+                _ => unreachable!("resolved navigation action"),
+            };
+            return if self.navigate(motion) {
+                ModelKeyOutcome::Consumed
+            } else {
+                ModelKeyOutcome::NoRedraw
+            };
+        }
+        if actions.is_empty() {
+            if let Some(motion) = overlay_motion_for_key(key) {
+                return if self.navigate(motion) {
+                    ModelKeyOutcome::Consumed
+                } else {
+                    ModelKeyOutcome::NoRedraw
+                };
+            }
+        }
+
+        let other_input = self
+            .private_feedback
+            .as_ref()
+            .is_some_and(|feedback| feedback.policy.is_other_input());
+        if other_input {
+            self.private_feedback = None;
+            return self.handle_key_without_overlay(key);
+        }
+
+        let quit = actions.contains(&KeyAction::Quit);
+        let motion = actions.iter().find_map(|action| match action {
+            KeyAction::ScrollUp => Some(ScrollMotion::PageUp),
+            KeyAction::ScrollDown => Some(ScrollMotion::PageDown),
+            _ => None,
+        });
+        if let Some(motion) = motion {
+            let _ = self.navigate(motion);
+        }
+        if let Some(feedback) = self.private_feedback.as_mut() {
+            feedback.policy.route(Event::Key(key.clone()));
+        }
+        if quit {
+            ModelKeyOutcome::Input(InputEvent::Quit)
+        } else {
+            ModelKeyOutcome::Consumed
+        }
+    }
+
+    fn handle_key_without_overlay(&mut self, key: &KeyEvent) -> ModelKeyOutcome {
         // CLI-API-02: configured actions take precedence over built-in key handling.
         let matched = self.bindings.matching_actions(key);
         let mut tier_start = 0;
@@ -3314,6 +4022,8 @@ impl TuiModel {
             let priority = matched[tier_start].priority();
             let mut tier_end = tier_start;
             let mut succeeded = false;
+            let mut scroll_action_succeeded = false;
+            let mut scroll_action_changed = false;
             let mut input_event = None;
             while tier_end < matched.len() && matched[tier_end].priority() == priority {
                 let (action_succeeded, action_event) = match matched[tier_end] {
@@ -3329,11 +4039,13 @@ impl TuiModel {
                     KeyAction::Quit => (true, Some(InputEvent::Quit)),
                     KeyAction::NextSession => (true, Some(InputEvent::NextSession)),
                     KeyAction::ScrollUp => {
-                        self.scroll_up();
+                        scroll_action_succeeded = true;
+                        scroll_action_changed |= self.navigate(ScrollMotion::PageUp);
                         (true, None)
                     }
                     KeyAction::ScrollDown => {
-                        self.scroll_down();
+                        scroll_action_succeeded = true;
+                        scroll_action_changed |= self.navigate(ScrollMotion::PageDown);
                         (true, None)
                     }
                     KeyAction::Newline => {
@@ -3357,11 +4069,19 @@ impl TuiModel {
                 tier_end += 1;
             }
             if succeeded {
-                return input_event.map_or(ModelKeyOutcome::Consumed, ModelKeyOutcome::Input);
+                self.private_feedback = None;
+                if let Some(event) = input_event {
+                    return ModelKeyOutcome::Input(event);
+                }
+                if scroll_action_succeeded && !scroll_action_changed {
+                    return ModelKeyOutcome::NoRedraw;
+                }
+                return ModelKeyOutcome::Consumed;
             }
             tier_start = tier_end;
         }
 
+        self.private_feedback = None;
         if key.modifiers == KeyModifiers::NONE {
             match key.code {
                 KeyCode::Esc => {
@@ -3494,17 +4214,12 @@ impl TuiModel {
         true
     }
 
-    fn scroll_up(&mut self) {
-        let width = self.viewport_width.max(1);
-        let total = self.transcript_visual_lines_limited(width, Some(0)).0;
-        let max = total
-            .saturating_sub(self.viewport_height)
-            .min(u16::MAX as usize) as u16;
-        self.scroll = self.scroll.saturating_add(SCROLL_STEP).min(max);
-    }
-
-    fn scroll_down(&mut self) {
-        self.scroll = self.scroll.saturating_sub(SCROLL_STEP);
+    fn navigate(&mut self, motion: ScrollMotion) -> bool {
+        if let Some(feedback) = self.private_feedback.as_mut() {
+            feedback.navigate(motion)
+        } else {
+            self.scroll_transcript(motion)
+        }
     }
 
     fn take_input(&mut self) -> String {
@@ -3531,11 +4246,41 @@ impl TuiModel {
             self.highlight,
         );
         finish_transcript_block(&mut self.lines, &mut self.streams, self.highlight);
-        self.scroll = 0;
+        self.reading = transcript_reading::TranscriptReading::FollowTail;
+        self.projection.invalidate();
     }
 
     fn set_private_feedback(&mut self, text: &str) {
-        self.private_feedback = Some(escape_private_block(text));
+        self.set_config_feedback(crate::config_editor::PrivateOutput {
+            text: escape_private_block(text),
+            styles: Vec::new(),
+        });
+    }
+
+    fn set_config_feedback(&mut self, output: crate::config_editor::PrivateOutput) {
+        self.show_overlay(output, OverlayPolicy::other_input());
+    }
+
+    fn show_overlay(
+        &mut self,
+        output: crate::config_editor::PrivateOutput,
+        policy: OverlayPolicy,
+    ) {
+        self.private_feedback = Some(PrivateFeedback::new(output, policy));
+    }
+
+    fn show_overlay_notice(
+        &mut self,
+        kind: crate::surface::PrivateNoticeKind,
+        text: &str,
+    ) {
+        let feedback = self.private_feedback.get_or_insert_with(|| {
+            PrivateFeedback::new(
+                crate::config_editor::PrivateOutput::default(),
+                OverlayPolicy::other_input(),
+            )
+        });
+        feedback.push_notice(kind, text);
     }
 
     fn insert_char(&mut self, character: char) {
@@ -3632,10 +4377,8 @@ impl TuiModel {
             return;
         }
 
-        let desired_input_height = self
-            .layout_input(usize::from(area.width))
-            .len()
-            .clamp(1, MAX_INPUT_LINES) as u16;
+        let input_rows = self.layout_input(usize::from(area.width));
+        let desired_input_height = input_rows.len().clamp(1, MAX_INPUT_LINES) as u16;
         let input_height = if area.height >= 5 {
             desired_input_height
                 .min(area.height.saturating_sub(4))
@@ -3687,12 +4430,16 @@ impl TuiModel {
         let input_area = chunks[5];
         self.render_status_items(frame, header_area, &self.rendered_top_status);
         self.render_divider(frame, divider_area);
-        self.render_transcript(frame, body_area);
+        self.render_input(frame, input_area, &input_rows);
+        drop(input_rows);
+        if self.private_feedback.is_some() {
+            self.render_private_feedback(frame, body_area);
+        } else {
+            self.render_transcript(frame, body_area);
+            self.render_popup(frame, body_area);
+        }
         self.render_divider(frame, bottom_divider_area);
         self.render_status_items(frame, status_area, &self.rendered_status);
-        self.render_input(frame, input_area);
-        self.render_popup(frame, body_area);
-        self.render_private_feedback(frame, body_area);
     }
 
     /// Wrapping and scrolling use the visible projection; retained thinking shares the bound.
@@ -3701,19 +4448,23 @@ impl TuiModel {
         self.transcript_visual_lines_limited(width, None).1
     }
 
-    fn transcript_window(&self, width: usize, keep: usize) -> (usize, Vec<Line<'_>>) {
-        self.transcript_visual_lines_limited(width, Some(keep))
-    }
-
-    fn transcript_visual_lines_limited(
+    fn transcript_visual_projection(
         &self,
         width: usize,
         limit: Option<usize>,
-    ) -> (usize, Vec<Line<'_>>) {
+        target: Option<transcript_reading::TranscriptAnchor>,
+        window_start: Option<usize>,
+    ) -> (
+        usize,
+        usize,
+        Vec<ProjectedVisualRow>,
+        Option<usize>,
+        Option<usize>,
+    ) {
         if width == 0 {
-            return (0, Vec::new());
+            return (0, 0, Vec::new(), None, None);
         }
-        let mut visual_lines = VisualBuffer::new(limit);
+        let mut visual_lines = VisualBuffer::for_projection(limit, target, window_start);
         let mut hinted_turns: HashSet<&str> = HashSet::new();
         let mut block_prompts: HashMap<u64, Option<&StyledText>> = HashMap::new();
         let mut block_emitted: HashMap<u64, usize> = HashMap::new();
@@ -3733,6 +4484,7 @@ impl TuiModel {
                 visual_lines.emit_layout_blank(&mut last_is_layout);
                 continue;
             }
+            let block = line.block.expect("block line");
             let turn_key = line.turn.as_deref().map(|turn| turn.0.as_str());
             if line.kind == LineKind::Thinking && !self.show_thinking {
                 let Some(turn) = turn_key else {
@@ -3740,7 +4492,7 @@ impl TuiModel {
                 };
                 if hinted_turns.insert(turn) {
                     for text in wrap_str_words(THINKING_HINT, width) {
-                        visual_lines.push(|| thinking_hint_line(text));
+                        visual_lines.push_source(block, line.source_line, || thinking_hint_line(text));
                     }
                     last_is_layout = false;
                     visual_lines.emit_layout_blank(&mut last_is_layout);
@@ -3750,7 +4502,6 @@ impl TuiModel {
             if line.hidden {
                 continue;
             }
-            let block = line.block.expect("block line");
             let prompt = *block_prompts
                 .entry(block)
                 .or_insert_with(|| line.prompt.as_deref());
@@ -3773,7 +4524,9 @@ impl TuiModel {
                                         answer_visible = true;
                                     }
                                 }
-                                visual_lines.push(|| row_line(row, text, self.highlight));
+                                visual_lines.push_source(block, line.source_line, || {
+                                    row_line(row, text, self.highlight)
+                                });
                                 *emitted += 1;
                                 last_is_layout = false;
                             }
@@ -3793,7 +4546,9 @@ impl TuiModel {
                                     if !text.trim().is_empty() {
                                         visible_text = true;
                                     }
-                                    visual_lines.push(|| styled_text_line(prompt, text));
+                                    visual_lines.push_source(block, line.source_line, || {
+                                        styled_text_line(prompt, text)
+                                    });
                                     *emitted += 1;
                                     last_is_layout = false;
                                 }
@@ -3808,8 +4563,9 @@ impl TuiModel {
                                             }
                                         }
                                         let first_visual = *emitted == 0;
-                                        visual_lines.push(|| {
-                                            let spans = owned_row_spans(&row, text, self.highlight);
+                                        visual_lines.push_source(block, line.source_line, || {
+                                            let spans =
+                                                owned_row_spans(&row, text, self.highlight);
                                             if let Some(prompt) = prompt.filter(|_| prefix_fits) {
                                                 let mut prefixed = Vec::with_capacity(
                                                     spans.len() + prompt.spans.len() + 1,
@@ -3844,7 +4600,9 @@ impl TuiModel {
                             answer_visible = true;
                         }
                     }
-                    visual_lines.push(|| Line::from(vec![Span::styled(text, line.kind.style())]));
+                    visual_lines.push_source(block, line.source_line, || {
+                        Line::from(vec![Span::styled(text, line.kind.style())])
+                    });
                     *emitted += 1;
                     last_is_layout = false;
                 }
@@ -3854,6 +4612,7 @@ impl TuiModel {
                     &mut visual_lines,
                     &self.streams,
                     block,
+                    line.source_line,
                     width,
                     &mut last_is_layout,
                 );
@@ -3862,45 +4621,101 @@ impl TuiModel {
                 visual_lines.emit_layout_blank(&mut last_is_layout);
             }
         }
-        visual_lines.into_parts()
+        visual_lines.into_projected_parts()
     }
 
-    fn render_transcript(&mut self, frame: &mut Frame, area: ratatui::layout::Rect) {
-        self.viewport_height = usize::from(area.height);
-        self.viewport_width = usize::from(area.width);
+    #[cfg(test)]
+    fn transcript_visual_lines_limited(
+        &self,
+        width: usize,
+        limit: Option<usize>,
+    ) -> (usize, Vec<Line<'_>>) {
+        let (total, _, rows, _, _) =
+            self.transcript_visual_projection(width, limit, None, None);
+        (total, rows.into_iter().map(|row| row.line).collect())
+    }
+    fn private_feedback_hint(
+        &self,
+        width: usize,
+        height: usize,
+    ) -> Option<(String, Vec<Range<usize>>)> {
+        if height <= 1 {
+            return None;
+        }
+        let feedback = self.private_feedback.as_ref()?;
+        let (scroll_up, scroll_down) = self
+            .bindings_source
+            .as_ref()
+            .map(|bindings| (bindings.scroll_up.as_str(), bindings.scroll_down.as_str()))
+            .unwrap_or(("PageUp", "PageDown"));
+        let dismissal = feedback.policy.hint();
+        let hints = [
+            format!("↑↓ line · {scroll_up}/{scroll_down} page · Home/End · {dismissal}"),
+            format!("↑↓ · {scroll_up}/{scroll_down} · {dismissal}"),
+            format!("{scroll_up}/{scroll_down} page · {dismissal}"),
+            dismissal,
+        ];
+        let max_rows = height.saturating_sub(1);
+        for hint in hints {
+            let rows = wrap_private_text(&hint, width);
+            if rows.len() <= max_rows {
+                return Some((hint, rows));
+            }
+        }
+        None
+    }
+
+    fn render_private_feedback(&mut self, frame: &mut Frame, area: ratatui::layout::Rect) {
         if area.width == 0 || area.height == 0 {
+            if let Some(feedback) = self.private_feedback.as_mut() {
+                feedback.height = 0;
+            }
             return;
         }
-
         let width = usize::from(area.width);
-        let keep = self
-            .viewport_height
-            .saturating_add(usize::from(self.scroll));
-        let (total, kept) = self.transcript_window(width, keep);
-        let max_start = total.saturating_sub(self.viewport_height);
-        let scroll = usize::from(self.scroll).min(max_start);
-        let start = max_start - scroll;
-        let kept_start = total.saturating_sub(kept.len());
-        let local_start = start.saturating_sub(kept_start);
-        let local_end = (local_start + self.viewport_height).min(kept.len());
-        let visible = kept
-            .into_iter()
-            .skip(local_start)
-            .take(local_end.saturating_sub(local_start))
-            .collect::<Vec<_>>();
-        frame.render_widget(Paragraph::new(visible), area);
+        let height = usize::from(area.height);
+        let hint = self.private_feedback_hint(width, height);
+        let hint_height = hint.as_ref().map_or(0, |(_, rows)| rows.len());
+        let text_height = height.saturating_sub(hint_height);
+        let text_area = ratatui::layout::Rect::new(area.x, area.y, area.width, text_height as u16);
+        let feedback = self.private_feedback.as_mut().expect("private view is present");
+        feedback.ensure_layout(width, text_height);
+        frame.render_widget(Clear, area);
+        if text_height > 0 {
+            let range = visual_row_range(feedback.rows.len(), text_height, feedback.scroll);
+            let visible = feedback
+                .rows
+                .iter()
+                .skip(range.start)
+                .take(range.end.saturating_sub(range.start))
+                .map(|row| {
+                    let output = match row.source {
+                        PrivateFeedbackSource::Result => &feedback.output,
+                        PrivateFeedbackSource::Notice(index) => {
+                            &feedback.notices[index].output
+                        }
+                    };
+                    private_feedback_line(output, &row.range)
+                })
+                .collect::<Vec<_>>();
+            frame.render_widget(Paragraph::new(visible), text_area);
+        }
+        if let Some((hint, hint_rows)) = hint {
+            let hint_area = ratatui::layout::Rect::new(
+                area.x,
+                area.y.saturating_add(text_height as u16),
+                area.width,
+                hint_height as u16,
+            );
+            let hint_style = Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD);
+            let hint_lines = hint_rows
+                .iter()
+                .map(|row| Line::from(Span::styled(&hint[row.clone()], hint_style)))
+                .collect::<Vec<_>>();
+            frame.render_widget(Paragraph::new(hint_lines), hint_area);
+        }
     }
 
-    fn render_private_feedback(&self, frame: &mut Frame, area: ratatui::layout::Rect) {
-        let Some(text) = self.private_feedback.as_deref() else {
-            return;
-        };
-        if area.width == 0 || area.height == 0 {
-            return;
-        }
-        frame.render_widget(Clear, area);
-        frame.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }), area);
-    }
 
 
     fn render_divider(&self, frame: &mut Frame, area: ratatui::layout::Rect) {
@@ -4023,11 +4838,15 @@ impl TuiModel {
         rows
     }
 
-    fn render_input(&self, frame: &mut Frame, area: ratatui::layout::Rect) {
+    fn render_input(
+        &self,
+        frame: &mut Frame,
+        area: ratatui::layout::Rect,
+        rows: &[VisualInputRow<'_>],
+    ) {
         if area.width == 0 || area.height == 0 {
             return;
         }
-        let rows = self.layout_input(usize::from(area.width));
         let Some(last_row) = rows.len().checked_sub(1) else {
             return;
         };
@@ -4322,6 +5141,22 @@ impl<B: Backend + Send> Surface for TuiSurface<B> {
         self.draw()
     }
 
+    async fn write_private_notice(
+        &mut self,
+        kind: crate::surface::PrivateNoticeKind,
+        text: &str,
+    ) -> CoreResult<()> {
+        self.model.show_overlay_notice(kind, text);
+        self.draw()
+    }
+    async fn write_config(
+        &mut self,
+        output: crate::config_editor::PrivateOutput,
+    ) -> CoreResult<()> {
+        self.model.set_config_feedback(output);
+        self.draw()
+    }
+
     async fn write_session(
         &mut self,
         session_id: Option<&SessionId>,
@@ -4511,21 +5346,30 @@ impl<B: Backend + Send> Surface for TuiSurface<B> {
                         self.draw()?;
                     }
                 }
-                TerminalInput::Key(key) => {
-                    if key.kind != KeyEventKind::Press {
-                        continue;
+                TerminalInput::MouseDown(mouse) => {
+                    if self.mouse_capture_enabled && self.model.handle_mouse_down(mouse) {
+                        self.draw()?;
                     }
+                }
+                TerminalInput::Key(key) => {
+                    let had_private_feedback = self.model.private_feedback.is_some();
                     match self.model.handle_key(&key) {
                         ModelKeyOutcome::Consumed => self.draw()?,
+                        ModelKeyOutcome::NoRedraw => {}
                         ModelKeyOutcome::Input(event) => {
                             self.draw()?;
                             return Ok(Some(event));
+                        }
+                        ModelKeyOutcome::Ignored
+                            if had_private_feedback && self.model.private_feedback.is_none() =>
+                        {
+                            self.draw()?;
                         }
                         ModelKeyOutcome::Ignored => {}
                     }
                 }
                 TerminalInput::Paste(text) => {
-                    if self.model.insert_paste(&text) {
+                    if self.model.handle_paste(text) {
                         self.draw()?;
                     }
                 }
@@ -4601,6 +5445,7 @@ fn terminal_input_from_event(event: Event) -> Option<TerminalInput> {
 fn mouse_scroll_input(mouse: MouseEvent) -> Option<TerminalInput> {
     match mouse.kind {
         MouseEventKind::ScrollUp => Some(TerminalInput::MouseScroll(true)),
+        MouseEventKind::Down(_) => Some(TerminalInput::MouseDown(mouse)),
         MouseEventKind::ScrollDown => Some(TerminalInput::MouseScroll(false)),
         _ => None,
     }
@@ -4668,8 +5513,12 @@ impl Drop for TerminalGuard {
 }
 
 #[cfg(test)]
+mod private_view_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use super::transcript_reading::TranscriptReading;
     use ratatui::backend::TestBackend;
     use ratatui::buffer::Buffer;
     use rcode_protocol::SessionMeta;
@@ -5070,6 +5919,34 @@ mod tests {
             .expect("renders to the test backend");
         terminal.backend().buffer().clone()
     }
+    fn render_transcript_rows(
+        model: &mut TuiModel,
+        width: u16,
+        height: u16,
+    ) -> Vec<String> {
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).expect("transcript test terminal");
+        terminal
+            .draw(|frame| {
+                let area = frame.area();
+                model.render_transcript(frame, area)
+            })
+            .expect("renders transcript to the test backend");
+        let buffer = terminal.backend().buffer();
+        (0..buffer.area.height)
+            .map(|row| buffer_row_text(buffer, row).trim_end().to_string())
+            .collect()
+    }
+
+    fn manual_transcript_anchor(model: &TuiModel) -> (u64, usize, usize) {
+        match &model.reading {
+            TranscriptReading::Manual(anchor) => {
+                (anchor.block, anchor.source_line, anchor.visual_row)
+            }
+            TranscriptReading::FollowTail => panic!("transcript follows its tail"),
+        }
+    }
+
 
     fn buffer_has_color(buffer: &Buffer, color: Color) -> bool {
         (0..buffer.area.height)
@@ -7826,13 +8703,32 @@ mod tests {
                     .expect("transcript prompt is visible");
                 assert_eq!(buffer.cell((0, prompt_row)).unwrap().bg, Color::Rgb(1, 2, 3));
             }
-            live.viewport_width = usize::from(width);
-            live.viewport_height = 2;
-            live.scroll = 0;
-            for _ in 0..=rows.len() {
-                live.scroll_up();
+            render_transcript_rows(&mut live, width, 2);
+            assert!(live.scroll_transcript(ScrollMotion::First));
+            let first = render_transcript_rows(&mut live, width, 2);
+            let mut visited = first.concat();
+            let mut previous = first;
+            for _ in 0..rows.len() {
+                if !live.scroll_transcript(ScrollMotion::PageDown) {
+                    break;
+                }
+                let visible = render_transcript_rows(&mut live, width, 2);
+                assert_eq!(
+                    visible.first(),
+                    previous.last(),
+                    "adjacent pages overlap by one visual row at width {width}"
+                );
+                visited.push_str(visible.last().expect("viewport has a last row"));
+                previous = visible;
             }
-            assert_eq!(live.scroll, rows.len().saturating_sub(2) as u16);
+            let compact = visited
+                .chars()
+                .filter(|character| !character.is_whitespace())
+                .collect::<String>();
+            assert!(compact.contains("Name"), "header is reachable at width {width}");
+            assert!(compact.contains('X'), "last table row is reachable at width {width}");
+
+
         }
     }
 
@@ -8890,18 +9786,192 @@ mod tests {
     fn transcript_scrolling_uses_wrapped_visual_lines() {
         let config = CliConfig::default();
         let mut model = TuiModel::new(&config);
-        model.push(OutputKind::Content, &"x".repeat(80), false);
-        render_buffer_at(&mut model, 8, 8);
+        model.push(
+            OutputKind::Content,
+            "before\nabcdefghij\nafter\nlast",
+            false,
+        );
 
-        let visual_total = wrap_str_words(&model.lines[0].text, model.viewport_width).len();
-        assert_eq!(visual_total, 10);
-        assert_eq!(model.viewport_height, 4);
-        model.scroll_up();
-        assert_eq!(model.scroll, SCROLL_STEP);
-        model.scroll_up();
-        assert_eq!(model.scroll, 6, "scrolling is capped by wrapped rows");
-        model.scroll_down();
-        assert_eq!(model.scroll, 3);
+        let width = 4;
+        let projected = transcript_text(&model, width);
+        assert_eq!(wrap_str_words("abcdefghij", width).len(), 3);
+        for row in ["abcd", "efgh", "ij"] {
+            assert!(projected.iter().any(|projected| projected == row));
+        }
+        assert!(projected.len() > 3);
+        render_transcript_rows(&mut model, width as u16, 3);
+
+        assert!(model.scroll_transcript(ScrollMotion::First));
+        let first = render_transcript_rows(&mut model, width as u16, 3);
+        assert!(model.scroll_transcript(ScrollMotion::LineDown));
+        let next = render_transcript_rows(&mut model, width as u16, 3);
+        assert_eq!(&next[..2], &first[1..]);
+        assert!(model.scroll_transcript(ScrollMotion::LineUp));
+        assert_eq!(render_transcript_rows(&mut model, width as u16, 3), first);
+        assert!(!model.scroll_transcript(ScrollMotion::LineUp));
+
+        assert!(model.scroll_transcript(ScrollMotion::Last));
+        let last = render_transcript_rows(&mut model, width as u16, 3);
+        assert!(last.iter().any(|row| row.contains("last")));
+        assert!(!model.scroll_transcript(ScrollMotion::LineDown));
+    }
+
+    #[test]
+    fn transcript_following_and_parked_anchor_survive_live_updates_and_reflow() {
+        let config = CliConfig::default();
+        let mut model = TuiModel::new(&config);
+        let session_id = SessionId::new("reading-anchor-session");
+        let turn_id = TurnId::new("reading-anchor-turn");
+        model.focus_session(Some(&session_id));
+        let initial = (0..12)
+            .map(|index| format!("entry-{index:02}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        model.push_for_session(Some(&session_id), OutputKind::Content, &initial, false);
+        assert!(matches!(
+            &model.reading,
+            TranscriptReading::FollowTail
+        ));
+        let initial_view = render_transcript_rows(&mut model, 20, 4);
+        assert!(initial_view.iter().any(|row| row.contains("entry-11")));
+
+        model.push_for_session(
+            Some(&session_id),
+            OutputKind::Content,
+            "following-live-tail",
+            true,
+        );
+        assert!(matches!(
+            &model.reading,
+            TranscriptReading::FollowTail
+        ));
+        assert!(render_transcript_rows(&mut model, 20, 4)
+            .iter()
+            .any(|row| row.contains("following-live-tail")));
+
+        assert!(model.scroll_transcript(ScrollMotion::First));
+        let parked_view = render_transcript_rows(&mut model, 20, 4);
+        assert!(parked_view[0].contains("entry-00"));
+        let anchor = manual_transcript_anchor(&model);
+
+        model.push_thinking_for_session(&session_id, &turn_id, "hidden private thought");
+        model.push_for_session(
+            Some(&session_id),
+            OutputKind::Content,
+            "parked-live-tail",
+            true,
+        );
+        assert_eq!(manual_transcript_anchor(&model), anchor);
+        let projection = transcript_text(&model, 20);
+        assert!(projection.iter().any(|row| row.starts_with("Thinking...")));
+        assert!(projection
+            .iter()
+            .all(|row| !row.contains("hidden private thought")));
+        assert_eq!(
+            render_transcript_rows(&mut model, 20, 4),
+            parked_view,
+            "new output does not move the manually parked viewport"
+        );
+
+        model.finish_stream_for_session(Some(&session_id));
+        assert_eq!(manual_transcript_anchor(&model), anchor);
+        assert_eq!(render_transcript_rows(&mut model, 20, 4), parked_view);
+        let resized = render_transcript_rows(&mut model, 12, 3);
+        assert_eq!(manual_transcript_anchor(&model), anchor);
+        assert!(resized[0].contains("entry-00"));
+
+        assert!(model.scroll_transcript(ScrollMotion::Last));
+        assert!(matches!(
+            &model.reading,
+            TranscriptReading::FollowTail
+        ));
+        model.push_for_session(
+            Some(&session_id),
+            OutputKind::Content,
+            "resumed-follow-tail",
+            true,
+        );
+        assert!(matches!(
+            &model.reading,
+            TranscriptReading::FollowTail
+        ));
+        let resumed = render_transcript_rows(&mut model, 12, 3).concat();
+        assert!(resumed.contains("resumed-follow-tail"));
+    }
+
+    #[test]
+    fn entering_and_leaving_private_overlay_preserves_transcript_anchor() {
+        let config = CliConfig::default();
+        let mut model = TuiModel::new(&config);
+        let session_id = SessionId::new("overlay-reading-session");
+        model.focus_session(Some(&session_id));
+        let transcript = (0..12)
+            .map(|index| format!("overlay-base-{index:02}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        model.push_for_session(Some(&session_id), OutputKind::Content, &transcript, false);
+        render_transcript_rows(&mut model, 40, 4);
+        assert!(model.scroll_transcript(ScrollMotion::First));
+        let parked_view = render_transcript_rows(&mut model, 40, 4);
+        let anchor = manual_transcript_anchor(&model);
+
+        model.show_overlay(
+            crate::config_editor::PrivateOutput::with_role(
+                "overlay-result",
+                crate::config_editor::PrivateRole::Notice,
+            ),
+            OverlayPolicy::other_input(),
+        );
+        let overlay = render_text(&mut model);
+        assert!(overlay.contains("overlay-result"));
+        assert!(!overlay.contains("overlay-base-00"));
+        assert_eq!(manual_transcript_anchor(&model), anchor);
+
+        let input_before = model.input.clone();
+        let outcome = model.handle_key(&KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(
+            !matches!(outcome, ModelKeyOutcome::Input(InputEvent::Line(_))),
+            "Esc dismissal does not submit the editor draft"
+        );
+        assert_eq!(model.input, input_before);
+        assert!(model.private_feedback.is_none());
+        assert_eq!(manual_transcript_anchor(&model), anchor);
+        assert_eq!(
+            render_transcript_rows(&mut model, 40, 4),
+            parked_view,
+            "closing the overlay restores the prior transcript viewport"
+        );
+    }
+
+    #[test]
+    fn transcript_manual_anchor_clamps_after_retention_trims_its_source() {
+        let config = CliConfig::default();
+        let mut model = TuiModel::new(&config);
+        let session_id = SessionId::new("trimmed-reading-anchor-session");
+        model.focus_session(Some(&session_id));
+        let initial = (0..8)
+            .map(|index| format!("old-{index:02}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        model.push_for_session(Some(&session_id), OutputKind::Content, &initial, false);
+        render_transcript_rows(&mut model, 40, 3);
+        assert!(model.scroll_transcript(ScrollMotion::First));
+        let old_anchor = manual_transcript_anchor(&model);
+
+        let retained = (0..MAX_TRANSCRIPT_LINES + 10)
+            .map(|index| format!("retained-{index:04}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        model.push_for_session(Some(&session_id), OutputKind::Content, &retained, false);
+
+        let visible = render_transcript_rows(&mut model, 40, 3);
+        assert!(matches!(
+            &model.reading,
+            TranscriptReading::Manual(_)
+        ));
+        assert_ne!(manual_transcript_anchor(&model), old_anchor);
+        assert!(visible.iter().any(|row| row.contains("retained-")));
+        assert!(visible.iter().all(|row| !row.contains("old-00")));
     }
 
     #[test]
@@ -9732,13 +10802,33 @@ mod tests {
         let focused_id = SessionId::new("session-1");
         let background_id = SessionId::new("session-2");
         model.focus_session(Some(&focused_id));
-        model.push_for_session(Some(&focused_id), OutputKind::Content, "focused", false);
-        model.scroll = 7;
+        let focused_rows = (0..8)
+            .map(|index| format!("focused-{index:02}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        model.push_for_session(
+            Some(&focused_id),
+            OutputKind::Content,
+            &focused_rows,
+            false,
+        );
+        render_transcript_rows(&mut model, 40, 3);
+        assert!(model.scroll_transcript(ScrollMotion::First));
+        let focused_view = render_transcript_rows(&mut model, 40, 3);
+        let focused_anchor = manual_transcript_anchor(&model);
 
-        model.push_for_session(Some(&background_id), OutputKind::Content, "background", true);
-        assert_eq!(model.lines.len(), 1);
-        assert_eq!(model.lines[0].text, "focused");
-        assert_eq!(model.scroll, 7, "background writes leave focused scrolling unchanged");
+        let background_rows = (0..8)
+            .map(|index| format!("background-{index:02}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        model.push_for_session(
+            Some(&background_id),
+            OutputKind::Content,
+            &background_rows,
+            true,
+        );
+        assert!(model.lines.iter().any(|line| line.text.contains("focused-00")));
+        assert_eq!(manual_transcript_anchor(&model), focused_anchor);
         assert!(model
             .session_transcripts
             .get(&background_id.0)
@@ -9746,19 +10836,27 @@ mod tests {
         model.finish_stream_for_session(Some(&background_id));
 
         model.focus_session(Some(&background_id));
-        assert_eq!(model.lines.len(), 1);
-        assert_eq!(model.lines[0].text, "background");
+        assert!(model.lines.iter().any(|line| line.text.contains("background-00")));
         assert!(!model.stream_open);
-        model.scroll = 3;
+        render_transcript_rows(&mut model, 40, 3);
+        assert!(model.scroll_transcript(ScrollMotion::First));
+        let background_view = render_transcript_rows(&mut model, 40, 3);
+        let background_anchor = manual_transcript_anchor(&model);
 
         model.push_for_session(Some(&focused_id), OutputKind::Content, "later", false);
-        assert_eq!(model.lines[0].text, "background");
-        assert_eq!(model.scroll, 3, "writes to another session do not move focused scrolling");
+        assert!(model.lines.iter().any(|line| line.text.contains("background-00")));
+        assert_eq!(manual_transcript_anchor(&model), background_anchor);
+        assert_eq!(render_transcript_rows(&mut model, 40, 3), background_view);
+
         model.focus_session(Some(&focused_id));
+        assert!(model.lines.iter().any(|line| line.text.contains("focused-00")));
+        assert!(model.lines.iter().any(|line| line.text == "later"));
         assert_eq!(
-            model.lines.iter().map(|line| line.text.as_str()).collect::<Vec<_>>(),
-            vec!["focused", "later"]
+            render_transcript_rows(&mut model, 40, 3),
+            focused_view,
+            "background writes do not move the parked focused-session viewport"
         );
+        assert_eq!(manual_transcript_anchor(&model), focused_anchor);
     }
 
     #[test]
@@ -9928,7 +11026,6 @@ mod tests {
         let mut model = TuiModel::new(&config);
         let session_id = SessionId::new("history-session");
         model.focus_session(Some(&session_id));
-        model.scroll = 12;
         let messages = vec![
             rcode_protocol::DialogMessage::user("user one\nuser two", 1),
             rcode_protocol::DialogMessage::assistant(
@@ -9987,7 +11084,13 @@ mod tests {
             .windows(2)
             .all(|pair| !(pair[0].text.is_empty() && pair[1].text.is_empty())));
         assert!(model.current_history_seeded);
-        assert_eq!(model.scroll, 0);
+        assert!(matches!(
+            &model.reading,
+            TranscriptReading::FollowTail
+        ));
+        assert!(render_transcript_rows(&mut model, 40, 4)
+            .iter()
+            .any(|row| row.contains("[system] system notice")));
 
         let buffer = render_buffer_at(&mut model, 40, 16);
         let user_row = (0..buffer.area.height)
@@ -10502,25 +11605,27 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         model.push(OutputKind::Content, &transcript, false);
-        render_buffer(&mut model);
         model.input = "/s".to_string();
         model.cursor = model.input.chars().count();
         let popup = model.completion_popup().expect("custom-binding popup");
         assert!(!popup.hint.contains("Tab complete"));
         assert!(!popup.hint.contains("Up/Down select"));
+        let before_page = render_transcript_rows(&mut model, 40, 4);
+        assert!(before_page.iter().any(|row| row.contains("line-39")));
 
         assert_eq!(
             model.handle_key(&KeyEvent::new(KeyCode::Up, KeyModifiers::NONE)),
             ModelKeyOutcome::Consumed
         );
-        assert_eq!(model.scroll, SCROLL_STEP);
+        let after_page_up = render_transcript_rows(&mut model, 40, 4);
+        assert_eq!(after_page_up.last(), before_page.first());
         assert_eq!(model.history_index, None);
         assert_eq!(model.selected_index, 0);
         assert_eq!(
             model.handle_key(&KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)),
             ModelKeyOutcome::Consumed
         );
-        assert_eq!(model.scroll, 0);
+        assert_eq!(render_transcript_rows(&mut model, 40, 4), before_page);
         assert_eq!(model.history_index, None);
         assert_eq!(
             model.handle_key(&KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)),
@@ -10554,22 +11659,24 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         model.push(OutputKind::Content, &transcript, false);
-        render_buffer(&mut model);
+        let at_bottom = render_transcript_rows(&mut model, 40, 4);
         assert!(!model.handle_mouse_scroll(true));
-        assert_eq!(model.scroll, 0);
+        assert_eq!(render_transcript_rows(&mut model, 40, 4), at_bottom);
 
         let mut enabled = CliConfig::default();
         enabled.enable_mouse_scroll = true;
         apply_test_view(&mut model, &enabled, &sessions, &history);
-        render_buffer(&mut model);
+        render_transcript_rows(&mut model, 40, 4);
         assert!(model.mouse_scroll_enabled);
         assert!(model.handle_mouse_scroll(true));
-        assert_eq!(model.scroll, SCROLL_STEP);
+        let after_wheel = render_transcript_rows(&mut model, 40, 4);
+        assert_eq!(&after_wheel[1..], &at_bottom[..at_bottom.len() - 1]);
 
         apply_test_view(&mut model, &config, &sessions, &history);
         assert!(!model.mouse_scroll_enabled);
+        let parked = render_transcript_rows(&mut model, 40, 4);
         assert!(!model.handle_mouse_scroll(true));
-        assert_eq!(model.scroll, SCROLL_STEP);
+        assert_eq!(render_transcript_rows(&mut model, 40, 4), parked);
     }
 
     #[test]

@@ -16,7 +16,9 @@ use crate::local_state::LocalState;
 use crate::state::{lock, new_turn_id, session_label, CliState};
 #[cfg(feature = "tui")]
 use crate::status::project_tui_status;
-use crate::surface::{AnswerOrigin, AnswerOutputHandle, InputEvent, OutputKind, Surface, UiView};
+use crate::surface::{
+    AnswerOrigin, AnswerOutputHandle, InputEvent, OutputKind, PrivateNoticeKind, Surface, UiView,
+};
 use crate::FRONTEND_SOURCE;
 use rcode_config_contract::{ConfigEditor, OverrideHint};
 use rcode_core::{
@@ -1313,13 +1315,19 @@ impl Ui {
     }
 
     async fn history_load_failure(&mut self) -> CoreResult<()> {
-        self.write_private("history file could not be loaded; history persistence disabled")
-            .await
+        self.write_private_notice(
+            PrivateNoticeKind::HistoryFailure,
+            "history file could not be loaded; history persistence disabled",
+        )
+        .await
     }
 
     async fn history_save_failure(&mut self) -> CoreResult<()> {
-        self.write_private("history file could not be saved; history persistence disabled")
-            .await
+        self.write_private_notice(
+            PrivateNoticeKind::HistoryFailure,
+            "history file could not be saved; history persistence disabled",
+        )
+        .await
     }
 
     #[cfg(feature = "tui")]
@@ -2904,17 +2912,38 @@ impl Ui {
             .await?;
         Ok(())
     }
-    /// Writes local private output without invoking generic hooks or publishing an event.
-    async fn write_private(&mut self, text: &str) -> CoreResult<()> {
+
+    /// Routes typed local feedback through the private surface path.
+    async fn write_private_notice(
+        &mut self,
+        kind: PrivateNoticeKind,
+        text: &str,
+    ) -> CoreResult<()> {
         if text.is_empty() {
             return Ok(());
         }
         self.finish_stream().await?;
-        self.surface.write_private(text).await
+        self.surface.write_private_notice(kind, text).await
+    }
+
+    /// Writes typed local configuration output on the private route.
+    async fn write_config(
+        &mut self,
+        output: crate::config_editor::PrivateOutput,
+    ) -> CoreResult<()> {
+        if output.text.is_empty() {
+            return Ok(());
+        }
+        self.finish_stream().await?;
+        self.surface.write_config(output).await
     }
 
     /// Writes reload feedback with one fresh, value-free editor-status observation.
-    async fn write_reload_notice(&mut self, mut text: String) -> CoreResult<()> {
+    async fn write_reload_notice(
+        &mut self,
+        kind: PrivateNoticeKind,
+        mut text: String,
+    ) -> CoreResult<()> {
         self.finish_stream().await?;
         if let Some(editor) = self.scope.service::<dyn ConfigEditor>() {
             if let Ok(status) = editor.status().await {
@@ -2923,7 +2952,7 @@ impl Ui {
                 }
             }
         }
-        self.surface.write_private(&text).await
+        self.surface.write_private_notice(kind, &text).await
     }
 
     async fn notice(&mut self, text: &str) -> CoreResult<bool> {
@@ -4281,10 +4310,13 @@ impl Ui {
             BusEvent::ConfigReloaded(payload) => {
                 self.apply_config()?;
                 self.apply_history_change().await?;
-                self.write_reload_notice(format!(
-                    "config reloaded: v{} -> v{}",
-                    payload.previous_version, payload.new_version
-                ))
+                self.write_reload_notice(
+                    PrivateNoticeKind::ReloadSuccess,
+                    format!(
+                        "config reloaded: v{} -> v{}",
+                        payload.previous_version, payload.new_version
+                    ),
+                )
                 .await?;
                 Ok(true)
             }
@@ -4292,8 +4324,11 @@ impl Ui {
                 // A rejected candidate leaves the effective snapshot unchanged; never retry
                 // history persistence from an automatic event.
                 self.apply_config()?;
-                self.write_reload_notice("config reload failed".to_string())
-                    .await?;
+                self.write_reload_notice(
+                    PrivateNoticeKind::ReloadFailure,
+                    "config reload failed".to_string(),
+                )
+                .await?;
                 Ok(true)
             }
         }
@@ -4488,7 +4523,11 @@ impl Ui {
             Ok(command) => command,
             Err(error) => {
                 if private_config {
-                    self.write_private(CONFIG_SYNTAX_ERROR).await?;
+                    self.write_config(crate::config_editor::PrivateOutput::with_role(
+                        CONFIG_SYNTAX_ERROR,
+                        crate::config_editor::PrivateRole::Error,
+                    ))
+                    .await?;
                 } else {
                     let message = crate::commands::usage_for_input(line, &self.command_specs)
                         .unwrap_or_else(|| error.to_string());
@@ -4504,7 +4543,11 @@ impl Ui {
                 Command::Invocation(invocation) if invocation.command_name == "/config"
             )
         {
-            self.write_private(CONFIG_SYNTAX_ERROR).await?;
+            self.write_config(crate::config_editor::PrivateOutput::with_role(
+                CONFIG_SYNTAX_ERROR,
+                crate::config_editor::PrivateRole::Error,
+            ))
+            .await?;
             self.finish_command().await?;
             return Ok(LineOutcome::Continue);
         }
@@ -4605,9 +4648,9 @@ impl Ui {
     async fn await_private_editor(
         &mut self,
         invocation: &CommandInvocation,
-    ) -> (String, Option<CoreError>) {
+    ) -> (crate::config_editor::PrivateOutput, Option<CoreError>) {
         enum WaitStep {
-            Output(String),
+            Output(crate::config_editor::PrivateOutput),
             ConfigChanged(bool),
             Event(CoreResult<Option<SequencedBusEvent>>),
             #[cfg(feature = "tui")]
@@ -4755,7 +4798,7 @@ impl Ui {
             return Ok(LineOutcome::Continue);
         };
         let (text, service_error) = self.await_private_editor(invocation).await;
-        self.write_private(&text).await?;
+        self.write_config(text).await?;
         self.finish_command().await?;
         drop(permit);
         if let Some(error) = service_error {
@@ -4849,8 +4892,11 @@ impl Ui {
         if reload_action {
             let _result = result;
             let terminal = reload_terminal.expect("reload action reserved its terminal route");
-            self.write_reload_notice(format_reload_terminal(&terminal))
-                .await?;
+            self.write_reload_notice(
+                reload_notice_kind(terminal.status),
+                format_reload_terminal(&terminal),
+            )
+            .await?;
             self.finish_command().await?;
             return Ok(LineOutcome::Continue);
         }
@@ -5317,8 +5363,11 @@ impl Ui {
                 .await?;
             self.apply_reload_terminal_history().await?;
             self.active_operations.remove(&operation_id);
-            self.write_reload_notice(format_reload_terminal(&terminal))
-                .await?;
+            self.write_reload_notice(
+                reload_notice_kind(terminal.status),
+                format_reload_terminal(&terminal),
+            )
+            .await?;
             return self.finish_command().await;
         };
         let future = reloader.reload_operation(operation);
@@ -5327,8 +5376,11 @@ impl Ui {
             .await?;
         self.apply_reload_terminal_history().await?;
         self.active_operations.remove(&operation_id);
-        self.write_reload_notice(format_reload_terminal(&terminal))
-            .await?;
+        self.write_reload_notice(
+            reload_notice_kind(terminal.status),
+            format_reload_terminal(&terminal),
+        )
+        .await?;
         self.finish_command().await
     }
 
@@ -5732,6 +5784,16 @@ fn command_argument<'invocation>(
         .iter()
         .find(|argument| argument.name == name)
         .map(|argument| argument.value.as_str())
+}
+
+
+fn reload_notice_kind(status: ReloadTerminalStatus) -> PrivateNoticeKind {
+    match status {
+        ReloadTerminalStatus::Failed(_) => PrivateNoticeKind::ReloadFailure,
+        ReloadTerminalStatus::Applied
+        | ReloadTerminalStatus::Partial
+        | ReloadTerminalStatus::Unchanged => PrivateNoticeKind::ReloadSuccess,
+    }
 }
 
 

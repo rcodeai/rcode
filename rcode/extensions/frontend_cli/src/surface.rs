@@ -38,6 +38,15 @@ pub(crate) enum OutputKind {
     Error,
 }
 
+/// Category for local private feedback routed to a result overlay when supported.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PrivateNoticeKind {
+    ReloadSuccess,
+    ReloadFailure,
+    HistoryFailure,
+}
+
+
 /// User intent produced by the active surface (`CLI-ACC-01`).
 #[cfg_attr(not(feature = "tui"), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -93,6 +102,23 @@ pub(crate) trait Surface: Send {
     /// Writes local feedback; surfaces without a private display route fall back to a notice.
     async fn write_private(&mut self, text: &str) -> CoreResult<()> {
         self.write(OutputKind::Notice, text, false).await
+    }
+
+    /// Writes typed private feedback; surfaces without an overlay keep the existing route.
+    async fn write_private_notice(
+        &mut self,
+        _kind: PrivateNoticeKind,
+        text: &str,
+    ) -> CoreResult<()> {
+        self.write_private(text).await
+    }
+
+    /// Writes typed private configuration output; plain surfaces keep its exact text.
+    async fn write_config(
+        &mut self,
+        output: crate::config_editor::PrivateOutput,
+    ) -> CoreResult<()> {
+        self.write_private(&output.text).await
     }
 
     /// Writes output scoped to a specific session (isolating into that session's transcript on TUI).
