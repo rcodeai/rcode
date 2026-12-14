@@ -28,7 +28,7 @@ The binary does not accept runtime flags or subcommands. It reads the selected T
 
 Without the `tui` Cargo feature, input is read one line at a time in the plain CLI. With `--features tui`, the full-screen TUI starts automatically only when **both** stdin and stdout are connected to interactive terminals (TTYs). If either stream is redirected or piped, the same build falls back to the plain line-oriented CLI.
 
-A normal non-empty line is sent as a prompt to the focused session. The recognized slash commands listed below are handled locally instead; an unknown slash command is reported as such rather than sent as a prompt.
+An ordinary non-empty line is sent as a prompt to the focused session. A recognized slash command is parsed and handled as a command instead; an unknown slash command is reported rather than sent as a prompt.
 
 ## Minimal provider configuration
 
@@ -53,14 +53,35 @@ The chatbot preset already supplies the JSONL session-store defaults (`backend =
 | Command | Action |
 | --- | --- |
 | `/help` | Show the command list. |
-| `/config` | Show the flat resolved CLI settings and shared frontend templates. |
+| `/config` | Show the flat resolved CLI settings and shared frontend templates. This command is local, read-only, and takes no arguments. |
 | `/new [title]` | Create a session with an optional title and focus it. |
 | `/sessions` | List known sessions and show which one is focused. |
 | `/switch <id>` | Focus a known session by its ID. |
-| `/close [id]` | Close the focused session, or the session with the given ID. |
+| `/close`<br>`/close confirm`<br>`/close <id> confirm` | Bare `/close` prints a warning. `/close confirm` deletes the focused session; `/close <id> confirm` deletes exactly the session with that ID. The `confirm` literal is case-sensitive. Quoting does not change the decoded value: `/close "confirm"` is still the focused-session form; `/close "confirm" confirm` targets the session whose ID is `confirm`. |
 | `/model`<br>`/model <provider/model[:level]> [fallbacks...]`<br>`/model fallbacks <list\|clear>`<br>`/model reset` | Show the focused session's model overrides; set its primary model with optional ordered fallbacks (omitting them uses configured fallbacks); change or clear only its fallback list; or reset both overrides to inherit `agent_runtime` defaults (`CLI-API-06`). |
 | `/reload` | Reload configuration from disk and environment variables. |
 | `/exit`, `/q` | Request a graceful exit; `/q` is an alias for `/exit`. |
+
+### Command input syntax
+
+After any leading Unicode whitespace, a line starts a slash command only when its source begins with an unquoted, unescaped literal `/` (`PROTO-API-08`). Quoting or escaping the slash does not invoke a command. Commands accept one line. Arguments are separated by Unicode whitespace outside quotes; adjacent unquoted, single-quoted, and double-quoted segments form one token. Single-quoted text is literal. Outside quotes, a backslash escapes the next character. Inside double quotes, `\"` and `\\` escape a quote and a backslash; a backslash before another character is kept literally. Empty quotes make an empty argument, while an unfinished quote or trailing escape is an error.
+
+The parser does not run a shell or perform variable, command, wildcard, pipe, redirect, or comment processing. For example, `$HOME` remains literal text. Extra arguments are rejected rather than ignored; a command accepts additional arguments only where its listed grammar allows them. `/new` treats the remaining text as one title, including unquoted multiword titles, and `/model` accepts the optional fallback arguments shown above.
+
+```text
+/new Sprint notes
+/new "Sprint notes"
+/new 'Sprint $HOME'
+/new "Sprint \"notes\""
+  /close confirm
+/close "confirm"
+/close confirm
+/close sess-1 confirm
+/close "confirm" confirm
+```
+
+For `/close`, the explicit session ID must be followed by `confirm`; an invalid explicit target is never replaced with the focused session. The older `/close confirm <id>` order is not accepted.
+When a live session is closed, `session.closed` reports only that live-state change; it does not confirm stored-data deletion. If deletion then fails, no `session.deleted` event is published. A stored-only session can be deleted without `session.closed`. The CLI changes known-session state, cached metadata, transcript, and focus only from accepted owner-published lifecycle events; `/new` focuses only on the `session.created` event correlated to that invocation. Returned IDs, `CommandOutput.content`, `is_error`, `extra`, direct results/errors, and publication receipts are inert informational data, not lifecycle evidence or triggers for follow-up actions. Plain text may still be displayed as inert output (`AGT-API-09`, `CLI-API-03`).
 
 ## Interrupts and shutdown
 
@@ -105,7 +126,7 @@ The TUI keybindings are available only when the binary is built with `--features
 
 ### Prompt completion and history
 
-The TUI provides floating slash-command completions and usage hints above the prompt. Type `/` to browse commands, then press `Tab` to complete the selected candidate; after `/switch ` or `/close `, `Tab` can complete a known session ID. While the popup is open, `Up` / `Down` selects candidates and `Esc` dismisses it. Use `Shift+Enter` (`newline`) to enter multi-line prompts. With the popup closed, `Up` / `Down` first move between input lines, then navigate input history and restore an unsent draft when moving past the newest entry. Each session has its own transcript, and focusing or switching sessions loads its persisted history; `PageUp` / `PageDown` browse the focused session's transcript.
+The TUI provides floating slash-command completions and usage hints above the prompt. Type `/` to browse commands, then press `Tab` to complete the selected candidate; after `/switch ` or `/close `, `Tab` can complete a known session ID. `/close ` also offers `confirm` for the focused-session form, and after an explicit ID it can complete the required `confirm` literal. While the popup is open, `Up` / `Down` selects candidates and `Esc` dismisses it. Use `Shift+Enter` (`newline`) to enter multi-line prompts. With the popup closed, `Up` / `Down` first move between input lines, then navigate input history and restore an unsent draft when moving past the newest entry. Each session has its own transcript, and focusing or switching sessions loads its persisted history; `PageUp` / `PageDown` browse the focused session's transcript.
 
 On TUI startup, `rcode` enables Kitty keyboard disambiguation (`DISAMBIGUATE_ESCAPE_CODES`), so terminals supporting the Kitty keyboard protocol—such as Kitty, Ghostty, WezTerm, Alacritty, iTerm2 with CSI-u, and Windows Terminal—can distinguish `Shift+Enter` from `Enter`. If your terminal or multiplexer does not forward modified `Enter` chords (for example, macOS Terminal.app or `tmux` without `extended-keys`), rebind `submit` (for example, `submit = "ctrl+s"`), which automatically defaults `newline` to `"enter"`, or set an explicit chord for `newline`.
 

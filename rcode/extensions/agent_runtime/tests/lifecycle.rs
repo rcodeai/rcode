@@ -6,7 +6,7 @@ mod common;
 
 use common::{
     as_provider, as_store, config_document, text_response, within, FakeProvider, Gate, Harness,
-    MemoryStore, Respond, STORE_IDENTITY,
+    MemoryStore, Respond, TestProviderPlugin, STORE_IDENTITY,
 };
 use rcode_agent_runtime::{create_extension, AgentRuntimeConfig};
 use rcode_core::{
@@ -14,9 +14,10 @@ use rcode_core::{
     EngineBuilder, EventReceiver, EventTopic, InMemoryCheckpointBackend, Scope, ScopeFilter,
 };
 use rcode_protocol::{
-    keys, session_metadata_keys, topics, AgentId, DialogMessage, ModelSpec, ProviderRegistry, Role,
-    SessionController, SessionId, SessionMeta, SessionStore, StatusBarRegistry,
-    StatusBarUpdatedEvent, SubagentSpawner, ToolRegistry, TurnCompletionStatus, TurnId,
+    keys, session_metadata_keys, topics, AgentId, DialogMessage, ModelFieldPatch, ModelSpec,
+    Role, SessionController, SessionId, SessionMeta, SessionModelPatch, SessionStore,
+    StatusBarRegistry, StatusBarUpdatedEvent, SubagentSpawner, ToolRegistry,
+    TurnCompletionStatus, TurnId,
     TurnSubmittedEvent,
 };
 use std::collections::BTreeMap;
@@ -115,7 +116,12 @@ async fn engine_lifecycle_runs_a_turn_and_closes_sessions() {
             default_model: "fake-model".to_string(),
             ..AgentRuntimeConfig::default()
         };
+        let provider_plugin = Arc::new(TestProviderPlugin::default());
+        let provider_plugin_extension: Arc<dyn rcode_core::Extension> =
+            provider_plugin.clone();
         let engine = EngineBuilder::new()
+            .register_arc(provider_plugin_extension)
+            .expect("register test provider plugin")
             .register_arc(create_extension().unwrap())
             .expect("register extension")
             .with_initial_config(config_document(&config))
@@ -128,7 +134,6 @@ async fn engine_lifecycle_runs_a_turn_and_closes_sessions() {
         ))
         .expect("in-memory checkpoint backend");
 
-        let providers = Arc::new(ProviderRegistry::new());
         let responder: Respond = Arc::new(
             |_scope: Scope,
              request: rcode_protocol::LlmRequest,
@@ -148,11 +153,7 @@ async fn engine_lifecycle_runs_a_turn_and_closes_sessions() {
             },
         );
         let provider = FakeProvider::new("fake", responder);
-        providers
-            .register(common::as_provider(Arc::clone(&provider)))
-            .expect("register provider");
-        root.register_service::<ProviderRegistry>(Arc::clone(&providers))
-            .unwrap();
+        provider_plugin.declare_provider(common::as_provider(Arc::clone(&provider)));
         root.register_service::<ToolRegistry>(Arc::new(ToolRegistry::new()))
             .unwrap();
 
@@ -179,14 +180,12 @@ async fn engine_lifecycle_runs_a_turn_and_closes_sessions() {
             .unwrap();
 
         let engine_task = tokio::spawn(async move { engine.run().await });
-        let meta = controller
-            .create_session(None, Vec::new(), BTreeMap::new())
-            .await
-            .expect("create session");
+        let meta = controller.create_session(common::operation_context(), None, Vec::new(), BTreeMap::new()).await.expect("create session").outcome;
         let created_event = created.recv().await.expect("session created event");
         assert_eq!(created_event.payload.meta.session_id, meta.session_id);
         assert_live_count_updated(&mut status_updates, &root).await;
 
+        let operation_id = common::operation_id();
         root.event_bus()
             .publish(
                 &topics::SESSION_TURN_SUBMITTED,
@@ -198,6 +197,7 @@ async fn engine_lifecycle_runs_a_turn_and_closes_sessions() {
                     turn_id: TurnId::new("engine-turn"),
                     input: "hi".to_string(),
                     source_frontend: "test".to_string(),
+                    operation_id: Some(operation_id.clone()),
                 },
             )
             .await
@@ -205,6 +205,7 @@ async fn engine_lifecycle_runs_a_turn_and_closes_sessions() {
         let completed_event = Harness::next_completion(&mut completed, &TurnId::new("engine-turn")).await;
         assert_eq!(completed_event.status, TurnCompletionStatus::Completed);
         assert_eq!(completed_event.final_content.as_deref(), Some("echo:hi"));
+        assert_eq!(completed_event.operation_id, Some(operation_id));
 
         root.cancel();
         engine_task
@@ -243,9 +244,7 @@ async fn auto_create_session_routes_turn_into_a_new_session() {
         );
         let provider = FakeProvider::new("fake", responder);
         let harness = Harness::start(&config, |_root, providers, _tools| {
-            providers
-                .register(common::as_provider(Arc::clone(&provider)))
-                .unwrap();
+            providers.declare_provider(common::as_provider(Arc::clone(&provider)));
         })
         .await;
 
@@ -298,9 +297,7 @@ async fn unknown_session_without_auto_create_reports_a_failed_turn() {
         );
         let provider = FakeProvider::new("fake", responder);
         let harness = Harness::start(&config, |_root, providers, _tools| {
-            providers
-                .register(common::as_provider(Arc::clone(&provider)))
-                .unwrap();
+            providers.declare_provider(common::as_provider(Arc::clone(&provider)));
         })
         .await;
 
@@ -351,16 +348,13 @@ async fn concurrent_session_creation_limit_is_enforced_and_released_on_close() {
             },
         );
         let harness = Harness::start(&config, |_root, providers, _tools| {
-            providers
-                .register(common::as_provider(FakeProvider::new("fake", responder)))
-                .unwrap();
+            providers.declare_provider(common::as_provider(FakeProvider::new("fake", responder)));
         })
         .await;
 
         let first = harness.create_session().await;
         let error = harness
-            .controller
-            .create_session(None, Vec::new(), BTreeMap::new())
+            .controller.create_session(common::operation_context(), None, Vec::new(), BTreeMap::new())
             .await
             .expect_err("second session must hit the limit");
         match error {
@@ -374,8 +368,7 @@ async fn concurrent_session_creation_limit_is_enforced_and_released_on_close() {
         let mut closed = harness.subscribe(&topics::SESSION_CLOSED);
         let mut status_updates = subscribe_root_status_updates(&harness);
         harness
-            .controller
-            .close_session(&first.session_id, "done".to_string())
+            .controller.close_session(common::operation_context(), &first.session_id, "done".to_string())
             .await
             .expect("close session");
         let closed_event = closed.recv().await.expect("closed event");
@@ -383,10 +376,7 @@ async fn concurrent_session_creation_limit_is_enforced_and_released_on_close() {
         assert_live_count_updated(&mut status_updates, &harness.root).await;
 
         let second = harness
-            .controller
-            .create_session(None, Vec::new(), BTreeMap::new())
-            .await
-            .expect("limit slot must be released");
+            .controller.create_session(common::operation_context(), None, Vec::new(), BTreeMap::new()).await.expect("limit slot must be released").outcome;
         assert_ne!(second.session_id, first.session_id);
         assert_live_count_updated(&mut status_updates, &harness.root).await;
         assert_eq!(harness.controller.list_active_sessions().await.unwrap().len(), 1);
@@ -425,9 +415,7 @@ async fn fallback_store_keeps_history_within_the_internal_store() {
         );
         let provider = FakeProvider::new("fake", responder);
         let harness = Harness::start(&config, |root, providers, _tools| {
-            providers
-                .register(common::as_provider(Arc::clone(&provider)))
-                .unwrap();
+            providers.declare_provider(common::as_provider(Arc::clone(&provider)));
             assert!(root.service::<dyn rcode_protocol::SessionStore>().is_none());
         })
         .await;
@@ -458,7 +446,7 @@ async fn fallback_store_keeps_history_within_the_internal_store() {
 }
 
 #[tokio::test]
-async fn create_session_with_receipt_returns_the_actual_publication_id() {
+async fn create_session_events_are_correlated_to_the_root_operation() {
     within(async {
         let config = AgentRuntimeConfig {
             default_provider: "fake".to_string(),
@@ -466,36 +454,43 @@ async fn create_session_with_receipt_returns_the_actual_publication_id() {
         };
         let harness = Harness::start(&config, |_root, _providers, _tools| {}).await;
         let mut created = harness.subscribe(&topics::SESSION_CREATED);
+        let mut activity = harness.subscribe(&topics::ACTIVITY_COMPLETED);
         let mut status_updates = subscribe_root_status_updates(&harness);
 
-        let (meta, receipt) = harness
+        let (operation, operation_id) = common::operation_context_with_id();
+        let result = harness
             .controller
-            .create_session_with_receipt(None, Vec::new(), BTreeMap::new())
+            .create_session(operation, None, Vec::new(), BTreeMap::new())
             .await
-            .expect("create with receipt");
+            .expect("create session");
         let envelope = created.recv().await.expect("session created event");
         assert_live_count_updated(&mut status_updates, &harness.root).await;
-        assert_eq!(envelope.payload.meta.session_id, meta.session_id);
+        assert_eq!(result.operation_id, operation_id);
+        assert_eq!(envelope.payload.meta.session_id, result.outcome.session_id);
         assert_eq!(
-            receipt,
-            Some(envelope.id),
-            "the receipt must be the exact session.created publication ID"
+            envelope.payload.operation_id,
+            Some(operation_id.clone())
         );
+        let completion = activity.recv().await.expect("create activity completion");
+        assert_eq!(completion.payload.operation_id, operation_id);
+        assert_eq!(completion.payload.kind, "session.create");
 
-        // The receipt-bearing companion shares create_session semantics: one event per create.
-        let (second_meta, second_receipt) = harness
+        let (second_operation, second_operation_id) = common::operation_context_with_id();
+        let second_result = harness
             .controller
-            .create_session_with_receipt(None, Vec::new(), BTreeMap::new())
+            .create_session(second_operation, None, Vec::new(), BTreeMap::new())
             .await
-            .expect("second create with receipt");
+            .expect("second create session");
         let second_envelope = created.recv().await.expect("second session created event");
         assert_live_count_updated(&mut status_updates, &harness.root).await;
+        assert_ne!(second_result.operation_id, result.operation_id);
         assert_eq!(
-            second_envelope.payload.meta.session_id,
-            second_meta.session_id
+            second_envelope.payload.operation_id,
+            Some(second_operation_id.clone())
         );
-        assert_eq!(second_receipt, Some(second_envelope.id));
-        assert_ne!(second_envelope.id, envelope.id);
+        let second_completion = activity.recv().await.expect("second activity completion");
+        assert_eq!(second_completion.payload.operation_id, second_operation_id);
+        assert_eq!(second_completion.payload.kind, "session.create");
         harness.stop().await;
     })
     .await;
@@ -516,8 +511,7 @@ async fn failed_session_created_publication_invalidates_insert_and_rollback() {
         let mut status_updates = subscribe_root_status_updates(&harness);
 
         let error = harness
-            .controller
-            .create_session(None, Vec::new(), BTreeMap::new())
+            .controller.create_session(common::operation_context(), None, Vec::new(), BTreeMap::new())
             .await
             .expect_err("the conflicting session.created topic must fail publication");
         assert!(matches!(error, CoreError::EventTypeMismatch { .. }));
@@ -584,10 +578,7 @@ async fn attach_session_admits_a_stored_session_via_a_standalone_leased_read() {
         let mut status_updates = harness.subscribe(&topics::STATUS_BAR_UPDATED);
 
         let attached = harness
-            .controller
-            .attach_session(&stored.session_id)
-            .await
-            .expect("attach stored session");
+            .controller.attach_session(common::operation_context(), &stored.session_id).await.expect("attach stored session").outcome;
         assert_eq!(attached, stored);
         assert_live_count_updated(&mut status_updates, &harness.root).await;
         let attached_update = status_updates.recv().await.expect("scoped attach invalidation");
@@ -635,10 +626,7 @@ async fn attach_session_admits_a_stored_session_via_a_standalone_leased_read() {
         // Attach publishes no `session.created`: after a later create, the next event is that
         // create, never the attach.
         let new_meta = harness
-            .controller
-            .create_session(None, Vec::new(), BTreeMap::new())
-            .await
-            .expect("create a live session");
+            .controller.create_session(common::operation_context(), None, Vec::new(), BTreeMap::new()).await.expect("create a live session").outcome;
         let next_event = created.recv().await.expect("next session.created event");
         assert_eq!(
             next_event.payload.meta.session_id, new_meta.session_id,
@@ -651,10 +639,7 @@ async fn attach_session_admits_a_stored_session_via_a_standalone_leased_read() {
         let acquired_before = store.internal_lease_acquisitions();
         let lease_calls_before = store.lease_session_calls();
         let again = harness
-            .controller
-            .attach_session(&stored.session_id)
-            .await
-            .expect("second attach");
+            .controller.attach_session(common::operation_context(), &stored.session_id).await.expect("second attach").outcome;
         assert_eq!(again, stored);
         assert_eq!(store.load_session_calls(), load_before);
         assert_eq!(store.internal_lease_acquisitions(), acquired_before);
@@ -676,8 +661,7 @@ async fn attach_session_admits_a_stored_session_via_a_standalone_leased_read() {
 
         let missing = SessionId::new("missing-session");
         match harness
-            .controller
-            .attach_session(&missing)
+            .controller.attach_session(common::operation_context(), &missing)
             .await
             .expect_err("missing stored session must fail")
         {
@@ -686,8 +670,7 @@ async fn attach_session_admits_a_stored_session_via_a_standalone_leased_read() {
         }
         assert_no_live_count_update(&mut status_updates).await;
         let closed = harness
-            .controller
-            .close_session(&stored.session_id, "test close".to_string())
+            .controller.close_session(common::operation_context(), &stored.session_id, "test close".to_string())
             .await;
         assert!(closed.is_ok());
         assert_live_count_updated(&mut status_updates, &harness.root).await;
@@ -702,10 +685,7 @@ async fn attach_session_admits_a_stored_session_via_a_standalone_leased_read() {
 
         let load_before = store.load_session_calls();
         let reattached = harness
-            .controller
-            .attach_session(&stored.session_id)
-            .await
-            .expect("reattach the same stored session");
+            .controller.attach_session(common::operation_context(), &stored.session_id).await.expect("reattach the same stored session").outcome;
         assert_eq!(reattached, stored);
         assert_eq!(store.load_session_calls(), load_before + 1);
         assert_live_count_updated(&mut status_updates, &harness.root).await;
@@ -819,12 +799,12 @@ async fn concurrent_attaches_yield_one_live_handle_and_one_store_read() {
         });
         let mut status_updates = harness.subscribe(&topics::STATUS_BAR_UPDATED);
         let (first, second) = tokio::join!(
-            harness.controller.attach_session(&stored.session_id),
-            harness.controller.attach_session(&stored.session_id),
+            harness.controller.attach_session(common::operation_context(), &stored.session_id),
+            harness.controller.attach_session(common::operation_context(), &stored.session_id),
         );
         opener.await.expect("opener task joins");
-        assert_eq!(first.expect("first attach"), stored);
-        assert_eq!(second.expect("second attach"), stored);
+        assert_eq!(first.expect("first attach").outcome, stored);
+        assert_eq!(second.expect("second attach").outcome, stored);
         assert_live_count_updated(&mut status_updates, &harness.root).await;
         let scoped_update = status_updates.recv().await.expect("scoped attach invalidation");
         let live_status = harness
@@ -940,9 +920,7 @@ async fn agent_context_state_is_published_on_the_main_agent_scope() {
             ..AgentRuntimeConfig::default()
         };
         let harness = Harness::start(&config, |_root, providers, _tools| {
-            providers
-                .register(common::as_provider(Arc::clone(&provider)))
-                .unwrap();
+            providers.declare_provider(common::as_provider(Arc::clone(&provider)));
         })
         .await;
         let meta = harness.create_session().await;
@@ -1021,9 +999,7 @@ async fn status_providers_reflect_live_session_context_and_completion() {
         let provider = FakeProvider::new("fake", responder);
         let setup_provider = Arc::clone(&provider);
         let harness = Harness::start(&config, move |_root, providers, _tools| {
-            providers
-                .register(as_provider(setup_provider))
-                .expect("register fake provider");
+            providers.declare_provider(as_provider(setup_provider));
         })
         .await;
         let statuses = harness
@@ -1037,25 +1013,25 @@ async fn status_providers_reflect_live_session_context_and_completion() {
         }
 
         let focused = harness
-            .controller
-            .create_session(Some("Focused session".to_string()), Vec::new(), BTreeMap::new())
-            .await
-            .expect("create focused session");
+            .controller.create_session(common::operation_context(), Some("Focused session".to_string()), Vec::new(), BTreeMap::new()).await.expect("create focused session").outcome;
         let background = harness
+            .controller.create_session(common::operation_context(), None, Vec::new(), BTreeMap::new()).await.expect("create background session").outcome;
+        let update = harness
             .controller
-            .create_session(None, Vec::new(), BTreeMap::new())
-            .await
-            .expect("create background session");
-        let mut metadata = focused.metadata.clone();
-        metadata.insert(
-            session_metadata_keys::MODEL.to_string(),
-            "selected/selected-model:high".to_string(),
-        );
-        harness
-            .controller
-            .update_session_metadata(&focused.session_id, metadata)
+            .patch_session_model(
+                common::operation_context(),
+                &focused.session_id,
+                SessionModelPatch {
+                    primary: ModelFieldPatch::Set(
+                        ModelSpec::parse("selected/selected-model:high")
+                            .expect("valid selected model"),
+                    ),
+                    fallbacks: ModelFieldPatch::Preserve,
+                },
+            )
             .await
             .expect("update session model");
+        assert!(update.outcome.changed);
 
         let focused_items = statuses.items(&harness.root, Some(&focused.session_id));
         assert_eq!(
@@ -1194,23 +1170,15 @@ async fn stored_session_discovery_uses_configured_and_fallback_stores() {
 
         let fallback = Harness::start(&AgentRuntimeConfig::default(), |_, _, _| {}).await;
         let first = fallback
-            .controller
-            .create_session(Some("First".to_string()), Vec::new(), BTreeMap::new())
-            .await
-            .unwrap();
+            .controller.create_session(common::operation_context(), Some("First".to_string()), Vec::new(), BTreeMap::new()).await.unwrap().outcome;
         let second = fallback
-            .controller
-            .create_session(Some("Second".to_string()), Vec::new(), BTreeMap::new())
+            .controller.create_session(common::operation_context(), Some("Second".to_string()), Vec::new(), BTreeMap::new()).await.unwrap().outcome;
+        fallback
+            .controller.close_session(common::operation_context(), &first.session_id, "test close".to_string())
             .await
             .unwrap();
         fallback
-            .controller
-            .close_session(&first.session_id, "test close".to_string())
-            .await
-            .unwrap();
-        fallback
-            .controller
-            .close_session(&second.session_id, "test close".to_string())
+            .controller.close_session(common::operation_context(), &second.session_id, "test close".to_string())
             .await
             .unwrap();
         let stored = fallback
@@ -1286,31 +1254,19 @@ async fn live_session_status_reports_typed_snapshots_and_busy_transitions() {
         let store = MemoryStore::new();
         let setup_store = Arc::clone(&store);
         let harness = Harness::start(&config, move |root, providers, _tools| {
-            providers
-                .register(as_provider(setup_provider))
-                .expect("register fake provider");
+            providers.declare_provider(as_provider(setup_provider));
             root.register_service::<dyn SessionStore>(as_store(setup_store))
                 .unwrap();
         })
         .await;
 
         let focused = harness
-            .controller
-            .create_session(
-                Some("Focused".to_string()),
-                Vec::new(),
-                BTreeMap::from([(
-                    session_metadata_keys::MODEL.to_string(),
-                    "fake/selected-model:high".to_string(),
-                )]),
-            )
-            .await
-            .unwrap();
+            .controller.create_session(common::operation_context(), Some("Focused".to_string()), Vec::new(), BTreeMap::from([(
+        session_metadata_keys::MODEL.to_string(),
+        "fake/selected-model:high".to_string(),
+                )])).await.unwrap().outcome;
         let background = harness
-            .controller
-            .create_session(None, Vec::new(), BTreeMap::new())
-            .await
-            .unwrap();
+            .controller.create_session(common::operation_context(), None, Vec::new(), BTreeMap::new()).await.unwrap().outcome;
         let mut invalid = stored_meta("invalid-primary-model");
         invalid.metadata.insert(
             session_metadata_keys::MODEL.to_string(),
@@ -1318,10 +1274,7 @@ async fn live_session_status_reports_typed_snapshots_and_busy_transitions() {
         );
         store.create_session(invalid.clone()).await.unwrap();
         harness
-            .controller
-            .attach_session(&invalid.session_id)
-            .await
-            .expect("attach stored metadata with an invalid primary model");
+            .controller.attach_session(common::operation_context(), &invalid.session_id).await.expect("attach stored metadata with an invalid primary model").outcome;
         let invalid_status = harness
             .controller
             .read_live_session_status(&invalid.session_id, false)

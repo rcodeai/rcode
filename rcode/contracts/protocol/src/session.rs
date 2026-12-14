@@ -1,0 +1,903 @@
+//! Session storage/control and subagent spawning service contracts.
+//!
+//! Spec: PROTO-API-06, PROTO-API-12, PROTO-DEC-03
+
+use crate::{
+    child_history_prefix, AgentId, ContextMode, DialogMessage, ModelSpec, SessionId, SessionMeta,
+    SessionPromptCache, ThinkingLevel, TokenMeasurements, TokenUsage, TurnCompletionStatus, TurnId,
+    TurnDisplayAnchor, WorkspacePolicy,
+};
+use crate::{OperationContext, OperationResult, TurnCompletedEvent};
+use rcode_core::{CoreError, CoreResult, Scope, ScopeId};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::num::NonZeroU64;
+use std::sync::Arc;
+
+/// Default number of records returned by a turn-metrics page.
+pub const TURN_METRICS_PAGE_DEFAULT_LIMIT: usize = 32;
+/// Maximum number of records returned by a turn-metrics page.
+pub const TURN_METRICS_PAGE_MAX_LIMIT: usize = 64;
+
+/// A normalized count with per-dimension response coverage.
+///
+/// Spec: PROTO-API-06
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnMetricCount {
+    pub known_sum: u64,
+    pub reported_responses: u64,
+    pub overflowed: bool,
+}
+
+impl TurnMetricCount {
+    fn observe(&mut self, value: u64) {
+        match self.known_sum.checked_add(value) {
+            Some(sum) => self.known_sum = sum,
+            None => {
+                self.known_sum = u64::MAX;
+                self.overflowed = true;
+            }
+        }
+        match self.reported_responses.checked_add(1) {
+            Some(count) => self.reported_responses = count,
+            None => {
+                self.reported_responses = u64::MAX;
+                self.overflowed = true;
+            }
+        }
+    }
+
+    fn merge(&mut self, other: &Self) {
+        match self.known_sum.checked_add(other.known_sum) {
+            Some(sum) => self.known_sum = sum,
+            None => {
+                self.known_sum = u64::MAX;
+                self.overflowed = true;
+            }
+        }
+        match self.reported_responses.checked_add(other.reported_responses) {
+            Some(count) => self.reported_responses = count,
+            None => {
+                self.reported_responses = u64::MAX;
+                self.overflowed = true;
+            }
+        }
+        self.overflowed |= other.overflowed;
+    }
+
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+
+/// Paired output-token and elapsed-stream-time totals for responses with both measurements.
+///
+/// `reported_responses` counts only pairs with positive measured output and stream duration.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnStreamOutputMetrics {
+    pub output_tokens: u64,
+    pub duration_ns: u64,
+    pub reported_responses: u64,
+    pub overflowed: bool,
+}
+
+impl TurnStreamOutputMetrics {
+
+    fn merge(&mut self, other: &Self) {
+        match self.output_tokens.checked_add(other.output_tokens) {
+            Some(sum) => self.output_tokens = sum,
+            None => {
+                self.output_tokens = u64::MAX;
+                self.overflowed = true;
+            }
+        }
+        match self.duration_ns.checked_add(other.duration_ns) {
+            Some(sum) => self.duration_ns = sum,
+            None => {
+                self.duration_ns = u64::MAX;
+                self.overflowed = true;
+            }
+        }
+        match self.reported_responses.checked_add(other.reported_responses) {
+            Some(count) => self.reported_responses = count,
+            None => {
+                self.reported_responses = u64::MAX;
+                self.overflowed = true;
+            }
+        }
+        self.overflowed |= other.overflowed;
+    }
+}
+
+/// Paired output-token and successful streamed-request duration totals for responses with both
+/// measurements.
+///
+/// `reported_responses` counts only pairs with positive output tokens and request duration.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnRequestOutputMetrics {
+    pub output_tokens: u64,
+    pub duration_ns: u64,
+    pub reported_responses: u64,
+    pub overflowed: bool,
+}
+
+impl TurnRequestOutputMetrics {
+    fn observe(&mut self, output_tokens: u64, duration_ns: NonZeroU64) {
+        match self.output_tokens.checked_add(output_tokens) {
+            Some(sum) => self.output_tokens = sum,
+            None => {
+                self.output_tokens = u64::MAX;
+                self.overflowed = true;
+            }
+        }
+        match self.duration_ns.checked_add(duration_ns.get()) {
+            Some(sum) => self.duration_ns = sum,
+            None => {
+                self.duration_ns = u64::MAX;
+                self.overflowed = true;
+            }
+        }
+        match self.reported_responses.checked_add(1) {
+            Some(count) => self.reported_responses = count,
+            None => {
+                self.reported_responses = u64::MAX;
+                self.overflowed = true;
+            }
+        }
+    }
+
+    fn merge(&mut self, other: &Self) {
+        match self.output_tokens.checked_add(other.output_tokens) {
+            Some(sum) => self.output_tokens = sum,
+            None => {
+                self.output_tokens = u64::MAX;
+                self.overflowed = true;
+            }
+        }
+        match self.duration_ns.checked_add(other.duration_ns) {
+            Some(sum) => self.duration_ns = sum,
+            None => {
+                self.duration_ns = u64::MAX;
+                self.overflowed = true;
+            }
+        }
+        match self.reported_responses.checked_add(other.reported_responses) {
+            Some(count) => self.reported_responses = count,
+            None => {
+                self.reported_responses = u64::MAX;
+                self.overflowed = true;
+            }
+        }
+        self.overflowed |= other.overflowed;
+    }
+}
+
+
+/// Exclusive metrics accumulated for one turn execution.
+///
+/// Spec: PROTO-API-06
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnMetricsTotals {
+    pub completed_responses: u64,
+    pub tool_successes: u64,
+    pub tool_failures: u64,
+    pub input_tokens: TurnMetricCount,
+    pub output_tokens: TurnMetricCount,
+    pub cache_read_input_tokens: TurnMetricCount,
+    pub cache_write_input_tokens: TurnMetricCount,
+    #[serde(default, skip_serializing_if = "TurnMetricCount::is_empty")]
+    pub uncached_input_tokens: TurnMetricCount,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_output: Option<TurnStreamOutputMetrics>,
+
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_output: Option<TurnRequestOutputMetrics>,
+}
+
+impl TurnMetricsTotals {
+    /// Adds one completed provider response and its known token dimensions.
+    pub fn observe_provider(&mut self, measurements: TokenMeasurements) {
+        self.completed_responses = self.completed_responses.saturating_add(1);
+        if let Some(value) = measurements.input_tokens {
+            self.input_tokens.observe(value);
+        }
+        if let Some(value) = measurements.output_tokens {
+            self.output_tokens.observe(value);
+        }
+        if let Some(value) = measurements.cache_read_input_tokens {
+            self.cache_read_input_tokens.observe(value);
+        }
+        if let Some(value) = measurements.cache_write_input_tokens {
+            self.cache_write_input_tokens.observe(value);
+        }
+        if let Some(value) = measurements
+            .input_tokens
+            .zip(measurements.cache_read_input_tokens)
+            .and_then(|(input, cached)| input.checked_sub(cached))
+        {
+            self.uncached_input_tokens.observe(value);
+        }
+    }
+
+    /// Adds one completed provider response and its paired positive successful-request output
+    /// measurement, when both output tokens and request duration are available.
+    pub fn observe_provider_with_request_output(
+        &mut self,
+        measurements: TokenMeasurements,
+        request_output_duration_ns: Option<NonZeroU64>,
+    ) {
+        self.observe_provider(measurements);
+
+        if let (Some(output_tokens), Some(duration_ns)) = (
+            measurements.output_tokens.filter(|tokens| *tokens > 0),
+            request_output_duration_ns,
+        ) {
+            self.request_output
+                .get_or_insert_with(TurnRequestOutputMetrics::default)
+                .observe(output_tokens, duration_ns);
+        }
+    }
+
+    fn merge(&mut self, other: &Self) {
+        self.completed_responses = self
+            .completed_responses
+            .saturating_add(other.completed_responses);
+        self.tool_successes = self.tool_successes.saturating_add(other.tool_successes);
+        self.tool_failures = self.tool_failures.saturating_add(other.tool_failures);
+        self.input_tokens.merge(&other.input_tokens);
+        self.output_tokens.merge(&other.output_tokens);
+        self.cache_read_input_tokens
+            .merge(&other.cache_read_input_tokens);
+        self.cache_write_input_tokens
+            .merge(&other.cache_write_input_tokens);
+        self.uncached_input_tokens
+            .merge(&other.uncached_input_tokens);
+        if let Some(other) = other.stream_output {
+            match &mut self.stream_output {
+                Some(stream_output) => stream_output.merge(&other),
+                None => self.stream_output = Some(other),
+            }
+        }
+        if let Some(other) = other.request_output {
+            match &mut self.request_output {
+                Some(request_output) => request_output.merge(&other),
+                None => self.request_output = Some(other),
+            }
+        }
+    }
+}
+
+
+/// Terminal metrics for one root or subagent execution.
+///
+/// Spec: PROTO-API-06
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnMetricsRecord {
+    pub record_id: String,
+    pub parent_record_id: Option<String>,
+    pub agent_id: AgentId,
+    pub turn_id: TurnId,
+    pub status: TurnCompletionStatus,
+    pub completed_at_ms: u64,
+    pub duration_ms: u64,
+    pub totals: TurnMetricsTotals,
+}
+/// One execution record with its optional exact input-plus-output token total.
+///
+/// Spec: PROTO-API-06
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnMetricsView {
+    /// Serialized as the record's fields, not a nested `record` object.
+    #[serde(flatten)]
+    pub record: TurnMetricsRecord,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_tokens: Option<u64>,
+}
+
+impl From<TurnMetricsRecord> for TurnMetricsView {
+    fn from(record: TurnMetricsRecord) -> Self {
+        let totals = &record.totals;
+        let total_tokens = if totals.completed_responses > 0
+            && totals.completed_responses < u64::MAX
+            && totals.input_tokens.reported_responses == totals.completed_responses
+            && !totals.input_tokens.overflowed
+            && totals.output_tokens.reported_responses == totals.completed_responses
+            && !totals.output_tokens.overflowed
+        {
+            totals
+                .input_tokens
+                .known_sum
+                .checked_add(totals.output_tokens.known_sum)
+        } else {
+            None
+        };
+
+        Self {
+            record,
+            total_tokens,
+        }
+    }
+}
+
+/// One append-ordered page of session turn-metrics records.
+///
+/// Spec: PROTO-API-06
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnMetricsPage {
+    pub records: Vec<TurnMetricsView>,
+    pub next_cursor: Option<String>,
+}
+
+/// Append-ordered session aggregate of independent turn metric records.
+///
+/// Spec: PROTO-API-06
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnMetricsSummary {
+    pub root_turns: u64,
+    pub subagent_turns: u64,
+    pub totals: TurnMetricsTotals,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent_totals: Option<TurnMetricsTotals>,
+    pub last_root_turn: Option<TurnMetricsRecord>,
+}
+
+impl TurnMetricsSummary {
+    /// Adds one record once, preserving append order for the last root turn.
+    pub fn push(&mut self, record: &TurnMetricsRecord) {
+        if record.parent_record_id.is_some() {
+            self.subagent_turns = self.subagent_turns.saturating_add(1);
+            if let Some(totals) = &mut self.subagent_totals {
+                totals.merge(&record.totals);
+            }
+        } else {
+            self.root_turns = self.root_turns.saturating_add(1);
+            self.last_root_turn = Some(record.clone());
+        }
+        self.totals.merge(&record.totals);
+    }
+}
+
+/// A field-level patch for one reserved session model setting.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelFieldPatch<T> {
+    Preserve,
+    Clear,
+    Set(T),
+}
+
+/// Independent patches for the primary model and fallback list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionModelPatch {
+    pub primary: ModelFieldPatch<ModelSpec>,
+    pub fallbacks: ModelFieldPatch<Vec<ModelSpec>>,
+}
+
+/// Outcome of an atomic durable session deletion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StoreDeleteOutcome {
+    Deleted,
+    NotFound,
+}
+
+/// Authoritative metadata and mutation status from a model patch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoreModelPatchOutcome {
+    pub meta: SessionMeta,
+    pub changed: bool,
+}
+
+/// Message persistence backend registered as a root `Service`.
+///
+/// Session errors use the existing `CoreError::External` variant populated with the store
+/// implementation's extension identity (`PROTO-API-06`). All message access happens through the
+/// session-bound [`SessionLease`], never directly through this store.
+///
+/// Spec: PROTO-API-06
+#[async_trait::async_trait]
+pub trait SessionStore: Send + Sync {
+    /// Creates a session. The implementation takes the per-session lease internally, waiting
+    /// cancellation-safely; a duplicate `SessionId` MUST fail without overwriting existing
+    /// metadata or history (`PROTO-API-06`).
+    async fn create_session(&self, meta: SessionMeta) -> CoreResult<()>;
+    /// Passive list of committed session metadata in the backend's namespace, sorted ascending by
+    /// `SessionId`. It reflects storage, not liveness, acquires no session lease, and for a shared
+    /// backend includes sessions created by any cooperating process. It is a non-atomic snapshot:
+    /// an entry whose session is deleted by a cooperating process before its metadata is read is
+    /// skipped rather than failing the listing, an absent namespace root yields an empty list, and
+    /// any other failure is returned as the listing error (`PROTO-API-06`).
+    async fn list_sessions(&self) -> CoreResult<Vec<SessionMeta>>;
+    /// Standalone read of one session's committed metadata: acquires that session's lease
+    /// internally, waiting cancellation-safely like any other acquirer, and releases it before
+    /// returning. Callers that already hold the session's [`SessionLease`] MUST use lease-bound
+    /// operations instead; this method never re-enters an existing lease. A missing session
+    /// returns the store's `CoreError::External` identity error.
+    async fn load_session(&self, session_id: &SessionId) -> CoreResult<SessionMeta>;
+    /// Updates a stored session's `metadata` map under its internally acquired exclusive lease.
+    /// The default returns `CoreError::External` for stores that do not support updates.
+    ///
+    /// Spec: PROTO-API-06
+    async fn update_session_metadata(
+        &self,
+        _session_id: &SessionId,
+        _metadata: BTreeMap<String, String>,
+    ) -> CoreResult<SessionMeta> {
+        Err(CoreError::External {
+            extension: "rcode-protocol".to_string(),
+            message: "update_session_metadata is not supported by this session store".to_string(),
+        })
+    }
+    /// Atomically applies reserved model-field patches under one internally acquired session
+    /// lease, preserving unrelated metadata and returning the authoritative post-operation meta.
+    async fn patch_session_model(
+        &self,
+        session_id: &SessionId,
+        patch: SessionModelPatch,
+    ) -> CoreResult<StoreModelPatchOutcome>;
+    /// Deletes stored metadata and history under one internally acquired session lease.
+    /// Returns whether this call actually removed the session or found it absent.
+    async fn delete_session(&self, session_id: &SessionId) -> CoreResult<StoreDeleteOutcome>;
+    /// Acquires the exclusive per-session lease over the backend's namespace and returns a handle
+    /// bound to it. For a shared backend this waits while another holder (including another
+    /// process) owns the lease; dropping the acquisition future is cancellation-safe, and dropping
+    /// the last handle releases the lease without awaiting I/O (residual writer state is
+    /// discarded, never flushed in `Drop`).
+    async fn lease_session(&self, session_id: &SessionId) -> CoreResult<Arc<dyn SessionLease>>;
+}
+
+/// Exclusive, session-scoped lease over the backend's namespace (shared across cooperating
+/// processes for a shared backend). All message access for the session happens through this
+/// handle; the lease is held for exactly one turn (or one standalone operation) and never across
+/// an idle gap.
+///
+/// Spec: PROTO-API-06
+#[async_trait::async_trait]
+pub trait SessionLease: Send + Sync {
+    /// The single session bound to this lease.
+    fn session_id(&self) -> &SessionId;
+    async fn append_message(
+        &self,
+        agent_id: &AgentId,
+        message: DialogMessage,
+    ) -> CoreResult<()>;
+    /// A missing agent within the leased session yields an empty history.
+    async fn load_messages(&self, agent_id: &AgentId) -> CoreResult<Vec<DialogMessage>>;
+    /// Copies the exact point-in-time source history to `target_agent`
+    /// (`ContextMode::ForkedSnapshot`) without validation, filtering, or metadata interpretation. A
+    /// missing `source_agent` yields an empty target snapshot unless an explicitly specified
+    /// store-specific storage-identity ambiguity makes the fork fail (`STR-API-03`).
+    async fn fork_messages(
+        &self,
+        source_agent: &AgentId,
+        target_agent: &AgentId,
+    ) -> CoreResult<()>;
+    /// Child-only snapshot fork using validated tool history.
+    ///
+    /// The default validates complete history before delegating exact `fork_messages`. Legacy
+    /// implementations cannot exclude an active trailing tool-call batch, so `Some` is unsupported.
+    async fn fork_child_messages(
+        &self,
+        source_agent: &AgentId,
+        target_agent: &AgentId,
+        active_call_ids: Option<Arc<[String]>>,
+    ) -> CoreResult<()> {
+        if source_agent == target_agent {
+            return Err(CoreError::External {
+                extension: "rcode-protocol".to_string(),
+                message: "fork_child_messages source and target agents must differ".to_string(),
+            });
+        }
+
+        if active_call_ids.is_some() {
+            return Err(CoreError::External {
+                extension: "rcode-protocol".to_string(),
+                message: "fork_child_messages with active_call_ids is not supported by this session lease"
+                    .to_string(),
+            });
+        }
+
+        let messages = self.load_messages(source_agent).await?;
+        child_history_prefix(&messages, None).map_err(|error| CoreError::External {
+            extension: "rcode-protocol".to_string(),
+            message: format!("fork_child_messages rejected malformed source history: {error}"),
+        })?;
+        self.fork_messages(source_agent, target_agent).await
+    }
+
+    /// Records one admitted execution; `false` means the backend does not support the journal.
+    async fn record_turn_metrics(&self, _record: &TurnMetricsRecord) -> CoreResult<bool> {
+        Ok(false)
+    }
+    /// Loads this session's summary; `None` means unsupported, not zero recorded turns.
+    async fn summarize_turn_metrics(&self) -> CoreResult<Option<TurnMetricsSummary>> {
+        Ok(None)
+    }
+    /// Loads an append-ordered page; `None` means this legacy backend does not support paging.
+    /// `limit` MUST be in `1..=64`; `after_record_id` is an exact same-session cursor.
+    async fn load_turn_metrics_page(
+        &self,
+        _after_record_id: Option<&str>,
+        _limit: usize,
+    ) -> CoreResult<Option<TurnMetricsPage>> {
+        Ok(None)
+    }
+    /// Lists immutable registrations in this session; `None` means unsupported, not empty.
+    /// Implementations return each exact child identity once in ascending `child_agent_id` order.
+    async fn list_child_conversations(&self) -> CoreResult<Option<Vec<ChildConversation>>> {
+        Ok(None)
+    }
+    /// Selects exact same-session records in journal append order; `None` means unsupported.
+    /// Supporting implementations accept at most 2,000 IDs; larger requests fail without a
+    /// partial result. Duplicates are deduplicated, unknown IDs omitted, and unrequested records
+    /// are never returned. Empty input is a supported `Some(Vec::new())` result.
+    async fn load_turn_metrics_by_record_ids(
+        &self,
+        _record_ids: &[String],
+    ) -> CoreResult<Option<Vec<TurnMetricsView>>> {
+        Ok(None)
+    }
+
+    /// Registers immutable ownership for a child conversation under this session. An identical
+    /// registration is idempotent; a conflicting registration is an error. Returns `false` only
+    /// when child registration is unsupported.
+    async fn register_child_conversation(&self, _child: &ChildConversation) -> CoreResult<bool> {
+        Ok(false)
+    }
+    /// Loads a registered child identity; `None` means unsupported or not registered.
+    async fn load_child_conversation(
+        &self,
+        _child_agent_id: &AgentId,
+    ) -> CoreResult<Option<ChildConversation>> {
+        Ok(None)
+    }
+    /// Loads only this agent's cache records; a legacy implementation defaults to an empty cache.
+    async fn load_prompt_cache(
+        &self,
+        _agent_id: &AgentId,
+    ) -> CoreResult<Vec<SessionPromptCache>> {
+        Ok(Vec::new())
+    }
+    /// Merges these records for this agent; `false` means unsupported. Never replaces a whole map.
+    async fn store_prompt_cache(
+        &self,
+        _agent_id: &AgentId,
+        _records: &[SessionPromptCache],
+    ) -> CoreResult<bool> {
+        Ok(false)
+    }
+    /// Explicitly ends the lease: flushes and releases the exclusive lease, discards any cached
+    /// writer state for the session, and returns cleanup errors. Idempotent; a second call returns
+    /// `Ok(())`. Dropping the last handle releases the lease synchronously without an asynchronous
+    /// flush and cannot surface errors; it discards residual writer state, so `Drop` MUST NOT be
+    /// used as a durability or error-reporting substitute for `release`.
+    async fn release(&self) -> CoreResult<()>;
+}
+
+/// Immediate process-local status snapshot for one session already live in this controller.
+/// This is not a durable or cross-source atomic snapshot.
+///
+/// Spec: PROTO-API-06
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveSessionStatus {
+    /// Identity of this live handle's current `Session Scope`, used only to fence incarnations.
+    pub scope_id: ScopeId,
+    /// The live handle's current title; never a synthesized ID fallback.
+    pub title: Option<String>,
+    pub created_at_ms: u64,
+    /// True while the worker has queued or running work for this session.
+    pub busy: bool,
+    /// True only while a root-session execution is actively running; queued work alone is false.
+    pub turn_active: bool,
+    /// The currently effective primary model, only when available as a valid typed model.
+    pub primary_model: Option<ModelSpec>,
+    /// Busy live sessions other than the requested session; `None` means not requested.
+    pub background_busy_count: Option<usize>,
+}
+
+/// Result of closing a live session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionCloseOutcome {
+    pub closed: bool,
+}
+
+/// Admission result of cancelling a turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnCancelOutcome {
+    pub accepted: bool,
+}
+
+/// Terminal status of a confirmed durable deletion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionDeleteStatus {
+    Deleted,
+    NotFound,
+    ClosedButNotDeleted,
+}
+
+/// Result of confirmed session deletion, including any live close that preceded it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionDeleteOutcome {
+    pub session_id: SessionId,
+    pub status: SessionDeleteStatus,
+    pub was_live: bool,
+}
+/// Live session lifecycle control registered as a root `Service`.
+///
+/// Spec: PROTO-API-06
+#[async_trait::async_trait]
+pub trait SessionController: Send + Sync {
+    /// Creates a new live session. When the implementation mints the `SessionId`, it uses the
+    /// UUIDv4 `session-<uuid>` form (`PROTO-API-01`).
+    async fn create_session(
+        &self,
+        operation: OperationContext,
+        title: Option<String>,
+        tags: Vec<String>,
+        metadata: BTreeMap<String, String>,
+    ) -> CoreResult<OperationResult<SessionMeta>>;
+    /// Sessions live in this process only, sorted ascending by `SessionId`; sessions visible only
+    /// through a shared `SessionStore` are absent until `attach_session`.
+    async fn list_active_sessions(&self) -> CoreResult<Vec<SessionMeta>>;
+    /// Passive metadata discovery from the configured store or the runtime's internal fallback.
+    /// Uses the existing non-atomic, lease-free listing semantics; it does not establish liveness
+    /// or attach any session. The default reports unsupported rather than returning an empty list.
+    async fn list_stored_sessions(&self) -> CoreResult<Vec<SessionMeta>> {
+        Err(CoreError::External {
+            extension: "session_controller".to_string(),
+            message: "list_stored_sessions is unsupported".to_string(),
+        })
+    }
+    /// Immediate process-local snapshot. `Ok(None)` means the target is not live in this process;
+    /// unsupported implementations return an error instead. The default never fabricates an idle
+    /// snapshot.
+    async fn read_live_session_status(
+        &self,
+        _session_id: &SessionId,
+        _include_background_busy: bool,
+    ) -> CoreResult<Option<LiveSessionStatus>> {
+        Err(CoreError::External {
+            extension: "session_controller".to_string(),
+            message: "read_live_session_status is unsupported".to_string(),
+        })
+    }
+
+    /// Admits an already-stored session into this process's live set. Its committed-metadata read
+    /// is the lease-bound standalone `SessionStore::load_session` (waiting cancellation-safely like
+    /// any other acquirer); registration is atomic so concurrent attaches still yield one handle.
+    /// It does not call `create_session`, overwrite stored metadata/history, or publish
+    /// `session.created`, and it does not hold a session lease across handle construction.
+    /// Idempotent for an already-live session; a missing stored session propagates the store's
+    /// identity error.
+    async fn attach_session(
+        &self,
+        operation: OperationContext,
+        session_id: &SessionId,
+    ) -> CoreResult<OperationResult<SessionMeta>>;
+    async fn close_session(
+        &self,
+        operation: OperationContext,
+        session_id: &SessionId,
+        reason: String,
+    ) -> CoreResult<OperationResult<SessionCloseOutcome>>;
+    /// Deletes durable session data after explicit confirmation, reporting close and deletion
+    /// outcomes independently.
+    async fn delete_session_confirmed(
+        &self,
+        operation: OperationContext,
+        session_id: &SessionId,
+    ) -> CoreResult<OperationResult<SessionDeleteOutcome>>;
+    /// Replaces complete metadata for a live session. Model-only updates use
+    /// `patch_session_model` so unrelated metadata remains untouched.
+    ///
+    /// Spec: PROTO-API-06, PROTO-API-12
+    async fn update_session_metadata(
+        &self,
+        operation: OperationContext,
+        session_id: &SessionId,
+        metadata: BTreeMap<String, String>,
+    ) -> CoreResult<OperationResult<SessionMeta>>;
+    /// Applies atomic field-level model changes to a live session.
+    async fn patch_session_model(
+        &self,
+        operation: OperationContext,
+        session_id: &SessionId,
+        patch: SessionModelPatch,
+    ) -> CoreResult<OperationResult<StoreModelPatchOutcome>>;
+    /// Cancels only the active turn (or the specified `turn_id`) within `session_id`.
+    async fn cancel_turn(
+        &self,
+        operation: OperationContext,
+        session_id: &SessionId,
+        turn_id: Option<&TurnId>,
+    ) -> CoreResult<OperationResult<TurnCancelOutcome>>;
+    /// Submits one input through the ordinary turn admission path and awaits that accepted job's
+    /// actual typed terminal result.
+    async fn submit_turn_and_wait(
+        &self,
+        operation: OperationContext,
+        session_id: &SessionId,
+        turn_id: TurnId,
+        input: String,
+        source_frontend: String,
+    ) -> CoreResult<OperationResult<TurnCompletedEvent>>;
+    /// Loads historical dialog messages for the specified session's main agent.
+    /// Default returns an empty vector (`PROTO-API-06`).
+    async fn load_session_messages(
+        &self,
+        _session_id: &SessionId,
+    ) -> CoreResult<Vec<DialogMessage>> {
+        Ok(Vec::new())
+    }
+    /// Loads durable turn metrics for a stored or settled session.
+    /// Default returns `None` when the controller does not support metrics (`PROTO-API-06`).
+    async fn load_turn_metrics_summary(
+        &self,
+        _session_id: &SessionId,
+    ) -> CoreResult<Option<TurnMetricsSummary>> {
+        Ok(None)
+    }
+    /// Loads an append-ordered page for the exact session; `None` means unsupported.
+    /// `limit` MUST be in `1..=64`; `after_record_id` is an exact same-session cursor.
+    async fn load_turn_metrics_page(
+        &self,
+        _session_id: &SessionId,
+        _after_record_id: Option<&str>,
+        _limit: usize,
+    ) -> CoreResult<Option<TurnMetricsPage>> {
+        Ok(None)
+    }
+    /// Loads exact same-session records in journal append order; `None` means unsupported.
+    /// Supporting implementations accept at most 2,000 IDs; larger requests fail without a
+    /// partial result. Duplicates are deduplicated, unknown IDs omitted, and unrequested records
+    /// are never returned. Empty input is a supported `Some(Vec::new())` result.
+    async fn load_turn_metrics_by_record_ids(
+        &self,
+        _session_id: &SessionId,
+        _record_ids: &[String],
+    ) -> CoreResult<Option<Vec<TurnMetricsView>>> {
+        Ok(None)
+    }
+    /// Loads root history plus bounded authenticated registered child final replies.
+    /// Supporting implementations accept `max_child_replies` in `0..=2,000` and return an error
+    /// without a partial replay for a larger value. `None` means unsupported.
+    async fn load_session_replay(
+        &self,
+        _session_id: &SessionId,
+        _max_child_replies: usize,
+    ) -> CoreResult<Option<SessionReplay>> {
+        Ok(None)
+    }
+}
+
+/// One authenticated child final answer eligible for transcript replay.
+///
+/// The reply contains no child task, tool, thinking, or other history.
+///
+/// Spec: PROTO-API-06
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionReplayChildReply {
+    pub content: String,
+    pub anchor: TurnDisplayAnchor,
+}
+
+/// Optional additive replay of root history and validated registered child final answers.
+///
+/// Root messages remain unchanged; child replies are kept separate so they cannot enter model
+/// context as root-agent history.
+///
+/// Spec: PROTO-API-06
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionReplay {
+    pub root_messages: Vec<DialogMessage>,
+    pub child_replies: Vec<SessionReplayChildReply>,
+}
+
+/// Requested configuration of one subagent run.
+///
+/// `extra` is an open extension slot so user extensions can pass custom spawn metadata without
+/// editing `rcode-protocol`.
+///
+/// Spec: PROTO-API-06
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubagentSpec {
+    pub name: Option<String>,
+    pub task: String,
+    /// Explicitly continue a registered directly owned child; absent means a new child.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_agent_id: Option<AgentId>,
+    pub context_mode: ContextMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    pub system_prompt_override: Option<String>,
+    pub provider_override: Option<String>,
+    pub model_override: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_level: Option<ThinkingLevel>,
+    /// Optional narrowed allowlist; MUST be a subset of parent's effective tools.
+    pub allowed_tools: Option<Vec<String>>,
+    pub max_iterations: Option<u32>,
+    pub timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
+    pub extra: serde_json::Map<String, Value>,
+}
+
+/// Immutable identity and provenance for one child conversation in its parent's session.
+///
+/// Spec: PROTO-API-06
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChildConversation {
+    pub child_agent_id: AgentId,
+    pub parent_agent_id: AgentId,
+    pub role: Option<String>,
+    pub context_mode: ContextMode,
+}
+
+/// Information about one available subagent role.
+///
+/// Spec: PROTO-API-06
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubagentRoleInfo {
+    pub name: String,
+    pub description: String,
+}
+
+/// Terminal outcome of one subagent run.
+///
+/// Spec: PROTO-API-06
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubagentResult {
+    pub child_agent_id: AgentId,
+    pub status: TurnCompletionStatus,
+    pub output: String,
+    pub total_usage: TokenUsage,
+}
+
+/// Hierarchical subagent spawner registered as a root `Service`.
+///
+/// Spec: PROTO-API-06
+#[async_trait::async_trait]
+pub trait SubagentSpawner: Send + Sync {
+    /// Forks and runs a single subagent under `parent_scope`, awaiting its result.
+    ///
+    /// `captured_policy` is the caller's captured parent `WorkspacePolicy` snapshot, when one was
+    /// supplied. `Some` is the input to the normal monotonic child narrowing
+    /// (`WorkspacePolicy::narrow`, `PROTO-INV-02`), which can only narrow. `None` means no explicit
+    /// snapshot was supplied; it preserves the existing fallback: when `parent_scope` carries an
+    /// inherited `keys::WORKSPACE_POLICY`, the child policy is derived from that inherited value by
+    /// the same monotonic narrowing, and when `parent_scope` carries none, the child simply has no
+    /// workspace policy. `None` never causes a policy to be invented, and it never widens.
+    /// `parent_scope` remains the source for cancellation, agent context, turn state, services, the
+    /// session lease, and the live effective policy used by the fallback.
+    ///
+    /// Spec: PROTO-API-06
+    async fn run_subagent(
+        &self,
+        parent_scope: &Scope,
+        captured_policy: Option<&WorkspacePolicy>,
+        spec: SubagentSpec,
+    ) -> CoreResult<SubagentResult>;
+    /// Forks and runs multiple subagents concurrently under `parent_scope` (subject to concurrency
+    /// quotas), returning results in input order. `captured_policy` carries the same `Some`/`None`
+    /// semantics as [`SubagentSpawner::run_subagent`]: `Some` feeds monotonic child narrowing for
+    /// every spawned child, while `None` keeps the existing `parent_scope` inheritance fallback
+    /// (derive from the inherited policy when present, no child policy when absent) without
+    /// inventing a policy.
+    ///
+    /// Spec: PROTO-API-06
+    async fn run_subagents_parallel(
+        &self,
+        parent_scope: &Scope,
+        captured_policy: Option<&WorkspacePolicy>,
+        specs: Vec<SubagentSpec>,
+    ) -> CoreResult<Vec<SubagentResult>>;
+    /// Returns the currently available subagent roles and their descriptions.
+    ///
+    /// Spec: PROTO-API-06
+    fn available_roles(&self) -> Vec<SubagentRoleInfo> {
+        Vec::new()
+    }
+}

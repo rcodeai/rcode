@@ -6,15 +6,14 @@
 //!
 //! Spec: AGT-API-05, AGT-ACC-03, AGT-EXC-05, AGT-DEC-03, PROTO-API-06
 
-use crate::config::{read_config_snapshot, AgentRuntimeConfig};
 use crate::execution_metrics::{ExecutionMetrics, EXECUTION_METRICS};
 use crate::lease::SESSION_LEASE;
 use crate::prompt_cache::PromptCacheExecution;
-use crate::runtime::RuntimeCore;
+use crate::runtime::{RuntimeCore, RuntimeServiceBinding};
 use crate::settlement::{
     current_batch_call_ids, install_execution_state, SettlementRegistry,
 };
-use crate::turn::{apply_settlement_failure, continuation_error, TurnOutcome};
+use crate::turn::{apply_settlement_failure, continuation_error, TurnOperationContext, TurnOutcome};
 use crate::util::{lock_or_recover, now_ms};
 use async_trait::async_trait;
 use rcode_core::{CoreError, CoreResult, HookOutcome, Scope};
@@ -34,15 +33,59 @@ use std::time::Duration;
 use uuid::Uuid;
 
 #[async_trait]
-impl SubagentSpawner for RuntimeCore {
-    /// Lists configured roles, including the built-in `task` role when none are configured.
-    ///
-    /// Spec: AGT-API-05, AGT-ACC-16
+impl SubagentSpawner for RuntimeServiceBinding {
+    /// Lists configured roles only after startup validation has frozen configuration metadata.
     fn available_roles(&self) -> Vec<SubagentRoleInfo> {
-        let config = read_config_snapshot(&self.root.config()).unwrap_or_else(|error| {
-            tracing::error!(%error, "failed to read active agent runtime config for available roles");
-            AgentRuntimeConfig::default()
+        let Ok(runtime) = self.upgrade_for_roles() else {
+            return Vec::new();
+        };
+        runtime.available_roles()
+    }
+
+    async fn run_subagent(
+        &self,
+        parent_scope: &Scope,
+        captured_policy: Option<&WorkspacePolicy>,
+        spec: SubagentSpec,
+    ) -> CoreResult<SubagentResult> {
+        let runtime = self.upgrade_runtime()?;
+        runtime
+            .spawn_subagent(parent_scope, captured_policy, spec)
+            .await
+    }
+
+    async fn run_subagents_parallel(
+        &self,
+        parent_scope: &Scope,
+        captured_policy: Option<&WorkspacePolicy>,
+        specs: Vec<SubagentSpec>,
+    ) -> CoreResult<Vec<SubagentResult>> {
+        let runtime = self.upgrade_runtime()?;
+        let runs = specs.into_iter().map(|spec| {
+            runtime.spawn_subagent(parent_scope, captured_policy, spec)
         });
+        let results = futures_util::future::join_all(runs).await;
+        let mut collected = Vec::with_capacity(results.len());
+        for result in results {
+            collected.push(result?);
+        }
+        Ok(collected)
+    }
+}
+
+impl RuntimeCore {
+    fn available_roles(&self) -> Vec<SubagentRoleInfo> {
+        if self.is_shutting_down() || !self.root.config_store().is_startup_frozen() {
+            return Vec::new();
+        }
+        let snapshot = self.root.config();
+        let config = match self.read_config_snapshot(&snapshot) {
+            Ok(config) => config,
+            Err(error) => {
+                tracing::error!(%error, "failed to read startup-validated agent runtime config for available roles");
+                return Vec::new();
+            }
+        };
         if config.subagent_roles.is_empty() {
             return vec![SubagentRoleInfo {
                 name: "task".to_string(),
@@ -59,34 +102,6 @@ impl SubagentSpawner for RuntimeCore {
             })
             .collect()
     }
-
-    async fn run_subagent(
-        &self,
-        parent_scope: &Scope,
-        captured_policy: Option<&WorkspacePolicy>,
-        spec: SubagentSpec,
-    ) -> CoreResult<SubagentResult> {
-        self.spawn_subagent(parent_scope, captured_policy, spec).await
-    }
-
-    async fn run_subagents_parallel(
-        &self,
-        parent_scope: &Scope,
-        captured_policy: Option<&WorkspacePolicy>,
-        specs: Vec<SubagentSpec>,
-    ) -> CoreResult<Vec<SubagentResult>> {
-        // Each run is independent; the shared per-session permit pool enforces the quota.
-        // Results are returned in input order.
-        let runs = specs
-            .into_iter()
-            .map(|spec| self.spawn_subagent(parent_scope, captured_policy, spec));
-        let results = futures_util::future::join_all(runs).await;
-        let mut collected = Vec::with_capacity(results.len());
-        for result in results {
-            collected.push(result?);
-        }
-        Ok(collected)
-    }
 }
 
 impl RuntimeCore {
@@ -96,6 +111,8 @@ impl RuntimeCore {
         captured_policy: Option<&WorkspacePolicy>,
         spec: SubagentSpec,
     ) -> CoreResult<SubagentResult> {
+        let _admission = self.admit_subagent_work()?;
+
         let parent = parent_scope
             .get_inherited(&keys::AGENT_CONTEXT)?
             .ok_or_else(|| {
@@ -103,6 +120,9 @@ impl RuntimeCore {
                     "subagent spawn requires an inherited agent context scope".to_string(),
                 )
             })?;
+        let operation_id = parent_scope
+            .service::<TurnOperationContext>()
+            .and_then(|context| context.0.clone());
         let session = {
             let sessions = lock_or_recover(&self.sessions);
             sessions.get(&parent.session_id).cloned().ok_or_else(|| {
@@ -112,7 +132,7 @@ impl RuntimeCore {
                 ))
             })?
         };
-        let config = read_config_snapshot(&parent_scope.config())?;
+        let config = self.read_config_snapshot(&parent_scope.config())?;
         // Nested work never acquires its own lease: it must run under the spawning turn's handle
         // (`AGT-API-07`, `PROTO-INV-04`).
         let lease = parent_scope
@@ -397,6 +417,7 @@ impl RuntimeCore {
                 depth: child_depth,
                 context_mode: spec.context_mode,
                 task_summary: task_summary(&spec.task),
+                operation_id: operation_id.clone(),
             },
         )
         .await;
@@ -505,6 +526,7 @@ impl RuntimeCore {
                 output: result.output.clone(),
                 total_usage: result.total_usage,
                 turn_metrics: metrics_record.map(TurnMetricsView::from),
+                operation_id,
             },
         )
         .await;
@@ -658,4 +680,76 @@ fn is_current_directory_root(path: &Path) -> bool {
         || path
             .components()
             .all(|component| matches!(component, Component::CurDir))
+}
+#[cfg(test)]
+mod startup_readiness_tests {
+    use super::*;
+    use crate::config_bindings;
+    use rcode_core::{ConfigDocument, Scope};
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn roles_require_frozen_startup_but_not_post_init_activation() {
+        let mut document = ConfigDocument::new();
+        document.insert(
+            "agent_runtime".to_string(),
+            json!({
+                "subagent_roles": {
+                    "reviewer": {
+                        "description": "Review changes"
+                    }
+                }
+            }),
+        );
+        let root = Scope::new_root(document);
+        let bindings =
+            config_bindings::register(&root).expect("register agent runtime bindings");
+        let runtime = RuntimeCore::new_with_bindings(root.clone(), bindings);
+        runtime.register(&root).expect("register weak runtime services");
+        let spawner = root
+            .require_service::<dyn SubagentSpawner>()
+            .expect("early spawner service");
+        let spec = SubagentSpec {
+            name: None,
+            task: "not executed before activation".to_string(),
+            resume_agent_id: None,
+            context_mode: ContextMode::Isolated,
+            role: None,
+            system_prompt_override: None,
+            provider_override: None,
+            model_override: None,
+            thinking_level: None,
+            allowed_tools: None,
+            max_iterations: None,
+            timeout_ms: None,
+            extra: serde_json::Map::new(),
+        };
+
+        assert!(spawner.available_roles().is_empty());
+        assert!(matches!(
+            spawner
+                .run_subagent(&root, None, spec.clone())
+                .await
+                .expect_err("spawning is sealed before activation"),
+            CoreError::InvalidLifecycleState { .. }
+        ));
+
+        root.config_store()
+            .freeze_startup()
+            .expect("freeze validated startup configuration");
+        assert_eq!(
+            spawner.available_roles(),
+            vec![SubagentRoleInfo {
+                name: "reviewer".to_string(),
+                description: "Review changes".to_string(),
+            }]
+        );
+        assert!(matches!(
+            spawner
+                .run_subagent(&root, None, spec)
+                .await
+                .expect_err("spawning remains sealed until post_init"),
+            CoreError::InvalidLifecycleState { .. }
+        ));
+    }
 }

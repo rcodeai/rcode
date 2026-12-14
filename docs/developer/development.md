@@ -13,7 +13,7 @@ For component boundaries, see the [architecture guide](/developer/architecture);
 ```sh
 cd rcode
 
-# Workspace (core, build_support, protocol, checkpoint_support, extensions/*, user_extensions/*)
+# Workspace (core, build_support, checkpoint_support, extensions/*, user_extensions/*; real contract crates join automatically through native path dependencies (`members=auto`, CTR-INV-05), not a `contracts/*` wildcard or explicit contract member list)
 cargo test --workspace --lib --tests
 
 # Standalone presets

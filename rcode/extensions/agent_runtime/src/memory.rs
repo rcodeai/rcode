@@ -10,13 +10,14 @@ use rcode_core::{CoreError, CoreResult};
 use rcode_protocol::child_history_prefix;
 use rcode_protocol::prompt_cache::SessionPromptCacheState;
 use rcode_protocol::{
-    AgentId, ChildConversation, DialogMessage, SessionId, SessionLease, SessionMeta,
-    SessionPromptCache, SessionStore, TurnMetricsPage, TurnMetricsRecord, TurnMetricsSummary,
-    TurnMetricsTotals, TurnMetricsView, TURN_METRICS_PAGE_MAX_LIMIT,
+    session_metadata_keys, AgentId, ChildConversation, DialogMessage, ModelFieldPatch, ModelSpec,
+    SessionId, SessionLease, SessionMeta, SessionModelPatch, SessionPromptCache, SessionStore,
+    StoreDeleteOutcome, StoreModelPatchOutcome, TurnMetricsPage, TurnMetricsRecord,
+    TurnMetricsSummary, TurnMetricsTotals, TurnMetricsView, TURN_METRICS_PAGE_MAX_LIMIT,
 };
 use crate::MAX_TURN_METRICS_RECORD_IDS;
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::util::lock_or_recover;
@@ -32,15 +33,14 @@ fn external(message: String) -> CoreError {
     }
 }
 
-/// One process-local session: mutable committed metadata, message maps, child registry, and its
-/// lease lock.
+/// One process-local session's mutable state. Its exclusive lease is keyed by `SessionId` in the
+/// store, so deletion and recreation cannot replace the lock while an operation is waiting.
 struct SessionSlot {
     meta: Mutex<SessionMeta>,
     messages: Mutex<HashMap<AgentId, Vec<DialogMessage>>>,
     turn_metrics: Mutex<Vec<TurnMetricsRecord>>,
     child_conversations: Mutex<HashMap<AgentId, ChildConversation>>,
     prompt_cache: Mutex<SessionPromptCacheState>,
-    lock: Arc<Semaphore>,
 }
 
 /// One complete fallback session used to install restored state atomically (`AGT-API-08`).
@@ -54,12 +54,16 @@ pub(crate) struct FallbackSessionSnapshot {
 /// Bounded, process-local session/message store used when no sibling storage extension exists.
 pub(crate) struct InMemorySessionStore {
     sessions: Mutex<HashMap<SessionId, Arc<SessionSlot>>>,
+    /// Weak references keep the lease identity stable for active holders/waiters without retaining
+    /// a semaphore forever for every session ID ever used.
+    leases: Arc<Mutex<HashMap<SessionId, Weak<Semaphore>>>>,
 }
 
 impl Default for InMemorySessionStore {
     fn default() -> Self {
         Self {
             sessions: Mutex::new(HashMap::new()),
+            leases: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 }
@@ -113,7 +117,7 @@ impl InMemorySessionStore {
 
     /// Atomically replaces the complete fallback session/message state (`AGT-API-08`).
     ///
-    /// Each installed slot receives fresh message/lock state; no lease is acquired or held.
+    /// Each installed slot receives fresh message state; per-ID lease state remains independent.
     pub(crate) fn replace_all(&self, sessions: Vec<FallbackSessionSnapshot>) {
         let mut installed = HashMap::with_capacity(sessions.len());
         for snapshot in sessions {
@@ -134,60 +138,60 @@ impl InMemorySessionStore {
                     turn_metrics: Mutex::new(snapshot.turn_metrics),
                     child_conversations: Mutex::new(child_conversations),
                     prompt_cache: Mutex::new(SessionPromptCacheState::default()),
-                    lock: Arc::new(Semaphore::new(1)),
                 }),
             );
         }
         *lock_or_recover(&self.sessions) = installed;
     }
 
-    async fn acquire_internal(
-        &self,
-        slot: &SessionSlot,
-    ) -> CoreResult<OwnedSemaphorePermit> {
-        Arc::clone(&slot.lock)
+    /// Acquires the stable exclusive gate for a session ID, whether or not it currently exists.
+    async fn acquire_internal(&self, session_id: &SessionId) -> CoreResult<InMemorySessionGate> {
+        let semaphore = {
+            let mut leases = lock_or_recover(&self.leases);
+            match leases.get(session_id).and_then(Weak::upgrade) {
+                Some(semaphore) => semaphore,
+                None => {
+                    let semaphore = Arc::new(Semaphore::new(1));
+                    leases.insert(session_id.clone(), Arc::downgrade(&semaphore));
+                    semaphore
+                }
+            }
+        };
+        let permit = Arc::clone(&semaphore)
             .acquire_owned()
             .await
-            .map_err(|_| external("session lease is unavailable".to_string()))
+            .map_err(|_| external("session lease is unavailable".to_string()))?;
+        Ok(InMemorySessionGate {
+            session_id: session_id.clone(),
+            leases: Arc::clone(&self.leases),
+            semaphore,
+            permit: Some(permit),
+        })
     }
 }
 
 #[async_trait]
 impl SessionStore for InMemorySessionStore {
     async fn create_session(&self, meta: SessionMeta) -> CoreResult<()> {
-        let slot = Arc::new(SessionSlot {
-            meta: Mutex::new(meta.clone()),
-            messages: Mutex::new(HashMap::new()),
-            turn_metrics: Mutex::new(Vec::new()),
-            child_conversations: Mutex::new(HashMap::new()),
-            prompt_cache: Mutex::new(SessionPromptCacheState::default()),
-            lock: Arc::new(Semaphore::new(1)),
-        });
-        {
-            let mut sessions = lock_or_recover(&self.sessions);
-            if sessions.contains_key(&meta.session_id) {
-                return Err(external(format!(
-                    "session already exists: {}",
-                    meta.session_id.0
-                )));
-            }
-            sessions.insert(meta.session_id.clone(), Arc::clone(&slot));
+        let _lease = self.acquire_internal(&meta.session_id).await?;
+        let mut sessions = lock_or_recover(&self.sessions);
+        if sessions.contains_key(&meta.session_id) {
+            return Err(external(format!(
+                "session already exists: {}",
+                meta.session_id.0
+            )));
         }
-        // The store takes the per-session lease internally and releases it before returning.
-        let permit = self.acquire_internal(&slot).await?;
-        // Do not report success for a slot a racing delete removed while this create waited.
-        let current = {
-            let sessions = lock_or_recover(&self.sessions);
-            sessions
-                .get(&meta.session_id)
-                .map_or(false, |current| Arc::ptr_eq(current, &slot))
-        };
-        drop(permit);
-        if current {
-            Ok(())
-        } else {
-            Err(external(format!("session not found: {}", meta.session_id.0)))
-        }
+        sessions.insert(
+            meta.session_id.clone(),
+            Arc::new(SessionSlot {
+                meta: Mutex::new(meta),
+                messages: Mutex::new(HashMap::new()),
+                turn_metrics: Mutex::new(Vec::new()),
+                child_conversations: Mutex::new(HashMap::new()),
+                prompt_cache: Mutex::new(SessionPromptCacheState::default()),
+            }),
+        );
+        Ok(())
     }
 
     async fn list_sessions(&self) -> CoreResult<Vec<SessionMeta>> {
@@ -200,20 +204,13 @@ impl SessionStore for InMemorySessionStore {
     }
 
     async fn load_session(&self, session_id: &SessionId) -> CoreResult<SessionMeta> {
-        let slot = self.slot(session_id)?;
-        // Standalone leased read: acquire, read committed metadata, release before returning.
-        let permit = self.acquire_internal(&slot).await?;
-        // A delete that won the lease race removes the slot while this read waits.
+        let _lease = self.acquire_internal(session_id).await?;
         let meta = {
             let sessions = lock_or_recover(&self.sessions);
-            match sessions.get(session_id) {
-                Some(current) if Arc::ptr_eq(current, &slot) => {
-                    Some(lock_or_recover(&slot.meta).clone())
-                }
-                _ => None,
-            }
+            sessions
+                .get(session_id)
+                .map(|slot| lock_or_recover(&slot.meta).clone())
         };
-        drop(permit);
         meta.ok_or_else(|| external(format!("session not found: {}", session_id.0)))
     }
 
@@ -225,69 +222,134 @@ impl SessionStore for InMemorySessionStore {
         session_id: &SessionId,
         metadata: std::collections::BTreeMap<String, String>,
     ) -> CoreResult<SessionMeta> {
+        let _lease = self.acquire_internal(session_id).await?;
         let slot = self.slot(session_id)?;
-        let permit = self.acquire_internal(&slot).await?;
-        let updated = {
-            let sessions = lock_or_recover(&self.sessions);
-            match sessions.get(session_id) {
-                Some(current) if Arc::ptr_eq(current, &slot) => {
-                    let mut meta = lock_or_recover(&slot.meta);
-                    meta.metadata = metadata;
-                    Some(meta.clone())
-                }
-                _ => None,
-            }
-        };
-        drop(permit);
-        updated.ok_or_else(|| external(format!("session not found: {}", session_id.0)))
+        let mut meta = lock_or_recover(&slot.meta);
+        meta.metadata = metadata;
+        Ok(meta.clone())
     }
 
+    /// Applies explicit model field patches to the latest stored metadata (`PROTO-API-06`).
+    /// Missing sessions are never created by this internally leased operation.
+    async fn patch_session_model(
+        &self,
+        session_id: &SessionId,
+        patch: SessionModelPatch,
+    ) -> CoreResult<StoreModelPatchOutcome> {
+        let _lease = self.acquire_internal(session_id).await?;
+        let slot = self.slot(session_id)?;
+        let mut meta = lock_or_recover(&slot.meta);
+        let mut changed = false;
 
-    async fn delete_session(&self, session_id: &SessionId) -> CoreResult<()> {
-        let slot = match lock_or_recover(&self.sessions).get(session_id).cloned() {
-            Some(slot) => slot,
-            None => return Ok(()),
-        };
-        // Wait for the current holder before removing the session.
-        let _permit = self.acquire_internal(&slot).await?;
-        {
-            let mut sessions = lock_or_recover(&self.sessions);
-            if sessions
-                .get(session_id)
-                .map_or(false, |current| Arc::ptr_eq(current, &slot))
-            {
-                sessions.remove(session_id);
+        match patch.primary {
+            ModelFieldPatch::Preserve => {}
+            ModelFieldPatch::Clear => {
+                changed |= meta.metadata.remove(session_metadata_keys::MODEL).is_some();
+            }
+            ModelFieldPatch::Set(model) => {
+                let matches = meta
+                    .metadata
+                    .get(session_metadata_keys::MODEL)
+                    .map_or(false, |raw| {
+                        ModelSpec::parse(raw).map_or(false, |current| current == model)
+                    });
+                if !matches {
+                    meta.metadata
+                        .insert(session_metadata_keys::MODEL.to_string(), model.to_string());
+                    changed = true;
+                }
             }
         }
+
+        match patch.fallbacks {
+            ModelFieldPatch::Preserve => {}
+            ModelFieldPatch::Clear => {
+                changed |= meta
+                    .metadata
+                    .remove(session_metadata_keys::MODEL_FALLBACKS)
+                    .is_some();
+            }
+            ModelFieldPatch::Set(fallbacks) => {
+                let matches = meta
+                    .metadata
+                    .get(session_metadata_keys::MODEL_FALLBACKS)
+                    .map_or(fallbacks.is_empty(), |raw| {
+                        ModelSpec::parse_list(raw).map_or(false, |current| current == fallbacks)
+                    });
+                if !matches {
+                    if fallbacks.is_empty() {
+                        meta.metadata.remove(session_metadata_keys::MODEL_FALLBACKS);
+                    } else {
+                        meta.metadata.insert(
+                            session_metadata_keys::MODEL_FALLBACKS.to_string(),
+                            ModelSpec::format_list(&fallbacks),
+                        );
+                    }
+                    changed = true;
+                }
+            }
+        }
+
+        Ok(StoreModelPatchOutcome {
+            meta: meta.clone(),
+            changed,
+        })
+    }
+
+    /// Removes the session and reports whether it existed under the same-ID lease (`PROTO-API-06`).
+    async fn delete_session(&self, session_id: &SessionId) -> CoreResult<StoreDeleteOutcome> {
+        let _lease = self.acquire_internal(session_id).await?;
+        let slot = lock_or_recover(&self.sessions).remove(session_id);
+        let Some(slot) = slot else {
+            return Ok(StoreDeleteOutcome::NotFound);
+        };
+
         lock_or_recover(&slot.messages).clear();
         lock_or_recover(&slot.turn_metrics).clear();
         lock_or_recover(&slot.child_conversations).clear();
         *lock_or_recover(&slot.prompt_cache) = SessionPromptCacheState::default();
-        Ok(())
+        Ok(StoreDeleteOutcome::Deleted)
     }
 
     async fn lease_session(
         &self,
         session_id: &SessionId,
     ) -> CoreResult<Arc<dyn SessionLease>> {
+        let gate = self.acquire_internal(session_id).await?;
         let slot = self.slot(session_id)?;
-        let permit = self.acquire_internal(&slot).await?;
-        // Do not hand out a lease for a session deleted while acquisition waited.
-        let current = {
-            let sessions = lock_or_recover(&self.sessions);
-            sessions
-                .get(session_id)
-                .map_or(false, |current| Arc::ptr_eq(current, &slot))
-        };
-        if !current {
-            drop(permit);
-            return Err(external(format!("session not found: {}", session_id.0)));
-        }
         Ok(Arc::new(InMemorySessionLease {
             session_id: session_id.clone(),
             slot,
-            permit: Mutex::new(Some(permit)),
+            gate: Mutex::new(Some(gate)),
         }))
+    }
+}
+
+/// Stable process-local lease for one session ID, shared by current, absent, and recreated slots.
+struct InMemorySessionGate {
+    session_id: SessionId,
+    leases: Arc<Mutex<HashMap<SessionId, Weak<Semaphore>>>>,
+    semaphore: Arc<Semaphore>,
+    permit: Option<OwnedSemaphorePermit>,
+}
+
+impl Drop for InMemorySessionGate {
+    fn drop(&mut self) {
+        drop(self.permit.take());
+        if Arc::strong_count(&self.semaphore) != 1 {
+            return;
+        }
+
+        let mut leases = lock_or_recover(&self.leases);
+        if Arc::strong_count(&self.semaphore) == 1
+            && leases
+                .get(&self.session_id)
+                .map_or(false, |registered| {
+                    registered.ptr_eq(&Arc::downgrade(&self.semaphore))
+                })
+        {
+            leases.remove(&self.session_id);
+        }
     }
 }
 
@@ -295,21 +357,21 @@ impl SessionStore for InMemorySessionStore {
 struct InMemorySessionLease {
     session_id: SessionId,
     slot: Arc<SessionSlot>,
-    permit: Mutex<Option<OwnedSemaphorePermit>>,
+    gate: Mutex<Option<InMemorySessionGate>>,
 }
 
 impl InMemorySessionLease {
     fn ensure_active(
         &self,
-    ) -> CoreResult<MutexGuard<'_, Option<OwnedSemaphorePermit>>> {
-        let permit = lock_or_recover(&self.permit);
-        if permit.is_none() {
+    ) -> CoreResult<MutexGuard<'_, Option<InMemorySessionGate>>> {
+        let gate = lock_or_recover(&self.gate);
+        if gate.is_none() {
             return Err(external(format!(
                 "session lease already released: {}",
                 self.session_id.0
             )));
         }
-        Ok(permit)
+        Ok(gate)
     }
 
     fn with_active<T>(
@@ -324,7 +386,7 @@ impl InMemorySessionLease {
 impl Drop for InMemorySessionLease {
     fn drop(&mut self) {
         // Dropping the last handle releases process-local exclusion without an async flush.
-        let _ = lock_or_recover(&self.permit).take();
+        drop(lock_or_recover(&self.gate).take());
     }
 }
 
@@ -555,8 +617,7 @@ impl SessionLease for InMemorySessionLease {
     }
 
     async fn release(&self) -> CoreResult<()> {
-        let permit = lock_or_recover(&self.permit).take();
-        drop(permit);
+        drop(lock_or_recover(&self.gate).take());
         Ok(())
     }
 }
@@ -659,19 +720,25 @@ mod tests {
         lease.release().await.expect("release lease");
     }
 
-    /// `PROTO-API-06`: deleting a missing session is a successful no-op.
+    /// `PROTO-API-06`: deletion reports whether it removed a session and clears stored state.
     #[tokio::test]
-    async fn delete_missing_session_succeeds_and_clears_existing_state() {
+    async fn delete_reports_outcome_and_clears_existing_state() {
         let store = InMemorySessionStore::new();
         let missing = SessionId::new("missing");
-        store
-            .delete_session(&missing)
-            .await
-            .expect("deleting a missing session must succeed");
-        store
-            .delete_session(&missing)
-            .await
-            .expect("repeated delete must succeed");
+        assert_eq!(
+            store
+                .delete_session(&missing)
+                .await
+                .expect("deleting a missing session succeeds"),
+            StoreDeleteOutcome::NotFound
+        );
+        assert_eq!(
+            store
+                .delete_session(&missing)
+                .await
+                .expect("repeated delete succeeds"),
+            StoreDeleteOutcome::NotFound
+        );
 
         let created = session_meta("s1");
         let session_id = created.session_id.clone();
@@ -704,10 +771,13 @@ mod tests {
             .expect("store prompt cache"));
         lease.release().await.expect("release lease");
 
-        store
-            .delete_session(&session_id)
-            .await
-            .expect("delete existing session");
+        assert_eq!(
+            store
+                .delete_session(&session_id)
+                .await
+                .expect("delete existing session"),
+            StoreDeleteOutcome::Deleted
+        );
         assert!(store.list_sessions().await.expect("list").is_empty());
         let error = store
             .lease_session(&session_id)
@@ -715,10 +785,13 @@ mod tests {
             .err()
             .expect("deleted session lease must be gone");
         assert_eq!(external_identity(&error), EXTENSION_IDENTITY);
-        store
-            .delete_session(&session_id)
-            .await
-            .expect("deleting the already-removed session must succeed");
+        assert_eq!(
+            store
+                .delete_session(&session_id)
+                .await
+                .expect("deleting the already-removed session succeeds"),
+            StoreDeleteOutcome::NotFound
+        );
 
         store
             .create_session(session_meta("s1"))
@@ -745,6 +818,262 @@ mod tests {
             "delete must not leave prior agent cache behind"
         );
         lease.release().await.expect("release lease");
+    }
+    #[tokio::test]
+    async fn absent_delete_and_create_wait_on_the_same_session_id_lease() {
+        let store = InMemorySessionStore::new();
+        let session_id = SessionId::new("raced");
+        let gate = store
+            .acquire_internal(&session_id)
+            .await
+            .expect("hold absent session ID lease");
+
+        let mut delete = Box::pin(store.delete_session(&session_id));
+        tokio::select! {
+            biased;
+            result = &mut delete => panic!("absent delete bypassed the ID lease: {result:?}"),
+            _ = tokio::task::yield_now() => {}
+        }
+        let mut create = Box::pin(store.create_session(session_meta("raced")));
+        tokio::select! {
+            biased;
+            result = &mut create => panic!("create bypassed the ID lease: {result:?}"),
+            _ = tokio::task::yield_now() => {}
+        }
+
+        drop(gate);
+        let (deleted, created) = tokio::join!(delete, create);
+        assert_eq!(
+            deleted.expect("absent delete completes"),
+            StoreDeleteOutcome::NotFound
+        );
+        created.expect("create follows the absent delete");
+        assert_eq!(
+            store
+                .list_sessions()
+                .await
+                .expect("list sessions")
+                .iter()
+                .map(|meta| meta.session_id.clone())
+                .collect::<Vec<_>>(),
+            vec![session_id]
+        );
+    }
+
+    #[tokio::test]
+    async fn competing_deletes_remove_a_session_only_once() {
+        let store = InMemorySessionStore::new();
+        let session_id = SessionId::new("competing-delete");
+        store
+            .create_session(session_meta(&session_id.0))
+            .await
+            .expect("create session");
+        let lease = store
+            .lease_session(&session_id)
+            .await
+            .expect("hold session lease");
+
+        let mut first = Box::pin(store.delete_session(&session_id));
+        tokio::select! {
+            biased;
+            result = &mut first => panic!("first delete bypassed the held lease: {result:?}"),
+            _ = tokio::task::yield_now() => {}
+        }
+        let mut second = Box::pin(store.delete_session(&session_id));
+        tokio::select! {
+            biased;
+            result = &mut second => panic!("second delete bypassed the held lease: {result:?}"),
+            _ = tokio::task::yield_now() => {}
+        }
+
+        lease.release().await.expect("release session lease");
+        let (first, second) = tokio::join!(first, second);
+        let mut outcomes = [
+            first.expect("first delete succeeds"),
+            second.expect("second delete succeeds"),
+        ];
+        outcomes.sort_by_key(|outcome| match outcome {
+            StoreDeleteOutcome::Deleted => 0,
+            StoreDeleteOutcome::NotFound => 1,
+        });
+        assert_eq!(
+            outcomes,
+            [StoreDeleteOutcome::Deleted, StoreDeleteOutcome::NotFound]
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_then_recreate_preserves_the_replacement_slot() {
+        let store = InMemorySessionStore::new();
+        let session_id = SessionId::new("delete-recreate");
+        store
+            .create_session(session_meta(&session_id.0))
+            .await
+            .expect("create original session");
+        let lease = store
+            .lease_session(&session_id)
+            .await
+            .expect("hold original session lease");
+        let agent_id = AgentId::new("agent-a");
+        lease
+            .append_message(&agent_id, DialogMessage::user("old history", 1))
+            .await
+            .expect("append original history");
+
+        let mut delete = Box::pin(store.delete_session(&session_id));
+        tokio::select! {
+            biased;
+            result = &mut delete => panic!("delete bypassed the held lease: {result:?}"),
+            _ = tokio::task::yield_now() => {}
+        }
+        let mut replacement = session_meta(&session_id.0);
+        replacement.title = Some("replacement".to_string());
+        let mut create = Box::pin(store.create_session(replacement));
+        tokio::select! {
+            biased;
+            result = &mut create => panic!("re-create bypassed the held lease: {result:?}"),
+            _ = tokio::task::yield_now() => {}
+        }
+
+        lease.release().await.expect("release original session lease");
+        let (deleted, created) = tokio::join!(delete, create);
+        assert_eq!(
+            deleted.expect("delete original session"),
+            StoreDeleteOutcome::Deleted
+        );
+        created.expect("recreate the same ID after deletion");
+
+        let replacement = store
+            .load_session(&session_id)
+            .await
+            .expect("load replacement session");
+        assert_eq!(replacement.title.as_deref(), Some("replacement"));
+        let lease = store
+            .lease_session(&session_id)
+            .await
+            .expect("lease replacement session");
+        assert!(
+            lease
+                .load_messages(&agent_id)
+                .await
+                .expect("load replacement history")
+                .is_empty(),
+            "delete cleanup must not leak history into the replacement"
+        );
+        lease.release().await.expect("release replacement lease");
+    }
+
+    #[tokio::test]
+    async fn session_model_patches_merge_fields_and_preserve_other_metadata() {
+        let store = InMemorySessionStore::new();
+        let mut meta = session_meta("model-patch");
+        meta.metadata.insert("user.key".to_string(), "keep".to_string());
+        let session_id = meta.session_id.clone();
+        store.create_session(meta).await.expect("create session");
+
+        let primary = ModelSpec::parse("provider/main").expect("parse primary model");
+        let fallbacks = vec![
+            ModelSpec::parse("provider/fallback-a").expect("parse fallback model"),
+            ModelSpec::parse("provider/fallback-b").expect("parse fallback model"),
+        ];
+        let (primary_result, fallback_result) = tokio::join!(
+            store.patch_session_model(
+                &session_id,
+                SessionModelPatch {
+                    primary: ModelFieldPatch::Set(primary.clone()),
+                    fallbacks: ModelFieldPatch::Preserve,
+                },
+            ),
+            store.patch_session_model(
+                &session_id,
+                SessionModelPatch {
+                    primary: ModelFieldPatch::Preserve,
+                    fallbacks: ModelFieldPatch::Set(fallbacks.clone()),
+                },
+            ),
+        );
+        assert!(primary_result.expect("set primary model").changed);
+        assert!(fallback_result.expect("set model fallbacks").changed);
+
+        let unchanged = store
+            .patch_session_model(
+                &session_id,
+                SessionModelPatch {
+                    primary: ModelFieldPatch::Set(primary.clone()),
+                    fallbacks: ModelFieldPatch::Set(fallbacks.clone()),
+                },
+            )
+            .await
+            .expect("repeat identical model patch");
+        assert!(!unchanged.changed);
+        assert_eq!(
+            unchanged.meta.metadata.get(session_metadata_keys::MODEL),
+            Some(&primary.to_string())
+        );
+        assert_eq!(
+            unchanged
+                .meta
+                .metadata
+                .get(session_metadata_keys::MODEL_FALLBACKS),
+            Some(&ModelSpec::format_list(&fallbacks))
+        );
+        assert_eq!(
+            unchanged.meta.metadata.get("user.key").map(String::as_str),
+            Some("keep")
+        );
+
+        let cleared = store
+            .patch_session_model(
+                &session_id,
+                SessionModelPatch {
+                    primary: ModelFieldPatch::Clear,
+                    fallbacks: ModelFieldPatch::Clear,
+                },
+            )
+            .await
+            .expect("clear model selections");
+        assert!(cleared.changed);
+        assert!(!cleared
+            .meta
+            .metadata
+            .contains_key(session_metadata_keys::MODEL));
+        assert!(!cleared
+            .meta
+            .metadata
+            .contains_key(session_metadata_keys::MODEL_FALLBACKS));
+        assert_eq!(
+            cleared.meta.metadata.get("user.key").map(String::as_str),
+            Some("keep")
+        );
+
+        let empty_fallbacks = store
+            .patch_session_model(
+                &session_id,
+                SessionModelPatch {
+                    primary: ModelFieldPatch::Preserve,
+                    fallbacks: ModelFieldPatch::Set(Vec::new()),
+                },
+            )
+            .await
+            .expect("empty fallbacks equal the absent setting");
+        assert!(!empty_fallbacks.changed);
+
+        let missing = SessionId::new("missing-model-patch");
+        assert!(store
+            .patch_session_model(
+                &missing,
+                SessionModelPatch {
+                    primary: ModelFieldPatch::Set(primary),
+                    fallbacks: ModelFieldPatch::Preserve,
+                },
+            )
+            .await
+            .is_err());
+        assert_eq!(
+            store.list_sessions().await.expect("list sessions").len(),
+            1,
+            "patching a missing session must not create it"
+        );
     }
 
     #[tokio::test]
@@ -945,22 +1274,29 @@ mod tests {
     #[test]
     fn in_flight_journal_work_holds_the_release_guard() {
         let session_id = SessionId::new("s1");
-        let lock = Arc::new(Semaphore::new(1));
-        let permit = Arc::clone(&lock)
+        let leases = Arc::new(Mutex::new(HashMap::new()));
+        let semaphore = Arc::new(Semaphore::new(1));
+        let permit = Arc::clone(&semaphore)
             .try_acquire_owned()
             .expect("acquire test lease");
+        lock_or_recover(&leases).insert(session_id.clone(), Arc::downgrade(&semaphore));
+        let gate = InMemorySessionGate {
+            session_id: session_id.clone(),
+            leases,
+            semaphore,
+            permit: Some(permit),
+        };
         let slot = Arc::new(SessionSlot {
             meta: Mutex::new(session_meta("s1")),
             messages: Mutex::new(HashMap::new()),
             turn_metrics: Mutex::new(Vec::new()),
             child_conversations: Mutex::new(HashMap::new()),
             prompt_cache: Mutex::new(SessionPromptCacheState::default()),
-            lock,
         });
         let lease = Arc::new(InMemorySessionLease {
             session_id,
             slot,
-            permit: Mutex::new(Some(permit)),
+            gate: Mutex::new(Some(gate)),
         });
         let operation_lease = Arc::clone(&lease);
         let record = turn_metrics_record(AgentId::new("agent-a"));
@@ -977,12 +1313,12 @@ mod tests {
 
         entered_rx.recv().expect("journal operation entered guard");
         assert!(matches!(
-            lease.permit.try_lock(),
+            lease.gate.try_lock(),
             Err(std::sync::TryLockError::WouldBlock)
         ));
         finish_tx.send(()).expect("finish journal operation");
         assert!(operation.join().expect("journal operation thread").is_ok());
-        assert!(lease.permit.try_lock().is_ok());
+        assert!(lease.gate.try_lock().is_ok());
     }
 
     /// `PROTO-API-06`: missing-session operations are external errors carrying the store identity.

@@ -9,18 +9,25 @@ use crate::metrics::{
     CollectorState, StoredAgent, StoredLatency, StoredSession, StoredTurnUsage,
 };
 use rcode_core::{
-    CheckpointBackend, CheckpointParticipant, CheckpointParticipation, ConfigDocument, ConfigPath,
-    ConfigReloadStatus, CoreError, EngineBuilder, EventEnvelope, EventReceiver, Extension,
-    InMemoryCheckpointBackend, QuiescePhase, Scope, ScopeFilter, TOPIC_CONFIG_RELOADED,
+    CheckpointBackend, CheckpointParticipant, CheckpointParticipation, ConfigDocument,
+    ConfigPath, ConfigReloadStatus, ConfigStore, ConfigValidationPayload, CoreError, EngineBuilder,
+    EventEnvelope, EventReceiver, Extension, HookOutcome, InMemoryCheckpointBackend,
+    QuiescePhase, Scope, ScopeFilter, HOOK_CONFIG_VALIDATE, TOPIC_CONFIG_RELOADED,
     TOPIC_CONFIG_RESTART_REQUIRED,
 };
-use rcode_protocol::topics;
+
 use rcode_protocol::{
     AgentId, AgentMetrics, ContextMode, DialogMessage, FinishReason, LlmErrorEvent,
-    LlmRequestSentEvent, LlmResponseCompletedEvent, MetricsReader, SessionClosedEvent,
-    SessionCreatedEvent, SessionId, SessionMeta, SubagentCompletedEvent, SubagentSpawnedEvent,
-    TokenUsage, ToolCallCompletedEvent, ToolCallResult, TurnCompletedEvent, TurnCompletionStatus,
-    TurnId, TurnStartedEvent,
+    LlmRequestSentEvent, LlmResponseCompletedEvent, SessionClosedEvent, SessionCreatedEvent,
+    SessionId, SessionMeta, SubagentCompletedEvent, SubagentSpawnedEvent, TokenUsage,
+    ToolCallCompletedEvent, ToolCallResult, TurnCompletedEvent, TurnCompletionStatus, TurnId,
+    TurnStartedEvent,
+};
+use rcode_config_contract::{
+    ApplyTiming, BindingRegistry, Disclosure, EvidenceSet, FieldSourceEvidence,
+    OwnerDeclaration, PartialSection, PendingObservation, PresentationBatch,
+    PresentationEvidence, PresentationInput, PresentationRequest, PresentationView,
+    SectionAbsent, SectionNull, SourceFlags, UnknownFields,
 };
 use serde_json::json;
 use std::sync::mpsc;
@@ -44,6 +51,66 @@ fn valid_section() -> serde_json::Value {
         "track_subagent_tree": true,
     })
 }
+
+async fn validate_startup(root: &Scope) -> (HookOutcome, Option<String>) {
+    let current = root.config();
+    let mut payload = ConfigValidationPayload {
+        current: Arc::clone(&current),
+        candidate: current,
+        changed_sections: Vec::new(),
+        rejection_reason: None,
+    };
+    let outcome = root
+        .hooks()
+        .trigger(&HOOK_CONFIG_VALIDATE, root, &mut payload)
+        .await
+        .expect("startup validation hook");
+    (outcome, payload.rejection_reason)
+}
+
+async fn init_and_activate(extension: &ObservabilityExtension, root: &Scope) {
+    extension.init(root).await.expect("init");
+    let (outcome, rejection) = validate_startup(root).await;
+    assert!(
+        matches!(outcome, HookOutcome::Continue),
+        "startup validation rejected the candidate: {rejection:?}"
+    );
+    root.config_store()
+        .freeze_startup()
+        .expect("freeze startup registry");
+    extension.post_init(root).await.expect("post-init");
+}
+
+#[tokio::test]
+async fn validation_verifies_the_composition_graph_before_owner_facts() {
+    let root = Scope::new_root(document(json!({ "log_filter": "credential-marker=wat" })));
+    let extension = ObservabilityExtension::isolated();
+    extension.init(&root).await.expect("init");
+    let registry = root
+        .require_service::<BindingRegistry>()
+        .expect("shared binding registry");
+    registry.register_owner(OwnerDeclaration::new(
+        "observability.conflicting_owner",
+        NAMESPACE,
+        "observability.conflicting_owner.validate",
+        SectionAbsent::Defaults,
+        SectionNull::Reject,
+        PartialSection::FillFieldDefaults,
+        UnknownFields::Ignore,
+        Vec::new(),
+    ));
+
+    let (outcome, rejection) = validate_startup(&root).await;
+    assert!(matches!(outcome, HookOutcome::ShortCircuit));
+    let rejection = rejection.expect("invalid graph rejects validation");
+    assert_eq!(
+        rejection,
+        "observability configuration binding graph verification failed: \
+         duplicate owner: observability, observability.conflicting_owner"
+    );
+    assert!(!rejection.contains("credential-marker"));
+}
+
 
 fn session(id: &str) -> SessionId {
     SessionId(id.to_string())
@@ -179,10 +246,7 @@ async fn gated_setup() -> (
     let mut extension = ObservabilityExtension::isolated();
     extension.observer_probe = Some(gate.clone());
     let extension = Arc::new(extension);
-    extension.init(&root).await.expect("init");
-    root.config_store()
-        .freeze_startup()
-        .expect("freeze startup registry");
+    init_and_activate(&extension, &root).await;
     (root, extension, gate, applied_rx)
 }
 
@@ -285,6 +349,7 @@ async fn publish_turn_completed(
                 error: None,
                 total_usage: TokenUsage { input_tokens, output_tokens, ..TokenUsage::default() },
                 turn_metrics: None,
+                operation_id: None,
             },
         )
         .await
@@ -310,6 +375,7 @@ async fn publish_subagent_spawned(
                 depth: 1,
                 context_mode: ContextMode::Isolated,
                 task_summary: "gate".to_string(),
+                operation_id: None,
             },
         )
         .await
@@ -532,11 +598,7 @@ async fn subagent_tree_samples_tracking_at_observer_processing_entry() {
 async fn observed_events_are_queryable_through_the_metrics_reader_service() {
     let root = Scope::new_root(document(valid_section()));
     let extension = Arc::new(ObservabilityExtension::isolated());
-    extension.init(&root).await.expect("init");
-    root.config_store()
-        .freeze_startup()
-        .expect("freeze startup registry");
-
+    init_and_activate(&extension, &root).await;
     let reader = root
         .require_service::<dyn MetricsReader>()
         .expect("MetricsReader service registered in root scope");
@@ -568,6 +630,7 @@ async fn observed_events_are_queryable_through_the_metrics_reader_service() {
                 extra: serde_json::Map::new(),
             },
             scope_id: root.id(),
+            operation_id: None,
         },
     )
     .await
@@ -583,6 +646,7 @@ async fn observed_events_are_queryable_through_the_metrics_reader_service() {
             agent_id: agent_id.clone(),
             turn_id: turn_id.clone(),
             config_version: root.config().version(),
+            operation_id: None,
         },
     )
     .await
@@ -705,6 +769,7 @@ async fn observed_events_are_queryable_through_the_metrics_reader_service() {
             depth: 1,
             context_mode: ContextMode::Isolated,
             task_summary: "summarize".to_string(),
+            operation_id: None,
         },
     )
     .await
@@ -723,6 +788,7 @@ async fn observed_events_are_queryable_through_the_metrics_reader_service() {
             output: "done".to_string(),
             total_usage: TokenUsage { input_tokens: 3, output_tokens: 2, ..TokenUsage::default() },
             turn_metrics: None,
+            operation_id: None,
         },
     )
     .await
@@ -742,6 +808,7 @@ async fn observed_events_are_queryable_through_the_metrics_reader_service() {
             error: None,
             total_usage: TokenUsage { input_tokens: 10, output_tokens: 5, ..TokenUsage::default() },
             turn_metrics: None,
+            operation_id: None,
         },
     )
     .await
@@ -858,6 +925,7 @@ async fn observer_subscriptions_never_backpressure_reliable_producers() {
                 error: None,
                 total_usage: TokenUsage { input_tokens: index, output_tokens: index, ..TokenUsage::default() },
                 turn_metrics: None,
+                operation_id: None,
             };
             root.event_bus()
                 .publish(&topics::SESSION_TURN_COMPLETED, &root, "test", None, event)
@@ -877,10 +945,7 @@ async fn observer_subscriptions_never_backpressure_reliable_producers() {
 async fn invalid_candidates_are_rejected_without_altering_the_active_snapshot() {
     let root = Scope::new_root(document(valid_section()));
     let extension = ObservabilityExtension::isolated();
-    extension.init(&root).await.expect("init");
-    root.config_store()
-        .freeze_startup()
-        .expect("freeze startup registry");
+    init_and_activate(&extension, &root).await;
     let original_version = root.config().version();
 
     let mut candidate = root.config().document().clone();
@@ -935,10 +1000,7 @@ async fn invalid_candidates_are_rejected_without_altering_the_active_snapshot() 
 async fn partial_reload_keeps_output_settings_pending_and_applies_live_fields() {
     let root = Scope::new_root(document(valid_section()));
     let extension = Arc::new(ObservabilityExtension::isolated());
-    extension.init(&root).await.expect("init");
-    root.config_store()
-        .freeze_startup()
-        .expect("freeze startup registry");
+    init_and_activate(&extension, &root).await;
 
     let expected_pending = || {
         vec![
@@ -1068,6 +1130,7 @@ async fn partial_reload_keeps_output_settings_pending_and_applies_live_fields() 
             error: None,
             total_usage: TokenUsage { input_tokens: 7, output_tokens: 3, ..TokenUsage::default() },
             turn_metrics: None,
+            operation_id: None,
         },
     )
     .await
@@ -1118,13 +1181,65 @@ async fn partial_reload_keeps_output_settings_pending_and_applies_live_fields() 
 }
 
 #[tokio::test]
+async fn cqc_keeps_hot_fields_live_while_format_and_log_file_stay_restart_required() {
+    let root = Scope::new_root(document(valid_section()));
+    let extension = ObservabilityExtension::isolated();
+    init_and_activate(&extension, &root).await;
+
+    let directory = tempfile::tempdir().expect("tempdir");
+    let pending_log = directory.path().join("pending.log");
+    let pending_log_value = pending_log.to_string_lossy().to_string();
+    let mut desired = root.config().document().clone();
+    desired.insert(
+        NAMESPACE.to_string(),
+        json!({
+            "log_filter": "debug",
+            "format": "json",
+            "log_file": pending_log_value,
+            "track_token_usage": true,
+            "track_tool_latency": false,
+            "track_subagent_tree": true,
+        }),
+    );
+    let outcome = root
+        .config_store()
+        .propose_reload(&root, desired)
+        .await
+        .expect("mixed hot and restart-required reload");
+
+    assert_eq!(outcome.status, ConfigReloadStatus::Partial);
+    assert_eq!(outcome.version, 2);
+    assert_eq!(
+        outcome.pending_paths,
+        vec![
+            config_path(&[NAMESPACE, "format"]),
+            config_path(&[NAMESPACE, "log_file"]),
+        ]
+    );
+    let owner_bindings = lock(&extension.owner_bindings)
+        .clone()
+        .expect("initialized CQC owner");
+    let effective = owner_bindings
+        .evaluate(root.config())
+        .expect("effective owner config");
+    let tracking = owner_bindings
+        .tracking(root.config())
+        .expect("effective tracking facts");
+    assert_eq!(effective.log_filter, "debug");
+    assert_eq!(effective.format, LogFormat::Compact);
+    assert_eq!(effective.log_file, None);
+    assert!(!effective.track_tool_latency);
+    assert!(!tracking.tool_latency);
+    assert!(!pending_log.exists());
+
+    extension.shutdown(&root).await.expect("shutdown");
+}
+
+#[tokio::test]
 async fn output_setting_restart_equivalence_is_schema_default_normalized() {
     let root = Scope::new_root(ConfigDocument::new());
     let extension = ObservabilityExtension::isolated();
-    extension.init(&root).await.expect("init");
-    root.config_store()
-        .freeze_startup()
-        .expect("freeze startup registry");
+    init_and_activate(&extension, &root).await;
     assert_eq!(
         root.config_store().restart_required_paths(),
         vec![
@@ -1218,6 +1333,120 @@ async fn output_setting_restart_equivalence_is_schema_default_normalized() {
 }
 
 #[tokio::test]
+async fn presentation_requires_exact_complete_source_and_pending_evidence() {
+    let root = Scope::new_root(document(json!({ "format": "json" })));
+    let extension = ObservabilityExtension::isolated();
+    extension.init(&root).await.expect("init");
+    let (outcome, rejection) = validate_startup(&root).await;
+    assert!(
+        matches!(outcome, HookOutcome::Continue),
+        "startup validation rejected the candidate: {rejection:?}"
+    );
+
+    let registry = root
+        .require_service::<BindingRegistry>()
+        .expect("shared binding registry");
+    let graph = registry.verify().expect("verified graph");
+    let owner_bindings = lock(&extension.owner_bindings)
+        .clone()
+        .expect("initialized CQC owner");
+    assert!(
+        owner_bindings.graph.get().is_none(),
+        "validation must not install runtime graph state"
+    );
+    let metadata = graph
+        .presentation_metadata_iter()
+        .find(|metadata| metadata.key().name() == "observability.format")
+        .expect("format presentation metadata")
+        .clone();
+    let snapshot = root.config();
+    let source = SourceFlags {
+        file: true,
+        environment_override: true,
+        ..SourceFlags::default()
+    };
+    let source_evidence = || {
+        metadata
+            .field_closure()
+            .iter()
+            .map(|field| FieldSourceEvidence { path: *field.path(), source })
+            .collect::<Vec<_>>()
+    };
+    let format_path = config_path(&[NAMESPACE, "format"]);
+    let evidence = PresentationEvidence::from_exact_view(
+        Arc::clone(&snapshot),
+        EvidenceSet::new(
+            source_evidence(),
+            Some(PendingObservation::from_core_admission(
+                Arc::clone(&snapshot),
+                vec![format_path.clone()],
+            )),
+        ),
+    );
+    let request = PresentationRequest {
+        view: PresentationView::Effective,
+        metadata: metadata.clone(),
+    };
+    let input = PresentationInput::from_selected_view(
+        PresentationView::Effective,
+        Arc::clone(&snapshot),
+        evidence,
+    );
+    let batch = PresentationBatch::new(vec![(request, input)], graph.clone())
+        .expect("presentation batch");
+    let rows = batch
+        .dispatch(&root)
+        .await
+        .expect("presentation dispatch");
+    let row = rows.first().expect("safe format row");
+    assert!(matches!(
+        &row.default,
+        Disclosure::Known(Some(value)) if value.as_str() == "compact"
+    ));
+    assert!(matches!(
+        &row.effective,
+        Disclosure::Known(value) if value.as_str() == "json"
+    ));
+    assert!(matches!(&row.apply, Disclosure::Known(ApplyTiming::Restart)));
+    assert!(matches!(&row.pending, Disclosure::Known(true)));
+    assert!(matches!(
+        &row.source,
+        Disclosure::Known(flags) if *flags == source
+    ));
+
+    let unrelated_snapshot = ConfigStore::new(ConfigDocument::new()).current();
+    let mismatched = PresentationEvidence::from_exact_view(
+        Arc::clone(&unrelated_snapshot),
+        EvidenceSet::new(
+            source_evidence(),
+            Some(PendingObservation::from_exact_pin(
+                Arc::clone(&unrelated_snapshot),
+                vec![format_path],
+            )),
+        ),
+    );
+    let request = PresentationRequest {
+        view: PresentationView::Pinned,
+        metadata,
+    };
+    let input = PresentationInput::from_selected_view(
+        PresentationView::Pinned,
+        snapshot,
+        mismatched,
+    );
+    let batch =
+        PresentationBatch::new(vec![(request, input)], graph).expect("pinned presentation batch");
+    let rows = batch
+        .dispatch(&root)
+        .await
+        .expect("pinned presentation dispatch");
+    assert!(
+        rows.is_empty(),
+        "mismatched snapshot evidence must not disclose config-derived rows"
+    );
+}
+
+#[tokio::test]
 async fn log_file_restart_equivalence_is_lexical_and_never_opens_pending_sinks() {
     let dir = tempfile::tempdir().expect("tempdir");
     let active_log = dir.path().join("observability.log");
@@ -1228,11 +1457,8 @@ async fn log_file_restart_equivalence_is_lexical_and_never_opens_pending_sinks()
         "log_file": active_value,
     })));
     let extension = ObservabilityExtension::isolated();
-    extension.init(&root).await.expect("init");
-    root.config_store()
-        .freeze_startup()
-        .expect("freeze startup registry");
-    assert!(active_log.exists(), "the active sink is opened at init");
+    init_and_activate(&extension, &root).await;
+    assert!(active_log.exists(), "the active sink is opened in post_init");
     std::fs::write(&active_log, b"active-sink-sentinel").expect("seed active log");
 
     let mut restart = root
@@ -1388,7 +1614,7 @@ async fn log_file_restart_equivalence_is_lexical_and_never_opens_pending_sinks()
 async fn session_close_keeps_metrics_queryable_and_clears_the_agent_tree() {
     let root = Scope::new_root(ConfigDocument::new());
     let extension = Arc::new(ObservabilityExtension::isolated());
-    extension.init(&root).await.expect("init");
+    init_and_activate(&extension, &root).await;
     let reader = root
         .require_service::<dyn MetricsReader>()
         .expect("metrics service");
@@ -1418,6 +1644,7 @@ async fn session_close_keeps_metrics_queryable_and_clears_the_agent_tree() {
                     extra: serde_json::Map::new(),
                 },
                 scope_id: root.id(),
+                operation_id: None,
             },
         )
         .await
@@ -1433,6 +1660,7 @@ async fn session_close_keeps_metrics_queryable_and_clears_the_agent_tree() {
                 agent_id: agent_id.clone(),
                 turn_id: turn_id.clone(),
                 config_version: 1,
+                operation_id: None,
             },
         )
         .await
@@ -1450,6 +1678,7 @@ async fn session_close_keeps_metrics_queryable_and_clears_the_agent_tree() {
                 depth: 1,
                 context_mode: ContextMode::Isolated,
                 task_summary: "task".to_string(),
+                operation_id: None,
             },
         )
         .await
@@ -1473,6 +1702,7 @@ async fn session_close_keeps_metrics_queryable_and_clears_the_agent_tree() {
             SessionClosedEvent {
                 session_id: session_id.clone(),
                 reason: "client requested".to_string(),
+                operation_id: None,
             },
         )
         .await
@@ -1574,6 +1804,7 @@ async fn publish_turn_started(
                 agent_id: agent_id.clone(),
                 turn_id: turn_id.clone(),
                 config_version: root.config().version(),
+                operation_id: None,
             },
         )
         .await
@@ -1625,6 +1856,7 @@ async fn publish_session_created(root: &Scope, session_id: &SessionId) {
                     extra: serde_json::Map::new(),
                 },
                 scope_id: root.id(),
+                operation_id: None,
             },
         )
         .await
@@ -1638,7 +1870,11 @@ async fn publish_session_closed(root: &Scope, session_id: &SessionId) {
             root,
             "test",
             None,
-            SessionClosedEvent { session_id: session_id.clone(), reason: "checkpoint".to_string() },
+            SessionClosedEvent {
+                session_id: session_id.clone(),
+                reason: "checkpoint".to_string(),
+                operation_id: None,
+            },
         )
         .await
         .expect("session.closed");
@@ -1648,8 +1884,7 @@ async fn publish_session_closed(root: &Scope, session_id: &SessionId) {
 async fn checkpoint_drains_queued_observers_and_restores_the_complete_metrics_state() {
     let root = Scope::new_root(checkpoint_document());
     let extension = Arc::new(ObservabilityExtension::isolated());
-    extension.init(&root).await.expect("init");
-    root.config_store().freeze_startup().expect("freeze startup registry");
+    init_and_activate(&extension, &root).await;
 
     let live = session("session-live");
     let live_agent = agent("agent-live");
@@ -1675,6 +1910,7 @@ async fn checkpoint_drains_queued_observers_and_restores_the_complete_metrics_st
                 output: "done".to_string(),
                 total_usage: TokenUsage { input_tokens: 3, output_tokens: 2, ..TokenUsage::default() },
                 turn_metrics: None,
+                operation_id: None,
             },
         )
         .await
@@ -1785,8 +2021,7 @@ async fn checkpoint_drains_queued_observers_and_restores_the_complete_metrics_st
     // Two-phase restore into a fresh extension: prepare performs no live mutation.
     let restored_root = Scope::new_root(checkpoint_document());
     let restored = Arc::new(ObservabilityExtension::isolated());
-    restored.init(&restored_root).await.expect("restored init");
-    restored_root.config_store().freeze_startup().expect("freeze restored registry");
+    init_and_activate(&restored, &restored_root).await;
     let restored_participant = checkpoint_participant(&restored);
     let prepared = restored_participant
         .prepare_restore(&restored_root, 1, &payload)
@@ -2164,11 +2399,35 @@ async fn engine_checkpoint_drains_observers_before_capture_and_restores_before_r
 }
 
 #[tokio::test]
-async fn init_rejects_a_missing_home_before_opening_the_log_sink() {
+async fn init_defers_missing_home_rejection_until_validation() {
     let root = Scope::new_root(document(json!({ "log_file": "~/observability.log" })));
     let extension = ObservabilityExtension::isolated_with_home(None);
-    let error = extension.init(&root).await.expect_err("missing home rejects");
-    assert!(error.to_string().contains("missing_home"));
+    extension.init(&root).await.expect("init does not resolve the sink");
+    assert!(lock(&extension.writer).is_none());
+
+    let (outcome, rejection) = validate_startup(&root).await;
+    assert!(matches!(outcome, HookOutcome::ShortCircuit));
+    let rejection = rejection.expect("missing home rejects validation");
+    assert!(rejection.contains("missing_home"));
+    assert!(!rejection.contains("/observability.log"));
+    assert!(lock(&extension.writer).is_none());
+}
+
+#[tokio::test]
+async fn invalid_directory_shaped_output_never_creates_a_file_or_parent() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let output = directory.path().join("missing-parent").join("observability.log");
+    let directory_path = format!("{}/", output.display());
+    let root = Scope::new_root(document(json!({ "log_file": directory_path })));
+    let extension = ObservabilityExtension::isolated();
+    extension.init(&root).await.expect("init");
+
+    let (outcome, rejection) = validate_startup(&root).await;
+    assert!(matches!(outcome, HookOutcome::ShortCircuit));
+    let rejection = rejection.expect("directory-shaped output rejects validation");
+    assert!(rejection.contains("must name a file"));
+    assert!(!rejection.contains(&output.display().to_string()));
+    assert!(!output.parent().expect("output parent").exists());
     assert!(lock(&extension.writer).is_none());
 }
 

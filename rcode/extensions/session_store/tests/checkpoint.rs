@@ -13,9 +13,11 @@ use rcode_core::{
     Extension, Scope,
 };
 use rcode_protocol::{
-    project_turn_status_value, AgentId, ChildConversation, ContextMode, DialogMessage, Role,
-    SessionController, SessionId, SessionMeta, SessionStore, TokenMeasurements, ToolCallRequest,
-    ToolCallResult, TurnCompletionStatus, TurnId, TurnMetricsRecord, TurnMetricsSummary,
+    project_turn_status_value, AgentId, ChildConversation, ContextMode, DialogMessage,
+    OperationContext, OperationResult, Role, SessionCloseOutcome, SessionController,
+    SessionDeleteOutcome, SessionId, SessionMeta, SessionModelPatch, SessionStore,
+    StoreModelPatchOutcome, TokenMeasurements, ToolCallRequest, ToolCallResult, TurnCancelOutcome,
+    TurnCompletionStatus, TurnCompletedEvent, TurnId, TurnMetricsRecord, TurnMetricsSummary,
     TurnMetricsTotals, TurnStreamOutputMetrics,
 };
 use rcode_session_store::SessionStoreExtension;
@@ -61,6 +63,7 @@ async fn setup(document: ConfigDocument) -> Harness {
         .config_store()
         .freeze_startup()
         .expect("freeze config store");
+    extension.post_init(&scope).await.expect("extension post-init");
     let store = scope
         .require_service::<dyn SessionStore>()
         .expect("SessionStore service registered");
@@ -145,10 +148,11 @@ fn mock_unused() -> CoreError {
 impl SessionController for MockController {
     async fn create_session(
         &self,
+        _operation: OperationContext,
         _title: Option<String>,
         _tags: Vec<String>,
         _metadata: BTreeMap<String, String>,
-    ) -> CoreResult<SessionMeta> {
+    ) -> CoreResult<OperationResult<SessionMeta>> {
         Err(mock_unused())
     }
 
@@ -161,20 +165,74 @@ impl SessionController for MockController {
         }
     }
 
-    async fn attach_session(&self, _session_id: &SessionId) -> CoreResult<SessionMeta> {
+    async fn attach_session(
+        &self,
+        _operation: OperationContext,
+        _session_id: &SessionId,
+    ) -> CoreResult<OperationResult<SessionMeta>> {
         Err(mock_unused())
     }
 
-    async fn close_session(&self, _session_id: &SessionId, _reason: String) -> CoreResult<()> {
+    async fn close_session(
+        &self,
+        _operation: OperationContext,
+        _session_id: &SessionId,
+        _reason: String,
+    ) -> CoreResult<OperationResult<SessionCloseOutcome>> {
+        Err(mock_unused())
+    }
+
+    async fn delete_session_confirmed(
+        &self,
+        _operation: OperationContext,
+        _session_id: &SessionId,
+    ) -> CoreResult<OperationResult<SessionDeleteOutcome>> {
+        Err(mock_unused())
+    }
+
+    async fn update_session_metadata(
+        &self,
+        _operation: OperationContext,
+        _session_id: &SessionId,
+        _metadata: BTreeMap<String, String>,
+    ) -> CoreResult<OperationResult<SessionMeta>> {
+        Err(mock_unused())
+    }
+
+    async fn patch_session_model(
+        &self,
+        _operation: OperationContext,
+        _session_id: &SessionId,
+        _patch: SessionModelPatch,
+    ) -> CoreResult<OperationResult<StoreModelPatchOutcome>> {
         Err(mock_unused())
     }
 
     async fn cancel_turn(
         &self,
+        _operation: OperationContext,
         _session_id: &SessionId,
         _turn_id: Option<&TurnId>,
-    ) -> CoreResult<bool> {
+    ) -> CoreResult<OperationResult<TurnCancelOutcome>> {
         Err(mock_unused())
+    }
+
+    async fn submit_turn_and_wait(
+        &self,
+        _operation: OperationContext,
+        _session_id: &SessionId,
+        _turn_id: TurnId,
+        _input: String,
+        _source_frontend: String,
+    ) -> CoreResult<OperationResult<TurnCompletedEvent>> {
+        Err(mock_unused())
+    }
+
+    async fn load_turn_metrics_summary(
+        &self,
+        _session_id: &SessionId,
+    ) -> CoreResult<Option<TurnMetricsSummary>> {
+        Ok(None)
     }
 }
 

@@ -56,11 +56,35 @@ pub(crate) fn resolve_history_file(
     let field = section
         .as_object()
         .and_then(|section| section.get(HISTORY_FILE_KEY));
+    resolve_history_file_value(field, context)
+}
+
+pub(crate) fn resolve_history_file_value(
+    field: Option<&Value>,
+    context: &ConfigResolutionContext,
+) -> Result<Option<PathBuf>, ConfigValueError> {
     match field {
         None | Some(Value::Null) => Ok(None),
         Some(value) => HISTORY_FILE_RESOLVER
             .resolve(value, HISTORY_FILE_FIELD, context)
             .map(Some),
+    }
+}
+
+pub(crate) fn resolve_local_state_dir_value(
+    field: Option<&Value>,
+    context: &ConfigResolutionContext,
+) -> Result<PathBuf, ConfigReadError> {
+    match field {
+        Some(value) => LOCAL_STATE_DIR_RESOLVER
+            .resolve(value, LOCAL_STATE_DIR_FIELD, context)
+            .map_err(ConfigReadError::Value),
+        None => {
+            let default = Value::String(DEFAULT_LOCAL_STATE_DIR.to_string());
+            LOCAL_STATE_DIR_RESOLVER
+                .resolve(&default, LOCAL_STATE_DIR_FIELD, context)
+                .map_err(ConfigReadError::Value)
+        }
     }
 }
 
@@ -143,15 +167,7 @@ pub(crate) fn read_section(
     let local_state_dir = cli_section
         .and_then(Value::as_object)
         .and_then(|section| section.get(LOCAL_STATE_DIR_KEY));
-    config.cli.local_state_dir = match local_state_dir {
-        Some(value) => LOCAL_STATE_DIR_RESOLVER.resolve(value, LOCAL_STATE_DIR_FIELD, context),
-        None => LOCAL_STATE_DIR_RESOLVER.resolve(
-            &Value::String(DEFAULT_LOCAL_STATE_DIR.to_string()),
-            LOCAL_STATE_DIR_FIELD,
-            context,
-        ),
-    }
-    .map_err(ConfigReadError::Value)?;
+    config.cli.local_state_dir = resolve_local_state_dir_value(local_state_dir, context)?;
     config.cli.validate().map_err(ConfigReadError::Validation)?;
     Ok(config)
 }
@@ -215,7 +231,7 @@ fn hex_nibble(value: u8) -> Option<u8> {
 /// User-facing terminal frontend settings (`CLI-API-02`).
 ///
 /// Spec: CLI-API-02
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct CliConfig {
     /// Text rendered before the interactive input position (prompt).
@@ -261,7 +277,7 @@ impl Default for CliConfig {
     }
 }
 /// Shared templates read from the parent `[frontend]` table.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SharedFrontendTemplates {
     pub(crate) top_status_bar: Vec<String>,
     pub(crate) status_bar: Vec<String>,
@@ -288,7 +304,7 @@ impl Default for SharedFrontendTemplates {
 }
 
 /// CLI settings together with the shared frontend templates resolved for the active config.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ResolvedFrontendConfig {
     pub(crate) cli: CliConfig,
     pub(crate) shared: SharedFrontendTemplates,
@@ -303,26 +319,6 @@ impl Default for ResolvedFrontendConfig {
     }
 }
 
-/// Borrowed, flat `/config` display. This is output-only and is not a configuration input shape.
-#[derive(Serialize)]
-pub(crate) struct ResolvedConfigDisplay<'a> {
-    #[serde(flatten)]
-    cli: &'a CliConfig,
-    top_status_bar: &'a [String],
-    status_bar: &'a [String],
-    turn_footer: &'a [String],
-}
-
-impl ResolvedFrontendConfig {
-    pub(crate) fn display(&self) -> ResolvedConfigDisplay<'_> {
-        ResolvedConfigDisplay {
-            cli: &self.cli,
-            top_status_bar: &self.shared.top_status_bar,
-            status_bar: &self.shared.status_bar,
-            turn_footer: &self.shared.turn_footer,
-        }
-    }
-}
 
 
 impl CliConfig {

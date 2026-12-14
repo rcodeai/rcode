@@ -13,8 +13,8 @@ use rcode_core::{
     BoxFuture, CoreError, CoreResult, HookOutcome, Scope, ScopeFilter, StateKey,
 };
 use rcode_protocol::{
-    hooks, keys, topics, AgentId, AgentMailboxMessage, ContextMode, DialogMessage, FinishReason,
-    LlmErrorHookPayload, LlmEventStream, LlmProvider, LlmRequest, LlmRequestHookPayload,
+    hooks, keys, topics, ActivityStatus, AgentId, AgentMailboxMessage, ContextMode, DialogMessage,
+    FinishReason, LlmErrorHookPayload, LlmEventStream, LlmProvider, LlmRequest, LlmRequestHookPayload,
     LlmResponse, LlmResponseHookPayload, LlmStreamEvent, NativeContinuationCapability,
     NativeContinuationDialect, PromptCacheBinding, PromptCacheCandidate, PromptCacheStrategy,
     PromptCacheStreamCandidate, ProviderContinuation, Role, SessionId, SessionStore,
@@ -653,9 +653,7 @@ async fn two_sessions_execute_turns_concurrently_without_cross_leaks() {
         let provider = FakeProvider::new("fake", responder);
         let store = MemoryStore::new();
         let harness = Harness::start(&config, |root, providers, _tools| {
-            providers
-                .register(as_provider(Arc::clone(&provider)))
-                .unwrap();
+            providers.declare_provider(as_provider(Arc::clone(&provider)));
             root.register_service::<dyn SessionStore>(as_store(Arc::clone(&store)))
                 .unwrap();
         })
@@ -801,9 +799,7 @@ async fn multi_iteration_tool_loop_preserves_batch_and_history_order() {
         };
         let policy_for_setup = policy.clone();
         let harness = Harness::start(&config, |root, providers, _tools| {
-            providers
-                .register(as_provider(Arc::clone(&provider)))
-                .unwrap();
+            providers.declare_provider(as_provider(Arc::clone(&provider)));
             root.register_service::<dyn SessionStore>(as_store(Arc::clone(&store)))
                 .unwrap();
             root.register_service::<dyn rcode_protocol::ToolExecutor>(as_executor(
@@ -997,7 +993,7 @@ async fn max_tool_iterations_is_enforced_after_exactly_n_batches() {
             },
         ));
         let harness = Harness::start(&config, |root, providers, _tools| {
-            providers.register(as_provider(Arc::clone(&provider))).unwrap();
+            providers.declare_provider(as_provider(Arc::clone(&provider)));
             root.register_service::<dyn rcode_protocol::ToolExecutor>(as_executor(
                 Arc::clone(&executor),
             ))
@@ -1046,7 +1042,7 @@ async fn missing_tool_executor_records_error_results_and_continues() {
         let provider_for_setup = Arc::clone(&provider);
         let store_for_setup = Arc::clone(&store);
         let harness = Harness::start(&config, move |root, providers, _tools| {
-            providers.register(as_provider(provider_for_setup)).unwrap();
+            providers.declare_provider(as_provider(provider_for_setup));
             root.register_service::<dyn SessionStore>(as_store(store_for_setup))
                 .unwrap();
         })
@@ -1140,7 +1136,7 @@ async fn mailbox_messages_are_delivered_and_injected_as_system_notices() {
         let provider = FakeProvider::new("fake", responder);
         let store = MemoryStore::new();
         let harness = Harness::start(&config, |root, providers, _tools| {
-            providers.register(as_provider(Arc::clone(&provider))).unwrap();
+            providers.declare_provider(as_provider(Arc::clone(&provider)));
             root.register_service::<dyn rcode_protocol::ToolExecutor>(as_executor(
                 Arc::clone(&executor),
             ))
@@ -1207,7 +1203,7 @@ async fn hook_order_and_turn_short_circuit_are_observable() {
         };
         let provider = FakeProvider::new("fake", text_responder("reply:"));
         let harness = Harness::start(&config, |_root, providers, _tools| {
-            providers.register(as_provider(Arc::clone(&provider))).unwrap();
+            providers.declare_provider(as_provider(Arc::clone(&provider)));
         })
         .await;
         let log = Arc::new(Mutex::new(Vec::new()));
@@ -1271,7 +1267,7 @@ async fn llm_before_request_short_circuit_persists_the_cached_response() {
         let provider = FakeProvider::new("fake", text_responder("reply:"));
         let store = MemoryStore::new();
         let harness = Harness::start(&config, |root, providers, _tools| {
-            providers.register(as_provider(Arc::clone(&provider))).unwrap();
+            providers.declare_provider(as_provider(Arc::clone(&provider)));
             root.register_service::<dyn SessionStore>(as_store(Arc::clone(&store)))
                 .unwrap();
         })
@@ -1311,6 +1307,73 @@ async fn llm_before_request_short_circuit_persists_the_cached_response() {
 }
 
 #[tokio::test]
+async fn unpinned_retry_recaptures_provider_after_first_retryable_failure() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "fake".to_string(),
+            max_retries: 1,
+            stream_responses: false,
+            ..AgentRuntimeConfig::default()
+        };
+        let replacement = FakeProvider::new("fake", text_responder("replacement:"));
+        let replacement_provider: Arc<dyn LlmProvider> =
+            as_provider(Arc::clone(&replacement));
+        let provider_plugin_slot: Arc<Mutex<Option<Arc<common::TestProviderPlugin>>>> =
+            Arc::new(Mutex::new(None));
+        let responder: Respond = Arc::new({
+            let provider_plugin_slot = Arc::clone(&provider_plugin_slot);
+            let replacement_provider = Arc::clone(&replacement_provider);
+            move |_scope: Scope,
+                  _request: LlmRequest,
+                  index: usize|
+                  -> BoxFuture<'static, CoreResult<LlmResponse>> {
+                if index == 0 {
+                    let provider_plugin = provider_plugin_slot
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .expect("test provider plugin initialized")
+                        .clone();
+                    let replacement_provider = Arc::clone(&replacement_provider);
+                    Box::pin(async move {
+                        provider_plugin.replace_provider(replacement_provider)?;
+                        Err(CoreError::External {
+                            extension: "test".to_string(),
+                            message: "provider exploded before retry".to_string(),
+                        })
+                    })
+                } else {
+                    Box::pin(async {
+                        Ok(common::text_response("stale provider retry"))
+                    })
+                }
+            }
+        });
+        let original = FakeProvider::new("fake", responder);
+        let original_for_setup = Arc::clone(&original);
+        let plugin_slot_for_setup = Arc::clone(&provider_plugin_slot);
+        let harness = Harness::start(&config, move |_root, provider_plugin, _tools| {
+            provider_plugin.declare_provider(as_provider(original_for_setup));
+            *plugin_slot_for_setup.lock().unwrap() = Some(Arc::clone(provider_plugin));
+        })
+        .await;
+        let meta = harness.create_session().await;
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        harness.submit(&meta.session_id, "retry-replacement", "hi").await;
+        let done =
+            Harness::next_completion(&mut completed, &TurnId::new("retry-replacement")).await;
+
+        assert_eq!(done.status, TurnCompletionStatus::Completed);
+        assert_eq!(done.final_content.as_deref(), Some("replacement:hi"));
+        assert_eq!(original.call_count(), 1);
+        assert_eq!(replacement.call_count(), 1);
+        assert_eq!(replacement.request(0).provider, "fake");
+        harness.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn llm_errors_retry_then_succeed_and_fail_with_events_and_hooks() {
     within(async {
         let config = AgentRuntimeConfig {
@@ -1340,7 +1403,7 @@ async fn llm_errors_retry_then_succeed_and_fail_with_events_and_hooks() {
         let provider_for_setup = Arc::clone(&provider);
         let store_for_setup = Arc::clone(&store);
         let harness = Harness::start(&config, move |root, providers, _tools| {
-            providers.register(as_provider(provider_for_setup)).unwrap();
+            providers.declare_provider(as_provider(provider_for_setup));
             root.register_service::<dyn SessionStore>(as_store(store_for_setup))
                 .unwrap();
         })
@@ -1392,7 +1455,7 @@ async fn llm_errors_retry_then_succeed_and_fail_with_events_and_hooks() {
         let provider_for_setup = Arc::clone(&provider);
         let store_for_setup = Arc::clone(&store);
         let harness = Harness::start(&config, move |root, providers, _tools| {
-            providers.register(as_provider(provider_for_setup)).unwrap();
+            providers.declare_provider(as_provider(provider_for_setup));
             root.register_service::<dyn SessionStore>(as_store(store_for_setup))
                 .unwrap();
         })
@@ -1456,7 +1519,7 @@ async fn streamed_deltas_and_turn_events_are_ordered_and_scoped() {
         );
         let provider = FakeProvider::new("fake", responder);
         let harness = Harness::start(&config, |_root, providers, _tools| {
-            providers.register(as_provider(Arc::clone(&provider))).unwrap();
+            providers.declare_provider(as_provider(Arc::clone(&provider)));
         })
         .await;
         let mut created = harness.subscribe(&topics::SESSION_CREATED);
@@ -1537,12 +1600,8 @@ async fn thinking_only_stream_progress_blocks_retry_and_candidate_fallback() {
         let primary_for_setup: Arc<dyn LlmProvider> = primary.clone();
         let fallback_for_setup = Arc::clone(&fallback);
         let harness = Harness::start(&config, move |_root, providers, _tools| {
-            providers
-                .register(primary_for_setup)
-                .expect("register thinking primary");
-            providers
-                .register(as_provider(fallback_for_setup))
-                .expect("register fallback provider");
+            providers.declare_provider(primary_for_setup);
+            providers.declare_provider(as_provider(fallback_for_setup));
         })
         .await;
         let mut created = harness.subscribe(&topics::SESSION_CREATED);
@@ -1630,9 +1689,7 @@ async fn completed_thinking_is_deduplicated_and_isolated_from_answers_and_next_r
         let provider_for_setup: Arc<dyn LlmProvider> = provider.clone();
         let store_for_setup = Arc::clone(&store);
         let harness = Harness::start(&config, move |root, providers, _tools| {
-            providers
-                .register(provider_for_setup)
-                .expect("register scripted provider");
+            providers.declare_provider(provider_for_setup);
             root.register_service::<dyn SessionStore>(as_store(store_for_setup))
                 .expect("session store service");
         })
@@ -1790,7 +1847,7 @@ async fn completed_thinking_is_forwarded_for_non_stream_and_short_circuited_resp
         let store = MemoryStore::new();
         let store_for_setup = Arc::clone(&store);
         let harness = Harness::start(&config, |root, providers, _tools| {
-            providers.register(as_provider(Arc::clone(&provider))).unwrap();
+            providers.declare_provider(as_provider(Arc::clone(&provider)));
             root.register_service::<dyn SessionStore>(as_store(store_for_setup))
                 .unwrap();
         })
@@ -1848,7 +1905,7 @@ async fn completed_thinking_is_forwarded_for_non_stream_and_short_circuited_resp
         let store = MemoryStore::new();
         let store_for_setup = Arc::clone(&store);
         let harness = Harness::start(&config, |root, providers, _tools| {
-            providers.register(as_provider(Arc::clone(&provider))).unwrap();
+            providers.declare_provider(as_provider(Arc::clone(&provider)));
             root.register_service::<dyn SessionStore>(as_store(store_for_setup))
                 .unwrap();
         })
@@ -1949,7 +2006,7 @@ async fn only_valid_completed_thinking_persists_display_metadata() {
         let store = MemoryStore::new();
         let store_for_setup = Arc::clone(&store);
         let harness = Harness::start(&config, |root, providers, _tools| {
-            providers.register(as_provider(Arc::clone(&provider))).unwrap();
+            providers.declare_provider(as_provider(Arc::clone(&provider)));
             root.register_service::<dyn SessionStore>(as_store(store_for_setup))
                 .unwrap();
         })
@@ -2023,7 +2080,7 @@ async fn stored_display_metadata_is_filtered_from_request_copies_without_mutatin
         let store = MemoryStore::new();
         let store_for_setup = Arc::clone(&store);
         let harness = Harness::start(&config, |root, providers, _tools| {
-            providers.register(as_provider(Arc::clone(&provider))).unwrap();
+            providers.declare_provider(as_provider(Arc::clone(&provider)));
             root.register_service::<dyn SessionStore>(as_store(store_for_setup))
                 .unwrap();
         })
@@ -2143,7 +2200,7 @@ async fn final_reply_anchors_require_trusted_completion_and_valid_assistant_shap
         let store = MemoryStore::new();
         let store_for_setup = Arc::clone(&store);
         let harness = Harness::start(&config, |root, providers, _tools| {
-            providers.register(as_provider(Arc::clone(&provider))).unwrap();
+            providers.declare_provider(as_provider(Arc::clone(&provider)));
             root.register_service::<dyn SessionStore>(as_store(store_for_setup))
                 .unwrap();
         })
@@ -2280,7 +2337,7 @@ async fn native_continuation_is_masked_from_hooks_and_only_runtime_state_is_comm
         let store = MemoryStore::new();
         let store_for_setup = Arc::clone(&store);
         let harness = Harness::start(&config, |root, providers, _tools| {
-            providers.register(as_native_provider(Arc::clone(&provider))).unwrap();
+            providers.declare_provider(as_native_provider(Arc::clone(&provider)));
             root.register_service::<dyn SessionStore>(as_store(store_for_setup))
                 .unwrap();
         })
@@ -2489,9 +2546,9 @@ async fn final_hook_target_is_resolved_and_native_retarget_fails_before_dispatch
             native_text_responder(capability.clone(), "wrong"),
         );
         let harness = Harness::start(&config, |_root, providers, _tools| {
-            providers.register(as_native_provider(Arc::clone(&origin))).unwrap();
-            providers.register(as_native_provider(Arc::clone(&redirected))).unwrap();
-            providers.register(as_native_provider(Arc::clone(&wrong_target))).unwrap();
+            providers.declare_provider(as_native_provider(Arc::clone(&origin)));
+            providers.declare_provider(as_native_provider(Arc::clone(&redirected)));
+            providers.declare_provider(as_native_provider(Arc::clone(&wrong_target)));
         })
         .await;
         let target = Arc::new(Mutex::new(Some("redirected".to_string())));
@@ -2545,7 +2602,7 @@ async fn hook_prefix_mutation_rejects_required_native_state_before_dispatch() {
             native_text_responder(capability.clone(), "native"),
         );
         let harness = Harness::start(&config, |_root, providers, _tools| {
-            providers.register(as_native_provider(Arc::clone(&provider))).unwrap();
+            providers.declare_provider(as_native_provider(Arc::clone(&provider)));
         })
         .await;
         let meta = harness.create_session().await;
@@ -2626,8 +2683,8 @@ async fn fallback_candidates_never_receive_another_dialects_continuation() {
             native_text_responder(other_capability.clone(), "wrong dialect"),
         );
         let harness = Harness::start(&config, |_root, providers, _tools| {
-            providers.register(as_native_provider(Arc::clone(&native))).unwrap();
-            providers.register(as_native_provider(Arc::clone(&other))).unwrap();
+            providers.declare_provider(as_native_provider(Arc::clone(&native)));
+            providers.declare_provider(as_native_provider(Arc::clone(&other)));
         })
         .await;
         let hook_requests = Arc::new(Mutex::new(Vec::<LlmRequest>::new()));
@@ -2667,7 +2724,106 @@ async fn fallback_candidates_never_receive_another_dialects_continuation() {
 }
 
 #[tokio::test]
-async fn native_tool_loop_pins_provider_arc_across_registry_upsert() {
+async fn disabling_native_provider_aborts_continuation_without_fallback() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "native".to_string(),
+            default_model: "m".to_string(),
+            fallback_models: vec!["other/m".to_string()],
+            max_retries: 0,
+            stream_responses: false,
+            ..AgentRuntimeConfig::default()
+        };
+        let native_capability = NativeContinuationCapability {
+            dialect: NativeContinuationDialect::AnthropicMessages,
+            scope: "account-a".to_string(),
+        };
+        let native_responder: Respond = Arc::new({
+            let capability = native_capability.clone();
+            move |_scope: Scope,
+                  request: LlmRequest,
+                  index: usize|
+                  -> BoxFuture<'static, CoreResult<LlmResponse>> {
+                let capability = capability.clone();
+                Box::pin(async move {
+                    let response = if index == 0 {
+                        common::tool_response(
+                            "working",
+                            vec![common::tool_call("native-call", "lookup", &[])],
+                        )
+                    } else {
+                        common::text_response("unexpected native continuation")
+                    };
+                    Ok(response_with_native_continuation(
+                        response,
+                        &request,
+                        &capability,
+                    ))
+                })
+            }
+        });
+        let native = NativeTestProvider::new(
+            "native",
+            native_capability.dialect,
+            &native_capability.scope,
+            native_responder,
+        );
+        let other_capability = NativeContinuationCapability {
+            dialect: NativeContinuationDialect::DeepseekChat,
+            scope: "account-b".to_string(),
+        };
+        let other = NativeTestProvider::new(
+            "other",
+            other_capability.dialect,
+            &other_capability.scope,
+            native_text_responder(other_capability.clone(), "fallback"),
+        );
+        let harness = Harness::start(&config, |root, providers, _tools| {
+            providers.declare_provider(as_native_provider(Arc::clone(&native)));
+            providers.declare_provider(as_native_provider(Arc::clone(&other)));
+            let provider_plugin = Arc::clone(providers);
+            let executor = FakeExecutor::new(Arc::new(
+                move |_scope: Scope,
+                      _batch_id: String,
+                      calls: Vec<ToolCallRequest>|
+                      -> BoxFuture<'static, CoreResult<Vec<ToolCallResult>>> {
+                    let provider_plugin = Arc::clone(&provider_plugin);
+                    Box::pin(async move {
+                        provider_plugin.disable_provider("native")?;
+                        Ok(common::ok_results(&calls))
+                    })
+                },
+            ));
+            root.register_service::<dyn ToolExecutor>(as_executor(executor))
+                .unwrap();
+        })
+        .await;
+        let meta = harness.create_session().await;
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        let mut request_sent = harness.observe(&topics::LLM_REQUEST_SENT);
+        harness.submit(&meta.session_id, "disabled-native", "run tool").await;
+        let done =
+            Harness::next_completion(&mut completed, &TurnId::new("disabled-native")).await;
+
+        assert_eq!(done.status, TurnCompletionStatus::Failed);
+        assert_eq!(native.call_count(), 1);
+        let request_events = request_sent
+            .drain_observer_snapshot()
+            .expect("request-sent observer");
+        assert_eq!(
+            request_events.len(),
+            1,
+            "only the initial native provider dispatch emits a request event"
+        );
+        assert_eq!(request_events[0].payload.provider, "native");
+        assert_eq!(other.call_count(), 0);
+        harness.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn native_tool_loop_pins_provider_arc_across_owner_replacement() {
     within(async {
         let config = AgentRuntimeConfig {
             default_provider: "native".to_string(),
@@ -2718,21 +2874,26 @@ async fn native_tool_loop_pins_provider_arc_across_registry_upsert() {
         let store = MemoryStore::new();
         let store_for_setup = Arc::clone(&store);
         let harness = Harness::start(&config, |root, providers, _tools| {
-            providers.register(as_native_provider(Arc::clone(&provider))).unwrap();
+            providers.declare_provider(as_native_provider(Arc::clone(&provider)));
             root.register_service::<dyn SessionStore>(as_store(store_for_setup))
                 .unwrap();
         })
         .await;
-        let providers = Arc::clone(&harness.providers);
+        let provider_plugin = Arc::clone(&harness.provider_plugin);
         let replacement_provider: Arc<dyn LlmProvider> = replacement.clone();
         let executor = FakeExecutor::new(Arc::new({
+            let provider_plugin = Arc::clone(&provider_plugin);
             let replacement_provider = Arc::clone(&replacement_provider);
             move |_scope: Scope,
                   _batch_id: String,
                   calls: Vec<ToolCallRequest>|
                   -> BoxFuture<'static, CoreResult<Vec<ToolCallResult>>> {
-                providers.upsert(Arc::clone(&replacement_provider));
-                common::respond_ok_results(calls)
+                let provider_plugin = Arc::clone(&provider_plugin);
+                let replacement_provider = Arc::clone(&replacement_provider);
+                Box::pin(async move {
+                    provider_plugin.replace_provider(replacement_provider)?;
+                    common::respond_ok_results(calls).await
+                })
             }
         }));
         harness
@@ -2749,6 +2910,24 @@ async fn native_tool_loop_pins_provider_arc_across_registry_upsert() {
         assert_eq!(executor.batches().len(), 1);
         assert_eq!(provider.call_count(), 2);
         assert_eq!(replacement.call_count(), 0);
+        let replacement_session = harness.create_session().await;
+        harness
+            .submit(
+                &replacement_session.session_id,
+                "replacement-dispatch",
+                "dispatch replacement",
+            )
+            .await;
+        let replacement_done = Harness::next_completion(
+            &mut completed,
+            &TurnId::new("replacement-dispatch"),
+        )
+        .await;
+        assert_eq!(replacement_done.status, TurnCompletionStatus::Completed);
+        assert_eq!(replacement_done.final_content.as_deref(), Some("replacement"));
+        assert_eq!(provider.call_count(), 2);
+        assert_eq!(replacement.call_count(), 1);
+
 
         let agent_id = AgentId::new(format!("{}.agent-0", meta.session_id.0));
         let history = store.messages(&meta.session_id, &agent_id);
@@ -2848,7 +3027,7 @@ async fn response_hook_tool_call_mutation_fails_before_tool_execution() {
             },
         ));
         let harness = Harness::start(&config, |root, providers, _tools| {
-            providers.register(as_native_provider(Arc::clone(&provider))).unwrap();
+            providers.declare_provider(as_native_provider(Arc::clone(&provider)));
             root.register_service::<dyn rcode_protocol::ToolExecutor>(as_executor(Arc::clone(&executor)))
                 .unwrap();
         })
@@ -2893,7 +3072,7 @@ async fn incomplete_persisted_tool_pair_fails_before_provider_or_executor() {
         ));
         let executor_for_setup = Arc::clone(&executor);
         let harness = Harness::start(&config, |root, providers, _tools| {
-            providers.register(as_provider(Arc::clone(&provider))).unwrap();
+            providers.declare_provider(as_provider(Arc::clone(&provider)));
             root.register_service::<dyn SessionStore>(as_store(store_for_setup))
                 .unwrap();
             root.register_service::<dyn rcode_protocol::ToolExecutor>(
@@ -2969,7 +3148,7 @@ async fn incomplete_executor_results_fail_without_partial_append_or_tool_rerun()
         ));
         let executor_for_setup = Arc::clone(&executor);
         let harness = Harness::start(&config, |root, providers, _tools| {
-            providers.register(as_provider(Arc::clone(&provider))).unwrap();
+            providers.declare_provider(as_provider(Arc::clone(&provider)));
             root.register_service::<dyn SessionStore>(as_store(store_for_setup))
                 .unwrap();
             root.register_service::<dyn rcode_protocol::ToolExecutor>(
@@ -3023,7 +3202,7 @@ async fn malformed_or_wrong_role_native_history_fails_before_provider_dispatch()
         let store = MemoryStore::new();
         let store_for_setup = Arc::clone(&store);
         let harness = Harness::start(&config, |root, providers, _tools| {
-            providers.register(as_native_provider(Arc::clone(&provider))).unwrap();
+            providers.declare_provider(as_native_provider(Arc::clone(&provider)));
             root.register_service::<dyn SessionStore>(as_store(store_for_setup))
                 .unwrap();
         })
@@ -3109,7 +3288,7 @@ async fn anthropic_tool_calls_require_native_state_before_dispatch() {
         let store = MemoryStore::new();
         let store_for_setup = Arc::clone(&store);
         let harness = Harness::start(&config, |root, providers, _tools| {
-            providers.register(as_native_provider(Arc::clone(&provider))).unwrap();
+            providers.declare_provider(as_native_provider(Arc::clone(&provider)));
             root.register_service::<dyn SessionStore>(as_store(store_for_setup))
                 .unwrap();
         })
@@ -3184,12 +3363,8 @@ async fn malformed_hook_tool_history_skips_candidate_and_rebuilds_fallback_reque
         let fallback_for_setup = Arc::clone(&fallback);
         let store_for_setup = Arc::clone(&store);
         let harness = Harness::start(&config, move |root, providers, _tools| {
-            providers
-                .register(as_provider(primary_for_setup))
-                .expect("register primary provider");
-            providers
-                .register(as_provider(fallback_for_setup))
-                .expect("register fallback provider");
+            providers.declare_provider(as_provider(primary_for_setup));
+            providers.declare_provider(as_provider(fallback_for_setup));
             root.register_service::<dyn SessionStore>(as_store(store_for_setup))
                 .unwrap();
         })
@@ -3331,9 +3506,7 @@ async fn root_and_child_metrics_are_exclusive_and_summarized() {
         let executor_for_setup = Arc::clone(&executor);
         let store_for_setup = Arc::clone(&store);
         let harness = Harness::start(&config, move |root, providers, _tools| {
-            providers
-                .register(as_provider(provider_for_setup))
-                .expect("register provider");
+            providers.declare_provider(as_provider(provider_for_setup));
             root.register_service::<dyn ToolExecutor>(as_executor(executor_for_setup))
                 .expect("register executor");
             root.register_service::<dyn SessionStore>(as_store(store_for_setup))
@@ -3380,8 +3553,7 @@ async fn root_and_child_metrics_are_exclusive_and_summarized() {
         assert_eq!(root.totals.tool_failures, 1);
 
         harness
-            .controller
-            .close_session(&session.session_id, "settle metrics test".to_string())
+            .controller.close_session(common::operation_context(), &session.session_id, "settle metrics test".to_string())
             .await
             .expect("settle session");
         assert!(
@@ -3454,9 +3626,7 @@ async fn duplicate_caller_turn_ids_get_distinct_metric_records() {
         let provider_for_setup = Arc::clone(&provider);
         let store_for_setup = Arc::clone(&store);
         let harness = Harness::start(&config, move |root, providers, _tools| {
-            providers
-                .register(as_provider(provider_for_setup))
-                .expect("register provider");
+            providers.declare_provider(as_provider(provider_for_setup));
             root.register_service::<dyn SessionStore>(as_store(store_for_setup))
                 .expect("register store");
         })
@@ -3500,9 +3670,7 @@ async fn metric_write_failure_and_unsupported_store_preserve_turn_outcomes() {
         let provider_for_setup = Arc::clone(&provider);
         let failed_store_for_setup = Arc::clone(&failed_store);
         let harness = Harness::start(&config, move |root, providers, _tools| {
-            providers
-                .register(as_provider(provider_for_setup))
-                .expect("register provider");
+            providers.declare_provider(as_provider(provider_for_setup));
             root.register_service::<dyn SessionStore>(as_store(failed_store_for_setup))
                 .expect("register store");
             root.hooks()
@@ -3568,9 +3736,7 @@ async fn metric_write_failure_and_unsupported_store_preserve_turn_outcomes() {
         let provider_for_setup = Arc::clone(&provider);
         let store_for_setup = Arc::clone(&unsupported_store);
         let harness = Harness::start(&config, move |root, providers, _tools| {
-            providers
-                .register(as_provider(provider_for_setup))
-                .expect("register provider");
+            providers.declare_provider(as_provider(provider_for_setup));
             root.register_service::<dyn SessionStore>(as_store(store_for_setup))
                 .expect("register store");
         })
@@ -3593,8 +3759,7 @@ async fn metric_write_failure_and_unsupported_store_preserve_turn_outcomes() {
             .turn_metrics(&session.session_id)
             .is_empty());
         harness
-            .controller
-            .close_session(&session.session_id, "settle unsupported metrics test".to_string())
+            .controller.close_session(common::operation_context(), &session.session_id, "settle unsupported metrics test".to_string())
             .await
             .expect("settle session");
         assert!(harness
@@ -3729,9 +3894,7 @@ async fn prompt_cache_complete_candidate_reuses_after_session_restore() {
         let first_provider_setup = Arc::clone(&first_provider);
         let store_setup = Arc::clone(&store);
         let first_harness = Harness::start(&config, move |root, providers, _tools| {
-            providers
-                .register(as_cache_provider(first_provider_setup))
-                .expect("register cache provider");
+            providers.declare_provider(as_cache_provider(first_provider_setup));
             root.register_service::<dyn SessionStore>(as_store(store_setup))
                 .expect("register session store");
         })
@@ -3779,9 +3942,7 @@ async fn prompt_cache_complete_candidate_reuses_after_session_restore() {
         let second_provider_setup = Arc::clone(&second_provider);
         let store_setup = Arc::clone(&store);
         let second_harness = Harness::start(&config, move |root, providers, _tools| {
-            providers
-                .register(as_cache_provider(second_provider_setup))
-                .expect("register cache provider");
+            providers.declare_provider(as_cache_provider(second_provider_setup));
             root.register_service::<dyn SessionStore>(as_store(store_setup))
                 .expect("register session store");
         })
@@ -3792,10 +3953,7 @@ async fn prompt_cache_complete_candidate_reuses_after_session_restore() {
             .register(&hooks::LLM_AFTER_RESPONSE, 0, overwrite_response_usage)
             .expect("register usage mutation hook");
         second_harness
-            .controller
-            .attach_session(&session.session_id)
-            .await
-            .expect("restore session");
+            .controller.attach_session(common::operation_context(), &session.session_id).await.expect("restore session").outcome;
         let mut second_completed = second_harness.subscribe(&topics::SESSION_TURN_COMPLETED);
         second_harness
             .submit(&session.session_id, "cache-restored", "second")
@@ -3888,9 +4046,7 @@ async fn prompt_cache_stream_completion_accepts_candidate() {
         let provider_setup = Arc::clone(&provider);
         let store_setup = Arc::clone(&store);
         let harness = Harness::start(&config, move |root, providers, _tools| {
-            providers
-                .register(as_cache_provider(provider_setup))
-                .expect("register cache provider");
+            providers.declare_provider(as_cache_provider(provider_setup));
             root.register_service::<dyn SessionStore>(as_store(store_setup))
                 .expect("register session store");
         })
@@ -3971,9 +4127,7 @@ async fn prompt_cache_records_candidates_between_tool_iterations_in_one_terminal
         ));
         let executor_setup = Arc::clone(&executor);
         let harness = Harness::start(&config, move |root, providers, _tools| {
-            providers
-                .register(as_cache_provider(provider_setup))
-                .expect("register cache provider");
+            providers.declare_provider(as_cache_provider(provider_setup));
             root.register_service::<dyn SessionStore>(as_store(store_setup))
                 .expect("register session store");
             root.register_service::<dyn ToolExecutor>(as_executor(executor_setup))
@@ -4073,12 +4227,8 @@ async fn prompt_cache_uses_post_hook_provider_for_candidate_acceptance() {
         let redirected_setup = Arc::clone(&redirected);
         let store_setup = Arc::clone(&store);
         let harness = Harness::start(&config, move |root, providers, _tools| {
-            providers
-                .register(as_cache_provider(origin_setup))
-                .expect("register origin provider");
-            providers
-                .register(as_cache_provider(redirected_setup))
-                .expect("register redirected provider");
+            providers.declare_provider(as_cache_provider(origin_setup));
+            providers.declare_provider(as_cache_provider(redirected_setup));
             root.register_service::<dyn SessionStore>(as_store(store_setup))
                 .expect("register session store");
         })
@@ -4140,9 +4290,7 @@ async fn prompt_cache_ignores_llm_hook_synthetic_responses() {
         let provider_setup = Arc::clone(&provider);
         let store_setup = Arc::clone(&store);
         let harness = Harness::start(&config, move |root, providers, _tools| {
-            providers
-                .register(as_cache_provider(provider_setup))
-                .expect("register cache provider");
+            providers.declare_provider(as_cache_provider(provider_setup));
             root.register_service::<dyn SessionStore>(as_store(store_setup))
                 .expect("register session store");
         })
@@ -4268,9 +4416,7 @@ async fn prompt_cache_rejects_partial_stream_and_invalid_candidates() {
         let provider_setup = Arc::clone(&provider);
         let store_setup = Arc::clone(&store);
         let harness = Harness::start(&config, move |root, providers, _tools| {
-            providers
-                .register(as_cache_provider(provider_setup))
-                .expect("register cache provider");
+            providers.declare_provider(as_cache_provider(provider_setup));
             root.register_service::<dyn SessionStore>(as_store(store_setup))
                 .expect("register session store");
         })
@@ -4390,9 +4536,7 @@ async fn prompt_cache_store_errors_do_not_change_successful_turn() {
         let provider_setup = Arc::clone(&provider);
         let store_setup = Arc::clone(&store);
         let harness = Harness::start(&config, move |root, providers, _tools| {
-            providers
-                .register(as_cache_provider(provider_setup))
-                .expect("register cache provider");
+            providers.declare_provider(as_cache_provider(provider_setup));
             root.register_service::<dyn SessionStore>(as_store(store_setup))
                 .expect("register session store");
         })
@@ -4467,9 +4611,7 @@ async fn streamed_native_request_output_timing_is_persisted_before_response_hook
         let provider_setup = Arc::clone(&provider);
         let store_setup = Arc::clone(&store);
         let harness = Harness::start(&config, move |root, providers, _tools| {
-            providers
-                .register(as_native_provider(provider_setup))
-                .expect("register native provider");
+            providers.declare_provider(as_native_provider(provider_setup));
             root.register_service::<dyn SessionStore>(as_store(store_setup))
                 .expect("register session store");
             root.hooks()
@@ -4558,9 +4700,7 @@ async fn live_root_metrics_are_exclusive_and_hook_identity_safe() {
         let provider = FakeProvider::new("fake", responder);
         let provider_for_setup = Arc::clone(&provider);
         let harness = Harness::start(&config, move |root, providers, _tools| {
-            providers
-                .register(as_provider(provider_for_setup))
-                .expect("register provider");
+            providers.declare_provider(as_provider(provider_for_setup));
             root.hooks()
                 .register(&hooks::SESSION_AFTER_TURN, 0, forge_turn_metrics)
                 .expect("register metrics forgery hook");
@@ -4637,9 +4777,7 @@ async fn turn_metrics_page_controller_reads_without_attaching_and_preserves_summ
         let provider = FakeProvider::new("fake", text_responder("reply:"));
         let provider_for_setup = Arc::clone(&provider);
         let harness = Harness::start(&config, move |_root, providers, _tools| {
-            providers
-                .register(as_provider(provider_for_setup))
-                .expect("register provider");
+            providers.declare_provider(as_provider(provider_for_setup));
         })
         .await;
         let session = harness.create_session().await;
@@ -4661,8 +4799,7 @@ async fn turn_metrics_page_controller_reads_without_attaching_and_preserves_summ
             Harness::next_completion(&mut completed, &TurnId::new("page-record")).await;
         assert!(outcome.turn_metrics.is_some());
         harness
-            .controller
-            .close_session(&session.session_id, "settle metrics page test".to_string())
+            .controller.close_session(common::operation_context(), &session.session_id, "settle metrics page test".to_string())
             .await
             .expect("close page session");
 
@@ -4735,9 +4872,7 @@ async fn turn_metrics_page_controller_cancellation_drops_waiter() {
         let provider_for_setup = Arc::clone(&provider);
         let store_for_setup = Arc::clone(&store);
         let harness = Harness::start(&config, move |root, providers, _tools| {
-            providers
-                .register(as_provider(provider_for_setup))
-                .expect("register provider");
+            providers.declare_provider(as_provider(provider_for_setup));
             root.register_service::<dyn SessionStore>(as_store(store_for_setup))
                 .expect("register store");
         })
@@ -4849,7 +4984,18 @@ impl SessionStore for GatedMetricsPageStore {
         Err(gated_page_unused_error())
     }
 
-    async fn delete_session(&self, _session_id: &SessionId) -> CoreResult<()> {
+    async fn patch_session_model(
+        &self,
+        _session_id: &SessionId,
+        _patch: rcode_protocol::SessionModelPatch,
+    ) -> CoreResult<rcode_protocol::StoreModelPatchOutcome> {
+        Err(gated_page_unused_error())
+    }
+
+    async fn delete_session(
+        &self,
+        _session_id: &SessionId,
+    ) -> CoreResult<rcode_protocol::StoreDeleteOutcome> {
         Err(gated_page_unused_error())
     }
 
@@ -4928,4 +5074,422 @@ impl rcode_protocol::SessionLease for GatedMetricsPageLease {
         }
         Ok(())
     }
+}
+#[tokio::test]
+async fn direct_turn_result_is_returned_without_an_event_receiver() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "fake".to_string(),
+            ..AgentRuntimeConfig::default()
+        };
+        let provider = FakeProvider::new("fake", text_responder("direct:"));
+        let harness = Harness::start(&config, |_root, providers, _tools| {
+            providers.declare_provider(as_provider(Arc::clone(&provider)));
+        })
+        .await;
+        let session = harness.create_session().await;
+        let (operation, operation_id) = common::operation_context_with_id();
+
+        let result = harness
+            .controller
+            .submit_turn_and_wait(
+                operation,
+                &session.session_id,
+                TurnId::new("direct-no-receiver"),
+                "hello".to_string(),
+                "test".to_string(),
+            )
+            .await
+            .expect("direct turn result");
+        assert_eq!(result.operation_id, operation_id);
+        assert_eq!(result.outcome.status, TurnCompletionStatus::Completed);
+        assert_eq!(
+            result.outcome.final_content.as_deref(),
+            Some("direct:hello")
+        );
+        assert_eq!(
+            result.outcome.operation_id,
+            Some(operation_id)
+        );
+        assert_eq!(provider.call_count(), 1);
+        harness.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn direct_turn_rejections_and_queued_close_waiters_settle_once() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "fake".to_string(),
+            ..AgentRuntimeConfig::default()
+        };
+        let entered = Gate::new();
+        let release = Gate::new();
+        let responder: Respond = Arc::new({
+            let entered = entered.clone();
+            let release = release.clone();
+            move |_scope: Scope, _request: LlmRequest, _index: usize| -> BoxFuture<
+                'static,
+                CoreResult<LlmResponse>,
+            > {
+                let entered = entered.clone();
+                let release = release.clone();
+                Box::pin(async move {
+                    entered.open();
+                    release.wait().await;
+                    Ok(common::text_response("blocked"))
+                })
+            }
+        });
+        let provider = FakeProvider::new("fake", responder);
+        let harness = Harness::start(&config, |_root, providers, _tools| {
+            providers.declare_provider(as_provider(Arc::clone(&provider)));
+        })
+        .await;
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        let mut started = harness.subscribe(&topics::SESSION_TURN_STARTED);
+        let mut activity = harness.subscribe(&topics::ACTIVITY_COMPLETED);
+        let mut closed = harness.subscribe(&topics::SESSION_CLOSED);
+
+        let missing_id = SessionId::new("rejected-direct-turn");
+        let (rejected_operation, rejected_id) = common::operation_context_with_id();
+        let rejected = harness
+            .controller
+            .submit_turn_and_wait(
+                rejected_operation,
+                &missing_id,
+                TurnId::new("rejected"),
+                "not admitted".to_string(),
+                "test".to_string(),
+            )
+            .await;
+        assert!(rejected.is_err());
+        let rejected_activity = activity
+            .recv()
+            .await
+            .expect("rejected worker action activity completion");
+        assert_eq!(rejected_activity.payload.operation_id, rejected_id);
+        assert_eq!(rejected_activity.payload.kind, "turn.submit");
+        assert_eq!(rejected_activity.payload.status, ActivityStatus::Failed);
+        tokio::select! {
+            biased;
+            _ = completed.recv() => panic!("rejected direct turn emitted a terminal event"),
+            _ = started.recv() => panic!("rejected direct turn emitted a started event"),
+            _ = activity.recv() => {
+                panic!("rejected direct turn emitted a duplicate activity completion")
+            }
+            _ = tokio::task::yield_now() => {}
+        }
+
+        let session = harness.create_session().await;
+        let _ = activity.recv().await.expect("session creation completion");
+        let (active_operation, active_id) = common::operation_context_with_id();
+        let active_controller = Arc::clone(&harness.controller);
+        let active_session = session.session_id.clone();
+        let active_task = tokio::spawn(async move {
+            active_controller
+                .submit_turn_and_wait(
+                    active_operation,
+                    &active_session,
+                    TurnId::new("active-direct"),
+                    "active".to_string(),
+                    "test".to_string(),
+                )
+                .await
+        });
+        entered.wait().await;
+        let (queued_operation, queued_id) = common::operation_context_with_id();
+        let queued_controller = Arc::clone(&harness.controller);
+        let queued_session = session.session_id.clone();
+        let mut queued = Box::pin(queued_controller.submit_turn_and_wait(
+            queued_operation,
+            &queued_session,
+            TurnId::new("queued-direct"),
+            "queued".to_string(),
+            "test".to_string(),
+        ));
+        tokio::select! {
+            biased;
+            _ = &mut queued => panic!("queued direct turn finished before close"),
+            _ = tokio::task::yield_now() => {}
+        }
+
+        let (close_operation, close_operation_id) = common::operation_context_with_id();
+        let close_controller = Arc::clone(&harness.controller);
+        let close_session = session.session_id.clone();
+        let close_task = tokio::spawn(async move {
+            close_controller
+                .close_session(close_operation, &close_session, "test close".to_string())
+                .await
+        });
+        let close_event = closed.recv().await.expect("close transition");
+        assert_eq!(close_event.payload.session_id, session.session_id);
+        assert_eq!(
+            close_event.payload.operation_id,
+            Some(close_operation_id)
+        );
+        release.open();
+
+        let active = active_task.await.expect("active turn task");
+        let active = active.expect("active direct turn result");
+        assert_eq!(active.operation_id, active_id);
+        let queued = queued.await.expect("queued direct turn result");
+        assert_eq!(queued.operation_id, queued_id);
+        assert_eq!(queued.outcome.status, TurnCompletionStatus::Cancelled);
+        close_task
+            .await
+            .expect("close task")
+            .expect("close session");
+
+        let started_event = started.recv().await.expect("active turn started");
+        assert_eq!(started_event.payload.operation_id, Some(active_id.clone()));
+        tokio::select! {
+            biased;
+            _ = started.recv() => panic!("queued turn emitted session.turn.started"),
+            _ = tokio::task::yield_now() => {}
+        }
+        let terminal_events = [
+            (*completed.recv().await.expect("first terminal turn event").payload).clone(),
+            (*completed.recv().await.expect("second terminal turn event").payload).clone(),
+        ];
+        let active_event = terminal_events
+            .iter()
+            .find(|event| &event.turn_id == &TurnId::new("active-direct"))
+            .expect("active turn completion");
+        let queued_event = terminal_events
+            .iter()
+            .find(|event| &event.turn_id == &TurnId::new("queued-direct"))
+            .expect("queued turn completion");
+        assert_eq!(active_event.operation_id, Some(active_id));
+        assert_eq!(queued_event.operation_id, Some(queued_id));
+        assert_eq!(queued_event.status, TurnCompletionStatus::Cancelled);
+        assert_eq!(provider.call_count(), 1);
+        harness.stop().await;
+    })
+    .await;
+}
+
+fn provider_that_panics_for_input(
+    panic_input: &'static str,
+) -> (Arc<FakeProvider>, Gate, Gate) {
+    let entered = Gate::new();
+    let release = Gate::new();
+    let responder: Respond = Arc::new({
+        let entered = entered.clone();
+        let release = release.clone();
+        move |_scope: Scope,
+              request: LlmRequest,
+              _index: usize|
+              -> BoxFuture<'static, CoreResult<LlmResponse>> {
+            let should_panic = request
+                .messages
+                .iter()
+                .rev()
+                .find(|message| message.role == Role::User)
+                .is_some_and(|message| message.content == panic_input);
+            let entered = entered.clone();
+            let release = release.clone();
+            Box::pin(async move {
+                if should_panic {
+                    entered.open();
+                    release.wait().await;
+                    panic!("controlled provider panic after accepted dispatch");
+                }
+                Ok(common::text_response("recovered"))
+            })
+        }
+    });
+    (FakeProvider::new("fake", responder), entered, release)
+}
+
+#[tokio::test]
+async fn event_driven_provider_panic_publishes_one_failed_terminal_and_recovers() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "fake".to_string(),
+            ..AgentRuntimeConfig::default()
+        };
+        let (provider, entered, release) = provider_that_panics_for_input("panic");
+        let harness = Harness::start(&config, |_root, providers, _tools| {
+            providers.declare_provider(as_provider(Arc::clone(&provider)));
+        })
+        .await;
+        let session = harness.create_session().await;
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        let mut activity = harness.subscribe(&topics::ACTIVITY_COMPLETED);
+
+        let failed_operation_id = common::operation_id();
+        harness
+            .submit_with_operation_id(
+                &session.session_id,
+                "bus-panic",
+                "panic",
+                Some(failed_operation_id.clone()),
+            )
+            .await;
+        entered.wait().await;
+        assert_eq!(provider.call_count(), 1);
+        release.open();
+
+        let failed_event =
+            Harness::next_completion(&mut completed, &TurnId::new("bus-panic")).await;
+        assert_eq!(failed_event.status, TurnCompletionStatus::Failed);
+        assert_eq!(
+            failed_event.operation_id,
+            Some(failed_operation_id.clone())
+        );
+        let failed_activity = activity
+            .recv()
+            .await
+            .expect("failed bus turn activity completion");
+        assert_eq!(failed_activity.payload.operation_id, failed_operation_id);
+        assert_eq!(failed_activity.payload.kind, "turn.submit");
+        assert_eq!(failed_activity.payload.status, ActivityStatus::Failed);
+        assert_eq!(
+            failed_activity.payload.session_id,
+            Some(session.session_id.clone())
+        );
+        tokio::select! {
+            biased;
+            _ = completed.recv() => panic!("failed bus turn emitted a duplicate terminal event"),
+            _ = activity.recv() => panic!("failed bus turn emitted a duplicate activity completion"),
+            _ = tokio::task::yield_now() => {}
+        }
+
+        let next_operation_id = common::operation_id();
+        harness
+            .submit_with_operation_id(
+                &session.session_id,
+                "bus-after-panic",
+                "continue",
+                Some(next_operation_id.clone()),
+            )
+            .await;
+        let next_event =
+            Harness::next_completion(&mut completed, &TurnId::new("bus-after-panic")).await;
+        assert_eq!(next_event.status, TurnCompletionStatus::Completed);
+        assert_eq!(next_event.operation_id, Some(next_operation_id.clone()));
+        let next_activity = activity
+            .recv()
+            .await
+            .expect("follow-up bus turn activity completion");
+        assert_eq!(next_activity.payload.operation_id, next_operation_id);
+        assert_eq!(next_activity.payload.kind, "turn.submit");
+        assert_eq!(next_activity.payload.status, ActivityStatus::Succeeded);
+        tokio::select! {
+            biased;
+            _ = completed.recv() => panic!("follow-up bus turn emitted a duplicate terminal event"),
+            _ = activity.recv() => panic!("follow-up bus turn emitted a duplicate activity completion"),
+            _ = tokio::task::yield_now() => {}
+        }
+        assert_eq!(provider.call_count(), 2);
+        harness.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn direct_provider_panic_returns_one_failed_terminal_and_recovers() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "fake".to_string(),
+            ..AgentRuntimeConfig::default()
+        };
+        let (provider, entered, release) = provider_that_panics_for_input("panic");
+        let harness = Harness::start(&config, |_root, providers, _tools| {
+            providers.declare_provider(as_provider(Arc::clone(&provider)));
+        })
+        .await;
+        let session = harness.create_session().await;
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        let mut activity = harness.subscribe(&topics::ACTIVITY_COMPLETED);
+
+        let (operation, operation_id) = common::operation_context_with_id();
+        let controller = Arc::clone(&harness.controller);
+        let session_id = session.session_id.clone();
+        let panic_turn = tokio::spawn(async move {
+            controller
+                .submit_turn_and_wait(
+                    operation,
+                    &session_id,
+                    TurnId::new("direct-panic"),
+                    "panic".to_string(),
+                    "test".to_string(),
+                )
+                .await
+        });
+        entered.wait().await;
+        assert_eq!(provider.call_count(), 1);
+        release.open();
+
+        let direct_result = panic_turn
+            .await
+            .expect("direct waiter task")
+            .expect("accepted direct turn returns its typed failed terminal");
+        assert_eq!(direct_result.operation_id, operation_id);
+        assert_eq!(
+            direct_result.outcome.turn_id,
+            TurnId::new("direct-panic")
+        );
+        assert_eq!(
+            direct_result.outcome.status,
+            TurnCompletionStatus::Failed
+        );
+        assert_eq!(
+            direct_result.outcome.operation_id,
+            Some(operation_id.clone())
+        );
+        let failed_event =
+            Harness::next_completion(&mut completed, &TurnId::new("direct-panic")).await;
+        assert_eq!(failed_event.status, TurnCompletionStatus::Failed);
+        assert_eq!(failed_event.operation_id, Some(operation_id.clone()));
+        let failed_activity = activity
+            .recv()
+            .await
+            .expect("failed direct turn activity completion");
+        assert_eq!(failed_activity.payload.operation_id, operation_id);
+        assert_eq!(failed_activity.payload.kind, "turn.submit");
+        assert_eq!(failed_activity.payload.status, ActivityStatus::Failed);
+        assert_eq!(
+            failed_activity.payload.session_id,
+            Some(session.session_id.clone())
+        );
+        tokio::select! {
+            biased;
+            _ = completed.recv() => panic!("failed direct turn emitted a duplicate terminal event"),
+            _ = activity.recv() => panic!("failed direct turn emitted a duplicate activity completion"),
+            _ = tokio::task::yield_now() => {}
+        }
+
+        let next_operation_id = common::operation_id();
+        harness
+            .submit_with_operation_id(
+                &session.session_id,
+                "direct-after-panic",
+                "continue",
+                Some(next_operation_id.clone()),
+            )
+            .await;
+        let next_event =
+            Harness::next_completion(&mut completed, &TurnId::new("direct-after-panic")).await;
+        assert_eq!(next_event.status, TurnCompletionStatus::Completed);
+        assert_eq!(next_event.operation_id, Some(next_operation_id.clone()));
+        let next_activity = activity
+            .recv()
+            .await
+            .expect("follow-up bus turn activity completion");
+        assert_eq!(next_activity.payload.operation_id, next_operation_id);
+        assert_eq!(next_activity.payload.kind, "turn.submit");
+        assert_eq!(next_activity.payload.status, ActivityStatus::Succeeded);
+        tokio::select! {
+            biased;
+            _ = completed.recv() => panic!("follow-up bus turn emitted a duplicate terminal event"),
+            _ = activity.recv() => panic!("follow-up bus turn emitted a duplicate activity completion"),
+            _ = tokio::task::yield_now() => {}
+        }
+        assert_eq!(provider.call_count(), 2);
+        harness.stop().await;
+    })
+    .await;
 }

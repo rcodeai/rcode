@@ -14,8 +14,10 @@ default = []
 tui = ["dep:ratatui", "dep:crossterm", "dep:comrak", "dep:syntect"]
 
 [dependencies]
+rcode-command-contract = { path = "../../contracts/command" }
+rcode-config-contract = { path = "../../contracts/config" }
 rcode-core = { path = "../../core" }
-rcode-protocol = { path = "../../protocol" }
+rcode-protocol = { path = "../../contracts/protocol" }
 async-trait = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }

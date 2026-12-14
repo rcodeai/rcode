@@ -4,15 +4,19 @@
 //! Spec: TOOL-API-04, TOOL-ACC-03
 
 use crate::policy;
-use crate::tools::{bool_argument, string_argument};
+use crate::tools::{bool_argument, parameter, string_argument};
 use async_trait::async_trait;
 use rcode_core::{CoreError, CoreResult, Scope};
-use rcode_protocol::{ParamType, ParameterSpec, Tool, ToolDefinition, WorkspacePolicy};
+use rcode_protocol::{ParamType, Tool, ToolDefinition, WorkspacePolicy};
 use serde_json::{Map, Value};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+const PATH_ARGUMENT: &str = "path";
+const CONTENT_ARGUMENT: &str = "content";
+const CREATE_PARENTS_ARGUMENT: &str = "create_parents";
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -27,14 +31,13 @@ impl Tool for ReadFileTool {
         ToolDefinition {
             name: "read_file".to_string(),
             description: "Read a UTF-8 text file inside the workspace".to_string(),
-            parameters: vec![ParameterSpec {
-                name: "path".to_string(),
-                description: "Path relative to the workspace root, or an absolute path inside it"
-                    .to_string(),
-                param_type: ParamType::String,
-                required: true,
-                default: None,
-            }],
+            parameters: vec![parameter(
+                PATH_ARGUMENT,
+                "Path relative to the workspace root, or an absolute path inside it",
+                ParamType::String,
+                true,
+                None,
+            )],
             raw_json_schema: None,
         }
     }
@@ -45,7 +48,7 @@ impl Tool for ReadFileTool {
         workspace_policy: &WorkspacePolicy,
         arguments: Map<String, Value>,
     ) -> CoreResult<String> {
-        let path = string_argument(&arguments, "path")?;
+        let path = string_argument(&arguments, PATH_ARGUMENT)?;
         let boundaries = policy::resolve_boundaries(workspace_policy).await?;
         let target = policy::resolve_target(&boundaries, Path::new(path));
 
@@ -91,30 +94,27 @@ impl Tool for WriteFileTool {
             name: "write_file".to_string(),
             description: "Atomically write a UTF-8 text file inside the workspace".to_string(),
             parameters: vec![
-                ParameterSpec {
-                    name: "path".to_string(),
-                    description:
-                        "Path relative to the workspace root, or an absolute path inside it"
-                            .to_string(),
-                    param_type: ParamType::String,
-                    required: true,
-                    default: None,
-                },
-                ParameterSpec {
-                    name: "content".to_string(),
-                    description: "Complete UTF-8 file content".to_string(),
-                    param_type: ParamType::String,
-                    required: true,
-                    default: None,
-                },
-                ParameterSpec {
-                    name: "create_parents".to_string(),
-                    description: "Create missing parent directories inside the workspace"
-                        .to_string(),
-                    param_type: ParamType::Boolean,
-                    required: false,
-                    default: Some(Value::Bool(true)),
-                },
+                parameter(
+                    PATH_ARGUMENT,
+                    "Path relative to the workspace root, or an absolute path inside it",
+                    ParamType::String,
+                    true,
+                    None,
+                ),
+                parameter(
+                    CONTENT_ARGUMENT,
+                    "Complete UTF-8 file content",
+                    ParamType::String,
+                    true,
+                    None,
+                ),
+                parameter(
+                    CREATE_PARENTS_ARGUMENT,
+                    "Create missing parent directories inside the workspace",
+                    ParamType::Boolean,
+                    false,
+                    Some(Value::Bool(true)),
+                ),
             ],
             raw_json_schema: None,
         }
@@ -126,9 +126,9 @@ impl Tool for WriteFileTool {
         workspace_policy: &WorkspacePolicy,
         arguments: Map<String, Value>,
     ) -> CoreResult<String> {
-        let path = string_argument(&arguments, "path")?;
-        let content = string_argument(&arguments, "content")?;
-        let create_parents = bool_argument(&arguments, "create_parents", true)?;
+        let path = string_argument(&arguments, PATH_ARGUMENT)?;
+        let content = string_argument(&arguments, CONTENT_ARGUMENT)?;
+        let create_parents = bool_argument(&arguments, CREATE_PARENTS_ARGUMENT)?;
         let boundaries = policy::resolve_boundaries(workspace_policy).await?;
         let target = policy::resolve_target(&boundaries, Path::new(path));
 

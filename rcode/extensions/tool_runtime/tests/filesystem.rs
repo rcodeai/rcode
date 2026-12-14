@@ -11,7 +11,7 @@ use common::{
 };
 use rcode_core::{BoxFuture, CoreResult, HookOutcome, Scope, StateKey};
 use rcode_protocol::{
-    hooks, ToolErrorHookPayload, ToolRegistry,
+    hooks, ParamType, ToolErrorHookPayload, ToolRegistry,
 };
 use serde_json::json;
 use std::path::Path;
@@ -119,6 +119,58 @@ async fn write_then_read_inside_workspace() {
     .await;
     assert!(refused[0].is_error);
     assert!(!workspace.join("missing").exists());
+}
+#[tokio::test]
+async fn write_file_omitted_default_matches_explicit_create_parents() {
+    let temp = TempDir::new().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).expect("workspace dir");
+    let (root, _extension) = initialized(section(&workspace)).await;
+    let caller = caller(&root);
+
+    let definition = common::registry(&root)
+        .get("write_file")
+        .expect("write_file tool")
+        .definition();
+    let create_parents = definition
+        .parameters
+        .iter()
+        .find(|parameter| parameter.name == "create_parents")
+        .expect("create_parents parameter");
+    assert!(!create_parents.required);
+    assert_eq!(create_parents.param_type, ParamType::Boolean);
+    assert_eq!(create_parents.default, Some(json!(true)));
+    assert!(definition.raw_json_schema.is_none());
+
+    let omitted = execute(
+        &caller,
+        vec![call(
+            "omitted-default",
+            "write_file",
+            json!({ "path": "omitted/nested.txt", "content": "same" }),
+        )],
+    )
+    .await;
+    let explicit = execute(
+        &caller,
+        vec![call(
+            "explicit-default",
+            "write_file",
+            json!({
+                "path": "explicit/nested.txt",
+                "content": "same",
+                "create_parents": true
+            }),
+        )],
+    )
+    .await;
+
+    assert!(!omitted[0].is_error, "{}", omitted[0].output);
+    assert!(!explicit[0].is_error, "{}", explicit[0].output);
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("omitted/nested.txt")).expect("omitted write"),
+        std::fs::read_to_string(workspace.join("explicit/nested.txt")).expect("explicit write")
+    );
 }
 
 #[tokio::test]

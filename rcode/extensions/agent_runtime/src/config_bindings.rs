@@ -1,0 +1,694 @@
+//! Owner-local CQC declarations and typed configuration facts for `agent_runtime`.
+//!
+//! Spec: AGT-API-02, CQC-API-01..02
+
+use crate::config::{AgentRuntimeConfig, SubagentRoleConfig, SECTION};
+use rcode_config_contract::{
+    ApplyTiming, BindingGraph, BindingGraphError, BindingRegistry, ConfigPresentationPayload,
+    Disclosure, DisclosurePolicy, FactDeclaration, FactKey, FieldAbsent, FieldDeclaration,
+    FieldKey, FieldNull, FieldPath, OwnerDeclaration, OwnerRegistration, PartialSection,
+    PersistenceSensitivity, PresentationBatch, PresentationDeclaration, PresentationKey,
+    PresentationRow, SafeDisplayValue, SectionAbsent, SectionNull, UnknownFields,
+    CONFIG_CONTRACT_PRESENTATION,
+};
+use rcode_core::{
+    BoxFuture, ConfigDocument, ConfigResolutionContext, ConfigSnapshot, CoreError, CoreResult,
+    DurationResolver, DurationUnit, HookOutcome, Scope,
+};
+use serde::de::DeserializeOwned;
+use serde::Serialize;
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+/// Defaults shared by the public config type and its typed CQC default facts.
+pub(crate) mod defaults {
+    pub(crate) const DEFAULT_PROVIDER: &str = "openai";
+    pub(crate) const DEFAULT_MODEL: &str = "gpt-4o-mini";
+    pub(crate) const REQUEST_TIMEOUT_MS: u64 = 120_000;
+    pub(crate) const MAX_RETRIES: u32 = 2;
+    pub(crate) const STREAM_RESPONSES: bool = true;
+    pub(crate) const MAX_TOOL_ITERATIONS: u32 = 8;
+    pub(crate) const MAX_CONCURRENT_SESSIONS: usize = 8;
+    pub(crate) const MAX_SUBAGENT_DEPTH: u32 = 3;
+    pub(crate) const MAX_CONCURRENT_SUBAGENTS: usize = 4;
+    pub(crate) const TOOL_BATCH_TIMEOUT_MS: u64 = 120_000;
+    pub(crate) const AUTO_CREATE_SESSION: bool = false;
+    pub(crate) const MAILBOX_CAPACITY: usize = 32;
+}
+
+macro_rules! define_field_presentation {
+    ($field:ident) => {
+        pub(super) const PRESENTATION: PresentationKey = PresentationKey::new(
+            concat!("agent_runtime.", stringify!($field)),
+            FieldPath::new(&[SECTION, stringify!($field)]),
+        );
+    };
+    ($field:ident, omit) => {};
+}
+
+macro_rules! define_field {
+    (
+        $module:ident, $field:ident, $type:ty, $default:expr,
+        $null:expr, $apply:expr, $disclosure:expr, $sensitivity:expr, $decoder:ident $(, $presentation:ident)?
+    ) => {
+        mod $module {
+            use super::*;
+
+            pub(super) const KEY: FieldKey = FieldKey::new(stringify!($field));
+            pub(super) const PATH: FieldPath = FieldPath::new(&[SECTION, stringify!($field)]);
+            pub(super) const DEFAULT: FactKey<$type> = FactKey::new(concat!(
+                "agent_runtime.",
+                stringify!($field),
+                ".default"
+            ));
+            pub(super) const FINAL: FactKey<$type> = FactKey::new(concat!(
+                "agent_runtime.",
+                stringify!($field),
+                ".final"
+            ));
+            define_field_presentation!($field $(, $presentation)?);
+            pub(super) fn default_value(
+                _candidate: &Candidate<'_>,
+                _inputs: &DeclaredInputs<'_>,
+            ) -> CoreResult<$type> {
+                Ok($default)
+            }
+
+            pub(super) fn final_value(
+                candidate: &Candidate<'_>,
+                inputs: &DeclaredInputs<'_>,
+            ) -> CoreResult<$type> {
+                candidate.with_raw_field(&KEY, |document, path| {
+                    match raw_value(document, path)? {
+                        Some(value) => $decoder(value, stringify!($field)),
+                        None => Ok(inputs.get(&DEFAULT)?.as_ref().clone()),
+                    }
+                })
+            }
+
+            pub(super) const NULL: FieldNull = $null;
+            pub(super) const APPLY: ApplyTiming = $apply;
+            pub(super) const DISCLOSURE: DisclosurePolicy = $disclosure;
+            pub(super) const SENSITIVITY: PersistenceSensitivity = $sensitivity;
+        }
+    };
+}
+
+use rcode_config_contract::{Candidate, DeclaredInputs, FactId, InputDeclaration};
+
+define_field!(
+    default_provider,
+    default_provider,
+    String,
+    defaults::DEFAULT_PROVIDER.to_string(),
+    FieldNull::Reject,
+    ApplyTiming::NextTurn,
+    DisclosurePolicy::OwnerSafeProjection,
+    PersistenceSensitivity::Ordinary,
+    decode_json
+);
+define_field!(
+    default_model,
+    default_model,
+    String,
+    defaults::DEFAULT_MODEL.to_string(),
+    FieldNull::Reject,
+    ApplyTiming::NextTurn,
+    DisclosurePolicy::OwnerSafeProjection,
+    PersistenceSensitivity::Ordinary,
+    decode_json
+);
+define_field!(
+    fallback_models,
+    fallback_models,
+    Vec<String>,
+    Vec::new(),
+    FieldNull::Reject,
+    ApplyTiming::NextTurn,
+    DisclosurePolicy::OwnerSafeProjection,
+    PersistenceSensitivity::Ordinary,
+    decode_json
+);
+define_field!(
+    subagent_roles,
+    subagent_roles,
+    BTreeMap<String, SubagentRoleConfig>,
+    BTreeMap::new(),
+    FieldNull::Reject,
+    ApplyTiming::NextTurn,
+    DisclosurePolicy::Withhold,
+    PersistenceSensitivity::Sensitive,
+    decode_json,
+    omit
+);
+define_field!(
+    system_prompt,
+    system_prompt,
+    Option<String>,
+    None,
+    FieldNull::ExplicitNone,
+    ApplyTiming::NextTurn,
+    DisclosurePolicy::Withhold,
+    PersistenceSensitivity::Sensitive,
+    decode_json,
+    omit
+);
+define_field!(
+    temperature,
+    temperature,
+    Option<f32>,
+    None,
+    FieldNull::ExplicitNone,
+    ApplyTiming::NextTurn,
+    DisclosurePolicy::OwnerSafeProjection,
+    PersistenceSensitivity::Ordinary,
+    decode_json
+);
+define_field!(
+    max_tokens,
+    max_tokens,
+    Option<u32>,
+    None,
+    FieldNull::ExplicitNone,
+    ApplyTiming::NextTurn,
+    DisclosurePolicy::OwnerSafeProjection,
+    PersistenceSensitivity::Ordinary,
+    decode_json
+);
+define_field!(
+    request_timeout_ms,
+    request_timeout_ms,
+    u64,
+    defaults::REQUEST_TIMEOUT_MS,
+    FieldNull::Reject,
+    ApplyTiming::NextTurn,
+    DisclosurePolicy::OwnerSafeProjection,
+    PersistenceSensitivity::Ordinary,
+    decode_duration
+);
+define_field!(
+    max_retries,
+    max_retries,
+    u32,
+    defaults::MAX_RETRIES,
+    FieldNull::Reject,
+    ApplyTiming::NextTurn,
+    DisclosurePolicy::OwnerSafeProjection,
+    PersistenceSensitivity::Ordinary,
+    decode_json
+);
+define_field!(
+    stream_responses,
+    stream_responses,
+    bool,
+    defaults::STREAM_RESPONSES,
+    FieldNull::Reject,
+    ApplyTiming::NextTurn,
+    DisclosurePolicy::OwnerSafeProjection,
+    PersistenceSensitivity::Ordinary,
+    decode_json
+);
+define_field!(
+    max_tool_iterations,
+    max_tool_iterations,
+    u32,
+    defaults::MAX_TOOL_ITERATIONS,
+    FieldNull::Reject,
+    ApplyTiming::NextTurn,
+    DisclosurePolicy::OwnerSafeProjection,
+    PersistenceSensitivity::Ordinary,
+    decode_json
+);
+define_field!(
+    max_concurrent_sessions,
+    max_concurrent_sessions,
+    usize,
+    defaults::MAX_CONCURRENT_SESSIONS,
+    FieldNull::Reject,
+    ApplyTiming::NewSession,
+    DisclosurePolicy::OwnerSafeProjection,
+    PersistenceSensitivity::Ordinary,
+    decode_json
+);
+define_field!(
+    max_subagent_depth,
+    max_subagent_depth,
+    u32,
+    defaults::MAX_SUBAGENT_DEPTH,
+    FieldNull::Reject,
+    ApplyTiming::NextTurn,
+    DisclosurePolicy::OwnerSafeProjection,
+    PersistenceSensitivity::Ordinary,
+    decode_json
+);
+define_field!(
+    max_concurrent_subagents,
+    max_concurrent_subagents,
+    usize,
+    defaults::MAX_CONCURRENT_SUBAGENTS,
+    FieldNull::Reject,
+    ApplyTiming::NextTurn,
+    DisclosurePolicy::OwnerSafeProjection,
+    PersistenceSensitivity::Ordinary,
+    decode_json
+);
+define_field!(
+    tool_batch_timeout_ms,
+    tool_batch_timeout_ms,
+    u64,
+    defaults::TOOL_BATCH_TIMEOUT_MS,
+    FieldNull::Reject,
+    ApplyTiming::NextTurn,
+    DisclosurePolicy::OwnerSafeProjection,
+    PersistenceSensitivity::Ordinary,
+    decode_duration
+);
+define_field!(
+    auto_create_session,
+    auto_create_session,
+    bool,
+    defaults::AUTO_CREATE_SESSION,
+    FieldNull::Reject,
+    ApplyTiming::NextTurn,
+    DisclosurePolicy::OwnerSafeProjection,
+    PersistenceSensitivity::Ordinary,
+    decode_json
+);
+define_field!(
+    mailbox_capacity,
+    mailbox_capacity,
+    usize,
+    defaults::MAILBOX_CAPACITY,
+    FieldNull::Reject,
+    ApplyTiming::OwnerDefined("agent_context_creation"),
+    DisclosurePolicy::OwnerSafeProjection,
+    PersistenceSensitivity::Ordinary,
+    decode_json
+);
+
+fn raw_value<'a>(document: &'a ConfigDocument, path: &FieldPath) -> CoreResult<Option<&'a Value>> {
+    let [section, field] = path.segments() else {
+        return Err(CoreError::Config("agent_runtime field path is invalid".to_string()));
+    };
+    Ok(document
+        .get(*section)
+        .and_then(Value::as_object)
+        .and_then(|object| object.get(*field)))
+}
+
+fn decode_json<T: DeserializeOwned>(value: &Value, field: &'static str) -> CoreResult<T> {
+    serde_json::from_value(value.clone())
+        .map_err(|_| CoreError::Config(format!("invalid agent_runtime field '{field}'")))
+}
+
+fn decode_duration(value: &Value, field: &'static str) -> CoreResult<u64> {
+    DurationResolver::new(DurationUnit::Milliseconds)
+        .resolve(value, field)
+        .map_err(CoreError::from)
+}
+
+fn field_declaration(
+    key: FieldKey,
+    path: FieldPath,
+    final_value: FactId,
+    default_value: FactId,
+    null: FieldNull,
+    apply: ApplyTiming,
+    disclosure: DisclosurePolicy,
+    persistence_sensitivity: PersistenceSensitivity,
+) -> FieldDeclaration {
+    FieldDeclaration::new(
+        key,
+        path,
+        final_value,
+        Some(default_value),
+        FieldAbsent::DefaultFact,
+        null,
+        apply,
+        None,
+        disclosure,
+        persistence_sensitivity,
+    )
+}
+
+macro_rules! declare_field {
+    ($field:ident) => {
+        field_declaration(
+            $field::KEY,
+            $field::PATH,
+            $field::FINAL.id(),
+            $field::DEFAULT.id(),
+            $field::NULL,
+            $field::APPLY,
+            $field::DISCLOSURE,
+            $field::SENSITIVITY,
+        )
+    };
+}
+
+fn owner_declaration() -> OwnerDeclaration {
+    OwnerDeclaration::new(
+        "agent_runtime",
+        SECTION,
+        "agent_runtime.config.validate",
+        SectionAbsent::Defaults,
+        SectionNull::Reject,
+        PartialSection::FillFieldDefaults,
+        UnknownFields::Reject,
+        vec![
+            declare_field!(default_provider),
+            declare_field!(default_model),
+            declare_field!(fallback_models),
+            declare_field!(subagent_roles),
+            declare_field!(system_prompt),
+            declare_field!(temperature),
+            declare_field!(max_tokens),
+            declare_field!(request_timeout_ms),
+            declare_field!(max_retries),
+            declare_field!(stream_responses),
+            declare_field!(max_tool_iterations),
+            declare_field!(max_concurrent_sessions),
+            declare_field!(max_subagent_depth),
+            declare_field!(max_concurrent_subagents),
+            declare_field!(tool_batch_timeout_ms),
+            declare_field!(auto_create_session),
+            declare_field!(mailbox_capacity),
+        ],
+    )
+}
+
+macro_rules! register_field {
+    ($owner:expr, $field:ident) => {{
+        $owner.register_fact(FactDeclaration::new(
+            $field::DEFAULT,
+            ConfigResolutionContext::new(None),
+            [],
+            [],
+            $field::default_value,
+        ))?;
+        $owner.register_fact(FactDeclaration::new(
+            $field::FINAL,
+            ConfigResolutionContext::new(None),
+            [$field::KEY],
+            [InputDeclaration::required($field::DEFAULT)],
+            $field::final_value,
+        ))?;
+        Ok::<(), CoreError>(())
+    }};
+}
+
+macro_rules! register_presentation {
+    ($owner:expr, $field:ident) => {
+        $owner.register_presentation(PresentationDeclaration::new(
+            $field::PRESENTATION,
+            [$field::FINAL.id(), $field::DEFAULT.id()],
+            [$field::KEY],
+        ))?
+    };
+}
+
+/// Composition-bound owner bindings. The runtime retains this alongside its root scope.
+pub(crate) struct AgentRuntimeBindings {
+    registry: Arc<BindingRegistry>,
+    owner: OwnerRegistration,
+}
+
+impl AgentRuntimeBindings {
+    pub(crate) fn verify(&self) -> Result<BindingGraph, BindingGraphError> {
+        self.registry.verify()
+    }
+
+    pub(crate) fn evaluate(
+        &self,
+        snapshot: Arc<ConfigSnapshot>,
+    ) -> CoreResult<AgentRuntimeConfig> {
+        let graph = self
+            .verify()
+            .map_err(|_| CoreError::Config("agent_runtime binding graph is invalid".to_string()))?;
+        self.evaluate_with_graph(snapshot, &graph)
+    }
+
+    pub(crate) fn evaluate_with_graph(
+        &self,
+        snapshot: Arc<ConfigSnapshot>,
+        graph: &BindingGraph,
+    ) -> CoreResult<AgentRuntimeConfig> {
+        let evaluation = self.owner.evaluation(graph, snapshot)?;
+        Ok(AgentRuntimeConfig {
+            default_provider: evaluation.get(&default_provider::FINAL)?.as_ref().clone(),
+            default_model: evaluation.get(&default_model::FINAL)?.as_ref().clone(),
+            fallback_models: evaluation.get(&fallback_models::FINAL)?.as_ref().clone(),
+            subagent_roles: evaluation.get(&subagent_roles::FINAL)?.as_ref().clone(),
+            system_prompt: evaluation.get(&system_prompt::FINAL)?.as_ref().clone(),
+            temperature: *evaluation.get(&temperature::FINAL)?,
+            max_tokens: *evaluation.get(&max_tokens::FINAL)?,
+            request_timeout_ms: *evaluation.get(&request_timeout_ms::FINAL)?,
+            max_retries: *evaluation.get(&max_retries::FINAL)?,
+            stream_responses: *evaluation.get(&stream_responses::FINAL)?,
+            max_tool_iterations: *evaluation.get(&max_tool_iterations::FINAL)?,
+            max_concurrent_sessions: *evaluation.get(&max_concurrent_sessions::FINAL)?,
+            max_subagent_depth: *evaluation.get(&max_subagent_depth::FINAL)?,
+            max_concurrent_subagents: *evaluation.get(&max_concurrent_subagents::FINAL)?,
+            tool_batch_timeout_ms: *evaluation.get(&tool_batch_timeout_ms::FINAL)?,
+            auto_create_session: *evaluation.get(&auto_create_session::FINAL)?,
+            mailbox_capacity: *evaluation.get(&mailbox_capacity::FINAL)?,
+        })
+    }
+}
+
+/// Registers the exact static owner fields, typed producers, safe rows, and canonical hook.
+pub(crate) fn register(scope: &Scope) -> CoreResult<Arc<AgentRuntimeBindings>> {
+    let registry = scope.get_or_init_service(|| Arc::new(BindingRegistry::new()));
+    let owner = registry.register_owner(owner_declaration());
+
+    register_field!(owner, default_provider)?;
+    register_field!(owner, default_model)?;
+    register_field!(owner, fallback_models)?;
+    register_field!(owner, subagent_roles)?;
+    register_field!(owner, system_prompt)?;
+    register_field!(owner, temperature)?;
+    register_field!(owner, max_tokens)?;
+    register_field!(owner, request_timeout_ms)?;
+    register_field!(owner, max_retries)?;
+    register_field!(owner, stream_responses)?;
+    register_field!(owner, max_tool_iterations)?;
+    register_field!(owner, max_concurrent_sessions)?;
+    register_field!(owner, max_subagent_depth)?;
+    register_field!(owner, max_concurrent_subagents)?;
+    register_field!(owner, tool_batch_timeout_ms)?;
+    register_field!(owner, auto_create_session)?;
+    register_field!(owner, mailbox_capacity)?;
+
+    register_presentation!(owner, default_provider);
+    register_presentation!(owner, default_model);
+    register_presentation!(owner, fallback_models);
+    register_presentation!(owner, temperature);
+    register_presentation!(owner, max_tokens);
+    register_presentation!(owner, request_timeout_ms);
+    register_presentation!(owner, max_retries);
+    register_presentation!(owner, stream_responses);
+    register_presentation!(owner, max_tool_iterations);
+    register_presentation!(owner, max_concurrent_sessions);
+    register_presentation!(owner, max_subagent_depth);
+    register_presentation!(owner, max_concurrent_subagents);
+    register_presentation!(owner, tool_batch_timeout_ms);
+    register_presentation!(owner, auto_create_session);
+    register_presentation!(owner, mailbox_capacity);
+
+    let presentation_owner = owner.clone();
+    scope
+        .hooks()
+        .register(&CONFIG_CONTRACT_PRESENTATION, 0, move |scope, batch| {
+            present(scope, batch, presentation_owner.clone())
+        })?;
+
+    Ok(Arc::new(AgentRuntimeBindings { registry, owner }))
+}
+
+macro_rules! project_if_requested {
+    ($payload:expr, $owner:expr, $key:expr, $field:ident) => {
+        if $key == $field::PRESENTATION {
+            push_row(
+                $payload,
+                $owner,
+                $field::PRESENTATION,
+                $field::FINAL,
+                $field::DEFAULT,
+                $field::APPLY,
+            )?;
+        }
+    };
+}
+fn present<'a>(
+    _scope: &'a Scope,
+    batch: &'a mut PresentationBatch,
+    owner: OwnerRegistration,
+) -> BoxFuture<'a, CoreResult<HookOutcome>> {
+    Box::pin(async move {
+        batch.for_owner(&owner, |payload: &mut ConfigPresentationPayload| {
+            project_owner_payload(payload, &owner)
+        })?;
+        Ok(HookOutcome::Continue)
+    })
+}
+
+fn project_owner_payload(
+    payload: &mut ConfigPresentationPayload,
+    owner: &OwnerRegistration,
+) -> CoreResult<()> {
+    let key = *payload.request().metadata.key();
+    project_if_requested!(payload, owner, key, default_provider);
+    project_if_requested!(payload, owner, key, default_model);
+    project_if_requested!(payload, owner, key, fallback_models);
+    project_if_requested!(payload, owner, key, temperature);
+    project_if_requested!(payload, owner, key, max_tokens);
+    project_if_requested!(payload, owner, key, request_timeout_ms);
+    project_if_requested!(payload, owner, key, max_retries);
+    project_if_requested!(payload, owner, key, stream_responses);
+    project_if_requested!(payload, owner, key, max_tool_iterations);
+    project_if_requested!(payload, owner, key, max_concurrent_sessions);
+    project_if_requested!(payload, owner, key, max_subagent_depth);
+    project_if_requested!(payload, owner, key, max_concurrent_subagents);
+    project_if_requested!(payload, owner, key, tool_batch_timeout_ms);
+    project_if_requested!(payload, owner, key, auto_create_session);
+    project_if_requested!(payload, owner, key, mailbox_capacity);
+    Ok(())
+}
+
+
+fn push_row<T: Serialize + Send + Sync + 'static>(
+    payload: &mut ConfigPresentationPayload,
+    owner: &OwnerRegistration,
+    key: PresentationKey,
+    final_fact: FactKey<T>,
+    default_fact: FactKey<T>,
+    apply: ApplyTiming,
+) -> CoreResult<()> {
+    let Some(effective) = payload.evaluation(owner, &key, &final_fact)? else {
+        return Ok(());
+    };
+    let Some(default) = payload.evaluation(owner, &key, &default_fact)? else {
+        return Ok(());
+    };
+    let effective = serde_json::to_value(effective.as_ref())
+        .map_err(|_| CoreError::Config("agent_runtime presentation projection failed".to_string()))?;
+    let default = serde_json::to_value(default.as_ref())
+        .map_err(|_| CoreError::Config("agent_runtime presentation projection failed".to_string()))?;
+    let default = match default {
+        Value::Null => Disclosure::Known(None),
+        value => Disclosure::Known(Some(SafeDisplayValue::from_owner_projection(
+            value.to_string(),
+        ))),
+    };
+    let field = payload
+        .request()
+        .metadata
+        .field_closure()
+        .iter()
+        .find(|field| field.path().segments() == key.path().segments())
+        .ok_or_else(|| CoreError::Config("agent_runtime presentation field is missing".to_string()))?;
+    let source = payload.evidence().source(field);
+    let pending = payload.evidence().pending();
+    payload.push(owner, PresentationRow {
+        key,
+        default,
+        effective: Disclosure::Known(SafeDisplayValue::from_owner_projection(
+            effective.to_string(),
+        )),
+        apply: Disclosure::Known(apply),
+        pending,
+        source,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{defaults, register, AgentRuntimeBindings, SECTION};
+    use rcode_core::{ConfigDocument, ConfigPath, Scope};
+    use serde_json::json;
+    use std::sync::Arc;
+
+    fn register_bindings(
+        document: ConfigDocument,
+    ) -> (Arc<AgentRuntimeBindings>, Arc<rcode_core::ConfigSnapshot>) {
+        let scope = Scope::new_root(document);
+        let bindings = register(&scope).expect("register agent runtime CQC owner");
+        (bindings, scope.config())
+    }
+
+    #[test]
+    fn facts_use_the_supplied_candidate_and_static_role_collection() {
+        let mut first = ConfigDocument::new();
+        first.insert(
+            "agent_runtime".to_string(),
+            json!({
+                "default_model": "pinned-model",
+                "request_timeout_ms": "2m",
+                "subagent_roles": {
+                    "worker": {
+                        "description": "Worker role",
+                        "system_prompt": "private role prompt"
+                    }
+                }
+            }),
+        );
+        let (owner_bindings, pinned) = register_bindings(first);
+
+        let mut later = ConfigDocument::new();
+        later.insert(
+            "agent_runtime".to_string(),
+            json!({ "default_model": "effective-model" }),
+        );
+        let (_, effective) = register_bindings(later);
+
+        let roles_path =
+            ConfigPath::new(["agent_runtime", "subagent_roles"]).expect("static role collection");
+        assert_eq!(
+            owner_bindings
+                .registry
+                .persistence_sensitivity(&roles_path)
+                .expect("role collection metadata"),
+            Some(super::PersistenceSensitivity::Sensitive)
+        );
+        let dynamic_role_path = ConfigPath::new([
+            "agent_runtime",
+            "subagent_roles",
+            "worker",
+            "system_prompt",
+        ])
+        .expect("candidate role path");
+        assert_eq!(
+            owner_bindings
+                .registry
+                .persistence_sensitivity(&dynamic_role_path)
+                .expect("dynamic role paths remain unowned"),
+            None
+        );
+
+        let pinned_config = owner_bindings
+            .evaluate(Arc::clone(&pinned))
+            .expect("pinned candidate");
+        let effective_config = owner_bindings
+            .evaluate(Arc::clone(&effective))
+            .expect("effective candidate");
+
+        assert_eq!(pinned_config.default_model, "pinned-model");
+        assert_eq!(pinned_config.request_timeout_ms, 120_000);
+        assert_eq!(
+            pinned_config.subagent_roles["worker"]
+                .system_prompt
+                .as_deref(),
+            Some("private role prompt")
+        );
+        assert_eq!(effective_config.default_model, "effective-model");
+        assert_eq!(
+            effective_config.request_timeout_ms,
+            defaults::REQUEST_TIMEOUT_MS
+        );
+        assert_eq!(
+            pinned.raw_section(SECTION).expect("raw pinned section")["request_timeout_ms"],
+            json!("2m")
+        );
+    }
+}

@@ -1,0 +1,1806 @@
+//! `PROTO-ACC-09` and `PROTO-ACC-21`: shared command registry, completion, and DTO contract tests.
+//!
+//! Tests use only in-memory commands and values, with no I/O or async runtime.
+
+use async_trait::async_trait;
+use rcode_core::{CoreError, CoreResult, Scope};
+use rcode_protocol::{
+    classify_command_name, complete_input, parse_command, CommandArgCardinality, CommandArgKind,
+    CommandArgSpec, CommandArgument, CommandByteSpan, CommandCandidateSource, CommandCandidateValue,
+    CommandCompletionContext, CommandContext, CommandGrammar, CommandInvocation, CommandKind,
+    CommandOutput, CommandRegistry, CommandSpec, CompletionCandidate, CompletionResult,
+    CompletionSession, OperationContext, OperationId, OperationIdIssuer, SessionId, SharedCommand,
+};
+use serde::de::DeserializeOwned;
+use serde::Serialize;
+use serde_json::{json, Map};
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Wake, Waker};
+
+struct NoopWake;
+
+impl Wake for NoopWake {
+    fn wake(self: Arc<Self>) {}
+}
+
+fn poll_ready<F: Future>(future: F) -> F::Output {
+    let waker = Waker::from(Arc::new(NoopWake));
+    let mut context = Context::from_waker(&waker);
+    let mut future = std::pin::pin!(future);
+    match Future::poll(future.as_mut(), &mut context) {
+        Poll::Ready(output) => output,
+        Poll::Pending => panic!("in-memory command must complete on the first poll"),
+    }
+}
+
+fn execute_query(
+    registry: &CommandRegistry,
+    scope: &Scope,
+    context: &CommandContext,
+    input: &str,
+) -> CoreResult<CommandOutput> {
+    let prepared = registry.prepare(input)?;
+    assert_eq!(prepared.kind(), CommandKind::Query);
+    poll_ready(registry.execute(scope, None, context, prepared))
+}
+
+fn assert_roundtrip<T>(value: T)
+where
+    T: Serialize + DeserializeOwned + PartialEq + std::fmt::Debug,
+{
+    let encoded = serde_json::to_vec(&value).expect("DTO must serialize");
+    let decoded: T = serde_json::from_slice(&encoded).expect("DTO must deserialize");
+    assert_eq!(decoded, value);
+}
+
+fn command_spec(
+    name: &str,
+    aliases: &[&str],
+    usage: &str,
+    summary: &str,
+    arguments: Vec<CommandArgSpec>,
+) -> CommandSpec {
+    command_spec_with_alternatives(name, aliases, usage, summary, vec![arguments])
+}
+
+fn command_spec_with_alternatives(
+    name: &str,
+    aliases: &[&str],
+    usage: &str,
+    summary: &str,
+    alternatives: Vec<Vec<CommandArgSpec>>,
+) -> CommandSpec {
+    CommandSpec {
+        name: name.to_string(),
+        aliases: aliases.iter().map(|alias| (*alias).to_string()).collect(),
+        usage: usage.to_string(),
+        summary: summary.to_string(),
+        grammar: CommandGrammar {
+            alternatives: alternatives
+                .into_iter()
+                .map(|arguments| rcode_protocol::CommandAlternative { arguments })
+                .collect(),
+        },
+    }
+}
+
+fn arg(name: &str, kind: CommandArgKind, cardinality: CommandArgCardinality) -> CommandArgSpec {
+    arg_with_source(name, kind, cardinality, None)
+}
+
+fn arg_with_source(
+    name: &str,
+    kind: CommandArgKind,
+    cardinality: CommandArgCardinality,
+    candidate_source: Option<CommandCandidateSource>,
+) -> CommandArgSpec {
+    CommandArgSpec {
+        name: name.to_string(),
+        kind,
+        cardinality,
+        candidate_source,
+    }
+}
+
+struct RecordingCommand {
+    spec: CommandSpec,
+    invocations: Mutex<Vec<(Option<SessionId>, CommandInvocation)>>,
+    operations: Mutex<Vec<Option<(OperationId, bool)>>>,
+}
+
+impl RecordingCommand {
+    fn new(spec: CommandSpec) -> Self {
+        Self {
+            spec,
+            invocations: Mutex::new(Vec::new()),
+            operations: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+#[async_trait]
+impl SharedCommand for RecordingCommand {
+    fn spec(&self) -> &CommandSpec {
+        &self.spec
+    }
+
+    fn kind(&self, _invocation: &CommandInvocation) -> CommandKind {
+        CommandKind::Query
+    }
+
+    async fn execute(
+        &self,
+        _scope: &Scope,
+        operation: Option<OperationContext>,
+        ctx: &CommandContext,
+        invocation: &CommandInvocation,
+    ) -> CoreResult<CommandOutput> {
+        self.operations
+            .lock()
+            .expect("operation lock must not be poisoned")
+            .push(operation.map(|operation| {
+                (operation.operation_id().clone(), operation.is_completion_owner())
+            }));
+        self.invocations
+            .lock()
+            .expect("command invocation lock must not be poisoned")
+            .push((ctx.session_id.clone(), invocation.clone()));
+        Ok(CommandOutput {
+            content: invocation
+                .arguments
+                .iter()
+                .map(|argument| argument.value.as_str())
+                .collect::<Vec<_>>()
+                .join(" "),
+            is_error: false,
+            extra: Map::new(),
+        })
+    }
+}
+
+struct ClassifyingCommand {
+    spec: CommandSpec,
+    operations: Mutex<Vec<Option<(OperationId, bool)>>>,
+}
+
+#[async_trait]
+impl SharedCommand for ClassifyingCommand {
+    fn spec(&self) -> &CommandSpec {
+        &self.spec
+    }
+
+    fn kind(&self, invocation: &CommandInvocation) -> CommandKind {
+        match invocation.arguments.first().map(|argument| argument.value.as_str()) {
+            Some("inspect" | "preview" | "confirm") => CommandKind::Query,
+            Some("apply") => CommandKind::Action,
+            other => panic!("unexpected command form: {other:?}"),
+        }
+    }
+
+    async fn execute(
+        &self,
+        _scope: &Scope,
+        operation: Option<OperationContext>,
+        _ctx: &CommandContext,
+        invocation: &CommandInvocation,
+    ) -> CoreResult<CommandOutput> {
+        self.operations
+            .lock()
+            .expect("operation lock must not be poisoned")
+            .push(operation.map(|operation| {
+                (operation.operation_id().clone(), operation.is_completion_owner())
+            }));
+        Ok(CommandOutput {
+            content: invocation.arguments[0].value.clone(),
+            is_error: false,
+            extra: Map::new(),
+        })
+    }
+}
+
+fn assert_protocol_error(error: CoreError, sensitive_values: &[&str]) {
+    match error {
+        CoreError::External { extension, message } => {
+            assert_eq!(extension, "protocol");
+            for value in sensitive_values {
+                assert!(
+                    !message.contains(value),
+                    "parse diagnostics must not echo {value:?}: {message:?}"
+                );
+            }
+        }
+        other => panic!("expected protocol CoreError::External, got {other:?}"),
+    }
+}
+
+fn session(
+    id: &str,
+    title: Option<&str>,
+    focused: bool,
+    busy: bool,
+) -> CompletionSession {
+    CompletionSession {
+        id: SessionId::new(id),
+        title: title.map(str::to_string),
+        focused,
+        busy,
+    }
+}
+
+#[test]
+fn registry_pre_registers_only_help_and_help_uses_live_specs() {
+    for registry in [CommandRegistry::new(), CommandRegistry::default()] {
+        let specs = registry.specs();
+        assert_eq!(specs.len(), 1);
+        assert_eq!(specs[0].name, "/help");
+        assert!(registry.get("/help").is_some());
+        assert!(registry.get("/new").is_none());
+        assert!(registry.get("/sessions").is_none());
+
+        let scope = Scope::new_root(Map::new());
+        let output = execute_query(&registry, &scope, &CommandContext::default(), "/help")
+            .expect("pre-registered help command must execute");
+        assert!(!output.is_error);
+        assert!(output.content.contains("/help — show this help"));
+
+        let custom = Arc::new(RecordingCommand::new(command_spec(
+            "/custom",
+            &["/c"],
+            "/custom <text>",
+            "run a custom command",
+            vec![arg(
+                "text",
+                CommandArgKind::Token,
+                CommandArgCardinality::Required,
+            )],
+        )));
+        registry
+            .register(custom)
+            .expect("a valid custom command must register");
+        let output = execute_query(&registry, &scope, &CommandContext::default(), "/help")
+            .expect("help must re-read the registry after registration");
+        assert!(output.content.contains("/custom <text> — run a custom command"));
+        assert!(registry.get("/new").is_none());
+    }
+}
+
+#[test]
+fn registry_registers_grammar_commands_and_dispatches_canonical_invocations() {
+    let registry = CommandRegistry::new();
+    let command = Arc::new(RecordingCommand::new(command_spec(
+        "/echo",
+        &["/e"],
+        "/echo <text>",
+        "echo text",
+        vec![arg(
+            "text",
+            CommandArgKind::Token,
+            CommandArgCardinality::Required,
+        )],
+    )));
+    registry
+        .register(Arc::clone(&command) as Arc<dyn SharedCommand>)
+        .expect("valid command must register");
+
+    assert_eq!(
+        registry.get("/echo").expect("canonical name").spec().name,
+        "/echo"
+    );
+    assert_eq!(
+        registry.get("/e").expect("alias").spec().name,
+        "/echo"
+    );
+    assert!(registry.get("/E").is_none(), "command names are case-sensitive");
+
+    let input = "  /e   hello  ";
+    let parsed = registry.parse(input).expect("alias must parse");
+    assert_eq!(parsed.command_name, "/echo");
+    assert_eq!(parsed.arguments[0].name, "text");
+    assert_eq!(parsed.arguments[0].value, "hello");
+    let start = input.find("hello").expect("input contains argument");
+    assert_eq!(
+        parsed.arguments[0].raw_span,
+        CommandByteSpan {
+            start,
+            end: start + "hello".len(),
+        }
+    );
+
+    let mut extra = Map::new();
+    extra.insert("source".to_string(), json!("test"));
+    let ctx = CommandContext {
+        session_id: Some(SessionId::new("session-1")),
+        extra,
+    };
+    let scope = Scope::new_root(Map::new());
+    let output = execute_query(&registry, &scope, &ctx, input)
+        .expect("alias invocation must dispatch");
+    assert_eq!(output.content, "hello");
+    assert!(!output.is_error);
+    assert_eq!(
+        *command
+            .invocations
+            .lock()
+            .expect("invocation lock must not be poisoned"),
+        vec![(Some(SessionId::new("session-1")), parsed)]
+    );
+}
+#[test]
+fn command_preparation_classifies_queries_and_actions_before_prepared_execution() {
+    let registry = CommandRegistry::new();
+    let command = Arc::new(ClassifyingCommand {
+        spec: command_spec(
+            "/manage",
+            &[],
+            "/manage <mode>",
+            "manage one target",
+            vec![arg(
+                "mode",
+                CommandArgKind::Choice {
+                    values: vec![
+                        "inspect".to_string(),
+                        "preview".to_string(),
+                        "confirm".to_string(),
+                        "apply".to_string(),
+                    ],
+                },
+                CommandArgCardinality::Required,
+            )],
+        ),
+        operations: Mutex::new(Vec::new()),
+    });
+    registry
+        .register(Arc::clone(&command) as Arc<dyn SharedCommand>)
+        .expect("command must register");
+    let scope = Scope::new_root(Map::new());
+    let context = CommandContext::default();
+
+    let prepared = registry.prepare("/manage inspect").expect("query must prepare");
+    assert_eq!(prepared.kind(), CommandKind::Query);
+    assert!(command.operations.lock().expect("operation lock").is_empty());
+    assert_eq!(
+        poll_ready(registry.execute(&scope, None, &context, prepared))
+            .expect("independent query must execute")
+            .content,
+        "inspect"
+    );
+
+    let issuer = OperationIdIssuer::new();
+    let nested_query = registry.prepare("/manage preview").expect("nested query must prepare");
+    assert_eq!(nested_query.kind(), CommandKind::Query);
+    let nested_query_id = issuer.issue().expect("query parent operation ID");
+    let nested_query_context = OperationContext::new(nested_query_id.clone());
+    assert!(
+        poll_ready(registry.execute(
+            &scope,
+            Some(nested_query_context.nested()),
+            &context,
+            nested_query,
+        ))
+        .is_ok()
+    );
+
+    let root_query = registry.prepare("/manage confirm").expect("query must prepare");
+    assert_eq!(root_query.kind(), CommandKind::Query);
+    let root_query_context =
+        OperationContext::new(issuer.issue().expect("query misuse operation ID"));
+    assert!(
+        poll_ready(registry.execute(&scope, Some(root_query_context), &context, root_query))
+            .is_err(),
+        "an independent query must not receive a root completion permit"
+    );
+
+    let nested_action = registry.prepare("/manage apply").expect("action must prepare");
+    assert_eq!(nested_action.kind(), CommandKind::Action);
+    let nested_action_id = issuer.issue().expect("nested action operation ID");
+    let nested_action_context = OperationContext::new(nested_action_id.clone());
+    assert!(
+        poll_ready(registry.execute(
+            &scope,
+            Some(nested_action_context.nested()),
+            &context,
+            nested_action,
+        ))
+        .is_ok()
+    );
+
+    let unadmitted_action = registry.prepare("/manage apply").expect("action must prepare");
+    assert!(
+        poll_ready(registry.execute(&scope, None, &context, unadmitted_action)).is_err(),
+        "an action must have an admitted operation context"
+    );
+
+    let root_action = registry.prepare("/manage apply").expect("action must prepare");
+    assert_eq!(root_action.kind(), CommandKind::Action);
+    let root_action_id = issuer.issue().expect("root action operation ID");
+    let root_action_context = OperationContext::new(root_action_id.clone());
+    assert!(
+        poll_ready(registry.execute(
+            &scope,
+            Some(root_action_context),
+            &context,
+            root_action,
+        ))
+        .is_ok()
+    );
+
+    assert_eq!(
+        *command.operations.lock().expect("operation lock"),
+        vec![
+            None,
+            Some((nested_query_id, false)),
+            Some((nested_action_id, false)),
+            Some((root_action_id, true)),
+        ]
+    );
+}
+
+#[test]
+fn registry_rejects_invalid_names_descriptors_and_colliding_aliases() {
+    let registry = CommandRegistry::new();
+
+    for name in ["", "echo"] {
+        let command = Arc::new(RecordingCommand::new(command_spec(
+            name,
+            &[],
+            name,
+            "invalid name",
+            Vec::new(),
+        )));
+        assert_protocol_error(
+            registry.register(command).expect_err("invalid name must fail"),
+            &[],
+        );
+    }
+
+    let invalid_alias = Arc::new(RecordingCommand::new(command_spec(
+        "/valid",
+        &["invalid"],
+        "/valid",
+        "invalid alias",
+        Vec::new(),
+    )));
+    assert_protocol_error(
+        registry
+            .register(invalid_alias)
+            .expect_err("invalid alias must fail"),
+        &[],
+    );
+
+    let malformed = Arc::new(RecordingCommand::new(command_spec_with_alternatives(
+        "/malformed",
+        &[],
+        "/malformed",
+        "empty grammar",
+        Vec::new(),
+    )));
+    assert_protocol_error(
+        registry
+            .register(malformed)
+            .expect_err("empty grammar must fail"),
+        &[],
+    );
+
+    registry
+        .register(Arc::new(RecordingCommand::new(command_spec(
+            "/run",
+            &["/r"],
+            "/run",
+            "run",
+            Vec::new(),
+        ))))
+        .expect("initial command must register");
+
+    for (name, aliases) in [
+        ("/run", &[][..]),
+        ("/other", &["/r"][..]),
+        ("/r", &[][..]),
+        ("/same", &["/same"][..]),
+        ("/repeated", &["/repeat", "/repeat"][..]),
+    ] {
+        let command = Arc::new(RecordingCommand::new(command_spec(
+            name,
+            aliases,
+            name,
+            "collision",
+            Vec::new(),
+        )));
+        assert_protocol_error(
+            registry
+                .register(command)
+                .expect_err("duplicate or colliding name must fail"),
+            &[],
+        );
+    }
+}
+
+#[test]
+fn registry_specs_are_sorted_by_canonical_name() {
+    let registry = CommandRegistry::new();
+    for name in ["/zeta", "/alpha", "/middle"] {
+        registry
+            .register(Arc::new(RecordingCommand::new(command_spec(
+                name,
+                &[],
+                name,
+                "test command",
+                Vec::new(),
+            ))))
+            .expect("unique command must register");
+    }
+
+    let names: Vec<_> = registry
+        .specs()
+        .into_iter()
+        .map(|spec| spec.name)
+        .collect();
+    assert_eq!(names, vec!["/alpha", "/help", "/middle", "/zeta"]);
+}
+
+#[test]
+fn strict_parse_rejects_invalid_input_before_dispatch_and_completion_tolerates_prefixes() {
+    let registry = CommandRegistry::new();
+    let spec = command_spec(
+        "/submit",
+        &[],
+        "/submit <state> <payload>",
+        "submit a payload",
+        vec![
+            arg(
+                "state",
+                CommandArgKind::Choice {
+                    values: vec!["ready".to_string(), "review".to_string()],
+                },
+                CommandArgCardinality::Required,
+            ),
+            arg(
+                "payload",
+                CommandArgKind::Token,
+                CommandArgCardinality::Required,
+            ),
+        ],
+    );
+    let command = Arc::new(RecordingCommand::new(spec.clone()));
+    registry
+        .register(Arc::clone(&command) as Arc<dyn SharedCommand>)
+        .expect("valid command must register");
+
+    let tolerant_input = "/submit \"rea";
+    let completion = complete_input(
+        tolerant_input,
+        tolerant_input.len(),
+        &[spec],
+        &CommandCompletionContext::default(),
+    )
+    .expect("unfinished quote must still identify a completion slot");
+    assert_eq!(completion.candidates.len(), 1);
+    assert!(registry.parse(tolerant_input).is_err());
+
+    let scope = Scope::new_root(Map::new());
+    for input in [
+        "ordinary text",
+        "/missing",
+        "/submit ready",
+        "/submit secret-choice private-value",
+        "/submit ready private-value unexpected-tail",
+        "/submit \"unfinished-secret",
+        "/submit ready secret-tail\\",
+    ] {
+        let error = execute_query(&registry, &scope, &CommandContext::default(), input)
+            .expect_err("invalid strict input must not dispatch");
+        assert_protocol_error(
+            error,
+            &[
+                input,
+                "ordinary",
+                "/missing",
+                "ready",
+                "secret-choice",
+                "private-value",
+                "unexpected-tail",
+                "unfinished-secret",
+                "secret-tail",
+            ],
+        );
+    }
+    assert!(
+        command
+            .invocations
+            .lock()
+            .expect("invocation lock must not be poisoned")
+            .is_empty(),
+        "invalid strict input must never invoke the handler"
+    );
+}
+
+#[test]
+fn slash_recognition_requires_a_raw_initial_marker() {
+    let registry = CommandRegistry::new();
+    let scope = Scope::new_root(Map::new());
+    let context = CommandCompletionContext::default();
+    let help = command_spec("/help", &[], "/help", "show help", Vec::new());
+
+    for input in [
+        "\"/help\"",
+        "\\/help",
+        "\u{2003}\"/help\"",
+        "\u{2003}\\/help",
+    ] {
+        assert_protocol_error(
+            parse_command(input, &[help.clone()])
+                .expect_err("quoted or escaped slash is not a command marker"),
+            &[input, "/help"],
+        );
+        assert_protocol_error(
+            registry
+                .parse(input)
+                .expect_err("registry must reject a non-raw marker"),
+            &[input, "/help"],
+        );
+        assert_protocol_error(
+            execute_query(&registry, &scope, &CommandContext::default(), input)
+                .expect_err("invalid marker must not execute a command"),
+            &[input, "/help"],
+        );
+        assert!(
+            complete_input(input, input.len(), &[help.clone()], &context).is_none(),
+            "completion must ignore non-raw marker {input:?}"
+        );
+    }
+
+    let prompt = "Could you run /help?";
+    assert_protocol_error(
+        parse_command(prompt, &[help.clone()]).expect_err("ordinary prompt is not a command"),
+        &[prompt],
+    );
+    assert!(
+        complete_input(prompt, prompt.len(), &[help.clone()], &context).is_none(),
+        "ordinary prompt text must not receive command completion"
+    );
+
+    let raw_help = "\u{2003}/help";
+    assert_eq!(
+        parse_command(raw_help, &[help.clone()])
+            .expect("raw slash after Unicode whitespace must parse")
+            .command_name,
+        "/help"
+    );
+    assert_eq!(
+        registry
+            .parse(raw_help)
+            .expect("registry must accept raw slash after Unicode whitespace")
+            .command_name,
+        "/help"
+    );
+    assert!(
+        execute_query(&registry, &scope, &CommandContext::default(), raw_help).is_ok(),
+        "raw slash after Unicode whitespace must execute"
+    );
+    assert!(
+        complete_input(raw_help, raw_help.len(), &[help.clone()], &context).is_some(),
+        "raw slash after Unicode whitespace must complete"
+    );
+
+    let prefix = "\u{2003}/hel";
+    let completion = complete_input(prefix, prefix.len(), &[help], &context)
+        .expect("raw slash after Unicode whitespace must match a command prefix");
+    assert_eq!(completion.candidates[0].insert_text, "/help");
+    assert_eq!(completion.replace_range, Some((3, prefix.len())));
+
+    let echo_spec = command_spec(
+        "/echo",
+        &[],
+        "/echo <value>",
+        "echo one value",
+        vec![arg(
+            "value",
+            CommandArgKind::Token,
+            CommandArgCardinality::Required,
+        )],
+    );
+    let echo = Arc::new(RecordingCommand::new(echo_spec));
+    registry
+        .register(Arc::clone(&echo) as Arc<dyn SharedCommand>)
+        .expect("echo command must register");
+    for input in ["/echo \"/help\"", "/echo \\/help"] {
+        let invocation = registry
+            .parse(input)
+            .expect("slash decoded in a valid argument must remain accepted");
+        assert_eq!(invocation.arguments[0].value, "/help");
+        assert_eq!(
+            execute_query(&registry, &scope, &CommandContext::default(), input)
+                .expect("valid decoded slash argument must execute")
+                .content,
+            "/help"
+        );
+    }
+}
+
+#[test]
+fn command_name_classification_decodes_tokens_and_bounds_ambiguous_prefixes() {
+    let balanced = "\u{2003}/con\"fig\"";
+    let result = classify_command_name(balanced).expect("raw slash token must classify");
+    assert_eq!(result.decoded_name, "/config");
+    assert_eq!(
+        result.raw_span,
+        CommandByteSpan {
+            start: "\u{2003}".len(),
+            end: balanced.len(),
+        }
+    );
+    assert!(!result.ambiguous);
+
+    let escaped = r"/con\fig";
+    let result = classify_command_name(escaped).expect("escaped token must classify");
+    assert_eq!(result.decoded_name, "/config");
+    assert_eq!(
+        result.raw_span,
+        CommandByteSpan {
+            start: 0,
+            end: escaped.len(),
+        }
+    );
+    assert!(!result.ambiguous);
+
+    let unfinished_quote = "/config\" hidden ...";
+    let result = classify_command_name(unfinished_quote)
+        .expect("unambiguous prefix before an open quote must classify");
+    assert_eq!(result.decoded_name, "/config");
+    assert_eq!(
+        result.raw_span,
+        CommandByteSpan {
+            start: 0,
+            end: "/config".len(),
+        }
+    );
+    assert!(result.ambiguous);
+
+    let unfinished_escape = r"/config\";
+    let result = classify_command_name(unfinished_escape)
+        .expect("unambiguous prefix before a trailing escape must classify");
+    assert_eq!(result.decoded_name, "/config");
+    assert_eq!(result.raw_span.end, "/config".len());
+    assert!(result.ambiguous);
+
+    let malformed_after_separator = "/help argument\"unterminated";
+    let result = classify_command_name(malformed_after_separator)
+        .expect("malformed later tokens must not affect the command name");
+    assert_eq!(result.decoded_name, "/help");
+    assert_eq!(result.raw_span, CommandByteSpan { start: 0, end: 5 });
+    assert!(!result.ambiguous);
+
+    assert!(classify_command_name("\"/config\"").is_none());
+    assert!(classify_command_name(r"\/config").is_none());
+}
+
+#[test]
+fn strict_parse_decodes_tokens_and_preserves_free_and_raw_remainder_spans() {
+    let decoded = command_spec(
+        "/decode",
+        &[],
+        "/decode <text>",
+        "decode one token",
+        vec![arg(
+            "text",
+            CommandArgKind::Token,
+            CommandArgCardinality::Required,
+        )],
+    );
+    let input = "/decode pre\" fix\"";
+    let invocation = parse_command(input, &[decoded]).expect("quoted token must parse");
+    let start = input.find("pre").expect("input contains token");
+    assert_eq!(invocation.arguments[0].value, "pre fix");
+    assert_eq!(
+        invocation.arguments[0].raw_span,
+        CommandByteSpan {
+            start,
+            end: input.len(),
+        }
+    );
+
+    let free_text = command_spec(
+        "/message",
+        &[],
+        "/message <channel> <body>",
+        "send a message",
+        vec![
+            arg(
+                "channel",
+                CommandArgKind::Token,
+                CommandArgCardinality::Required,
+            ),
+            arg(
+                "body",
+                CommandArgKind::FreeTextRemainder,
+                CommandArgCardinality::Required,
+            ),
+        ],
+    );
+    let input = "/message say  hello  \"two words\"";
+    let invocation = parse_command(input, &[free_text]).expect("free-text remainder must parse");
+    let channel_start = input.find("say").expect("input contains channel");
+    let body_start = input.find("hello").expect("input contains body");
+    assert_eq!(invocation.arguments[0].value, "say");
+    assert_eq!(invocation.arguments[0].raw_span.start, channel_start);
+    assert_eq!(invocation.arguments[0].raw_span.end, channel_start + "say".len());
+    assert_eq!(invocation.arguments[1].name, "body");
+    assert_eq!(invocation.arguments[1].value, "hello  two words");
+    assert_eq!(
+        invocation.arguments[1].raw_span,
+        CommandByteSpan {
+            start: body_start,
+            end: input.len(),
+        }
+    );
+
+    let raw = command_spec(
+        "/raw",
+        &[],
+        "/raw <syntax>",
+        "accept embedded syntax",
+        vec![arg(
+            "syntax",
+            CommandArgKind::RawRemainder,
+            CommandArgCardinality::Required,
+        )],
+    );
+    let input = "/raw {\"x\": 1} && tail # syntax";
+    let invocation = parse_command(input, &[raw]).expect("raw remainder must remain opaque");
+    let raw_start = input.find('{').expect("input contains raw syntax");
+    assert_eq!(invocation.arguments[0].value, "{\"x\": 1} && tail # syntax");
+    assert_eq!(
+        invocation.arguments[0].raw_span,
+        CommandByteSpan {
+            start: raw_start,
+            end: input.len(),
+        }
+    );
+}
+
+#[test]
+fn required_raw_remainder_requires_nonblank_payload_and_preserves_empty_syntax() {
+    let required = command_spec(
+        "/raw-required",
+        &[],
+        "/raw-required <syntax>",
+        "accept raw syntax",
+        vec![arg(
+            "syntax",
+            CommandArgKind::RawRemainder,
+            CommandArgCardinality::Required,
+        )],
+    );
+    let input = "/raw-required ";
+    assert_protocol_error(
+        parse_command(input, &[required.clone()])
+            .expect_err("separator-only required remainder must be absent"),
+        &[input],
+    );
+
+    let input = "/raw-required \"\"";
+    let invocation =
+        parse_command(input, &[required]).expect("explicit empty raw spelling must be present");
+    let start = input.find("\"\"").expect("input contains empty syntax");
+    assert_eq!(invocation.arguments.len(), 1);
+    assert_eq!(invocation.arguments[0].value, "\"\"");
+    assert_eq!(
+        invocation.arguments[0].raw_span,
+        CommandByteSpan {
+            start,
+            end: start + 2,
+        }
+    );
+
+    let optional = command_spec(
+        "/raw-optional",
+        &[],
+        "/raw-optional [syntax]",
+        "optionally accept raw syntax",
+        vec![arg(
+            "syntax",
+            CommandArgKind::RawRemainder,
+            CommandArgCardinality::Optional,
+        )],
+    );
+    let invocation = parse_command("/raw-optional   ", &[optional])
+        .expect("whitespace-only optional remainder must be absent");
+    assert!(invocation.arguments.is_empty());
+}
+
+#[test]
+fn strict_parse_matches_ordered_alternatives_literals_choices_and_variadic_arguments() {
+    let dispatch = command_spec_with_alternatives(
+        "/dispatch",
+        &[],
+        "/dispatch <operation> ...",
+        "dispatch a request",
+        vec![
+            vec![
+                arg(
+                    "operation",
+                    CommandArgKind::Literal {
+                        value: "apply".to_string(),
+                    },
+                    CommandArgCardinality::Required,
+                ),
+                arg(
+                    "target",
+                    CommandArgKind::Token,
+                    CommandArgCardinality::Required,
+                ),
+                arg(
+                    "format",
+                    CommandArgKind::Choice {
+                        values: vec!["brief".to_string(), "full".to_string()],
+                    },
+                    CommandArgCardinality::Optional,
+                ),
+                arg(
+                    "items",
+                    CommandArgKind::Token,
+                    CommandArgCardinality::OneOrMore,
+                ),
+            ],
+            vec![arg(
+                "fallback",
+                CommandArgKind::Token,
+                CommandArgCardinality::Required,
+            )],
+        ],
+    );
+
+    let invocation = parse_command(
+        "/dispatch apply target brief first second",
+        &[dispatch.clone()],
+    )
+    .expect("literal alternative with optional choice and repeated items must parse");
+    assert_eq!(invocation.command_name, "/dispatch");
+    assert_eq!(
+        invocation
+            .arguments
+            .iter()
+            .map(|argument| (argument.name.as_str(), argument.value.as_str()))
+            .collect::<Vec<_>>(),
+        vec![
+            ("operation", "apply"),
+            ("target", "target"),
+            ("format", "brief"),
+            ("items", "first"),
+            ("items", "second"),
+        ]
+    );
+
+    let invocation = parse_command("/dispatch apply target first second", &[dispatch.clone()])
+        .expect("optional choice may be omitted before repeated items");
+    assert_eq!(
+        invocation
+            .arguments
+            .iter()
+            .map(|argument| (argument.name.as_str(), argument.value.as_str()))
+            .collect::<Vec<_>>(),
+        vec![
+            ("operation", "apply"),
+            ("target", "target"),
+            ("items", "first"),
+            ("items", "second"),
+        ]
+    );
+
+    let invocation =
+        parse_command("/dispatch other", &[dispatch.clone()]).expect("fallback alternative parses");
+    assert_eq!(invocation.arguments[0].name, "fallback");
+    assert_eq!(invocation.arguments[0].value, "other");
+
+    let error = parse_command("/dispatch apply", &[dispatch])
+        .expect_err("reserved literal must not fall back to a generic token");
+    assert_protocol_error(error, &["/dispatch apply", "apply"]);
+}
+
+#[test]
+fn command_completion_matches_canonical_names_aliases_and_known_command_hints() {
+    let switch = command_spec(
+        "/switch",
+        &["/sw", "/swoop"],
+        "/switch <id>",
+        "focus another session",
+        vec![arg_with_source(
+            "id",
+            CommandArgKind::SessionId,
+            CommandArgCardinality::Required,
+            Some(CommandCandidateSource::Sessions),
+        )],
+    );
+    let commands = [switch];
+    let context = CommandCompletionContext::default();
+
+    let input = "  /switch-tail rest";
+    let result = complete_input(input, 5, &commands, &context)
+        .expect("slash prefix must complete");
+    assert_eq!(result.candidates.len(), 1, "one candidate per spec");
+    assert_eq!(result.candidates[0].insert_text, "/switch");
+    assert_eq!(result.candidates[0].label, "/switch <id>");
+    assert_eq!(result.candidates[0].description, "focus another session");
+    assert!(!result.candidates[0].trailing_space);
+    assert_eq!(result.replace_range, Some((2, 14)));
+    let range = result.replace_range.expect("command prefix has a replacement range");
+    let replaced = format!(
+        "{}{}{}{}",
+        &input[..range.0],
+        result.candidates[0].insert_text,
+        if result.candidates[0].trailing_space {
+            " "
+        } else {
+            ""
+        },
+        &input[range.1..]
+    );
+    assert_eq!(replaced, "  /switch rest");
+
+    let result = complete_input("/swi", 4, &commands, &context)
+        .expect("command prefix without a suffix must complete");
+    assert_eq!(result.candidates[0].insert_text, "/switch");
+    assert!(result.candidates[0].trailing_space);
+    assert_eq!(result.replace_range, Some((0, 4)));
+
+    let input = "/swoop rest";
+    let result = complete_input(input, 4, &commands, &context)
+        .expect("alias prefix must complete");
+    assert_eq!(result.candidates.len(), 1);
+    assert_eq!(result.candidates[0].insert_text, "/swoop");
+    assert_eq!(result.replace_range, Some((0, 6)));
+    assert!(complete_input("ordinary", 8, &commands, &context).is_none());
+
+    let help = command_spec("/help", &["/?"], "/help, /?", "show this help", Vec::new());
+    let result = complete_input("/help", 5, &[help.clone()], &context)
+        .expect("exact command must show a hint");
+    assert!(result.candidates.is_empty());
+    assert_eq!(result.hint, "/help, /? — show this help");
+    assert_eq!(result.replace_range, None);
+
+    let result = complete_input("/?", 2, &[help], &context)
+        .expect("exact alias for non-argument command must show a hint");
+    assert!(result.candidates.is_empty());
+    assert_eq!(result.hint, "/help, /? — show this help");
+
+    let write = command_spec(
+        "/write",
+        &[],
+        "/write <text>",
+        "write free text",
+        vec![arg(
+            "text",
+            CommandArgKind::FreeTextRemainder,
+            CommandArgCardinality::Required,
+        )],
+    );
+    let result = complete_input("/write anything", 15, &[write], &context)
+        .expect("known non-candidate argument command must show a hint");
+    assert!(result.candidates.is_empty());
+    assert_eq!(result.hint, "/write <text> — write free text");
+    assert_eq!(result.replace_range, None);
+    assert!(complete_input("/unknown ", 9, &[], &context).is_none());
+}
+
+#[test]
+fn session_candidates_use_the_explicit_completion_context() {
+    let switch = command_spec(
+        "/switch",
+        &[],
+        "/switch <id>",
+        "focus another session",
+        vec![arg_with_source(
+            "id",
+            CommandArgKind::SessionId,
+            CommandArgCardinality::Required,
+            Some(CommandCandidateSource::Sessions),
+        )],
+    );
+    let context = CommandCompletionContext {
+        sessions: vec![
+            session("session-alpha", Some("Alpha workspace"), true, true),
+            session("session-beta", Some("Beta workspace"), false, false),
+        ],
+        ..CommandCompletionContext::default()
+    };
+
+    let input = "/switch session-b";
+    let result = complete_input(input, input.len(), &[switch.clone()], &context)
+        .expect("session identifier prefix must complete");
+    assert_eq!(result.candidates.len(), 1);
+    assert_eq!(result.candidates[0].insert_text, "session-beta");
+    assert_eq!(result.replace_range, Some((8, input.len())));
+
+    let input = "/switch ";
+    let result = complete_input(input, input.len(), &[switch.clone()], &context)
+        .expect("empty session argument must show candidates");
+    assert_eq!(result.candidates.len(), context.sessions.len());
+    assert_eq!(result.replace_range, Some((input.len(), input.len())));
+
+    let result = complete_input("/switch missing", 15, &[switch], &context)
+        .expect("known session command must retain its hint");
+    assert!(result.candidates.is_empty());
+    assert_eq!(result.hint, "/switch <id> — focus another session");
+}
+
+#[test]
+fn drop_completion_distinguishes_focus_literal_from_session_targets() {
+    let drop = command_spec_with_alternatives(
+        "/drop",
+        &[],
+        "/drop [<target> confirm | confirm]",
+        "drop a target or focus confirmation",
+        vec![
+            vec![
+                arg_with_source(
+                    "target",
+                    CommandArgKind::SessionId,
+                    CommandArgCardinality::Required,
+                    Some(CommandCandidateSource::Sessions),
+                ),
+                arg(
+                    "confirmation",
+                    CommandArgKind::Literal {
+                        value: "confirm".to_string(),
+                    },
+                    CommandArgCardinality::Required,
+                ),
+            ],
+            vec![arg(
+                "intent",
+                CommandArgKind::Literal {
+                    value: "confirm".to_string(),
+                },
+                CommandArgCardinality::Required,
+            )],
+        ],
+    );
+    let context = CommandCompletionContext {
+        sessions: vec![
+            session("confirm", Some("session source marker"), false, false),
+            session("session-one", Some("ordinary session marker"), false, false),
+        ],
+        ..CommandCompletionContext::default()
+    };
+
+    let input = "/drop ";
+    let result = complete_input(input, input.len(), &[drop.clone()], &context)
+        .expect("empty target slot must offer applicable alternatives");
+    let confirmation_candidates: Vec<_> = result
+        .candidates
+        .iter()
+        .filter(|candidate| candidate.insert_text == "confirm")
+        .collect();
+    assert_eq!(
+        confirmation_candidates.len(),
+        1,
+        "the focused literal must not be duplicated as a session-ID candidate"
+    );
+    assert!(!confirmation_candidates[0]
+        .label
+        .contains("session source marker"));
+    assert_ne!(
+        confirmation_candidates[0].description,
+        "session source marker"
+    );
+    let ordinary_session = result
+        .candidates
+        .iter()
+        .find(|candidate| candidate.insert_text == "session-one")
+        .expect("ordinary session IDs remain available");
+    assert_eq!(ordinary_session.description, "ordinary session marker");
+
+    let focus_line = format!("/drop {}", confirmation_candidates[0].insert_text);
+    let focused = parse_command(&focus_line, &[drop.clone()])
+        .expect("the confirmation candidate must select the focused form");
+    assert_eq!(focused.arguments.len(), 1);
+    assert_eq!(focused.arguments[0].name, "intent");
+    assert_eq!(focused.arguments[0].value, "confirm");
+
+    let explicit_target = parse_command("/drop confirm confirm", &[drop.clone()])
+        .expect("a completed explicit target may equal the focused literal");
+    assert_eq!(explicit_target.arguments.len(), 2);
+    assert_eq!(explicit_target.arguments[0].name, "target");
+    assert_eq!(explicit_target.arguments[0].value, "confirm");
+    assert_eq!(explicit_target.arguments[1].name, "confirmation");
+    assert_eq!(explicit_target.arguments[1].value, "confirm");
+
+    let ordinary_prefix = "/drop session-one";
+    assert!(parse_command(ordinary_prefix, &[drop.clone()]).is_err());
+    let result = complete_input(
+        ordinary_prefix,
+        ordinary_prefix.len(),
+        &[drop.clone()],
+        &context,
+    )
+    .expect("ordinary first target remains a completable incomplete prefix");
+    assert!(result
+        .candidates
+        .iter()
+        .any(|candidate| candidate.insert_text == "session-one"));
+
+    let input = format!("{ordinary_prefix} ");
+    let result = complete_input(&input, input.len(), &[drop], &context)
+        .expect("the explicit target form must offer its confirmation slot");
+    assert!(result
+        .candidates
+        .iter()
+        .any(|candidate| candidate.insert_text == "confirm"));
+}
+
+#[test]
+fn mid_token_completion_does_not_offer_rejected_reserved_reset_before_fallback() {
+    let command = command_spec_with_alternatives(
+        "/operation",
+        &[],
+        "/operation reset or /operation <primary> [<fallback>]",
+        "run an operation",
+        vec![
+            vec![arg(
+                "operation",
+                CommandArgKind::Literal {
+                    value: "reset".to_string(),
+                },
+                CommandArgCardinality::Required,
+            )],
+            vec![
+                arg_with_source(
+                    "primary",
+                    CommandArgKind::Token,
+                    CommandArgCardinality::Required,
+                    Some(CommandCandidateSource::Context {
+                        key: "primary-targets".to_string(),
+                    }),
+                ),
+                arg(
+                    "fallback",
+                    CommandArgKind::Token,
+                    CommandArgCardinality::ZeroOrMore,
+                ),
+            ],
+        ],
+    );
+    let context = CommandCompletionContext {
+        contextual_candidates: BTreeMap::from([(
+            "primary-targets".to_string(),
+            vec![CommandCandidateValue {
+                value: "relay/primary".to_string(),
+                label: "primary-source-marker".to_string(),
+                description: "primary target".to_string(),
+            }],
+        )]),
+        ..CommandCompletionContext::default()
+    };
+
+    let input = "/operation relay/old other/fallback";
+    let token_start = input.find("relay").expect("input contains primary token");
+    let cursor = token_start + "re".len();
+    let result = complete_input(input, cursor, &[command.clone()], &context)
+        .expect("mid-token input before a fallback must remain completable");
+    assert!(
+        result
+            .candidates
+            .iter()
+            .all(|candidate| candidate.insert_text != "reset"),
+        "the separate following token must prevent the reserved reset completion"
+    );
+    let primary = result
+        .candidates
+        .iter()
+        .find(|candidate| candidate.label == "primary-source-marker")
+        .expect("the contextual primary candidate remains available");
+    assert_eq!(primary.insert_text, "relay/primary");
+    assert!(!primary.trailing_space);
+
+    let range = result
+        .replace_range
+        .expect("the contextual candidate has a replacement range");
+    let suffix_start = input
+        .find(" other/fallback")
+        .expect("input contains a separate following token");
+    assert_eq!(range, (token_start, suffix_start));
+    let replacement = format!(
+        "{}{}{}",
+        &input[..range.0],
+        primary.insert_text,
+        &input[range.1..]
+    );
+    assert_eq!(replacement, "/operation relay/primary other/fallback");
+    let parsed = parse_command(&replacement, &[command.clone()])
+        .expect("the contextual replacement with its suffix must parse");
+    assert_eq!(parsed.arguments.len(), 2);
+    assert_eq!(parsed.arguments[0].name, "primary");
+    assert_eq!(parsed.arguments[0].value, "relay/primary");
+    assert_eq!(parsed.arguments[1].name, "fallback");
+    assert_eq!(parsed.arguments[1].value, "other/fallback");
+
+    let rejected_replacement = format!(
+        "{}reset{}",
+        &input[..range.0],
+        &input[range.1..]
+    );
+    assert_eq!(
+        rejected_replacement,
+        "/operation reset other/fallback"
+    );
+    assert_protocol_error(
+        parse_command(&rejected_replacement, &[command.clone()])
+            .expect_err("reserved reset with a following token must not fall back"),
+        &[
+            rejected_replacement.as_str(),
+            "reset",
+            "other/fallback",
+        ],
+    );
+
+    let input = "/operation relay/primary";
+    let token_start = input.find("relay").expect("input contains primary token");
+    let cursor = token_start + "re".len();
+    let result = complete_input(input, cursor, &[command.clone()], &context)
+        .expect("reset may complete when no separate token follows");
+    let reset = result
+        .candidates
+        .iter()
+        .find(|candidate| candidate.insert_text == "reset")
+        .expect("reset remains a valid completion without a following token");
+    let range = result
+        .replace_range
+        .expect("available command completion has a replacement range");
+    assert_eq!(range, (token_start, input.len()));
+    let completed_input = format!(
+        "{}{}{}",
+        &input[..range.0],
+        reset.insert_text,
+        &input[range.1..]
+    );
+    assert_eq!(completed_input, "/operation reset");
+    let parsed =
+        parse_command(&completed_input, &[command]).expect("full-token replacement must parse");
+    assert_eq!(parsed.arguments.len(), 1);
+    assert_eq!(parsed.arguments[0].name, "operation");
+    assert_eq!(parsed.arguments[0].value, "reset");
+}
+
+#[test]
+fn contextual_token_candidate_cannot_claim_a_reserved_choice_value() {
+    let reserved_value = r#"café "quoted" target"#;
+    let command = command_spec_with_alternatives(
+        "/match",
+        &[],
+        "/match <choice> <payload> | /match <fallback>",
+        "match a value",
+        vec![
+            vec![
+                arg(
+                    "choice",
+                    CommandArgKind::Choice {
+                        values: vec![reserved_value.to_string()],
+                    },
+                    CommandArgCardinality::Required,
+                ),
+                arg(
+                    "payload",
+                    CommandArgKind::Token,
+                    CommandArgCardinality::Required,
+                ),
+            ],
+            vec![arg_with_source(
+                "fallback",
+                CommandArgKind::Token,
+                CommandArgCardinality::Required,
+                Some(CommandCandidateSource::Context {
+                    key: "fallback-values".to_string(),
+                }),
+            )],
+        ],
+    );
+    let context = CommandCompletionContext {
+        contextual_candidates: BTreeMap::from([(
+            "fallback-values".to_string(),
+            vec![CommandCandidateValue {
+                value: reserved_value.to_string(),
+                label: "context-source-marker".to_string(),
+                description: "must not use the generic token slot".to_string(),
+            }],
+        )]),
+        ..CommandCompletionContext::default()
+    };
+    let input = "/match ";
+    let result = complete_input(input, input.len(), &[command.clone()], &context)
+        .expect("the reserved choice remains completable");
+    assert!(
+        result
+            .candidates
+            .iter()
+            .all(|candidate| candidate.label != "context-source-marker"),
+        "an identical contextual value must not be exposed as the fallback token"
+    );
+
+    let mut choice_roundtrip_found = false;
+    for candidate in &result.candidates {
+        let input = format!("/match {} payload", candidate.insert_text);
+        if let Ok(invocation) = parse_command(&input, &[command.clone()]) {
+            if invocation
+                .arguments
+                .first()
+                .is_some_and(|argument| {
+                    argument.name == "choice" && argument.value == reserved_value
+                })
+            {
+                choice_roundtrip_found = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        choice_roundtrip_found,
+        "the reserved Unicode and quoted choice must remain available"
+    );
+}
+
+#[test]
+fn optional_literal_after_omission_blocks_generic_fallback() {
+    let command = command_spec_with_alternatives(
+        "/op",
+        &[],
+        "/op [local] reset <payload> | /op <fallback>",
+        "run an operation",
+        vec![
+            vec![
+                arg(
+                    "scope",
+                    CommandArgKind::Literal {
+                        value: "local".to_string(),
+                    },
+                    CommandArgCardinality::Optional,
+                ),
+                arg(
+                    "operation",
+                    CommandArgKind::Literal {
+                        value: "reset".to_string(),
+                    },
+                    CommandArgCardinality::Required,
+                ),
+                arg(
+                    "payload",
+                    CommandArgKind::Token,
+                    CommandArgCardinality::Required,
+                ),
+            ],
+            vec![arg(
+                "fallback",
+                CommandArgKind::Token,
+                CommandArgCardinality::Required,
+            )],
+        ],
+    );
+
+    assert_protocol_error(
+        parse_command("/op reset", &[command.clone()])
+            .expect_err("omitted optional local must not expose reset to fallback"),
+        &["/op reset", "reset"],
+    );
+
+    let omitted = parse_command("/op reset payload", &[command.clone()])
+        .expect("reset must parse after omitting optional local");
+    assert_eq!(
+        omitted
+            .arguments
+            .iter()
+            .map(|argument| (argument.name.as_str(), argument.value.as_str()))
+            .collect::<Vec<_>>(),
+        vec![("operation", "reset"), ("payload", "payload")]
+    );
+
+    let explicit = parse_command("/op local reset payload", &[command.clone()])
+        .expect("reset must parse after explicit local literal");
+    assert_eq!(explicit.arguments[0].name, "scope");
+    assert_eq!(explicit.arguments[0].value, "local");
+    assert_eq!(explicit.arguments[1].name, "operation");
+
+    let ordinary = parse_command("/op status", &[command])
+        .expect("ordinary token must remain accepted by the fallback");
+    assert_eq!(ordinary.arguments[0].name, "fallback");
+    assert_eq!(ordinary.arguments[0].value, "status");
+}
+
+#[test]
+fn unmatched_command_name_prefix_has_no_replacement_range() {
+    let command = command_spec(
+        "/known",
+        &[],
+        "/known <value>",
+        "a known command",
+        vec![arg(
+            "value",
+            CommandArgKind::Token,
+            CommandArgCardinality::Required,
+        )],
+    );
+    let input = "/unmatched";
+    let result = complete_input(
+        input,
+        input.len(),
+        &[command],
+        &CommandCompletionContext::default(),
+    )
+    .expect("a slash command-name prefix should return a completion result");
+    assert!(result.candidates.is_empty());
+    assert_eq!(result.replace_range, None);
+}
+
+#[test]
+fn contextual_candidates_replace_full_quoted_tokens_and_strictly_reparse() {
+    let choose = command_spec(
+        "/choose",
+        &[],
+        "/choose <target> <tail>",
+        "choose a target",
+        vec![
+            arg_with_source(
+                "target",
+                CommandArgKind::Token,
+                CommandArgCardinality::Required,
+                Some(CommandCandidateSource::Context {
+                    key: "targets".to_string(),
+                }),
+            ),
+            arg(
+                "tail",
+                CommandArgKind::Token,
+                CommandArgCardinality::Required,
+            ),
+        ],
+    );
+    let context = CommandCompletionContext {
+        contextual_candidates: BTreeMap::from([(
+            "targets".to_string(),
+            vec![
+                CommandCandidateValue {
+                    value: "workspace alpha".to_string(),
+                    label: "Workspace Alpha".to_string(),
+                    description: "primary workspace".to_string(),
+                },
+                CommandCandidateValue {
+                    value: "élantern".to_string(),
+                    label: "Élantern".to_string(),
+                    description: "secondary workspace".to_string(),
+                },
+            ],
+        )]),
+        ..CommandCompletionContext::default()
+    };
+
+    let input = "/choose \"work\"space tail";
+    let cursor = input.find("work").expect("input contains partial token") + 2;
+    let result = complete_input(input, cursor, &[choose.clone()], &context)
+        .expect("quoted token prefix must match contextual candidate");
+    let candidate = result
+        .candidates
+        .iter()
+        .find(|candidate| candidate.label == "Workspace Alpha")
+        .expect("context supplies matching candidate");
+    let range = result.replace_range.expect("argument token has a replacement range");
+    assert_eq!(range.0, input.find('"').expect("input contains quote"));
+    assert_eq!(range.1, input.find(" tail").expect("input contains suffix"));
+    assert!(!candidate.trailing_space);
+
+    let replaced = format!(
+        "{}{}{}",
+        &input[..range.0],
+        candidate.insert_text,
+        &input[range.1..]
+    );
+    assert_eq!(&replaced[..range.0], &input[..range.0]);
+    assert!(replaced.ends_with(&input[range.1..]));
+    let invocation = parse_command(&replaced, &[choose.clone()])
+        .expect("completion insertion must strictly parse");
+    assert_eq!(invocation.arguments[0].name, "target");
+    assert_eq!(invocation.arguments[0].value, "workspace alpha");
+    assert_eq!(invocation.arguments[1].value, "tail");
+
+    let input = "/choose élan";
+    let token_start = input.find('é').expect("input contains multibyte token");
+    let token_end = input.len();
+    let result = complete_input(input, token_start + 1, &[choose.clone()], &context)
+        .expect("cursor inside a UTF-8 code point must safely complete");
+    assert!(result
+        .candidates
+        .iter()
+        .any(|candidate| candidate.label == "Élantern"));
+    assert_eq!(result.replace_range, Some((token_start, token_end)));
+
+    let clamped = complete_input(input, usize::MAX, &[choose], &context)
+        .expect("cursor beyond input must clamp to its end");
+    assert_eq!(clamped.candidates.len(), 1);
+    assert_eq!(clamped.candidates[0].label, "Élantern");
+    assert_eq!(clamped.replace_range, Some((token_start, token_end)));
+}
+
+#[test]
+fn command_dtos_roundtrip_and_serialize_the_grammar_descriptor_shape() {
+    let grammar = CommandGrammar {
+        alternatives: vec![rcode_protocol::CommandAlternative {
+            arguments: vec![
+                arg(
+                    "operation",
+                    CommandArgKind::Literal {
+                        value: "apply".to_string(),
+                    },
+                    CommandArgCardinality::Required,
+                ),
+                arg_with_source(
+                    "target",
+                    CommandArgKind::Token,
+                    CommandArgCardinality::Optional,
+                    Some(CommandCandidateSource::Context {
+                        key: "targets".to_string(),
+                    }),
+                ),
+                arg(
+                    "items",
+                    CommandArgKind::Token,
+                    CommandArgCardinality::ZeroOrMore,
+                ),
+            ],
+        }],
+    };
+    let spec = CommandSpec {
+        name: "/dispatch".to_string(),
+        aliases: vec!["/d".to_string()],
+        usage: "/dispatch apply [target] [items...]".to_string(),
+        summary: "dispatch a request".to_string(),
+        grammar: grammar.clone(),
+    };
+    assert_roundtrip(grammar);
+    assert_roundtrip(spec.clone());
+    let encoded_spec = serde_json::to_value(&spec).expect("spec must serialize");
+    assert_eq!(encoded_spec["aliases"], json!(["/d"]));
+    assert_eq!(
+        encoded_spec["grammar"]["alternatives"][0]["arguments"][0],
+        json!({
+            "name": "operation",
+            "kind": {"kind": "literal", "value": "apply"},
+            "cardinality": "required"
+        })
+    );
+    assert_eq!(
+        encoded_spec["grammar"]["alternatives"][0]["arguments"][1],
+        json!({
+            "name": "target",
+            "kind": {"kind": "token"},
+            "cardinality": "optional",
+            "candidate_source": {"kind": "context", "key": "targets"}
+        })
+    );
+    assert_eq!(
+        serde_json::to_value(CommandArgKind::Choice {
+            values: vec!["first".to_string(), "second".to_string()]
+        })
+        .expect("argument kind must serialize"),
+        json!({"kind": "choice", "values": ["first", "second"]})
+    );
+    assert_eq!(
+        serde_json::to_value(CommandArgCardinality::OneOrMore)
+            .expect("cardinality must serialize"),
+        json!("one_or_more")
+    );
+    assert_eq!(
+        serde_json::to_value(CommandCandidateSource::Sessions)
+            .expect("candidate source must serialize"),
+        json!({"kind": "sessions"})
+    );
+
+    let no_aliases = command_spec("/help", &[], "/help", "show this help", Vec::new());
+    assert!(serde_json::to_value(no_aliases)
+        .expect("spec must serialize")
+        .get("aliases")
+        .is_none());
+    assert!(serde_json::to_value(CommandArgSpec {
+        name: "plain".to_string(),
+        kind: CommandArgKind::Token,
+        cardinality: CommandArgCardinality::Required,
+        candidate_source: None,
+    })
+    .expect("argument spec must serialize")
+    .get("candidate_source")
+    .is_none());
+
+    let mut extra = Map::new();
+    extra.insert("request_id".to_string(), json!(42));
+    assert_roundtrip(CommandContext {
+        session_id: Some(SessionId::new("session-1")),
+        extra,
+    });
+    assert_roundtrip(CommandContext::default());
+    assert!(serde_json::to_value(CommandContext::default())
+        .expect("context must serialize")
+        .get("extra")
+        .is_none());
+
+    let mut extra = Map::new();
+    extra.insert("format".to_string(), json!("markdown"));
+    assert_roundtrip(CommandOutput {
+        content: "done".to_string(),
+        is_error: true,
+        extra,
+    });
+    assert_roundtrip(CommandOutput {
+        content: "ok".to_string(),
+        is_error: false,
+        extra: Map::new(),
+    });
+    let output: CommandOutput = serde_json::from_value(json!({"content": "ok"}))
+        .expect("omitted is_error must default to false");
+    assert!(!output.is_error);
+
+    assert_roundtrip(session("session-1", Some("one"), true, false));
+    assert_roundtrip(session("session-2", None, false, true));
+    let mut contextual_candidates = BTreeMap::new();
+    contextual_candidates.insert(
+        "targets".to_string(),
+        vec![CommandCandidateValue {
+            value: "workspace alpha".to_string(),
+            label: "Workspace Alpha".to_string(),
+            description: "primary workspace".to_string(),
+        }],
+    );
+    let completion_context = CommandCompletionContext {
+        session_id: Some(SessionId::new("session-1")),
+        sessions: vec![session("session-1", Some("one"), true, false)],
+        contextual_candidates,
+    };
+    assert_roundtrip(completion_context.clone());
+    let encoded_context =
+        serde_json::to_value(completion_context).expect("completion context must serialize");
+    assert_eq!(
+        encoded_context["contextual_candidates"]["targets"][0],
+        json!({
+            "value": "workspace alpha",
+            "label": "Workspace Alpha",
+            "description": "primary workspace"
+        })
+    );
+    assert_eq!(
+        serde_json::to_value(CommandCompletionContext::default())
+            .expect("empty completion context must serialize"),
+        json!({})
+    );
+
+    let argument = CommandArgument {
+        name: "target".to_string(),
+        value: "workspace alpha".to_string(),
+        raw_span: CommandByteSpan { start: 9, end: 26 },
+    };
+    assert_roundtrip(argument.clone());
+    assert_eq!(
+        serde_json::to_value(&argument).expect("argument must serialize")["raw_span"],
+        json!({"start": 9, "end": 26})
+    );
+    assert_roundtrip(CommandInvocation {
+        command_name: "/dispatch".to_string(),
+        arguments: vec![argument],
+    });
+    assert_roundtrip(CompletionCandidate {
+        insert_text: "\"workspace alpha\"".to_string(),
+        label: "Workspace Alpha".to_string(),
+        description: "primary workspace".to_string(),
+        trailing_space: false,
+    });
+    assert_roundtrip(CompletionResult {
+        candidates: vec![CompletionCandidate {
+            insert_text: "session-1".to_string(),
+            label: "session-1".to_string(),
+            description: "active session".to_string(),
+            trailing_space: false,
+        }],
+        hint: "/switch <id> — focus another session".to_string(),
+        replace_range: Some((8, 10)),
+    });
+    assert_roundtrip(CompletionResult {
+        candidates: Vec::new(),
+        hint: "help".to_string(),
+        replace_range: None,
+    });
+}

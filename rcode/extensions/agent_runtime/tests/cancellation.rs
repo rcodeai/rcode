@@ -55,7 +55,7 @@ async fn cancel_turn_aborts_only_the_active_turn_and_keeps_the_session_alive() {
         let gate = Gate::new();
         let provider = FakeProvider::new("fake", blocking_responder(gate));
         let harness = Harness::start(&config, |_root, providers, _tools| {
-            providers.register(as_provider(Arc::clone(&provider))).unwrap();
+            providers.declare_provider(as_provider(Arc::clone(&provider)));
         })
         .await;
         let meta = harness.create_session().await;
@@ -64,10 +64,7 @@ async fn cancel_turn_aborts_only_the_active_turn_and_keeps_the_session_alive() {
         harness.submit(&meta.session_id, "turn-1", "block").await;
         common::wait_until(|| provider.call_count() == 1).await;
         let cancelled = harness
-            .controller
-            .cancel_turn(&meta.session_id, Some(&TurnId::new("turn-1")))
-            .await
-            .expect("cancel_turn");
+            .controller.cancel_turn(common::operation_context(), &meta.session_id, Some(&TurnId::new("turn-1"))).await.expect("cancel_turn").outcome.accepted;
         assert!(cancelled);
         let done = Harness::next_completion(&mut completed, &TurnId::new("turn-1")).await;
         assert_eq!(done.status, TurnCompletionStatus::Cancelled);
@@ -87,6 +84,40 @@ async fn cancel_turn_aborts_only_the_active_turn_and_keeps_the_session_alive() {
 }
 
 #[tokio::test]
+async fn disabling_provider_does_not_cancel_an_already_issued_call() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "fake".to_string(),
+            ..AgentRuntimeConfig::default()
+        };
+        let gate = Gate::new();
+        let provider = FakeProvider::new("fake", blocking_responder(gate.clone()));
+        let harness = Harness::start(&config, |_root, providers, _tools| {
+            providers.declare_provider(as_provider(Arc::clone(&provider)));
+        })
+        .await;
+        let meta = harness.create_session().await;
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        harness.submit(&meta.session_id, "disable-inflight", "block").await;
+        common::wait_until(|| provider.call_count() == 1).await;
+
+        harness
+            .provider_plugin
+            .disable_provider("fake")
+            .expect("disable provider owner");
+        gate.open();
+
+        let done =
+            Harness::next_completion(&mut completed, &TurnId::new("disable-inflight")).await;
+        assert_eq!(done.status, TurnCompletionStatus::Completed);
+        assert_eq!(done.final_content.as_deref(), Some("unblocked"));
+        assert_eq!(provider.call_count(), 1);
+        harness.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn cancel_turn_requires_the_matching_turn_id() {
     within(async {
         let config = AgentRuntimeConfig {
@@ -96,7 +127,7 @@ async fn cancel_turn_requires_the_matching_turn_id() {
         let gate = Gate::new();
         let provider = FakeProvider::new("fake", blocking_responder(gate));
         let harness = Harness::start(&config, |_root, providers, _tools| {
-            providers.register(as_provider(Arc::clone(&provider))).unwrap();
+            providers.declare_provider(as_provider(Arc::clone(&provider)));
         })
         .await;
         let meta = harness.create_session().await;
@@ -106,15 +137,15 @@ async fn cancel_turn_requires_the_matching_turn_id() {
 
         assert!(!harness
             .controller
-            .cancel_turn(&meta.session_id, Some(&TurnId::new("other-turn")))
+            .cancel_turn(common::operation_context(), &meta.session_id, Some(&TurnId::new("other-turn")))
             .await
-            .unwrap());
+            .unwrap().outcome.accepted);
         assert_eq!(provider.call_count(), 1);
         assert!(harness
             .controller
-            .cancel_turn(&meta.session_id, Some(&TurnId::new("turn-1")))
+            .cancel_turn(common::operation_context(), &meta.session_id, Some(&TurnId::new("turn-1")))
             .await
-            .unwrap());
+            .unwrap().outcome.accepted);
         let done = Harness::next_completion(&mut completed, &TurnId::new("turn-1")).await;
         assert_eq!(done.status, TurnCompletionStatus::Cancelled);
         harness.stop().await;
@@ -132,7 +163,7 @@ async fn closing_a_session_cancels_its_turn_but_not_a_sibling_session() {
         let gate = Gate::new();
         let provider = FakeProvider::new("fake", blocking_responder(gate));
         let harness = Harness::start(&config, |_root, providers, _tools| {
-            providers.register(as_provider(Arc::clone(&provider))).unwrap();
+            providers.declare_provider(as_provider(Arc::clone(&provider)));
         })
         .await;
 
@@ -165,8 +196,7 @@ async fn closing_a_session_cancels_its_turn_but_not_a_sibling_session() {
         harness.submit(&second.session_id, "sibling", "quick").await;
 
         harness
-            .controller
-            .close_session(&first.session_id, "test close".to_string())
+            .controller.close_session(common::operation_context(), &first.session_id, "test close".to_string())
             .await
             .expect("close session");
         let closed_event = closed.recv().await.expect("session closed event");
@@ -210,7 +240,7 @@ async fn shutdown_cancels_every_session_and_drains_active_turns() {
         });
         let provider = FakeProvider::new("fake", responder);
         let harness = Harness::start(&config, |_root, providers, _tools| {
-            providers.register(as_provider(Arc::clone(&provider))).unwrap();
+            providers.declare_provider(as_provider(Arc::clone(&provider)));
         })
         .await;
         let first = harness.create_session().await;
@@ -304,7 +334,7 @@ async fn closing_a_session_aborts_an_active_child_subagent() {
             },
         ));
         let harness = Harness::start(&config, |root, providers, _tools| {
-            providers.register(as_provider(Arc::clone(&provider))).unwrap();
+            providers.declare_provider(as_provider(Arc::clone(&provider)));
             root.register_service::<dyn rcode_protocol::ToolExecutor>(as_executor(
                 Arc::clone(&executor),
             ))
@@ -318,8 +348,7 @@ async fn closing_a_session_aborts_an_active_child_subagent() {
         common::wait_until(|| provider.call_count() == 2).await;
 
         harness
-            .controller
-            .close_session(&meta.session_id, "abort tree".to_string())
+            .controller.close_session(common::operation_context(), &meta.session_id, "abort tree".to_string())
             .await
             .expect("close session");
 

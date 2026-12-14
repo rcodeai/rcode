@@ -184,15 +184,12 @@ impl SessionStoreCheckpointParticipant {
         Self { inner }
     }
 
-    /// Resolves the active backend initialized by `init`; capture/restore fail closed before it.
+    /// Resolves the post-init active backend; capture/restore fail closed before activation.
     fn resolve(&self) -> CoreResult<(Arc<StoreRuntime>, Arc<BackendStore>)> {
-        let runtime = lock_or_recover(&self.inner.runtime)
+        let active = lock_or_recover(&self.inner.active)
             .clone()
             .ok_or_else(|| checkpoint_error("session_store is not initialized"))?;
-        let backend = lock_or_recover(&self.inner.backend)
-            .clone()
-            .ok_or_else(|| checkpoint_error("session_store backend is not initialized"))?;
-        Ok((runtime, backend))
+        Ok((active.runtime, active.backend))
     }
 }
 

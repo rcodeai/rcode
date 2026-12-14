@@ -2,9 +2,14 @@
 //! No global environment or CWD mutation (`CTR-INV-07`).
 #![allow(dead_code)]
 
-use rcode_llm_providers::EnvSource;
+use rcode_core::{
+    CheckpointParticipation, ConfigValidationPayload, CoreError, CoreResult, Extension,
+    HookOutcome, Scope, HOOK_CONFIG_VALIDATE,
+};
+use rcode_llm_providers::{EnvSource, LlmProvidersExtension};
+use rcode_protocol::{LlmProvider, PluginProviderOwner, ProviderRegistry};
 use serde_json::Value;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -33,6 +38,97 @@ impl MapEnv {
 impl EnvSource for MapEnv {
     fn get(&self, name: &str) -> Option<String> {
         self.values.get(name).cloned()
+    }
+}
+
+pub async fn validate_startup(scope: &Scope) -> CoreResult<()> {
+    let snapshot = scope.config();
+    let mut payload = ConfigValidationPayload {
+        current: Arc::clone(&snapshot),
+        candidate: snapshot,
+        changed_sections: Vec::new(),
+        rejection_reason: None,
+    };
+    match scope
+        .hooks()
+        .trigger(&HOOK_CONFIG_VALIDATE, scope, &mut payload)
+        .await?
+    {
+        HookOutcome::Continue => Ok(()),
+        HookOutcome::ShortCircuit => Err(CoreError::ConfigReloadRejected {
+            reason: payload
+                .rejection_reason
+                .unwrap_or_else(|| "startup configuration validation was rejected".to_string()),
+        }),
+    }
+}
+
+pub async fn initialize_llm_providers(
+    extension: &LlmProvidersExtension,
+    scope: &Scope,
+) -> CoreResult<()> {
+    extension.init(scope).await?;
+    validate_startup(scope).await?;
+    scope.config_store().freeze_startup()?;
+    extension.post_init(scope).await
+}
+
+pub struct TestProviderPlugins {
+    providers: Vec<(Arc<dyn LlmProvider>, bool)>,
+    owners: Mutex<HashMap<String, PluginProviderOwner>>,
+}
+
+impl TestProviderPlugins {
+    pub fn new(providers: Vec<(Arc<dyn LlmProvider>, bool)>) -> Self {
+        Self {
+            providers,
+            owners: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn enable(&self, id: &str) -> CoreResult<()> {
+        let provider = self
+            .providers
+            .iter()
+            .find(|(provider, _)| provider.id() == id)
+            .map(|(provider, _)| Arc::clone(provider))
+            .ok_or_else(|| CoreError::Config("test plugin provider is not declared".to_string()))?;
+        let owners = self
+            .owners
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let owner = owners
+            .get(id)
+            .ok_or_else(|| CoreError::Config("test plugin owner is not initialized".to_string()))?;
+        owner.enable(provider)
+    }
+}
+
+#[async_trait::async_trait]
+impl Extension for TestProviderPlugins {
+    fn name(&self) -> &str {
+        "test_provider_plugins"
+    }
+
+    fn checkpoint_participation(&self) -> CheckpointParticipation {
+        CheckpointParticipation::Stateless
+    }
+
+    async fn init(&self, scope: &Scope) -> CoreResult<()> {
+        let registry = scope.get_or_init_service(|| Arc::new(ProviderRegistry::new(scope)));
+        let mut owners = self
+            .owners
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (provider, enabled) in &self.providers {
+            let id = provider.id();
+            let owner = registry.declare_plugin(id)?;
+            if *enabled {
+                owner.enable(Arc::clone(provider))?;
+            }
+            owners.insert(id.to_string(), owner);
+        }
+        Ok(())
     }
 }
 

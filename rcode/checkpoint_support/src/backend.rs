@@ -174,9 +174,8 @@ impl Drop for FileStaging {
 }
 
 impl FileCheckpointBackend {
-    /// Production constructor used by `CheckpointSupport::init`; samples hot retention from the
+    /// Convenience constructor for direct backend users; it samples hot retention from the
     /// current effective `"checkpoint"` section at each `stage` start.
-    ///
     /// Spec: CSP-API-04
     pub async fn open_default(
         namespace: CheckpointNamespace,
@@ -1042,6 +1041,9 @@ fn resolve_checkpoint_root(
             "checkpoint.directory must not contain parent-directory components".to_string(),
         ));
     }
+    if configured.is_absolute() {
+        return Ok(configured);
+    }
     let text = configured.to_str().ok_or_else(|| {
         CoreError::Config("checkpoint.directory must be a valid UTF-8 path".to_string())
     })?;
@@ -1055,6 +1057,7 @@ fn resolve_checkpoint_root(
         ));
     }
     Ok(expanded)
+
 }
 
 fn participant_id_is_valid(id: &str) -> bool {

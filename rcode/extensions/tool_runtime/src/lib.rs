@@ -9,12 +9,12 @@
 //! Spec: TOOL-API-01..05
 
 mod config;
+mod bindings;
 mod events;
 mod executor;
 mod output;
 mod policy;
 mod tools;
-mod validation;
 
 pub use config::ToolRuntimeConfig;
 
@@ -40,11 +40,14 @@ struct BuiltinBindings {
     read_file: ToolReservation,
     write_file: ToolReservation,
     execute_command: ToolReservation,
+    execute_command_tool: Arc<dyn Tool>,
     spawn_subagent: ToolReservation,
     spawn_custom_subagent: ToolReservation,
     subagent_tools: Arc<executor::SubagentToolBindings>,
     /// Set once `post_init` found the spawner service and registered both subagent bridges.
     spawner_bound: bool,
+    /// Set after the validated effective policy and callable registrations are installed.
+    post_initialized: bool,
 }
 
 impl BuiltinBindings {
@@ -89,6 +92,7 @@ fn visibility(enabled: bool) -> ToolVisibility {
 pub struct ToolRuntimeExtension {
     max_parallel_calls: Arc<AtomicUsize>,
     builtins: Mutex<Option<BuiltinBindings>>,
+    config_bindings: Mutex<Option<bindings::OwnerBindings>>,
     resolution: Arc<ConfigResolutionContext>,
 }
 
@@ -99,6 +103,7 @@ pub fn create_extension() -> CoreResult<Arc<dyn Extension>> {
     Ok(Arc::new(ToolRuntimeExtension {
         max_parallel_calls: Arc::new(AtomicUsize::new(1)),
         builtins: Mutex::new(None),
+        config_bindings: Mutex::new(None),
         resolution: Arc::new(ConfigResolutionContext::new(system_home())),
     }))
 }
@@ -111,8 +116,20 @@ impl ToolRuntimeExtension {
         Self {
             max_parallel_calls: Arc::new(AtomicUsize::new(1)),
             builtins: Mutex::new(None),
+            config_bindings: Mutex::new(None),
             resolution: Arc::new(ConfigResolutionContext::new(home)),
         }
+    }
+    fn config_owner(&self) -> CoreResult<bindings::OwnerBindings> {
+        self.config_bindings
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .cloned()
+            .ok_or_else(|| CoreError::External {
+                extension: "rcode-tool-runtime".to_string(),
+                message: "configuration owner bindings were not registered".to_string(),
+            })
     }
 }
 
@@ -151,18 +168,16 @@ impl Extension for ToolRuntimeExtension {
         Ok(())
     }
 
-    /// Loads policy, installs the trusted root `workspace.policy` with an empty ancestry chain,
-    /// registers the `config.validate` gate, and publishes the registry/executor services.
+    /// Registers validation and stable services without applying candidate-derived settings.
     ///
     /// Spec: TOOL-API-01, TOOL-API-02, CTR-API-02, CTR-API-03
     async fn init(&self, scope: &Scope) -> CoreResult<()> {
-        let configuration = config::load(scope, &self.resolution)?;
-        configuration.validate().map_err(rcode_core::CoreError::Config)?;
-        scope.set_local(&keys::WORKSPACE_POLICY, configuration.to_policy());
-        self.max_parallel_calls
-            .store(configuration.max_parallel_calls, Ordering::Relaxed);
-
-        config::register_validation(scope, Arc::clone(&self.resolution))?;
+        let owner = bindings::register(scope, self.resolution.as_ref())?;
+        config::register_validation(scope, owner.clone())?;
+        *self
+            .config_bindings
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(owner);
 
         let registry = scope
             .get_or_init_service::<ToolRegistry, _>(|| Arc::new(ToolRegistry::new()));
@@ -175,27 +190,8 @@ impl Extension for ToolRuntimeExtension {
         let spawn_subagent = registry.reserve("spawn_subagent")?;
         let spawn_custom_subagent = registry.reserve("spawn_custom_subagent")?;
 
-        // Bind the fs/command implementations once; a disabled tool stays callable-registered
-        // but hidden so a later enable only reveals the existing implementation.
-        registry.register_reserved(
-            &read_file,
-            Arc::new(tools::ReadFileTool),
-            visibility(configuration.enable_builtin_fs),
-        )?;
-        registry.register_reserved(
-            &write_file,
-            Arc::new(tools::WriteFileTool),
-            visibility(configuration.enable_builtin_fs),
-        )?;
-        // Keep the exact bound implementation so the executor can distinguish it from a foreign
-        // tool registered under the same reserved name by a shadowed registry service.
+        // Keep the exact command implementation in the executor before it is callable-bound.
         let execute_command_tool: Arc<dyn Tool> = Arc::new(tools::ExecuteCommandTool);
-        registry.register_reserved(
-            &execute_command,
-            Arc::clone(&execute_command_tool),
-            visibility(configuration.enable_builtin_command),
-        )?;
-
         let subagent_tools = Arc::new(executor::SubagentToolBindings::default());
 
         *self.builtins.lock().unwrap_or_else(PoisonError::into_inner) = Some(BuiltinBindings {
@@ -203,33 +199,32 @@ impl Extension for ToolRuntimeExtension {
             read_file,
             write_file,
             execute_command,
+            execute_command_tool: Arc::clone(&execute_command_tool),
             spawn_subagent,
             spawn_custom_subagent,
             subagent_tools: Arc::clone(&subagent_tools),
             spawner_bound: false,
+            post_initialized: false,
         });
 
         let executor: Arc<dyn ToolExecutor> = Arc::new(executor::ToolRuntimeExecutor::new(
             Arc::clone(&registry),
-            Arc::clone(&execute_command_tool),
-            Arc::clone(&subagent_tools),
+            execute_command_tool,
+            subagent_tools,
             Arc::clone(&self.max_parallel_calls),
         ));
         scope.register_service::<dyn ToolExecutor>(executor)?;
         Ok(())
     }
 
-    /// Binds both subagent bridges once the spawner service is visible at the post-init barrier.
-    /// A missing spawner leaves both names reservation-only and is not an error.
+    /// Installs the validated effective policy and callable tools after startup validation.
+    ///
+    /// The spawner service is registered during the complete `init` pass, so its owner-static
+    /// role projection is available here before `agent_runtime::post_init` activates settings.
+    ///
     /// Spec: TOOL-API-01, TOOL-API-04, TOOL-DEC-03, TOOL-DEC-04
     async fn post_init(&self, scope: &Scope) -> CoreResult<()> {
-        let Some(spawner) = scope.service::<dyn SubagentSpawner>() else {
-            return Ok(());
-        };
-        let configuration = config::load(scope, &self.resolution)?;
-        if let Err(reason) = configuration.validate() {
-            return Err(CoreError::Config(reason));
-        }
+        let owner = self.config_owner()?;
         let mut guard = self.builtins.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(bindings) = guard.as_mut() else {
             return Err(CoreError::External {
@@ -237,37 +232,63 @@ impl Extension for ToolRuntimeExtension {
                 message: "post_init ran before the built-in names were reserved".to_string(),
             });
         };
-        if bindings.spawner_bound {
+        if bindings.post_initialized {
             return Ok(());
         }
-        let spawn_subagent_implementation =
-            Arc::new(tools::SpawnSubagentTool::new(Arc::clone(&spawner)));
-        let spawn_subagent_tool: Arc<dyn Tool> = spawn_subagent_implementation.clone();
-        bindings.registry.register_reserved(
-            &bindings.spawn_subagent,
-            Arc::clone(&spawn_subagent_tool),
-            visibility(configuration.enable_builtin_subagent_tool),
-        )?;
-        bindings.subagent_tools.bind_spawn_subagent(
-            spawn_subagent_tool,
-            spawn_subagent_implementation,
-        );
 
-        let spawn_custom_implementation = Arc::new(tools::SpawnCustomSubagentTool);
-        let spawn_custom_tool: Arc<dyn Tool> = spawn_custom_implementation.clone();
+        // Startup validation has already evaluated this effective snapshot. Read it once for all
+        // initial runtime settings and bindings; no configuration is applied during validation.
+        let configuration = config::load(&owner, scope.config())?;
         bindings.registry.register_reserved(
-            &bindings.spawn_custom_subagent,
-            Arc::clone(&spawn_custom_tool),
-            visibility(configuration.enable_custom_subagent),
+            &bindings.read_file,
+            Arc::new(tools::ReadFileTool),
+            visibility(configuration.enable_builtin_fs),
         )?;
-        bindings.subagent_tools.bind_spawn_custom_subagent(
-            spawn_custom_tool,
-            spawn_custom_implementation,
-        );
-        bindings.spawner_bound = true;
+        bindings.registry.register_reserved(
+            &bindings.write_file,
+            Arc::new(tools::WriteFileTool),
+            visibility(configuration.enable_builtin_fs),
+        )?;
+        bindings.registry.register_reserved(
+            &bindings.execute_command,
+            Arc::clone(&bindings.execute_command_tool),
+            visibility(configuration.enable_builtin_command),
+        )?;
+
+        if let Some(spawner) = scope.service::<dyn SubagentSpawner>() {
+            let spawn_subagent_implementation =
+                Arc::new(tools::SpawnSubagentTool::new(Arc::clone(&spawner)));
+            let spawn_subagent_tool: Arc<dyn Tool> = spawn_subagent_implementation.clone();
+            bindings.registry.register_reserved(
+                &bindings.spawn_subagent,
+                Arc::clone(&spawn_subagent_tool),
+                visibility(configuration.enable_builtin_subagent_tool),
+            )?;
+            bindings.subagent_tools.bind_spawn_subagent(
+                spawn_subagent_tool,
+                spawn_subagent_implementation,
+            );
+
+            let spawn_custom_implementation = Arc::new(tools::SpawnCustomSubagentTool);
+            let spawn_custom_tool: Arc<dyn Tool> = spawn_custom_implementation.clone();
+            bindings.registry.register_reserved(
+                &bindings.spawn_custom_subagent,
+                Arc::clone(&spawn_custom_tool),
+                visibility(configuration.enable_custom_subagent),
+            )?;
+            bindings.subagent_tools.bind_spawn_custom_subagent(
+                spawn_custom_tool,
+                spawn_custom_implementation,
+            );
+            bindings.spawner_bound = true;
+        }
+
+        scope.set_local(&keys::WORKSPACE_POLICY, configuration.to_policy());
+        self.max_parallel_calls
+            .store(configuration.max_parallel_calls, Ordering::Relaxed);
+        bindings.post_initialized = true;
         Ok(())
     }
-
     /// Applies committed `"tool_runtime"` snapshots to the root policy until cancellation,
     /// always using the root scope as the sanctioned `workspace.policy` writer.
     ///
@@ -295,8 +316,14 @@ impl Extension for ToolRuntimeExtension {
 
 impl ToolRuntimeExtension {
     fn apply_reload(&self, scope: &Scope) {
-        let configuration = match config::read_snapshot(scope.config().as_ref(), &self.resolution)
-        {
+        let owner = match self.config_owner() {
+            Ok(owner) => owner,
+            Err(error) => {
+                tracing::warn!(%error, "ignoring tool_runtime reload without owner bindings");
+                return;
+            }
+        };
+        let configuration = match config::load(&owner, scope.config()) {
             Ok(configuration) => configuration,
             Err(error) => {
                 tracing::warn!(%error, "ignoring unreadable tool_runtime configuration");
@@ -355,26 +382,55 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn init_rejects_a_missing_home_before_installing_policy() {
+    async fn invalid_initial_configuration_does_not_activate_tools_or_policy() {
         let scope = Scope::new_root(document(json!("~/project")));
         let extension = ToolRuntimeExtension::with_home(None);
-        let error = extension.init(&scope).await.expect_err("missing home rejects");
+        extension.init(&scope).await.expect("init installs stable services");
+
+        let registry = scope
+            .require_service::<ToolRegistry>()
+            .expect("registry service");
+        assert!(registry.is_reserved("read_file"));
+        assert!(!registry.is_registered("read_file"));
+        assert!(scope.service::<dyn ToolExecutor>().is_some());
+        assert!(scope
+            .get_local::<WorkspacePolicy>(&keys::WORKSPACE_POLICY)
+            .expect("policy state")
+            .is_none());
+
+        let error = extension
+            .post_init(&scope)
+            .await
+            .expect_err("missing home rejects activation");
         assert!(error.to_string().contains("missing_home"));
-        assert!(scope.service::<ToolRegistry>().is_none());
-        assert!(scope.service::<dyn ToolExecutor>().is_none());
+        assert!(!registry.is_registered("read_file"));
+        assert!(scope
+            .get_local::<WorkspacePolicy>(&keys::WORKSPACE_POLICY)
+            .expect("policy state")
+            .is_none());
     }
 
     #[tokio::test]
-    async fn init_resolves_a_home_reference_into_the_trusted_policy() {
+    async fn post_init_resolves_a_home_reference_into_the_trusted_policy() {
         let scope = Scope::new_root(document(json!("~/project")));
-        let extension = ToolRuntimeExtension::with_home(Some(
-            std::path::PathBuf::from("/home/user"),
-        ));
-        extension.init(&scope).await.expect("home reference resolves");
-        let policy = scope
+        let extension =
+            ToolRuntimeExtension::with_home(Some(std::path::PathBuf::from("/home/user")));
+        extension.init(&scope).await.expect("init installs stable services");
+
+        let registry = scope
             .require_service::<ToolRegistry>()
             .expect("registry service");
-        assert!(policy.is_reserved("read_file"));
+        assert!(registry.is_reserved("read_file"));
+        assert!(!registry.is_registered("read_file"));
+        assert!(scope
+            .get_local::<WorkspacePolicy>(&keys::WORKSPACE_POLICY)
+            .expect("policy state")
+            .is_none());
+
+        extension
+            .post_init(&scope)
+            .await
+            .expect("home reference resolves during activation");
         assert_eq!(
             scope
                 .get_local::<WorkspacePolicy>(&keys::WORKSPACE_POLICY)
@@ -383,5 +439,6 @@ mod tests {
                 .workspace_root,
             std::path::PathBuf::from("/home/user/project")
         );
+        assert!(registry.is_registered("read_file"));
     }
 }

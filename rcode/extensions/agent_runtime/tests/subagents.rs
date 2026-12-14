@@ -12,8 +12,8 @@ use rcode_core::{
     BoxFuture, ConfigReloadStatus, CoreError, CoreResult, HookOutcome, Scope,
 };
 use rcode_protocol::{
-    hooks, keys, topics, AgentId, ArtifactEntry, ContextMode, DialogMessage, LlmRequest,
-    LlmRequestHookPayload, LlmResponse, Role, SessionStore, SubagentResult,
+    hooks, keys, topics, ActivityStatus, AgentId, ArtifactEntry, ContextMode, DialogMessage,
+    LlmRequest, LlmRequestHookPayload, LlmResponse, Role, SessionStore, SubagentResult,
     SubagentResultHookPayload, SubagentSpawnHookPayload, SubagentSpawner, ThinkingLevel,
     TokenMeasurements, ToolCallRequest, ToolCallResult, TurnCompletionStatus,
     TurnDisplayAnchorKind, TurnId, WorkspacePolicy, TURN_DISPLAY_ANCHOR_KEY,
@@ -260,7 +260,7 @@ async fn isolated_subagent_gets_fresh_history_and_emits_tree_events() {
             None,
         );
         let harness = Harness::start(&config, |root, providers, _tools| {
-            providers.register(as_provider(Arc::clone(&provider))).unwrap();
+            providers.declare_provider(as_provider(Arc::clone(&provider)));
             root.register_service::<dyn rcode_protocol::ToolExecutor>(as_executor(
                 Arc::clone(&executor),
             ))
@@ -278,11 +278,36 @@ async fn isolated_subagent_gets_fresh_history_and_emits_tree_events() {
         .await;
         let mut spawned = harness.subscribe(&topics::AGENT_SUBAGENT_SPAWNED);
         let mut subagent_completed = harness.subscribe(&topics::AGENT_SUBAGENT_COMPLETED);
+        let mut submitted = harness.subscribe(&topics::SESSION_TURN_SUBMITTED);
+        let mut started = harness.subscribe(&topics::SESSION_TURN_STARTED);
+        let mut activity = harness.subscribe(&topics::ACTIVITY_COMPLETED);
         let meta = harness.create_session().await;
+        let create_activity = activity.recv().await.expect("session creation completion");
+        assert_eq!(create_activity.payload.kind, "session.create");
+        assert_eq!(create_activity.payload.status, ActivityStatus::Succeeded);
         let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
-        harness.submit(&meta.session_id, "tree", "parent ask").await;
+        let operation_id = common::operation_id();
+        harness
+            .submit_with_operation_id(
+                &meta.session_id,
+                "tree",
+                "parent ask",
+                Some(operation_id.clone()),
+            )
+            .await;
         let done = Harness::next_completion(&mut completed, &TurnId::new("tree")).await;
         assert_eq!(done.status, TurnCompletionStatus::Completed);
+        assert_eq!(done.operation_id, Some(operation_id.clone()));
+        let submitted_event = submitted.recv().await.expect("submitted event");
+        assert_eq!(
+            submitted_event.payload.operation_id,
+            Some(operation_id.clone())
+        );
+        let started_event = started.recv().await.expect("started event");
+        assert_eq!(
+            started_event.payload.operation_id,
+            Some(operation_id.clone())
+        );
         assert_eq!(done.final_content.as_deref(), Some("parent done"));
         let root_metrics = done.turn_metrics.as_ref().expect("root live metrics");
         assert_eq!(root_metrics.record.totals.completed_responses, 2);
@@ -295,12 +320,29 @@ async fn isolated_subagent_gets_fresh_history_and_emits_tree_events() {
         assert_eq!(spawned_event.payload.depth, 1);
         assert_eq!(spawned_event.payload.context_mode, ContextMode::Isolated);
         assert_eq!(spawned_event.payload.task_summary, "sub task");
+        assert_eq!(
+            spawned_event.payload.operation_id,
+            Some(operation_id.clone())
+        );
         let child_id = spawned_event.payload.child_agent_id.clone();
 
         let completed_event = subagent_completed.recv().await.expect("completed event");
         assert_eq!(completed_event.payload.child_agent_id, child_id);
         assert_eq!(completed_event.payload.status, TurnCompletionStatus::Completed);
         assert_eq!(completed_event.payload.output, "sub answer");
+        assert_eq!(
+            completed_event.payload.operation_id,
+            Some(operation_id.clone())
+        );
+        let activity_event = activity.recv().await.expect("root activity completion");
+        assert_eq!(activity_event.payload.kind, "turn.submit");
+        assert_eq!(activity_event.payload.status, ActivityStatus::Succeeded);
+        assert_eq!(activity_event.payload.operation_id, operation_id);
+        tokio::select! {
+            biased;
+            _ = activity.recv() => panic!("nested subagent emitted a second activity completion"),
+            _ = tokio::task::yield_now() => {}
+        }
         let child_metrics = completed_event
             .payload
             .turn_metrics
@@ -470,7 +512,7 @@ async fn child_llm_short_circuit_reply_is_anchored_without_provider_measurements
         let provider_setup = Arc::clone(&provider);
         let store_setup = Arc::clone(&store);
         let harness = Harness::start(&config, move |root, providers, _tools| {
-            providers.register(as_provider(provider_setup)).unwrap();
+            providers.declare_provider(as_provider(provider_setup));
             root.register_service::<dyn rcode_protocol::ToolExecutor>(as_executor(executor))
                 .unwrap();
             root.register_service::<dyn SessionStore>(as_store(store_setup))
@@ -635,7 +677,7 @@ async fn nested_child_reply_anchors_share_the_actual_root_execution() {
         let executor_setup = Arc::clone(&executor);
         let store_setup = Arc::clone(&store);
         let harness = Harness::start(&config, move |root, providers, _tools| {
-            providers.register(as_provider(provider_setup)).unwrap();
+            providers.declare_provider(as_provider(provider_setup));
             root.register_service::<dyn rcode_protocol::ToolExecutor>(as_executor(executor_setup))
                 .unwrap();
             root.register_service::<dyn SessionStore>(as_store(store_setup))
@@ -791,7 +833,7 @@ async fn forked_snapshot_subagent_inherits_parent_history_but_diverges() {
             None,
         );
         let harness = Harness::start(&config, |root, providers, _tools| {
-            providers.register(as_provider(Arc::clone(&provider))).unwrap();
+            providers.declare_provider(as_provider(Arc::clone(&provider)));
             root.register_service::<dyn rcode_protocol::ToolExecutor>(as_executor(
                 Arc::clone(&executor),
             ))
@@ -959,7 +1001,7 @@ async fn shared_workspace_subagent_shares_artifacts_and_narrows_policy() {
         };
         let policy_for_setup = base_policy.clone();
         let harness = Harness::start(&config, |root, providers, _tools| {
-            providers.register(as_provider(Arc::clone(&provider))).unwrap();
+            providers.declare_provider(as_provider(Arc::clone(&provider)));
             root.register_service::<dyn rcode_protocol::ToolExecutor>(as_executor(
                 Arc::clone(&executor),
             ))
@@ -1101,7 +1143,7 @@ async fn captured_policy_snapshot_overrides_a_different_live_inherited_policy() 
             },
         ));
         let harness = Harness::start(&config, |root, providers, _tools| {
-            providers.register(as_provider(Arc::clone(&provider))).unwrap();
+            providers.declare_provider(as_provider(Arc::clone(&provider)));
             root.register_service::<dyn rcode_protocol::ToolExecutor>(as_executor(
                 Arc::clone(&executor),
             ))
@@ -1198,7 +1240,7 @@ async fn none_captured_policy_falls_back_to_the_inherited_scope_policy() {
             },
         ));
         let harness = Harness::start(&config, |root, providers, _tools| {
-            providers.register(as_provider(Arc::clone(&provider))).unwrap();
+            providers.declare_provider(as_provider(Arc::clone(&provider)));
             root.register_service::<dyn rcode_protocol::ToolExecutor>(as_executor(
                 Arc::clone(&executor),
             ))
@@ -1299,7 +1341,7 @@ async fn captured_dot_root_snapshot_overrides_a_different_live_inherited_policy(
             },
         ));
         let harness = Harness::start(&config, |root, providers, _tools| {
-            providers.register(as_provider(Arc::clone(&provider))).unwrap();
+            providers.declare_provider(as_provider(Arc::clone(&provider)));
             root.register_service::<dyn rcode_protocol::ToolExecutor>(as_executor(
                 Arc::clone(&executor),
             ))
@@ -1403,7 +1445,7 @@ async fn none_captured_dot_root_policy_preserves_inherited_policy_explicitly() {
             },
         ));
         let harness = Harness::start(&config, |root, providers, _tools| {
-            providers.register(as_provider(Arc::clone(&provider))).unwrap();
+            providers.declare_provider(as_provider(Arc::clone(&provider)));
             root.register_service::<dyn rcode_protocol::ToolExecutor>(as_executor(
                 Arc::clone(&executor),
             ))
@@ -1511,7 +1553,7 @@ async fn none_captured_policy_without_an_inherited_policy_leaves_the_child_polic
             },
         ));
         let harness = Harness::start(&config, |root, providers, _tools| {
-            providers.register(as_provider(Arc::clone(&provider))).unwrap();
+            providers.declare_provider(as_provider(Arc::clone(&provider)));
             root.register_service::<dyn rcode_protocol::ToolExecutor>(as_executor(
                 Arc::clone(&executor),
             ))
@@ -1571,7 +1613,7 @@ async fn depth_limit_rejects_spawning_before_any_child_runs() {
         let outcomes: SpawnOutcomes = Arc::new(Mutex::new(Vec::new()));
         let executor = delegate_executor(Arc::clone(&outcomes), "child", ContextMode::Isolated, None);
         let harness = Harness::start(&config, |root, providers, _tools| {
-            providers.register(as_provider(Arc::clone(&provider))).unwrap();
+            providers.declare_provider(as_provider(Arc::clone(&provider)));
             root.register_service::<dyn rcode_protocol::ToolExecutor>(as_executor(
                 Arc::clone(&executor),
             ))
@@ -1651,7 +1693,7 @@ async fn subagent_cannot_widen_parent_tool_allowlist() {
             Some(vec!["read".to_string()]),
         );
         let harness = Harness::start(&config, |root, providers, _tools| {
-            providers.register(as_provider(Arc::clone(&provider))).unwrap();
+            providers.declare_provider(as_provider(Arc::clone(&provider)));
             root.register_service::<dyn rcode_protocol::ToolExecutor>(as_executor(
                 Arc::clone(&executor),
             ))
@@ -1785,7 +1827,7 @@ async fn max_concurrent_subagents_quota_serializes_parallel_runs_in_input_order(
             },
         ));
         let harness = Harness::start(&config, |root, providers, _tools| {
-            providers.register(as_provider(Arc::clone(&provider))).unwrap();
+            providers.declare_provider(as_provider(Arc::clone(&provider)));
             root.register_service::<dyn rcode_protocol::ToolExecutor>(as_executor(
                 Arc::clone(&executor),
             ))
@@ -1916,7 +1958,7 @@ async fn nested_quota_exhaustion_fails_fast_while_a_main_spawn_waits() {
             }
         }));
         let harness = Harness::start(&config, |root, providers, _tools| {
-            providers.register(as_provider(Arc::clone(&provider))).unwrap();
+            providers.declare_provider(as_provider(Arc::clone(&provider)));
             root.register_service::<dyn rcode_protocol::ToolExecutor>(as_executor(
                 Arc::clone(&executor),
             ))
@@ -2068,7 +2110,7 @@ async fn session_quota_pools_are_independent() {
             },
         ));
         let harness = Harness::start(&config, |root, providers, _tools| {
-            providers.register(as_provider(Arc::clone(&provider))).unwrap();
+            providers.declare_provider(as_provider(Arc::clone(&provider)));
             root.register_service::<dyn rcode_protocol::ToolExecutor>(as_executor(
                 Arc::clone(&executor),
             ))
@@ -2279,7 +2321,7 @@ async fn quota_reload_keeps_running_permits_pinned_and_updates_the_next_turn() {
             }
         }));
         let harness = Harness::start(&config, |root, providers, _tools| {
-            providers.register(as_provider(Arc::clone(&provider))).unwrap();
+            providers.declare_provider(as_provider(Arc::clone(&provider)));
             root.register_service::<dyn rcode_protocol::ToolExecutor>(as_executor(
                 Arc::clone(&executor),
             ))
@@ -2427,7 +2469,7 @@ async fn before_subagent_spawn_hook_can_deny_the_run() {
         let outcomes: SpawnOutcomes = Arc::new(Mutex::new(Vec::new()));
         let executor = delegate_executor(Arc::clone(&outcomes), "child", ContextMode::Isolated, None);
         let harness = Harness::start(&config, |root, providers, _tools| {
-            providers.register(as_provider(Arc::clone(&provider))).unwrap();
+            providers.declare_provider(as_provider(Arc::clone(&provider)));
             root.register_service::<dyn rcode_protocol::ToolExecutor>(as_executor(
                 Arc::clone(&executor),
             ))
@@ -2511,12 +2553,8 @@ async fn default_task_role_inherits_session_models_and_fallbacks() {
         let fallback_for_setup = Arc::clone(&fallback);
         let executor_for_setup = Arc::clone(&executor);
         let harness = Harness::start(&config, move |root, providers, _tools| {
-            providers
-                .register(as_provider(primary_for_setup))
-                .expect("register session primary provider");
-            providers
-                .register(as_provider(fallback_for_setup))
-                .expect("register session fallback provider");
+            providers.declare_provider(as_provider(primary_for_setup));
+            providers.declare_provider(as_provider(fallback_for_setup));
             root.register_service::<dyn rcode_protocol::ToolExecutor>(as_executor(
                 executor_for_setup,
             ))
@@ -2539,10 +2577,7 @@ async fn default_task_role_inherits_session_models_and_fallbacks() {
             "session-fallback/session-backup:low".to_string(),
         );
         let session = harness
-            .controller
-            .create_session(None, Vec::new(), metadata)
-            .await
-            .expect("create session with model metadata");
+            .controller.create_session(common::operation_context(), None, Vec::new(), metadata).await.expect("create session with model metadata").outcome;
         let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
         harness
             .submit(&session.session_id, "task-role", "parent task")
@@ -2620,9 +2655,7 @@ async fn unknown_role_is_rejected_when_default_roles_are_enabled() {
         let provider_for_setup = Arc::clone(&provider);
         let executor_for_setup = Arc::clone(&executor);
         let harness = Harness::start(&config, move |root, providers, _tools| {
-            providers
-                .register(as_provider(provider_for_setup))
-                .expect("register parent provider");
+            providers.declare_provider(as_provider(provider_for_setup));
             root.register_service::<dyn rcode_protocol::ToolExecutor>(as_executor(
                 executor_for_setup,
             ))
@@ -2698,9 +2731,7 @@ async fn configured_roles_exclude_and_reject_the_implicit_task_role() {
         let provider_for_setup = Arc::clone(&provider);
         let executor_for_setup = Arc::clone(&executor);
         let harness = Harness::start(&config, move |root, providers, _tools| {
-            providers
-                .register(as_provider(provider_for_setup))
-                .expect("register parent provider");
+            providers.declare_provider(as_provider(provider_for_setup));
             root.register_service::<dyn rcode_protocol::ToolExecutor>(as_executor(
                 executor_for_setup,
             ))
@@ -2822,15 +2853,9 @@ async fn configured_role_applies_routing_limits_prompt_and_tool_narrowing() {
         let fallback_for_setup = Arc::clone(&fallback);
         let executor_for_setup = Arc::clone(&executor);
         let harness = Harness::start(&config, move |root, providers, _tools| {
-            providers
-                .register(as_provider(parent_for_setup))
-                .expect("register parent provider");
-            providers
-                .register(as_provider(primary_for_setup))
-                .expect("register role primary provider");
-            providers
-                .register(as_provider(fallback_for_setup))
-                .expect("register role fallback provider");
+            providers.declare_provider(as_provider(parent_for_setup));
+            providers.declare_provider(as_provider(primary_for_setup));
+            providers.declare_provider(as_provider(fallback_for_setup));
             root.register_service::<dyn rcode_protocol::ToolExecutor>(as_executor(
                 executor_for_setup,
             ))
@@ -2962,9 +2987,7 @@ async fn timed_out_subagent_keeps_completed_provider_observations() {
         let executor_for_setup = Arc::clone(&executor);
         let store_for_setup = Arc::clone(&store);
         let harness = Harness::start(&config, move |root, providers, _tools| {
-            providers
-                .register(as_provider(provider_for_setup))
-                .expect("register provider");
+            providers.declare_provider(as_provider(provider_for_setup));
             root.register_service::<dyn rcode_protocol::ToolExecutor>(as_executor(
                 executor_for_setup,
             ))
@@ -3115,7 +3138,7 @@ async fn resume_uses_existing_child_history_and_parent_lease() {
             let executor = Arc::clone(&executor);
             let store = Arc::clone(&store);
             move |root, providers, _tools| {
-                providers.register(as_provider(provider)).unwrap();
+                providers.declare_provider(as_provider(provider));
                 root.register_service::<dyn rcode_protocol::ToolExecutor>(as_executor(executor))
                     .unwrap();
                 root.register_service::<dyn SessionStore>(as_store(store)).unwrap();
@@ -3441,7 +3464,7 @@ async fn completion_hook_reenters_at_quota_one_without_releasing_child_claim() {
             let provider = Arc::clone(&provider);
             let executor = Arc::clone(&executor);
             move |root, providers, _tools| {
-                providers.register(as_provider(provider)).unwrap();
+                providers.declare_provider(as_provider(provider));
                 root.register_service::<dyn rcode_protocol::ToolExecutor>(as_executor(executor))
                     .unwrap();
             }
@@ -3682,7 +3705,7 @@ async fn concurrent_resume_claim_rejects_overlap_and_releases_after_cancellation
             let provider = Arc::clone(&provider);
             let executor = Arc::clone(&executor);
             move |root, providers, _tools| {
-                providers.register(as_provider(provider)).unwrap();
+                providers.declare_provider(as_provider(provider));
                 root.register_service::<dyn rcode_protocol::ToolExecutor>(as_executor(executor))
                     .unwrap();
             }
@@ -3782,7 +3805,7 @@ async fn registered_empty_history_resumes_but_unknown_child_is_rejected() {
             let executor = Arc::clone(&executor);
             let store = Arc::clone(&store);
             move |root, providers, _tools| {
-                providers.register(as_provider(provider)).unwrap();
+                providers.declare_provider(as_provider(provider));
                 root.register_service::<dyn rcode_protocol::ToolExecutor>(as_executor(executor))
                     .unwrap();
                 root.register_service::<dyn SessionStore>(as_store(store)).unwrap();

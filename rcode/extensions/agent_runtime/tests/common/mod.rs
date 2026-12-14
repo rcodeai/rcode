@@ -8,24 +8,72 @@
 use async_trait::async_trait;
 use rcode_agent_runtime::{create_extension, AgentRuntimeConfig};
 use rcode_core::{
-    BoxFuture, CheckpointParticipant, CheckpointParticipation, ConfigDocument, CoreError,
-    CoreResult, EventReceiver, EventTopic, Extension, QuiescePhase, Scope, ScopeFilter,
+    BoxFuture, CheckpointBackend, CheckpointParticipant, CheckpointParticipation, ConfigDocument,
+    CoreError, CoreResult, Engine, EngineBuilder, EventReceiver, EventTopic, Extension,
+    InMemoryCheckpointBackend, QuiescePhase, Scope, ScopeFilter,
 };
 use rcode_protocol::{
-    keys, AgentId, ChildConversation, DialogMessage, FinishReason, LlmEventStream,
+    keys, session_metadata_keys, AgentId, ChildConversation, CommandContext, CommandKind,
+    CommandOutput, CommandRegistry, DialogMessage, FinishReason, LlmEventStream,
     LlmPromptCacheResponse, LlmPromptCacheStream, LlmProvider, LlmRequest, LlmResponse,
-    LlmStreamEvent, PromptCacheCandidate, PromptCacheContext, PromptCacheStreamCandidate,
-    ProviderRegistry, SessionController, SessionId, SessionMeta, SessionPromptCache, SessionStore,
-    SubagentSpawner, ToolCallRequest, ToolCallResult, ToolExecutor, ToolRegistry, TokenUsage,
-    TurnId, TurnMetricsRecord, TurnMetricsSummary, TurnMetricsTotals, TurnSubmittedEvent,
+    LlmStreamEvent, ModelFieldPatch, ModelSpec, OperationContext, OperationId, OperationIdIssuer,
+    PluginProviderOwner, PromptCacheCandidate, PromptCacheContext, PromptCacheStreamCandidate,
+    ProviderRegistry,
+    SessionController, SessionId, SessionMeta, SessionModelPatch, SessionPromptCache, SessionStore,
+    StoreDeleteOutcome, StoreModelPatchOutcome, SubagentSpawner, ToolCallRequest, ToolCallResult,
+    ToolExecutor, ToolRegistry, TokenUsage, TurnId, TurnMetricsRecord, TurnMetricsSummary,
+    TurnMetricsTotals, TurnSubmittedEvent,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use rcode_protocol::topics;
+
+static TEST_OPERATION_IDS: LazyLock<OperationIdIssuer> = LazyLock::new(OperationIdIssuer::new);
+
+pub fn operation_id() -> OperationId {
+    TEST_OPERATION_IDS
+        .issue()
+        .expect("issue a unique test operation ID")
+}
+
+pub fn operation_context() -> OperationContext {
+    OperationContext::new(operation_id())
+}
+
+pub fn operation_context_with_id() -> (OperationContext, OperationId) {
+    let operation_id = operation_id();
+    (OperationContext::new(operation_id.clone()), operation_id)
+}
+
+pub async fn execute_command(
+    registry: &CommandRegistry,
+    scope: &Scope,
+    context: &CommandContext,
+    input: &str,
+) -> CoreResult<CommandOutput> {
+    let prepared = registry.prepare(input)?;
+    let operation = match prepared.kind() {
+        CommandKind::Query => None,
+        CommandKind::Action => Some(operation_context()),
+    };
+    registry.execute(scope, operation, context, prepared).await
+}
+
+pub async fn execute_command_with_operation(
+    scope: &Scope,
+    registry: &CommandRegistry,
+    operation: Option<OperationContext>,
+    context: &CommandContext,
+    input: &str,
+) -> CoreResult<CommandOutput> {
+    let prepared = registry.prepare(input)?;
+    registry.execute(scope, operation, context, prepared).await
+}
+
 
 /// Coerces a fake provider into the registry's trait-object service type.
 pub fn as_provider(provider: Arc<FakeProvider>) -> Arc<dyn LlmProvider> {
@@ -833,17 +881,101 @@ impl SessionStore for MemoryStore {
             Err(missing_session(session_id))
         }
     }
+    async fn patch_session_model(
+        &self,
+        session_id: &SessionId,
+        patch: SessionModelPatch,
+    ) -> CoreResult<StoreModelPatchOutcome> {
+        let lock = self
+            .inner
+            .locks
+            .lock()
+            .unwrap()
+            .get(session_id)
+            .cloned()
+            .ok_or_else(|| missing_session(session_id))?;
+        let permit = self.acquire_internal(&lock).await?;
+        let current = self
+            .inner
+            .locks
+            .lock()
+            .unwrap()
+            .get(session_id)
+            .map_or(false, |current| Arc::ptr_eq(current, &lock));
+        if !current {
+            self.release_internal(permit);
+            return Err(missing_session(session_id));
+        }
 
-    async fn delete_session(&self, session_id: &SessionId) -> CoreResult<()> {
+        let mut sessions = self.inner.sessions.lock().unwrap();
+        let Some(meta) = sessions.get_mut(session_id) else {
+            drop(sessions);
+            self.release_internal(permit);
+            return Err(missing_session(session_id));
+        };
+        let mut changed = false;
+        match patch.primary {
+            ModelFieldPatch::Preserve => {}
+            ModelFieldPatch::Clear => {
+                changed |= meta.metadata.remove(session_metadata_keys::MODEL).is_some();
+            }
+            ModelFieldPatch::Set(model) => {
+                let value = model.to_string();
+                if meta.metadata.get(session_metadata_keys::MODEL) != Some(&value) {
+                    meta.metadata
+                        .insert(session_metadata_keys::MODEL.to_string(), value);
+                    changed = true;
+                }
+            }
+        }
+        match patch.fallbacks {
+            ModelFieldPatch::Preserve => {}
+            ModelFieldPatch::Clear => {
+                changed |= meta
+                    .metadata
+                    .remove(session_metadata_keys::MODEL_FALLBACKS)
+                    .is_some();
+            }
+            ModelFieldPatch::Set(fallbacks) if fallbacks.is_empty() => {
+                changed |= meta
+                    .metadata
+                    .remove(session_metadata_keys::MODEL_FALLBACKS)
+                    .is_some();
+            }
+            ModelFieldPatch::Set(fallbacks) => {
+                let value = ModelSpec::format_list(&fallbacks);
+                if meta
+                    .metadata
+                    .get(session_metadata_keys::MODEL_FALLBACKS)
+                    != Some(&value)
+                {
+                    meta.metadata.insert(
+                        session_metadata_keys::MODEL_FALLBACKS.to_string(),
+                        value,
+                    );
+                    changed = true;
+                }
+            }
+        }
+        let meta = meta.clone();
+        drop(sessions);
+        self.release_internal(permit);
+        Ok(StoreModelPatchOutcome { meta, changed })
+    }
+
+    async fn delete_session(
+        &self,
+        session_id: &SessionId,
+    ) -> CoreResult<StoreDeleteOutcome> {
         let lock = {
             let sessions = self.inner.sessions.lock().unwrap();
             if !sessions.contains_key(session_id) {
-                return Ok(());
+                return Ok(StoreDeleteOutcome::NotFound);
             }
             self.inner.locks.lock().unwrap().get(session_id).cloned()
         };
         let Some(lock) = lock else {
-            return Ok(());
+            return Ok(StoreDeleteOutcome::NotFound);
         };
         let permit = self.acquire_internal(&lock).await?;
         let removed = {
@@ -853,9 +985,11 @@ impl SessionStore for MemoryStore {
                 .get(session_id)
                 .map_or(false, |current| Arc::ptr_eq(current, &lock))
             {
-                sessions.remove(session_id);
-                locks.remove(session_id);
-                true
+                let removed = sessions.remove(session_id).is_some();
+                if removed {
+                    locks.remove(session_id);
+                }
+                removed
             } else {
                 false
             }
@@ -879,8 +1013,13 @@ impl SessionStore for MemoryStore {
                 .retain(|(stored_session, _), _| stored_session != session_id);
         }
         self.release_internal(permit);
-        Ok(())
+        Ok(if removed {
+            StoreDeleteOutcome::Deleted
+        } else {
+            StoreDeleteOutcome::NotFound
+        })
     }
+
 
     async fn lease_session(
         &self,
@@ -1255,12 +1394,73 @@ impl rcode_protocol::SessionLease for MemoryLease {
     }
 }
 
+/// Test-only extension that enables providers during the normal Engine initialization phase.
+#[derive(Default)]
+pub struct TestProviderPlugin {
+    pending: Mutex<Vec<Arc<dyn LlmProvider>>>,
+    owners: Mutex<HashMap<String, PluginProviderOwner>>,
+}
+
+impl TestProviderPlugin {
+    pub fn declare_provider(&self, provider: Arc<dyn LlmProvider>) {
+        self.pending.lock().unwrap().push(provider);
+    }
+
+    pub fn replace_provider(&self, provider: Arc<dyn LlmProvider>) -> CoreResult<()> {
+        let id = provider.id();
+        let owners = self.owners.lock().unwrap();
+        let owner = owners.get(id).ok_or_else(|| CoreError::External {
+            extension: "agent_runtime_test_provider".to_string(),
+            message: format!("provider owner was not declared: {id}"),
+        })?;
+        owner.replace(provider)
+    }
+
+    pub fn disable_provider(&self, id: &str) -> CoreResult<()> {
+        let owners = self.owners.lock().unwrap();
+        let owner = owners.get(id).ok_or_else(|| CoreError::External {
+            extension: "agent_runtime_test_provider".to_string(),
+            message: format!("provider owner was not declared: {id}"),
+        })?;
+        owner.disable()
+    }
+}
+
+#[async_trait]
+impl Extension for TestProviderPlugin {
+    fn name(&self) -> &str {
+        "agent_runtime_test_provider"
+    }
+
+    fn checkpoint_participation(&self) -> CheckpointParticipation {
+        CheckpointParticipation::Stateless
+    }
+
+    async fn init(&self, scope: &Scope) -> CoreResult<()> {
+        let registry = scope.get_or_init_service::<ProviderRegistry, _>(|| {
+            Arc::new(ProviderRegistry::new(scope))
+        });
+        let pending = std::mem::take(&mut *self.pending.lock().unwrap());
+        let mut owners = self.owners.lock().unwrap();
+        for provider in pending {
+            let id = provider.id().to_string();
+            let owner = registry.declare_plugin(&id)?;
+            owner.enable(provider)?;
+            owners.insert(id, owner);
+        }
+        Ok(())
+    }
+}
+
+
 // --- Harness ---
 
 pub struct Harness {
+    _engine: Engine,
     pub root: Scope,
     pub extension: Arc<dyn Extension>,
     pub providers: Arc<ProviderRegistry>,
+    pub provider_plugin: Arc<TestProviderPlugin>,
     pub tools: Arc<ToolRegistry>,
     pub controller: Arc<dyn SessionController>,
     pub spawner: Arc<dyn SubagentSpawner>,
@@ -1270,24 +1470,34 @@ pub struct Harness {
 impl Harness {
     pub async fn start<F>(config: &AgentRuntimeConfig, setup: F) -> Self
     where
-        F: FnOnce(&Scope, &Arc<ProviderRegistry>, &Arc<ToolRegistry>),
+        F: FnOnce(&Scope, &Arc<TestProviderPlugin>, &Arc<ToolRegistry>),
     {
-        let root = Scope::new_root(config_document(config));
-        let providers = Arc::new(ProviderRegistry::new());
+        let extension = create_extension().expect("agent runtime factory");
+        let provider_plugin = Arc::new(TestProviderPlugin::default());
+        let provider_plugin_extension: Arc<dyn Extension> = provider_plugin.clone();
+        let engine = EngineBuilder::new()
+            .register_arc(provider_plugin_extension)
+            .expect("register test provider plugin")
+            .register_arc(Arc::clone(&extension))
+            .expect("register agent runtime")
+            .with_initial_config(config_document(config))
+            .with_root_checkpoint_participation(CheckpointParticipation::Stateless)
+            .build()
+            .expect("build test engine");
+        let root = engine.root_scope();
+        let checkpoint_backend: Arc<dyn CheckpointBackend> =
+            Arc::new(InMemoryCheckpointBackend::new());
+        root.register_service::<dyn CheckpointBackend>(checkpoint_backend)
+            .expect("checkpoint backend service");
         let tools = Arc::new(ToolRegistry::new());
-        root.register_service::<ProviderRegistry>(Arc::clone(&providers))
-            .expect("provider registry service");
         root.register_service::<ToolRegistry>(Arc::clone(&tools))
             .expect("tool registry service");
-        setup(&root, &providers, &tools);
+        setup(&root, &provider_plugin, &tools);
 
-        let extension = create_extension().expect("agent runtime factory");
-        extension.init(&root).await.expect("agent runtime init");
-        // Standalone `Scope::new_root` compositions are not driven by `Engine::init`, so the
-        // startup configuration must be frozen explicitly before any test may hot-reload.
-        root.config_store()
-            .freeze_startup()
-            .expect("freeze standalone startup configuration");
+        engine.init().await.expect("engine init");
+        let providers = root
+            .require_service::<ProviderRegistry>()
+            .expect("provider registry service");
         let controller = root
             .require_service::<dyn SessionController>()
             .expect("session controller service");
@@ -1300,9 +1510,11 @@ impl Harness {
         let run_task = tokio::spawn(async move { run_extension.run(run_scope).await });
 
         Self {
+            _engine: engine,
             root,
             extension,
             providers,
+            provider_plugin,
             tools,
             controller,
             spawner,
@@ -1321,11 +1533,13 @@ impl Harness {
             .expect("agent runtime shutdown");
     }
 
+
     pub async fn create_session(&self) -> SessionMeta {
         self.controller
-            .create_session(None, Vec::new(), BTreeMap::new())
+            .create_session(operation_context(), None, Vec::new(), BTreeMap::new())
             .await
             .expect("create session")
+            .outcome
     }
 
     /// Samples the extension's structural checkpoint participant (`AGT-API-08`).
@@ -1369,6 +1583,18 @@ impl Harness {
     }
 
     pub async fn submit(&self, session: &SessionId, turn: &str, input: &str) {
+        let operation_id = operation_id();
+        self.submit_with_operation_id(session, turn, input, Some(operation_id))
+            .await;
+    }
+
+    pub async fn submit_with_operation_id(
+        &self,
+        session: &SessionId,
+        turn: &str,
+        input: &str,
+        operation_id: Option<OperationId>,
+    ) {
         self.publish(
             &topics::SESSION_TURN_SUBMITTED,
             TurnSubmittedEvent {
@@ -1376,6 +1602,7 @@ impl Harness {
                 turn_id: TurnId::new(turn),
                 input: input.to_string(),
                 source_frontend: "test".to_string(),
+                operation_id,
             },
         )
         .await;

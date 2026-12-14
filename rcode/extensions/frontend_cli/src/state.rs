@@ -49,14 +49,6 @@ impl Default for CliState {
 }
 
 impl CliState {
-    /// Inserts or refreshes a session, auto-focusing the first known session.
-    ///
-    /// Returns `true` when the session was previously unknown so event handlers can avoid
-    /// duplicate notices for locally created sessions.
-    pub(crate) fn upsert_session(&mut self, meta: SessionMeta) -> bool {
-        self.upsert_session_with_focus(meta, true)
-    }
-
     /// Inserts or refreshes a session, optionally auto-focusing it when no session is focused.
     pub(crate) fn upsert_session_with_focus(
         &mut self,

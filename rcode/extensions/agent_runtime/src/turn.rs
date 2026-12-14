@@ -7,7 +7,7 @@
 //! Spec: AGT-API-04, AGT-ACC-01, AGT-ACC-02, AGT-DEC-01, CTR-DEC-07
 //! Session metadata selects main-agent models; candidates fall back only before streamed output.
 
-use crate::config::{read_config_snapshot, AgentRuntimeConfig};
+use crate::config::AgentRuntimeConfig;
 use crate::execution_metrics::ExecutionMetrics;
 use crate::lease::SESSION_LEASE;
 use crate::prompt_cache::PromptCacheExecution;
@@ -16,7 +16,7 @@ use crate::util::{lock_or_recover, now_ms};
 use crate::settlement::{
     install_root_state, ActiveToolBatchState, SettlementRegistry, ToolBatch,
 };
-use futures_util::StreamExt;
+use futures_util::{FutureExt, StreamExt};
 use rcode_protocol::prompt_cache::PromptCacheStreamCandidate;
 use rcode_core::{CoreError, CoreResult, HookOutcome, Scope};
 use rcode_protocol::hooks;
@@ -27,7 +27,7 @@ use rcode_protocol::{
     LlmProvider, LlmRequest, LlmRequestHookPayload, LlmRequestSentEvent, LlmResponse,
     LlmResponseChunkEvent, LlmResponseCompletedEvent, LlmResponseHookPayload, LlmStreamEvent,
     LlmThinkingChunkEvent, ModelSpec, NativeContinuationCapability, NativeContinuationDialect,
-    ProviderContinuation, ProviderRegistry, Role, SessionLease, SessionModelConfig,
+    OperationId, ProviderContinuation, ProviderRegistry, Role, SessionLease, SessionModelConfig,
     ThinkingDisplay, TurnDisplayAnchor, PromptCacheCandidate, PromptCacheContext,
     TokenUsage, ToolCallRequest, ToolCallResult, ToolDefinition, ToolExecutor, ToolRegistry,
     TurnCompleteHookPayload, TurnCompletionStatus, TurnId, TurnInputHookPayload, TurnMetricsView,
@@ -39,6 +39,7 @@ use std::collections::HashSet;
 use std::future::Future;
 use std::num::NonZeroU64;
 use std::sync::Arc;
+use std::panic::AssertUnwindSafe;
 use std::task::Poll;
 use std::time::Duration;
 
@@ -100,6 +101,8 @@ pub(crate) fn apply_settlement_failure(
 
 enum LlmFailure {
     Cancelled,
+    Unavailable(CoreError),
+    PreDispatch(CoreError),
     Error {
         error: CoreError,
         emitted_progress: bool,
@@ -115,6 +118,9 @@ enum ProviderCacheCandidate {
 /// One successful provider attempt plus whether that attempt already streamed thinking.
 struct LlmSuccess {
     response: LlmResponse,
+    request: LlmRequest,
+    provider: Arc<dyn LlmProvider>,
+    capability: Option<NativeContinuationCapability>,
     llm_call_id: u64,
     thinking_streamed: bool,
     request_output_duration_ns: Option<NonZeroU64>,
@@ -165,6 +171,9 @@ enum LeaseAcquisition {
     Cancelled,
     Failed(String),
 }
+/// Immutable, turn-local correlation inherited by nested subagent scopes.
+pub(crate) struct TurnOperationContext(pub(crate) Option<OperationId>);
+
 
 /// Clears the active-turn pointer before its completion event and on every early exit.
 struct ActiveTurnGuard<'a> {
@@ -582,8 +591,16 @@ impl RuntimeCore {
         &self,
         session: &Arc<SessionHandle>,
         job: &TurnSubmittedEvent,
-    ) {
+        operation_id: Option<&OperationId>,
+    ) -> rcode_protocol::TurnCompletedEvent {
         let turn_scope = session.agent_scope.fork_pinned();
+        if let Err(error) = turn_scope.register_service(Arc::new(TurnOperationContext(
+            operation_id.cloned(),
+        ))) {
+            return self
+                .fail_session_turn(session, job, operation_id, error.to_string())
+                .await;
+        }
         // Visible to `cancel_turn` before any await, including while the lease is pending.
         *lock_or_recover(&session.active_turn) = Some(ActiveTurn {
             turn_id: job.turn_id.clone(),
@@ -598,23 +615,30 @@ impl RuntimeCore {
             Ok(Some(agent)) => agent,
             Ok(None) => {
                 active_turn_guard.clear();
-                self.fail_session_turn(session, job, "agent context state is missing".to_string())
+                return self
+                    .fail_session_turn(
+                        session,
+                        job,
+                        operation_id,
+                        "agent context state is missing".to_string(),
+                    )
                     .await;
-                return;
             }
             Err(error) => {
                 active_turn_guard.clear();
-                self.fail_session_turn(session, job, error.to_string()).await;
-                return;
+                return self
+                    .fail_session_turn(session, job, operation_id, error.to_string())
+                    .await;
             }
         };
 
-        let config = match read_config_snapshot(&turn_scope.config()) {
+        let config = match self.read_config_snapshot(&turn_scope.config()) {
             Ok(config) => config,
             Err(error) => {
                 active_turn_guard.clear();
-                self.fail_session_turn(session, job, error.to_string()).await;
-                return;
+                return self
+                    .fail_session_turn(session, job, operation_id, error.to_string())
+                    .await;
             }
         };
 
@@ -631,6 +655,7 @@ impl RuntimeCore {
                 agent_id: agent.agent_id.clone(),
                 turn_id: job.turn_id.clone(),
                 config_version,
+                operation_id: operation_id.cloned(),
             },
         )
         .await;
@@ -640,6 +665,11 @@ impl RuntimeCore {
         let (outcome, lease, settlement, metrics_record) =
             match self.acquire_turn_lease(&turn_scope, session).await {
                 LeaseAcquisition::Acquired(lease) => {
+                    self.set_worker_turn_lease(
+                        session,
+                        &job.turn_id,
+                        Some(Arc::clone(&lease)),
+                    );
                     turn_scope.set_local(&SESSION_LEASE, Arc::clone(&lease));
                     let execution_metrics =
                         ExecutionMetrics::root(agent.agent_id.clone(), job.turn_id.clone());
@@ -650,18 +680,30 @@ impl RuntimeCore {
                     let mut prompt_cache = PromptCacheExecution::new(agent.agent_id.clone());
                     let (outcome, settlement) = match install_root_state(&turn_scope) {
                         Ok(settlement) => {
-                            let mut outcome = self
-                                .execute_session_turn(
-                                    &turn_scope,
-                                    session,
-                                    &agent,
-                                    &config,
-                                    job,
-                                    &lease,
-                                    &mut prompt_cache,
-                                    &execution_metrics,
-                                )
-                                .await;
+                            let execution = AssertUnwindSafe(self.execute_session_turn(
+                                &turn_scope,
+                                session,
+                                &agent,
+                                &config,
+                                job,
+                                &lease,
+                                &mut prompt_cache,
+                                &execution_metrics,
+                            ))
+                            .catch_unwind()
+                            .await;
+                            let mut outcome = match execution {
+                                Ok(outcome) => outcome,
+                                Err(_) => {
+                                    tracing::error!(
+                                        session = %session.session_id.0,
+                                        turn = %job.turn_id.0,
+                                        "session turn execution panicked"
+                                    );
+                                    self.mark_worker_failed(session);
+                                    TurnOutcome::failed("session worker panicked")
+                                }
+                            };
                             if let Err(error) = settlement.settle_all().await {
                                 apply_settlement_failure(
                                     &mut outcome.status,
@@ -703,6 +745,7 @@ impl RuntimeCore {
             error: outcome.error,
             total_usage: outcome.total_usage,
             turn_metrics: None,
+            operation_id: operation_id.cloned(),
         };
         let mut payload = TurnCompleteHookPayload { event };
         if let Err(error) = turn_scope
@@ -733,22 +776,34 @@ impl RuntimeCore {
                 );
             }
         }
+        payload.event.operation_id = operation_id.cloned();
         // Let the existing completion event refresh status after the active-turn pointer clears.
         active_turn_guard.clear();
+        let event = payload.event;
+        self.record_worker_terminal(session, &event);
         self.publish_logged(
             &turn_scope,
             &topics::SESSION_TURN_COMPLETED,
-            payload.event,
+            event.clone(),
         )
         .await;
 
-        // The turn owner releases exactly once on every exit path, after its last store access
-        // and hook (`AGT-API-07`). Nested work never releases this handle.
         if let Some(lease) = lease {
-            if let Err(error) = lease.release().await {
-                tracing::warn!(%error, "failed to release the turn session lease");
+            match AssertUnwindSafe(lease.release()).catch_unwind().await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    tracing::warn!(%error, "failed to release the turn session lease");
+                    self.mark_worker_failed(session);
+                }
+                Err(_) => {
+                    tracing::error!("turn session lease release panicked");
+                    self.mark_worker_failed(session);
+                    let _ = AssertUnwindSafe(lease.release()).catch_unwind().await;
+                }
             }
+            self.set_worker_turn_lease(session, &job.turn_id, None);
         }
+        event
     }
 
     /// Acquires the session's exclusive lease, dropping the waiter on turn cancellation without
@@ -773,8 +828,9 @@ impl RuntimeCore {
         &self,
         session: &SessionHandle,
         job: &TurnSubmittedEvent,
+        operation_id: Option<&OperationId>,
         error: String,
-    ) {
+    ) -> rcode_protocol::TurnCompletedEvent {
         let payload = rcode_protocol::TurnCompletedEvent {
             session_id: session.session_id.clone(),
             agent_id: session.agent_id.clone(),
@@ -784,13 +840,16 @@ impl RuntimeCore {
             error: Some(error),
             total_usage: TokenUsage::default(),
             turn_metrics: None,
+            operation_id: operation_id.cloned(),
         };
+        self.record_worker_terminal(session, &payload);
         self.publish_logged(
             &session.scope,
             &topics::SESSION_TURN_COMPLETED,
-            payload,
+            payload.clone(),
         )
         .await;
+        payload
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1135,7 +1194,7 @@ impl RuntimeCore {
                 // Hook-injected reserved keys are never authoritative native state.
                 mask_request_message_keys(&mut request);
 
-                let provider_impl = if let Some(pinned) = pinned_provider.as_ref() {
+                if let Some(pinned) = pinned_provider.as_ref() {
                     if request.provider != pinned.provider_id
                         || request.model != pinned.model
                         || pinned.provider.id() != pinned.provider_id
@@ -1156,85 +1215,6 @@ impl RuntimeCore {
                         }
                         continue;
                     }
-                    Arc::clone(&pinned.provider)
-                } else {
-                    match self.resolve_provider(turn_scope, &request.provider) {
-                        Ok(provider) => provider,
-                        Err(error) => {
-                            last_candidate_error = Some(error.to_string());
-                            last_candidate_provider = request.provider.clone();
-                            if candidate_index + 1 < candidates.len() {
-                                tracing::warn!(
-                                    provider = %request.provider,
-                                    model = %request.model,
-                                    %error,
-                                    "LLM provider resolution failed before streaming; trying the next candidate"
-                                );
-                            }
-                            continue;
-                        }
-                    }
-                };
-                let capability = if let Some(pinned) = pinned_provider.as_ref() {
-                    Some(pinned.capability.clone())
-                } else {
-                    provider_impl.native_continuation().cloned()
-                };
-
-                if provider_impl.id() != request.provider {
-                    let error = continuation_error(format!(
-                        "resolved provider source '{}' does not match final target '{}'",
-                        provider_impl.id(), request.provider
-                    ));
-                    last_candidate_error = Some(error.to_string());
-                    last_candidate_provider = request.provider.clone();
-                    if candidate_index + 1 < candidates.len() {
-                        tracing::warn!(
-                            provider = %request.provider,
-                            model = %request.model,
-                            %error,
-                            "resolved provider source does not match the final request target"
-                        );
-                    }
-                    continue;
-                }
-
-                let continuation_validation = validate_tool_history(&request.messages)
-                    .map_err(continuation_error)
-                    .and_then(|()| {
-                        attach_native_history(
-                            &mut request,
-                            &authoritative_messages,
-                            &native_history,
-                            provider_impl.as_ref(),
-                            capability.as_ref(),
-                        )
-                    })
-                    .and_then(|()| {
-                        if capability.as_ref().map_or(false, |capability| {
-                            capability.dialect == NativeContinuationDialect::AnthropicMessages
-                        }) {
-                            validate_anthropic_tool_history(
-                                &authoritative_messages,
-                                &request,
-                                &native_history,
-                            )
-                        } else {
-                            Ok(())
-                        }
-                    });
-                if let Err(error) = continuation_validation {
-                    last_candidate_error = Some(error.to_string());
-                    last_candidate_provider = request.provider.clone();
-                    if candidate_index + 1 < candidates.len() {
-                        tracing::warn!(
-                            provider = %request.provider,
-                            model = %request.model,
-                            %error,
-                            "candidate request failed pre-dispatch validation; trying the next candidate"
-                        );
-                    }
-                    continue;
                 }
 
                 if let Err(error) = turn_scope.update_local(&keys::TURN_STATE, |state| {
@@ -1244,20 +1224,6 @@ impl RuntimeCore {
                 }) {
                     return TurnOutcome::failed(error);
                 }
-                self.publish_logged(
-                    turn_scope,
-                    &topics::LLM_REQUEST_SENT,
-                    LlmRequestSentEvent {
-                        session_id: session.session_id.clone(),
-                        agent_id: agent.agent_id.clone(),
-                        turn_id: turn_id.clone(),
-                        provider: request.provider.clone(),
-                        model: request.model.clone(),
-                        message_count: request.messages.len(),
-                        tool_count: request.tools.len(),
-                    },
-                )
-                .await;
 
                 match self
                     .invoke_llm(
@@ -1265,8 +1231,10 @@ impl RuntimeCore {
                         session,
                         agent,
                         turn_id,
-                        &provider_impl,
+                        pinned_provider.as_ref(),
                         &request,
+                        &authoritative_messages,
+                        &native_history,
                         prompt_cache.context(),
                         config,
                         &mut next_llm_call_id,
@@ -1274,17 +1242,75 @@ impl RuntimeCore {
                     .await
                 {
                     Ok(success) => {
-                        response = Some(success.response);
-                        thinking_streamed = success.thinking_streamed;
+                        let LlmSuccess {
+                            response: success_response,
+                            request,
+                            provider,
+                            capability,
+                            llm_call_id,
+                            thinking_streamed: success_thinking_streamed,
+                            request_output_duration_ns,
+                            cache_candidate,
+                        } = success;
+                        response = Some(success_response);
+                        thinking_streamed = success_thinking_streamed;
                         attempt = Some(ProviderAttempt {
                             request,
-                            provider: provider_impl,
+                            provider,
                             capability,
-                            llm_call_id: success.llm_call_id,
-                            request_output_duration_ns: success.request_output_duration_ns,
-                            cache_candidate: success.cache_candidate,
+                            llm_call_id,
+                            request_output_duration_ns,
+                            cache_candidate,
                         });
                         break;
+                    }
+                    Err(LlmFailure::PreDispatch(error)) => {
+                        last_candidate_error = Some(error.to_string());
+                        last_candidate_provider = request.provider.clone();
+                        if candidate_index + 1 < candidates.len() {
+                            tracing::warn!(
+                                provider = %request.provider,
+                                model = %request.model,
+                                %error,
+                                "candidate request failed pre-dispatch validation; trying the next candidate"
+                            );
+                        }
+                        continue;
+                    }
+                    Err(LlmFailure::Unavailable(error)) => {
+                        if pinned_provider.is_some() {
+                            self.report_llm_error(
+                                turn_scope,
+                                session,
+                                agent,
+                                turn_id,
+                                &request.provider,
+                                error.to_string(),
+                                false,
+                            )
+                            .await;
+                            return TurnOutcome::failed(error);
+                        }
+                        if candidate_index + 1 < candidates.len() {
+                            tracing::warn!(
+                                provider = %request.provider,
+                                model = %request.model,
+                                %error,
+                                "LLM provider became unavailable before dispatch; trying the next candidate"
+                            );
+                            continue;
+                        }
+                        self.report_llm_error(
+                            turn_scope,
+                            session,
+                            agent,
+                            turn_id,
+                            &request.provider,
+                            error.to_string(),
+                            false,
+                        )
+                        .await;
+                        return TurnOutcome::failed(error);
                     }
                     Err(LlmFailure::Cancelled) => {
                         self.report_llm_error(
@@ -1611,6 +1637,57 @@ impl RuntimeCore {
         })
     }
 
+    fn ensure_provider_available(&self, turn_scope: &Scope, provider_id: &str) -> CoreResult<()> {
+        let registry = turn_scope
+            .service::<ProviderRegistry>()
+            .ok_or(CoreError::ServiceMissing("rcode_protocol::ProviderRegistry"))?;
+        if registry.get(provider_id).is_some() {
+            Ok(())
+        } else {
+            Err(CoreError::External {
+                extension: "rcode-agent-runtime".to_string(),
+                message: format!("LLM provider '{provider_id}' is not registered"),
+            })
+        }
+    }
+
+    fn allocate_llm_call_id(next_llm_call_id: &mut Option<u64>) -> CoreResult<u64> {
+        match *next_llm_call_id {
+            Some(id) => {
+                *next_llm_call_id = id.checked_add(1);
+                Ok(id)
+            }
+            None => Err(CoreError::LimitExceeded {
+                resource: "llm_call_id".to_string(),
+                limit: usize::MAX,
+            }),
+        }
+    }
+
+    async fn publish_llm_request_sent(
+        &self,
+        turn_scope: &Scope,
+        session: &Arc<SessionHandle>,
+        agent: &AgentContextState,
+        turn_id: &TurnId,
+        request: &LlmRequest,
+    ) {
+        self.publish_logged(
+            turn_scope,
+            &topics::LLM_REQUEST_SENT,
+            LlmRequestSentEvent {
+                session_id: session.session_id.clone(),
+                agent_id: agent.agent_id.clone(),
+                turn_id: turn_id.clone(),
+                provider: request.provider.clone(),
+                model: request.model.clone(),
+                message_count: request.messages.len(),
+                tool_count: request.tools.len(),
+            },
+        )
+        .await;
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn invoke_llm(
         &self,
@@ -1618,8 +1695,10 @@ impl RuntimeCore {
         session: &Arc<SessionHandle>,
         agent: &AgentContextState,
         turn_id: &TurnId,
-        provider: &Arc<dyn LlmProvider>,
+        pinned_provider: Option<&PinnedNativeProvider>,
         request: &LlmRequest,
+        authoritative_messages: &[DialogMessage],
+        native_history: &[NativeHistoryEntry],
         cache_context: &PromptCacheContext,
         config: &AgentRuntimeConfig,
         next_llm_call_id: &mut Option<u64>,
@@ -1631,21 +1710,57 @@ impl RuntimeCore {
             if turn_scope.cancellation().is_cancelled() {
                 return Err(LlmFailure::Cancelled);
             }
-            let llm_call_id = match *next_llm_call_id {
-                Some(id) => {
-                    *next_llm_call_id = id.checked_add(1);
-                    id
-                }
+
+            let (provider, capability) = match pinned_provider {
+                Some(pinned) => (
+                    Arc::clone(&pinned.provider),
+                    Some(pinned.capability.clone()),
+                ),
                 None => {
-                    return Err(LlmFailure::Error {
-                        error: CoreError::LimitExceeded {
-                            resource: "llm_call_id".to_string(),
-                            limit: usize::MAX,
-                        },
-                        emitted_progress,
-                    });
+                    let provider = self
+                        .resolve_provider(turn_scope, &request.provider)
+                        .map_err(LlmFailure::Unavailable)?;
+                    let capability = provider.native_continuation().cloned();
+                    (provider, capability)
                 }
             };
+            if provider.id() != request.provider {
+                return Err(LlmFailure::PreDispatch(continuation_error(format!(
+                    "resolved provider source '{}' does not match final target '{}'",
+                    provider.id(),
+                    request.provider
+                ))));
+            }
+
+            let mut attempt_request = request.clone();
+            let continuation_validation = validate_tool_history(&attempt_request.messages)
+                .map_err(continuation_error)
+                .and_then(|()| {
+                    attach_native_history(
+                        &mut attempt_request,
+                        authoritative_messages,
+                        native_history,
+                        provider.as_ref(),
+                        capability.as_ref(),
+                    )
+                })
+                .and_then(|()| {
+                    if capability.as_ref().map_or(false, |capability| {
+                        capability.dialect == NativeContinuationDialect::AnthropicMessages
+                    }) {
+                        validate_anthropic_tool_history(
+                            authoritative_messages,
+                            &attempt_request,
+                            native_history,
+                        )
+                    } else {
+                        Ok(())
+                    }
+                });
+            if let Err(error) = continuation_validation {
+                return Err(LlmFailure::PreDispatch(error));
+            }
+
             let result = if config.stream_responses {
                 self.stream_llm(
                     turn_scope,
@@ -1653,36 +1768,49 @@ impl RuntimeCore {
                     agent,
                     turn_id,
                     provider,
-                    request,
+                    attempt_request,
+                    capability,
                     cache_context,
                     timeout_ms,
-                    llm_call_id,
+                    next_llm_call_id,
                 )
                 .await
             } else {
-                tokio::select! {
+                self.ensure_provider_available(turn_scope, &request.provider)
+                    .map_err(LlmFailure::Unavailable)?;
+                let llm_call_id = match Self::allocate_llm_call_id(next_llm_call_id) {
+                    Ok(id) => id,
+                    Err(error) => {
+                        return Err(LlmFailure::Error {
+                            error,
+                            emitted_progress,
+                        });
+                    }
+                };
+                let provider_call =
+                    provider.complete_with_cache(turn_scope, &attempt_request, cache_context);
+                self.publish_llm_request_sent(
+                    turn_scope,
+                    session,
+                    agent,
+                    turn_id,
+                    &attempt_request,
+                )
+                .await;
+                let result = tokio::select! {
                     biased;
                     _ = turn_scope.cancellation().cancelled() => {
                         return Err(LlmFailure::Cancelled);
                     }
                     result = tokio::time::timeout(
                         Duration::from_millis(timeout_ms),
-                        provider.complete_with_cache(turn_scope, request, cache_context),
+                        provider_call,
                     ) => match result {
-                        Ok(response) => response
-                            .map(|cached| LlmSuccess {
-                                response: cached.response,
-                                llm_call_id,
-                                thinking_streamed: false,
-                                request_output_duration_ns: None,
-                                cache_candidate: cached
-                                    .candidate
-                                    .map(ProviderCacheCandidate::Immediate),
-                            })
-                            .map_err(|error| LlmFailure::Error {
-                                error,
-                                emitted_progress: false,
-                            }),
+                        Ok(Ok(cached)) => Ok(cached),
+                        Ok(Err(error)) => Err(LlmFailure::Error {
+                            error,
+                            emitted_progress: false,
+                        }),
                         Err(_) => Err(LlmFailure::Error {
                             error: CoreError::Timeout {
                                 operation: "llm.complete".to_string(),
@@ -1691,11 +1819,33 @@ impl RuntimeCore {
                             emitted_progress: false,
                         }),
                     },
+                };
+                match result {
+                    Ok(cached) => Ok(LlmSuccess {
+                        response: cached.response,
+                        request: attempt_request,
+                        provider,
+                        capability,
+                        llm_call_id,
+                        thinking_streamed: false,
+                        request_output_duration_ns: None,
+                        cache_candidate: cached
+                            .candidate
+                            .map(ProviderCacheCandidate::Immediate),
+                    }),
+                    Err(failure) => Err(failure),
                 }
             };
+
             match result {
                 Ok(success) => return Ok(success),
                 Err(LlmFailure::Cancelled) => return Err(LlmFailure::Cancelled),
+                Err(LlmFailure::Unavailable(error)) => {
+                    return Err(LlmFailure::Unavailable(error));
+                }
+                Err(LlmFailure::PreDispatch(error)) => {
+                    return Err(LlmFailure::PreDispatch(error));
+                }
                 Err(LlmFailure::Error {
                     error,
                     emitted_progress: attempt_emitted_progress,
@@ -1721,12 +1871,27 @@ impl RuntimeCore {
         session: &Arc<SessionHandle>,
         agent: &AgentContextState,
         turn_id: &TurnId,
-        provider: &Arc<dyn LlmProvider>,
-        request: &LlmRequest,
+        provider: Arc<dyn LlmProvider>,
+        request: LlmRequest,
+        capability: Option<NativeContinuationCapability>,
         cache_context: &PromptCacheContext,
         timeout_ms: u64,
-        llm_call_id: u64,
+        next_llm_call_id: &mut Option<u64>,
     ) -> Result<LlmSuccess, LlmFailure> {
+        self.ensure_provider_available(turn_scope, &request.provider)
+            .map_err(LlmFailure::Unavailable)?;
+        let llm_call_id = match Self::allocate_llm_call_id(next_llm_call_id) {
+            Ok(id) => id,
+            Err(error) => {
+                return Err(LlmFailure::Error {
+                    error,
+                    emitted_progress: false,
+                });
+            }
+        };
+        let provider_call = provider.stream_with_cache(turn_scope, &request, cache_context);
+        self.publish_llm_request_sent(turn_scope, session, agent, turn_id, &request)
+            .await;
         let stream = tokio::select! {
             biased;
             _ = turn_scope.cancellation().cancelled() => {
@@ -1734,7 +1899,7 @@ impl RuntimeCore {
             }
             result = tokio::time::timeout(
                 Duration::from_millis(timeout_ms),
-                provider.stream_with_cache(turn_scope, request, cache_context),
+                provider_call,
             ) => match result {
                 Ok(Ok(stream)) => stream,
                 Ok(Err(error)) => return Err(LlmFailure::Error {
@@ -1837,6 +2002,9 @@ impl RuntimeCore {
                 let request_output_duration_ns = response.request_output_duration_ns;
                 Ok(LlmSuccess {
                     response,
+                    request,
+                    provider,
+                    capability,
                     llm_call_id,
                     thinking_streamed,
                     request_output_duration_ns,

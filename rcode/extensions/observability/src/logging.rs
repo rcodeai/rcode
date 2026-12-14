@@ -194,14 +194,14 @@ impl LiveConfig {
             Ok(filter) => {
                 let handle = lock(&self.handle);
                 if let Some(handle) = handle.as_ref() {
-                    if let Err(error) = handle.reload(filter) {
-                        tracing::warn!(%error, "failed to apply the observability log filter");
+                    if handle.reload(filter).is_err() {
+                        tracing::warn!("failed to apply the observability log filter");
                     }
                 }
             }
-            Err(error) => {
+            Err(_) => {
                 // Validation normally rejects this before commit; never drop the active filter.
-                tracing::warn!(%error, "invalid observability log filter; keeping the active filter");
+                tracing::warn!("invalid observability log filter; keeping the active filter");
             }
         }
     }

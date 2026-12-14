@@ -22,6 +22,7 @@
 #![forbid(unsafe_code)]
 
 mod checkpoint;
+mod config_bindings;
 mod common;
 mod home;
 mod id;
@@ -32,24 +33,30 @@ mod runtime;
 #[cfg(test)]
 mod tests;
 
+use crate::config_bindings::OwnerBindings;
 use crate::home::HomeReader;
 use crate::jsonl::JsonlSessionStore;
 use crate::locks::lock_or_recover;
 use crate::memory::MemorySessionStore;
 use crate::runtime::{validate_config, StoreRuntime};
 use async_trait::async_trait;
+use rcode_config_contract::CONFIG_CONTRACT_PRESENTATION;
 use rcode_core::{
     CheckpointParticipation, ConfigDocument, ConfigPath, ConfigReloadedEvent,
     ConfigResolutionContext, ConfigValidationPayload, CoreError, CoreResult, EventEnvelope,
-    Extension, HookOutcome, QuiescePhase, Scope, ScopeFilter, HOOK_CONFIG_VALIDATE,
-    TOPIC_CONFIG_RELOADED,
+    EventReceiver, Extension, HookOutcome, QuiescePhase, Scope, ScopeFilter,
+    HOOK_CONFIG_VALIDATE, TOPIC_CONFIG_RELOADED,
 };
-use rcode_protocol::{SessionId, SessionLease, SessionMeta, SessionStore};
+use rcode_protocol::{
+    SessionId, SessionLease, SessionMeta, SessionModelPatch, SessionStore, StoreDeleteOutcome,
+    StoreModelPatchOutcome,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::Poll;
 
 /// Configuration namespace owned by this extension (`STR-API-02`).
@@ -78,9 +85,8 @@ pub enum StoreBackend {
 
 /// `"session_store"` configuration (`STR-API-02`).
 ///
-/// The section itself is required (`STR-API-01`, `CFG-API-02`): a missing section fails with
-/// `CoreError::Config` in `init` and is rejected by `config.validate`. `backend` and
-/// `fsync_on_append` are required fields; the remaining options may be omitted.
+/// The required section is rejected by startup validation before backend activation. `backend`
+/// and `fsync_on_append` are required fields; the remaining options may be omitted.
 ///
 /// `backend` and `data_dir` are declared restart-required during `init`: a valid changed
 /// value is validated and reported as pending, never rejected. Only
@@ -109,8 +115,17 @@ pub struct SessionStoreExtension {
 
 struct ExtensionInner {
     home: HomeReader,
-    runtime: Mutex<Option<Arc<StoreRuntime>>>,
-    backend: Mutex<Option<Arc<BackendStore>>>,
+    resolution_context: Mutex<Option<Arc<ConfigResolutionContext>>>,
+    owner_bindings: Mutex<Option<OwnerBindings>>,
+    config_reloaded_events: Mutex<Option<EventReceiver<ConfigReloadedEvent>>>,
+    sealed: AtomicBool,
+    active: Mutex<Option<ActiveStore>>,
+}
+
+#[derive(Clone)]
+struct ActiveStore {
+    runtime: Arc<StoreRuntime>,
+    backend: Arc<BackendStore>,
 }
 
 impl SessionStoreExtension {
@@ -123,8 +138,11 @@ impl SessionStoreExtension {
         Self {
             inner: Arc::new(ExtensionInner {
                 home,
-                runtime: Mutex::new(None),
-                backend: Mutex::new(None),
+                resolution_context: Mutex::new(None),
+                owner_bindings: Mutex::new(None),
+                config_reloaded_events: Mutex::new(None),
+                sealed: AtomicBool::new(false),
+                active: Mutex::new(None),
             }),
         }
     }
@@ -138,9 +156,12 @@ impl SessionStoreExtension {
 
     #[cfg(test)]
     pub(crate) fn runtime_handle(&self) -> Option<Arc<StoreRuntime>> {
-        lock_or_recover(&self.inner.runtime).clone()
+        lock_or_recover(&self.inner.active)
+            .as_ref()
+            .map(|active| Arc::clone(&active.runtime))
     }
 }
+
 
 impl Default for SessionStoreExtension {
     fn default() -> Self {
@@ -176,27 +197,33 @@ impl Extension for SessionStoreExtension {
         ))
     }
 
-    /// Loads the required `"session_store"` section, registers the `config.validate` hook,
-    /// declares `backend`/`data_dir` restart-required while startup is open, initializes the
-    /// backend, and registers `Arc<dyn SessionStore>` in root `Services` (`STR-API-01`,
-    /// `STR-API-04`, `CFG-API-02`, `CTR-API-02`).
+    /// Registers validation/restart declarations, the reload receiver, and a stable service
+    /// facade before startup validation. Backend activation is deferred to `post_init`
+    /// (`STR-API-01`, `STR-API-04`).
     async fn init(&self, scope: &Scope) -> CoreResult<()> {
-        let config = scope
-            .config()
-            .section::<SessionStoreConfig>(CONFIG_NAMESPACE)?
-            .ok_or_else(missing_section_error)?;
         let context = Arc::new(ConfigResolutionContext::new((self.inner.home)()));
-        validate_config(&config, &context)?;
 
+        let bindings = OwnerBindings::register(scope, &context)?;
+        let validation_bindings = bindings.clone();
         let hook_context = Arc::clone(&context);
         scope.hooks().register(&HOOK_CONFIG_VALIDATE, 0, move |_scope, payload| {
+            let bindings = validation_bindings.clone();
             let context = Arc::clone(&hook_context);
             Box::pin(async move {
-                Ok::<HookOutcome, CoreError>(validate_candidate(payload, &context))
+                Ok::<HookOutcome, CoreError>(validate_candidate(payload, &bindings, &context))
             })
         })?;
-        // Declared while startup is still open, before the Engine freezes the registry
-        // (`STR-API-04`, CORE-API-07). The active backend/layout are frozen below.
+        let presentation_bindings = bindings.clone();
+        scope.hooks().register(
+            &CONFIG_CONTRACT_PRESENTATION,
+            0,
+            move |_scope, payload| {
+                let bindings = presentation_bindings.clone();
+                Box::pin(async move { bindings.project(payload) })
+            },
+        )?;
+        // These paths must be declared before the Engine freezes restart metadata
+        // (`STR-API-04`, CORE-API-07).
         let backend_path = ConfigPath::new([CONFIG_NAMESPACE, "backend"])?;
         let data_dir_path = ConfigPath::new([CONFIG_NAMESPACE, "data_dir"])?;
         scope.config_store().declare_restart_required_with_comparator(
@@ -210,41 +237,101 @@ impl Extension for SessionStoreExtension {
             data_dir_comparator,
         )?;
 
-        let runtime = Arc::new(StoreRuntime::new(
-            &config,
-            &self.inner.home,
-            context,
-        )?);
-        let backend = Arc::new(BackendStore::open(Arc::clone(&runtime)).await?);
-
-        let service: Arc<BackendStore> = Arc::clone(&backend);
-        let service: Arc<dyn SessionStore> = service;
+        // Subscribe during init so committed hot reloads between startup freeze and `run`
+        // remain observable (`STR-API-01`).
+        let events = scope
+            .event_bus()
+            .subscribe_observer(&TOPIC_CONFIG_RELOADED, ScopeFilter::All)?;
+        let service: Arc<dyn SessionStore> =
+            Arc::new(SessionStoreFacade { inner: Arc::clone(&self.inner) });
         scope.register_service::<dyn SessionStore>(service)?;
-        *lock_or_recover(&self.inner.runtime) = Some(runtime);
-        *lock_or_recover(&self.inner.backend) = Some(backend);
+        *lock_or_recover(&self.inner.resolution_context) = Some(context);
+        *lock_or_recover(&self.inner.owner_bindings) = Some(bindings);
+        *lock_or_recover(&self.inner.config_reloaded_events) = Some(events);
         Ok(())
     }
 
-    /// Subscribes to `config.reloaded` to apply hot-reloadable retention/fsync settings while
-    /// preserving the active backend and layout, and returns cleanly on root cancellation
-    /// (`STR-API-01`, `STR-API-04`).
-    async fn run(&self, scope: Scope) -> CoreResult<()> {
-        let runtime = match lock_or_recover(&self.inner.runtime).clone() {
-            Some(runtime) => runtime,
-            None => {
-                return Err(CoreError::InvalidLifecycleState {
-                    expected: "initialized session_store runtime",
-                    actual: "uninitialized session_store runtime",
-                })
+    /// Opens the validated effective backend after startup validation and restart freeze,
+    /// before checkpoint restore (`STR-API-01`, `STR-API-06`).
+    async fn post_init(&self, scope: &Scope) -> CoreResult<()> {
+        if self.inner.sealed.load(Ordering::Acquire) {
+            return Err(sealed_service_error());
+        }
+        if lock_or_recover(&self.inner.active).is_some() {
+            return Err(CoreError::InvalidLifecycleState {
+                expected: "unactivated session_store backend",
+                actual: "activated session_store backend",
+            });
+        }
+        let context = lock_or_recover(&self.inner.resolution_context).clone().ok_or_else(|| {
+            CoreError::InvalidLifecycleState {
+                expected: "initialized session_store extension",
+                actual: "uninitialized session_store extension",
+            }
+        })?;
+        let bindings = lock_or_recover(&self.inner.owner_bindings).clone().ok_or_else(|| {
+            CoreError::InvalidLifecycleState {
+                expected: "initialized session_store extension",
+                actual: "uninitialized session_store extension",
+            }
+        })?;
+        let config = bindings
+            .config_for_snapshot(scope.config())?
+            .ok_or_else(missing_section_error)?;
+        let runtime = Arc::new(StoreRuntime::new(&config, context)?);
+        let backend = Arc::new(BackendStore::open(Arc::clone(&runtime)).await?);
+        let activation = {
+            let mut active = lock_or_recover(&self.inner.active);
+            if self.inner.sealed.load(Ordering::Acquire) {
+                Err((sealed_service_error(), backend))
+            } else if active.is_some() {
+                Err((
+                    CoreError::InvalidLifecycleState {
+                        expected: "unactivated session_store backend",
+                        actual: "activated session_store backend",
+                    },
+                    backend,
+                ))
+            } else {
+                *active = Some(ActiveStore { runtime, backend });
+                Ok(())
             }
         };
-        // Subscribe before reading the active snapshot: a reload committed before `run` started
-        // is picked up by the refresh, and one committed afterwards is delivered to this
-        // receiver, so no committed change can fall between the two (`STR-API-01`).
-        let mut events = scope
-            .event_bus()
-            .subscribe_observer(&TOPIC_CONFIG_RELOADED, ScopeFilter::All)?;
-        refresh_hot_settings(&runtime, &scope, runtime.context());
+        match activation {
+            Ok(()) => Ok(()),
+            Err((error, backend)) => {
+                backend.flush().await?;
+                Err(error)
+            }
+        }
+    }
+
+    /// Consumes the reload receiver established during `init`, applies hot settings without
+    /// replacing the active backend/layout, and exits cleanly on root cancellation
+    /// (`STR-API-01`, `STR-API-04`).
+    async fn run(&self, scope: Scope) -> CoreResult<()> {
+        let active = lock_or_recover(&self.inner.active).clone().ok_or_else(|| {
+            CoreError::InvalidLifecycleState {
+                expected: "initialized session_store runtime",
+                actual: "uninitialized session_store runtime",
+            }
+        })?;
+        let runtime = active.runtime;
+        let bindings = lock_or_recover(&self.inner.owner_bindings).clone().ok_or_else(|| {
+            CoreError::InvalidLifecycleState {
+                expected: "initialized session_store extension",
+                actual: "uninitialized session_store extension",
+            }
+        })?;
+        let mut events = lock_or_recover(&self.inner.config_reloaded_events)
+            .take()
+            .ok_or_else(|| CoreError::InvalidLifecycleState {
+                expected: "session_store reload receiver",
+                actual: "missing session_store reload receiver",
+            })?;
+        // The init-time subscription closes the freeze-to-run gap. Refresh the latest effective
+        // snapshot as well, so a reload committed before this task starts is applied immediately.
+        refresh_hot_settings(&runtime, &scope, runtime.context(), &bindings);
 
         let cancellation = scope.cancellation().cancelled();
         let mut cancellation = Box::pin(cancellation);
@@ -267,18 +354,23 @@ impl Extension for SessionStoreExtension {
             };
             match wake {
                 Wake::Cancelled => break,
-                Wake::Event(Some(_)) => refresh_hot_settings(&runtime, &scope, runtime.context()),
+                Wake::Event(Some(_)) => refresh_hot_settings(&runtime, &scope, runtime.context(), &bindings),
                 Wake::Event(None) => break,
             }
         }
         Ok(())
     }
 
-    /// Flushes any buffered JSONL writer handles (`STR-API-01`).
+    /// Seals the stable service facade before flushing and dropping the active backend.
     async fn shutdown(&self, _scope: &Scope) -> CoreResult<()> {
-        let backend = lock_or_recover(&self.inner.backend).clone();
-        match backend {
-            Some(backend) => backend.flush().await,
+        let active = {
+            let mut active = lock_or_recover(&self.inner.active);
+            self.inner.sealed.store(true, Ordering::Release);
+            active.take()
+        };
+        lock_or_recover(&self.inner.config_reloaded_events).take();
+        match active {
+            Some(active) => active.backend.flush().await,
             None => Ok(()),
         }
     }
@@ -291,7 +383,9 @@ impl Extension for SessionStoreExtension {
         match phase {
             QuiescePhase::StopIngress | QuiescePhase::DrainObservers => Ok(()),
             QuiescePhase::DrainProducers => {
-                let backend = lock_or_recover(&self.inner.backend).clone();
+                let backend = lock_or_recover(&self.inner.active)
+                    .as_ref()
+                    .map(|active| Arc::clone(&active.backend));
                 match backend {
                     Some(backend) => backend.flush().await,
                     None => Ok(()),
@@ -310,8 +404,9 @@ fn refresh_hot_settings(
     runtime: &StoreRuntime,
     scope: &Scope,
     context: &ConfigResolutionContext,
+    bindings: &OwnerBindings,
 ) {
-    let config = match scope.config().section::<SessionStoreConfig>(CONFIG_NAMESPACE) {
+    let config = match bindings.config_for_snapshot(scope.config()) {
         Ok(Some(config)) => config,
         Ok(None) => {
             tracing::warn!(
@@ -338,14 +433,29 @@ fn refresh_hot_settings(
 /// `STR-ACC-05`, `STR-ACC-06`). It performs no filesystem or backend side effects.
 fn validate_candidate(
     payload: &mut ConfigValidationPayload,
+    bindings: &OwnerBindings,
     context: &ConfigResolutionContext,
 ) -> HookOutcome {
-    let candidate = match payload.candidate.section::<SessionStoreConfig>(CONFIG_NAMESPACE) {
-        Ok(Some(config)) => config,
+    let graph = match bindings.verify() {
+        Ok(graph) => graph,
+        Err(error) => {
+            payload.rejection_reason = Some(error.to_string());
+            return HookOutcome::ShortCircuit;
+        }
+    };
+    match payload.candidate.section::<SessionStoreConfig>(CONFIG_NAMESPACE) {
+        Ok(Some(_)) => {}
         Ok(None) => {
             payload.rejection_reason = Some(missing_section_message());
             return HookOutcome::ShortCircuit;
         }
+        Err(_) => {
+            payload.rejection_reason = Some(invalid_section_message());
+            return HookOutcome::ShortCircuit;
+        }
+    }
+    let candidate = match bindings.evaluate(&graph, Arc::clone(&payload.candidate)) {
+        Ok(candidate) => candidate,
         Err(error) => {
             payload.rejection_reason = Some(error.to_string());
             return HookOutcome::ShortCircuit;
@@ -360,6 +470,9 @@ fn validate_candidate(
 
 fn missing_section_message() -> String {
     format!("required configuration section '{CONFIG_NAMESPACE}' is missing")
+}
+fn invalid_section_message() -> String {
+    format!("invalid configuration section '{CONFIG_NAMESPACE}'")
 }
 
 fn missing_section_error() -> CoreError {
@@ -430,6 +543,79 @@ fn data_dir_comparator(
     Ok(normalized_data_dir(active, path)? == normalized_data_dir(desired, path)?)
 }
 
+/// Stable service identity with no backend access before `post_init` (`STR-API-01`).
+struct SessionStoreFacade {
+    inner: Arc<ExtensionInner>,
+}
+
+impl SessionStoreFacade {
+    fn backend(&self) -> CoreResult<Arc<BackendStore>> {
+        if self.inner.sealed.load(Ordering::Acquire) {
+            return Err(inactive_store_error());
+        }
+        let active = lock_or_recover(&self.inner.active);
+        if self.inner.sealed.load(Ordering::Acquire) {
+            return Err(inactive_store_error());
+        }
+        active
+            .as_ref()
+            .map(|active| Arc::clone(&active.backend))
+            .ok_or_else(inactive_store_error)
+    }
+}
+
+fn inactive_store_error() -> CoreError {
+    CoreError::InvalidLifecycleState {
+        expected: "activated session_store backend",
+        actual: "unactivated session_store backend",
+    }
+}
+fn sealed_service_error() -> CoreError {
+    CoreError::InvalidLifecycleState {
+        expected: "unsealed session_store service",
+        actual: "sealed session_store service",
+    }
+}
+
+// Spec: STR-API-01
+#[async_trait]
+impl SessionStore for SessionStoreFacade {
+    async fn create_session(&self, meta: SessionMeta) -> CoreResult<()> {
+        self.backend()?.create_session(meta).await
+    }
+
+    async fn list_sessions(&self) -> CoreResult<Vec<SessionMeta>> {
+        self.backend()?.list_sessions().await
+    }
+
+    async fn load_session(&self, session_id: &SessionId) -> CoreResult<SessionMeta> {
+        self.backend()?.load_session(session_id).await
+    }
+
+    async fn update_session_metadata(
+        &self,
+        session_id: &SessionId,
+        metadata: BTreeMap<String, String>,
+    ) -> CoreResult<SessionMeta> {
+        self.backend()?.update_session_metadata(session_id, metadata).await
+    }
+
+    async fn patch_session_model(
+        &self,
+        session_id: &SessionId,
+        patch: SessionModelPatch,
+    ) -> CoreResult<StoreModelPatchOutcome> {
+        self.backend()?.patch_session_model(session_id, patch).await
+    }
+
+    async fn delete_session(&self, session_id: &SessionId) -> CoreResult<StoreDeleteOutcome> {
+        self.backend()?.delete_session(session_id).await
+    }
+
+    async fn lease_session(&self, session_id: &SessionId) -> CoreResult<Arc<dyn SessionLease>> {
+        self.backend()?.lease_session(session_id).await
+    }
+}
 /// Backend dispatch that validates identifiers once so both backends expose identical
 /// contract behavior (`STR-API-03`, `STR-ACC-04`).
 enum BackendStore {
@@ -495,7 +681,21 @@ impl SessionStore for BackendStore {
         }
     }
 
-    async fn delete_session(&self, session_id: &SessionId) -> CoreResult<()> {
+    // Spec: PROTO-API-06, STR-API-05
+    async fn patch_session_model(
+        &self,
+        session_id: &SessionId,
+        patch: SessionModelPatch,
+    ) -> CoreResult<StoreModelPatchOutcome> {
+        id::validate_session_id(session_id)?;
+        match self {
+            Self::Memory(store) => store.patch_session_model(session_id, patch).await,
+            Self::Jsonl(store) => store.patch_session_model(session_id, patch).await,
+        }
+    }
+
+    // Spec: PROTO-API-06, STR-API-05
+    async fn delete_session(&self, session_id: &SessionId) -> CoreResult<StoreDeleteOutcome> {
         id::validate_session_id(session_id)?;
         match self {
             Self::Memory(store) => store.delete_session(session_id).await,

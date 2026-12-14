@@ -211,9 +211,7 @@ async fn in_flight_tree_keeps_creation_capacity_and_later_turns_use_the_reload()
 
         let provider = FakeProvider::new("fake", responder);
         let harness = Harness::start(&config, |root, providers, _tools| {
-            providers
-                .register(as_provider(Arc::clone(&provider)))
-                .unwrap();
+            providers.declare_provider(as_provider(Arc::clone(&provider)));
             root.register_service::<dyn ToolExecutor>(as_executor(Arc::clone(&executor)))
                 .unwrap();
         })
@@ -387,9 +385,7 @@ async fn session_created_after_reload_uses_new_mailbox_capacity() {
         });
         let provider = FakeProvider::new("fake", responder);
         let harness = Harness::start(&config, |_root, providers, _tools| {
-            providers
-                .register(as_provider(Arc::clone(&provider)))
-                .unwrap();
+            providers.declare_provider(as_provider(Arc::clone(&provider)));
         })
         .await;
 

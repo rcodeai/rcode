@@ -7,9 +7,11 @@
 //! mutating live state or acquiring leases, and `apply_restore` installs the prepared state
 //! directly without store I/O, leases, or events.
 
-use crate::config::read_config;
 use crate::memory::FallbackSessionSnapshot;
-use crate::runtime::{root_agent_id, CapturedMailbox, RuntimeCore, SessionHandle, SessionQuota};
+use crate::runtime::{
+    root_agent_id, CapturedMailbox, RuntimeCore, SessionHandle, SessionQuota, TurnJob,
+    WorkerActivity,
+};
 use crate::util::lock_or_recover;
 use async_trait::async_trait;
 use rcode_core::{
@@ -656,7 +658,7 @@ impl RuntimeCore {
                 "agent_runtime checkpoint store mode no longer matches the live runtime",
             ));
         }
-        let config = read_config(&self.root)?;
+        let config = self.read_config_snapshot(&self.root.config())?;
 
         // Resolve every stored metadata copy before any mutation so a failure leaves state intact.
         let fallback_metas: HashMap<String, SessionMeta> = fallback_sessions
@@ -733,7 +735,7 @@ impl RuntimeCore {
         restored: &LiveSessionV1,
         store: Arc<dyn SessionStore>,
         config: &crate::AgentRuntimeConfig,
-    ) -> (Arc<SessionHandle>, mpsc::UnboundedReceiver<Arc<rcode_protocol::TurnSubmittedEvent>>) {
+    ) -> (Arc<SessionHandle>, mpsc::UnboundedReceiver<TurnJob>) {
         let session_id = meta.session_id.clone();
         let scope = self.root.fork();
         scope.set_local(&keys::SESSION_META, meta.clone());
@@ -776,7 +778,7 @@ impl RuntimeCore {
             quota: SessionQuota::new(config.max_concurrent_subagents),
             queue,
             worker: Mutex::new(None),
-            activity: Mutex::new(Default::default()),
+            activity: Mutex::new(WorkerActivity::new_accepting()),
             active_children: Mutex::new(HashSet::new()),
             active_turn: Mutex::new(None),
         });
@@ -904,20 +906,32 @@ fn validate_snapshot(
 mod tests {
     use super::*;
     use rcode_core::ConfigDocument;
-    use rcode_protocol::SessionController;
+    use rcode_protocol::{OperationContext, OperationIdIssuer, SessionController};
     use std::collections::BTreeMap;
+
+    fn test_operation(root: &Scope) -> OperationContext {
+        let issuer = root.get_or_init_service(|| Arc::new(OperationIdIssuer::new()));
+        OperationContext::new(issuer.issue().expect("issue test operation ID"))
+    }
 
     async fn runtime_with_session() -> (Arc<RuntimeCore>, SessionMeta) {
         let root = Scope::new_root(ConfigDocument::new());
-        let runtime = RuntimeCore::new(root);
+        let bindings =
+            crate::config_bindings::register(&root).expect("register checkpoint test bindings");
+        let runtime = RuntimeCore::new_with_bindings(root.clone(), bindings);
+        runtime
+            .activate_config(&root.config())
+            .expect("activate checkpoint test runtime");
         let meta = runtime
             .create_session(
+                test_operation(&root),
                 Some("original".to_string()),
                 Vec::new(),
                 BTreeMap::new(),
             )
             .await
-            .expect("create fallback session");
+            .expect("create fallback session")
+            .outcome;
         (runtime, meta)
     }
 
@@ -968,7 +982,13 @@ mod tests {
             .await
             .expect("capture child registry");
 
-        let restored = RuntimeCore::new(Scope::new_root(ConfigDocument::new()));
+        let restore_root = Scope::new_root(ConfigDocument::new());
+        let restore_bindings = crate::config_bindings::register(&restore_root)
+            .expect("register checkpoint restore bindings");
+        let restored = RuntimeCore::new_with_bindings(restore_root.clone(), restore_bindings);
+        restored
+            .activate_config(&restore_root.config())
+            .expect("activate checkpoint restore runtime");
         let prepared = restored
             .prepare_checkpoint_restore(&payload, AGENT_RUNTIME_CHECKPOINT_SCHEMA_VERSION)
             .expect("prepare child registry restore");

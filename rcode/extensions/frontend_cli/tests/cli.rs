@@ -6,11 +6,10 @@
 use async_trait::async_trait;
 use rcode_core::{
     BoxFuture, CheckpointBackend, CheckpointData, CheckpointParticipant,
-    CheckpointParticipation, ConfigDocument, ConfigPath, ConfigReloadOutcome,
-    ConfigReloadStatus, ConfigReloader, CoreError, CoreResult, Engine, EngineBuilder, EventTopic,
-    Extension, HookOutcome, InMemoryCheckpointBackend, InterruptSignalPayload,
-    ParticipantSnapshot, QuiescePhase, Scope, ScopeFilter, CHECKPOINT_FORMAT_VERSION,
-    HOOK_CONFIG_VALIDATE, HOOK_SIGNAL_INTERRUPT,
+    CheckpointParticipation, ConfigDocument, ConfigPath, ConfigReloadOutcome, ConfigReloadStatus,
+    CoreError, CoreResult, Engine, EngineBuilder, EventTopic, Extension, HookOutcome,
+    InMemoryCheckpointBackend, InterruptSignalPayload, ParticipantSnapshot, QuiescePhase, Scope,
+    ScopeFilter, CHECKPOINT_FORMAT_VERSION, HOOK_CONFIG_VALIDATE, HOOK_SIGNAL_INTERRUPT,
 };
 use rcode_frontend_cli::{create_extension, CliConfig, CliIo, FrontendCliExtension};
 #[cfg(feature = "tui")]
@@ -18,13 +17,23 @@ use rcode_frontend_cli::TuiKeybindings;
 use rcode_protocol::hooks;
 use rcode_protocol::topics;
 use rcode_protocol::{
-    session_metadata_keys, AgentId, CommandArgKind, CommandContext, CommandOutput,
-    CommandRegistry, CommandSpec, ContextMode, FrontendOutputDisplayEvent,
-    FrontendOutputHookPayload, SessionController, SessionId, SessionLease, SessionMeta,
-    SessionClosedEvent, SessionCreatedEvent, SessionMetadataUpdatedEvent, SessionStore, SharedCommand,
-    SubagentCompletedEvent, SubagentSpawnedEvent, TokenUsage, ToolCallCompletedEvent, ToolCallRequest,
-    LlmErrorEvent, ToolCallResult, ToolCallStartedEvent, ToolOutputChunkEvent, TurnCompletedEvent,
-    TurnCompletionStatus, TurnId,
+    session_metadata_keys, ActivityStatus, AgentId, CommandArgCardinality, CommandArgKind,
+    CommandArgSpec, CommandAlternative, CommandContext, CommandGrammar, CommandInvocation,
+    CommandOutput, CommandRegistry, CommandSpec, ContextMode, FrontendOutputDisplayEvent,
+    FrontendOutputHookPayload, ModelFieldPatch, ModelSpec, OperationContext, OperationId,
+    OperationIdIssuer, OperationResult, OperationReloader, ReloadTerminalStatus,
+    SafeReloadFailure, SessionCloseOutcome, SessionClosedEvent, SessionController,
+    SessionCreatedEvent, SessionDeleteOutcome, SessionDeleteStatus, SessionDeletedEvent,
+    SessionId, SessionLease, SessionMeta, SessionMetadataUpdatedEvent,
+    SessionModelPatch, SessionStore, SharedCommand, StoreDeleteOutcome, StoreModelPatchOutcome,
+    SubagentCompletedEvent, SubagentSpawnedEvent, TokenUsage, ToolCallCompletedEvent,
+    ToolCallRequest, LlmErrorEvent, ToolCallResult, ToolCallStartedEvent, ToolOutputChunkEvent,
+    TurnCancelOutcome, TurnCompletedEvent, TurnCompletionStatus, TurnId,
+};
+use rcode_config_contract::{
+    ApplyTiming, ConfigEditor, Disclosure, EditOutcome, EditorError, EditorFuture, EditorStatus,
+    FieldPath, Inspection, OverrideHint, PresentationKey, PresentationRow, SafeDisplayValue,
+    SaveConfirmation, SaveConfirmationKey, SaveOutcome, SaveStatus, SaveWarning, SourceFlags,
 };
 use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
@@ -152,22 +161,108 @@ impl TerminalHarness {
 
 // --- Mock services ---
 
+fn test_operation(scope: &Scope) -> OperationContext {
+    let issuer = scope.get_or_init_service(|| Arc::new(OperationIdIssuer::new()));
+    OperationContext::new(issuer.issue().expect("operation ID issues"))
+}
+
+async fn complete_test_operation(
+    scope: &Scope,
+    operation: OperationContext,
+    kind: &str,
+    status: ActivityStatus,
+    session_id: Option<SessionId>,
+) -> CoreResult<()> {
+    if let Some(permit) = operation.take_completion() {
+        scope
+            .event_bus()
+            .publish(
+                &topics::ACTIVITY_COMPLETED,
+                scope,
+                "frontend_cli_test",
+                None,
+                permit.into_event(kind.to_string(), status, session_id),
+            )
+            .await?;
+    }
+    Ok(())
+}
+
+fn apply_model_patch(
+    metadata: &mut BTreeMap<String, String>,
+    patch: SessionModelPatch,
+) -> CoreResult<bool> {
+    let mut changed = false;
+    match patch.primary {
+        ModelFieldPatch::Preserve => {}
+        ModelFieldPatch::Clear => {
+            changed |= metadata.remove(session_metadata_keys::MODEL).is_some();
+        }
+        ModelFieldPatch::Set(model) => {
+            let matches = metadata
+                .get(session_metadata_keys::MODEL)
+                .map_or(false, |raw| {
+                    ModelSpec::parse(raw).map_or(false, |current| current == model)
+                });
+            if !matches {
+                metadata.insert(session_metadata_keys::MODEL.to_string(), model.to_string());
+                changed = true;
+            }
+        }
+    }
+    match patch.fallbacks {
+        ModelFieldPatch::Preserve => {}
+        ModelFieldPatch::Clear => {
+            changed |= metadata
+                .remove(session_metadata_keys::MODEL_FALLBACKS)
+                .is_some();
+        }
+        ModelFieldPatch::Set(fallbacks) => {
+            let matches = metadata
+                .get(session_metadata_keys::MODEL_FALLBACKS)
+                .map_or(fallbacks.is_empty(), |raw| {
+                    ModelSpec::parse_list(raw).map_or(false, |current| current == fallbacks)
+                });
+            if !matches {
+                if fallbacks.is_empty() {
+                    metadata.remove(session_metadata_keys::MODEL_FALLBACKS);
+                } else {
+                    metadata.insert(
+                        session_metadata_keys::MODEL_FALLBACKS.to_string(),
+                        ModelSpec::format_list(&fallbacks),
+                    );
+                }
+                changed = true;
+            }
+        }
+    }
+    Ok(changed)
+}
+
 #[derive(Default)]
 struct ControllerState {
     sessions: Vec<SessionMeta>,
     stored_sessions: Vec<SessionMeta>,
     attached: Vec<SessionId>,
     next_session: u64,
+    created_operation_ids: Vec<OperationId>,
     cancelled: Vec<(SessionId, Option<TurnId>)>,
     closed: Vec<SessionId>,
 }
 
-#[derive(Default)]
 struct MockController {
+    scope: Scope,
     state: Mutex<ControllerState>,
 }
 
 impl MockController {
+    fn new(scope: Scope) -> Self {
+        Self {
+            scope,
+            state: Mutex::new(ControllerState::default()),
+        }
+    }
+
     fn add_stored_session(&self, meta: SessionMeta) {
         self.state
             .lock()
@@ -187,98 +282,479 @@ impl MockController {
     fn closed_calls(&self) -> Vec<SessionId> {
         self.state.lock().expect("controller lock").closed.clone()
     }
+
+    fn created_operation_ids(&self) -> Vec<OperationId> {
+        self.state
+            .lock()
+            .expect("controller lock")
+            .created_operation_ids
+            .clone()
+    }
 }
 
 #[async_trait]
 impl SessionController for MockController {
     async fn create_session(
         &self,
+        operation: OperationContext,
         title: Option<String>,
-        _tags: Vec<String>,
-        _metadata: BTreeMap<String, String>,
-    ) -> CoreResult<SessionMeta> {
-        let mut state = self.state.lock().expect("controller lock");
-        state.next_session += 1;
-        let meta = SessionMeta {
-            session_id: SessionId::new(format!("s-{}", state.next_session)),
-            title,
-            created_at_ms: 1,
-            tags: Vec::new(),
-            metadata: BTreeMap::new(),
-            extra: serde_json::Map::new(),
+        tags: Vec<String>,
+        metadata: BTreeMap<String, String>,
+    ) -> CoreResult<OperationResult<SessionMeta>> {
+        let operation_id = operation.operation_id().clone();
+        let meta = {
+            let mut state = self.state.lock().expect("controller lock");
+            state.next_session += 1;
+            let meta = SessionMeta {
+                session_id: SessionId::new(format!("s-{}", state.next_session)),
+                title,
+                created_at_ms: 1,
+                tags,
+                metadata,
+                extra: serde_json::Map::new(),
+            };
+            state.sessions.push(meta.clone());
+            state.created_operation_ids.push(operation_id.clone());
+            meta
         };
-        state.sessions.push(meta.clone());
-        Ok(meta)
+
+        if let Ok(store) = self.scope.require_service::<dyn SessionStore>() {
+            store.create_session(meta.clone()).await?;
+        }
+        self.scope
+            .event_bus()
+            .publish(
+                &topics::SESSION_CREATED,
+                &self.scope,
+                "frontend_cli_test",
+                None,
+                SessionCreatedEvent {
+                    meta: meta.clone(),
+                    scope_id: self.scope.id(),
+                    operation_id: Some(operation_id.clone()),
+                },
+            )
+            .await?;
+        complete_test_operation(
+            &self.scope,
+            operation,
+            "session.create",
+            ActivityStatus::Succeeded,
+            Some(meta.session_id.clone()),
+        )
+        .await?;
+        Ok(OperationResult {
+            operation_id,
+            outcome: meta,
+        })
     }
 
     async fn list_active_sessions(&self) -> CoreResult<Vec<SessionMeta>> {
         Ok(self.state.lock().expect("controller lock").sessions.clone())
     }
 
-    async fn attach_session(&self, session_id: &SessionId) -> CoreResult<SessionMeta> {
-        let mut state = self.state.lock().expect("controller lock");
-        state.attached.push(session_id.clone());
-        if let Some(meta) = state
+    async fn list_stored_sessions(&self) -> CoreResult<Vec<SessionMeta>> {
+        Ok(self
+            .state
+            .lock()
+            .expect("controller lock")
+            .stored_sessions
+            .clone())
+    }
+
+    async fn attach_session(
+        &self,
+        operation: OperationContext,
+        session_id: &SessionId,
+    ) -> CoreResult<OperationResult<SessionMeta>> {
+        let operation_id = operation.operation_id().clone();
+        let attached = {
+            let mut state = self.state.lock().expect("controller lock");
+            state.attached.push(session_id.clone());
+            if let Some(meta) = state
+                .sessions
+                .iter()
+                .find(|meta| &meta.session_id == session_id)
+                .cloned()
+            {
+                Ok(meta)
+            } else if let Some(index) = state
+                .stored_sessions
+                .iter()
+                .position(|meta| &meta.session_id == session_id)
+            {
+                let meta = state.stored_sessions.remove(index);
+                state.sessions.push(meta.clone());
+                Ok(meta)
+            } else {
+                Err(CoreError::External {
+                    extension: "frontend_cli_test".to_string(),
+                    message: format!("session not found: {}", session_id.0),
+                })
+            }
+        };
+        match attached {
+            Ok(meta) => {
+                complete_test_operation(
+                    &self.scope,
+                    operation,
+                    "session.attach",
+                    ActivityStatus::Succeeded,
+                    Some(session_id.clone()),
+                )
+                .await?;
+                Ok(OperationResult {
+                    operation_id,
+                    outcome: meta,
+                })
+            }
+            Err(error) => {
+                complete_test_operation(
+                    &self.scope,
+                    operation,
+                    "session.attach",
+                    ActivityStatus::Failed,
+                    Some(session_id.clone()),
+                )
+                .await?;
+                Err(error)
+            }
+        }
+    }
+
+    async fn close_session(
+        &self,
+        operation: OperationContext,
+        session_id: &SessionId,
+        reason: String,
+    ) -> CoreResult<OperationResult<SessionCloseOutcome>> {
+        let operation_id = operation.operation_id().clone();
+        let closed = {
+            let mut state = self.state.lock().expect("controller lock");
+            let previous_len = state.sessions.len();
+            state.sessions.retain(|meta| &meta.session_id != session_id);
+            let closed = state.sessions.len() != previous_len;
+            if closed {
+                state.closed.push(session_id.clone());
+            }
+            closed
+        };
+        if closed {
+            self.scope
+                .event_bus()
+                .publish(
+                    &topics::SESSION_CLOSED,
+                    &self.scope,
+                    "frontend_cli_test",
+                    None,
+                    SessionClosedEvent {
+                        session_id: session_id.clone(),
+                        reason,
+                        operation_id: Some(operation_id.clone()),
+                    },
+                )
+                .await?;
+        }
+        complete_test_operation(
+            &self.scope,
+            operation,
+            "session.close",
+            if closed {
+                ActivityStatus::Succeeded
+            } else {
+                ActivityStatus::NoOp
+            },
+            Some(session_id.clone()),
+        )
+        .await?;
+        Ok(OperationResult {
+            operation_id,
+            outcome: SessionCloseOutcome { closed },
+        })
+    }
+
+    async fn delete_session_confirmed(
+        &self,
+        operation: OperationContext,
+        session_id: &SessionId,
+    ) -> CoreResult<OperationResult<SessionDeleteOutcome>> {
+        let operation_id = operation.operation_id().clone();
+        let was_live = self
+            .state
+            .lock()
+            .expect("controller lock")
             .sessions
             .iter()
-            .find(|meta| &meta.session_id == session_id)
-            .cloned()
-        {
-            return Ok(meta);
+            .any(|meta| &meta.session_id == session_id);
+        if was_live {
+            self.close_session(
+                operation.nested(),
+                session_id,
+                "confirmed delete".to_string(),
+            )
+            .await?;
         }
-        if let Some(index) = state
-            .stored_sessions
-            .iter()
-            .position(|meta| &meta.session_id == session_id)
-        {
-            let meta = state.stored_sessions.remove(index);
-            state.sessions.push(meta.clone());
-            return Ok(meta);
-        }
-        Err(CoreError::External {
-            extension: "frontend_cli_test".to_string(),
-            message: format!("session not found: {}", session_id.0),
+        let store = self.scope.require_service::<dyn SessionStore>()?;
+        let status = match store.delete_session(session_id).await? {
+            StoreDeleteOutcome::Deleted => {
+                self.scope
+                    .event_bus()
+                    .publish(
+                        &topics::SESSION_DELETED,
+                        &self.scope,
+                        "frontend_cli_test",
+                        None,
+                        SessionDeletedEvent {
+                            session_id: session_id.clone(),
+                            operation_id: Some(operation_id.clone()),
+                        },
+                    )
+                    .await?;
+                SessionDeleteStatus::Deleted
+            }
+            StoreDeleteOutcome::NotFound if was_live => SessionDeleteStatus::ClosedButNotDeleted,
+            StoreDeleteOutcome::NotFound => SessionDeleteStatus::NotFound,
+        };
+        complete_test_operation(
+            &self.scope,
+            operation,
+            "session.delete",
+            match status {
+                SessionDeleteStatus::Deleted => ActivityStatus::Succeeded,
+                SessionDeleteStatus::NotFound => ActivityStatus::NoOp,
+                SessionDeleteStatus::ClosedButNotDeleted => ActivityStatus::Partial,
+            },
+            Some(session_id.clone()),
+        )
+        .await?;
+        Ok(OperationResult {
+            operation_id,
+            outcome: SessionDeleteOutcome {
+                session_id: session_id.clone(),
+                status,
+                was_live,
+            },
         })
     }
 
     async fn update_session_metadata(
         &self,
+        operation: OperationContext,
         session_id: &SessionId,
         metadata: BTreeMap<String, String>,
-    ) -> CoreResult<SessionMeta> {
-        let mut state = self.state.lock().expect("controller lock");
-        let meta = state
-            .sessions
-            .iter_mut()
-            .find(|meta| &meta.session_id == session_id)
-            .ok_or_else(|| CoreError::External {
-                extension: "frontend_cli_test".to_string(),
-                message: format!("session not found: {}", session_id.0),
-            })?;
-        meta.metadata = metadata;
-        Ok(meta.clone())
+    ) -> CoreResult<OperationResult<SessionMeta>> {
+        let operation_id = operation.operation_id().clone();
+        let store = self.scope.require_service::<dyn SessionStore>()?;
+        let updated = store.update_session_metadata(session_id, metadata).await?;
+        let changed = {
+            let mut state = self.state.lock().expect("controller lock");
+            if let Some(meta) = state
+                .sessions
+                .iter_mut()
+                .find(|meta| &meta.session_id == session_id)
+            {
+                let changed = meta.metadata != updated.metadata;
+                *meta = updated.clone();
+                changed
+            } else {
+                true
+            }
+        };
+        if changed {
+            self.scope
+                .event_bus()
+                .publish(
+                    &topics::SESSION_METADATA_UPDATED,
+                    &self.scope,
+                    "frontend_cli_test",
+                    None,
+                    SessionMetadataUpdatedEvent {
+                        meta: updated.clone(),
+                        operation_id: Some(operation_id.clone()),
+                    },
+                )
+                .await?;
+        }
+        complete_test_operation(
+            &self.scope,
+            operation,
+            "session.update_model",
+            if changed {
+                ActivityStatus::Succeeded
+            } else {
+                ActivityStatus::NoOp
+            },
+            Some(session_id.clone()),
+        )
+        .await?;
+        Ok(OperationResult {
+            operation_id,
+            outcome: updated,
+        })
     }
 
-    async fn close_session(&self, session_id: &SessionId, _reason: String) -> CoreResult<()> {
-        let mut state = self.state.lock().expect("controller lock");
-        state.closed.push(session_id.clone());
-        state.sessions.retain(|meta| &meta.session_id != session_id);
-        Ok(())
+    async fn patch_session_model(
+        &self,
+        operation: OperationContext,
+        session_id: &SessionId,
+        patch: SessionModelPatch,
+    ) -> CoreResult<OperationResult<StoreModelPatchOutcome>> {
+        let operation_id = operation.operation_id().clone();
+        let patch_result = if let Some(store) = self.scope.service::<dyn SessionStore>() {
+            let result = store.patch_session_model(session_id, patch).await;
+            if let Ok(outcome) = &result {
+                let mut state = self.state.lock().expect("controller lock");
+                if let Some(meta) = state
+                    .sessions
+                    .iter_mut()
+                    .find(|meta| &meta.session_id == session_id)
+                {
+                    *meta = outcome.meta.clone();
+                }
+            }
+            result
+        } else {
+            let mut state = self.state.lock().expect("controller lock");
+            match state
+                .sessions
+                .iter_mut()
+                .find(|meta| &meta.session_id == session_id)
+            {
+                Some(meta) => apply_model_patch(&mut meta.metadata, patch).map(|changed| {
+                    StoreModelPatchOutcome {
+                        meta: meta.clone(),
+                        changed,
+                    }
+                }),
+                None => Err(CoreError::External {
+                    extension: "frontend_cli_test".to_string(),
+                    message: format!("session not found: {}", session_id.0),
+                }),
+            }
+        };
+        let outcome = match patch_result {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                let status = if matches!(&error, CoreError::Cancelled) {
+                    ActivityStatus::Cancelled
+                } else {
+                    ActivityStatus::Failed
+                };
+                complete_test_operation(
+                    &self.scope,
+                    operation,
+                    "session.update_model",
+                    status,
+                    Some(session_id.clone()),
+                )
+                .await?;
+                return Err(error);
+            }
+        };
+        if outcome.changed {
+            self.scope
+                .event_bus()
+                .publish(
+                    &topics::SESSION_METADATA_UPDATED,
+                    &self.scope,
+                    "frontend_cli_test",
+                    None,
+                    SessionMetadataUpdatedEvent {
+                        meta: outcome.meta.clone(),
+                        operation_id: Some(operation_id.clone()),
+                    },
+                )
+                .await?;
+        }
+        complete_test_operation(
+            &self.scope,
+            operation,
+            "session.update_model",
+            if outcome.changed {
+                ActivityStatus::Succeeded
+            } else {
+                ActivityStatus::NoOp
+            },
+            Some(session_id.clone()),
+        )
+        .await?;
+        Ok(OperationResult {
+            operation_id,
+            outcome,
+        })
     }
 
     async fn cancel_turn(
         &self,
+        operation: OperationContext,
         session_id: &SessionId,
         turn_id: Option<&TurnId>,
-    ) -> CoreResult<bool> {
+    ) -> CoreResult<OperationResult<TurnCancelOutcome>> {
+        let operation_id = operation.operation_id().clone();
         self.state
             .lock()
             .expect("controller lock")
             .cancelled
             .push((session_id.clone(), turn_id.cloned()));
-        Ok(true)
+        complete_test_operation(
+            &self.scope,
+            operation,
+            "turn.cancel",
+            ActivityStatus::Succeeded,
+            Some(session_id.clone()),
+        )
+        .await?;
+        Ok(OperationResult {
+            operation_id,
+            outcome: TurnCancelOutcome { accepted: true },
+        })
+    }
+
+    async fn submit_turn_and_wait(
+        &self,
+        operation: OperationContext,
+        session_id: &SessionId,
+        turn_id: TurnId,
+        input: String,
+        _source_frontend: String,
+    ) -> CoreResult<OperationResult<TurnCompletedEvent>> {
+        let operation_id = operation.operation_id().clone();
+        let terminal = TurnCompletedEvent {
+            session_id: session_id.clone(),
+            agent_id: AgentId::new("root"),
+            turn_id,
+            status: TurnCompletionStatus::Completed,
+            final_content: Some(input),
+            error: None,
+            total_usage: TokenUsage::default(),
+            turn_metrics: None,
+            operation_id: Some(operation_id.clone()),
+        };
+        self.scope
+            .event_bus()
+            .publish(
+                &topics::SESSION_TURN_COMPLETED,
+                &self.scope,
+                "frontend_cli_test",
+                None,
+                terminal.clone(),
+            )
+            .await?;
+        complete_test_operation(
+            &self.scope,
+            operation,
+            "turn.submit",
+            ActivityStatus::Succeeded,
+            Some(session_id.clone()),
+        )
+        .await?;
+        Ok(OperationResult {
+            operation_id,
+            outcome: terminal,
+        })
     }
 }
+
 #[derive(Default)]
 struct MockStoreState {
     sessions: Vec<SessionMeta>,
@@ -329,13 +805,54 @@ impl SessionStore for MockSessionStore {
             })
     }
 
-    async fn delete_session(&self, session_id: &SessionId) -> CoreResult<()> {
-        self.state
-            .lock()
-            .expect("store lock")
+    async fn update_session_metadata(
+        &self,
+        session_id: &SessionId,
+        metadata: BTreeMap<String, String>,
+    ) -> CoreResult<SessionMeta> {
+        let mut state = self.state.lock().expect("store lock");
+        let meta = state
             .sessions
-            .retain(|meta| &meta.session_id != session_id);
-        Ok(())
+            .iter_mut()
+            .find(|meta| &meta.session_id == session_id)
+            .ok_or_else(|| CoreError::External {
+                extension: "frontend_cli_test".to_string(),
+                message: format!("session not found: {}", session_id.0),
+            })?;
+        meta.metadata = metadata;
+        Ok(meta.clone())
+    }
+
+    async fn patch_session_model(
+        &self,
+        session_id: &SessionId,
+        patch: SessionModelPatch,
+    ) -> CoreResult<StoreModelPatchOutcome> {
+        let mut state = self.state.lock().expect("store lock");
+        let meta = state
+            .sessions
+            .iter_mut()
+            .find(|meta| &meta.session_id == session_id)
+            .ok_or_else(|| CoreError::External {
+                extension: "frontend_cli_test".to_string(),
+                message: format!("session not found: {}", session_id.0),
+            })?;
+        let changed = apply_model_patch(&mut meta.metadata, patch)?;
+        Ok(StoreModelPatchOutcome {
+            meta: meta.clone(),
+            changed,
+        })
+    }
+
+    async fn delete_session(&self, session_id: &SessionId) -> CoreResult<StoreDeleteOutcome> {
+        let mut state = self.state.lock().expect("store lock");
+        let previous_len = state.sessions.len();
+        state.sessions.retain(|meta| &meta.session_id != session_id);
+        Ok(if state.sessions.len() == previous_len {
+            StoreDeleteOutcome::NotFound
+        } else {
+            StoreDeleteOutcome::Deleted
+        })
     }
 
     async fn lease_session(
@@ -351,19 +868,19 @@ impl SessionStore for MockSessionStore {
 
 struct SessionsProbeCommand {
     spec: CommandSpec,
+    observations: Arc<Mutex<Vec<Option<OperationId>>>>,
 }
 
 impl SessionsProbeCommand {
-    fn new() -> Self {
+    fn new(observations: Arc<Mutex<Vec<Option<OperationId>>>>) -> Self {
         Self {
-            spec: CommandSpec {
-                name: "/sessions".to_string(),
-                aliases: Vec::new(),
-                usage: "/sessions".to_string(),
-                summary: "test the command registry dispatch".to_string(),
-                takes_argument: false,
-                arg_kind: CommandArgKind::None,
-            },
+            spec: command_spec(
+                "/sessions",
+                "/sessions",
+                "test the command registry dispatch",
+                Vec::new(),
+            ),
+            observations,
         }
     }
 }
@@ -374,12 +891,21 @@ impl SharedCommand for SessionsProbeCommand {
         &self.spec
     }
 
+    fn kind(&self, _invocation: &CommandInvocation) -> rcode_protocol::CommandKind {
+        rcode_protocol::CommandKind::Query
+    }
+
     async fn execute(
         &self,
         _scope: &Scope,
+        operation: Option<OperationContext>,
         _ctx: &CommandContext,
-        _args: Option<&str>,
+        _invocation: &CommandInvocation,
     ) -> CoreResult<CommandOutput> {
+        self.observations
+            .lock()
+            .expect("probe observations lock")
+            .push(operation.map(|operation| operation.operation_id().clone()));
         Ok(CommandOutput {
             content: "registry sessions".to_string(),
             is_error: false,
@@ -399,30 +925,167 @@ impl SharedCommand for NewSessionCommand {
         &self.spec
     }
 
+    fn kind(&self, _invocation: &CommandInvocation) -> rcode_protocol::CommandKind {
+        rcode_protocol::CommandKind::Action
+    }
+
     async fn execute(
         &self,
         scope: &Scope,
+        operation: Option<OperationContext>,
         _context: &CommandContext,
-        args: Option<&str>,
+        invocation: &CommandInvocation,
     ) -> CoreResult<CommandOutput> {
+        let operation = operation.ok_or_else(|| CoreError::External {
+            extension: "frontend_cli_test".to_string(),
+            message: "action operation context is missing".to_string(),
+        })?;
         if self.fail {
+            complete_test_operation(
+                scope,
+                operation,
+                "session.create",
+                ActivityStatus::Failed,
+                None,
+            )
+            .await?;
             return Err(CoreError::External {
                 extension: "frontend_cli_test".to_string(),
                 message: "session creation failed".to_string(),
             });
         }
+        let title = invocation
+            .arguments
+            .iter()
+            .find(|argument| argument.name == "title")
+            .map(|argument| argument.value.clone());
         let controller = scope.require_service::<dyn SessionController>()?;
-        let meta = controller.create_session(args.map(str::to_owned), Vec::new(), BTreeMap::new()).await?;
+        let created = match controller
+            .create_session(operation.nested(), title, Vec::new(), BTreeMap::new())
+            .await
+        {
+            Ok(created) => {
+                complete_test_operation(
+                    scope,
+                    operation,
+                    "session.create",
+                    ActivityStatus::Succeeded,
+                    Some(created.outcome.session_id.clone()),
+                )
+                .await?;
+                created.outcome
+            }
+            Err(error) => {
+                complete_test_operation(
+                    scope,
+                    operation,
+                    "session.create",
+                    ActivityStatus::Failed,
+                    None,
+                )
+                .await?;
+                return Err(error);
+            }
+        };
         let mut extra = serde_json::Map::new();
         extra.insert(
             "created_session_id".to_string(),
-            serde_json::Value::String(meta.session_id.0.clone()),
+            serde_json::Value::String(created.session_id.0.clone()),
         );
         Ok(CommandOutput {
-            content: format!("registered new session {}", meta.session_id.0),
+            content: format!("registered new session {}", created.session_id.0),
             is_error: false,
             extra,
         })
+    }
+}
+struct RegisteredReloadCommand {
+    spec: CommandSpec,
+}
+
+impl RegisteredReloadCommand {
+    fn new() -> Self {
+        Self {
+            spec: command_spec(
+                "/reload",
+                "/reload",
+                "reload configuration",
+                Vec::new(),
+            ),
+        }
+    }
+}
+
+#[async_trait]
+impl SharedCommand for RegisteredReloadCommand {
+    fn spec(&self) -> &CommandSpec {
+        &self.spec
+    }
+
+    fn kind(&self, _invocation: &CommandInvocation) -> rcode_protocol::CommandKind {
+        rcode_protocol::CommandKind::Action
+    }
+
+    async fn execute(
+        &self,
+        scope: &Scope,
+        operation: Option<OperationContext>,
+        _context: &CommandContext,
+        _invocation: &CommandInvocation,
+    ) -> CoreResult<CommandOutput> {
+        let operation = operation.ok_or_else(|| CoreError::External {
+            extension: "frontend_cli_test".to_string(),
+            message: "reload operation context is missing".to_string(),
+        })?;
+        let result = scope
+            .require_service::<dyn OperationReloader>()?
+            .reload_operation(operation)
+            .await?;
+        let status = match result.outcome.status {
+            ConfigReloadStatus::Applied => "Applied",
+            ConfigReloadStatus::Partial => "Partial",
+            ConfigReloadStatus::Unchanged => "Unchanged",
+        };
+        Ok(CommandOutput {
+            content: format!(
+                "config reloaded: {status} (version {})",
+                result.outcome.version
+            ),
+            is_error: false,
+            extra: serde_json::Map::new(),
+        })
+    }
+}
+
+
+
+fn command_spec(
+    name: &str,
+    usage: &str,
+    summary: &str,
+    arguments: Vec<CommandArgSpec>,
+) -> CommandSpec {
+    CommandSpec {
+        name: name.to_string(),
+        aliases: Vec::new(),
+        usage: usage.to_string(),
+        summary: summary.to_string(),
+        grammar: CommandGrammar {
+            alternatives: vec![CommandAlternative { arguments }],
+        },
+    }
+}
+
+fn command_argument(
+    name: &str,
+    kind: CommandArgKind,
+    cardinality: CommandArgCardinality,
+) -> CommandArgSpec {
+    CommandArgSpec {
+        name: name.to_string(),
+        kind,
+        cardinality,
+        candidate_source: None,
     }
 }
 
@@ -432,20 +1095,26 @@ enum ReloadResponse {
 }
 
 struct MockReloader {
+    scope: Scope,
     responses: Mutex<VecDeque<ReloadResponse>>,
 }
 
 impl MockReloader {
-    fn new(responses: impl IntoIterator<Item = ReloadResponse>) -> Self {
+    fn new(scope: Scope, responses: impl IntoIterator<Item = ReloadResponse>) -> Self {
         Self {
+            scope,
             responses: Mutex::new(responses.into_iter().collect()),
         }
     }
 }
 
 #[async_trait]
-impl ConfigReloader for MockReloader {
-    async fn reload_now(&self) -> CoreResult<ConfigReloadOutcome> {
+impl OperationReloader for MockReloader {
+    async fn reload_operation(
+        &self,
+        operation: OperationContext,
+    ) -> CoreResult<OperationResult<ConfigReloadOutcome>> {
+        let operation_id = operation.operation_id().clone();
         let response = self
             .responses
             .lock()
@@ -453,8 +1122,45 @@ impl ConfigReloader for MockReloader {
             .pop_front()
             .expect("reload calls match configured responses");
         match response {
-            ReloadResponse::Outcome(outcome) => Ok(outcome),
+            ReloadResponse::Outcome(outcome) => {
+                let (terminal, activity) = match outcome.status {
+                    ConfigReloadStatus::Applied => {
+                        (ReloadTerminalStatus::Applied, ActivityStatus::Succeeded)
+                    }
+                    ConfigReloadStatus::Partial => {
+                        (ReloadTerminalStatus::Partial, ActivityStatus::Partial)
+                    }
+                    ConfigReloadStatus::Unchanged => {
+                        (ReloadTerminalStatus::Unchanged, ActivityStatus::NoOp)
+                    }
+                };
+                operation.notify_reload_terminal(terminal, Some(outcome.version));
+                complete_test_operation(
+                    &self.scope,
+                    operation,
+                    "config.reload",
+                    activity,
+                    None,
+                )
+                .await?;
+                Ok(OperationResult {
+                    operation_id,
+                    outcome,
+                })
+            }
             ReloadResponse::Error(reason) => {
+                operation.notify_reload_terminal(
+                    ReloadTerminalStatus::Failed(SafeReloadFailure::Rejected),
+                    None,
+                );
+                complete_test_operation(
+                    &self.scope,
+                    operation,
+                    "config.reload",
+                    ActivityStatus::Failed,
+                    None,
+                )
+                .await?;
                 Err(CoreError::ConfigReloadRejected { reason })
             }
         }
@@ -470,6 +1176,212 @@ fn reload_outcome(
         status,
         version,
         pending_paths,
+    }
+}
+
+#[derive(Clone)]
+struct EditorStatusPlan {
+    effective_version: u64,
+    pending_paths: Vec<ConfigPath>,
+    override_hint: OverrideHint,
+    unsaved_entries: usize,
+    saved_but_masked_entries: usize,
+}
+
+impl Default for EditorStatusPlan {
+    fn default() -> Self {
+        Self {
+            effective_version: 1,
+            pending_paths: Vec::new(),
+            override_hint: OverrideHint::Unknown,
+            unsaved_entries: 0,
+            saved_but_masked_entries: 0,
+        }
+    }
+}
+
+impl EditorStatusPlan {
+    fn into_status(self) -> EditorStatus {
+        EditorStatus {
+            effective_version: self.effective_version,
+            pending_paths: self.pending_paths,
+            override_hint: self.override_hint,
+            save: SaveStatus {
+                unsaved_entries: self.unsaved_entries,
+                saved_but_masked_entries: self.saved_but_masked_entries,
+            },
+        }
+    }
+}
+
+enum ProbeSaveResult {
+    Saved { entry_count: usize, saved_but_masked: usize },
+    ConfirmationRequired,
+    InvalidConfirmation,
+    NoEntries,
+}
+
+struct MockConfigEditor {
+    inspection_paths: Mutex<Vec<Option<String>>>,
+    set_calls: Mutex<Vec<(String, String)>>,
+    unset_calls: Mutex<Vec<String>>,
+    save_calls: Mutex<Vec<Option<SaveConfirmationKey>>>,
+    issued_confirmation_keys: Mutex<Vec<SaveConfirmationKey>>,
+    save_results: Mutex<VecDeque<ProbeSaveResult>>,
+    statuses: Mutex<VecDeque<EditorStatusPlan>>,
+    status_calls: AtomicUsize,
+}
+
+impl MockConfigEditor {
+    fn new(
+        statuses: impl IntoIterator<Item = EditorStatusPlan>,
+        save_results: impl IntoIterator<Item = ProbeSaveResult>,
+    ) -> Self {
+        Self {
+            inspection_paths: Mutex::new(Vec::new()),
+            set_calls: Mutex::new(Vec::new()),
+            unset_calls: Mutex::new(Vec::new()),
+            save_calls: Mutex::new(Vec::new()),
+            issued_confirmation_keys: Mutex::new(Vec::new()),
+            save_results: Mutex::new(save_results.into_iter().collect()),
+            statuses: Mutex::new(statuses.into_iter().collect()),
+            status_calls: AtomicUsize::new(0),
+        }
+    }
+
+    fn save_call_keys(&self) -> Vec<Option<SaveConfirmationKey>> {
+        self.save_calls.lock().expect("save calls lock").clone()
+    }
+}
+
+fn safe_prompt_row() -> PresentationRow {
+    PresentationRow {
+        key: PresentationKey::new(
+            "frontend.cli.prompt",
+            FieldPath::new(&["frontend", "cli", "prompt"]),
+        ),
+        default: Disclosure::Known(Some(SafeDisplayValue::from_owner_projection(
+            "default prompt",
+        ))),
+        effective: Disclosure::Known(SafeDisplayValue::from_owner_projection("safe prompt")),
+        apply: Disclosure::Known(ApplyTiming::Immediate),
+        pending: Disclosure::Known(false),
+        source: Disclosure::Known(SourceFlags {
+            built_in_default: true,
+            ..SourceFlags::default()
+        }),
+    }
+}
+
+fn edit_outcome() -> EditOutcome {
+    EditOutcome {
+        reload: reload_outcome(ConfigReloadStatus::Unchanged, 1, Vec::new()),
+    }
+}
+
+fn install_config_editor(scope: &Scope, editor: Arc<MockConfigEditor>) {
+    let service: Arc<dyn ConfigEditor> = editor;
+    scope
+        .register_service::<dyn ConfigEditor>(service)
+        .expect("config editor registers");
+}
+
+impl ConfigEditor for MockConfigEditor {
+    fn inspect<'a>(&'a self, path: Option<String>) -> EditorFuture<'a, Inspection> {
+        Box::pin(async move {
+            self.inspection_paths
+                .lock()
+                .expect("inspection paths lock")
+                .push(path);
+            Ok(Inspection { rows: vec![safe_prompt_row()] })
+        })
+    }
+
+    fn status<'a>(&'a self) -> EditorFuture<'a, EditorStatus> {
+        Box::pin(async move {
+            self.status_calls.fetch_add(1, Ordering::SeqCst);
+            let plan = self
+                .statuses
+                .lock()
+                .expect("status plans lock")
+                .pop_front()
+                .unwrap_or_default();
+            Ok(plan.into_status())
+        })
+    }
+
+    fn complete_path<'a>(
+        &'a self,
+        _prefix: &'a [String],
+    ) -> EditorFuture<'a, Vec<rcode_config_contract::SafePathCandidate>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn set<'a>(&'a self, path: String, raw_toml_value: String) -> EditorFuture<'a, EditOutcome> {
+        Box::pin(async move {
+            self.set_calls
+                .lock()
+                .expect("set calls lock")
+                .push((path, raw_toml_value));
+            Ok(edit_outcome())
+        })
+    }
+
+    fn unset<'a>(&'a self, path: String) -> EditorFuture<'a, EditOutcome> {
+        Box::pin(async move {
+            self.unset_calls.lock().expect("unset calls lock").push(path);
+            Ok(edit_outcome())
+        })
+    }
+
+    fn save<'a>(
+        &'a self,
+        confirmation: Option<SaveConfirmation>,
+    ) -> EditorFuture<'a, SaveOutcome> {
+        Box::pin(async move {
+            let confirmation_key = confirmation.map(SaveConfirmation::into_key);
+            self.save_calls
+                .lock()
+                .expect("save calls lock")
+                .push(confirmation_key.clone());
+            let result = self
+                .save_results
+                .lock()
+                .expect("save results lock")
+                .pop_front()
+                .unwrap_or(ProbeSaveResult::NoEntries);
+            match result {
+                ProbeSaveResult::Saved { entry_count, saved_but_masked } => {
+                    Ok(SaveOutcome::Saved { entry_count, saved_but_masked })
+                }
+                ProbeSaveResult::ConfirmationRequired => {
+                    assert!(confirmation_key.is_none(), "preview uses no confirmation");
+                    let (token, key) = SaveConfirmation::issue();
+                    self.issued_confirmation_keys
+                        .lock()
+                        .expect("issued confirmation keys lock")
+                        .push(key);
+                    Ok(SaveOutcome::ConfirmationRequired {
+                        token,
+                        warnings: vec![SaveWarning::PlaintextSensitiveValue],
+                    })
+                }
+                ProbeSaveResult::InvalidConfirmation => {
+                    let issued = self
+                        .issued_confirmation_keys
+                        .lock()
+                        .expect("issued confirmation keys lock")
+                        .last()
+                        .cloned();
+                    assert!(
+                        confirmation_key.as_ref().is_some_and(|key| Some(key) == issued.as_ref()),
+                        "stale-plan test receives the exact private token"
+                    );
+                    Err(EditorError::InvalidConfirmation)
+                }
+                ProbeSaveResult::NoEntries => Ok(SaveOutcome::NoEntries),
+            }
+        })
     }
 }
 
@@ -516,6 +1428,7 @@ fn keybindings_document(keybindings: serde_json::Value) -> ConfigDocument {
     document
 }
 
+#[cfg(feature = "tui")]
 fn active_cli_config(scope: &Scope) -> CliConfig {
     let cli = scope
         .config()
@@ -532,7 +1445,7 @@ fn scope_with(config: &CliConfig) -> Scope {
 
 
 fn install_controller(scope: &Scope) -> Arc<MockController> {
-    let controller = Arc::new(MockController::default());
+    let controller = Arc::new(MockController::new(scope.clone()));
     let service: Arc<dyn SessionController> = controller.clone();
     scope
         .register_service::<dyn SessionController>(service)
@@ -548,28 +1461,32 @@ fn install_session_store(scope: &Scope, sessions: Vec<SessionMeta>) -> Arc<MockS
     store
 }
 
-fn install_sessions_registry(scope: &Scope) {
+fn install_sessions_registry(scope: &Scope) -> Arc<Mutex<Vec<Option<OperationId>>>> {
+    let observations = Arc::new(Mutex::new(Vec::new()));
     let registry = Arc::new(CommandRegistry::new());
     registry
-        .register(Arc::new(SessionsProbeCommand::new()))
+        .register(Arc::new(SessionsProbeCommand::new(Arc::clone(&observations))))
         .expect("probe sessions command registers");
     scope
         .register_service::<CommandRegistry>(registry)
         .expect("command registry service registers once");
+    observations
 }
 
 fn install_new_session_registry(scope: &Scope, fail: bool) {
     let registry = Arc::new(CommandRegistry::new());
     registry
         .register(Arc::new(NewSessionCommand {
-            spec: CommandSpec {
-                name: "/new".to_string(),
-                aliases: Vec::new(),
-                usage: "/new [title]".to_string(),
-                summary: "create a session".to_string(),
-                takes_argument: true,
-                arg_kind: CommandArgKind::Custom,
-            },
+            spec: command_spec(
+                "/new",
+                "/new [title]",
+                "create a session",
+                vec![command_argument(
+                    "title",
+                    CommandArgKind::FreeTextRemainder,
+                    CommandArgCardinality::Optional,
+                )],
+            ),
             fail,
         }))
         .expect("new command registers");
@@ -577,12 +1494,24 @@ fn install_new_session_registry(scope: &Scope, fail: bool) {
         .register_service::<CommandRegistry>(registry)
         .expect("command registry service registers once");
 }
+fn install_reload_registry(scope: &Scope) {
+    let registry = Arc::new(CommandRegistry::new());
+    registry
+        .register(Arc::new(RegisteredReloadCommand::new()))
+        .expect("reload command registers");
+    scope
+        .register_service::<CommandRegistry>(registry)
+        .expect("command registry service registers once");
+}
+
+
 
 
 fn install_reloader(scope: &Scope, responses: impl IntoIterator<Item = ReloadResponse>) {
-    let reloader: Arc<dyn ConfigReloader> = Arc::new(MockReloader::new(responses));
+    let reloader: Arc<dyn OperationReloader> =
+        Arc::new(MockReloader::new(scope.clone(), responses));
     scope
-        .register_service::<dyn ConfigReloader>(reloader)
+        .register_service::<dyn OperationReloader>(reloader)
         .expect("reloader service registers once");
 }
 
@@ -685,6 +1614,7 @@ fn completion(
         error: error.map(str::to_string),
         total_usage: TokenUsage::default(),
         turn_metrics: None,
+        operation_id: None,
     }
 }
 
@@ -793,7 +1723,7 @@ async fn builtin_commands_use_registered_services_without_panicking() {
         "/switch s-1",
         "/config",
         "/reload",
-        "/close confirm s-1",
+        "/close s-1 confirm",
         "/sessions",
         "/help",
         "/q",
@@ -809,8 +1739,9 @@ async fn builtin_commands_use_registered_services_without_panicking() {
     assert!(output.contains("sessions:"), "{output}");
     assert!(output.contains("* s-1 (alpha)"), "{output}");
     assert!(output.contains("focused session s-1"), "{output}");
-    assert!(output.contains("config v1"), "{output}");
-    assert!(output.contains("\"prompt\": \"rcode> \""), "{output}");
+    assert!(output.contains("No safely presentable settings."), "{output}");
+    assert!(!output.contains("frontend.cli.prompt"), "{output}");
+    assert!(!output.contains("  effective:"), "{output}");
     assert!(
         output.contains("config reloaded: Applied (version 9)"),
         "{output}"
@@ -819,9 +1750,68 @@ async fn builtin_commands_use_registered_services_without_panicking() {
     assert!(controller.closed_calls().is_empty());
     assert!(output.contains("commands:"), "{output}");
     assert!(output.contains("/exit, /q"), "{output}");
+    assert!(output.contains("/config"), "{output}");
+    assert!(output.contains("/switch"), "{output}");
+    assert!(!output.contains("/thinking"), "{output}");
+
     assert!(scope.shutdown_signal().is_cancelled());
     assert!(controller.cancelled_calls().is_empty());
 }
+
+#[tokio::test]
+async fn fallback_new_publishes_the_matching_operation_id() {
+    let scope = scope_with(&CliConfig::default());
+    let controller = install_controller(&scope);
+    let mut created = scope
+        .event_bus()
+        .subscribe(&topics::SESSION_CREATED, ScopeFilter::All)
+        .expect("session creation topic subscribes");
+
+    let (io, mut terminal) = TerminalHarness::new();
+    let (extension, handle) = start(&scope, io).await;
+    terminal.wait_for(PROMPT).await;
+    terminal.send_line("/new alpha").await;
+    terminal.wait_for("created session s-1 (alpha)").await;
+    let event = tokio::time::timeout(WAIT, created.recv())
+        .await
+        .expect("fallback creation event publishes")
+        .expect("creation subscriber stays open");
+    let operation_id = event
+        .payload
+        .operation_id
+        .clone()
+        .expect("fallback creation carries its operation ID");
+    assert_eq!(controller.created_operation_ids(), vec![operation_id]);
+
+    terminal.send_line("/exit").await;
+    finish_run(handle).await;
+    extension.shutdown(&scope).await.expect("shutdown");
+}
+
+// Spec: CLI-API-02, CLI-ACC-01
+#[tokio::test]
+async fn registered_help_merges_local_commands_on_the_plain_surface() {
+    let scope = scope_with(&CliConfig::default());
+    let _ = install_sessions_registry(&scope);
+
+    let (io, mut terminal) = TerminalHarness::new();
+    let (extension, handle) = start(&scope, io).await;
+    terminal.wait_for(PROMPT).await;
+    terminal.send_line("/help").await;
+    terminal.wait_for("commands:").await;
+    terminal.send_line("/exit").await;
+
+    finish_run(handle).await;
+    let output = terminal.drain().await;
+    extension.shutdown(&scope).await.expect("shutdown");
+
+    assert!(output.contains("/sessions"), "{output}");
+    for local_command in ["/config", "/switch", "/exit, /q"] {
+        assert!(output.contains(local_command), "{output}");
+    }
+    assert!(!output.contains("/thinking"), "{output}");
+}
+
 
 #[tokio::test]
 async fn builtin_commands_degrade_gracefully_without_services() {
@@ -844,6 +1834,318 @@ async fn builtin_commands_degrade_gracefully_without_services() {
     assert!(output.contains("shared /close command unavailable"), "{output}");
     assert!(output.contains("config reloader unavailable"), "{output}");
 }
+async fn send_line_with_prompt(terminal: &mut TerminalHarness, line: &str) {
+    let next_prompt = terminal.occurrences(PROMPT) + 1;
+    terminal.send_line(line).await;
+    terminal.wait_for_occurrences(PROMPT, next_prompt).await;
+}
+
+#[tokio::test]
+async fn config_editor_renders_safe_rows_and_fails_closed_on_stale_confirmation() {
+    let pending_path = ConfigPath::new(["private", "pending"]).expect("pending path");
+    let editor = Arc::new(MockConfigEditor::new(
+        [EditorStatusPlan {
+            effective_version: 42,
+            pending_paths: vec![pending_path],
+            override_hint: OverrideHint::Present,
+            unsaved_entries: 3,
+            saved_but_masked_entries: 1,
+        }],
+        [
+            ProbeSaveResult::Saved { entry_count: 2, saved_but_masked: 1 },
+            ProbeSaveResult::ConfirmationRequired,
+            ProbeSaveResult::InvalidConfirmation,
+        ],
+    ));
+    let scope = scope_with(&CliConfig::default());
+    install_config_editor(&scope, Arc::clone(&editor));
+    let (io, mut terminal) = TerminalHarness::new();
+    let (extension, handle) = start(&scope, io).await;
+    terminal.wait_for(PROMPT).await;
+
+    send_line_with_prompt(&mut terminal, "/config show \"frontend.cli.prompt\"").await;
+    let expected_row = concat!(
+        "Safe configuration settings:\n",
+        "frontend.cli.prompt\n",
+        "  default: default prompt\n",
+        "  effective: safe prompt\n",
+        "  apply: immediate\n",
+        "  pending: no\n",
+        "  source: built-in default"
+    );
+    assert!(terminal.output.contains(expected_row), "{}", terminal.output);
+
+    send_line_with_prompt(&mut terminal, "/config status").await;
+    let expected_status = concat!(
+        "Configuration status:\n",
+        "Effective version: 42\n",
+        "Pending restart paths: 1\n",
+        "Override hint: present\n",
+        "Unsaved entries: 3\n",
+        "Saved-but-masked entries: 1"
+    );
+    assert!(terminal.output.contains(expected_status), "{}", terminal.output);
+
+    let raw_value = "[\"alpha\", { key = \"raw-private-token\" }]";
+    send_line_with_prompt(
+        &mut terminal,
+        &format!("/config set \"odd.path\" {raw_value}"),
+    )
+    .await;
+    send_line_with_prompt(&mut terminal, "/config unset \"odd.path\"").await;
+    send_line_with_prompt(&mut terminal, "/config save").await;
+    send_line_with_prompt(&mut terminal, "/config save").await;
+    send_line_with_prompt(&mut terminal, "/config save confirm").await;
+    send_line_with_prompt(&mut terminal, "/config save confirm").await;
+
+    terminal.send_line("/exit").await;
+    finish_run(handle).await;
+    let output = terminal.drain().await;
+    extension.shutdown(&scope).await.expect("shutdown");
+
+    assert_eq!(
+        *editor.inspection_paths.lock().expect("inspection paths lock"),
+        vec![Some("frontend.cli.prompt".to_string())]
+    );
+    assert_eq!(
+        *editor.set_calls.lock().expect("set calls lock"),
+        vec![("odd.path".to_string(), raw_value.to_string())]
+    );
+    assert_eq!(
+        *editor.unset_calls.lock().expect("unset calls lock"),
+        vec!["odd.path".to_string()]
+    );
+    assert_eq!(editor.status_calls.load(Ordering::SeqCst), 1);
+    let save_calls = editor.save_call_keys();
+    assert_eq!(save_calls.len(), 3);
+    assert!(save_calls[0].is_none() && save_calls[1].is_none());
+    let issued_keys = editor
+        .issued_confirmation_keys
+        .lock()
+        .expect("issued confirmation keys lock");
+    assert_eq!(issued_keys.len(), 1);
+    assert!(save_calls[2].as_ref() == issued_keys.first());
+
+    assert!(output.contains("Saved 2 entries; 1 remain in the live overlay."), "{output}");
+    assert!(output.contains("Save confirmation required:"), "{output}");
+    assert!(output.contains("Run /config save confirm to continue."), "{output}");
+    assert_eq!(output.matches("Saved 2 entries; 1 remain in the live overlay.").count(), 1);
+    assert!(!output.contains("raw-private-token"), "{output}");
+    assert!(!output.contains("private.pending"), "{output}");
+    assert!(!output.contains("odd.path"), "{output}");
+}
+
+#[tokio::test]
+async fn config_commands_without_loader_use_fixed_feedback_and_never_dump_the_snapshot() {
+    let private_value = "unrendered-snapshot-secret";
+    let mut document = config_document(&CliConfig::default());
+    document.insert(
+        "private".to_string(),
+        serde_json::json!({ "credential": private_value }),
+    );
+    let scope = Scope::new_root(document);
+    let (io, mut terminal) = TerminalHarness::new();
+    let (extension, handle) = start(&scope, io).await;
+    terminal.wait_for(PROMPT).await;
+
+    for line in [
+        "/config status",
+        "/config set hidden.path secret-value",
+        "/config unset hidden.path",
+        "/config save",
+        "/config save confirm",
+        "/config show private.credential",
+    ] {
+        send_line_with_prompt(&mut terminal, line).await;
+    }
+    terminal.send_line("/exit").await;
+    finish_run(handle).await;
+    let output = terminal.drain().await;
+    extension.shutdown(&scope).await.expect("shutdown");
+
+    assert_eq!(output.matches("Configuration editor is unavailable.").count(), 5, "{output}");
+    assert!(output.contains("No safe setting is registered for that path."), "{output}");
+    assert!(!output.contains(private_value), "{output}");
+    assert!(!output.contains("secret-value"), "{output}");
+}
+
+#[tokio::test]
+async fn private_config_input_never_reaches_plain_hooks_events_or_history() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let history_path = directory.path().join("history");
+    let config = CliConfig {
+        history_file: Some(history_path.clone()),
+        ..CliConfig::default()
+    };
+    let scope = scope_with(&config);
+    let controller = install_controller(&scope);
+    let session = controller
+        .create_session(
+            test_operation(&scope),
+            Some("existing".to_string()),
+            Vec::new(),
+            BTreeMap::new(),
+        )
+        .await
+        .expect("session exists")
+        .outcome;
+    let editor = Arc::new(MockConfigEditor::new([], []));
+    install_config_editor(&scope, Arc::clone(&editor));
+    let mut displayed = scope
+        .event_bus()
+        .subscribe(&topics::FRONTEND_OUTPUT_DISPLAY, ScopeFilter::All)
+        .expect("display topic subscribes");
+    let mut submitted = scope
+        .event_bus()
+        .subscribe(&topics::SESSION_TURN_SUBMITTED, ScopeFilter::All)
+        .expect("submitted topic subscribes");
+    let hook_outputs = Arc::new(Mutex::new(Vec::<String>::new()));
+    let hook_outputs_for_handler = Arc::clone(&hook_outputs);
+    scope
+        .hooks()
+        .register(&hooks::FRONTEND_ON_OUTPUT_DISPLAY, 0, move |_scope, payload| {
+            let hook_outputs = Arc::clone(&hook_outputs_for_handler);
+            Box::pin(async move {
+                hook_outputs
+                    .lock()
+                    .expect("output hook observations lock")
+                    .push(payload.content.clone());
+                Ok(HookOutcome::Continue)
+            })
+        })
+        .expect("output hook registers");
+
+    let (io, mut terminal) = TerminalHarness::new();
+    let (extension, handle) = start(&scope, io).await;
+    terminal.wait_for(PROMPT).await;
+
+    let raw_value = "\"RAW_PRIVATE_TOKEN\"";
+    send_line_with_prompt(
+        &mut terminal,
+        &format!("/config set \"submitted.path\" {raw_value}"),
+    )
+    .await;
+    send_line_with_prompt(&mut terminal, "/config show \"MALFORMED_PRIVATE_TOKEN").await;
+    send_line_with_prompt(&mut terminal, "/config\"AMBIGUOUS_PRIVATE_TOKEN").await;
+    send_line_with_prompt(&mut terminal, "/conf\"PREFIX_PRIVATE_TOKEN").await;
+
+    let escaped_input = "\\/config ordinary shell-escaped prompt";
+    let next_prompt = terminal.occurrences(PROMPT) + 1;
+    terminal.send_line(escaped_input).await;
+    let submitted = tokio::time::timeout(WAIT, submitted.recv())
+        .await
+        .expect("escaped leading slash is submitted as a prompt")
+        .expect("submitted channel remains open");
+    assert_eq!(submitted.payload.session_id, session.session_id);
+    assert_eq!(submitted.payload.input, escaped_input);
+    publish(
+        &scope,
+        &topics::SESSION_TURN_COMPLETED,
+        completion(
+            &session.session_id,
+            &submitted.payload.turn_id,
+            TurnCompletionStatus::Completed,
+            None,
+            None,
+        ),
+    )
+    .await;
+    terminal.wait_for_occurrences(PROMPT, next_prompt).await;
+
+    terminal.send_line("/exit").await;
+    finish_run(handle).await;
+    let output = terminal.drain().await;
+    extension.shutdown(&scope).await.expect("shutdown");
+    let display_events = drain_display_events(&mut displayed).await;
+    let history = std::fs::read_to_string(&history_path).expect("history is persisted");
+
+    assert_eq!(
+        *editor.set_calls.lock().expect("set calls lock"),
+        vec![("submitted.path".to_string(), raw_value.to_string())]
+    );
+    let decoded_history = history
+        .lines()
+        .map(|encoded| encoded.replace("\\\\", "\\"))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        decoded_history,
+        vec![escaped_input.to_string(), "/exit".to_string()]
+    );
+    assert!(hook_outputs.lock().expect("hook observations lock").is_empty());
+    assert!(display_events.is_empty());
+    for marker in [
+        "RAW_PRIVATE_TOKEN",
+        "MALFORMED_PRIVATE_TOKEN",
+        "AMBIGUOUS_PRIVATE_TOKEN",
+        "PREFIX_PRIVATE_TOKEN",
+    ] {
+        assert!(!output.contains(marker), "{output}");
+        assert!(!history.contains(marker), "{history}");
+    }
+}
+
+#[tokio::test]
+async fn reload_override_hint_is_sampled_for_each_independent_notice() {
+    let statuses = [
+        OverrideHint::Present,
+        OverrideHint::None,
+        OverrideHint::Unknown,
+    ]
+    .into_iter()
+    .map(|override_hint| EditorStatusPlan {
+        override_hint,
+        ..EditorStatusPlan::default()
+    });
+    let editor = Arc::new(MockConfigEditor::new(
+        statuses,
+        [],
+    ));
+    let scope = scope_with(&CliConfig::default());
+    install_config_editor(&scope, Arc::clone(&editor));
+    install_reload_registry(&scope);
+    install_outcome_reloader(
+        &scope,
+        reload_outcome(ConfigReloadStatus::Applied, 9, Vec::new()),
+    );
+    let (io, mut terminal) = TerminalHarness::new();
+    let (extension, handle) = start(&scope, io).await;
+    terminal.wait_for(PROMPT).await;
+    freeze_reload(&scope);
+
+    send_line_with_prompt(&mut terminal, "/reload").await;
+    terminal.wait_for("config reloaded: Applied (version 9)").await;
+    terminal.wait_for("Configuration overrides are present.").await;
+
+    for (version, prompt) in [(2, "auto-one> "), (3, "auto-two> ")] {
+        let hint_count = terminal.occurrences("Configuration overrides are present.");
+        let config = CliConfig {
+            prompt: prompt.to_string(),
+            ..CliConfig::default()
+        };
+        scope
+            .config_store()
+            .propose_reload(&scope, config_document(&config))
+            .await
+            .expect("automatic config change succeeds");
+        terminal
+            .wait_for(&format!("config reloaded: v{} -> v{version}", version - 1))
+            .await;
+        assert_eq!(
+            terminal.occurrences("Configuration overrides are present."),
+            hint_count,
+            "unavailable hints are omitted from this reload notice"
+        );
+        terminal.wait_for(prompt).await;
+    }
+
+    terminal.send_line("/exit").await;
+    finish_run(handle).await;
+    let output = terminal.drain().await;
+    extension.shutdown(&scope).await.expect("shutdown");
+
+    assert_eq!(editor.status_calls.load(Ordering::SeqCst), 3);
+    assert_eq!(output.matches("Configuration overrides are present.").count(), 1, "{output}");
+}
 
 #[tokio::test]
 async fn close_without_a_shared_handler_never_closes_a_live_session() {
@@ -851,21 +2153,31 @@ async fn close_without_a_shared_handler_never_closes_a_live_session() {
         let scope = scope_with(&CliConfig::default());
         let controller = install_controller(&scope);
         let session = controller
-            .create_session(Some("existing".to_string()), Vec::new(), BTreeMap::new())
+            .create_session(
+                test_operation(&scope),
+                Some("existing".to_string()),
+                Vec::new(),
+                BTreeMap::new(),
+            )
             .await
-            .expect("session exists");
+            .expect("session exists")
+            .outcome;
         if with_registry {
-            install_sessions_registry(&scope);
+            let _ = install_sessions_registry(&scope);
         }
         let (io, mut terminal) = TerminalHarness::new();
         let (extension, handle) = start(&scope, io).await;
         terminal.wait_for(PROMPT).await;
+        if with_registry {
+            terminal.send_line("/new not-fallback").await;
+            terminal.send_line("/reload").await;
+        }
         for line in [
             "/close",
             "/close confirm",
-            "/close confirm s-1",
+            "/close s-1 confirm",
             "/close s-1",
-            "/close confirm s-1 extra",
+            "/close s-1 confirm extra",
             "/exit",
         ] {
             terminal.send_line(line).await;
@@ -874,11 +2186,64 @@ async fn close_without_a_shared_handler_never_closes_a_live_session() {
         let output = terminal.drain().await;
         extension.shutdown(&scope).await.expect("shutdown");
         assert!(output.contains("shared /close command unavailable"), "{output}");
-        assert!(output.contains("/close confirm [id]"), "{output}");
+        assert!(output.contains("/close [<id>] confirm"), "{output}");
         assert!(output.contains("delet"), "{output}");
         assert!(controller.closed_calls().is_empty());
         assert_eq!(controller.list_active_sessions().await.expect("sessions list"), vec![session]);
+        if with_registry {
+            assert!(!output.contains("created session"), "{output}");
+            assert!(!output.contains("config reloader unavailable"), "{output}");
+        }
     }
+}
+#[tokio::test]
+async fn quoted_switch_is_decoded_once_and_malformed_commands_do_not_submit_or_change_focus() {
+    let scope = scope_with(&CliConfig::default());
+    let controller = install_controller(&scope);
+    controller
+        .create_session(
+            test_operation(&scope),
+            Some("first".to_string()),
+            Vec::new(),
+            BTreeMap::new(),
+        )
+        .await
+        .expect("first session creates");
+    controller
+        .create_session(
+            test_operation(&scope),
+            Some("second".to_string()),
+            Vec::new(),
+            BTreeMap::new(),
+        )
+        .await
+        .expect("second session creates");
+    let mut submitted = scope
+        .event_bus()
+        .subscribe(&topics::SESSION_TURN_SUBMITTED, ScopeFilter::All)
+        .expect("submitted topic subscribes");
+
+    let (io, mut terminal) = TerminalHarness::new();
+    let (extension, handle) = start(&scope, io).await;
+    terminal.wait_for(PROMPT).await;
+    terminal.send_line("/switch \"s-2\"").await;
+    terminal.wait_for("focused session s-2").await;
+    terminal.send_line("/switch \"s-1").await;
+    terminal.send_line("prompt after malformed command").await;
+
+    let submitted = tokio::time::timeout(WAIT, submitted.recv())
+        .await
+        .expect("the valid prompt is submitted")
+        .expect("submitted channel is open");
+    assert_eq!(submitted.payload.session_id, SessionId::new("s-2"));
+    assert_eq!(submitted.payload.input, "prompt after malformed command");
+    assert!(controller.closed_calls().is_empty());
+
+    terminal.send_line("/exit").await;
+    finish_run(handle).await;
+    let output = terminal.drain().await;
+    extension.shutdown(&scope).await.expect("shutdown");
+    assert!(!output.contains("focused session s-1"), "{output}");
 }
 
 #[tokio::test]
@@ -890,8 +2255,8 @@ async fn plain_mode_does_not_read_or_write_tui_focus_state() {
     let config = CliConfig { local_state_dir: directory.path().to_path_buf(), ..CliConfig::default() };
     let scope = scope_with(&config);
     let controller = install_controller(&scope);
-    controller.create_session(None, Vec::new(), BTreeMap::new()).await.expect("first session");
-    controller.create_session(None, Vec::new(), BTreeMap::new()).await.expect("second session");
+    controller.create_session(test_operation(&scope), None, Vec::new(), BTreeMap::new()).await.expect("first session");
+    controller.create_session(test_operation(&scope), None, Vec::new(), BTreeMap::new()).await.expect("second session");
     let (io, mut terminal) = TerminalHarness::new();
     let (extension, handle) = start(&scope, io).await;
     terminal.wait_for(PROMPT).await;
@@ -956,7 +2321,7 @@ async fn shared_sessions_command_refreshes_persisted_session_state() {
         extra: serde_json::Map::new(),
     };
     let store = install_session_store(&scope, vec![meta]);
-    install_sessions_registry(&scope);
+    let query_operations = install_sessions_registry(&scope);
 
     let (io, mut terminal) = TerminalHarness::new();
     let (extension, handle) = start(&scope, io).await;
@@ -971,6 +2336,11 @@ async fn shared_sessions_command_refreshes_persisted_session_state() {
 
     assert!(output.contains("registry sessions"), "{output}");
     assert_eq!(store.list_calls(), 2, "startup and registry dispatch refresh the store");
+    assert_eq!(
+        *query_operations.lock().expect("probe observations lock"),
+        vec![None],
+        "a read-only query receives no operation context",
+    );
 }
 
 #[tokio::test]
@@ -978,9 +2348,15 @@ async fn registered_new_focuses_and_submits_to_created_session() {
     let scope = scope_with(&CliConfig::default());
     let controller = install_controller(&scope);
     let a = controller
-        .create_session(Some("alpha".to_string()), Vec::new(), BTreeMap::new())
+        .create_session(
+            test_operation(&scope),
+            Some("alpha".to_string()),
+            Vec::new(),
+            BTreeMap::new(),
+        )
         .await
-        .expect("initial session creates");
+        .expect("initial session creates")
+        .outcome;
     install_new_session_registry(&scope, false);
     let mut submitted = scope
         .event_bus()
@@ -1000,7 +2376,6 @@ async fn registered_new_focuses_and_submits_to_created_session() {
         .expect("submitted channel is open");
     assert_eq!(submitted.payload.session_id, SessionId::new("s-2"));
     assert_eq!(submitted.payload.input, "target created session");
-    assert_eq!(controller.attached_calls(), vec![SessionId::new("s-2")]);
     assert_ne!(a.session_id, submitted.payload.session_id);
 
     terminal.send_line("/exit").await;
@@ -1013,9 +2388,15 @@ async fn registered_new_creation_error_keeps_previous_focus() {
     let scope = scope_with(&CliConfig::default());
     let controller = install_controller(&scope);
     let a = controller
-        .create_session(Some("alpha".to_string()), Vec::new(), BTreeMap::new())
+        .create_session(
+            test_operation(&scope),
+            Some("alpha".to_string()),
+            Vec::new(),
+            BTreeMap::new(),
+        )
         .await
-        .expect("initial session creates");
+        .expect("initial session creates")
+        .outcome;
     install_new_session_registry(&scope, true);
     let mut submitted = scope
         .event_bus()
@@ -1169,6 +2550,7 @@ async fn model_command_reports_missing_focus_and_controller() {
                 metadata,
                 extra: serde_json::Map::new(),
             },
+            operation_id: None,
         },
     )
     .await;
@@ -1190,31 +2572,27 @@ async fn metadata_update_events_refresh_the_focused_session_model() {
     let config = CliConfig::default();
     let scope = scope_with(&config);
     let controller = install_controller(&scope);
+    install_session_store(&scope, Vec::new());
     let (io, mut terminal) = TerminalHarness::new();
     let (extension, handle) = start(&scope, io).await;
     terminal.wait_for(PROMPT).await;
     terminal.send_line("/new model").await;
     terminal.wait_for("created session s-1").await;
 
-    let mut metadata = BTreeMap::new();
-    metadata.insert(
-        session_metadata_keys::MODEL.to_string(),
-        "anthropic/claude-sonnet-4:low".to_string(),
-    );
-    metadata.insert(
-        session_metadata_keys::MODEL_FALLBACKS.to_string(),
-        "openai/o3".to_string(),
-    );
+    let patch = SessionModelPatch {
+        primary: ModelFieldPatch::Set(
+            ModelSpec::parse("anthropic/claude-sonnet-4:low")
+                .expect("primary model spec parses"),
+        ),
+        fallbacks: ModelFieldPatch::Set(
+            ModelSpec::parse_list("openai/o3").expect("fallback model specs parse"),
+        ),
+    };
     let updated = controller
-        .update_session_metadata(&SessionId::new("s-1"), metadata)
+        .patch_session_model(test_operation(&scope), &SessionId::new("s-1"), patch)
         .await
-        .expect("controller updates session metadata");
-    publish(
-        &scope,
-        &topics::SESSION_METADATA_UPDATED,
-        SessionMetadataUpdatedEvent { meta: updated },
-    )
-    .await;
+        .expect("controller patches session model");
+    assert!(updated.outcome.changed);
     terminal.send_line("/model").await;
     terminal
         .wait_for("model override: anthropic/claude-sonnet-4:low")
@@ -1260,8 +2638,19 @@ async fn submits_focused_turn_and_isolates_background_events() {
     config.show_tool_output = true;
     config.show_subagent_tree = true;
     let scope = scope_with(&config);
-    install_controller(&scope);
-    let mut submitted = scope
+    let controller = install_controller(&scope);
+    // The controller inherits the default live-status method, so this discovered session has
+    // no scope binding.
+    controller
+        .create_session(
+            test_operation(&scope),
+            Some("startup".to_string()),
+            Vec::new(),
+            BTreeMap::new(),
+        )
+        .await
+        .expect("startup live session creates");
+    let mut submissions = scope
         .event_bus()
         .subscribe(&topics::SESSION_TURN_SUBMITTED, ScopeFilter::All)
         .expect("submitted topic subscribes");
@@ -1270,15 +2659,13 @@ async fn submits_focused_turn_and_isolates_background_events() {
     let (extension, handle) = start(&scope, io).await;
     terminal.wait_for(PROMPT).await;
 
-    terminal.send_line("/new alpha").await;
-    terminal.wait_for("created session s-1").await;
     terminal.send_line("/new beta").await;
     terminal.wait_for("created session s-2").await;
     terminal.send_line("/switch s-1").await;
     terminal.wait_for("focused session s-1").await;
     terminal.send_line("hello").await;
 
-    let submitted = tokio::time::timeout(WAIT, submitted.recv())
+    let submitted = tokio::time::timeout(WAIT, submissions.recv())
         .await
         .expect("submission is published")
         .expect("submitted channel is open");
@@ -1381,8 +2768,9 @@ async fn submits_focused_turn_and_isolates_background_events() {
             depth: 0,
             context_mode: ContextMode::Isolated,
             task_summary: "inspect".to_string(),
+            operation_id: None,
         },
-    )
+        )
     .await;
     publish(
         &scope,
@@ -1395,8 +2783,9 @@ async fn submits_focused_turn_and_isolates_background_events() {
             output: "done".to_string(),
             total_usage: TokenUsage::default(),
             turn_metrics: None,
+            operation_id: None,
         },
-    )
+        )
     .await;
     terminal.wait_for("[tool] read started").await;
     terminal.wait_for("tool-data").await;
@@ -1413,6 +2802,32 @@ async fn submits_focused_turn_and_isolates_background_events() {
     terminal
         .wait_for_occurrences(PROMPT, prompts_before + 1)
         .await;
+    terminal.send_line("second prompt").await;
+    let second_submission = tokio::time::timeout(WAIT, submissions.recv())
+        .await
+        .expect("the completed session accepts another prompt")
+        .expect("submitted channel is open")
+        .payload
+        .clone();
+    assert_eq!(second_submission.session_id, session_one);
+    assert_eq!(second_submission.input, "second prompt");
+    assert_ne!(second_submission.turn_id, turn_id);
+    publish(
+        &scope,
+        &topics::SESSION_TURN_COMPLETED,
+        completion(
+            &session_one,
+            &second_submission.turn_id,
+            TurnCompletionStatus::Completed,
+            None,
+            None,
+        ),
+    )
+    .await;
+    terminal
+        .wait_for_occurrences(PROMPT, prompts_before + 2)
+        .await;
+
 
     terminal.send_line("/exit").await;
     finish_run(handle).await;
@@ -2084,8 +3499,9 @@ async fn closed_session_error_notices_do_not_deduplicate_into_a_reused_session_i
         SessionClosedEvent {
             session_id: session_id.clone(),
             reason: "test close".to_string(),
+            operation_id: None,
         },
-    )
+        )
     .await;
     terminal.wait_for("session s-1 closed (test close)").await;
     publish(
@@ -2101,6 +3517,7 @@ async fn closed_session_error_notices_do_not_deduplicate_into_a_reused_session_i
                 extra: serde_json::Map::new(),
             },
             scope_id: scope.id(),
+            operation_id: None,
         },
     )
     .await;
@@ -2643,6 +4060,7 @@ async fn hot_reload_updates_config_live_and_persists_history_on_shutdown() {
             depth: 0,
             context_mode: ContextMode::Isolated,
             task_summary: "hidden".to_string(),
+            operation_id: None,
         },
     )
     .await;
@@ -2731,6 +4149,7 @@ async fn hot_reload_updates_config_live_and_persists_history_on_shutdown() {
             depth: 0,
             context_mode: ContextMode::Isolated,
             task_summary: "audit".to_string(),
+            operation_id: None,
         },
     )
     .await;
@@ -2738,32 +4157,46 @@ async fn hot_reload_updates_config_live_and_persists_history_on_shutdown() {
     terminal.wait_for("[tool] post_tool ok (5 ms)").await;
     terminal.wait_for("[subagent] child-1 spawned: audit").await;
 
+    let config_prompt_count = terminal.occurrences("live> ");
     terminal.send_line("/config").await;
-    terminal.wait_for("config v2\n").await;
-    terminal.wait_for("\"enable_syntax_highlighting\": true").await;
-    terminal.wait_for("\"enable_mouse_scroll\": true").await;
-    terminal.wait_for("\"prompt\": \"live> \"").await;
-    for resolved_template in [
-        "\"top_status_bar\": [",
-        "\"resolved shared top\"",
-        "\"status_bar\": [",
-        "\"resolved shared bottom\"",
-        "\"turn_footer\": [",
-        "\"resolved shared footer\"",
-    ] {
-        terminal.wait_for(resolved_template).await;
-    }
+    terminal
+        .wait_for("No safely presentable settings.")
+        .await;
+    terminal
+        .wait_for_occurrences("live> ", config_prompt_count + 1)
+        .await;
+    terminal.drain_available();
+    let sensitive_config_input = "/config set private.api_key = fixture-only-sensitive-token";
+    let prompt_count = terminal.occurrences("live> ");
+    terminal.send_line(sensitive_config_input).await;
+    terminal
+        .wait_for_occurrences("live> ", prompt_count + 1)
+        .await;
     terminal.send_line("/help").await;
     terminal.wait_for("commands:").await;
     terminal.send_line("/exit").await;
 
     finish_run(handle).await;
+    let terminal_output = terminal.drain().await;
     extension.shutdown(&scope).await.expect("shutdown");
+    assert!(
+        !terminal_output.contains("fixture-only-sensitive-token"),
+        "private config input must not be rendered: {}",
+        terminal_output
+    );
 
     let history = std::fs::read_to_string(&history_path).expect("history file is persisted");
-    for expected in ["/config", "/help", "/exit"] {
+    for expected in ["/help", "/exit"] {
         assert!(history.contains(expected), "history missing {expected:?}: {history}");
     }
+    assert!(
+        !history.contains("/config"),
+        "private config commands must not be persisted: {history}"
+    );
+    assert!(
+        !history.contains("fixture-only-sensitive-token"),
+        "raw config input must not be persisted: {history}"
+    );
     assert!(
         !history.contains("/new alpha"),
         "None-era input must not migrate into the enabled history file: {history}"
@@ -3071,6 +4504,74 @@ async fn failed_explicit_reload_still_retries_history_once() {
     assert_eq!(read_history(&path), "beta\n/exit\n");
 }
 
+// Spec: CLI-API-04
+#[tokio::test]
+async fn registered_unchanged_reload_recovers_repaired_history() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let path = directory.path().join("history-a");
+    std::fs::create_dir(&path).expect("history directory fixture");
+
+    let config = CliConfig {
+        history_file: Some(path.clone()),
+        ..CliConfig::default()
+    };
+    let scope = scope_with(&config);
+    install_reload_registry(&scope);
+    install_outcome_reloader(
+        &scope,
+        reload_outcome(ConfigReloadStatus::Unchanged, 2, Vec::new()),
+    );
+
+    let (io, mut terminal) = TerminalHarness::new();
+    let (extension, handle) = start(&scope, io).await;
+    terminal.wait_for("could not be loaded").await;
+    std::fs::remove_dir(&path).expect("unreadable fixture is removable");
+    write_history(&path, "repaired\n");
+
+    terminal.send_line("/reload").await;
+    terminal
+        .wait_for("config reloaded: Unchanged (version 2)")
+        .await;
+    terminal.send_line("/exit").await;
+
+    finish_run(handle).await;
+    extension.shutdown(&scope).await.expect("shutdown");
+    assert_eq!(read_history(&path), "repaired\n/exit\n");
+    assert_no_temporary_history_files(directory.path());
+}
+
+// Spec: CLI-API-04
+#[tokio::test]
+async fn registered_failed_reload_still_recovers_repaired_history() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let path = directory.path().join("history-a");
+    std::fs::create_dir(&path).expect("history directory fixture");
+
+    let config = CliConfig {
+        history_file: Some(path.clone()),
+        ..CliConfig::default()
+    };
+    let scope = scope_with(&config);
+    install_reload_registry(&scope);
+    install_failing_reloader(&scope, "simulated reload failure");
+
+    let (io, mut terminal) = TerminalHarness::new();
+    let (extension, handle) = start(&scope, io).await;
+    terminal.wait_for("could not be loaded").await;
+    std::fs::remove_dir(&path).expect("unreadable fixture is removable");
+    write_history(&path, "repaired\n");
+
+    terminal.send_line("/reload").await;
+    terminal.wait_for("simulated reload failure").await;
+    terminal.send_line("/exit").await;
+
+    finish_run(handle).await;
+    extension.shutdown(&scope).await.expect("shutdown");
+    assert_eq!(read_history(&path), "repaired\n/exit\n");
+    assert_no_temporary_history_files(directory.path());
+}
+
+
 #[tokio::test]
 async fn invalid_frontend_cli_config_is_rejected_by_the_validate_hook() {
     let config = CliConfig::default();
@@ -3345,32 +4846,47 @@ fn factory_and_ordering_metadata_match_the_contract() {
 // --- CLI-API-05 / CLI-ACC-12: checkpoint participation, drain windows, and history restore ---
 
 struct GatedReloader {
+    scope: Scope,
     entered: Arc<Notify>,
     release: Arc<Notify>,
 }
 
 #[async_trait]
-impl ConfigReloader for GatedReloader {
-    async fn reload_now(&self) -> CoreResult<ConfigReloadOutcome> {
+impl OperationReloader for GatedReloader {
+    async fn reload_operation(
+        &self,
+        operation: OperationContext,
+    ) -> CoreResult<OperationResult<ConfigReloadOutcome>> {
         self.entered.notify_one();
         self.release.notified().await;
-        Ok(reload_outcome(
-            ConfigReloadStatus::Unchanged,
-            1,
-            Vec::new(),
-        ))
+        let operation_id = operation.operation_id().clone();
+        let outcome = reload_outcome(ConfigReloadStatus::Unchanged, 1, Vec::new());
+        operation.notify_reload_terminal(ReloadTerminalStatus::Unchanged, Some(outcome.version));
+        complete_test_operation(
+            &self.scope,
+            operation,
+            "config.reload",
+            ActivityStatus::NoOp,
+            None,
+        )
+        .await?;
+        Ok(OperationResult {
+            operation_id,
+            outcome,
+        })
     }
 }
 
 fn install_gated_reloader(scope: &Scope) -> (Arc<Notify>, Arc<Notify>) {
     let entered = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
-    let reloader: Arc<dyn ConfigReloader> = Arc::new(GatedReloader {
+    let reloader: Arc<dyn OperationReloader> = Arc::new(GatedReloader {
+        scope: scope.clone(),
         entered: Arc::clone(&entered),
         release: Arc::clone(&release),
     });
     scope
-        .register_service::<dyn ConfigReloader>(reloader)
+        .register_service::<dyn OperationReloader>(reloader)
         .expect("gated reloader service registers once");
     (entered, release)
 }
@@ -3492,6 +5008,46 @@ async fn stop_ingress_returns_before_gated_reload_and_drain_producers_joins_it()
     tokio::time::timeout(WAIT, drain)
         .await
         .expect("DrainProducers joins the admitted reload")
+        .expect("DrainProducers succeeds");
+
+    terminal.wait_for("config reloaded: Unchanged (version 1)").await;
+    assert!(controller.cancelled_calls().is_empty());
+    assert!(!scope.cancellation().is_cancelled());
+
+    scope.cancel();
+    finish_run(handle).await;
+    extension.shutdown(&scope).await.expect("shutdown");
+}
+
+// Spec: CLI-API-05
+#[tokio::test]
+async fn registered_reload_is_admitted_and_joined_by_drain_producers() {
+    let config = CliConfig::default();
+    let scope = scope_with(&config);
+    let controller = install_controller(&scope);
+    install_reload_registry(&scope);
+    let (entered, release) = install_gated_reloader(&scope);
+
+    let (io, mut terminal) = TerminalHarness::new();
+    let (extension, handle) = start(&scope, io).await;
+    terminal.wait_for(PROMPT).await;
+    terminal.send_line("/reload").await;
+    tokio::time::timeout(WAIT, entered.notified())
+        .await
+        .expect("registered reload call entered its gate");
+
+    tokio::time::timeout(WAIT, extension.quiesce(&scope, QuiescePhase::StopIngress))
+        .await
+        .expect("StopIngress must not wait for the admitted registered reload")
+        .expect("StopIngress succeeds");
+    assert!(!scope.cancellation().is_cancelled());
+
+    let mut drain = Box::pin(extension.quiesce(&scope, QuiescePhase::DrainProducers));
+    assert_future_pending(&mut drain, "DrainProducers").await;
+    release.notify_one();
+    tokio::time::timeout(WAIT, drain)
+        .await
+        .expect("DrainProducers joins the admitted registered reload")
         .expect("DrainProducers succeeds");
 
     terminal.wait_for("config reloaded: Unchanged (version 1)").await;

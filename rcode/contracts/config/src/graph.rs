@@ -1,0 +1,1941 @@
+//! Owner-static typed configuration graph and exact metadata queries (`CQC-API-01..02`).
+use rcode_core::{
+    ConfigComparator, ConfigDocument, ConfigPath, ConfigResolutionContext, ConfigSnapshot,
+    CoreError, CoreResult,
+};
+use std::any::{Any, TypeId};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fmt;
+use std::hash::{Hash, Hasher};
+use std::marker::PhantomData;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+/// Stable semantic identity for a typed fact; it is never a configuration path (`CQC-API-01`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct FactId(&'static str);
+
+impl FactId {
+    pub const fn new(name: &'static str) -> Self {
+        Self(name)
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        self.0
+    }
+}
+
+/// A typed, stable semantic fact key (`CQC-API-01`).
+pub struct FactKey<T> {
+    id: FactId,
+    marker: PhantomData<fn() -> T>,
+}
+
+impl<T> FactKey<T> {
+    pub const fn new(name: &'static str) -> Self {
+        Self { id: FactId::new(name), marker: PhantomData }
+    }
+
+    pub const fn id(&self) -> FactId {
+        self.id
+    }
+}
+
+impl<T> Copy for FactKey<T> {}
+impl<T> Clone for FactKey<T> {
+    fn clone(&self) -> Self { *self }
+}
+impl<T> PartialEq for FactKey<T> {
+    fn eq(&self, other: &Self) -> bool { self.id == other.id }
+}
+impl<T> Eq for FactKey<T> {}
+impl<T> Hash for FactKey<T> {
+    fn hash<H: Hasher>(&self, state: &mut H) { self.id.hash(state); }
+}
+impl<T> fmt::Debug for FactKey<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { self.id.fmt(f) }
+}
+
+/// An owner-local stable identity for one declared configuration field (`CQC-API-01`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct FieldKey(&'static str);
+
+impl FieldKey {
+    pub const fn new(name: &'static str) -> Self { Self(name) }
+
+    pub const fn name(self) -> &'static str { self.0 }
+}
+
+/// An exact static configuration path. It performs no normalization or prefix matching (`CQC-API-01`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct FieldPath(&'static [&'static str]);
+
+impl FieldPath {
+    pub const fn new(segments: &'static [&'static str]) -> Self { Self(segments) }
+
+    pub const fn segments(self) -> &'static [&'static str] { self.0 }
+
+    pub fn to_core_path(self) -> CoreResult<ConfigPath> {
+        ConfigPath::new(self.0.iter().copied())
+    }
+
+    fn is_valid(self) -> bool {
+        !self.0.is_empty() && self.0.iter().all(|segment| !segment.is_empty())
+    }
+
+    fn display_id(self) -> String { self.0.join(".") }
+
+    fn matches_core_path(self, path: &ConfigPath) -> bool {
+        self.0.len() == path.segments().len()
+            && self.0.iter().zip(path.segments()).all(|(left, right)| *left == right.as_str())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SectionAbsent { Defaults, Empty, Reject, OwnerSpecific(&'static str) }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SectionNull { TreatAsAbsent, Reject, OwnerSpecific(&'static str) }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PartialSection { FillFieldDefaults, RequireComplete, OwnerSpecific(&'static str) }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnknownFields { Reject, Ignore, OwnerSpecific(&'static str) }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FieldAbsent { Required, DefaultFact, Optional, OwnerSpecific(&'static str) }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FieldNull { Reject, TreatAsAbsent, ExplicitNone, OwnerSpecific(&'static str) }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DisclosurePolicy { Withhold, OwnerSafeProjection }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PersistenceSensitivity { Ordinary, Sensitive, Credential }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ApplyTiming {
+    Immediate,
+    NextUse,
+    NextTurn,
+    NewSession,
+    Restart,
+    OwnerDefined(&'static str),
+}
+
+/// Restart behavior bound to the exact field path and Core comparator (`CQC-API-01`).
+#[derive(Clone, Copy)]
+pub struct RestartDeclaration {
+    pub path: FieldPath,
+    pub comparator_id: &'static str,
+    pub comparator: ConfigComparator,
+}
+
+impl fmt::Debug for RestartDeclaration {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RestartDeclaration")
+            .field("path", &self.path)
+            .field("comparator_id", &self.comparator_id)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Metadata for one field's exact owner-declared semantics (`CQC-API-01`).
+#[derive(Clone, Debug)]
+pub struct FieldDeclaration {
+    pub key: FieldKey,
+    pub path: FieldPath,
+    pub final_value: FactId,
+    pub default_value: Option<FactId>,
+    pub absent: FieldAbsent,
+    pub null: FieldNull,
+    pub apply: ApplyTiming,
+    pub restart: Option<RestartDeclaration>,
+    pub disclosure: DisclosurePolicy,
+    pub persistence_sensitivity: PersistenceSensitivity,
+}
+
+impl FieldDeclaration {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        key: FieldKey,
+        path: FieldPath,
+        final_value: FactId,
+        default_value: Option<FactId>,
+        absent: FieldAbsent,
+        null: FieldNull,
+        apply: ApplyTiming,
+        restart: Option<RestartDeclaration>,
+        disclosure: DisclosurePolicy,
+        persistence_sensitivity: PersistenceSensitivity,
+    ) -> Self {
+        Self { key, path, final_value, default_value, absent, null, apply, restart, disclosure, persistence_sensitivity }
+    }
+}
+
+/// Owner-static policy and exact field declarations (`CQC-API-01`).
+#[derive(Clone, Debug)]
+pub struct OwnerDeclaration {
+    pub owner: &'static str,
+    pub namespace: &'static str,
+    pub validator_id: &'static str,
+    pub section_absent: SectionAbsent,
+    pub section_null: SectionNull,
+    pub partial_section: PartialSection,
+    pub unknown_fields: UnknownFields,
+    pub fields: Vec<FieldDeclaration>,
+}
+
+impl OwnerDeclaration {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        owner: &'static str,
+        namespace: &'static str,
+        validator_id: &'static str,
+        section_absent: SectionAbsent,
+        section_null: SectionNull,
+        partial_section: PartialSection,
+        unknown_fields: UnknownFields,
+        fields: Vec<FieldDeclaration>,
+    ) -> Self {
+        Self { owner, namespace, validator_id, section_absent, section_null, partial_section, unknown_fields, fields }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InputKind { Required, Optional }
+
+/// A statically typed required or optional fact edge (`CQC-API-01`).
+#[derive(Clone, Copy)]
+pub struct InputDeclaration {
+    key: FactId,
+    type_id: TypeId,
+    kind: InputKind,
+}
+
+impl InputDeclaration {
+    pub fn required<T: Send + Sync + 'static>(key: FactKey<T>) -> Self {
+        Self { key: key.id(), type_id: TypeId::of::<T>(), kind: InputKind::Required }
+    }
+
+    pub fn optional<T: Send + Sync + 'static>(key: FactKey<T>) -> Self {
+        Self { key: key.id(), type_id: TypeId::of::<T>(), kind: InputKind::Optional }
+    }
+
+    pub const fn key(self) -> FactId { self.key }
+
+    pub const fn is_optional(self) -> bool { matches!(self.kind, InputKind::Optional) }
+}
+
+/// Candidate-bound raw document access and producer context (`CQC-API-01`, `CQC-ACC-03`).
+pub struct Candidate<'a> {
+    document: &'a ConfigDocument,
+    context: &'a ConfigResolutionContext,
+    raw_fields: &'a [DeclaredField],
+}
+
+impl Candidate<'_> {
+    pub fn with_raw_field<R>(
+        &self,
+        field: &FieldKey,
+        read: impl FnOnce(&ConfigDocument, &FieldPath) -> CoreResult<R>,
+    ) -> CoreResult<R> {
+        let Some(declaration) = self.raw_fields.iter().find(|declared| declared.key == *field) else {
+            return Err(CoreError::Config("fact attempted to read an undeclared configuration field".to_string()));
+        };
+        read(self.document, &declaration.path)
+    }
+
+    pub fn context(&self) -> &ConfigResolutionContext { self.context }
+}
+
+/// Synchronous, deterministic producer function bound to its exact declared inputs (`CQC-API-01`).
+pub type Compute<T> = for<'a> fn(&Candidate<'a>, &DeclaredInputs<'a>) -> CoreResult<T>;
+
+/// A typed producer declaration registered by its owner (`CQC-API-01`).
+pub struct FactDeclaration<T: Send + Sync + 'static> {
+    key: FactKey<T>,
+    context: ConfigResolutionContext,
+    raw_fields: Vec<FieldKey>,
+    inputs: Vec<InputDeclaration>,
+    compute: Compute<T>,
+}
+
+impl<T: Send + Sync + 'static> FactDeclaration<T> {
+    pub fn new(
+        key: FactKey<T>,
+        context: ConfigResolutionContext,
+        raw_fields: impl IntoIterator<Item = FieldKey>,
+        inputs: impl IntoIterator<Item = InputDeclaration>,
+        compute: Compute<T>,
+    ) -> Self {
+        Self { key, context, raw_fields: raw_fields.into_iter().collect(), inputs: inputs.into_iter().collect(), compute }
+    }
+
+    fn into_record(self) -> RegisteredFact {
+        let inputs = self.inputs.into_iter().map(InputEdge::from).collect();
+        RegisteredFact {
+            id: self.key.id(),
+            type_id: TypeId::of::<T>(),
+            context: Arc::new(self.context),
+            raw_fields: self.raw_fields,
+            inputs,
+            compute: Arc::new(TypedCompute(self.compute)),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct InputEdge { key: FactId, type_id: TypeId, kind: InputKind }
+
+impl From<InputDeclaration> for InputEdge {
+    fn from(value: InputDeclaration) -> Self { Self { key: value.key, type_id: value.type_id, kind: value.kind } }
+}
+
+trait ErasedCompute: Send + Sync {
+    fn run(&self, candidate: &Candidate<'_>, inputs: &DeclaredInputs<'_>) -> CoreResult<ErasedValue>;
+}
+
+struct TypedCompute<T: Send + Sync + 'static>(Compute<T>);
+
+impl<T: Send + Sync + 'static> ErasedCompute for TypedCompute<T> {
+    fn run(&self, candidate: &Candidate<'_>, inputs: &DeclaredInputs<'_>) -> CoreResult<ErasedValue> {
+        (self.0)(candidate, inputs).map(|value| Arc::new(value) as ErasedValue)
+    }
+}
+
+type ErasedValue = Arc<dyn Any + Send + Sync>;
+
+struct RegisteredFact {
+    id: FactId,
+    type_id: TypeId,
+    context: Arc<ConfigResolutionContext>,
+    raw_fields: Vec<FieldKey>,
+    inputs: Vec<InputEdge>,
+    compute: Arc<dyn ErasedCompute>,
+}
+
+impl Clone for RegisteredFact {
+    fn clone(&self) -> Self {
+        Self {
+            id: self.id,
+            type_id: self.type_id,
+            context: Arc::clone(&self.context),
+            raw_fields: self.raw_fields.clone(),
+            inputs: self.inputs.clone(),
+            compute: Arc::clone(&self.compute),
+        }
+    }
+}
+
+/// A static presentation identity: public name and exact configuration path (`CQC-API-02`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct PresentationKey {
+    name: &'static str,
+    path: FieldPath,
+}
+
+impl PresentationKey {
+    pub const fn new(name: &'static str, path: FieldPath) -> Self { Self { name, path } }
+
+    pub const fn name(self) -> &'static str { self.name }
+
+    pub const fn path(self) -> FieldPath { self.path }
+}
+
+/// Owner-static roots for one safe presentation row (`CQC-API-02`).
+#[derive(Clone, Debug)]
+pub struct PresentationDeclaration {
+    pub key: PresentationKey,
+    pub fact_roots: Vec<FactId>,
+    pub field_roots: Vec<FieldKey>,
+}
+
+impl PresentationDeclaration {
+    pub fn new(
+        key: PresentationKey,
+        fact_roots: impl IntoIterator<Item = FactId>,
+        field_roots: impl IntoIterator<Item = FieldKey>,
+    ) -> Self {
+        Self { key, fact_roots: fact_roots.into_iter().collect(), field_roots: field_roots.into_iter().collect() }
+    }
+}
+
+/// An exact field identity and path included in verified metadata (`CQC-API-02`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct DeclaredField {
+    key: FieldKey,
+    path: FieldPath,
+}
+
+impl DeclaredField {
+    pub const fn key(&self) -> &FieldKey { &self.key }
+
+    pub const fn path(&self) -> &FieldPath { &self.path }
+}
+
+/// Complete verified transitive closure for one registered presentation key (`CQC-API-02`).
+#[derive(Clone, Debug)]
+pub struct PresentationMetadata {
+    key: PresentationKey,
+    fact_closure: Vec<FactId>,
+    field_closure: Vec<DeclaredField>,
+    restart_paths: Vec<FieldPath>,
+}
+
+impl PresentationMetadata {
+    pub const fn key(&self) -> &PresentationKey { &self.key }
+
+    pub fn fact_closure(&self) -> &[FactId] { &self.fact_closure }
+
+    pub fn field_closure(&self) -> &[DeclaredField] { &self.field_closure }
+
+    pub fn restart_paths(&self) -> &[FieldPath] { &self.restart_paths }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum BindingGraphErrorKind {
+    InvalidDeclaration,
+    DuplicateOwner,
+    DuplicateField,
+    DuplicateProducer,
+    MissingRequiredProducer,
+    TypeMismatch,
+    DependencyCycle,
+    DuplicatePresentationKey,
+    DuplicatePresentationPath,
+}
+
+impl BindingGraphErrorKind {
+    fn label(self) -> &'static str {
+        match self {
+            Self::InvalidDeclaration => "invalid declaration",
+            Self::DuplicateOwner => "duplicate owner",
+            Self::DuplicateField => "duplicate field",
+            Self::DuplicateProducer => "duplicate producer",
+            Self::MissingRequiredProducer => "missing required producer",
+            Self::TypeMismatch => "fact type mismatch",
+            Self::DependencyCycle => "fact dependency cycle",
+            Self::DuplicatePresentationKey => "duplicate presentation key",
+            Self::DuplicatePresentationPath => "duplicate presentation path",
+        }
+    }
+}
+
+/// Stable value-free whole-graph verification failure (`CQC-API-01`, `CQC-ACC-02`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BindingGraphError {
+    kind: BindingGraphErrorKind,
+    ids: Vec<String>,
+}
+
+impl BindingGraphError {
+    pub fn kind(&self) -> BindingGraphErrorKind { self.kind }
+
+    pub fn ids(&self) -> &[String] { &self.ids }
+}
+
+impl fmt::Display for BindingGraphError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.kind.label())?;
+        if !self.ids.is_empty() {
+            write!(f, ": {}", self.ids.join(", "))?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for BindingGraphError {}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct GraphIssue { kind: BindingGraphErrorKind, ids: Vec<String> }
+
+impl GraphIssue {
+    fn new(kind: BindingGraphErrorKind, ids: impl IntoIterator<Item = String>) -> Self {
+        let mut ids: Vec<_> = ids.into_iter().collect();
+        ids.sort();
+        ids.dedup();
+        Self { kind, ids }
+    }
+}
+
+struct OwnerToken { _identity: u8 }
+
+struct OwnerRecord {
+    token: Arc<OwnerToken>,
+    declaration: OwnerDeclaration,
+    facts: Vec<RegisteredFact>,
+    presentations: Vec<PresentationDeclaration>,
+}
+
+impl Clone for OwnerRecord {
+    fn clone(&self) -> Self {
+        Self {
+            token: Arc::clone(&self.token),
+            declaration: self.declaration.clone(),
+            facts: self.facts.iter().map(RegisteredFact::clone).collect(),
+            presentations: self.presentations.clone(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct RegistryState { owners: Vec<OwnerRecord> }
+
+#[derive(Default)]
+struct RegistryIdentity { _identity: u8 }
+
+#[derive(Default)]
+struct RegistryInner {
+    state: Mutex<RegistryState>,
+    identity: Arc<RegistryIdentity>,
+}
+
+/// Composition-scoped mutable registration root (`CQC-API-01`).
+#[derive(Clone, Default)]
+pub struct BindingRegistry { inner: Arc<RegistryInner> }
+
+impl BindingRegistry {
+    pub fn new() -> Self { Self::default() }
+
+    pub fn register_owner(&self, declaration: OwnerDeclaration) -> OwnerRegistration {
+        let token = Arc::new(OwnerToken { _identity: 0 });
+        lock_recover(&self.inner.state).owners.push(OwnerRecord {
+            token: Arc::clone(&token), declaration, facts: Vec::new(), presentations: Vec::new(),
+        });
+        OwnerRegistration { registry: Arc::clone(&self.inner), token }
+    }
+
+    /// Verifies the entire graph read-only before any fact computation (`CQC-API-01`, `CQC-ACC-01..02`).
+    pub fn verify(&self) -> Result<BindingGraph, BindingGraphError> {
+        let owners = lock_recover(&self.inner.state).owners.clone();
+        verify_owners(owners, Arc::clone(&self.inner.identity))
+    }
+    /// Returns verified metadata for one exact registered presentation path.
+    pub fn presentation_for_path(
+        &self,
+        path: &ConfigPath,
+    ) -> Result<Option<PresentationMetadata>, BindingGraphError> {
+        let graph = self.verify()?;
+        Ok(graph.presentation_for_path(path).cloned())
+    }
+
+    /// Returns all explicitly registered safe presentation metadata in deterministic key order.
+    pub fn presentation_metadata(&self) -> Result<Vec<PresentationMetadata>, BindingGraphError> {
+        let graph = self.verify()?;
+        Ok(graph.presentation_metadata_iter().cloned().collect())
+    }
+
+    /// Returns sensitivity for one exact declared leaf, independent of disclosure policy.
+    pub fn persistence_sensitivity(
+        &self,
+        path: &ConfigPath,
+    ) -> Result<Option<PersistenceSensitivity>, BindingGraphError> {
+        let graph = self.verify()?;
+        Ok(graph.persistence_sensitivity(path))
+    }
+}
+
+/// Owner-bound registration handle for facts, presentation roots, and exact-candidate evaluations (`CQC-API-01..02`).
+#[derive(Clone)]
+pub struct OwnerRegistration {
+    registry: Arc<RegistryInner>,
+    token: Arc<OwnerToken>,
+}
+
+impl OwnerRegistration {
+    pub fn register_fact<T: Send + Sync + 'static>(&self, fact: FactDeclaration<T>) -> CoreResult<()> {
+        let mut state = lock_recover(&self.registry.state);
+        let Some(owner) = state.owners.iter_mut().find(|owner| Arc::ptr_eq(&owner.token, &self.token)) else {
+            return Err(CoreError::Config("owner registration is not part of this composition".to_string()));
+        };
+        owner.facts.push(fact.into_record());
+        Ok(())
+    }
+
+    pub fn register_presentation(&self, declaration: PresentationDeclaration) -> CoreResult<()> {
+        let mut state = lock_recover(&self.registry.state);
+        let Some(owner) = state.owners.iter_mut().find(|owner| Arc::ptr_eq(&owner.token, &self.token)) else {
+            return Err(CoreError::Config("owner registration is not part of this composition".to_string()));
+        };
+        owner.presentations.push(declaration);
+        Ok(())
+    }
+
+    /// Creates a fresh memoized evaluation of the exact supplied snapshot (`CQC-API-01`, `CQC-ACC-04`).
+    pub fn evaluation(&self, graph: &BindingGraph, snapshot: Arc<ConfigSnapshot>) -> CoreResult<OwnerEvaluation> {
+        let Some(owner_index) = graph.inner.owners.iter().position(|owner| Arc::ptr_eq(&owner.token, &self.token)) else {
+            return Err(CoreError::Config("owner is not present in the verified binding graph".to_string()));
+        };
+        Ok(OwnerEvaluation::new(graph.clone(), owner_index, snapshot, None))
+    }
+}
+
+struct VerifiedOwner {
+    token: Arc<OwnerToken>,
+    declaration: OwnerDeclaration,
+    facts: Vec<RegisteredFact>,
+    presentations: Vec<PresentationDeclaration>,
+}
+
+struct Producer {
+    type_id: TypeId,
+    context: Arc<ConfigResolutionContext>,
+    raw_fields: Vec<DeclaredField>,
+    inputs: Vec<InputEdge>,
+    compute: Arc<dyn ErasedCompute>,
+}
+
+struct VerifiedPresentation {
+    owner_index: usize,
+    metadata: PresentationMetadata,
+    fact_roots: BTreeSet<FactId>,
+}
+
+struct VerifiedGraph {
+    registry_identity: Arc<RegistryIdentity>,
+    owners: Vec<VerifiedOwner>,
+    producers: BTreeMap<FactId, Producer>,
+    presentations: BTreeMap<PresentationKey, VerifiedPresentation>,
+    fields_by_path: BTreeMap<FieldPath, FieldDeclaration>,
+    restart_by_path: BTreeMap<FieldPath, RestartDeclaration>,
+}
+
+/// Immutable, cloneable result of whole-graph verification (`CQC-API-01..02`).
+///
+/// Clones share only verified graph data. Each evaluation owns an independent candidate-local memo.
+#[derive(Clone)]
+pub struct BindingGraph { inner: Arc<VerifiedGraph> }
+
+/// Compatibility name for the verified immutable binding graph.
+pub type FinalizedBindings = BindingGraph;
+
+impl BindingGraph {
+    fn presentation_for_path(&self, path: &ConfigPath) -> Option<&PresentationMetadata> {
+        self.inner.presentations.values()
+            .find(|presentation| presentation.metadata.key.path.matches_core_path(path))
+            .map(|presentation| &presentation.metadata)
+    }
+
+    pub(crate) fn presentation_metadata(&self, key: &PresentationKey) -> Option<&PresentationMetadata> {
+        self.inner.presentations.get(key).map(|presentation| &presentation.metadata)
+    }
+    pub(crate) fn presentation_owner_matches(
+        &self,
+        owner: &OwnerRegistration,
+        key: &PresentationKey,
+    ) -> CoreResult<bool> {
+        if !Arc::ptr_eq(&self.inner.registry_identity, &owner.registry.identity) {
+            return Err(CoreError::Config(
+                "presentation owner registration belongs to another composition".to_string(),
+            ));
+        }
+        let Some(owner_index) = self.inner.owners.iter()
+            .position(|verified| Arc::ptr_eq(&verified.token, &owner.token))
+        else {
+            return Err(CoreError::Config(
+                "presentation owner registration is not in the verified graph".to_string(),
+            ));
+        };
+        Ok(self.inner.presentations.get(key)
+            .is_some_and(|presentation| presentation.owner_index == owner_index))
+    }
+
+    pub(crate) fn verify_presentation_owner(
+        &self,
+        owner: &OwnerRegistration,
+        key: &PresentationKey,
+    ) -> CoreResult<()> {
+        if self.presentation_owner_matches(owner, key)? {
+            Ok(())
+        } else {
+            Err(CoreError::Config(
+                "presentation key is not registered to this owner".to_string(),
+            ))
+        }
+    }
+
+    /// Borrows every verified presentation in deterministic key order.
+    pub fn presentation_metadata_iter(&self) -> impl Iterator<Item = &PresentationMetadata> {
+        self.inner.presentations.values().map(|presentation| &presentation.metadata)
+    }
+
+    /// Returns only an exact registered leaf classification; unknown paths remain unowned.
+    fn persistence_sensitivity(&self, path: &ConfigPath) -> Option<PersistenceSensitivity> {
+        self.inner.fields_by_path.iter()
+            .find(|(field_path, _)| field_path.matches_core_path(path))
+            .map(|(_, field)| field.persistence_sensitivity)
+    }
+
+    /// Returns exact restart comparator metadata, without path-prefix inference.
+    pub fn restart_declaration_for_path(&self, path: &ConfigPath) -> Option<&RestartDeclaration> {
+        self.inner.restart_by_path.iter()
+            .find(|(field_path, _)| field_path.matches_core_path(path))
+            .map(|(_, restart)| restart)
+    }
+
+    pub(crate) fn evaluation_for_presentation(
+        &self,
+        snapshot: Arc<ConfigSnapshot>,
+        key: &PresentationKey,
+    ) -> CoreResult<OwnerEvaluation> {
+        let Some(presentation) = self.inner.presentations.get(key) else {
+            return Err(CoreError::Config("presentation key is not registered".to_string()));
+        };
+        Ok(OwnerEvaluation::new(
+            self.clone(),
+            presentation.owner_index,
+            snapshot,
+            Some(presentation.fact_roots.clone()),
+        ))
+    }
+}
+
+/// Exact-snapshot fact evaluation with a local memo, never shared across candidates (`CQC-API-01`, `CQC-ACC-04`).
+pub struct OwnerEvaluation {
+    graph: BindingGraph,
+    owner_index: usize,
+    snapshot: Arc<ConfigSnapshot>,
+    memo: RefCell<HashMap<FactId, ErasedValue>>,
+    in_progress: RefCell<HashSet<FactId>>,
+    presentation_roots: Option<BTreeSet<FactId>>,
+}
+
+impl OwnerEvaluation {
+    fn new(
+        graph: BindingGraph,
+        owner_index: usize,
+        snapshot: Arc<ConfigSnapshot>,
+        presentation_roots: Option<BTreeSet<FactId>>,
+    ) -> Self {
+        Self { graph, owner_index, snapshot, memo: RefCell::new(HashMap::new()), in_progress: RefCell::new(HashSet::new()), presentation_roots }
+    }
+
+    pub fn get<T: Send + Sync + 'static>(&self, key: &FactKey<T>) -> CoreResult<Arc<T>> {
+        let owner = &self.graph.inner.owners[self.owner_index].declaration;
+        let allowed = owner.fields.iter().any(|field| {
+            field.final_value == key.id() || field.default_value == Some(key.id())
+        });
+        if !allowed {
+            return Err(CoreError::Config("fact is not a final or default value declared by this owner".to_string()));
+        }
+        self.get_erased(key.id(), TypeId::of::<T>())?.downcast::<T>()
+            .map_err(|_| CoreError::Config("registered fact type does not match requested type".to_string()))
+    }
+
+    pub(crate) fn get_presentation_fact<T: Send + Sync + 'static>(&self, key: &FactKey<T>) -> CoreResult<Arc<T>> {
+        if !self.presentation_roots.as_ref().is_some_and(|roots| roots.contains(&key.id())) {
+            return Err(CoreError::Config("fact is not a direct root of this presentation".to_string()));
+        }
+        self.get_erased(key.id(), TypeId::of::<T>())?.downcast::<T>()
+            .map_err(|_| CoreError::Config("registered fact type does not match requested type".to_string()))
+    }
+
+    fn get_erased(&self, id: FactId, expected_type: TypeId) -> CoreResult<ErasedValue> {
+        let Some(producer) = self.graph.inner.producers.get(&id) else {
+            return Err(CoreError::Config("fact producer is not registered".to_string()));
+        };
+        if producer.type_id != expected_type {
+            return Err(CoreError::Config("registered fact type does not match requested type".to_string()));
+        }
+        if let Some(value) = self.memo.borrow().get(&id).cloned() { return Ok(value); }
+        if !self.in_progress.borrow_mut().insert(id) {
+            return Err(CoreError::Config("fact evaluation encountered a dependency cycle".to_string()));
+        }
+
+        let candidate = Candidate {
+            document: self.snapshot.document(),
+            context: producer.context.as_ref(),
+            raw_fields: &producer.raw_fields,
+        };
+        let inputs = DeclaredInputs { evaluation: self, edges: &producer.inputs };
+        let result = producer.compute.run(&candidate, &inputs);
+        self.in_progress.borrow_mut().remove(&id);
+        if let Ok(value) = &result { self.memo.borrow_mut().insert(id, Arc::clone(value)); }
+        result
+    }
+}
+
+/// Typed access to only one producer's statically declared edges (`CQC-API-01`, `CQC-ACC-03`).
+pub struct DeclaredInputs<'a> {
+    evaluation: &'a OwnerEvaluation,
+    edges: &'a [InputEdge],
+}
+
+impl DeclaredInputs<'_> {
+    pub fn get<T: Send + Sync + 'static>(&self, key: &FactKey<T>) -> CoreResult<Arc<T>> {
+        let edge = self.find_edge(key, InputKind::Required)?;
+        let value = self.evaluation.get_erased(edge.key, edge.type_id)?;
+        value.downcast::<T>().map_err(|_| CoreError::Config("registered fact type does not match declared input".to_string()))
+    }
+
+    pub fn optional<T: Send + Sync + 'static>(&self, key: &FactKey<T>) -> CoreResult<Option<Arc<T>>> {
+        let edge = self.find_edge(key, InputKind::Optional)?;
+        if !self.evaluation.graph.inner.producers.contains_key(&edge.key) { return Ok(None); }
+        let value = self.evaluation.get_erased(edge.key, edge.type_id)?;
+        value.downcast::<T>().map(Some).map_err(|_| CoreError::Config("registered fact type does not match declared input".to_string()))
+    }
+
+    fn find_edge<T: Send + Sync + 'static>(&self, key: &FactKey<T>, kind: InputKind) -> CoreResult<InputEdge> {
+        let Some(edge) = self.edges.iter().find(|edge| edge.key == key.id()) else {
+            return Err(CoreError::Config("fact access was not declared as an input edge".to_string()));
+        };
+        if edge.kind != kind {
+            return Err(CoreError::Config("fact access does not match the declared edge policy".to_string()));
+        }
+        if edge.type_id != TypeId::of::<T>() {
+            return Err(CoreError::Config("requested fact type does not match declared input".to_string()));
+        }
+        Ok(*edge)
+    }
+}
+
+fn verify_owners(
+    owners: Vec<OwnerRecord>,
+    registry_identity: Arc<RegistryIdentity>,
+) -> Result<BindingGraph, BindingGraphError> {
+    let mut issues = BTreeSet::new();
+    validate_owners(&owners, &mut issues);
+    if let Some(issue) = issues.into_iter().next() {
+        return Err(BindingGraphError { kind: issue.kind, ids: issue.ids });
+    }
+
+    let mut verified_owners = Vec::with_capacity(owners.len());
+    let mut field_maps = Vec::with_capacity(owners.len());
+    let mut fields_by_path = BTreeMap::new();
+    let mut restart_by_path = BTreeMap::new();
+    for owner in owners {
+        let mut field_map = BTreeMap::new();
+        for field in &owner.declaration.fields {
+            let declared = DeclaredField { key: field.key, path: field.path };
+            field_map.insert(field.key, declared);
+            fields_by_path.insert(field.path, field.clone());
+            if let Some(restart) = field.restart { restart_by_path.insert(field.path, restart); }
+        }
+        field_maps.push(field_map);
+        verified_owners.push(VerifiedOwner {
+            token: owner.token,
+            declaration: owner.declaration,
+            facts: owner.facts,
+            presentations: owner.presentations,
+        });
+    }
+
+    let mut producers = BTreeMap::new();
+    for (owner_index, owner) in verified_owners.iter().enumerate() {
+        for fact in &owner.facts {
+            let raw_fields = fact.raw_fields.iter()
+                .filter_map(|key| field_maps[owner_index].get(key).copied())
+                .collect();
+            producers.insert(fact.id, Producer {
+                type_id: fact.type_id,
+                context: Arc::clone(&fact.context),
+                raw_fields,
+                inputs: fact.inputs.clone(),
+                compute: Arc::clone(&fact.compute),
+            });
+        }
+    }
+
+    let mut presentations = BTreeMap::new();
+    for (owner_index, owner) in verified_owners.iter().enumerate() {
+        for declaration in &owner.presentations {
+            let fact_roots: BTreeSet<_> = declaration.fact_roots.iter().copied().collect();
+            let mut fact_closure = BTreeSet::new();
+            let mut field_closure = BTreeSet::new();
+            let mut pending: Vec<_> = declaration.fact_roots.iter().copied().collect();
+            if let Some(field) = owner.declaration.fields.iter().find(|field| field.path == declaration.key.path()) {
+                if let Some(declared) = field_maps[owner_index].get(&field.key) {
+                    field_closure.insert(*declared);
+                }
+            }
+            for field_key in &declaration.field_roots {
+                if let Some(field) = field_maps[owner_index].get(field_key) {
+                    field_closure.insert(*field);
+                }
+            }
+            while let Some(id) = pending.pop() {
+                if !fact_closure.insert(id) { continue; }
+                let Some(producer) = producers.get(&id) else { continue; };
+                field_closure.extend(producer.raw_fields.iter().copied());
+                pending.extend(producer.inputs.iter().filter_map(|edge| {
+                    producers.contains_key(&edge.key).then_some(edge.key)
+                }));
+            }
+            let restart_paths: BTreeSet<_> = field_closure.iter()
+                .filter_map(|field| fields_by_path.get(&field.path)
+                    .and_then(|declaration| declaration.restart.map(|_| field.path)))
+                .collect();
+            let metadata = PresentationMetadata {
+                key: declaration.key,
+                fact_closure: fact_closure.into_iter().collect(),
+                field_closure: field_closure.into_iter().collect(),
+                restart_paths: restart_paths.into_iter().collect(),
+            };
+            presentations.insert(declaration.key, VerifiedPresentation { owner_index, metadata, fact_roots });
+        }
+    }
+
+    for owner in &mut verified_owners {
+        owner.facts = Vec::new();
+        owner.presentations = Vec::new();
+    }
+    Ok(BindingGraph { inner: Arc::new(VerifiedGraph { registry_identity, owners: verified_owners, producers, presentations, fields_by_path, restart_by_path }) })
+}
+
+fn validate_owners(owners: &[OwnerRecord], issues: &mut BTreeSet<GraphIssue>) {
+    let mut owner_ids: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    let mut namespaces: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    let mut validator_ids: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    let mut field_paths: BTreeMap<FieldPath, Vec<(&str, &str)>> = BTreeMap::new();
+    let mut field_keys: BTreeMap<(usize, FieldKey), Vec<&str>> = BTreeMap::new();
+    let mut fact_producers: BTreeMap<FactId, Vec<(usize, &RegisteredFact)>> = BTreeMap::new();
+    let mut input_types = BTreeMap::<FactId, TypeId>::new();
+    let mut conflicting_input_types = BTreeSet::new();
+    let mut presentation_names: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    let mut presentation_paths: BTreeMap<FieldPath, Vec<String>> = BTreeMap::new();
+
+    for (owner_index, owner) in owners.iter().enumerate() {
+        let declaration = &owner.declaration;
+        if declaration.owner.is_empty()
+            || !namespace_is_valid(declaration.namespace)
+            || declaration.validator_id.is_empty()
+            || section_absent_id_is_empty(declaration.section_absent)
+            || section_null_id_is_empty(declaration.section_null)
+            || partial_section_id_is_empty(declaration.partial_section)
+            || unknown_fields_id_is_empty(declaration.unknown_fields)
+        {
+            issue(issues, BindingGraphErrorKind::InvalidDeclaration, [declaration.owner, declaration.namespace, declaration.validator_id].into_iter().map(str::to_string));
+        }
+        owner_ids.entry(declaration.owner).or_default().push(declaration.namespace);
+        namespaces.entry(declaration.namespace).or_default().push(declaration.owner);
+        validator_ids.entry(declaration.validator_id).or_default().push(declaration.owner);
+
+        for field in &declaration.fields {
+            let path_id = field.path.display_id();
+            if field.key.name().is_empty()
+                || !field.path.is_valid()
+                || !path_is_in_namespace(field.path, declaration.namespace)
+                || field_absent_id_is_empty(field.absent)
+                || field_null_id_is_empty(field.null)
+                || matches!(field.apply, ApplyTiming::OwnerDefined(id) if id.is_empty())
+                || (matches!(field.absent, FieldAbsent::DefaultFact) && field.default_value.is_none())
+                || (field.restart.is_some() != matches!(field.apply, ApplyTiming::Restart))
+            {
+                issue(issues, BindingGraphErrorKind::InvalidDeclaration, [declaration.owner.to_string(), field.key.name().to_string(), path_id.clone()]);
+            }
+            field_paths.entry(field.path).or_default().push((declaration.owner, field.key.name()));
+            field_keys.entry((owner_index, field.key)).or_default().push(declaration.owner);
+            if field.final_value.as_str().is_empty() || field.default_value.is_some_and(|id| id.as_str().is_empty()) {
+                issue(issues, BindingGraphErrorKind::InvalidDeclaration, [declaration.owner.to_string(), field.key.name().to_string()]);
+            }
+            if let Some(restart) = field.restart {
+                if restart.comparator_id.is_empty() || restart.path != field.path || !restart.path.is_valid()
+                    || !path_is_in_namespace(restart.path, declaration.namespace)
+                {
+                    issue(issues, BindingGraphErrorKind::InvalidDeclaration, [declaration.owner.to_string(), field.key.name().to_string(), restart.path.display_id()]);
+                }
+            }
+        }
+
+        for fact in &owner.facts {
+            fact_producers.entry(fact.id).or_default().push((owner_index, fact));
+            if fact.id.as_str().is_empty() {
+                issue(issues, BindingGraphErrorKind::InvalidDeclaration, [declaration.owner.to_string(), fact.id.as_str().to_string()]);
+            }
+            let mut seen_fields = BTreeSet::new();
+            for field in &fact.raw_fields {
+                if !seen_fields.insert(*field) || !declaration.fields.iter().any(|declared| declared.key == *field) {
+                    issue(issues, BindingGraphErrorKind::InvalidDeclaration, [declaration.owner.to_string(), fact.id.as_str().to_string(), field.name().to_string()]);
+                }
+            }
+            let mut seen_inputs = BTreeSet::new();
+            for input in &fact.inputs {
+                if input_types.get(&input.key).is_some_and(|known| *known != input.type_id) {
+                    conflicting_input_types.insert(input.key);
+                } else {
+                    input_types.entry(input.key).or_insert(input.type_id);
+                }
+                if input.key.as_str().is_empty() || !seen_inputs.insert(input.key) {
+                    issue(issues, BindingGraphErrorKind::InvalidDeclaration, [declaration.owner.to_string(), fact.id.as_str().to_string(), input.key.as_str().to_string()]);
+                }
+            }
+        }
+
+        for presentation in &owner.presentations {
+            let key = presentation.key;
+            let key_id = format!("{}@{}", key.name(), key.path().segments().join("."));
+            let has_declared_path = declaration.fields.iter().any(|field| field.path == key.path());
+            if key.name().is_empty() || !key.path().is_valid()
+                || !path_is_in_namespace(key.path(), declaration.namespace)
+                || !has_declared_path
+            {
+                issue(issues, BindingGraphErrorKind::InvalidDeclaration, [declaration.owner.to_string(), key_id.clone()]);
+            }
+            presentation_names.entry(key.name()).or_default().push(key_id.clone());
+            presentation_paths.entry(key.path()).or_default().push(key_id);
+            let mut seen_facts = BTreeSet::new();
+            for fact in &presentation.fact_roots {
+                if fact.as_str().is_empty() || !seen_facts.insert(*fact) {
+                    issue(issues, BindingGraphErrorKind::InvalidDeclaration, [declaration.owner.to_string(), key.name().to_string(), fact.as_str().to_string()]);
+                }
+            }
+            let mut seen_fields = BTreeSet::new();
+            for field in &presentation.field_roots {
+                if !seen_fields.insert(*field) || !declaration.fields.iter().any(|declared| declared.key == *field) {
+                    issue(issues, BindingGraphErrorKind::InvalidDeclaration, [declaration.owner.to_string(), key.name().to_string(), field.name().to_string()]);
+                }
+            }
+        }
+    }
+
+    for (id, names) in owner_ids {
+        if names.len() > 1 { issue(issues, BindingGraphErrorKind::DuplicateOwner, std::iter::once(id.to_string()).chain(names.into_iter().map(str::to_string))); }
+    }
+    for (namespace, owners) in namespaces {
+        if owners.len() > 1 { issue(issues, BindingGraphErrorKind::DuplicateOwner, std::iter::once(namespace.to_string()).chain(owners.into_iter().map(str::to_string))); }
+    }
+    for (id, owners) in validator_ids {
+        if owners.len() > 1 { issue(issues, BindingGraphErrorKind::InvalidDeclaration, std::iter::once(id.to_string()).chain(owners.into_iter().map(str::to_string))); }
+    }
+    for ((owner_index, key), owners_for_key) in field_keys {
+        if owners_for_key.len() > 1 {
+            let owner = owners[owner_index].declaration.owner;
+            issue(issues, BindingGraphErrorKind::DuplicateField, [owner.to_string(), key.name().to_string()]);
+        }
+    }
+    for (path, claims) in field_paths {
+        if claims.len() > 1 {
+            issue(issues, BindingGraphErrorKind::DuplicateField, std::iter::once(path.display_id()).chain(claims.into_iter().map(|(owner, key)| format!("{owner}.{key}"))));
+        }
+    }
+    for (id, producers) in &fact_producers {
+        if producers.len() > 1 {
+            issue(issues, BindingGraphErrorKind::DuplicateProducer, std::iter::once(id.as_str().to_string()).chain(producers.iter().map(|(index, _)| owners[*index].declaration.owner.to_string())));
+        }
+    }
+    for (name, keys) in presentation_names {
+        if keys.len() > 1 { issue(issues, BindingGraphErrorKind::DuplicatePresentationKey, std::iter::once(name.to_string()).chain(keys)); }
+    }
+    for (path, keys) in presentation_paths {
+        if keys.len() > 1 { issue(issues, BindingGraphErrorKind::DuplicatePresentationPath, std::iter::once(path.display_id()).chain(keys)); }
+    }
+
+    for owner in owners {
+        let declaration = &owner.declaration;
+        for field in &declaration.fields {
+            validate_field_fact(declaration, field, &fact_producers, owners, issues);
+        }
+    }
+
+    let mut dependencies: BTreeMap<FactId, BTreeSet<FactId>> = fact_producers.keys().map(|id| (*id, BTreeSet::new())).collect();
+    for (owner_index, owner) in owners.iter().enumerate() {
+        for fact in &owner.facts {
+            for input in &fact.inputs {
+                match fact_producers.get(&input.key) {
+                    None if input.kind == InputKind::Required => issue(
+                        issues,
+                        BindingGraphErrorKind::MissingRequiredProducer,
+                        [owners[owner_index].declaration.owner.to_string(), fact.id.as_str().to_string(), input.key.as_str().to_string()],
+                    ),
+                    None => {}
+                    Some(candidates) => {
+                        if candidates.iter().any(|(_, candidate)| candidate.type_id != input.type_id) {
+                            issue(issues, BindingGraphErrorKind::TypeMismatch, [fact.id.as_str().to_string(), input.key.as_str().to_string()]);
+                        }
+                        dependencies.entry(fact.id).or_default().insert(input.key);
+                    }
+                }
+            }
+        }
+    }
+    for key in conflicting_input_types {
+        issue(issues, BindingGraphErrorKind::TypeMismatch, [key.as_str().to_string()]);
+    }
+    validate_restart_closures(owners, &fact_producers, issues);
+    for components in cyclic_components(&dependencies) {
+        if !components.is_empty() {
+            issue(issues, BindingGraphErrorKind::DependencyCycle, components.into_iter().map(|id| id.as_str().to_string()));
+        }
+    }
+
+    for owner in owners {
+        for presentation in &owner.presentations {
+            for fact in &presentation.fact_roots {
+                if !fact_producers.contains_key(fact) {
+                    issue(issues, BindingGraphErrorKind::MissingRequiredProducer, [owner.declaration.owner.to_string(), presentation.key.name().to_string(), fact.as_str().to_string()]);
+                }
+            }
+        }
+    }
+    validate_presentation_authority(owners, &fact_producers, issues);
+}
+fn validate_presentation_authority(
+    owners: &[OwnerRecord],
+    fact_producers: &BTreeMap<FactId, Vec<(usize, &RegisteredFact)>>,
+    issues: &mut BTreeSet<GraphIssue>,
+) {
+    for (owner_index, owner) in owners.iter().enumerate() {
+        for presentation in &owner.presentations {
+            let key = presentation.key;
+            let mut field_closure = BTreeSet::new();
+            for field in owner.declaration.fields.iter().filter(|field| field.path == key.path()) {
+                field_closure.insert((owner_index, field.key));
+            }
+            for field_key in &presentation.field_roots {
+                if owner.declaration.fields.iter().any(|field| field.key == *field_key) {
+                    field_closure.insert((owner_index, *field_key));
+                }
+            }
+
+            let mut pending = presentation.fact_roots.clone();
+            for fact in &presentation.fact_roots {
+                if fact_producers.get(fact).is_some_and(|producers| {
+                    producers.iter().any(|(producer_owner, _)| *producer_owner != owner_index)
+                }) {
+                    issue(
+                        issues,
+                        BindingGraphErrorKind::InvalidDeclaration,
+                        [owner.declaration.owner.to_string(), key.name().to_string(), fact.as_str().to_string()],
+                    );
+                }
+            }
+            let mut visited = BTreeSet::new();
+            while let Some(fact) = pending.pop() {
+                if !visited.insert(fact) { continue; }
+                let Some(producers) = fact_producers.get(&fact) else { continue; };
+                for (producer_owner, producer) in producers {
+                    field_closure.extend(producer.raw_fields.iter().map(|field| (*producer_owner, *field)));
+                    pending.extend(producer.inputs.iter().map(|edge| edge.key));
+                }
+            }
+            for (field_owner, field_key) in field_closure {
+                if let Some(field) = owners[field_owner].declaration.fields.iter()
+                    .find(|field| field.key == field_key)
+                {
+                    if field.disclosure == DisclosurePolicy::Withhold {
+                        issue(
+                            issues,
+                            BindingGraphErrorKind::InvalidDeclaration,
+                            [owner.declaration.owner.to_string(), key.name().to_string(), field.path.display_id()],
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn validate_restart_closures(
+    owners: &[OwnerRecord],
+    fact_producers: &BTreeMap<FactId, Vec<(usize, &RegisteredFact)>>,
+    issues: &mut BTreeSet<GraphIssue>,
+) {
+    for owner in owners {
+        for restart_field in owner.declaration.fields.iter().filter(|field| field.restart.is_some()) {
+            let mut pending = vec![restart_field.final_value];
+            pending.extend(restart_field.default_value);
+            let mut visited = BTreeSet::new();
+            while let Some(id) = pending.pop() {
+                if !visited.insert(id) { continue; }
+                let Some(producers) = fact_producers.get(&id) else { continue; };
+                for (producer_owner, producer) in producers {
+                    for raw_field in &producer.raw_fields {
+                        if let Some(dependency) = owners[*producer_owner].declaration.fields.iter()
+                            .find(|field| field.key == *raw_field)
+                        {
+                            if dependency.restart.is_none() {
+                                issue(
+                                    issues,
+                                    BindingGraphErrorKind::InvalidDeclaration,
+                                    [owner.declaration.owner.to_string(), restart_field.path.display_id(), dependency.path.display_id()],
+                                );
+                            }
+                        }
+                    }
+                    pending.extend(producer.inputs.iter()
+                        .filter_map(|edge| fact_producers.contains_key(&edge.key).then_some(edge.key)));
+                }
+            }
+        }
+    }
+}
+
+fn cyclic_components(graph: &BTreeMap<FactId, BTreeSet<FactId>>) -> Vec<Vec<FactId>> {
+    let mut visited = BTreeSet::new();
+    let mut order = Vec::with_capacity(graph.len());
+    for &start in graph.keys() {
+        if visited.contains(&start) { continue; }
+        let mut stack = vec![(start, false)];
+        while let Some((node, expanded)) = stack.pop() {
+            if expanded { order.push(node); continue; }
+            if !visited.insert(node) { continue; }
+            stack.push((node, true));
+            if let Some(dependencies) = graph.get(&node) {
+                for dependency in dependencies.iter().rev() {
+                    if !visited.contains(dependency) { stack.push((*dependency, false)); }
+                }
+            }
+        }
+    }
+    let mut reverse: BTreeMap<FactId, BTreeSet<FactId>> = graph.keys().map(|id| (*id, BTreeSet::new())).collect();
+    for (node, dependencies) in graph {
+        for dependency in dependencies { reverse.entry(*dependency).or_default().insert(*node); }
+    }
+    visited.clear();
+    let mut cycles = Vec::new();
+    for start in order.into_iter().rev() {
+        if !visited.insert(start) { continue; }
+        let mut component = Vec::new();
+        let mut stack = vec![start];
+        while let Some(node) = stack.pop() {
+            component.push(node);
+            if let Some(neighbors) = reverse.get(&node) {
+                for next in neighbors.iter().rev() {
+                    if visited.insert(*next) { stack.push(*next); }
+                }
+            }
+        }
+        if component.len() > 1 || graph.get(&start).is_some_and(|edges| edges.contains(&start)) {
+            component.sort();
+            cycles.push(component);
+        }
+    }
+    cycles.sort();
+    cycles
+}
+
+
+fn validate_field_fact(
+    owner: &OwnerDeclaration,
+    field: &FieldDeclaration,
+    fact_producers: &BTreeMap<FactId, Vec<(usize, &RegisteredFact)>>,
+    owners: &[OwnerRecord],
+    issues: &mut BTreeSet<GraphIssue>,
+) {
+    let final_type = fact_producers.get(&field.final_value)
+        .and_then(|producers| producers.first().map(|(_, producer)| producer.type_id));
+    let references = std::iter::once(field.final_value).chain(field.default_value);
+    for id in references {
+        match fact_producers.get(&id) {
+            None => issue(issues, BindingGraphErrorKind::MissingRequiredProducer, [owner.owner.to_string(), field.key.name().to_string(), id.as_str().to_string()]),
+            Some(producers) => {
+                for (producer_owner, producer) in producers {
+                    if owners[*producer_owner].declaration.owner != owner.owner {
+                        issue(issues, BindingGraphErrorKind::InvalidDeclaration, [owner.owner.to_string(), field.key.name().to_string(), id.as_str().to_string()]);
+                    }
+                    if final_type.is_some_and(|expected| producer.type_id != expected) {
+                        issue(issues, BindingGraphErrorKind::TypeMismatch, [owner.owner.to_string(), field.key.name().to_string(), id.as_str().to_string()]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static CYCLE_RUNS: AtomicUsize = AtomicUsize::new(0);
+    static MEMO_RUNS: AtomicUsize = AtomicUsize::new(0);
+    static EDGE_RUNS: AtomicUsize = AtomicUsize::new(0);
+    static AUTHORITY_RUNS: AtomicUsize = AtomicUsize::new(0);
+    static OPTIONAL_RUNS: AtomicUsize = AtomicUsize::new(0);
+    const DUPLICATE: FactKey<usize> = FactKey::new("test.duplicate");
+    const CYCLE_A: FactKey<usize> = FactKey::new("test.cycle_a");
+    const CYCLE_B: FactKey<usize> = FactKey::new("test.cycle_b");
+    const VALUE: FactKey<usize> = FactKey::new("test.value");
+    const MISSING: FactKey<usize> = FactKey::new("test.missing");
+    const TYPE_SOURCE_STRING: FactKey<String> = FactKey::new("test.type_source");
+    const TYPE_SOURCE_NUMBER: FactKey<usize> = FactKey::new("test.type_source");
+    const TYPE_CONSUMER: FactKey<usize> = FactKey::new("test.type_consumer");
+    const VALUE_FIELD: FieldKey = FieldKey::new("value");
+    const VALUE_PATH: FieldPath = FieldPath::new(&["test", "value"]);
+
+    fn owner(name: &'static str, namespace: &'static str, fields: Vec<FieldDeclaration>) -> OwnerDeclaration {
+        OwnerDeclaration::new(
+            name,
+            namespace,
+            match name { "first" => "validate.first", "second" => "validate.second", _ => "validate.test" },
+            SectionAbsent::Reject,
+            SectionNull::Reject,
+            PartialSection::RequireComplete,
+            UnknownFields::Reject,
+            fields,
+        )
+    }
+    fn declared_field(
+        key: FieldKey,
+        path: FieldPath,
+        fact: FactId,
+        disclosure: DisclosurePolicy,
+    ) -> FieldDeclaration {
+        FieldDeclaration::new(
+            key,
+            path,
+            fact,
+            None,
+            FieldAbsent::Required,
+            FieldNull::Reject,
+            ApplyTiming::Immediate,
+            None,
+            disclosure,
+            PersistenceSensitivity::Ordinary,
+        )
+    }
+
+    fn never_compute(_: &Candidate<'_>, _: &DeclaredInputs<'_>) -> CoreResult<usize> {
+        CYCLE_RUNS.fetch_add(1, Ordering::SeqCst);
+        Ok(1)
+    }
+
+    fn counted_compute(_: &Candidate<'_>, _: &DeclaredInputs<'_>) -> CoreResult<usize> {
+        Ok(MEMO_RUNS.fetch_add(1, Ordering::SeqCst) + 1)
+    }
+    fn never_edge_compute(_: &Candidate<'_>, _: &DeclaredInputs<'_>) -> CoreResult<usize> {
+        EDGE_RUNS.fetch_add(1, Ordering::SeqCst);
+        Ok(1)
+    }
+
+    fn never_string_compute(_: &Candidate<'_>, _: &DeclaredInputs<'_>) -> CoreResult<String> {
+        EDGE_RUNS.fetch_add(1, Ordering::SeqCst);
+        Ok(String::new())
+    }
+    fn pure_compute(_: &Candidate<'_>, _: &DeclaredInputs<'_>) -> CoreResult<usize> {
+        Ok(1)
+    }
+
+    fn authority_compute(_: &Candidate<'_>, _: &DeclaredInputs<'_>) -> CoreResult<usize> {
+        AUTHORITY_RUNS.fetch_add(1, Ordering::SeqCst);
+        Ok(1)
+    }
+
+    fn optional_number_compute(_: &Candidate<'_>, _: &DeclaredInputs<'_>) -> CoreResult<usize> {
+        OPTIONAL_RUNS.fetch_add(1, Ordering::SeqCst);
+        Ok(1)
+    }
+
+    fn optional_string_compute(_: &Candidate<'_>, _: &DeclaredInputs<'_>) -> CoreResult<String> {
+        OPTIONAL_RUNS.fetch_add(1, Ordering::SeqCst);
+        Ok(String::new())
+    }
+
+    fn duplicate_graph(reverse: bool) -> BindingGraphError {
+        let registry = BindingRegistry::new();
+        let first = owner("first", "first", Vec::new());
+        let second = owner("second", "second", Vec::new());
+        let (first_owner, second_owner) = if reverse {
+            (registry.register_owner(second), registry.register_owner(first))
+        } else {
+            (registry.register_owner(first), registry.register_owner(second))
+        };
+        let context = || ConfigResolutionContext::new(None);
+        first_owner.register_fact(FactDeclaration::new(DUPLICATE, context(), [], [], never_compute)).unwrap();
+        second_owner.register_fact(FactDeclaration::new(DUPLICATE, context(), [], [], never_compute)).unwrap();
+        registry.verify().err().unwrap()
+    }
+
+    #[test]
+    fn disconnected_duplicate_producers_are_order_independent_and_never_run() {
+        CYCLE_RUNS.store(0, Ordering::SeqCst);
+        let forward = duplicate_graph(false);
+        let reverse = duplicate_graph(true);
+        assert_eq!(forward, reverse);
+        assert_eq!(forward.kind(), BindingGraphErrorKind::DuplicateProducer);
+        assert_eq!(CYCLE_RUNS.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn disconnected_cycles_fail_verification_before_any_compute() {
+        CYCLE_RUNS.store(0, Ordering::SeqCst);
+        let registry = BindingRegistry::new();
+        let registration = registry.register_owner(owner("cycle", "cycle", Vec::new()));
+        let context = || ConfigResolutionContext::new(None);
+        registration.register_fact(FactDeclaration::new(
+            CYCLE_A, context(), [], [InputDeclaration::required(CYCLE_B)], never_compute,
+        )).unwrap();
+        registration.register_fact(FactDeclaration::new(
+            CYCLE_B, context(), [], [InputDeclaration::required(CYCLE_A)], never_compute,
+        )).unwrap();
+        let error = registry.verify().err().unwrap();
+        assert_eq!(error.kind(), BindingGraphErrorKind::DependencyCycle);
+        assert_eq!(error.ids(), &["test.cycle_a".to_string(), "test.cycle_b".to_string()]);
+        assert_eq!(CYCLE_RUNS.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn missing_and_mistyped_edges_fail_before_any_compute() {
+        EDGE_RUNS.store(0, Ordering::SeqCst);
+        let missing_registry = BindingRegistry::new();
+        let missing_owner = missing_registry.register_owner(owner("missing", "missing", Vec::new()));
+        missing_owner.register_fact(FactDeclaration::new(
+            CYCLE_A,
+            ConfigResolutionContext::new(None),
+            [],
+            [InputDeclaration::required(MISSING)],
+            never_edge_compute,
+        )).unwrap();
+        let missing = missing_registry.verify().err().unwrap();
+        assert_eq!(missing.kind(), BindingGraphErrorKind::MissingRequiredProducer);
+
+        let mismatch_registry = BindingRegistry::new();
+        let mismatch_owner = mismatch_registry.register_owner(owner("mismatch", "mismatch", Vec::new()));
+        mismatch_owner.register_fact(FactDeclaration::new(
+            TYPE_SOURCE_STRING,
+            ConfigResolutionContext::new(None),
+            [],
+            [],
+            never_string_compute,
+        )).unwrap();
+        mismatch_owner.register_fact(FactDeclaration::new(
+            TYPE_CONSUMER,
+            ConfigResolutionContext::new(None),
+            [],
+            [InputDeclaration::required(TYPE_SOURCE_NUMBER)],
+            never_edge_compute,
+        )).unwrap();
+        let mismatch = mismatch_registry.verify().err().unwrap();
+        assert_eq!(mismatch.kind(), BindingGraphErrorKind::TypeMismatch);
+        assert_eq!(EDGE_RUNS.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn desired_effective_and_pinned_evaluations_have_separate_memos() {
+        MEMO_RUNS.store(0, Ordering::SeqCst);
+        let field = FieldDeclaration::new(
+            VALUE_FIELD,
+            VALUE_PATH,
+            VALUE.id(),
+            None,
+            FieldAbsent::Required,
+            FieldNull::Reject,
+            ApplyTiming::Immediate,
+            None,
+            DisclosurePolicy::Withhold,
+            PersistenceSensitivity::Ordinary,
+        );
+        let registry = BindingRegistry::new();
+        let registration = registry.register_owner(owner("value", "test", vec![field]));
+        registration.register_fact(FactDeclaration::new(
+            VALUE,
+            ConfigResolutionContext::new(None),
+            [],
+            [],
+            counted_compute,
+        )).unwrap();
+        let graph = registry.verify().unwrap();
+        let pinned_snapshot = rcode_core::ConfigStore::new(ConfigDocument::new()).current();
+        let desired_snapshot = rcode_core::ConfigStore::new(ConfigDocument::new()).current();
+        let effective_snapshot = rcode_core::ConfigStore::new(ConfigDocument::new()).current();
+        assert_eq!(pinned_snapshot.version(), desired_snapshot.version());
+        assert_eq!(desired_snapshot.version(), effective_snapshot.version());
+        assert!(!Arc::ptr_eq(&pinned_snapshot, &desired_snapshot));
+        assert!(!Arc::ptr_eq(&desired_snapshot, &effective_snapshot));
+
+        for snapshot in [Arc::clone(&pinned_snapshot), desired_snapshot, effective_snapshot] {
+            let evaluation = registration.evaluation(&graph, snapshot).unwrap();
+            let first = evaluation.get(&VALUE).unwrap();
+            let repeated = evaluation.get(&VALUE).unwrap();
+            assert!(Arc::ptr_eq(&first, &repeated));
+        }
+        assert_eq!(MEMO_RUNS.load(Ordering::SeqCst), 3);
+        assert_eq!(pinned_snapshot.version(), 1);
+    }
+    #[test]
+    fn presentation_queries_are_exact_and_sensitivity_is_disclosure_independent() {
+        const FRONTEND_FIELD: FieldKey = FieldKey::new("frontend.enabled");
+        const FRONTEND_PATH: FieldPath = FieldPath::new(&["frontend", "enabled"]);
+        const FRONTEND_FACT: FactKey<usize> = FactKey::new("test.frontend.enabled");
+        const CLI_FIELD: FieldKey = FieldKey::new("cli.enabled");
+        const CLI_PATH: FieldPath = FieldPath::new(&["frontend", "cli", "enabled"]);
+        const CLI_FACT: FactKey<usize> = FactKey::new("test.frontend.cli.enabled");
+        const PRIVATE_FIELD: FieldKey = FieldKey::new("cli.secret");
+        const PRIVATE_PATH: FieldPath = FieldPath::new(&["frontend", "cli", "secret"]);
+        const PRIVATE_FACT: FactKey<usize> = FactKey::new("test.frontend.cli.secret");
+        const DAEMON_FIELD: FieldKey = FieldKey::new("daemon.enabled");
+        const DAEMON_PATH: FieldPath = FieldPath::new(&["frontend", "daemon", "enabled"]);
+        const DAEMON_FACT: FactKey<usize> = FactKey::new("test.frontend.daemon.enabled");
+
+        let make_owner = |name: &'static str,
+                          namespace: &'static str,
+                          validator: &'static str,
+                          fields: Vec<FieldDeclaration>| {
+            OwnerDeclaration::new(
+                name,
+                namespace,
+                validator,
+                SectionAbsent::Reject,
+                SectionNull::Reject,
+                PartialSection::RequireComplete,
+                UnknownFields::Reject,
+                fields,
+            )
+        };
+        let field = |key: FieldKey,
+                     path: FieldPath,
+                     fact: FactKey<usize>,
+                     disclosure: DisclosurePolicy,
+                     sensitivity: PersistenceSensitivity| {
+            FieldDeclaration::new(
+                key,
+                path,
+                fact.id(),
+                None,
+                FieldAbsent::Required,
+                FieldNull::Reject,
+                ApplyTiming::Immediate,
+                None,
+                disclosure,
+                sensitivity,
+            )
+        };
+        let registry = BindingRegistry::new();
+        let frontend = registry.register_owner(make_owner(
+            "frontend",
+            "frontend",
+            "validate.frontend",
+            vec![field(
+                FRONTEND_FIELD,
+                FRONTEND_PATH,
+                FRONTEND_FACT,
+                DisclosurePolicy::OwnerSafeProjection,
+                PersistenceSensitivity::Ordinary,
+            )],
+        ));
+        let cli = registry.register_owner(make_owner(
+            "frontend.cli",
+            "frontend.cli",
+            "validate.frontend.cli",
+            vec![
+                field(
+                    CLI_FIELD,
+                    CLI_PATH,
+                    CLI_FACT,
+                    DisclosurePolicy::OwnerSafeProjection,
+                    PersistenceSensitivity::Ordinary,
+                ),
+                field(
+                    PRIVATE_FIELD,
+                    PRIVATE_PATH,
+                    PRIVATE_FACT,
+                    DisclosurePolicy::Withhold,
+                    PersistenceSensitivity::Credential,
+                ),
+            ],
+        ));
+        let daemon = registry.register_owner(make_owner(
+            "frontend.daemon",
+            "frontend.daemon",
+            "validate.frontend.daemon",
+            vec![field(
+                DAEMON_FIELD,
+                DAEMON_PATH,
+                DAEMON_FACT,
+                DisclosurePolicy::OwnerSafeProjection,
+                PersistenceSensitivity::Ordinary,
+            )],
+        ));
+        for (owner, fact) in [
+            (&frontend, FRONTEND_FACT),
+            (&cli, CLI_FACT),
+            (&cli, PRIVATE_FACT),
+            (&daemon, DAEMON_FACT),
+        ] {
+            owner.register_fact(FactDeclaration::new(
+                fact,
+                ConfigResolutionContext::new(None),
+                [],
+                [],
+                pure_compute,
+            )).unwrap();
+        }
+        let cli_key = PresentationKey::new("frontend.cli.enabled", CLI_PATH);
+        let daemon_key = PresentationKey::new("frontend.daemon.enabled", DAEMON_PATH);
+        cli.register_presentation(PresentationDeclaration::new(
+            cli_key,
+            [CLI_FACT.id()],
+            [CLI_FIELD],
+        )).unwrap();
+        daemon.register_presentation(PresentationDeclaration::new(
+            daemon_key,
+            [DAEMON_FACT.id()],
+            [DAEMON_FIELD],
+        )).unwrap();
+
+        let graph = registry.verify().unwrap();
+        let graph_metadata: Vec<_> = graph.presentation_metadata_iter().collect();
+        assert_eq!(
+            graph_metadata.iter().map(|metadata| metadata.key().name()).collect::<Vec<_>>(),
+            vec!["frontend.cli.enabled", "frontend.daemon.enabled"],
+        );
+        let registry_metadata = registry.presentation_metadata().unwrap();
+        assert_eq!(
+            registry_metadata.iter().map(|metadata| metadata.key().name()).collect::<Vec<_>>(),
+            vec!["frontend.cli.enabled", "frontend.daemon.enabled"],
+        );
+        let public_path = CLI_PATH.to_core_path().unwrap();
+        let private_path = PRIVATE_PATH.to_core_path().unwrap();
+        let parent_path = FieldPath::new(&["frontend", "cli"]).to_core_path().unwrap();
+        let unregistered_path =
+            FieldPath::new(&["frontend", "cli", "unregistered"]).to_core_path().unwrap();
+        assert_eq!(
+            registry.presentation_for_path(&public_path).unwrap().map(|metadata| metadata.key().name()),
+            Some("frontend.cli.enabled"),
+        );
+        assert!(registry.presentation_for_path(&private_path).unwrap().is_none());
+        assert!(registry.presentation_for_path(&parent_path).unwrap().is_none());
+        assert!(registry.presentation_for_path(&unregistered_path).unwrap().is_none());
+        assert_eq!(
+            registry.persistence_sensitivity(&private_path).unwrap(),
+            Some(PersistenceSensitivity::Credential),
+        );
+        assert_eq!(registry.persistence_sensitivity(&parent_path).unwrap(), None);
+    }
+
+    #[test]
+    fn dotted_namespaces_require_exact_nonempty_path_components() {
+        const BAD_FIELD: FieldKey = FieldKey::new("daemon.value");
+        const BAD_PATH: FieldPath = FieldPath::new(&["frontend", "daemonX", "value"]);
+        const BAD_FACT: FactKey<usize> = FactKey::new("test.bad.daemon.value");
+        let registry = BindingRegistry::new();
+        let owner = registry.register_owner(OwnerDeclaration::new(
+            "frontend.daemon",
+            "frontend.daemon",
+            "validate.frontend.daemon",
+            SectionAbsent::Reject,
+            SectionNull::Reject,
+            PartialSection::RequireComplete,
+            UnknownFields::Reject,
+            vec![FieldDeclaration::new(
+                BAD_FIELD,
+                BAD_PATH,
+                BAD_FACT.id(),
+                None,
+                FieldAbsent::Required,
+                FieldNull::Reject,
+                ApplyTiming::Immediate,
+                None,
+                DisclosurePolicy::Withhold,
+                PersistenceSensitivity::Ordinary,
+            )],
+        ));
+        owner.register_fact(FactDeclaration::new(
+            BAD_FACT,
+            ConfigResolutionContext::new(None),
+            [],
+            [],
+            pure_compute,
+        )).unwrap();
+        assert_eq!(
+            registry.verify().err().unwrap().kind(),
+            BindingGraphErrorKind::InvalidDeclaration,
+        );
+
+        let registry = BindingRegistry::new();
+        registry.register_owner(OwnerDeclaration::new(
+            "malformed",
+            "frontend..daemon",
+            "validate.malformed",
+            SectionAbsent::Reject,
+            SectionNull::Reject,
+            PartialSection::RequireComplete,
+            UnknownFields::Reject,
+            Vec::new(),
+        ));
+        assert_eq!(
+            registry.verify().err().unwrap().kind(),
+            BindingGraphErrorKind::InvalidDeclaration,
+        );
+    }
+    #[test]
+    fn conflicting_absent_optional_types_fail_deterministically_before_compute() {
+        const ABSENT_NUMBER: FactKey<usize> = FactKey::new("test.optional.absent");
+        const ABSENT_STRING: FactKey<String> = FactKey::new("test.optional.absent");
+        const NUMBER_CONSUMER: FactKey<usize> = FactKey::new("test.optional.number_consumer");
+        const STRING_CONSUMER: FactKey<String> = FactKey::new("test.optional.string_consumer");
+
+        let conflict = |reverse: bool| {
+            let registry = BindingRegistry::new();
+            let (number_owner, string_owner) = if reverse {
+                let string_owner = registry.register_owner(owner("second", "second", Vec::new()));
+                let number_owner = registry.register_owner(owner("first", "first", Vec::new()));
+                (number_owner, string_owner)
+            } else {
+                let number_owner = registry.register_owner(owner("first", "first", Vec::new()));
+                let string_owner = registry.register_owner(owner("second", "second", Vec::new()));
+                (number_owner, string_owner)
+            };
+            number_owner.register_fact(FactDeclaration::new(
+                NUMBER_CONSUMER,
+                ConfigResolutionContext::new(None),
+                [],
+                [InputDeclaration::optional(ABSENT_NUMBER)],
+                optional_number_compute,
+            )).unwrap();
+            string_owner.register_fact(FactDeclaration::new(
+                STRING_CONSUMER,
+                ConfigResolutionContext::new(None),
+                [],
+                [InputDeclaration::optional(ABSENT_STRING)],
+                optional_string_compute,
+            )).unwrap();
+            registry.verify().err().unwrap()
+        };
+
+        OPTIONAL_RUNS.store(0, Ordering::SeqCst);
+        let forward = conflict(false);
+        let reverse = conflict(true);
+        assert_eq!(forward, reverse);
+        assert_eq!(forward.kind(), BindingGraphErrorKind::TypeMismatch);
+        assert_eq!(forward.ids(), &["test.optional.absent".to_string()]);
+        assert_eq!(OPTIONAL_RUNS.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn presentation_owner_proof_binds_registry_and_allows_typed_cross_owner_edges() {
+        AUTHORITY_RUNS.store(0, Ordering::SeqCst);
+        const FIRST_FIELD: FieldKey = FieldKey::new("first.value");
+        const FIRST_PATH: FieldPath = FieldPath::new(&["first", "value"]);
+        const FIRST_FACT: FactKey<usize> = FactKey::new("test.first.value");
+        const SECOND_FIELD: FieldKey = FieldKey::new("second.value");
+        const SECOND_PATH: FieldPath = FieldPath::new(&["second", "value"]);
+        const SECOND_FACT: FactKey<usize> = FactKey::new("test.second.value");
+        const FIRST_KEY: PresentationKey = PresentationKey::new("first.value", FIRST_PATH);
+
+        let registry = BindingRegistry::new();
+        let first = registry.register_owner(owner(
+            "first",
+            "first",
+            vec![declared_field(
+                FIRST_FIELD,
+                FIRST_PATH,
+                FIRST_FACT.id(),
+                DisclosurePolicy::OwnerSafeProjection,
+            )],
+        ));
+        let second = registry.register_owner(owner(
+            "second",
+            "second",
+            vec![declared_field(
+                SECOND_FIELD,
+                SECOND_PATH,
+                SECOND_FACT.id(),
+                DisclosurePolicy::OwnerSafeProjection,
+            )],
+        ));
+        first.register_fact(FactDeclaration::new(
+            FIRST_FACT,
+            ConfigResolutionContext::new(None),
+            [],
+            [InputDeclaration::required(SECOND_FACT)],
+            authority_compute,
+        )).unwrap();
+        second.register_fact(FactDeclaration::new(
+            SECOND_FACT,
+            ConfigResolutionContext::new(None),
+            [SECOND_FIELD],
+            [],
+            authority_compute,
+        )).unwrap();
+        first.register_presentation(PresentationDeclaration::new(
+            FIRST_KEY,
+            [FIRST_FACT.id()],
+            [FIRST_FIELD],
+        )).unwrap();
+
+        let graph = registry.verify().unwrap();
+        let cloned_first = first.clone();
+        graph.verify_presentation_owner(&cloned_first, &FIRST_KEY).unwrap();
+        assert!(graph.presentation_owner_matches(&cloned_first, &FIRST_KEY).unwrap());
+        assert!(graph.verify_presentation_owner(&second, &FIRST_KEY).is_err());
+        assert!(!graph.presentation_owner_matches(&second, &FIRST_KEY).unwrap());
+        let foreign_registry = BindingRegistry::new();
+        let foreign_owner = foreign_registry.register_owner(owner("first", "first", Vec::new()));
+        assert!(graph.verify_presentation_owner(&foreign_owner, &FIRST_KEY).is_err());
+        assert!(graph.presentation_owner_matches(&foreign_owner, &FIRST_KEY).is_err());
+        assert!(graph.presentation_metadata(&FIRST_KEY).unwrap().field_closure()
+            .iter().any(|field| field.key() == &SECOND_FIELD));
+        assert_eq!(AUTHORITY_RUNS.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn presentation_verification_rejects_withheld_targets_and_derived_fields() {
+        const HIDDEN_FIELD: FieldKey = FieldKey::new("hidden");
+        const HIDDEN_PATH: FieldPath = FieldPath::new(&["first", "hidden"]);
+        const HIDDEN_FACT: FactKey<usize> = FactKey::new("test.first.hidden");
+        const HIDDEN_KEY: PresentationKey = PresentationKey::new("first.hidden", HIDDEN_PATH);
+        let registry = BindingRegistry::new();
+        let hidden_owner = registry.register_owner(owner(
+            "first",
+            "first",
+            vec![declared_field(
+                HIDDEN_FIELD,
+                HIDDEN_PATH,
+                HIDDEN_FACT.id(),
+                DisclosurePolicy::Withhold,
+            )],
+        ));
+        hidden_owner.register_fact(FactDeclaration::new(
+            HIDDEN_FACT,
+            ConfigResolutionContext::new(None),
+            [],
+            [],
+            pure_compute,
+        )).unwrap();
+        hidden_owner.register_presentation(PresentationDeclaration::new(
+            HIDDEN_KEY,
+            [HIDDEN_FACT.id()],
+            [HIDDEN_FIELD],
+        )).unwrap();
+        assert_eq!(
+            registry.verify().err().unwrap().kind(),
+            BindingGraphErrorKind::InvalidDeclaration,
+        );
+
+        const FIRST_FIELD: FieldKey = FieldKey::new("first.value");
+        const FIRST_PATH: FieldPath = FieldPath::new(&["first", "value"]);
+        const FIRST_FACT: FactKey<usize> = FactKey::new("test.first.value");
+        const SECOND_FIELD: FieldKey = FieldKey::new("second.secret");
+        const SECOND_PATH: FieldPath = FieldPath::new(&["second", "secret"]);
+        const SECOND_FACT: FactKey<usize> = FactKey::new("test.second.secret");
+        const FIRST_KEY: PresentationKey = PresentationKey::new("first.value", FIRST_PATH);
+        let registry = BindingRegistry::new();
+        let first = registry.register_owner(owner(
+            "first",
+            "first",
+            vec![declared_field(
+                FIRST_FIELD,
+                FIRST_PATH,
+                FIRST_FACT.id(),
+                DisclosurePolicy::OwnerSafeProjection,
+            )],
+        ));
+        let second = registry.register_owner(owner(
+            "second",
+            "second",
+            vec![declared_field(
+                SECOND_FIELD,
+                SECOND_PATH,
+                SECOND_FACT.id(),
+                DisclosurePolicy::Withhold,
+            )],
+        ));
+        first.register_fact(FactDeclaration::new(
+            FIRST_FACT,
+            ConfigResolutionContext::new(None),
+            [],
+            [InputDeclaration::required(SECOND_FACT)],
+            pure_compute,
+        )).unwrap();
+        second.register_fact(FactDeclaration::new(
+            SECOND_FACT,
+            ConfigResolutionContext::new(None),
+            [SECOND_FIELD],
+            [],
+            pure_compute,
+        )).unwrap();
+        first.register_presentation(PresentationDeclaration::new(
+            FIRST_KEY,
+            [FIRST_FACT.id()],
+            [FIRST_FIELD],
+        )).unwrap();
+        let error = registry.verify().err().unwrap();
+        assert_eq!(error.kind(), BindingGraphErrorKind::InvalidDeclaration);
+        assert!(error.ids().contains(&"second.secret".to_string()));
+    }
+
+    #[test]
+    fn presentation_verification_rejects_cross_owner_direct_roots() {
+        const FIRST_FIELD: FieldKey = FieldKey::new("first.value");
+        const FIRST_PATH: FieldPath = FieldPath::new(&["first", "value"]);
+        const FIRST_FACT: FactKey<usize> = FactKey::new("test.first.value");
+        const SECOND_FIELD: FieldKey = FieldKey::new("second.value");
+        const SECOND_PATH: FieldPath = FieldPath::new(&["second", "value"]);
+        const SECOND_FACT: FactKey<usize> = FactKey::new("test.second.value");
+        const FIRST_KEY: PresentationKey = PresentationKey::new("first.value", FIRST_PATH);
+
+        let verify_roots = |fact_root: FactId, field_root: FieldKey| {
+            let registry = BindingRegistry::new();
+            let first = registry.register_owner(owner(
+                "first",
+                "first",
+                vec![declared_field(FIRST_FIELD, FIRST_PATH, FIRST_FACT.id(), DisclosurePolicy::OwnerSafeProjection)],
+            ));
+            let second = registry.register_owner(owner(
+                "second",
+                "second",
+                vec![declared_field(SECOND_FIELD, SECOND_PATH, SECOND_FACT.id(), DisclosurePolicy::OwnerSafeProjection)],
+            ));
+            first.register_fact(FactDeclaration::new(
+                FIRST_FACT,
+                ConfigResolutionContext::new(None),
+                [],
+                [],
+                pure_compute,
+            )).unwrap();
+            second.register_fact(FactDeclaration::new(
+                SECOND_FACT,
+                ConfigResolutionContext::new(None),
+                [SECOND_FIELD],
+                [],
+                pure_compute,
+            )).unwrap();
+            first.register_presentation(PresentationDeclaration::new(
+                FIRST_KEY,
+                [fact_root],
+                [field_root],
+            )).unwrap();
+            registry.verify().err().unwrap()
+        };
+        let fact_error = verify_roots(SECOND_FACT.id(), FIRST_FIELD);
+        assert_eq!(fact_error.kind(), BindingGraphErrorKind::InvalidDeclaration);
+        assert!(fact_error.ids().contains(&SECOND_FACT.id().as_str().to_string()));
+        let field_error = verify_roots(FIRST_FACT.id(), SECOND_FIELD);
+        assert_eq!(field_error.kind(), BindingGraphErrorKind::InvalidDeclaration);
+        assert!(field_error.ids().contains(&SECOND_FIELD.name().to_string()));
+    }
+}
+
+
+fn section_absent_id_is_empty(policy: SectionAbsent) -> bool {
+    matches!(policy, SectionAbsent::OwnerSpecific(id) if id.is_empty())
+}
+
+fn section_null_id_is_empty(policy: SectionNull) -> bool {
+    matches!(policy, SectionNull::OwnerSpecific(id) if id.is_empty())
+}
+
+fn partial_section_id_is_empty(policy: PartialSection) -> bool {
+    matches!(policy, PartialSection::OwnerSpecific(id) if id.is_empty())
+}
+
+fn unknown_fields_id_is_empty(policy: UnknownFields) -> bool {
+    matches!(policy, UnknownFields::OwnerSpecific(id) if id.is_empty())
+}
+
+fn field_absent_id_is_empty(policy: FieldAbsent) -> bool {
+    matches!(policy, FieldAbsent::OwnerSpecific(id) if id.is_empty())
+}
+
+fn field_null_id_is_empty(policy: FieldNull) -> bool {
+    matches!(policy, FieldNull::OwnerSpecific(id) if id.is_empty())
+}
+
+
+fn namespace_is_valid(namespace: &str) -> bool {
+    !namespace.is_empty() && namespace.split('.').all(|segment| !segment.is_empty())
+}
+
+fn path_is_in_namespace(path: FieldPath, namespace: &str) -> bool {
+    if !namespace_is_valid(namespace) {
+        return false;
+    }
+    let mut path_segments = path.segments().iter();
+    namespace.split('.').all(|namespace_segment| {
+        path_segments.next().is_some_and(|path_segment| *path_segment == namespace_segment)
+    })
+}
+
+fn issue(issues: &mut BTreeSet<GraphIssue>, kind: BindingGraphErrorKind, ids: impl IntoIterator<Item = String>) {
+    issues.insert(GraphIssue::new(kind, ids));
+}
+
+fn lock_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}

@@ -4,7 +4,7 @@
 //! tests inject a temporary directory and never observe or touch the real user home
 //! (`STR-ACC-04`, `CTR-INV-07`). This module only reads the environment; it never mutates it.
 
-use rcode_core::{CoreError, CoreResult};
+use rcode_core::{ConfigResolutionContext, CoreError, CoreResult};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -23,8 +23,10 @@ pub(crate) fn system_home() -> Option<PathBuf> {
 }
 
 /// Resolves the home directory used by the JSONL default data directory.
-pub(crate) fn resolve(reader: &HomeReader) -> CoreResult<PathBuf> {
-    reader()
+pub(crate) fn resolve(context: &ConfigResolutionContext) -> CoreResult<PathBuf> {
+    context
+        .home_dir()
+        .map(|home| home.to_path_buf())
         .filter(|home| !home.as_os_str().is_empty())
         .ok_or_else(|| {
             CoreError::Config(

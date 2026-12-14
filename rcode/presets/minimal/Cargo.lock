@@ -235,12 +235,20 @@ name = "rcode-checkpoint-support"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "rcode-core",
+"rcode-config-contract",
+"rcode-core",
  "serde",
  "serde_json",
  "sha2",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "rcode-config-contract"
+version = "0.1.0"
+dependencies = [
+ "rcode-core",
 ]
 
 [[package]]

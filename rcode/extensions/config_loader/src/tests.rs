@@ -16,20 +16,54 @@ use rcode_core::{
     ConfigReloadStatus, ConfigReloadedEvent, ConfigReloader, ConfigResolutionContext,
     ConfigValidationPayload, CoreError, CoreResult, Engine, EngineBuilder, EventEnvelope,
     EventReceiver, Extension, HookOutcome, InMemoryCheckpointBackend, QuiescePhase, Scope,
-    ScopeFilter, HOOK_CONFIG_VALIDATE, TOPIC_CONFIG_RELOADED, TOPIC_CONFIG_RELOAD_FAILED,
+    ScopeFilter, HOOK_CONFIG_VALIDATE, TOPIC_CONFIG_RELOAD_FAILED, TOPIC_CONFIG_RELOADED,
     TOPIC_CONFIG_RESTART_REQUIRED,
+};
+use rcode_config_contract::{
+    ApplyTiming, BindingRegistry, Candidate, ConfigEditor, ConfigPresentationPayload,
+    DeclaredInputs, Disclosure, DisclosurePolicy, EditorError, FieldAbsent, FieldDeclaration,
+    FieldKey, FieldNull, FieldPath, FactDeclaration, FactKey, OwnerDeclaration,
+    OwnerRegistration, PartialSection, PersistenceSensitivity, PresentationBatch,
+    PresentationDeclaration, PresentationKey,
+    PresentationRow, SafeDisplayValue, SaveConfirmation, SaveOutcome, SaveWarning, SectionAbsent,
+    SectionNull, UnknownFields, CONFIG_CONTRACT_PRESENTATION,
+};
+use rcode_protocol::{
+    ActivityStatus, CommandContext, CommandKind, CommandRegistry, OperationContext,
+    OperationId, OperationIdIssuer, OperationReloader, ReloadTerminalEvent,
+    ReloadTerminalObserver, ReloadTerminalStatus, SafeReloadFailure,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tempfile::TempDir;
 use tokio::sync::{mpsc, Notify};
 use tokio::task::JoinHandle;
 
+const EDITOR_TEST_VALUE_FIELD: FieldKey = FieldKey::new("value");
+const EDITOR_TEST_VALUE_FACT: FactKey<Option<String>> = FactKey::new("editor_test.demo.value");
+const EDITOR_TEST_VALUE_KEY: PresentationKey =
+    PresentationKey::new("editor_test.demo.value", FieldPath::new(&["demo", "value"]));
+const EDITOR_TEST_LATER_FIELD: FieldKey = FieldKey::new("later");
+const EDITOR_TEST_LATER_FACT: FactKey<Option<String>> = FactKey::new("editor_test.demo.later");
+const EDITOR_TEST_LATER_KEY: PresentationKey =
+    PresentationKey::new("editor_test.demo.z_later", FieldPath::new(&["demo", "later"]));
+const EDITOR_TEST_NESTED_ORDINARY_FIELD: FieldKey = FieldKey::new("nested_ordinary");
+const EDITOR_TEST_NESTED_ORDINARY_FACT: FactKey<Option<String>> =
+    FactKey::new("editor_test.demo.nested.ordinary");
+const EDITOR_TEST_NESTED_SENSITIVE_FIELD: FieldKey = FieldKey::new("nested_sensitive");
+const EDITOR_TEST_NESTED_SENSITIVE_FACT: FactKey<Option<String>> =
+    FactKey::new("editor_test.demo.nested.sensitive");
+
+#[derive(Default)]
+struct EditorScenarioControl {
+    presentation_dispatches: AtomicUsize,
+    short_circuit_after_later: AtomicBool,
+}
 #[derive(Clone)]
 struct MapEnvironment(Arc<Mutex<BTreeMap<String, String>>>);
 
@@ -86,6 +120,112 @@ struct Harness {
     signal: Option<mpsc::UnboundedSender<()>>,
 }
 
+fn editor(harness: &Harness) -> Arc<dyn ConfigEditor> {
+    harness
+        .scope
+        .require_service::<dyn ConfigEditor>()
+        .expect("root ConfigEditor service registered")
+}
+
+async fn editor_set(
+    harness: &Harness,
+    path: &str,
+    raw_toml_value: &str,
+) -> Result<rcode_config_contract::EditOutcome, EditorError> {
+    editor(harness)
+        .set(path.to_string(), raw_toml_value.to_string())
+        .await
+}
+
+async fn editor_unset(
+    harness: &Harness,
+    path: &str,
+) -> Result<rcode_config_contract::EditOutcome, EditorError> {
+    editor(harness).unset(path.to_string()).await
+}
+
+async fn editor_save(
+    harness: &Harness,
+    confirmation: Option<SaveConfirmation>,
+) -> Result<SaveOutcome, EditorError> {
+    editor(harness).save(confirmation).await
+}
+fn assert_editor_error<T>(
+    result: Result<T, EditorError>,
+    expected: EditorError,
+) {
+    match result {
+        Err(error) => assert_eq!(error, expected),
+        Ok(_) => panic!("expected editor error {expected:?}"),
+    }
+}
+
+fn assert_edit_outcome(
+    result: Result<rcode_config_contract::EditOutcome, EditorError>,
+    expected_status: ConfigReloadStatus,
+    expected_version: u64,
+) {
+    let outcome = result.expect("editor operation succeeds");
+    assert_eq!(outcome.reload.status, expected_status);
+    assert_eq!(outcome.reload.version, expected_version);
+    assert!(outcome.reload.pending_paths.is_empty());
+}
+
+fn expect_save_confirmation(
+    outcome: SaveOutcome,
+    expected_warnings: &[SaveWarning],
+) -> SaveConfirmation {
+    let SaveOutcome::ConfirmationRequired { token, warnings } = outcome else {
+        panic!("save must request confirmation for its exact warnings");
+    };
+    assert_eq!(warnings.len(), expected_warnings.len());
+    for expected in expected_warnings {
+        assert!(warnings.contains(expected), "missing warning {expected:?}");
+    }
+    token
+}
+
+fn assert_saved(outcome: SaveOutcome, entry_count: usize, saved_but_masked: usize) {
+    match outcome {
+        SaveOutcome::Saved {
+            entry_count: actual_entries,
+            saved_but_masked: actual_masked,
+        } => {
+            assert_eq!(actual_entries, entry_count);
+            assert_eq!(actual_masked, saved_but_masked);
+        }
+        _ => panic!("save must publish the retained all-entry plan"),
+    }
+}
+
+fn assert_no_save_entries(outcome: SaveOutcome) {
+    assert!(matches!(outcome, SaveOutcome::NoEntries));
+}
+
+
+async fn validate_startup_and_freeze(scope: &Scope) {
+    let snapshot = scope.config();
+    let mut payload = ConfigValidationPayload {
+        current: Arc::clone(&snapshot),
+        candidate: snapshot,
+        changed_sections: Vec::new(),
+        rejection_reason: None,
+    };
+    assert!(matches!(
+        scope
+            .hooks()
+            .trigger(&HOOK_CONFIG_VALIDATE, scope, &mut payload)
+            .await
+            .expect("startup config validation"),
+        HookOutcome::Continue
+    ));
+    scope
+        .config_store()
+        .freeze_startup()
+        .expect("freeze startup after validation");
+}
+
+
 async fn init_harness(
     environment: MapEnvironment,
     preset: Value,
@@ -128,11 +268,308 @@ async fn init_harness_full(
             .expect("register PresetDefaults");
     }
     extension.init(&scope).await.expect("config loader init");
-    scope
-        .config_store()
-        .freeze_startup()
-        .expect("freeze startup after init");
+    validate_startup_and_freeze(&scope).await;
     Harness { extension, scope, signal }
+}
+
+struct EditorScenarioOwner;
+
+#[async_trait]
+impl Extension for EditorScenarioOwner {
+    fn name(&self) -> &str {
+        "editor_scenario_owner"
+    }
+
+    fn after(&self) -> &[&str] {
+        &["config_loader"]
+    }
+
+    fn checkpoint_participation(&self) -> CheckpointParticipation {
+        CheckpointParticipation::Stateless
+    }
+
+    async fn init(&self, scope: &Scope) -> CoreResult<()> {
+        let registry = scope.require_service::<BindingRegistry>()?;
+        let control = scope.require_service::<EditorScenarioControl>()?;
+        let owner = registry.register_owner(OwnerDeclaration::new(
+            "editor_scenario_owner",
+            "demo",
+            "editor_scenario_owner.validate",
+            SectionAbsent::Defaults,
+            SectionNull::TreatAsAbsent,
+            PartialSection::FillFieldDefaults,
+            UnknownFields::Ignore,
+            vec![
+                FieldDeclaration::new(
+                    EDITOR_TEST_VALUE_FIELD,
+                    FieldPath::new(&["demo", "value"]),
+                    EDITOR_TEST_VALUE_FACT.id(),
+                    None,
+                    FieldAbsent::Optional,
+                    FieldNull::TreatAsAbsent,
+                    ApplyTiming::Immediate,
+                    None,
+                    DisclosurePolicy::OwnerSafeProjection,
+                    PersistenceSensitivity::Ordinary,
+                ),
+                FieldDeclaration::new(
+                    EDITOR_TEST_LATER_FIELD,
+                    FieldPath::new(&["demo", "later"]),
+                    EDITOR_TEST_LATER_FACT.id(),
+                    None,
+                    FieldAbsent::Optional,
+                    FieldNull::TreatAsAbsent,
+                    ApplyTiming::Immediate,
+                    None,
+                    DisclosurePolicy::OwnerSafeProjection,
+                    PersistenceSensitivity::Ordinary,
+                ),
+                FieldDeclaration::new(
+                    EDITOR_TEST_NESTED_ORDINARY_FIELD,
+                    FieldPath::new(&["demo", "nested", "ordinary"]),
+                    EDITOR_TEST_NESTED_ORDINARY_FACT.id(),
+                    None,
+                    FieldAbsent::Optional,
+                    FieldNull::TreatAsAbsent,
+                    ApplyTiming::Immediate,
+                    None,
+                    DisclosurePolicy::Withhold,
+                    PersistenceSensitivity::Ordinary,
+                ),
+                FieldDeclaration::new(
+                    EDITOR_TEST_NESTED_SENSITIVE_FIELD,
+                    FieldPath::new(&["demo", "nested", "sensitive"]),
+                    EDITOR_TEST_NESTED_SENSITIVE_FACT.id(),
+                    None,
+                    FieldAbsent::Optional,
+                    FieldNull::TreatAsAbsent,
+                    ApplyTiming::Immediate,
+                    None,
+                    DisclosurePolicy::Withhold,
+                    PersistenceSensitivity::Sensitive,
+                ),
+            ],
+        ));
+        owner.register_fact(FactDeclaration::new(
+            EDITOR_TEST_VALUE_FACT,
+            ConfigResolutionContext::new(None),
+            [EDITOR_TEST_VALUE_FIELD],
+            [],
+            editor_test_value,
+        ))?;
+        owner.register_fact(FactDeclaration::new(
+            EDITOR_TEST_LATER_FACT,
+            ConfigResolutionContext::new(None),
+            [EDITOR_TEST_LATER_FIELD],
+            [],
+            editor_test_later,
+        ))?;
+        owner.register_fact(FactDeclaration::new(
+            EDITOR_TEST_NESTED_ORDINARY_FACT,
+            ConfigResolutionContext::new(None),
+            [EDITOR_TEST_NESTED_ORDINARY_FIELD],
+            [],
+            editor_test_nested_ordinary,
+        ))?;
+        owner.register_fact(FactDeclaration::new(
+            EDITOR_TEST_NESTED_SENSITIVE_FACT,
+            ConfigResolutionContext::new(None),
+            [EDITOR_TEST_NESTED_SENSITIVE_FIELD],
+            [],
+            editor_test_nested_sensitive,
+        ))?;
+        owner.register_presentation(PresentationDeclaration::new(
+            EDITOR_TEST_VALUE_KEY,
+            [EDITOR_TEST_VALUE_FACT.id()],
+            [EDITOR_TEST_VALUE_FIELD],
+        ))?;
+        owner.register_presentation(PresentationDeclaration::new(
+            EDITOR_TEST_LATER_KEY,
+            [EDITOR_TEST_LATER_FACT.id()],
+            [EDITOR_TEST_LATER_FIELD],
+        ))?;
+        let owner = Arc::new(owner);
+        scope.hooks().register(
+            &CONFIG_CONTRACT_PRESENTATION,
+            10,
+            move |_scope, batch: &mut PresentationBatch| {
+                let owner = Arc::clone(&owner);
+                let control = Arc::clone(&control);
+                Box::pin(async move {
+                    control
+                        .presentation_dispatches
+                        .fetch_add(1, Ordering::SeqCst);
+                    let saw_later_key = AtomicBool::new(false);
+                    batch.for_owner(
+                        &owner,
+                        |payload: &mut ConfigPresentationPayload| {
+                            if payload.request().metadata.key().name()
+                                == EDITOR_TEST_LATER_KEY.name()
+                            {
+                                saw_later_key.store(true, Ordering::SeqCst);
+                            }
+                            editor_test_project(&owner, payload)
+                        },
+                    )?;
+                    if control.short_circuit_after_later.load(Ordering::SeqCst)
+                        && saw_later_key.load(Ordering::SeqCst)
+                    {
+                        return Ok(HookOutcome::ShortCircuit);
+                    }
+                    Ok(HookOutcome::Continue)
+                })
+            },
+        )?;
+        Ok(())
+    }
+}
+
+fn editor_test_string(
+    candidate: &Candidate<'_>,
+    field: &FieldKey,
+) -> CoreResult<Option<String>> {
+    candidate.with_raw_field(field, |document, path| {
+        let mut current: Option<&Value> = None;
+        for segment in path.segments() {
+            current = match current {
+                Some(parent) => parent.as_object().and_then(|object| object.get(*segment)),
+                None => document.get(*segment),
+            };
+        }
+        match current {
+            None => Ok(None),
+            Some(Value::String(value)) => Ok(Some(value.clone())),
+            Some(_) => Err(CoreError::Config(
+                "test owner field must contain a string".to_string(),
+            )),
+        }
+    })
+}
+
+fn editor_test_value(
+    candidate: &Candidate<'_>,
+    _inputs: &DeclaredInputs<'_>,
+) -> CoreResult<Option<String>> {
+    editor_test_string(candidate, &EDITOR_TEST_VALUE_FIELD)
+}
+
+fn editor_test_later(
+    candidate: &Candidate<'_>,
+    _inputs: &DeclaredInputs<'_>,
+) -> CoreResult<Option<String>> {
+    editor_test_string(candidate, &EDITOR_TEST_LATER_FIELD)
+}
+
+fn editor_test_nested_ordinary(
+    candidate: &Candidate<'_>,
+    _inputs: &DeclaredInputs<'_>,
+) -> CoreResult<Option<String>> {
+    editor_test_string(candidate, &EDITOR_TEST_NESTED_ORDINARY_FIELD)
+}
+
+fn editor_test_nested_sensitive(
+    candidate: &Candidate<'_>,
+    _inputs: &DeclaredInputs<'_>,
+) -> CoreResult<Option<String>> {
+    editor_test_string(candidate, &EDITOR_TEST_NESTED_SENSITIVE_FIELD)
+}
+
+fn editor_test_project(
+    owner: &OwnerRegistration,
+    payload: &mut ConfigPresentationPayload,
+) -> CoreResult<()> {
+    let (key, fact, field_key) = match payload.request().metadata.key().name() {
+        name if name == EDITOR_TEST_VALUE_KEY.name() => (
+            &EDITOR_TEST_VALUE_KEY,
+            &EDITOR_TEST_VALUE_FACT,
+            &EDITOR_TEST_VALUE_FIELD,
+        ),
+        name if name == EDITOR_TEST_LATER_KEY.name() => (
+            &EDITOR_TEST_LATER_KEY,
+            &EDITOR_TEST_LATER_FACT,
+            &EDITOR_TEST_LATER_FIELD,
+        ),
+        _ => return Ok(()),
+    };
+    let Some(value) = payload.evaluation(owner, key, fact)? else {
+        return Ok(());
+    };
+    let Some(value) = value.as_ref() else {
+        return Ok(());
+    };
+    let field = payload
+        .request()
+        .metadata
+        .field_closure()
+        .iter()
+        .find(|field| field.key() == field_key)
+        .expect("test presentation metadata declares its projected field");
+    let pending = payload.evidence().pending();
+    let source = payload.evidence().source(field);
+    payload.push(
+        owner,
+        PresentationRow {
+            key: *key,
+            default: Disclosure::Withheld,
+            effective: Disclosure::Known(SafeDisplayValue::from_owner_projection(
+                value.clone(),
+            )),
+            apply: Disclosure::Known(ApplyTiming::Immediate),
+            pending,
+            source,
+        },
+    )?;
+    Ok(())
+}
+
+fn engine_with_editor_scenario_owner(
+    extension: Arc<ConfigLoaderExtension>,
+    initial: Value,
+) -> Engine {
+    let loader: Arc<dyn Extension> = extension;
+    let scenario_owner: Arc<dyn Extension> = Arc::new(EditorScenarioOwner);
+    let engine = EngineBuilder::new()
+        .with_root_checkpoint_participation(CheckpointParticipation::Stateless)
+        .with_initial_config(document(initial))
+        .register_arc(loader)
+        .expect("register config loader extension")
+        .register_arc(scenario_owner)
+        .expect("register editor scenario owner")
+        .build()
+        .expect("build editor scenario engine");
+    engine
+        .root_scope()
+        .register_service::<EditorScenarioControl>(Arc::new(EditorScenarioControl::default()))
+        .expect("register editor scenario control");
+    let backend_service: Arc<dyn CheckpointBackend> =
+        Arc::new(InMemoryCheckpointBackend::new());
+    engine
+        .root_scope()
+        .register_service::<dyn CheckpointBackend>(backend_service)
+        .expect("register in-memory checkpoint backend");
+    engine
+}
+
+async fn init_harness_with_editor_scenario_owner(
+    environment: MapEnvironment,
+    preset: Value,
+    command_runner: Arc<dyn CommandRunner>,
+    default_file: Option<PathBuf>,
+) -> Harness {
+    let mut core =
+        LoaderCore::for_test_with_runner(Arc::new(environment), None, command_runner);
+    core.default_config_file = default_file;
+    let extension = Arc::new(ConfigLoaderExtension {
+        core: Arc::new(core),
+    });
+    let engine = engine_with_editor_scenario_owner(Arc::clone(&extension), preset);
+    let scope = engine.root_scope();
+    engine.init().await.expect("initialize editor scenario engine");
+    Harness {
+        extension,
+        scope,
+        signal: None,
+    }
 }
 
 async fn try_init(environment: MapEnvironment, preset: Value) -> CoreResult<()> {
@@ -318,6 +755,29 @@ async fn recv_event<T: Send + Sync + 'static>(
         .expect("timed out waiting for configuration event")
         .expect("configuration event stream closed")
 }
+
+#[derive(Default)]
+struct ReloadTerminalProbe(Mutex<Vec<ReloadTerminalEvent>>);
+
+impl ReloadTerminalObserver for ReloadTerminalProbe {
+    fn deliver_reserved(&self, event: ReloadTerminalEvent) {
+        self.0
+            .lock()
+            .expect("reload terminal probe lock")
+            .push(event);
+    }
+}
+
+fn next_operation_id() -> OperationId {
+    OperationIdIssuer::new()
+        .issue()
+        .expect("issue test operation ID")
+}
+
+fn reload_terminal_events(probe: &ReloadTerminalProbe) -> Vec<ReloadTerminalEvent> {
+    super::lock(&probe.0).clone()
+}
+
 
 fn reject_poison<'a>(
     _scope: &'a Scope,
@@ -717,6 +1177,288 @@ async fn reload_service_returns_versions_and_reports_invalid_reloads() {
         event.payload.reason
     );
     assert_eq!(harness.scope.config().version(), 3);
+}
+
+fn registered_operation_reloader(harness: &Harness) -> Arc<dyn OperationReloader> {
+    harness
+        .scope
+        .require_service::<dyn OperationReloader>()
+        .expect("OperationReloader service registered")
+}
+
+#[tokio::test]
+async fn operation_reload_reports_unchanged_and_publishes_no_op_completion() {
+    let directory = TempDir::new().expect("unique temporary directory");
+    let config_path = directory.path().join("rcode.toml");
+    write_file(&config_path, "[demo]\nvalue = \"same\"\n");
+    let environment = MapEnvironment::new().with("RCODE_CONFIG", path_string(&config_path));
+    let harness = init_harness(
+        environment,
+        json!({ "config_loader": { "watch_enabled": false, "debounce_ms": 20 } }),
+        false,
+    )
+    .await;
+    let mut activity = harness
+        .scope
+        .event_bus()
+        .subscribe_observer(
+            &rcode_protocol::topics::ACTIVITY_COMPLETED,
+            ScopeFilter::All,
+        )
+        .expect("subscribe activity completion");
+    let probe = Arc::new(ReloadTerminalProbe::default());
+    let operation_id = next_operation_id();
+    let result = registered_operation_reloader(&harness)
+        .reload_operation(OperationContext::with_reload_terminal_observer(
+            operation_id.clone(),
+            probe.clone(),
+        ))
+        .await
+        .expect("unchanged operation reload");
+
+    assert_eq!(result.operation_id, operation_id);
+    assert_eq!(result.outcome.status, ConfigReloadStatus::Unchanged);
+    let terminal = reload_terminal_events(&probe);
+    assert_eq!(terminal.len(), 1);
+    assert_eq!(terminal[0].operation_id, result.operation_id);
+    assert_eq!(terminal[0].status, ReloadTerminalStatus::Unchanged);
+    assert_eq!(terminal[0].version, Some(1));
+    let activity = recv_event(&mut activity).await;
+    assert_eq!(activity.payload.operation_id, result.operation_id);
+    assert_eq!(activity.payload.kind, "config.reload");
+    assert_eq!(activity.payload.status, ActivityStatus::NoOp);
+    assert_eq!(activity.payload.session_id, None);
+}
+
+#[tokio::test]
+async fn nested_operation_reload_keeps_completion_with_outer_owner() {
+    let directory = TempDir::new().expect("unique temporary directory");
+    let config_path = directory.path().join("rcode.toml");
+    write_file(&config_path, "[demo]\nvalue = \"same\"\n");
+    let environment = MapEnvironment::new().with("RCODE_CONFIG", path_string(&config_path));
+    let harness = init_harness(
+        environment,
+        json!({ "config_loader": { "watch_enabled": false, "debounce_ms": 20 } }),
+        false,
+    )
+    .await;
+    let probe = Arc::new(ReloadTerminalProbe::default());
+    let operation_id = next_operation_id();
+    let outer = OperationContext::with_reload_terminal_observer(
+        operation_id.clone(),
+        probe.clone(),
+    );
+    let result = registered_operation_reloader(&harness)
+        .reload_operation(outer.nested())
+        .await
+        .expect("nested operation reload");
+
+    assert_eq!(result.operation_id, operation_id);
+    assert_eq!(result.outcome.status, ConfigReloadStatus::Unchanged);
+    assert!(outer.is_completion_owner());
+    assert!(outer.take_completion().is_some());
+    let terminal = reload_terminal_events(&probe);
+    assert_eq!(terminal.len(), 1);
+    assert_eq!(terminal[0].operation_id, operation_id);
+    assert_eq!(terminal[0].status, ReloadTerminalStatus::Unchanged);
+}
+
+#[tokio::test]
+async fn operation_reload_reports_source_failure_without_leaking_diagnostics() {
+    let directory = TempDir::new().expect("unique temporary directory");
+    let config_path = directory.path().join("rcode.toml");
+    write_file(&config_path, "[demo]\nvalue = \"valid\"\n");
+    let environment = MapEnvironment::new().with("RCODE_CONFIG", path_string(&config_path));
+    let harness = init_harness(
+        environment,
+        json!({ "config_loader": { "watch_enabled": false, "debounce_ms": 20 } }),
+        false,
+    )
+    .await;
+    let mut activity = harness
+        .scope
+        .event_bus()
+        .subscribe_observer(
+            &rcode_protocol::topics::ACTIVITY_COMPLETED,
+            ScopeFilter::All,
+        )
+        .expect("subscribe activity completion");
+    let probe = Arc::new(ReloadTerminalProbe::default());
+    write_file(&config_path, "[demo\nvalue = ");
+    let operation_id = next_operation_id();
+    let error = registered_operation_reloader(&harness)
+        .reload_operation(OperationContext::with_reload_terminal_observer(
+            operation_id.clone(),
+            probe.clone(),
+        ))
+        .await
+        .expect_err("invalid source is rejected");
+
+    assert!(matches!(error, CoreError::ConfigReloadRejected { .. }));
+    let terminal = reload_terminal_events(&probe);
+    assert_eq!(terminal.len(), 1);
+    assert_eq!(terminal[0].operation_id, operation_id);
+    assert_eq!(
+        terminal[0].status,
+        ReloadTerminalStatus::Failed(SafeReloadFailure::Source)
+    );
+    assert_eq!(terminal[0].version, None);
+    let activity = recv_event(&mut activity).await;
+    assert_eq!(activity.payload.operation_id, operation_id);
+    assert_eq!(activity.payload.status, ActivityStatus::Failed);
+}
+
+#[tokio::test]
+async fn operation_reload_reports_observer_panic_as_non_attestable_failure() {
+    let directory = TempDir::new().expect("unique temporary directory");
+    let config_path = directory.path().join("rcode.toml");
+    write_file(&config_path, "[demo]\nvalue = \"before\"\n");
+    let environment = MapEnvironment::new().with("RCODE_CONFIG", path_string(&config_path));
+    let core = LoaderCore::for_test(Arc::new(environment), None);
+    let extension = Arc::new(ConfigLoaderExtension {
+        core: Arc::new(core),
+    });
+    let scope = Scope::new_root(document(json!({
+        "config_loader": { "watch_enabled": false, "debounce_ms": 20 }
+    })));
+    extension.init(&scope).await.expect("initialize config loader");
+    scope
+        .config_store()
+        .register_observer("test.panic", |_, _| panic!("observer diagnostic"))
+        .expect("register panicking observer");
+    scope
+        .config_store()
+        .freeze_startup()
+        .expect("freeze startup after observer registration");
+    let harness = Harness {
+        extension,
+        scope,
+        signal: None,
+    };
+    let mut activity = harness
+        .scope
+        .event_bus()
+        .subscribe_observer(
+            &rcode_protocol::topics::ACTIVITY_COMPLETED,
+            ScopeFilter::All,
+        )
+        .expect("subscribe activity completion");
+    let probe = Arc::new(ReloadTerminalProbe::default());
+    write_file(&config_path, "[demo]\nvalue = \"after\"\n");
+    let operation_id = next_operation_id();
+    let error = registered_operation_reloader(&harness)
+        .reload_operation(OperationContext::with_reload_terminal_observer(
+            operation_id.clone(),
+            probe.clone(),
+        ))
+        .await
+        .expect_err("observer panic makes the store terminal");
+
+    assert!(matches!(
+        error,
+        CoreError::ConfigObserverPanicked {
+            observer_id: "test.panic",
+            version: 2
+        }
+    ));
+    assert_eq!(harness.scope.config().version(), 2);
+    let terminal = reload_terminal_events(&probe);
+    assert_eq!(terminal.len(), 1);
+    assert_eq!(terminal[0].operation_id, operation_id);
+    assert_eq!(
+        terminal[0].status,
+        ReloadTerminalStatus::Failed(SafeReloadFailure::ObserverPanicked)
+    );
+    assert_eq!(terminal[0].version, Some(2));
+    let activity = recv_event(&mut activity).await;
+    assert_eq!(activity.payload.operation_id, operation_id);
+    assert_eq!(activity.payload.status, ActivityStatus::Failed);
+}
+
+#[tokio::test]
+async fn operation_reload_succeeds_without_activity_or_private_subscribers() {
+    let directory = TempDir::new().expect("unique temporary directory");
+    let config_path = directory.path().join("rcode.toml");
+    write_file(&config_path, "[demo]\nvalue = \"before\"\n");
+    let environment = MapEnvironment::new().with("RCODE_CONFIG", path_string(&config_path));
+    let harness = init_harness(
+        environment,
+        json!({ "config_loader": { "watch_enabled": false, "debounce_ms": 20 } }),
+        false,
+    )
+    .await;
+    write_file(&config_path, "[demo]\nvalue = \"after\"\n");
+    let operation_id = next_operation_id();
+    let result = registered_operation_reloader(&harness)
+        .reload_operation(OperationContext::new(operation_id.clone()))
+        .await
+        .expect("operation reload without event subscribers");
+
+    assert_eq!(result.operation_id, operation_id);
+    assert_eq!(result.outcome.status, ConfigReloadStatus::Applied);
+    assert_eq!(harness.scope.config().version(), 2);
+}
+
+#[tokio::test]
+async fn reload_command_transfers_its_root_context_to_loader_once() {
+    let directory = TempDir::new().expect("unique temporary directory");
+    let config_path = directory.path().join("rcode.toml");
+    write_file(&config_path, "[demo]\nvalue = \"before\"\n");
+    let environment = MapEnvironment::new().with("RCODE_CONFIG", path_string(&config_path));
+    let harness = init_harness(
+        environment,
+        json!({ "config_loader": { "watch_enabled": false, "debounce_ms": 20 } }),
+        false,
+    )
+    .await;
+    let registry = harness
+        .scope
+        .require_service::<CommandRegistry>()
+        .expect("command registry registered");
+    let prepared = registry.prepare("/reload").expect("prepare reload command");
+    assert_eq!(prepared.kind(), CommandKind::Action);
+    let mut reloaded = harness
+        .scope
+        .event_bus()
+        .subscribe_observer(&TOPIC_CONFIG_RELOADED, ScopeFilter::All)
+        .expect("subscribe config.reloaded");
+    let mut activity = harness
+        .scope
+        .event_bus()
+        .subscribe_observer(
+            &rcode_protocol::topics::ACTIVITY_COMPLETED,
+            ScopeFilter::All,
+        )
+        .expect("subscribe activity completion");
+    let probe = Arc::new(ReloadTerminalProbe::default());
+    let operation_id = next_operation_id();
+    write_file(&config_path, "[demo]\nvalue = \"after\"\n");
+    let output = registry
+        .execute(
+            &harness.scope,
+            Some(OperationContext::with_reload_terminal_observer(
+                operation_id.clone(),
+                probe.clone(),
+            )),
+            &CommandContext::default(),
+            prepared,
+        )
+        .await
+        .expect("execute reload command");
+
+    assert!(output.content.contains("Applied"));
+    assert_eq!(harness.scope.config().version(), 2);
+    let reloaded = recv_event(&mut reloaded).await;
+    assert_eq!(reloaded.payload.previous_version, 1);
+    assert_eq!(reloaded.payload.new_version, 2);
+    let activity = recv_event(&mut activity).await;
+    assert_eq!(activity.payload.operation_id, operation_id);
+    assert_eq!(activity.payload.kind, "config.reload");
+    assert_eq!(activity.payload.status, ActivityStatus::Succeeded);
+    let terminal = reload_terminal_events(&probe);
+    assert_eq!(terminal.len(), 1);
+    assert_eq!(terminal[0].operation_id, operation_id);
+    assert_eq!(terminal[0].status, ReloadTerminalStatus::Applied);
 }
 
 #[tokio::test]
@@ -2799,6 +3541,32 @@ fn path_comparator_is_schema_normalized_and_lexical() {
         json!({ "config_loader": { "path": "" } })
     ));
 
+    let mut invalid_paths = vec![
+        "file/".to_string(),
+        "directory/.".to_string(),
+        "directory/..".to_string(),
+    ];
+    if cfg!(windows) {
+        invalid_paths.extend([
+            "file\\".to_string(),
+            r"directory\.".to_string(),
+            r"directory\..".to_string(),
+        ]);
+    }
+    for invalid in invalid_paths {
+        let error = super::compare_path_setting(
+            &document(json!({ "config_loader": { "path": "/tmp/rcode/a.toml" } })),
+            &document(json!({ "config_loader": { "path": invalid.clone() } })),
+            &path,
+        )
+        .expect_err("directory-shaped paths are rejected before lexical comparison");
+        assert!(
+            error.to_string().contains("config_loader.path")
+                && !error.to_string().contains(&invalid),
+            "path rejection names only the static field"
+        );
+    }
+
     let error = super::compare_path_setting(
         &document(json!({ "config_loader": { "path": 5 } })),
         &document(json!({})),
@@ -2811,6 +3579,86 @@ fn path_comparator_is_schema_normalized_and_lexical() {
         "comparator errors name the path but never echo values"
     );
 }
+
+#[tokio::test]
+async fn selector_path_shape_preflight_preserves_valid_lexical_paths() {
+    let context = ConfigResolutionContext::new(None);
+    for raw in [
+        "file.toml",
+        "directory/./file.toml",
+        "directory/../file.toml",
+        "directory//file.toml",
+    ] {
+        let selected = super::selected_environment_path(
+            &MapEnvironment::new().with(super::CONFIG_PATH_ENV, raw),
+            &context,
+            super::CONFIG_PATH_ENV,
+        )
+        .expect("valid selector spelling resolves")
+        .expect("nonempty selector selects a path");
+        assert_eq!(selected.raw, PathBuf::from(raw));
+        assert_eq!(selected.resolved, PathBuf::from(raw));
+    }
+
+    let mut invalid_paths = vec![
+        "file/".to_string(),
+        "directory/.".to_string(),
+        "directory/..".to_string(),
+    ];
+    if cfg!(windows) {
+        invalid_paths.extend([
+            "file\\".to_string(),
+            r"directory\.".to_string(),
+            r"directory\..".to_string(),
+        ]);
+    }
+    for raw in invalid_paths.iter().cloned() {
+        let error = super::selected_environment_path(
+            &MapEnvironment::new().with(super::CONFIG_PATH_ENV, raw.clone()),
+            &context,
+            super::CONFIG_PATH_ENV,
+        )
+        .expect_err("directory-shaped selectors are rejected before file access");
+        match error {
+            CoreError::Config(reason) => {
+                assert!(reason.contains("config_loader.path"));
+                assert!(!reason.contains(&raw));
+            }
+            other => panic!("expected value-free configuration error, got {other:?}"),
+        }
+
+        let preset_path = document(json!({ "config_loader": { "path": raw } }));
+        assert!(
+            merge::configured_path_from(&preset_path, &context).is_err(),
+            "preset selector paths are preflighted too"
+        );
+        let candidate = document(json!({
+            "config_loader": {
+                "path": raw.clone(),
+                "watch_enabled": false,
+                "debounce_ms": 20
+            }
+        }));
+        assert!(
+            merge::loader_config_from(&candidate, &context).is_err(),
+            "candidate paths are rejected before comparator equivalence"
+        );
+        let startup_error = try_init(
+            MapEnvironment::new().with(super::CONFIG_PATH_ENV, raw.clone()),
+            json!({ "config_loader": { "watch_enabled": false, "debounce_ms": 20 } }),
+        )
+        .await
+        .expect_err("directory-shaped selector is rejected before file access");
+        match startup_error {
+            CoreError::Config(reason) => {
+                assert!(reason.contains("path must identify a file"));
+                assert!(!reason.contains(&raw));
+            }
+            other => panic!("expected value-free configuration error, got {other:?}"),
+        }
+    }
+}
+
 
 #[test]
 fn toml_conversion_preserves_nested_values_and_datetimes() {
@@ -3590,10 +4438,7 @@ async fn init_harness_with_command_runner(
             .expect("register PresetDefaults");
     }
     extension.init(&scope).await.expect("config loader init");
-    scope
-        .config_store()
-        .freeze_startup()
-        .expect("freeze startup after init");
+    validate_startup_and_freeze(&scope).await;
     Harness {
         extension,
         scope,
@@ -3930,4 +4775,1908 @@ async fn command_timeout_rejects_startup_and_reload_without_disclosure() {
     assert_eq!(&event.payload.reason, reason);
     assert_eq!(harness.scope.config().version(), 1);
     assert_eq!(demo_value(&harness).as_deref(), Some("active"));
+}
+
+#[tokio::test]
+async fn editor_overlay_survives_reload_and_rejected_command_stays_private() {
+    let directory = TempDir::new().expect("unique temporary directory");
+    let config_path = directory.path().join("rcode.toml");
+    write_file(&config_path, "[demo]\nvalue = 'initial'\n");
+    let environment = MapEnvironment::new().with("RCODE_CONFIG", path_string(&config_path));
+    let runner = Arc::new(TestCommandRunner::default());
+    let harness = init_harness_with_command_runner(
+        environment,
+        json!({ "config_loader": { "watch_enabled": false, "debounce_ms": 20 } }),
+        None,
+        runner.clone(),
+    )
+    .await;
+
+    assert_editor_error(
+        editor_set(&harness, "demo.value", "'!failing-secret-command'").await,
+        EditorError::InvalidInput,
+    );
+    assert_eq!(demo_value(&harness).as_deref(), Some("initial"));
+    assert_eq!(editor(&harness).status().await.unwrap().save.unsaved_entries, 0);
+    assert!(super::lock(&harness.extension.core.state).overlay.is_empty());
+    assert_eq!(runner.calls(), 0, "new editor commands are rejected before resolution");
+
+    assert_edit_outcome(
+        editor_set(&harness, "demo.value", "'temporary'").await,
+        ConfigReloadStatus::Applied,
+        2,
+    );
+    assert_eq!(demo_value(&harness).as_deref(), Some("temporary"));
+
+    write_file(&config_path, "[demo]\nvalue = 'fresh source'\n");
+    let reloader = harness
+        .scope
+        .require_service::<dyn ConfigReloader>()
+        .expect("ConfigReloader service registered");
+    let reload = reloader
+        .reload_now()
+        .await
+        .expect("manual reload rebuilds with the retained overlay");
+    assert_eq!(reload.status, ConfigReloadStatus::Unchanged);
+    assert_eq!(reload.version, 2);
+    assert_eq!(demo_value(&harness).as_deref(), Some("temporary"));
+
+    assert_edit_outcome(
+        editor_unset(&harness, "demo.value").await,
+        ConfigReloadStatus::Applied,
+        3,
+    );
+    assert_eq!(demo_value(&harness).as_deref(), Some("fresh source"));
+    assert_eq!(editor(&harness).status().await.unwrap().save.unsaved_entries, 0);
+    assert_eq!(runner.calls(), 0);
+}
+
+#[tokio::test]
+async fn masked_save_requires_current_confirmation_and_keeps_live_overlay() {
+    let directory = TempDir::new().expect("unique temporary directory");
+    let config_path = directory.path().join("rcode.toml");
+    let initial_file = "[demo]\nvalue = 'file value'\n";
+    write_file(&config_path, initial_file);
+    let environment = MapEnvironment::new()
+        .with("RCODE_CONFIG", path_string(&config_path))
+        .with("RCODE__DEMO__VALUE", "environment value");
+    let harness = init_harness(
+        environment,
+        json!({ "config_loader": { "watch_enabled": false, "debounce_ms": 20 } }),
+        false,
+    )
+    .await;
+    assert_edit_outcome(
+        editor_set(&harness, "demo.value", "'temporary value'").await,
+        ConfigReloadStatus::Applied,
+        2,
+    );
+    let status = editor(&harness).status().await.expect("editor status");
+    assert_eq!(status.save.unsaved_entries, 1);
+    assert_eq!(status.override_hint, rcode_config_contract::OverrideHint::Present);
+
+    let first_confirmation = expect_save_confirmation(
+        editor_save(&harness, None).await.expect("save preview"),
+        &[SaveWarning::MaskedEntry, SaveWarning::UnknownSetting],
+    );
+    assert_eq!(std::fs::read_to_string(&config_path).unwrap(), initial_file);
+    assert_eq!(harness.scope.config().version(), 2);
+    assert_eq!(demo_value(&harness).as_deref(), Some("temporary value"));
+
+    let changed_file = "[demo]\nvalue = 'external'\nmarker = true\n";
+    write_file(&config_path, changed_file);
+    assert_editor_error(
+        editor_save(&harness, Some(first_confirmation)).await,
+        EditorError::Conflict,
+    );
+    assert_eq!(std::fs::read_to_string(&config_path).unwrap(), changed_file);
+
+    let reloader = harness
+        .scope
+        .require_service::<dyn ConfigReloader>()
+        .expect("ConfigReloader service registered");
+    let reload = reloader
+        .reload_now()
+        .await
+        .expect("external source change is accepted normally");
+    assert_eq!(reload.status, ConfigReloadStatus::Applied);
+    assert_eq!(reload.version, 3);
+    let current_version = harness.scope.config().version();
+    let confirmation = expect_save_confirmation(
+        editor_save(&harness, None).await.expect("fresh all-entry plan"),
+        &[SaveWarning::MaskedEntry, SaveWarning::UnknownSetting],
+    );
+    assert_saved(
+        editor_save(&harness, Some(confirmation))
+            .await
+            .expect("matching confirmation publishes the batch"),
+        1,
+        1,
+    );
+    let saved_file = std::fs::read_to_string(&config_path).unwrap();
+    let saved_document =
+        merge::parse_toml_document(&saved_file).expect("saved TOML remains parseable");
+    assert_eq!(
+        saved_document
+            .get("demo")
+            .and_then(|demo| demo.get("value"))
+            .and_then(Value::as_str),
+        Some("temporary value")
+    );
+    assert!(
+        saved_document
+            .get("demo")
+            .and_then(|demo| demo.get("marker"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    );
+    assert_eq!(demo_value(&harness).as_deref(), Some("temporary value"));
+    assert_eq!(harness.scope.config().version(), current_version);
+    let status = editor(&harness).status().await.expect("post-save status");
+    assert_eq!(status.save.unsaved_entries, 0);
+    assert_eq!(status.save.saved_but_masked_entries, 1);
+    assert_eq!(
+        super::lock(&harness.extension.core.state)
+            .overlay
+            .get(&vec!["demo".to_string(), "value".to_string()])
+            .and_then(toml::Value::as_str),
+        Some("temporary value")
+    );
+}
+
+#[tokio::test]
+async fn save_skips_only_its_exact_watcher_generation_without_resolving_commands() {
+    let directory = TempDir::new().expect("unique temporary directory");
+    let config_path = directory.path().join("rcode.toml");
+    write_file(
+        &config_path,
+        "[demo]\nvalue = 'initial'\noverlay = '!overlay-command'\n",
+    );
+    let environment = MapEnvironment::new().with("RCODE_CONFIG", path_string(&config_path));
+    let runner = Arc::new(TestCommandRunner::default());
+    let harness = init_harness_with_command_runner(
+        environment,
+        json!({ "config_loader": { "watch_enabled": true, "debounce_ms": 100 } }),
+        None,
+        runner.clone(),
+    )
+    .await;
+    let mut reloaded = harness
+        .scope
+        .event_bus()
+        .subscribe_observer(&TOPIC_CONFIG_RELOADED, ScopeFilter::All)
+        .expect("subscribe config.reloaded");
+    let task = start_run(&harness).await;
+    assert_eq!(runner.calls(), 1, "the source command resolves during startup");
+    assert_edit_outcome(
+        editor_set(&harness, "demo.value", "'saved literal'").await,
+        ConfigReloadStatus::Applied,
+        2,
+    );
+    let _set_event = recv_event(&mut reloaded).await;
+    let calls_before_save = runner.calls();
+    assert_eq!(calls_before_save, 2, "the existing source command resolves on edit");
+    let version = harness.scope.config().version();
+
+    let confirmation = expect_save_confirmation(
+        editor_save(&harness, None).await.expect("save preview"),
+        &[SaveWarning::UnknownSetting],
+    );
+    assert_saved(
+        editor_save(&harness, Some(confirmation))
+            .await
+            .expect("confirmed save publishes without a reload"),
+        1,
+        0,
+    );
+    assert_eq!(runner.calls(), calls_before_save, "save must not resolve commands");
+    assert_eq!(harness.scope.config().version(), version);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !harness
+            .extension
+            .core
+            .debounce_scheduled
+            .load(Ordering::SeqCst)
+        {
+            tokio::task::yield_now().await;
+        }
+        while harness
+            .extension
+            .core
+            .debounce_scheduled
+            .load(Ordering::SeqCst)
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the own-save watcher event is reconciled");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), reloaded.recv())
+            .await
+            .is_err(),
+        "the exact published generation must not propose a redundant reload"
+    );
+    assert_eq!(runner.calls(), calls_before_save);
+    assert_eq!(harness.scope.config().version(), version);
+
+    write_file(
+        &config_path,
+        "[demo]\nvalue = 'different external bytes'\noverlay = '!overlay-command'\n",
+    );
+    wait_for_demo_value(&harness, &mut reloaded, "different external bytes").await;
+    assert_eq!(
+        runner.calls(),
+        calls_before_save + 1,
+        "changed source resolves once on reload"
+    );
+    assert_eq!(harness.scope.config().version(), version + 1);
+    stop_run(&harness, task).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn metadata_only_save_requires_confirmation_and_preserves_current_mode() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = TempDir::new().expect("unique temporary directory");
+    let config_path = directory.path().join("rcode.toml");
+    let initial_file = "[demo]\nvalue = 'initial'\n";
+    write_file(&config_path, initial_file);
+    std::fs::set_permissions(&config_path, std::fs::Permissions::from_mode(0o600))
+        .expect("set accepted file permissions");
+    let harness = init_harness(
+        MapEnvironment::new().with("RCODE_CONFIG", path_string(&config_path)),
+        json!({ "config_loader": { "watch_enabled": false } }),
+        false,
+    )
+    .await;
+    assert_edit_outcome(
+        editor_set(&harness, "demo.value", "'saved'").await,
+        ConfigReloadStatus::Applied,
+        2,
+    );
+
+    std::fs::set_permissions(&config_path, std::fs::Permissions::from_mode(0o640))
+        .expect("change only the target permissions");
+    let confirmation = expect_save_confirmation(
+        editor_save(&harness, None)
+            .await
+            .expect("metadata-only target change is planned"),
+        &[SaveWarning::TargetMetadataChanged, SaveWarning::UnknownSetting],
+    );
+    assert_eq!(std::fs::read_to_string(&config_path).unwrap(), initial_file);
+    assert_saved(
+        editor_save(&harness, Some(confirmation))
+            .await
+            .expect("confirmed metadata-only save succeeds"),
+        1,
+        0,
+    );
+    let saved = std::fs::read_to_string(&config_path).expect("saved file is readable");
+    let saved_document = merge::parse_toml_document(&saved).expect("saved TOML parses");
+    assert_eq!(
+        saved_document
+            .get("demo")
+            .and_then(|demo| demo.get("value"))
+            .and_then(Value::as_str),
+        Some("saved")
+    );
+    assert_eq!(
+        std::fs::metadata(&config_path)
+            .expect("saved metadata is available")
+            .permissions()
+            .mode()
+            & 0o7777,
+        0o640
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn save_confirmation_is_bound_to_the_prepared_file_identity() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = TempDir::new().expect("unique temporary directory");
+    let config_path = directory.path().join("rcode.toml");
+    let initial_file = "[demo]\nvalue = 'initial'\n";
+    write_file(&config_path, initial_file);
+    std::fs::set_permissions(&config_path, std::fs::Permissions::from_mode(0o600))
+        .expect("set accepted file permissions");
+    let harness = init_harness(
+        MapEnvironment::new().with("RCODE_CONFIG", path_string(&config_path)),
+        json!({ "config_loader": { "watch_enabled": false } }),
+        false,
+    )
+    .await;
+    assert_edit_outcome(
+        editor_set(&harness, "demo.value", "'saved'").await,
+        ConfigReloadStatus::Applied,
+        2,
+    );
+    std::fs::set_permissions(&config_path, std::fs::Permissions::from_mode(0o640))
+        .expect("change target permissions before planning");
+    let confirmation = expect_save_confirmation(
+        editor_save(&harness, None).await.expect("metadata save plan"),
+        &[SaveWarning::TargetMetadataChanged, SaveWarning::UnknownSetting],
+    );
+
+    let replacement_path = directory.path().join("replacement.toml");
+    write_file(&replacement_path, initial_file);
+    std::fs::set_permissions(&replacement_path, std::fs::Permissions::from_mode(0o640))
+        .expect("match the prepared target permissions");
+    std::fs::rename(&replacement_path, &config_path)
+        .expect("replace target with an equal-byte regular file");
+    assert_editor_error(
+        editor_save(&harness, Some(confirmation)).await,
+        EditorError::InvalidConfirmation,
+    );
+    assert_eq!(std::fs::read_to_string(&config_path).unwrap(), initial_file);
+    assert_eq!(
+        std::fs::metadata(&config_path)
+            .expect("current metadata is available")
+            .permissions()
+            .mode()
+            & 0o7777,
+        0o640
+    );
+}
+
+#[tokio::test]
+async fn confirmed_save_never_overwrites_changed_regular_bytes() {
+    let directory = TempDir::new().expect("unique temporary directory");
+    let config_path = directory.path().join("rcode.toml");
+    let initial_file = "[demo]\nvalue = 'initial'\n";
+    let external_file = "[demo]\nvalue = 'external'\n";
+    write_file(&config_path, initial_file);
+    let environment = MapEnvironment::new()
+        .with("RCODE_CONFIG", path_string(&config_path))
+        .with("RCODE__DEMO__VALUE", "environment");
+    let harness = init_harness(
+        environment,
+        json!({ "config_loader": { "watch_enabled": false } }),
+        false,
+    )
+    .await;
+    assert_edit_outcome(
+        editor_set(&harness, "demo.value", "'saved'").await,
+        ConfigReloadStatus::Applied,
+        2,
+    );
+    let confirmation = expect_save_confirmation(
+        editor_save(&harness, None).await.expect("masked save plan"),
+        &[SaveWarning::MaskedEntry, SaveWarning::UnknownSetting],
+    );
+
+    write_file(&config_path, external_file);
+    assert_editor_error(
+        editor_save(&harness, Some(confirmation)).await,
+        EditorError::Conflict,
+    );
+    assert_eq!(std::fs::read_to_string(&config_path).unwrap(), external_file);
+}
+
+#[tokio::test]
+async fn confirmed_save_rejects_changed_invalid_utf8_regular_bytes() {
+    let directory = TempDir::new().expect("unique temporary directory");
+    let config_path = directory.path().join("rcode.toml");
+    let initial_file = "[demo]\nvalue = 'initial'\n";
+    write_file(&config_path, initial_file);
+    let environment = MapEnvironment::new()
+        .with("RCODE_CONFIG", path_string(&config_path))
+        .with("RCODE__DEMO__VALUE", "environment");
+    let harness = init_harness(
+        environment,
+        json!({ "config_loader": { "watch_enabled": false } }),
+        false,
+    )
+    .await;
+    assert_edit_outcome(
+        editor_set(&harness, "demo.value", "'saved'").await,
+        ConfigReloadStatus::Applied,
+        2,
+    );
+    let confirmation = expect_save_confirmation(
+        editor_save(&harness, None).await.expect("masked save plan"),
+        &[SaveWarning::MaskedEntry, SaveWarning::UnknownSetting],
+    );
+
+    let external_bytes = b"[demo]\nvalue = 'external'\n\xff";
+    std::fs::write(&config_path, external_bytes).expect("write invalid UTF-8 external bytes");
+    assert_editor_error(
+        editor_save(&harness, Some(confirmation)).await,
+        EditorError::Conflict,
+    );
+    assert_eq!(
+        std::fs::read(&config_path)
+            .expect("external bytes remain")
+            .as_slice(),
+        external_bytes.as_slice()
+    );
+}
+
+#[tokio::test]
+async fn preset_scalar_ancestor_remains_a_save_mask_with_environment_child_assignment() {
+    let directory = TempDir::new().expect("unique temporary directory");
+    let config_path = directory.path().join("rcode.toml");
+    let initial_file = "[demo]\nvalue = 'initial'\n";
+    write_file(&config_path, initial_file);
+    let environment = MapEnvironment::new()
+        .with("RCODE_CONFIG", path_string(&config_path))
+        .with("RCODE__DEMO__VALUE", "environment");
+    let harness = init_harness(
+        environment,
+        json!({ "config_loader": { "watch_enabled": false }, "demo": 7 }),
+        false,
+    )
+    .await;
+    assert_edit_outcome(
+        editor_set(&harness, "demo.value", "'saved'").await,
+        ConfigReloadStatus::Applied,
+        2,
+    );
+
+    let confirmation = expect_save_confirmation(
+        editor_save(&harness, None).await.expect("preset-mask save plan"),
+        &[SaveWarning::MaskedEntry, SaveWarning::UnknownSetting],
+    );
+    assert_eq!(std::fs::read_to_string(&config_path).unwrap(), initial_file);
+    assert_saved(
+        editor_save(&harness, Some(confirmation))
+            .await
+            .expect("confirmed preset-mask save"),
+        1,
+        1,
+    );
+}
+
+#[tokio::test]
+async fn save_retains_overlay_when_fresh_environment_differs_from_accepted_bundle() {
+    let directory = TempDir::new().expect("unique temporary directory");
+    let config_path = directory.path().join("rcode.toml");
+    write_file(&config_path, "[demo]\nvalue = 'initial'\n");
+    let environment = MapEnvironment::new()
+        .with("RCODE_CONFIG", path_string(&config_path))
+        .with("RCODE__DEMO__VALUE", "accepted environment");
+    let harness = init_harness(
+        environment.clone(),
+        json!({ "config_loader": { "watch_enabled": false } }),
+        false,
+    )
+    .await;
+    assert_edit_outcome(
+        editor_set(&harness, "demo.value", "'overlay'").await,
+        ConfigReloadStatus::Applied,
+        2,
+    );
+    environment.remove("RCODE__DEMO__VALUE");
+
+    let confirmation = expect_save_confirmation(
+        editor_save(&harness, None)
+            .await
+            .expect("save uses a fresh environment sample"),
+        &[SaveWarning::UnknownSetting, SaveWarning::MaskedEntry],
+    );
+    assert_saved(
+        editor_save(&harness, Some(confirmation))
+            .await
+            .expect("confirmed masked save publishes"),
+        1,
+        1,
+    );
+
+    let saved = std::fs::read_to_string(&config_path).expect("saved file is readable");
+    let saved_document = merge::parse_toml_document(&saved).expect("saved TOML parses");
+    assert_eq!(
+        saved_document
+            .get("demo")
+            .and_then(|demo| demo.get("value"))
+            .and_then(Value::as_str),
+        Some("overlay")
+    );
+    assert_eq!(
+        super::lock(&harness.extension.core.state)
+            .overlay
+            .get(&vec!["demo".to_string(), "value".to_string()])
+            .and_then(toml::Value::as_str),
+        Some("overlay"),
+        "fresh-environment comparison does not clear an unproven overlay"
+    );
+    assert_edit_outcome(
+        editor_set(&harness, "demo.other", "'new overlay'").await,
+        ConfigReloadStatus::Applied,
+        3,
+    );
+    assert_eq!(demo_value(&harness).as_deref(), Some("overlay"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn fifo_target_is_never_read_and_requires_confirmation_to_replace() {
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+    use std::process::Command;
+
+    let directory = TempDir::new().expect("unique temporary directory");
+    let config_path = directory.path().join("rcode.toml");
+    write_file(&config_path, "[demo]\nvalue = 'initial'\n");
+    std::fs::set_permissions(&config_path, std::fs::Permissions::from_mode(0o640))
+        .expect("set accepted file permissions");
+    let harness = init_harness(
+        MapEnvironment::new().with("RCODE_CONFIG", path_string(&config_path)),
+        json!({ "config_loader": { "watch_enabled": false } }),
+        false,
+    )
+    .await;
+    assert_edit_outcome(
+        editor_set(&harness, "demo.value", "'saved'").await,
+        ConfigReloadStatus::Applied,
+        2,
+    );
+
+    std::fs::remove_file(&config_path).expect("remove the accepted regular file");
+    let status = Command::new("mkfifo")
+        .arg(&config_path)
+        .status()
+        .expect("mkfifo utility is available");
+    assert!(status.success(), "FIFO creation succeeds");
+    assert!(
+        std::fs::symlink_metadata(&config_path)
+            .expect("FIFO metadata is available")
+            .file_type()
+            .is_fifo()
+    );
+
+    let preview = tokio::time::timeout(Duration::from_secs(5), editor_save(&harness, None))
+        .await
+        .expect("FIFO save planning does not block")
+        .expect("special target plan is value-free");
+    let confirmation = expect_save_confirmation(
+        preview,
+        &[SaveWarning::TargetMetadataChanged, SaveWarning::UnknownSetting],
+    );
+    assert_saved(
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            editor_save(&harness, Some(confirmation)),
+        )
+        .await
+        .expect("FIFO publication does not block")
+        .expect("confirmed FIFO replacement succeeds"),
+        1,
+        0,
+    );
+    let metadata = std::fs::metadata(&config_path).expect("replacement metadata is available");
+    assert!(metadata.file_type().is_file());
+    assert_eq!(metadata.permissions().mode() & 0o7777, 0o640);
+    let saved = std::fs::read_to_string(&config_path).expect("replacement file is readable");
+    let saved_document = merge::parse_toml_document(&saved).expect("saved TOML parses");
+    assert_eq!(
+        saved_document
+            .get("demo")
+            .and_then(|demo| demo.get("value"))
+            .and_then(Value::as_str),
+        Some("saved")
+    );
+}
+#[tokio::test]
+async fn editor_transactions_join_the_existing_observer_drain_gate() {
+    let directory = TempDir::new().expect("unique temporary directory");
+    let config_path = directory.path().join("rcode.toml");
+    write_file(&config_path, "[demo]\nvalue = 'initial'\n");
+    let harness = init_harness(
+        MapEnvironment::new().with("RCODE_CONFIG", path_string(&config_path)),
+        json!({ "config_loader": { "watch_enabled": false, "debounce_ms": 20 } }),
+        false,
+    )
+    .await;
+    let gate = Arc::new(ReloadGate::default());
+    let hook_gate = Arc::clone(&gate);
+    harness
+        .scope
+        .hooks()
+        .register(&HOOK_CONFIG_VALIDATE, 5, move |_scope, payload| {
+            let gate = Arc::clone(&hook_gate);
+            Box::pin(async move {
+                let blocked = payload
+                    .candidate
+                    .raw_section("demo")
+                    .and_then(|section| section.get("value"))
+                    .and_then(Value::as_str)
+                    == Some("blocked");
+                if blocked {
+                    gate.entered.notify_one();
+                    gate.release.notified().await;
+                }
+                Ok::<HookOutcome, CoreError>(HookOutcome::Continue)
+            })
+        })
+        .expect("register gated validator");
+
+    harness
+        .extension
+        .quiesce(&harness.scope, QuiescePhase::StopIngress)
+        .await
+        .expect("StopIngress seals only watcher and signal ingress");
+    harness
+        .extension
+        .quiesce(&harness.scope, QuiescePhase::DrainProducers)
+        .await
+        .expect("DrainProducers leaves editor admission open");
+
+    let editor_service = editor(&harness);
+    let editor_task = tokio::spawn(async move {
+        editor_service
+            .set("demo.value".to_string(), "'blocked'".to_string())
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+        .await
+        .expect("admitted editor operation reaches candidate validation");
+
+    let extension = Arc::clone(&harness.extension);
+    let scope = harness.scope.clone();
+    let mut drain_task =
+        tokio::spawn(async move { extension.quiesce(&scope, QuiescePhase::DrainObservers).await });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !super::lock(&harness.extension.core.state).reload_gate_closed {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("DrainObservers seals editor admission");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut drain_task)
+            .await
+            .is_err(),
+        "DrainObservers waits for the admitted editor transaction"
+    );
+
+    assert_editor_error(
+        editor(&harness)
+            .set("demo.later".to_string(), "'refused'".to_string())
+            .await,
+        EditorError::Cancelled,
+    );
+
+    gate.release.notify_one();
+    let result = editor_task.await.expect("editor task does not panic");
+    assert_edit_outcome(result, ConfigReloadStatus::Applied, 2);
+    drain_task
+        .await
+        .expect("drain task does not panic")
+        .expect("DrainObservers waits for the editor operation");
+    assert_eq!(demo_value(&harness).as_deref(), Some("blocked"));
+    assert_eq!(harness.scope.config().version(), 2);
+}
+
+#[tokio::test]
+async fn canceled_save_publication_remains_admitted_through_observer_drain() {
+    let directory = TempDir::new().expect("unique temporary directory");
+    let config_path = directory.path().join("rcode.toml");
+    write_file(&config_path, "[demo]\nvalue = 'initial'\n");
+    let harness = init_harness(
+        MapEnvironment::new().with("RCODE_CONFIG", path_string(&config_path)),
+        json!({ "config_loader": { "watch_enabled": false } }),
+        false,
+    )
+    .await;
+    assert_edit_outcome(
+        editor_set(&harness, "demo.value", "'saved'").await,
+        ConfigReloadStatus::Applied,
+        2,
+    );
+    let confirmation = expect_save_confirmation(
+        editor_save(&harness, None).await.expect("save preview"),
+        &[SaveWarning::UnknownSetting],
+    );
+    let gate = Arc::new(super::BlockingPublishGate::new());
+    *super::lock(&harness.extension.core.blocking_publish_gate) = Some(Arc::clone(&gate));
+
+    harness
+        .extension
+        .quiesce(&harness.scope, QuiescePhase::StopIngress)
+        .await
+        .expect("StopIngress seals only external ingress");
+    harness
+        .extension
+        .quiesce(&harness.scope, QuiescePhase::DrainProducers)
+        .await
+        .expect("DrainProducers leaves editor publication admitted");
+    let editor_service = editor(&harness);
+    let publish_task = tokio::spawn(async move { editor_service.save(Some(confirmation)).await });
+    tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+        .await
+        .expect("save reaches its blocking publication phase");
+    publish_task.abort();
+    assert!(
+        publish_task
+            .await
+            .err()
+            .expect("caller task was canceled")
+            .is_cancelled()
+    );
+
+    let extension = Arc::clone(&harness.extension);
+    let scope = harness.scope.clone();
+    let mut drain_task =
+        tokio::spawn(async move { extension.quiesce(&scope, QuiescePhase::DrainObservers).await });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !super::lock(&harness.extension.core.state).reload_gate_closed {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("DrainObservers seals editor admission");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut drain_task)
+            .await
+            .is_err(),
+        "DrainObservers waits for the detached blocking publication"
+    );
+
+    gate.release();
+    drain_task
+        .await
+        .expect("drain task does not panic")
+        .expect("DrainObservers waits through save bookkeeping");
+    let saved = std::fs::read_to_string(&config_path).expect("save completed");
+    let saved_document = merge::parse_toml_document(&saved).expect("saved TOML parses");
+    assert_eq!(
+        saved_document
+            .get("demo")
+            .and_then(|demo| demo.get("value"))
+            .and_then(Value::as_str),
+        Some("saved")
+    );
+    assert_eq!(editor(&harness).status().await.unwrap().save.unsaved_entries, 0);
+    let state = super::lock(&harness.extension.core.state);
+    assert!(state.overlay.is_empty());
+    assert_eq!(
+        state
+            .accepted_source_observation
+            .as_ref()
+            .and_then(|observation| observation.contents()),
+        Some(saved.as_str())
+    );
+    assert!(state.own_published_source.as_ref().is_some_and(|published| {
+        published.bytes.as_slice() == saved.as_bytes()
+            && published.accepted_source_generation == state.accepted_source_generation
+    }));
+}
+
+#[tokio::test]
+async fn root_overlay_survives_watcher_and_sighup_reloads() {
+    let directory = TempDir::new().expect("unique temporary directory");
+    let config_path = directory.path().join("rcode.toml");
+    write_file(&config_path, "[demo]\nvalue = 'initial'\nsource = 'initial'\n");
+    let harness = init_harness(
+        MapEnvironment::new().with("RCODE_CONFIG", path_string(&config_path)),
+        json!({ "config_loader": { "watch_enabled": true, "debounce_ms": 1000 } }),
+        true,
+    )
+    .await;
+    let mut reloaded = harness
+        .scope
+        .event_bus()
+        .subscribe_observer(&TOPIC_CONFIG_RELOADED, ScopeFilter::All)
+        .expect("subscribe config.reloaded");
+    let task = start_run(&harness).await;
+    assert_edit_outcome(
+        editor_set(&harness, "demo.value", "'temporary'").await,
+        ConfigReloadStatus::Applied,
+        2,
+    );
+    let _set_event = recv_event(&mut reloaded).await;
+
+    write_file(
+        &config_path,
+        "[demo]\nvalue = 'watch source'\nsource = 'watch'\n",
+    );
+    let mut watcher_version = None;
+    while watcher_version.is_none() {
+        let event = recv_event(&mut reloaded).await;
+        watcher_version = (harness
+            .scope
+            .config()
+            .raw_section("demo")
+            .and_then(|demo| demo.get("source"))
+            .and_then(Value::as_str)
+            == Some("watch"))
+        .then_some(event.payload.new_version);
+    }
+    assert_eq!(watcher_version, Some(3));
+    assert_eq!(demo_value(&harness).as_deref(), Some("temporary"));
+
+    assert_edit_outcome(
+        editor_set(&harness, "config_loader.watch_enabled", "false").await,
+        ConfigReloadStatus::Applied,
+        4,
+    );
+    let _settings_event = recv_event(&mut reloaded).await;
+    wait_for_watcher(&harness, false).await;
+
+    write_file(
+        &config_path,
+        "[demo]\nvalue = 'sighup source'\nsource = 'sighup'\n",
+    );
+    harness
+        .signal
+        .as_ref()
+        .expect("signal sender exists")
+        .send(())
+        .expect("send injected SIGHUP");
+    let mut signal_version = None;
+    while signal_version.is_none() {
+        let event = recv_event(&mut reloaded).await;
+        signal_version = (harness
+            .scope
+            .config()
+            .raw_section("demo")
+            .and_then(|demo| demo.get("source"))
+            .and_then(Value::as_str)
+            == Some("sighup"))
+        .then_some(event.payload.new_version);
+    }
+    assert_eq!(signal_version, Some(5));
+    assert!(signal_version > watcher_version);
+    assert_eq!(demo_value(&harness).as_deref(), Some("temporary"));
+
+    assert_edit_outcome(
+        editor_unset(&harness, "demo.value").await,
+        ConfigReloadStatus::Applied,
+        6,
+    );
+    assert_eq!(demo_value(&harness).as_deref(), Some("sighup source"));
+    stop_run(&harness, task).await;
+}
+
+#[tokio::test]
+async fn environment_object_assignment_masks_missing_descendant_on_save() {
+    let directory = TempDir::new().expect("unique temporary directory");
+    let config_path = directory.path().join("rcode.toml");
+    let initial_file = "[demo.group]\nvalue = 'file value'\n";
+    write_file(&config_path, initial_file);
+    let environment = MapEnvironment::new()
+        .with("RCODE_CONFIG", path_string(&config_path))
+        .with("RCODE__DEMO__GROUP", r#"{"other":1}"#);
+    let harness = init_harness(
+        environment,
+        json!({ "config_loader": { "watch_enabled": false } }),
+        false,
+    )
+    .await;
+    assert_edit_outcome(
+        editor_set(&harness, "demo.group.value", "'temporary value'").await,
+        ConfigReloadStatus::Applied,
+        2,
+    );
+    let confirmation = expect_save_confirmation(
+        editor_save(&harness, None).await.expect("masked save preview"),
+        &[SaveWarning::MaskedEntry, SaveWarning::UnknownSetting],
+    );
+    assert_eq!(std::fs::read_to_string(&config_path).unwrap(), initial_file);
+    assert_saved(
+        editor_save(&harness, Some(confirmation))
+            .await
+            .expect("confirmed masked save"),
+        1,
+        1,
+    );
+    let saved = merge::parse_toml_document(
+        &std::fs::read_to_string(&config_path).expect("saved file remains readable"),
+    )
+    .expect("saved TOML parses");
+    assert_eq!(
+        saved
+            .get("demo")
+            .and_then(|demo| demo.get("group"))
+            .and_then(|group| group.get("value"))
+            .and_then(Value::as_str),
+        Some("temporary value")
+    );
+    assert_eq!(
+        harness
+            .scope
+            .config()
+            .raw_section("demo")
+            .and_then(|demo| demo.get("group"))
+            .and_then(|group| group.get("value"))
+            .and_then(Value::as_str),
+        Some("temporary value")
+    );
+    let status = editor(&harness).status().await.expect("save status");
+    assert_eq!(status.save.unsaved_entries, 0);
+    assert_eq!(status.save.saved_but_masked_entries, 1);
+}
+
+#[tokio::test]
+async fn save_confirmation_is_stale_after_accepted_source_aba() {
+    let directory = TempDir::new().expect("unique temporary directory");
+    let config_path = directory.path().join("rcode.toml");
+    let initial_file = "[demo]\nvalue = 'A'\n";
+    write_file(&config_path, initial_file);
+    let environment = MapEnvironment::new()
+        .with("RCODE_CONFIG", path_string(&config_path))
+        .with("RCODE__DEMO__VALUE", "environment");
+    let harness = init_harness(
+        environment,
+        json!({ "config_loader": { "watch_enabled": false } }),
+        false,
+    )
+    .await;
+    assert_edit_outcome(
+        editor_set(&harness, "demo.value", "'temporary value'").await,
+        ConfigReloadStatus::Applied,
+        2,
+    );
+    let confirmation = expect_save_confirmation(
+        editor_save(&harness, None).await.expect("masked save plan"),
+        &[SaveWarning::MaskedEntry, SaveWarning::UnknownSetting],
+    );
+
+    let reloader = harness
+        .scope
+        .require_service::<dyn ConfigReloader>()
+        .expect("ConfigReloader service registered");
+    write_file(&config_path, "[demo]\nvalue = 'B'\n");
+    let outcome = reloader.reload_now().await.expect("source B is accepted");
+    assert_eq!(outcome.status, ConfigReloadStatus::Unchanged);
+    assert_eq!(outcome.version, 2);
+    write_file(&config_path, initial_file);
+    let outcome = reloader
+        .reload_now()
+        .await
+        .expect("source A is accepted as a new generation");
+    assert_eq!(outcome.status, ConfigReloadStatus::Unchanged);
+    assert_eq!(outcome.version, 2);
+
+    assert_editor_error(
+        editor_save(&harness, Some(confirmation)).await,
+        EditorError::InvalidConfirmation,
+    );
+    assert_eq!(std::fs::read_to_string(&config_path).unwrap(), initial_file);
+    assert_eq!(
+        super::lock(&harness.extension.core.state)
+            .overlay
+            .get(&vec!["demo".to_string(), "value".to_string()])
+            .and_then(toml::Value::as_str),
+        Some("temporary value")
+    );
+}
+
+#[tokio::test]
+async fn watcher_does_not_suppress_old_owned_bytes_after_source_generation_changes() {
+    let directory = TempDir::new().expect("unique temporary directory");
+    let config_path = directory.path().join("rcode.toml");
+    write_file(&config_path, "[demo]\nvalue = 'initial'\n");
+    let harness = init_harness(
+        MapEnvironment::new().with("RCODE_CONFIG", path_string(&config_path)),
+        json!({ "config_loader": { "watch_enabled": true, "debounce_ms": 40 } }),
+        false,
+    )
+    .await;
+    let mut reloaded = harness
+        .scope
+        .event_bus()
+        .subscribe_observer(&TOPIC_CONFIG_RELOADED, ScopeFilter::All)
+        .expect("subscribe config.reloaded");
+    let task = start_run(&harness).await;
+    assert_edit_outcome(
+        editor_set(&harness, "demo.value", "'saved value'").await,
+        ConfigReloadStatus::Applied,
+        2,
+    );
+    let _set_event = recv_event(&mut reloaded).await;
+    let confirmation = expect_save_confirmation(
+        editor_save(&harness, None).await.expect("save preview"),
+        &[SaveWarning::UnknownSetting],
+    );
+    assert_saved(
+        editor_save(&harness, Some(confirmation))
+            .await
+            .expect("save publishes without a Core reload"),
+        1,
+        0,
+    );
+    let saved_bytes =
+        std::fs::read_to_string(&config_path).expect("saved source is readable");
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !harness
+            .extension
+            .core
+            .debounce_scheduled
+            .load(Ordering::SeqCst)
+        {
+            tokio::task::yield_now().await;
+        }
+        while harness
+            .extension
+            .core
+            .debounce_scheduled
+            .load(Ordering::SeqCst)
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the own-save watcher event is reconciled");
+    let saved_observation = super::persistence::observe_document(&config_path)
+        .expect("saved source observation is available");
+    {
+        let state = super::lock(&harness.extension.core.state);
+        assert!(state.own_published_source.as_ref().is_some_and(|published| {
+            published.bytes.as_slice()
+                == saved_observation
+                    .regular_bytes()
+                    .expect("saved source is a regular file")
+                && published.accepted_source_generation == state.accepted_source_generation
+        }));
+    }
+
+    let reloader = harness
+        .scope
+        .require_service::<dyn ConfigReloader>()
+        .expect("ConfigReloader service registered");
+    write_file(&config_path, "[demo]\nvalue = 'external'\n");
+    let outcome = reloader
+        .reload_now()
+        .await
+        .expect("different source generation is accepted");
+    assert_eq!(outcome.status, ConfigReloadStatus::Applied);
+    assert_eq!(outcome.version, 3);
+    assert_eq!(demo_value(&harness).as_deref(), Some("external"));
+    {
+        let state = super::lock(&harness.extension.core.state);
+        assert!(state.own_published_source.is_none());
+    }
+
+    write_file(&config_path, &saved_bytes);
+    let event = wait_for_demo_value(&harness, &mut reloaded, "saved value").await;
+    assert_eq!(event.0, 4);
+    assert_eq!(demo_value(&harness).as_deref(), Some("saved value"));
+    stop_run(&harness, task).await;
+}
+
+#[tokio::test]
+async fn external_exact_replacement_bytes_do_not_claim_a_failed_save() {
+    let directory = TempDir::new().expect("unique temporary directory");
+    let config_path = directory.path().join("rcode.toml");
+    let initial_file = "[demo]\nvalue = 0\n";
+    write_file(&config_path, initial_file);
+    let harness = init_harness(
+        MapEnvironment::new().with("RCODE_CONFIG", path_string(&config_path)),
+        json!({ "config_loader": { "watch_enabled": false } }),
+        false,
+    )
+    .await;
+    assert_edit_outcome(
+        editor_set(&harness, "demo.value", "1").await,
+        ConfigReloadStatus::Applied,
+        2,
+    );
+    let confirmation = expect_save_confirmation(
+        editor_save(&harness, None).await.expect("save plan"),
+        &[SaveWarning::UnknownSetting],
+    );
+    let path = vec!["demo".to_string(), "value".to_string()];
+    let external_replacement =
+        super::persistence::edit_document(initial_file, [(path.as_slice(), "1")])
+            .expect("replacement bytes are valid")
+            .replacement;
+    write_file(&config_path, &external_replacement);
+
+    assert_editor_error(
+        editor_save(&harness, Some(confirmation)).await,
+        EditorError::Conflict,
+    );
+    assert_eq!(
+        std::fs::read_to_string(&config_path).unwrap(),
+        external_replacement
+    );
+    let state = super::lock(&harness.extension.core.state);
+    assert_eq!(
+        state
+            .accepted_source_observation
+            .as_ref()
+            .and_then(|observation| observation.contents()),
+        Some(initial_file)
+    );
+    assert!(state.own_published_source.is_none());
+    assert_eq!(
+        state.overlay.get(&path).and_then(toml::Value::as_integer),
+        Some(1)
+    );
+}
+
+#[tokio::test]
+async fn unset_uses_accepted_source_when_disk_contains_unaccepted_invalid_toml() {
+    let directory = TempDir::new().expect("unique temporary directory");
+    let config_path = directory.path().join("rcode.toml");
+    let accepted_file = "[demo]\nvalue = 'accepted source'\n";
+    write_file(&config_path, accepted_file);
+    let harness = init_harness(
+        MapEnvironment::new().with("RCODE_CONFIG", path_string(&config_path)),
+        json!({ "config_loader": { "watch_enabled": false } }),
+        false,
+    )
+    .await;
+    assert_edit_outcome(
+        editor_set(&harness, "demo.value", "'temporary value'").await,
+        ConfigReloadStatus::Applied,
+        2,
+    );
+    let invalid_file = "[demo\n";
+    write_file(&config_path, invalid_file);
+
+    assert_edit_outcome(
+        editor_unset(&harness, "demo.value").await,
+        ConfigReloadStatus::Applied,
+        3,
+    );
+    assert_eq!(demo_value(&harness).as_deref(), Some("accepted source"));
+    assert_eq!(std::fs::read_to_string(&config_path).unwrap(), invalid_file);
+    assert_eq!(
+        super::lock(&harness.extension.core.state)
+            .accepted_source_observation
+            .as_ref()
+            .and_then(|observation| observation.contents()),
+        Some(accepted_file)
+    );
+}
+
+#[tokio::test]
+async fn no_op_and_failed_editor_operations_leave_overlay_and_snapshot_unchanged() {
+    let directory = TempDir::new().expect("unique temporary directory");
+    let config_path = directory.path().join("rcode.toml");
+    write_file(&config_path, "[demo]\nvalue = 'initial'\n");
+    let harness = init_harness(
+        MapEnvironment::new().with("RCODE_CONFIG", path_string(&config_path)),
+        json!({ "config_loader": { "watch_enabled": false } }),
+        false,
+    )
+    .await;
+
+    assert_edit_outcome(
+        editor_unset(&harness, "demo.missing").await,
+        ConfigReloadStatus::Unchanged,
+        1,
+    );
+    let status = editor(&harness).status().await.expect("no-op editor status");
+    assert_eq!(status.effective_version, 1);
+    assert_eq!(status.save.unsaved_entries, 0);
+    assert!(super::lock(&harness.extension.core.state).overlay.is_empty());
+
+    harness
+        .scope
+        .hooks()
+        .register(&HOOK_CONFIG_VALIDATE, 5, |_scope, payload| {
+            Box::pin(async move {
+                if payload
+                    .candidate
+                    .raw_section("demo")
+                    .and_then(|section| section.get("value"))
+                    .and_then(Value::as_str)
+                    == Some("rejected")
+                {
+                    payload.rejection_reason = Some("test validation rejection".to_string());
+                    return Ok(HookOutcome::ShortCircuit);
+                }
+                Ok(HookOutcome::Continue)
+            })
+        })
+        .expect("register rejecting test validator");
+    assert_editor_error(
+        editor_set(&harness, "demo.value", "'rejected'").await,
+        EditorError::ValidationRejected,
+    );
+    assert_editor_error(
+        editor_set(&harness, "demo.value", "[not a value").await,
+        EditorError::InvalidInput,
+    );
+    let status = editor(&harness).status().await.expect("unchanged editor status");
+    assert_eq!(status.effective_version, 1);
+    assert_eq!(status.save.unsaved_entries, 0);
+    assert_eq!(demo_value(&harness).as_deref(), Some("initial"));
+    assert!(super::lock(&harness.extension.core.state).overlay.is_empty());
+    assert_no_save_entries(editor_save(&harness, None).await.expect("empty save"));
+}
+
+#[tokio::test]
+async fn editor_save_writes_mixed_masked_and_unmasked_entries_as_one_batch() {
+    let directory = TempDir::new().expect("unique temporary directory");
+    let config_path = directory.path().join("rcode.toml");
+    let initial_file = "[demo]\nmasked = 'file masked'\nunmasked = 'file unmasked'\n";
+    write_file(&config_path, initial_file);
+    let harness = init_harness(
+        MapEnvironment::new()
+            .with("RCODE_CONFIG", path_string(&config_path))
+            .with("RCODE__DEMO__MASKED", "environment"),
+        json!({ "config_loader": { "watch_enabled": false } }),
+        false,
+    )
+    .await;
+    assert_edit_outcome(
+        editor_set(&harness, "demo.masked", "'overlay masked'").await,
+        ConfigReloadStatus::Applied,
+        2,
+    );
+    assert_edit_outcome(
+        editor_set(&harness, "demo.unmasked", "'overlay unmasked'").await,
+        ConfigReloadStatus::Applied,
+        3,
+    );
+    let confirmation = expect_save_confirmation(
+        editor_save(&harness, None).await.expect("batch save preview"),
+        &[SaveWarning::MaskedEntry, SaveWarning::UnknownSetting],
+    );
+    assert_eq!(std::fs::read_to_string(&config_path).unwrap(), initial_file);
+    assert_eq!(harness.scope.config().version(), 3);
+
+    assert_saved(
+        editor_save(&harness, Some(confirmation))
+            .await
+            .expect("confirmed batch save"),
+        2,
+        1,
+    );
+    let saved =
+        merge::parse_toml_document(&std::fs::read_to_string(&config_path).unwrap())
+            .expect("saved batch parses");
+    assert_eq!(
+        saved
+            .get("demo")
+            .and_then(|demo| demo.get("masked"))
+            .and_then(Value::as_str),
+        Some("overlay masked")
+    );
+    assert_eq!(
+        saved
+            .get("demo")
+            .and_then(|demo| demo.get("unmasked"))
+            .and_then(Value::as_str),
+        Some("overlay unmasked")
+    );
+    let status = editor(&harness).status().await.expect("batch save status");
+    assert_eq!(status.effective_version, 3);
+    assert_eq!(status.save.unsaved_entries, 0);
+    assert_eq!(status.save.saved_but_masked_entries, 1);
+    let state = super::lock(&harness.extension.core.state);
+    assert!(state
+        .overlay
+        .contains_key(&vec!["demo".to_string(), "masked".to_string()]));
+    assert!(!state
+        .overlay
+        .contains_key(&vec!["demo".to_string(), "unmasked".to_string()]));
+}
+
+#[tokio::test]
+async fn editor_save_keeps_the_active_file_when_a_new_path_is_restart_pending() {
+    let directory = TempDir::new().expect("unique temporary directory");
+    let active_path = directory.path().join("active.toml");
+    let pending_path = directory.path().join("pending.toml");
+    let active_file = "[demo]\nvalue = 'active'\n";
+    let pending_file = "[demo]\nvalue = 'pending file must stay untouched'\n";
+    write_file(&active_path, active_file);
+    write_file(&pending_path, pending_file);
+    let environment = MapEnvironment::new().with("RCODE_CONFIG", path_string(&active_path));
+    let harness = init_harness(
+        environment.clone(),
+        json!({ "config_loader": { "watch_enabled": false } }),
+        false,
+    )
+    .await;
+    assert_edit_outcome(
+        editor_set(&harness, "demo.value", "'saved active'").await,
+        ConfigReloadStatus::Applied,
+        2,
+    );
+    environment.set("RCODE_CONFIG", path_string(&pending_path));
+    let reload = harness
+        .scope
+        .require_service::<dyn ConfigReloader>()
+        .expect("ConfigReloader service registered")
+        .reload_now()
+        .await
+        .expect("new selected path is restart-required");
+    let expected_pending =
+        ConfigPath::new(["config_loader", "path"]).expect("static pending path");
+    assert_eq!(reload.status, ConfigReloadStatus::Partial);
+    assert_eq!(reload.version, 2);
+    assert_eq!(reload.pending_paths, vec![expected_pending.clone()]);
+
+    let confirmation = expect_save_confirmation(
+        editor_save(&harness, None).await.expect("active-file save preview"),
+        &[SaveWarning::UnknownSetting],
+    );
+    assert_saved(
+        editor_save(&harness, Some(confirmation))
+            .await
+            .expect("save publishes to the active path"),
+        1,
+        0,
+    );
+    let active_saved =
+        merge::parse_toml_document(&std::fs::read_to_string(&active_path).unwrap())
+            .expect("active target remains valid TOML");
+    assert_eq!(
+        active_saved
+            .get("demo")
+            .and_then(|demo| demo.get("value"))
+            .and_then(Value::as_str),
+        Some("saved active")
+    );
+    assert_eq!(std::fs::read_to_string(&pending_path).unwrap(), pending_file);
+    let status = editor(&harness).status().await.expect("pending save status");
+    assert_eq!(status.effective_version, 2);
+    assert_eq!(status.pending_paths, vec![expected_pending]);
+}
+
+#[tokio::test]
+async fn nested_sensitive_and_unknown_values_require_exact_plaintext_confirmation() {
+    let directory = TempDir::new().expect("unique temporary directory");
+    let config_path = directory.path().join("rcode.toml");
+    let initial_file = "[demo]\nvalue = 'visible'\n";
+    write_file(&config_path, initial_file);
+    let harness = init_harness_with_editor_scenario_owner(
+        MapEnvironment::new().with("RCODE_CONFIG", path_string(&config_path)),
+        json!({ "config_loader": { "watch_enabled": false } }),
+        Arc::new(TestCommandRunner::default()),
+        None,
+    )
+    .await;
+    assert_edit_outcome(
+        editor_set(
+            &harness,
+            "demo.nested",
+            "{ ordinary = 'ordinary value', sensitive = 'sensitive value', unknown = 'unknown value' }",
+        )
+        .await,
+        ConfigReloadStatus::Applied,
+        2,
+    );
+    let confirmation = expect_save_confirmation(
+        editor_save(&harness, None)
+            .await
+            .expect("nested save preview"),
+        &[
+            SaveWarning::PlaintextSensitiveValue,
+            SaveWarning::UnknownSetting,
+        ],
+    );
+    assert_eq!(std::fs::read_to_string(&config_path).unwrap(), initial_file);
+    assert_saved(
+        editor_save(&harness, Some(confirmation))
+            .await
+            .expect("exact nested confirmation publishes"),
+        1,
+        0,
+    );
+    let saved = merge::parse_toml_document(&std::fs::read_to_string(&config_path).unwrap())
+        .expect("saved nested TOML parses");
+    let nested = saved
+        .get("demo")
+        .and_then(|demo| demo.get("nested"))
+        .and_then(Value::as_object)
+        .expect("nested table is persisted");
+    assert_eq!(
+        nested.get("ordinary").and_then(Value::as_str),
+        Some("ordinary value")
+    );
+    assert_eq!(
+        nested.get("sensitive").and_then(Value::as_str),
+        Some("sensitive value")
+    );
+    assert_eq!(
+        nested.get("unknown").and_then(Value::as_str),
+        Some("unknown value")
+    );
+}
+
+#[tokio::test]
+async fn replacing_formatted_array_requires_confirmation_and_preserves_unrelated_text() {
+    let directory = TempDir::new().expect("unique temporary directory");
+    let config_path = directory.path().join("rcode.toml");
+    let initial_file = "[demo]\nitems = [\n  'old', # replaced subtree comment\n  'second',\n]\n# unrelated comment stays\nmarker = true\n";
+    write_file(&config_path, initial_file);
+    let harness = init_harness(
+        MapEnvironment::new().with("RCODE_CONFIG", path_string(&config_path)),
+        json!({ "config_loader": { "watch_enabled": false } }),
+        false,
+    )
+    .await;
+    assert_edit_outcome(
+        editor_set(&harness, "demo.items", "['replacement']").await,
+        ConfigReloadStatus::Applied,
+        2,
+    );
+    let confirmation = expect_save_confirmation(
+        editor_save(&harness, None)
+            .await
+            .expect("formatted replacement preview"),
+        &[
+            SaveWarning::ReplacedValueFormattingLoss,
+            SaveWarning::UnknownSetting,
+        ],
+    );
+    assert_eq!(std::fs::read_to_string(&config_path).unwrap(), initial_file);
+    assert_saved(
+        editor_save(&harness, Some(confirmation))
+            .await
+            .expect("confirmed formatting loss publishes"),
+        1,
+        0,
+    );
+    let saved_text = std::fs::read_to_string(&config_path).expect("saved file is readable");
+    assert!(saved_text.contains("# unrelated comment stays"));
+    let saved = merge::parse_toml_document(&saved_text).expect("saved TOML parses");
+    assert_eq!(
+        saved
+            .get("demo")
+            .and_then(|demo| demo.get("items"))
+            .and_then(Value::as_array)
+            .and_then(|items| items.first())
+            .and_then(Value::as_str),
+        Some("replacement")
+    );
+}
+
+#[tokio::test]
+async fn editor_status_and_inspection_withhold_command_taint_and_unattested_external_writes() {
+    let directory = TempDir::new().expect("unique temporary directory");
+    let config_path = directory.path().join("rcode.toml");
+    write_file(&config_path, "[demo]\nvalue = '!private-command'\n");
+    let runner = Arc::new(TestCommandRunner::default());
+    let harness = init_harness_with_editor_scenario_owner(
+        MapEnvironment::new(),
+        json!({ "config_loader": { "watch_enabled": false } }),
+        runner.clone(),
+        Some(config_path.clone()),
+    )
+    .await;
+    assert_eq!(runner.calls(), 1);
+    assert_eq!(
+        demo_value(&harness).as_deref(),
+        Some("private-command-output-1")
+    );
+
+    let service = editor(&harness);
+    let inspection = service
+        .inspect(Some("demo.value".to_string()))
+        .await
+        .expect("tainted field inspection");
+    assert!(inspection.rows.is_empty());
+    let status = service.status().await.expect("value-free tainted status");
+    assert_eq!(status.effective_version, 1);
+    assert!(status.pending_paths.is_empty());
+    assert_eq!(status.save.unsaved_entries, 0);
+    assert_eq!(status.save.saved_but_masked_entries, 0);
+    assert_eq!(status.override_hint, rcode_config_contract::OverrideHint::None);
+
+    assert_edit_outcome(
+        service
+            .set("demo.value".to_string(), "'safe literal'".to_string())
+            .await,
+        ConfigReloadStatus::Applied,
+        2,
+    );
+    assert_eq!(runner.calls(), 1, "literal editor input is not resolved as a command");
+    let inspection = service
+        .inspect(Some("demo.value".to_string()))
+        .await
+        .expect("attested literal inspection");
+    assert_eq!(inspection.rows.len(), 1);
+    assert_eq!(inspection.rows[0].key.name(), "editor_test.demo.value");
+    match &inspection.rows[0].effective {
+        Disclosure::Known(value) => assert_eq!(value.as_str(), "safe literal"),
+        Disclosure::Withheld => panic!("attested literal value is owner-projected"),
+    }
+
+    let mut external_candidate = harness.scope.config().document().clone();
+    external_candidate
+        .entry("demo".to_string())
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .expect("demo configuration is an object")
+        .insert("value".to_string(), json!("external private value"));
+    let external = harness
+        .scope
+        .config_store()
+        .propose_reload(&harness.scope, external_candidate)
+        .await
+        .expect("direct external Core write commits");
+    assert_eq!(external.status, ConfigReloadStatus::Applied);
+    assert_eq!(external.version, 3);
+    assert!(
+        service
+            .inspect(Some("demo.value".to_string()))
+            .await
+            .expect("unattested external inspection")
+            .rows
+            .is_empty()
+    );
+    let status = service.status().await.expect("unattested status");
+    assert_eq!(status.effective_version, 3);
+    assert_eq!(status.override_hint, rcode_config_contract::OverrideHint::Unknown);
+    assert_eq!(runner.calls(), 1);
+}
+
+#[tokio::test]
+async fn complete_path_returns_only_safe_exact_static_owner_names() {
+    let harness = init_harness(
+        MapEnvironment::new(),
+        json!({ "config_loader": { "watch_enabled": false } }),
+        false,
+    )
+    .await;
+    let prefix = ["config_loader".to_string()];
+    let mut actual = editor(&harness)
+        .complete_path(&prefix)
+        .await
+        .expect("safe static completions")
+        .into_iter()
+        .map(|candidate| (candidate.path, candidate.key.name().to_string()))
+        .collect::<Vec<_>>();
+    actual.sort_by(|left, right| left.0.cmp(&right.0));
+    let expected = vec![
+        (
+            ConfigPath::new(["config_loader", "debounce_ms"]).unwrap(),
+            "config_loader.debounce_ms".to_string(),
+        ),
+        (
+            ConfigPath::new(["config_loader", "path"]).unwrap(),
+            "config_loader.path".to_string(),
+        ),
+        (
+            ConfigPath::new(["config_loader", "watch_enabled"]).unwrap(),
+            "config_loader.watch_enabled".to_string(),
+        ),
+    ];
+    assert_eq!(actual, expected);
+    assert!(
+        editor(&harness)
+            .complete_path(&["config_loader".to_string(), "watch".to_string()])
+            .await
+            .expect("segment-exact completion")
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn editor_latches_terminal_observer_failure_for_every_public_operation() {
+    let directory = TempDir::new().expect("unique temporary directory");
+    let config_path = directory.path().join("rcode.toml");
+    let accepted_file = "[demo]\nvalue = 'accepted source'\n";
+    write_file(&config_path, accepted_file);
+    let core = Arc::new(LoaderCore::for_test(Arc::new(
+        MapEnvironment::new().with("RCODE_CONFIG", path_string(&config_path)),
+    ), None));
+    let extension = Arc::new(ConfigLoaderExtension {
+        core: Arc::clone(&core),
+    });
+    let scope = Scope::new_root(document(json!({
+        "config_loader": { "watch_enabled": false }
+    })));
+    extension.init(&scope).await.expect("config loader initializes");
+    scope
+        .config_store()
+        .register_observer("direct-writer-panic", |_, _| panic!("observer panic"))
+        .expect("register direct writer observer");
+    validate_startup_and_freeze(&scope).await;
+
+    let mut direct_candidate = scope.config().document().clone();
+    direct_candidate.insert("direct_writer".to_string(), json!(true));
+    let direct_error = scope
+        .config_store()
+        .propose_reload(&scope, direct_candidate)
+        .await
+        .expect_err("direct writer observer panic is terminal");
+    assert!(matches!(
+        direct_error,
+        CoreError::ConfigObserverPanicked {
+            observer_id: "direct-writer-panic",
+            version: 2
+        }
+    ));
+    let accepted_generation = super::lock(&core.state).accepted_source_generation;
+    let service = scope
+        .require_service::<dyn ConfigEditor>()
+        .expect("root ConfigEditor service registered");
+    let terminal_error = EditorError::TerminalObserverPanic {
+        observer_id: "direct-writer-panic",
+        effective_version: 2,
+    };
+    assert_editor_error(
+        service
+            .set("demo.value".to_string(), "'temporary value'".to_string())
+            .await,
+        terminal_error.clone(),
+    );
+    assert_editor_error(service.status().await, terminal_error.clone());
+    assert_editor_error(service.inspect(None).await, terminal_error.clone());
+    assert_editor_error(
+        service.complete_path(&["config_loader".to_string()]).await,
+        terminal_error.clone(),
+    );
+    assert_editor_error(service.unset("demo.value".to_string()).await, terminal_error.clone());
+    assert_editor_error(service.save(None).await, terminal_error);
+    assert_eq!(std::fs::read_to_string(&config_path).unwrap(), accepted_file);
+
+    let state = super::lock(&core.state);
+    assert!(state.overlay.is_empty());
+    assert_eq!(
+        state
+            .accepted_source_observation
+            .as_ref()
+            .and_then(|observation| observation.contents()),
+        Some(accepted_file)
+    );
+    assert_eq!(state.accepted_source_generation, accepted_generation);
+    drop(state);
+    extension.shutdown(&scope).await.expect("shutdown config loader");
+}
+
+#[tokio::test]
+async fn inspection_uses_one_batch_and_discards_earlier_rows_after_later_short_circuit() {
+    let directory = TempDir::new().expect("unique temporary directory");
+    let config_path = directory.path().join("rcode.toml");
+    write_file(&config_path, "[demo]\nvalue = 'first'\nlater = 'later'\n");
+    let harness = init_harness_with_editor_scenario_owner(
+        MapEnvironment::new().with("RCODE_CONFIG", path_string(&config_path)),
+        json!({ "config_loader": { "watch_enabled": false } }),
+        Arc::new(TestCommandRunner::default()),
+        None,
+    )
+    .await;
+    let control = harness
+        .scope
+        .require_service::<EditorScenarioControl>()
+        .expect("scenario presentation control registered");
+
+    let before = control.presentation_dispatches.load(Ordering::SeqCst);
+    let inspection = editor(&harness)
+        .inspect(None)
+        .await
+        .expect("complete presentation batch");
+    assert_eq!(
+        control.presentation_dispatches.load(Ordering::SeqCst),
+        before + 1,
+        "the owner hook is invoked once for the complete inspection"
+    );
+    let owner_rows = inspection
+        .rows
+        .iter()
+        .filter_map(|row| match row.key.name() {
+            name if name == EDITOR_TEST_VALUE_KEY.name() => Some(name),
+            name if name == EDITOR_TEST_LATER_KEY.name() => Some(name),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        owner_rows,
+        vec![
+            EDITOR_TEST_VALUE_KEY.name(),
+            EDITOR_TEST_LATER_KEY.name(),
+        ]
+    );
+
+    control
+        .short_circuit_after_later
+        .store(true, Ordering::SeqCst);
+    let before_short_circuit = control.presentation_dispatches.load(Ordering::SeqCst);
+    let inspection = editor(&harness)
+        .inspect(None)
+        .await
+        .expect("short-circuited batch is a successful empty inspection");
+    assert!(
+        inspection.rows.is_empty(),
+        "a later key short circuit discards all earlier projected rows"
+    );
+    assert_eq!(
+        control.presentation_dispatches.load(Ordering::SeqCst),
+        before_short_circuit + 1,
+        "short-circuit handling still dispatches exactly one batch"
+    );
+}
+
+#[tokio::test]
+async fn masked_save_receipts_survive_unrelated_unset_and_environment_only_reload() {
+    let directory = TempDir::new().expect("unique temporary directory");
+    let config_path = directory.path().join("rcode.toml");
+    write_file(
+        &config_path,
+        "[demo]\nmasked = 'file masked'\nother = 'file other'\n",
+    );
+    let environment = MapEnvironment::new()
+        .with("RCODE_CONFIG", path_string(&config_path))
+        .with("RCODE__DEMO__MASKED", "environment masked")
+        .with("RCODE__DEMO__OTHER", "environment other");
+    let harness = init_harness(
+        environment.clone(),
+        json!({ "config_loader": { "watch_enabled": false } }),
+        false,
+    )
+    .await;
+    assert_edit_outcome(
+        editor_set(&harness, "demo.masked", "'saved masked'").await,
+        ConfigReloadStatus::Applied,
+        2,
+    );
+    assert_edit_outcome(
+        editor_set(&harness, "demo.other", "'saved other'").await,
+        ConfigReloadStatus::Applied,
+        3,
+    );
+    let confirmation = expect_save_confirmation(
+        editor_save(&harness, None).await.expect("masked batch preview"),
+        &[SaveWarning::MaskedEntry, SaveWarning::UnknownSetting],
+    );
+    assert_saved(
+        editor_save(&harness, Some(confirmation))
+            .await
+            .expect("confirmed masked batch"),
+        2,
+        2,
+    );
+    assert_eq!(
+        editor(&harness)
+            .status()
+            .await
+            .expect("published receipt status")
+            .save
+            .saved_but_masked_entries,
+        2
+    );
+
+    assert_edit_outcome(
+        editor_unset(&harness, "demo.other").await,
+        ConfigReloadStatus::Applied,
+        4,
+    );
+    let after_unset = editor(&harness).status().await.expect("receipt after unrelated unset");
+    assert_eq!(after_unset.save.unsaved_entries, 0);
+    assert_eq!(after_unset.save.saved_but_masked_entries, 1);
+
+    environment.set("RCODE__DEMO__OTHER", "fresh environment other");
+    let reload = harness
+        .scope
+        .require_service::<dyn ConfigReloader>()
+        .expect("ConfigReloader service registered")
+        .reload_now()
+        .await
+        .expect("environment-only source change is accepted");
+    assert_eq!(reload.status, ConfigReloadStatus::Applied);
+    assert_eq!(reload.version, 5);
+    assert_eq!(
+        harness
+            .scope
+            .config()
+            .raw_section("demo")
+            .and_then(|demo| demo.get("other"))
+            .and_then(Value::as_str),
+        Some("fresh environment other")
+    );
+    let after_environment_reload = editor(&harness)
+        .status()
+        .await
+        .expect("receipt after environment-only reload");
+    assert_eq!(after_environment_reload.save.unsaved_entries, 0);
+    assert_eq!(after_environment_reload.save.saved_but_masked_entries, 1);
+}
+
+#[tokio::test]
+async fn nested_empty_environment_table_assignment_masks_the_whole_overlay_entry() {
+    let directory = TempDir::new().expect("unique temporary directory");
+    let config_path = directory.path().join("rcode.toml");
+    let initial_file = "[demo.settings]\nkeep = 'file value'\n";
+    write_file(&config_path, initial_file);
+    let harness = init_harness(
+        MapEnvironment::new()
+            .with("RCODE_CONFIG", path_string(&config_path))
+            .with("RCODE__DEMO__SETTINGS__SUB", "{}"),
+        json!({ "config_loader": { "watch_enabled": false } }),
+        false,
+    )
+    .await;
+    assert_edit_outcome(
+        editor_set(
+            &harness,
+            "demo.settings",
+            "{ sub = { flag = 1 }, added = 'overlay value' }",
+        )
+        .await,
+        ConfigReloadStatus::Applied,
+        2,
+    );
+    let confirmation = expect_save_confirmation(
+        editor_save(&harness, None)
+            .await
+            .expect("nested environment mask preview"),
+        &[SaveWarning::MaskedEntry, SaveWarning::UnknownSetting],
+    );
+    assert_eq!(std::fs::read_to_string(&config_path).unwrap(), initial_file);
+    assert_saved(
+        editor_save(&harness, Some(confirmation))
+            .await
+            .expect("confirmed nested masked save"),
+        1,
+        1,
+    );
+    let saved = merge::parse_toml_document(&std::fs::read_to_string(&config_path).unwrap())
+        .expect("saved nested TOML parses");
+    let settings = saved
+        .get("demo")
+        .and_then(|demo| demo.get("settings"))
+        .expect("settings table is persisted");
+    assert_eq!(
+        settings
+            .get("sub")
+            .and_then(|sub| sub.get("flag"))
+            .and_then(Value::as_i64),
+        Some(1)
+    );
+    assert_eq!(
+        settings.get("added").and_then(Value::as_str),
+        Some("overlay value")
+    );
+    let status = editor(&harness)
+        .status()
+        .await
+        .expect("nested masked save status");
+    assert_eq!(status.save.unsaved_entries, 0);
+    assert_eq!(status.save.saved_but_masked_entries, 1);
+}
+
+#[tokio::test]
+async fn display_override_hint_tracks_identical_overlay_and_clears_after_save() {
+    let directory = TempDir::new().expect("unique temporary directory");
+    let config_path = directory.path().join("rcode.toml");
+    write_file(&config_path, "[demo]\nvalue = 'initial'\n");
+    let harness = init_harness_with_editor_scenario_owner(
+        MapEnvironment::new(),
+        json!({ "config_loader": { "watch_enabled": false } }),
+        Arc::new(TestCommandRunner::default()),
+        Some(config_path.clone()),
+    )
+    .await;
+    let service = editor(&harness);
+    assert_eq!(
+        service.status().await.expect("initial status").override_hint,
+        rcode_config_contract::OverrideHint::None
+    );
+
+    assert_edit_outcome(
+        service
+            .set("demo.value".to_string(), "'initial'".to_string())
+            .await,
+        ConfigReloadStatus::Unchanged,
+        1,
+    );
+    let status = service.status().await.expect("status with accepted overlay");
+    assert_eq!(status.effective_version, 1);
+    assert_eq!(status.override_hint, rcode_config_contract::OverrideHint::Present);
+    assert_eq!(status.save.unsaved_entries, 1);
+    let inspection = service
+        .inspect(Some("demo.value".to_string()))
+        .await
+        .expect("inspection retains original snapshot provenance");
+    assert_eq!(inspection.rows.len(), 1);
+    match inspection.rows[0].source {
+        Disclosure::Known(source) => {
+            assert!(source.file);
+            assert!(!source.temporary_overlay);
+        }
+        Disclosure::Withheld => panic!("file source evidence remains exact for the snapshot"),
+    }
+
+    assert_saved(
+        service.save(None).await.expect("ordinary save needs no warning"),
+        1,
+        0,
+    );
+    let status = service.status().await.expect("status after overlay is saved");
+    assert_eq!(status.effective_version, 1);
+    assert_eq!(status.override_hint, rcode_config_contract::OverrideHint::None);
+    assert_eq!(status.save.unsaved_entries, 0);
+    assert_eq!(status.save.saved_but_masked_entries, 0);
 }

@@ -1,10 +1,11 @@
 //! TUI-only projections of shared status-provider values (`CLI-API-07`).
 
 use crate::state::CliState;
-use rcode_protocol::{project_status_value, StatusDisplayInput, TurnMetricsSummary};
+use rcode_protocol::{
+    project_status_value, status_variable_declarations, StatusDisplayInput, TurnMetricsSummary,
+};
 use std::collections::BTreeMap;
 
-pub(crate) const LIVE_SESSION_COUNT_STATUS_KEYS: &[&str] = &["live_session_count"];
 
 /// Keeps the shared registry untouched while projecting focused, ID-free TUI values.
 pub(crate) fn project_tui_status(
@@ -35,39 +36,15 @@ pub(crate) fn project_tui_status(
         live_session_count,
     };
 
-    for key in [
-        "session",
-        "turn_status",
-        "session_state",
-        "session_created_at_ms",
-        "live_session_count",
-        "last_root_turn_status",
-        "last_root_turn_completed_at_ms",
-        "last_root_turn_duration_ms",
-        "recorded_root_turns",
-        "recorded_subagent_turns",
-        "provider_completed_responses",
-        "tool_successes",
-        "tool_failures",
-        "input_tokens",
-        "output_tokens",
-        "cache_read_input_tokens",
-        "cache_write_input_tokens",
-        "subagent_provider_completed_responses",
-        "subagent_tool_successes",
-        "subagent_tool_failures",
-        "subagent_input_tokens",
-        "subagent_output_tokens",
-        "subagent_cache_read_input_tokens",
-        "subagent_cache_write_input_tokens",
-    ] {
-        let value = project_status_value(
+    for declaration in status_variable_declarations() {
+        let Some(value) = project_status_value(
             &input,
-            key,
+            declaration.key,
             state.sessions.iter().map(|meta| &meta.session_id),
-        )
-        .map_or_else(String::new, |value| value.into_owned());
-        items.insert(key.to_string(), value);
+        ) else {
+            continue;
+        };
+        items.insert(declaration.key.to_string(), value.into_owned());
     }
 }
 
@@ -102,6 +79,9 @@ mod tests {
             ("session".to_string(), id.0.clone()),
             ("turn_status".to_string(), format!("turn running in {}", id.0)),
             ("background_busy".to_string(), "2 background session(s) busy".to_string()),
+            ("model".to_string(), "provider-model".to_string()),
+            ("config_version".to_string(), "provider-version".to_string()),
+            ("recorded_root_turns".to_string(), "provider-summary".to_string()),
         ]);
         let mut display = shared.clone();
         project_tui_status(&mut display, &state, None, None);
@@ -109,6 +89,9 @@ mod tests {
         assert_eq!(display["turn_status"], "turn running");
         assert_eq!(display["session_state"], "busy");
         assert_eq!(display["background_busy"], "2 background session(s) busy");
+        assert_eq!(display["model"], "provider-model");
+        assert_eq!(display["config_version"], "provider-version");
+        assert_eq!(display["recorded_root_turns"], "provider-summary");
         assert_eq!(shared["session"], id.0);
 
         state.sessions[0].title = Some("friendly title".to_string());
@@ -122,9 +105,11 @@ mod tests {
 
         state.focused = None;
         display = shared;
+        display.remove("session");
+        display.remove("turn_status");
         project_tui_status(&mut display, &state, None, None);
-        assert_eq!(display["session"], "");
-        assert_eq!(display["turn_status"], "");
+        assert_eq!(display.get("session"), None);
+        assert_eq!(display.get("turn_status"), None);
         assert_eq!(display["session_state"], "unknown");
         assert_eq!(display["background_busy"], "2 background session(s) busy");
     }
@@ -237,7 +222,13 @@ mod tests {
         assert_eq!(items["input_tokens"], "10");
         assert_eq!(items["output_tokens"], "≥20");
         assert_eq!(items["cache_read_input_tokens"], "0");
-        assert_eq!(items["cache_write_input_tokens"], "");
+        assert_eq!(
+            items
+                .get("cache_write_input_tokens")
+                .map_or("", String::as_str),
+            ""
+        );
+        assert!(!items.contains_key("cache_write_input_tokens"));
         assert_eq!(items["subagent_provider_completed_responses"], "2");
         assert_eq!(
             items["subagent_tool_successes"],
@@ -254,19 +245,21 @@ mod tests {
         summary.totals = totals;
         summary.subagent_totals = None;
         summary.last_root_turn = None;
+        items.clear();
         project_tui_status(&mut items, &state, Some(&summary), None);
         assert_eq!(items["recorded_root_turns"], format!("≥{}", u64::MAX));
         assert_eq!(items["input_tokens"], format!("≥{}", 10));
-        assert_eq!(items["live_session_count"], "");
-        assert_eq!(items["last_root_turn_status"], "");
-        assert_eq!(items["last_root_turn_completed_at_ms"], "");
-        assert_eq!(items["last_root_turn_duration_ms"], "");
-        assert_eq!(items["subagent_provider_completed_responses"], "");
-        assert_eq!(items["subagent_input_tokens"], "");
+        assert_eq!(items.get("live_session_count").map_or("", String::as_str), "");
+        assert_eq!(items.get("last_root_turn_status").map_or("", String::as_str), "");
+        assert_eq!(items.get("last_root_turn_completed_at_ms").map_or("", String::as_str), "");
+        assert_eq!(items.get("last_root_turn_duration_ms").map_or("", String::as_str), "");
+        assert_eq!(items.get("subagent_provider_completed_responses").map_or("", String::as_str), "");
+        assert_eq!(items.get("subagent_input_tokens").map_or("", String::as_str), "");
 
+        items.clear();
         project_tui_status(&mut items, &state, None, None);
-        assert_eq!(items["recorded_root_turns"], "");
-        assert_eq!(items["provider_completed_responses"], "");
-        assert_eq!(items["input_tokens"], "");
+        assert_eq!(items.get("recorded_root_turns").map_or("", String::as_str), "");
+        assert_eq!(items.get("provider_completed_responses").map_or("", String::as_str), "");
+        assert_eq!(items.get("input_tokens").map_or("", String::as_str), "");
     }
 }

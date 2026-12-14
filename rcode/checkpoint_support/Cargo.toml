@@ -10,6 +10,7 @@ description = "Durable graceful-checkpoint storage with an explicitly registered
 # (CSP-API-01).
 
 [dependencies]
+rcode-config-contract = { path = "../contracts/config" }
 rcode-core = { path = "../core" }
 async-trait = { workspace = true }
 serde = { workspace = true, features = ["derive"] }

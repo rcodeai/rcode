@@ -10,25 +10,31 @@
 
 use crate::MAX_TURN_METRICS_RECORD_IDS;
 use crate::MAX_SESSION_REPLAY_CHILD_REPLIES;
-use crate::config::{read_config, AgentRuntimeConfig};
+use crate::config_bindings::AgentRuntimeBindings;
+use crate::config::AgentRuntimeConfig;
 use crate::memory::InMemorySessionStore;
 use crate::util::{lock_or_recover, now_ms};
 use crate::SOURCE;
 use async_trait::async_trait;
-use rcode_core::{CoreError, CoreResult, EventEnvelope, EventReceiver, EventTopic, Scope};
-use rcode_protocol::{keys, session_metadata_keys};
+use rcode_core::{ConfigSnapshot, CoreError, CoreResult, EventEnvelope, EventReceiver, EventTopic, Scope};
+use futures_util::FutureExt;
 use rcode_protocol::topics;
 use rcode_protocol::{
-    AgentContextState, AgentId, AgentMailbox, AgentMailboxMessage, ArtifactStore, ChildConversation,
-    ContextMode, DialogMessage, LiveSessionStatus, ModelSpec, SessionClosedEvent,
-    SessionController, SessionCreatedEvent, SessionId, SessionLease, SessionMeta, SessionMetadataUpdatedEvent,
-    SessionModelConfig, SessionReplay, SessionReplayChildReply, SessionStore, StatusBarItemProvider,
-    StatusBarRegistry, StatusBarUpdatedEvent, SubagentSpawner, TokenUsage, TurnCompletedEvent,
-    TurnCompletionStatus, TurnDisplayAnchor, TurnDisplayAnchorKind, TurnId, TurnMetricsPage,
-    TurnMetricsSummary, TurnMetricsView, TurnSubmittedEvent,
+    keys, session_metadata_keys, ActivityStatus, AgentContextState, AgentId, AgentMailbox,
+    AgentMailboxMessage, ArtifactStore, ChildConversation, ContextMode, DialogMessage,
+    LiveSessionStatus, ModelSpec, OperationContext, OperationId,
+    OperationResult, SessionCloseOutcome, SessionClosedEvent, SessionController,
+    SessionCreatedEvent, SessionDeleteOutcome, SessionDeleteStatus, SessionDeletedEvent,
+    SessionId, SessionLease, SessionMeta, SessionMetadataUpdatedEvent, SessionModelConfig,
+    SessionModelPatch, SessionReplay, SessionReplayChildReply, SessionStore,
+    StatusBarItemProvider, StatusBarRegistry, StatusBarUpdatedEvent, StoreDeleteOutcome,
+    StoreModelPatchOutcome, SubagentSpawner, TokenUsage, TurnCancelOutcome,
+    TurnCompletedEvent, TurnCompletionStatus, TurnDisplayAnchor, TurnDisplayAnchorKind,
+    TurnId, TurnMetricsPage, TurnMetricsSummary, TurnMetricsView, TurnSubmittedEvent,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::{poll_fn, Future};
+use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use tokio::sync::{mpsc, oneshot, watch, OwnedMutexGuard};
@@ -126,13 +132,14 @@ impl Drop for QuotaPermit {
     }
 }
 
-/// Ingress fence shared by `SessionController` calls and admitted runtime events (`AGT-API-08`).
+/// Admission fence for controller/event dispatch and shutdown-only direct spawner work.
 ///
 /// `StopIngress` changes no admission. `DrainObservers` installs the one durable seal at its
-/// start: calls/events admitted before it hold a guard and settle during the final drain, while
-/// later controller calls are rejected with `CoreError::Cancelled` and the ingress never dequeues
-/// an event after it. Dequeue and admission are linearized with the seal by the runtime's
-/// synchronous `ingress_seal_gate`, so an event is either dequeued and admitted before the seal
+/// start: calls/events admitted before it hold a guard and settle during the final drain;
+/// later mutating controller calls are rejected with `CoreError::Cancelled`, while passive
+/// `list_active_sessions` reads remain available. The ingress never dequeues an event after it.
+/// Dequeue and admission are linearized with the seal by the runtime's synchronous
+/// `ingress_seal_gate`, so an event is either dequeued and admitted before the seal
 /// or left in its reliable receiver for the phase's final fence; the `run` loop never dequeues
 /// after the seal (`AGT-ACC-10`).
 pub(crate) struct RuntimeAdmission {
@@ -145,7 +152,7 @@ struct AdmissionState {
     active: usize,
 }
 
-/// One admitted lifecycle call or event dispatch; dropping it wakes drain waiters.
+/// One admitted lifecycle call, event dispatch, or spawner call; drop wakes drain waiters.
 pub(crate) struct AdmissionGuard {
     admission: Arc<RuntimeAdmission>,
 }
@@ -237,10 +244,24 @@ impl Drop for AdmissionGuard {
 pub(crate) struct WorkerActivity {
     pub(crate) queued: usize,
     pub(crate) running: bool,
+    accepting_turns: bool,
+    /// A panicked turn leaves the worker unusable for destructive session deletion.
+    worker_failed: bool,
+    /// Current serialized turn's terminal state, retained across unwind recovery.
+    pub(crate) current_turn_id: Option<TurnId>,
+    pub(crate) terminal_event: Option<TurnCompletedEvent>,
+    pub(crate) turn_lease: Option<Arc<dyn SessionLease>>,
     /// Display is idle while the final scoped status invalidation is still pending.
     pub(crate) idle_publication_pending: bool,
 }
 impl WorkerActivity {
+    pub(crate) fn new_accepting() -> Self {
+        Self {
+            accepting_turns: true,
+            ..Self::default()
+        }
+    }
+
     fn is_busy(&self) -> bool {
         self.queued > 0 || self.running
     }
@@ -248,6 +269,16 @@ impl WorkerActivity {
     fn finish_running_job(&mut self) -> bool {
         let was_busy = self.is_busy();
         self.running = false;
+        let became_idle = was_busy && !self.is_busy();
+        if became_idle {
+            self.idle_publication_pending = true;
+        }
+        became_idle
+    }
+
+    fn finish_queued_job(&mut self) -> bool {
+        let was_busy = self.is_busy();
+        self.queued = self.queued.saturating_sub(1);
         let became_idle = was_busy && !self.is_busy();
         if became_idle {
             self.idle_publication_pending = true;
@@ -352,7 +383,7 @@ pub(crate) struct SessionHandle {
     pub(crate) store: Arc<dyn SessionStore>,
     /// One shared per-session subagent permit pool; active permits survive limit changes.
     pub(crate) quota: Arc<SessionQuota>,
-    pub(crate) queue: mpsc::UnboundedSender<Arc<TurnSubmittedEvent>>,
+    pub(crate) queue: mpsc::UnboundedSender<TurnJob>,
     /// Child IDs currently executing, shared by every turn in this session.
     pub(crate) active_children: Mutex<HashSet<AgentId>>,
     pub(crate) worker: Mutex<Option<JoinHandle<()>>>,
@@ -366,16 +397,6 @@ impl SessionHandle {
     pub(crate) fn meta(&self) -> SessionMeta {
         lock_or_recover(&self.meta).clone()
     }
-}
-
-pub(crate) enum CloseDeleteOutcome {
-    Deleted { live_closed: bool },
-    Unknown,
-    InProgress,
-    Unavailable,
-    LookupFailed,
-    CloseFailed { live_closed: bool },
-    DeleteFailed { live_closed: bool },
 }
 
 struct SessionGate {
@@ -431,6 +452,48 @@ pub(crate) fn root_agent_id(session_id: &SessionId) -> AgentId {
 pub(crate) struct ActiveTurn {
     pub(crate) turn_id: TurnId,
     pub(crate) scope: Scope,
+}
+/// One admitted turn, with its correlation and optional direct result route.
+pub(crate) struct TurnJob {
+    event: Arc<TurnSubmittedEvent>,
+    event_origin: bool,
+    operation: Option<OperationContext>,
+    terminal: Option<oneshot::Sender<CoreResult<TurnCompletedEvent>>>,
+    completion: Option<TurnCompletedEvent>,
+    failure: Option<CoreError>,
+    activity_attempted: bool,
+    terminal_settled: bool,
+    terminal_event_published: bool,
+    worker_started: bool,
+    worker_ended: bool,
+}
+
+impl TurnJob {
+    pub(crate) fn from_event(event: Arc<TurnSubmittedEvent>) -> Self {
+        let operation = event
+            .operation_id
+            .clone()
+            .map(OperationContext::new);
+        Self {
+            event,
+            event_origin: true,
+            operation,
+            terminal: None,
+            completion: None,
+            failure: None,
+            activity_attempted: false,
+            terminal_settled: false,
+            terminal_event_published: false,
+            worker_started: false,
+            worker_ended: false,
+        }
+    }
+
+    fn operation_id(&self) -> Option<OperationId> {
+        self.operation
+            .as_ref()
+            .map(|operation| operation.operation_id().clone())
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -494,7 +557,7 @@ impl StatusBarItemProvider for RuntimeStatusProvider {
                 }),
             RuntimeStatusKind::Model => session_id
                 .and_then(|id| live_session(&runtime, id))
-                .map_or_else(String::new, |session| model_status(scope, &session)),
+                .map_or_else(String::new, |session| model_status(&runtime, scope, &session)),
             RuntimeStatusKind::Session => session_id
                 .and_then(|id| live_session(&runtime, id))
                 .map_or_else(String::new, |session| status_session_label(&session)),
@@ -518,7 +581,7 @@ fn status_session_label(session: &SessionHandle) -> String {
     }
 }
 
-fn model_status(scope: &Scope, session: &SessionHandle) -> String {
+fn model_status(runtime: &RuntimeCore, scope: &Scope, session: &SessionHandle) -> String {
     {
         let meta = lock_or_recover(&session.meta);
         if let Some(raw) = meta.metadata.get(session_metadata_keys::MODEL) {
@@ -528,7 +591,7 @@ fn model_status(scope: &Scope, session: &SessionHandle) -> String {
         }
     }
 
-    read_config(scope)
+    runtime.read_config_snapshot(&scope.config())
         .map(|config| ModelSpec {
             provider: config.default_provider,
             model: config.default_model,
@@ -560,10 +623,15 @@ fn background_busy_status(runtime: &RuntimeCore, focused: Option<&SessionId>) ->
     }
 }
 
-/// Shared runtime state registered as `SessionController` and `SubagentSpawner` services.
+/// Shared runtime state behind weak root-service bindings.
 pub(crate) struct RuntimeCore {
     pub(crate) root: Scope,
     pub(crate) fallback_store: Arc<InMemorySessionStore>,
+    /// Composition-local CQC registration retained for effective and pinned snapshot reads.
+    pub(crate) config_bindings: Arc<AgentRuntimeBindings>,
+    /// Controller and subagent work remains sealed until validated effective settings activate.
+    activated: AtomicBool,
+    shutdown_started: AtomicBool,
     pub(crate) sessions: Mutex<HashMap<SessionId, Arc<SessionHandle>>>,
     /// Weak per-agent mailbox directory used to route `agent.mailbox.message` events.
     pub(crate) agent_mailboxes: Mutex<HashMap<(SessionId, AgentId), Weak<AgentMailbox>>>,
@@ -575,6 +643,8 @@ pub(crate) struct RuntimeCore {
     deletion_wakeup: watch::Sender<u64>,
     /// Graceful checkpoint ingress/admission fence (`AGT-API-08`).
     pub(crate) admission: Arc<RuntimeAdmission>,
+    /// Shutdown-only gate for direct spawner calls; graceful checkpoint drain leaves it open.
+    shutdown_admission: Arc<RuntimeAdmission>,
     /// Wakes drain waiters whenever a session worker queue/running state changes.
     pub(crate) producer_wakeup: watch::Sender<u64>,
     /// One-shot drain fences handed to the `run` ingress loop.
@@ -611,13 +681,19 @@ pub(crate) struct RuntimeCore {
 }
 
 impl RuntimeCore {
-    pub(crate) fn new(root: Scope) -> Arc<Self> {
+    pub(crate) fn new_with_bindings(
+        root: Scope,
+        config_bindings: Arc<AgentRuntimeBindings>,
+    ) -> Arc<Self> {
         let (drain_requests, drain_receiver) = mpsc::unbounded_channel();
         let (producer_wakeup, _) = watch::channel(0u64);
         let (run_alive, _) = watch::channel(false);
         let (deletion_wakeup, _) = watch::channel(0u64);
         let runtime = Arc::new(Self {
             root,
+            config_bindings,
+            activated: AtomicBool::new(false),
+            shutdown_started: AtomicBool::new(false),
             fallback_store: Arc::new(InMemorySessionStore::new()),
             sessions: Mutex::new(HashMap::new()),
             agent_mailboxes: Mutex::new(HashMap::new()),
@@ -626,6 +702,7 @@ impl RuntimeCore {
             deleting_sessions: Mutex::new(HashSet::new()),
             deletion_wakeup,
             admission: RuntimeAdmission::new(),
+            shutdown_admission: RuntimeAdmission::new(),
             producer_wakeup,
             drain_requests,
             drain_receiver: Mutex::new(Some(drain_receiver)),
@@ -647,6 +724,58 @@ impl RuntimeCore {
         runtime
     }
 
+    pub(crate) fn read_config_snapshot(
+        &self,
+        snapshot: &Arc<ConfigSnapshot>,
+    ) -> CoreResult<AgentRuntimeConfig> {
+        self.config_bindings.evaluate(Arc::clone(snapshot))
+    }
+
+
+    pub(crate) fn activate_config(
+        &self,
+        snapshot: &Arc<ConfigSnapshot>,
+    ) -> CoreResult<()> {
+        if self.shutdown_started.load(Ordering::Acquire) {
+            return Err(CoreError::Cancelled);
+        }
+        if self.activated.load(Ordering::Acquire) {
+            return Err(CoreError::InvalidLifecycleState {
+                expected: "inactive runtime",
+                actual: "active runtime",
+            });
+        }
+        self.read_config_snapshot(snapshot)?.validate()?;
+        if self.shutdown_started.load(Ordering::Acquire) {
+            return Err(CoreError::Cancelled);
+        }
+        self.activated.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    pub(crate) fn ensure_activated(&self) -> CoreResult<()> {
+        if self.shutdown_started.load(Ordering::Acquire) {
+            return Err(CoreError::Cancelled);
+        }
+        if self.activated.load(Ordering::Acquire) {
+            Ok(())
+        } else {
+            Err(CoreError::InvalidLifecycleState {
+                expected: "post_init activation",
+                actual: "initialized",
+            })
+        }
+    }
+
+    pub(crate) fn is_shutting_down(&self) -> bool {
+        self.shutdown_started.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn admit_subagent_work(&self) -> CoreResult<AdmissionGuard> {
+        self.ensure_activated()?;
+        Arc::clone(&self.shutdown_admission).try_admit()
+    }
+
     pub(crate) fn this(&self) -> Arc<Self> {
         self.self_ref
             .get()
@@ -654,16 +783,15 @@ impl RuntimeCore {
             .expect("agent runtime self reference must outlive the runtime")
     }
 
-    /// Registers the public session/subagent services on the root scope (`CTR-API-02`).
+    /// Registers weak public controller/spawner handles and owner bindings on root services.
     pub(crate) fn register(&self, scope: &Scope) -> CoreResult<()> {
-        let this = self.this();
-        let controller: Arc<RuntimeCore> = Arc::clone(&this);
-        let controller: Arc<dyn SessionController> = controller;
+        let runtime = self.this();
+
+        let service = Arc::new(RuntimeServiceBinding::new(&runtime));
+        let controller: Arc<dyn SessionController> = service.clone();
         scope.register_service::<dyn SessionController>(controller)?;
-        let spawner: Arc<RuntimeCore> = Arc::clone(&this);
-        let spawner: Arc<dyn SubagentSpawner> = spawner;
-        scope.register_service::<dyn SubagentSpawner>(spawner)?;
-        scope.register_service::<RuntimeCore>(this)
+        let spawner: Arc<dyn SubagentSpawner> = service;
+        scope.register_service::<dyn SubagentSpawner>(spawner)
     }
 
     /// Publishes a typed event under the caller's scope, returning its event id.
@@ -689,6 +817,122 @@ impl RuntimeCore {
         if let Err(error) = self.publish(scope, topic, payload).await {
             tracing::warn!(topic = topic.name(), %error, "failed to publish agent runtime event");
         }
+    }
+
+    async fn attempt_operation_completion(
+        &self,
+        operation: OperationContext,
+        kind: &'static str,
+        status: ActivityStatus,
+        session_id: Option<SessionId>,
+        scope: &Scope,
+    ) {
+        if let Some(permit) = operation.take_completion() {
+            self.publish_logged(
+                scope,
+                &topics::ACTIVITY_COMPLETED,
+                permit.into_event(kind.to_string(), status, session_id),
+            )
+            .await;
+        }
+    }
+
+    pub(crate) fn prepare_worker_turn(&self, handle: &SessionHandle, turn_id: &TurnId) {
+        let mut activity = lock_or_recover(&handle.activity);
+        activity.current_turn_id = Some(turn_id.clone());
+        activity.terminal_event = None;
+        activity.turn_lease = None;
+    }
+
+    pub(crate) fn record_worker_terminal(
+        &self,
+        handle: &SessionHandle,
+        event: &TurnCompletedEvent,
+    ) {
+        let mut activity = lock_or_recover(&handle.activity);
+        if activity.current_turn_id.as_ref() == Some(&event.turn_id) {
+            activity.terminal_event = Some(event.clone());
+        }
+    }
+
+    pub(crate) fn mark_worker_failed(&self, handle: &SessionHandle) {
+        lock_or_recover(&handle.activity).worker_failed = true;
+    }
+
+    pub(crate) fn set_worker_turn_lease(
+        &self,
+        handle: &SessionHandle,
+        turn_id: &TurnId,
+        lease: Option<Arc<dyn SessionLease>>,
+    ) {
+        let mut activity = lock_or_recover(&handle.activity);
+        if activity.current_turn_id.as_ref() == Some(turn_id) {
+            activity.turn_lease = lease;
+        }
+    }
+
+    fn worker_terminal(&self, handle: &SessionHandle, turn_id: &TurnId) -> Option<TurnCompletedEvent> {
+        let activity = lock_or_recover(&handle.activity);
+        if activity.current_turn_id.as_ref() == Some(turn_id) {
+            activity.terminal_event.clone()
+        } else {
+            None
+        }
+    }
+
+    async fn release_panicked_turn_lease(&self, handle: &SessionHandle, turn_id: &TurnId) {
+        let lease = {
+            let mut activity = lock_or_recover(&handle.activity);
+            if activity.current_turn_id.as_ref() == Some(turn_id) {
+                activity.turn_lease.take()
+            } else {
+                None
+            }
+        };
+        let Some(lease) = lease else {
+            return;
+        };
+        match AssertUnwindSafe(lease.release()).catch_unwind().await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "failed to release turn lease during worker recovery");
+            }
+            Err(_) => {
+                tracing::error!("turn lease release panicked during worker recovery");
+            }
+        }
+    }
+
+    fn clear_worker_turn(&self, handle: &SessionHandle, turn_id: &TurnId) {
+        let mut activity = lock_or_recover(&handle.activity);
+        if activity.current_turn_id.as_ref() == Some(turn_id) {
+            activity.current_turn_id = None;
+            activity.terminal_event = None;
+            activity.turn_lease = None;
+        }
+    }
+
+    async fn finish_operation<T: Send>(
+        &self,
+        operation: OperationContext,
+        kind: &'static str,
+        session_id: Option<SessionId>,
+        scope: &Scope,
+        outcome: CoreResult<T>,
+        success_status: ActivityStatus,
+    ) -> CoreResult<OperationResult<T>> {
+        let operation_id = operation.operation_id().clone();
+        let status = match &outcome {
+            Ok(_) => success_status,
+            Err(CoreError::Cancelled) => ActivityStatus::Cancelled,
+            Err(_) => ActivityStatus::Failed,
+        };
+        self.attempt_operation_completion(operation, kind, status, session_id, scope)
+            .await;
+        outcome.map(|outcome| OperationResult {
+            operation_id,
+            outcome,
+        })
     }
 
     async fn publish_live_session_count_updated(&self) {
@@ -718,6 +962,229 @@ impl RuntimeCore {
         .await;
     }
 
+
+    fn turn_terminal(
+        &self,
+        session_id: &SessionId,
+        agent_id: &AgentId,
+        job: &TurnJob,
+        status: TurnCompletionStatus,
+        error: Option<String>,
+    ) -> TurnCompletedEvent {
+        TurnCompletedEvent {
+            session_id: session_id.clone(),
+            agent_id: agent_id.clone(),
+            turn_id: job.event.turn_id.clone(),
+            status,
+            final_content: None,
+            error,
+            total_usage: TokenUsage::default(),
+            turn_metrics: None,
+            operation_id: job.operation_id(),
+        }
+    }
+
+    async fn publish_turn_terminal(
+        &self,
+        scope: &Scope,
+        job: &mut TurnJob,
+        completion: TurnCompletedEvent,
+    ) {
+        if !job.terminal_event_published {
+            job.terminal_event_published = true;
+            self.publish_logged(scope, &topics::SESSION_TURN_COMPLETED, completion.clone())
+                .await;
+        }
+        job.completion = Some(completion);
+    }
+
+    async fn settle_turn_job(&self, scope: &Scope, job: &mut TurnJob) {
+        if !job.activity_attempted {
+            job.activity_attempted = true;
+            if let Some(operation) = job.operation.take() {
+                let status = job
+                    .completion
+                    .as_ref()
+                    .map(|completion| match &completion.status {
+                        TurnCompletionStatus::Completed
+                        | TurnCompletionStatus::ShortCircuited
+                        | TurnCompletionStatus::MaxIterationsReached => ActivityStatus::Succeeded,
+                        TurnCompletionStatus::Cancelled => ActivityStatus::Cancelled,
+                        TurnCompletionStatus::Failed => ActivityStatus::Failed,
+                    })
+                    .or_else(|| {
+                        job.failure.as_ref().map(|error| match error {
+                            CoreError::Cancelled => ActivityStatus::Cancelled,
+                            _ => ActivityStatus::Failed,
+                        })
+                    })
+                    .unwrap_or(ActivityStatus::Failed);
+                self.attempt_operation_completion(
+                    operation,
+                    "turn.submit",
+                    status,
+                    Some(job.event.session_id.clone()),
+                    scope,
+                )
+                .await;
+            }
+        }
+
+        if !job.terminal_settled {
+            job.terminal_settled = true;
+            if let Some(sender) = job.terminal.take() {
+                let result = match (job.completion.take(), job.failure.take()) {
+                    (Some(completion), _) => Ok(completion),
+                    (None, Some(error)) => Err(error),
+                    (None, None) => Err(CoreError::External {
+                        extension: SOURCE.to_string(),
+                        message: "session worker did not produce a terminal turn".to_string(),
+                    }),
+                };
+                let _ = sender.send(result);
+            }
+        }
+        job.completion.take();
+        job.failure.take();
+    }
+
+    async fn process_worker_job(&self, handle: &Arc<SessionHandle>, job: &mut TurnJob) {
+        self.begin_job(handle);
+        job.worker_started = true;
+        self.prepare_worker_turn(handle, &job.event.turn_id);
+        let operation_id = job.operation_id();
+        let terminal = AssertUnwindSafe(self.run_turn(handle, &job.event, operation_id.as_ref()))
+            .catch_unwind()
+            .await;
+        match terminal {
+            Ok(completion) => {
+                job.terminal_event_published = true;
+                job.completion = Some(completion);
+            }
+            Err(_) => {
+                tracing::error!(
+                    session = %handle.session_id.0,
+                    turn = %job.event.turn_id.0,
+                    "session worker turn panicked"
+                );
+                self.complete_panicked_worker_job(handle, job).await;
+            }
+        }
+        self.end_job(handle).await;
+        job.worker_ended = true;
+        self.settle_turn_job(&handle.scope, job).await;
+        self.clear_worker_turn(handle, &job.event.turn_id);
+    }
+
+    async fn recover_worker_job(&self, handle: &Arc<SessionHandle>, job: &mut TurnJob) {
+        if !job.worker_started {
+            self.begin_job(handle);
+            job.worker_started = true;
+        }
+        let needs_prepare = {
+            lock_or_recover(&handle.activity).current_turn_id.as_ref()
+                != Some(&job.event.turn_id)
+        };
+        if needs_prepare {
+            self.prepare_worker_turn(handle, &job.event.turn_id);
+        }
+        self.complete_panicked_worker_job(handle, job).await;
+        if !job.worker_ended {
+            self.end_job(handle).await;
+            job.worker_ended = true;
+        }
+        self.settle_turn_job(&handle.scope, job).await;
+        self.clear_worker_turn(handle, &job.event.turn_id);
+    }
+
+    async fn complete_panicked_worker_job(&self, handle: &SessionHandle, job: &mut TurnJob) {
+        self.mark_worker_failed(handle);
+        self.cleanup_panicked_turn(handle, job).await;
+        if job.completion.is_none() {
+            if let Some(completion) = self.worker_terminal(handle, &job.event.turn_id) {
+                job.terminal_event_published = true;
+                job.completion = Some(completion);
+            } else {
+                let completion = self.turn_terminal(
+                    &handle.session_id,
+                    &handle.agent_id,
+                    job,
+                    TurnCompletionStatus::Failed,
+                    Some("session worker panicked".to_string()),
+                );
+                self.record_worker_terminal(handle, &completion);
+                self.publish_turn_terminal(&handle.scope, job, completion)
+                    .await;
+            }
+        }
+        job.failure = None;
+        self.release_panicked_turn_lease(handle, &job.event.turn_id)
+            .await;
+    }
+
+    async fn cleanup_panicked_turn(&self, handle: &SessionHandle, job: &TurnJob) {
+        let mut wakeup = handle.quota.subscribe();
+        let active = {
+            let mut active_turn = lock_or_recover(&handle.active_turn);
+            if active_turn
+                .as_ref()
+                .is_some_and(|active| active.turn_id == job.event.turn_id)
+            {
+                active_turn.take()
+            } else {
+                None
+            }
+        };
+        if let Some(active) = active {
+            active.scope.cancel();
+            while handle.quota.active() != 0 {
+                if wakeup.changed().await.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+
+    async fn settle_cancelled_queue(
+        &self,
+        handle: &Arc<SessionHandle>,
+        queue: &mut mpsc::UnboundedReceiver<TurnJob>,
+    ) {
+        while let Ok(mut job) = queue.try_recv() {
+            let completion = self.turn_terminal(
+                &handle.session_id,
+                &handle.agent_id,
+                &job,
+                TurnCompletionStatus::Cancelled,
+                None,
+            );
+            job.completion = Some(completion.clone());
+            let cleanup = AssertUnwindSafe(async {
+                self.publish_turn_terminal(&handle.scope, &mut job, completion)
+                    .await;
+                self.end_queued_job(handle).await;
+            })
+            .catch_unwind()
+            .await;
+            if cleanup.is_err()
+                && lock_or_recover(&handle.activity).idle_publication_pending
+            {
+                let _ = AssertUnwindSafe(self.publish_idle_status(handle))
+                    .catch_unwind()
+                    .await;
+            }
+            if AssertUnwindSafe(self.settle_turn_job(&handle.scope, &mut job))
+                .catch_unwind()
+                .await
+                .is_err()
+            {
+                let _ = AssertUnwindSafe(self.settle_turn_job(&handle.scope, &mut job))
+                    .catch_unwind()
+                    .await;
+            }
+        }
+    }
+
     pub(crate) fn register_agent_mailbox(
         &self,
         session_id: &SessionId,
@@ -737,23 +1204,31 @@ impl RuntimeCore {
     pub(crate) fn spawn_worker(
         &self,
         handle: &Arc<SessionHandle>,
-        mut queue: mpsc::UnboundedReceiver<Arc<TurnSubmittedEvent>>,
+        mut queue: mpsc::UnboundedReceiver<TurnJob>,
     ) {
         let runtime = self.this();
         let worker_handle = Arc::clone(handle);
         let worker = tokio::spawn(async move {
             loop {
-                tokio::select! {
+                let next = tokio::select! {
                     biased;
-                    _ = worker_handle.scope.cancellation().cancelled() => break,
-                    job = queue.recv() => match job {
-                        Some(job) => {
-                            runtime.begin_job(&worker_handle);
-                            runtime.run_turn(&worker_handle, &job).await;
-                            runtime.end_job(&worker_handle).await;
-                        }
-                        None => break,
-                    },
+                    _ = worker_handle.scope.cancellation().cancelled() => {
+                        runtime.settle_cancelled_queue(&worker_handle, &mut queue).await;
+                        break;
+                    }
+                    job = queue.recv() => job,
+                };
+                let Some(mut job) = next else {
+                    break;
+                };
+
+                let processed = AssertUnwindSafe(
+                    runtime.process_worker_job(&worker_handle, &mut job),
+                )
+                .catch_unwind()
+                .await;
+                if processed.is_err() {
+                    runtime.recover_worker_job(&worker_handle, &mut job).await;
                 }
             }
         });
@@ -842,22 +1317,27 @@ impl RuntimeCore {
         })
     }
 
-    fn begin_close_session(&self, session_id: &SessionId) -> CoreResult<Arc<SessionHandle>> {
-        let handle = lock_or_recover(&self.sessions)
-            .remove(session_id)
-            .ok_or_else(|| CoreError::Config(format!("unknown session: {}", session_id.0)))?;
+    fn begin_close_session(&self, session_id: &SessionId) -> Option<Arc<SessionHandle>> {
+        let handle = lock_or_recover(&self.sessions).remove(session_id)?;
+        lock_or_recover(&handle.activity).accepting_turns = false;
         handle.scope.cancel();
         lock_or_recover(&self.agent_mailboxes).retain(|(id, _), _| id != session_id);
-        Ok(handle)
+        Some(handle)
     }
 
-    async fn publish_session_closed(&self, handle: &SessionHandle, reason: String) {
+    async fn publish_session_closed(
+        &self,
+        handle: &SessionHandle,
+        reason: String,
+        operation_id: Option<OperationId>,
+    ) {
         self.publish_logged(
             &handle.scope,
             &topics::SESSION_CLOSED,
             SessionClosedEvent {
                 session_id: handle.session_id.clone(),
                 reason,
+                operation_id,
             },
         )
         .await;
@@ -876,88 +1356,210 @@ impl RuntimeCore {
         worker_result.map_err(|_| CoreError::External {
             extension: SOURCE.to_string(),
             message: "session worker failed to settle".to_string(),
-        })
+        })?;
+        if lock_or_recover(&handle.activity).worker_failed {
+            return Err(CoreError::External {
+                extension: SOURCE.to_string(),
+                message: "session worker failed to settle".to_string(),
+            });
+        }
+        Ok(())
     }
 
-    pub(crate) async fn close_and_delete(&self, session_id: &SessionId) -> CloseDeleteOutcome {
-        let admission = match self.admit_lifecycle() {
-            Ok(admission) => admission,
-            Err(_) => return CloseDeleteOutcome::Unavailable,
-        };
-        // Unknown targets must not interfere with another operation on the same ID.
-        let live = lock_or_recover(&self.sessions).contains_key(session_id);
-        if !live {
-            match self.resolve_store().list_sessions().await {
-                Ok(sessions) if sessions.iter().any(|meta| &meta.session_id == session_id) => {}
-                Ok(_) => return CloseDeleteOutcome::Unknown,
-                Err(_) => return CloseDeleteOutcome::LookupFailed,
+    async fn close_session_operation(
+        &self,
+        operation: OperationContext,
+        session_id: &SessionId,
+        reason: String,
+    ) -> CoreResult<OperationResult<SessionCloseOutcome>> {
+        let operation_id = operation.operation_id().clone();
+        let _admission = self.admit_lifecycle()?;
+        let mut owner_scope = lock_or_recover(&self.sessions)
+            .get(session_id)
+            .map(|handle| handle.scope.clone())
+            .unwrap_or_else(|| self.root.clone());
+        let mut gate = None;
+        let result = match self.lock_available_session(session_id).await {
+            Err(error) => Err(error),
+            Ok(guard) => {
+                gate = Some(guard);
+                async {
+                    let Some(handle) = self.begin_close_session(session_id) else {
+                        return Ok(SessionCloseOutcome { closed: false });
+                    };
+                    owner_scope = handle.scope.clone();
+                    self.publish_live_session_count_updated().await;
+                    let settled = self.settle_closed_session(&handle).await;
+                    self.publish_session_closed(&handle, reason, Some(operation_id))
+                        .await;
+                    settled?;
+                    Ok(SessionCloseOutcome { closed: true })
+                }
+                .await
             }
-        }
-        let Some(deletion) = self.begin_deletion(session_id) else {
-            return CloseDeleteOutcome::InProgress;
         };
-        let runtime = self.this();
-        let session_id = session_id.clone();
-        match tokio::spawn(async move {
-            let _admission = admission;
-            let _deletion = deletion;
-            runtime.close_and_delete_inner(&session_id).await
-        })
-        .await
-        {
-            Ok(outcome) => outcome,
-            Err(_) => CloseDeleteOutcome::Unavailable,
-        }
+        let status = if matches!(&result, Ok(SessionCloseOutcome { closed: false })) {
+            ActivityStatus::NoOp
+        } else {
+            ActivityStatus::Succeeded
+        };
+        let finished = self
+            .finish_operation(
+                operation,
+                "session.close",
+                Some(session_id.clone()),
+                &owner_scope,
+                result,
+                status,
+            )
+            .await;
+        drop(gate);
+        finished
     }
 
-    async fn close_and_delete_inner(&self, session_id: &SessionId) -> CloseDeleteOutcome {
+    async fn delete_session_inner(
+        &self,
+        session_id: &SessionId,
+        operation_id: Option<OperationId>,
+        owner_scope: &mut Scope,
+        scope_slot: Option<Arc<OnceLock<Scope>>>,
+    ) -> CoreResult<SessionDeleteOutcome> {
         let _gate = self.lock_session(session_id).await;
-        let store = self.resolve_store();
-        let live = lock_or_recover(&self.sessions).contains_key(session_id);
-        if !live {
-            match store.list_sessions().await {
-                Ok(sessions) if sessions.iter().any(|meta| &meta.session_id == session_id) => {}
-                Ok(_) => return CloseDeleteOutcome::Unknown,
-                Err(_) => return CloseDeleteOutcome::LookupFailed,
+        let handle = self.begin_close_session(session_id);
+        let was_live = handle.is_some();
+        if let Some(handle) = handle {
+            *owner_scope = handle.scope.clone();
+            if let Some(slot) = scope_slot.as_ref() {
+                let _ = slot.set(handle.scope.clone());
             }
-        }
-
-        if live {
-            let handle = match self.begin_close_session(session_id) {
-                Ok(handle) => handle,
-                Err(_) => return CloseDeleteOutcome::CloseFailed { live_closed: false },
-            };
             self.publish_live_session_count_updated().await;
-            self.publish_session_closed(&handle, "closed via command".to_string())
-                .await;
-            if self.settle_closed_session(&handle).await.is_err() {
-                return CloseDeleteOutcome::CloseFailed { live_closed: true };
+            let settled = self.settle_closed_session(&handle).await;
+            self.publish_session_closed(
+                &handle,
+                "closed before confirmed deletion".to_string(),
+                operation_id.clone(),
+            )
+            .await;
+            if settled.is_err() {
+                return Ok(SessionDeleteOutcome {
+                    session_id: session_id.clone(),
+                    status: SessionDeleteStatus::ClosedButNotDeleted,
+                    was_live: true,
+                });
             }
         }
 
+        let store = self.resolve_store();
         match store.delete_session(session_id).await {
-            Ok(()) => CloseDeleteOutcome::Deleted { live_closed: live },
-            Err(_) => CloseDeleteOutcome::DeleteFailed { live_closed: live },
+            Ok(StoreDeleteOutcome::Deleted) => {
+                self.publish_logged(
+                    &self.root,
+                    &topics::SESSION_DELETED,
+                    SessionDeletedEvent {
+                        session_id: session_id.clone(),
+                        operation_id,
+                    },
+                )
+                .await;
+                Ok(SessionDeleteOutcome {
+                    session_id: session_id.clone(),
+                    status: SessionDeleteStatus::Deleted,
+                    was_live,
+                })
+            }
+            Ok(StoreDeleteOutcome::NotFound) if was_live => Ok(SessionDeleteOutcome {
+                session_id: session_id.clone(),
+                status: SessionDeleteStatus::ClosedButNotDeleted,
+                was_live: true,
+            }),
+            Ok(StoreDeleteOutcome::NotFound) => Ok(SessionDeleteOutcome {
+                session_id: session_id.clone(),
+                status: SessionDeleteStatus::NotFound,
+                was_live: false,
+            }),
+            Err(_) if was_live => Ok(SessionDeleteOutcome {
+                session_id: session_id.clone(),
+                status: SessionDeleteStatus::ClosedButNotDeleted,
+                was_live: true,
+            }),
+            Err(error) => Err(error),
         }
+    }
+
+    async fn delete_session_operation(
+        &self,
+        operation: OperationContext,
+        session_id: &SessionId,
+        scope_slot: Option<Arc<OnceLock<Scope>>>,
+    ) -> CoreResult<OperationResult<SessionDeleteOutcome>> {
+        let operation_id = operation.operation_id().clone();
+        let _admission = self.admit_lifecycle()?;
+        let mut owner_scope = lock_or_recover(&self.sessions)
+            .get(session_id)
+            .map(|handle| handle.scope.clone())
+            .unwrap_or_else(|| self.root.clone());
+        let Some(_deletion) = self.begin_deletion(session_id) else {
+            return self
+                .finish_operation(
+                    operation,
+                    "session.delete",
+                    Some(session_id.clone()),
+                    &owner_scope,
+                    Err(deleting_session_error()),
+                    ActivityStatus::Failed,
+                )
+                .await;
+        };
+        let result = self
+            .delete_session_inner(session_id, Some(operation_id), &mut owner_scope, scope_slot)
+            .await;
+        let status = match &result {
+            Ok(SessionDeleteOutcome {
+                status: SessionDeleteStatus::Deleted,
+                ..
+            }) => ActivityStatus::Succeeded,
+            Ok(SessionDeleteOutcome {
+                status: SessionDeleteStatus::NotFound,
+                ..
+            }) => ActivityStatus::NoOp,
+            Ok(SessionDeleteOutcome {
+                status: SessionDeleteStatus::ClosedButNotDeleted,
+                ..
+            }) => ActivityStatus::Partial,
+            Err(_) => ActivityStatus::Failed,
+        };
+        self.finish_operation(
+            operation,
+            "session.delete",
+            Some(session_id.clone()),
+            &owner_scope,
+            result,
+            status,
+        )
+        .await
     }
 
     /// Records one accepted turn submission before it is offered to the session worker.
     pub(crate) async fn enqueue_turn(
         &self,
         handle: &Arc<SessionHandle>,
-        job: Arc<TurnSubmittedEvent>,
-    ) -> bool {
-        let (accepted, became_busy) = {
+        job: TurnJob,
+    ) -> Result<(), TurnJob> {
+        let (accepted, became_busy, rejected) = {
             let mut activity = lock_or_recover(&handle.activity);
-            let was_busy = activity.is_busy();
-            activity.queued += 1;
-            self.wake_producers();
-            match handle.queue.send(job) {
-                Ok(()) => (true, !was_busy),
-                Err(_) => {
-                    activity.queued = activity.queued.saturating_sub(1);
-                    self.wake_producers();
-                    (false, false)
+            if !activity.accepting_turns {
+                (false, false, Some(job))
+            } else {
+                let was_busy = activity.is_busy();
+                activity.queued += 1;
+                self.wake_producers();
+                match handle.queue.send(job) {
+                    Ok(()) => (true, !was_busy, None),
+                    Err(error) => {
+                        activity.queued = activity.queued.saturating_sub(1);
+                        self.wake_producers();
+                        (false, false, Some(error.0))
+                    }
                 }
             }
         };
@@ -965,7 +1567,11 @@ impl RuntimeCore {
             self.publish_session_status_updated(handle, Some("session_state"))
                 .await;
         }
-        accepted
+        if accepted {
+            Ok(())
+        } else {
+            Err(rejected.expect("rejected turn admission retains its job"))
+        }
     }
 
     fn begin_job(&self, handle: &SessionHandle) {
@@ -995,7 +1601,20 @@ impl RuntimeCore {
     }
 
     async fn end_job(&self, handle: &SessionHandle) {
-        if self.mark_job_finished(handle) {
+        self.mark_job_finished(handle);
+        let idle_publication_pending =
+            lock_or_recover(&handle.activity).idle_publication_pending;
+        if idle_publication_pending {
+            self.publish_idle_status(handle).await;
+        }
+    }
+
+    async fn end_queued_job(&self, handle: &SessionHandle) {
+        lock_or_recover(&handle.activity).finish_queued_job();
+        self.wake_producers();
+        let idle_publication_pending =
+            lock_or_recover(&handle.activity).idle_publication_pending;
+        if idle_publication_pending {
             self.publish_idle_status(handle).await;
         }
     }
@@ -1092,11 +1711,13 @@ impl RuntimeCore {
 
     /// Admits one lifecycle call under the ingress fence (`AGT-API-08`).
     pub(crate) fn admit_lifecycle(&self) -> CoreResult<AdmissionGuard> {
+        self.ensure_activated()?;
         Arc::clone(&self.admission).try_admit()
     }
 
     /// Admits one event dispatch under the same fence as lifecycle calls (`AGT-API-08`).
     pub(crate) fn admit_ingress(&self) -> CoreResult<AdmissionGuard> {
+        self.ensure_activated()?;
         Arc::clone(&self.admission).try_admit()
     }
 
@@ -1207,7 +1828,8 @@ impl RuntimeCore {
             self.route_mailbox((*envelope.payload).clone());
         }
         while let Some(envelope) = poll_buffered(&mut receivers.turn_events).await {
-            self.dispatch_turn(envelope.payload.clone()).await;
+            self.dispatch_turn(TurnJob::from_event(envelope.payload.clone()))
+                .await;
             report.dispatched_turns += 1;
         }
         report
@@ -1282,7 +1904,7 @@ impl RuntimeCore {
         meta: SessionMeta,
         store: Arc<dyn SessionStore>,
         config: &AgentRuntimeConfig,
-    ) -> (Arc<SessionHandle>, mpsc::UnboundedReceiver<Arc<TurnSubmittedEvent>>) {
+    ) -> (Arc<SessionHandle>, mpsc::UnboundedReceiver<TurnJob>) {
         let session_id = meta.session_id.clone();
         // Session Scope: session metadata + collaborative artifacts (`CTR-API-03`).
         let scope = self.root.fork();
@@ -1322,7 +1944,7 @@ impl RuntimeCore {
             active_children: Mutex::new(HashSet::new()),
             queue,
             worker: Mutex::new(None),
-            activity: Mutex::new(WorkerActivity::default()),
+            activity: Mutex::new(WorkerActivity::new_accepting()),
             active_turn: Mutex::new(None),
         });
 
@@ -1331,21 +1953,18 @@ impl RuntimeCore {
 
     async fn create_session_inner(
         &self,
-        requested_id: Option<SessionId>,
+        session_id: SessionId,
         title: Option<String>,
         tags: Vec<String>,
         metadata: BTreeMap<String, String>,
-    ) -> CoreResult<(Arc<SessionHandle>, u64)> {
-        // A caller-supplied ID is preserved verbatim; a minted one is a random UUIDv4 so
-        // cooperating processes sharing one session namespace cannot collide (`PROTO-API-01`).
-        let session_id = requested_id
-            .unwrap_or_else(|| SessionId::new(format!("session-{}", Uuid::new_v4())));
+        operation_id: Option<OperationId>,
+    ) -> CoreResult<Arc<SessionHandle>> {
         let _gate = self.lock_available_session(&session_id).await?;
         let _creating = self.creation.lock().await;
         if self.session_is_deleting(&session_id) {
             return Err(deleting_session_error());
         }
-        let config = read_config(&self.root)?;
+        let config = self.read_config_snapshot(&self.root.config())?;
         {
             let sessions = lock_or_recover(&self.sessions);
             if sessions.contains_key(&session_id) {
@@ -1370,8 +1989,6 @@ impl RuntimeCore {
             metadata,
             extra: serde_json::Map::new(),
         };
-
-        // Spec: AGT-API-03, AGT-ACC-15
         SessionModelConfig::from_metadata(&meta.metadata)?;
         let store = self.resolve_store();
         store.create_session(meta.clone()).await?;
@@ -1387,9 +2004,7 @@ impl RuntimeCore {
             self.register_agent_mailbox(&session_id, &handle.agent_id, &handle.root_mailbox);
         }
 
-
         self.publish_live_session_count_updated().await;
-        // The receipt is exactly this publication's bus-local ID, never a derived value.
         match self
             .publish(
                 &handle.scope,
@@ -1397,11 +2012,12 @@ impl RuntimeCore {
                 SessionCreatedEvent {
                     meta,
                     scope_id: handle.scope.id(),
+                    operation_id,
                 },
             )
             .await
         {
-            Ok(event_id) => Ok((handle, event_id)),
+            Ok(_) => Ok(handle),
             Err(error) => {
                 let removed = lock_or_recover(&self.sessions).remove(&session_id).is_some();
                 self.unregister_agent_mailbox(&session_id, &handle.agent_id);
@@ -1416,22 +2032,19 @@ impl RuntimeCore {
 
     /// Admits an already-stored session without re-creating it or publishing `session.created`
     /// (`AGT-API-03`, `AGT-ACC-08`).
-    async fn attach_session_inner(&self, session_id: &SessionId) -> CoreResult<SessionMeta> {
+    async fn attach_session_inner(
+        &self,
+        session_id: &SessionId,
+    ) -> CoreResult<(Arc<SessionHandle>, bool)> {
         let _gate = self.lock_available_session(session_id).await?;
-
-        // Idempotent fast path: an already-live session needs no store read.
-        let existing = lock_or_recover(&self.sessions).get(session_id).cloned();
-        if let Some(handle) = existing {
-            return Ok(handle.meta());
+        if let Some(handle) = lock_or_recover(&self.sessions).get(session_id).cloned() {
+            return Ok((handle, false));
         }
 
-        let config = read_config(&self.root)?;
+        let config = self.read_config_snapshot(&self.root.config())?;
         let store = self.resolve_store();
-        // Standalone leased metadata read (`PROTO-API-06`); attach holds no lease across
-        // handle construction and never overwrites stored metadata or history.
         let meta = store.load_session(session_id).await?;
-        let (handle, queue_rx) = self.build_live_handle(meta.clone(), store, &config);
-
+        let (handle, queue_rx) = self.build_live_handle(meta, store, &config);
         {
             let deleting = lock_or_recover(&self.deleting_sessions);
             if deleting.contains(session_id) {
@@ -1439,7 +2052,7 @@ impl RuntimeCore {
             }
             let mut sessions = lock_or_recover(&self.sessions);
             if let Some(existing) = sessions.get(session_id) {
-                return Ok(existing.meta());
+                return Ok((Arc::clone(existing), false));
             }
             self.spawn_worker(&handle, queue_rx);
             sessions.insert(session_id.clone(), Arc::clone(&handle));
@@ -1448,7 +2061,7 @@ impl RuntimeCore {
 
         self.publish_live_session_count_updated().await;
         self.publish_session_status_updated(&handle, None).await;
-        Ok(meta)
+        Ok((handle, true))
     }
 
     /// Drops a per-session gate once no operation or waiter retains it.
@@ -1467,69 +2080,128 @@ impl RuntimeCore {
         }
     }
 
-    /// Routes a submitted turn to its session, auto-creating it when configured (`AGT-API-03`).
-    pub(crate) async fn dispatch_turn(&self, event: Arc<TurnSubmittedEvent>) {
+    /// Routes a submitted turn through the same admission and worker path for bus and direct work.
+    pub(crate) async fn dispatch_turn(&self, job: TurnJob) {
+        let event = Arc::clone(&job.event);
+        let operation_id = job.operation_id();
         let existing = lock_or_recover(&self.sessions)
             .get(&event.session_id)
             .cloned();
         let session = match existing {
             Some(session) => session,
             None => {
-                let config = match read_config(&self.root) {
+                let config = match self.read_config_snapshot(&self.root.config()) {
                     Ok(config) => config,
                     Err(error) => {
-                        self.fail_unknown_turn(&event, error.to_string()).await;
+                        self.fail_unknown_turn(job, error).await;
                         return;
                     }
                 };
                 if !config.auto_create_session {
                     self.fail_unknown_turn(
-                        &event,
-                        format!(
+                        job,
+                        CoreError::Config(format!(
                             "unknown session '{}' and auto_create_session is disabled",
                             event.session_id.0
-                        ),
+                        )),
                     )
                     .await;
                     return;
                 }
                 match self
                     .create_session_inner(
-                        Some(event.session_id.clone()),
+                        event.session_id.clone(),
                         None,
                         Vec::new(),
                         BTreeMap::new(),
+                        operation_id,
                     )
                     .await
                 {
-                    Ok((session, _receipt)) => session,
+                    Ok(session) => session,
                     Err(error) => {
-                        self.fail_unknown_turn(&event, error.to_string()).await;
+                        self.fail_unknown_turn(job, error).await;
                         return;
                     }
                 }
             }
         };
 
-        if !self.enqueue_turn(&session, Arc::clone(&event)).await {
-            self.fail_unknown_turn(&event, "session worker is no longer running".to_string())
-                .await;
+        if let Err(job) = self.enqueue_turn(&session, job).await {
+            self.fail_turn_job(
+                &session.scope,
+                job,
+                CoreError::External {
+                    extension: SOURCE.to_string(),
+                    message: "session worker is no longer accepting turns".to_string(),
+                },
+            )
+            .await;
         }
     }
 
-    async fn fail_unknown_turn(&self, event: &TurnSubmittedEvent, error: String) {
-        let payload = TurnCompletedEvent {
-            session_id: event.session_id.clone(),
-            agent_id: root_agent_id(&event.session_id),
-            turn_id: event.turn_id.clone(),
-            status: TurnCompletionStatus::Failed,
-            final_content: None,
-            error: Some(error),
-            total_usage: TokenUsage::default(),
-            turn_metrics: None,
-        };
-        self.publish_logged(&self.root, &topics::SESSION_TURN_COMPLETED, payload)
-            .await;
+    async fn fail_turn_job(&self, scope: &Scope, mut job: TurnJob, error: CoreError) {
+        job.failure = Some(error);
+        self.settle_turn_job(scope, &mut job).await;
+    }
+
+    async fn fail_unknown_turn(&self, mut job: TurnJob, error: CoreError) {
+        if job.event_origin {
+            let agent_id = root_agent_id(&job.event.session_id);
+            let completion = self.turn_terminal(
+                &job.event.session_id,
+                &agent_id,
+                &job,
+                TurnCompletionStatus::Failed,
+                Some("unknown session".to_string()),
+            );
+            self.publish_turn_terminal(&self.root, &mut job, completion)
+                .await;
+        }
+        self.fail_turn_job(&self.root, job, error).await;
+    }
+
+    async fn submit_turn_operation(
+        &self,
+        operation: OperationContext,
+        session_id: &SessionId,
+        turn_id: TurnId,
+        input: String,
+        source_frontend: String,
+    ) -> CoreResult<OperationResult<TurnCompletedEvent>> {
+        let operation_id = operation.operation_id().clone();
+        let admission = self.admit_lifecycle()?;
+        let (sender, receiver) = oneshot::channel();
+        let event = Arc::new(TurnSubmittedEvent {
+            session_id: session_id.clone(),
+            turn_id,
+            input,
+            source_frontend,
+            operation_id: Some(operation_id.clone()),
+        });
+        self.dispatch_turn(TurnJob {
+            event,
+            event_origin: false,
+            operation: Some(operation),
+            terminal: Some(sender),
+            completion: None,
+            failure: None,
+            activity_attempted: false,
+            terminal_settled: false,
+            terminal_event_published: false,
+            worker_started: false,
+            worker_ended: false,
+        })
+        .await;
+        let completion = receiver.await.map_err(|_| CoreError::External {
+            extension: SOURCE.to_string(),
+            message: "session worker dropped the direct turn result".to_string(),
+        })??;
+        drop(admission);
+        Ok(OperationResult {
+            operation_id,
+            outcome: completion,
+        })
     }
 
     /// Delivers `agent.mailbox.message` payloads into the target agent's inbox (`AGT-API-04`).
@@ -1556,9 +2228,33 @@ impl RuntimeCore {
         }
     }
 
-    /// Cancels every live session scope, emits `session.closed`, and drains session workers
-    /// (`AGT-API-01`).
+    /// Closes admission and drains accepted work before tearing down sessions.
+    ///
+    /// Spec: AGT-API-01, AGT-API-03
     pub(crate) async fn shutdown(&self) {
+        {
+            let _gate = lock_or_recover(&self.ingress_seal_gate);
+            if self.shutdown_started.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            self.activated.store(false, Ordering::Release);
+            self.shutdown_admission.seal();
+            self.admission.seal();
+        }
+
+        for handle in self.live_sessions() {
+            lock_or_recover(&handle.activity).accepting_turns = false;
+            handle.scope.cancel();
+        }
+        lock_or_recover(&self.agent_mailboxes).clear();
+
+        if let Err(error) = self.shutdown_admission.wait_settled().await {
+            tracing::warn!(%error, "failed to drain subagent service calls during shutdown");
+        }
+        if let Err(error) = self.admission.wait_settled().await {
+            tracing::warn!(%error, "failed to drain agent lifecycle calls during shutdown");
+        }
+
         let sessions: Vec<Arc<SessionHandle>> = {
             let mut sessions = lock_or_recover(&self.sessions);
             sessions.drain().map(|(_, handle)| handle).collect()
@@ -1567,23 +2263,20 @@ impl RuntimeCore {
             self.publish_live_session_count_updated().await;
         }
         for handle in &sessions {
+            lock_or_recover(&handle.activity).accepting_turns = false;
             handle.scope.cancel();
-            self.publish_logged(
-                &handle.scope,
-                &topics::SESSION_CLOSED,
-                SessionClosedEvent {
-                    session_id: handle.session_id.clone(),
-                    reason: "agent runtime shutting down".to_string(),
-                },
+        }
+        for handle in sessions {
+            if let Err(error) = self.settle_closed_session(&handle).await {
+                tracing::warn!(%error, "failed to settle session during shutdown");
+                continue;
+            }
+            self.publish_session_closed(
+                &handle,
+                "agent runtime shutting down".to_string(),
+                None,
             )
             .await;
-        }
-        lock_or_recover(&self.agent_mailboxes).clear();
-        for handle in sessions {
-            let worker = lock_or_recover(&handle.worker).take();
-            if let Some(worker) = worker {
-                let _ = worker.await;
-            }
         }
     }
 }
@@ -2052,70 +2745,160 @@ async fn build_session_replay(
     })
 }
 
+
 #[async_trait]
 impl SessionController for RuntimeCore {
     async fn create_session(
         &self,
+        operation: OperationContext,
         title: Option<String>,
         tags: Vec<String>,
         metadata: BTreeMap<String, String>,
-    ) -> CoreResult<SessionMeta> {
+    ) -> CoreResult<OperationResult<SessionMeta>> {
         let _admission = self.admit_lifecycle()?;
-        let (handle, _) = self
-            .create_session_inner(None, title, tags, metadata)
-            .await?;
-        Ok(handle.meta())
+        let operation_id = operation.operation_id().clone();
+        let session_id = SessionId::new(format!("session-{}", Uuid::new_v4()));
+        match self
+            .create_session_inner(
+                session_id.clone(),
+                title,
+                tags,
+                metadata,
+                Some(operation_id.clone()),
+            )
+            .await
+        {
+            Ok(handle) => {
+                if let Some(slot) = crate::commands::command_scope_slot(&operation_id) {
+                    let _ = slot.set(handle.scope.clone());
+                }
+                let meta = handle.meta();
+                self.finish_operation(
+                    operation,
+                    "session.create",
+                    Some(session_id),
+                    &handle.scope,
+                    Ok(meta),
+                    ActivityStatus::Succeeded,
+                )
+                .await
+            }
+            Err(error) => {
+                self.finish_operation(
+                    operation,
+                    "session.create",
+                    Some(session_id),
+                    &self.root,
+                    Err(error),
+                    ActivityStatus::Failed,
+                )
+                .await
+            }
+        }
     }
 
-    /// Returns the exact bus-local ID of the single `session.created` publication performed by
-    /// this create call (`PROTO-API-06`, `AGT-API-03`); never a derived or fabricated value.
-    async fn create_session_with_receipt(
+    async fn attach_session(
         &self,
-        title: Option<String>,
-        tags: Vec<String>,
-        metadata: BTreeMap<String, String>,
-    ) -> CoreResult<(SessionMeta, Option<u64>)> {
+        operation: OperationContext,
+        session_id: &SessionId,
+    ) -> CoreResult<OperationResult<SessionMeta>> {
         let _admission = self.admit_lifecycle()?;
-        let (handle, event_id) = self
-            .create_session_inner(None, title, tags, metadata)
-            .await?;
-        Ok((handle.meta(), Some(event_id)))
-    }
-
-    async fn attach_session(&self, session_id: &SessionId) -> CoreResult<SessionMeta> {
-        let _admission = self.admit_lifecycle()?;
-        self.attach_session_inner(session_id).await
+        match self.attach_session_inner(session_id).await {
+            Ok((handle, attached)) => {
+                let meta = handle.meta();
+                self.finish_operation(
+                    operation,
+                    "session.attach",
+                    Some(session_id.clone()),
+                    &handle.scope,
+                    Ok(meta),
+                    if attached {
+                        ActivityStatus::Succeeded
+                    } else {
+                        ActivityStatus::NoOp
+                    },
+                )
+                .await
+            }
+            Err(error) => {
+                self.finish_operation(
+                    operation,
+                    "session.attach",
+                    Some(session_id.clone()),
+                    &self.root,
+                    Err(error),
+                    ActivityStatus::Failed,
+                )
+                .await
+            }
+        }
     }
 
     /// Replaces a live session's metadata and updates all runtime views of it.
-    ///
-    /// Spec: AGT-API-03, AGT-ACC-15
     async fn update_session_metadata(
         &self,
+        operation: OperationContext,
         session_id: &SessionId,
         metadata: BTreeMap<String, String>,
-    ) -> CoreResult<SessionMeta> {
+    ) -> CoreResult<OperationResult<SessionMeta>> {
         let _admission = self.admit_lifecycle()?;
-        SessionModelConfig::from_metadata(&metadata)?;
-        let handle = lock_or_recover(&self.sessions)
+        let operation_id = operation.operation_id().clone();
+        let mut owner_scope = lock_or_recover(&self.sessions)
             .get(session_id)
-            .cloned()
-            .ok_or_else(|| CoreError::Config(format!("unknown session: {}", session_id.0)))?;
-        let updated = handle.store.update_session_metadata(session_id, metadata).await?;
-        *lock_or_recover(&handle.meta) = updated.clone();
-        handle.scope.set_local(&keys::SESSION_META, updated.clone());
-        self.publish_logged(
-            &handle.scope,
-            &topics::SESSION_METADATA_UPDATED,
-            SessionMetadataUpdatedEvent {
-                meta: updated.clone(),
-            },
-        )
+            .map(|handle| handle.scope.clone())
+            .unwrap_or_else(|| self.root.clone());
+        let mut changed = false;
+        let mut session_guard = None;
+        let result = async {
+            session_guard = Some(self.lock_available_session(session_id).await?);
+            let handle = lock_or_recover(&self.sessions)
+                .get(session_id)
+                .cloned()
+                .ok_or_else(|| CoreError::Config(format!("unknown session: {}", session_id.0)))?;
+            owner_scope = handle.scope.clone();
+            SessionModelConfig::from_metadata(&metadata)?;
+            let previous = handle.meta();
+            let updated = handle
+                .store
+                .update_session_metadata(session_id, metadata)
+                .await?;
+            changed = previous.metadata != updated.metadata;
+            *lock_or_recover(&handle.meta) = updated.clone();
+            handle.scope.set_local(&keys::SESSION_META, updated.clone());
+            if changed {
+                self.publish_logged(
+                    &handle.scope,
+                    &topics::SESSION_METADATA_UPDATED,
+                    SessionMetadataUpdatedEvent {
+                        meta: updated.clone(),
+                        operation_id: Some(operation_id),
+                    },
+                )
+                .await;
+            }
+            Ok(updated)
+        }
         .await;
-        Ok(updated)
+        let finished = self
+            .finish_operation(
+                operation,
+                "session.update_metadata",
+                Some(session_id.clone()),
+                &owner_scope,
+                result,
+                if changed {
+                    ActivityStatus::Succeeded
+                } else {
+                    ActivityStatus::NoOp
+                },
+            )
+            .await;
+        drop(session_guard);
+        finished
     }
 
 
+    /// Passive reads remain available after admission seals for checkpoint capture.
     async fn list_active_sessions(&self) -> CoreResult<Vec<SessionMeta>> {
         let mut metas: Vec<SessionMeta> = lock_or_recover(&self.sessions)
             .values()
@@ -2125,6 +2908,7 @@ impl SessionController for RuntimeCore {
         Ok(metas)
     }
     async fn list_stored_sessions(&self) -> CoreResult<Vec<SessionMeta>> {
+        let _admission = self.admit_lifecycle()?;
         let store = self.resolve_store();
         store.list_sessions().await
     }
@@ -2134,6 +2918,7 @@ impl SessionController for RuntimeCore {
         session_id: &SessionId,
         include_background_busy: bool,
     ) -> CoreResult<Option<LiveSessionStatus>> {
+        let _admission = self.admit_lifecycle()?;
         let Some(handle) = live_session(self, session_id) else {
             return Ok(None);
         };
@@ -2148,7 +2933,10 @@ impl SessionController for RuntimeCore {
         let primary_model = match session_model {
             Some(session_model) => match session_model.primary {
                 Some(primary) => Some(primary),
-                None => read_config(&self.root).ok().and_then(|config| {
+                None => self
+                    .read_config_snapshot(&self.root.config())
+                    .ok()
+                    .and_then(|config| {
                     let configured = ModelSpec {
                         provider: config.default_provider,
                         model: config.default_model,
@@ -2184,47 +2972,185 @@ impl SessionController for RuntimeCore {
         }))
     }
 
-    async fn close_session(&self, session_id: &SessionId, reason: String) -> CoreResult<()> {
-        let admission = self.admit_lifecycle()?;
-        let gate = self.lock_available_session(session_id).await?;
-        let handle = self.begin_close_session(session_id)?;
+    async fn close_session(
+        &self,
+        operation: OperationContext,
+        session_id: &SessionId,
+        reason: String,
+    ) -> CoreResult<OperationResult<SessionCloseOutcome>> {
         let runtime = self.this();
-        let (published, received) = oneshot::channel();
+        let session_id = session_id.clone();
+        let (sender, receiver) = oneshot::channel();
         tokio::spawn(async move {
-            let _admission = admission;
-            let _gate = gate;
-            runtime.publish_live_session_count_updated().await;
-            runtime.publish_session_closed(&handle, reason).await;
-            let _ = published.send(());
-            if let Err(error) = runtime.settle_closed_session(&handle).await {
-                tracing::warn!(%error, "failed to settle closed session");
-            }
+            let result = runtime
+                .close_session_operation(operation, &session_id, reason)
+                .await;
+            let _ = sender.send(result);
         });
-        received.await.map_err(|_| CoreError::External {
+        receiver.await.map_err(|_| CoreError::External {
             extension: SOURCE.to_string(),
             message: "session close failed".to_string(),
-        })
+        })?
+    }
+
+    async fn delete_session_confirmed(
+        &self,
+        operation: OperationContext,
+        session_id: &SessionId,
+    ) -> CoreResult<OperationResult<SessionDeleteOutcome>> {
+        let runtime = self.this();
+        let scope_slot = crate::commands::command_scope_slot(operation.operation_id());
+        let session_id = session_id.clone();
+        let (sender, receiver) = oneshot::channel();
+        tokio::spawn(async move {
+            let result = runtime
+                .delete_session_operation(operation, &session_id, scope_slot)
+                .await;
+            let _ = sender.send(result);
+        });
+        receiver.await.map_err(|_| CoreError::External {
+            extension: SOURCE.to_string(),
+            message: "session deletion failed".to_string(),
+        })?
+    }
+
+    async fn patch_session_model(
+        &self,
+        operation: OperationContext,
+        session_id: &SessionId,
+        patch: SessionModelPatch,
+    ) -> CoreResult<OperationResult<StoreModelPatchOutcome>> {
+        let _admission = self.admit_lifecycle()?;
+        let operation_id = operation.operation_id().clone();
+        let mut owner_scope = lock_or_recover(&self.sessions)
+            .get(session_id)
+            .map(|handle| handle.scope.clone())
+            .unwrap_or_else(|| self.root.clone());
+        let mut changed = false;
+        let mut session_guard = None;
+        let result = async {
+            session_guard = Some(self.lock_available_session(session_id).await?);
+            let handle = lock_or_recover(&self.sessions)
+                .get(session_id)
+                .cloned()
+                .ok_or_else(|| CoreError::Config(format!("unknown session: {}", session_id.0)))?;
+            owner_scope = handle.scope.clone();
+            if let Some(slot) = crate::commands::command_scope_slot(&operation_id) {
+                let _ = slot.set(handle.scope.clone());
+            }
+
+            let outcome = handle
+                .store
+                .patch_session_model(session_id, patch)
+                .await?;
+            changed = outcome.changed;
+            *lock_or_recover(&handle.meta) = outcome.meta.clone();
+            handle
+                .scope
+                .set_local(&keys::SESSION_META, outcome.meta.clone());
+            if outcome.changed {
+                self.publish_logged(
+                    &handle.scope,
+                    &topics::SESSION_METADATA_UPDATED,
+                    SessionMetadataUpdatedEvent {
+                        meta: outcome.meta.clone(),
+                        operation_id: Some(operation_id),
+                    },
+                )
+                .await;
+            }
+            Ok(outcome)
+        }
+        .await;
+        let finished = self
+            .finish_operation(
+                operation,
+                "session.update_model",
+                Some(session_id.clone()),
+                &owner_scope,
+                result,
+                if changed {
+                    ActivityStatus::Succeeded
+                } else {
+                    ActivityStatus::NoOp
+                },
+            )
+            .await;
+        drop(session_guard);
+        finished
     }
 
     async fn cancel_turn(
         &self,
+        operation: OperationContext,
         session_id: &SessionId,
         turn_id: Option<&TurnId>,
-    ) -> CoreResult<bool> {
+    ) -> CoreResult<OperationResult<TurnCancelOutcome>> {
         let _admission = self.admit_lifecycle()?;
-        let handle = lock_or_recover(&self.sessions)
+        let mut owner_scope = lock_or_recover(&self.sessions)
             .get(session_id)
-            .cloned()
-            .ok_or_else(|| CoreError::Config(format!("unknown session: {}", session_id.0)))?;
-        let active = lock_or_recover(&handle.active_turn);
-        match active.as_ref() {
-            Some(active) if turn_id.map_or(true, |wanted| wanted == &active.turn_id) => {
-                // Cancels only this turn's scope, leaving the session alive (`AGT-API-03`).
-                active.scope.cancel();
-                Ok(true)
-            }
-            _ => Ok(false),
+            .map(|handle| handle.scope.clone())
+            .unwrap_or_else(|| self.root.clone());
+        let mut accepted = false;
+        let result = async {
+            let handle = lock_or_recover(&self.sessions)
+                .get(session_id)
+                .cloned()
+                .ok_or_else(|| CoreError::Config(format!("unknown session: {}", session_id.0)))?;
+            owner_scope = handle.scope.clone();
+            let active = lock_or_recover(&handle.active_turn);
+            accepted = match active.as_ref() {
+                Some(active) if turn_id.map_or(true, |wanted| wanted == &active.turn_id) => {
+                    active.scope.cancel();
+                    true
+                }
+                _ => false,
+            };
+            Ok(TurnCancelOutcome { accepted })
         }
+        .await;
+        self.finish_operation(
+            operation,
+            "turn.cancel",
+            Some(session_id.clone()),
+            &owner_scope,
+            result,
+            if accepted {
+                ActivityStatus::Succeeded
+            } else {
+                ActivityStatus::NoOp
+            },
+        )
+        .await
+    }
+
+    async fn submit_turn_and_wait(
+        &self,
+        operation: OperationContext,
+        session_id: &SessionId,
+        turn_id: TurnId,
+        input: String,
+        source_frontend: String,
+    ) -> CoreResult<OperationResult<TurnCompletedEvent>> {
+        let runtime = self.this();
+        let session_id = session_id.clone();
+        let (sender, receiver) = oneshot::channel();
+        tokio::spawn(async move {
+            let result = runtime
+                .submit_turn_operation(
+                    operation,
+                    &session_id,
+                    turn_id,
+                    input,
+                    source_frontend,
+                )
+                .await;
+            let _ = sender.send(result);
+        });
+        receiver.await.map_err(|_| CoreError::External {
+            extension: SOURCE.to_string(),
+            message: "direct turn submission failed".to_string(),
+        })?
     }
 
     /// Loads committed turn metrics with a standalone lease, without attaching the session.
@@ -2426,13 +3352,25 @@ mod quota_tests {
 }
 
 #[cfg(test)]
+fn activated_test_runtime(root: Scope) -> Arc<RuntimeCore> {
+    let bindings =
+        crate::config_bindings::register(&root).expect("register runtime test config bindings");
+    let runtime = RuntimeCore::new_with_bindings(root.clone(), bindings);
+    runtime.register(&root).expect("register runtime test services");
+    runtime
+        .activate_config(&root.config())
+        .expect("activate runtime test config");
+    runtime
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     #[tokio::test]
     async fn drain_producers_waits_for_pending_idle_status_publication() {
         let root = Scope::new_root(rcode_core::ConfigDocument::new());
-        let runtime = RuntimeCore::new(root.clone());
+        let runtime = activated_test_runtime(root.clone());
         let config = AgentRuntimeConfig::default();
         let session_id = SessionId::new("pending-idle-status");
         let meta = SessionMeta {
@@ -2617,7 +3555,7 @@ mod replay_tests {
         id: &str,
     ) -> (Arc<RuntimeCore>, SessionId, AgentId, Arc<dyn SessionLease>) {
         let root = Scope::new_root(rcode_core::ConfigDocument::new());
-        let runtime = RuntimeCore::new(root);
+        let runtime = activated_test_runtime(root);
         let session_id = SessionId::new(id);
         runtime
             .fallback_store
@@ -3152,8 +4090,16 @@ mod replay_tests {
             Err(failure_error("metadata unavailable"))
         }
 
-        async fn delete_session(&self, _session_id: &SessionId) -> CoreResult<()> {
-            Ok(())
+
+        async fn patch_session_model(
+            &self,
+            _session_id: &SessionId,
+            _patch: SessionModelPatch,
+        ) -> CoreResult<StoreModelPatchOutcome> {
+            Err(failure_error("model patch unavailable"))
+        }
+        async fn delete_session(&self, _session_id: &SessionId) -> CoreResult<StoreDeleteOutcome> {
+            Ok(StoreDeleteOutcome::NotFound)
         }
 
         async fn lease_session(
@@ -3179,7 +4125,7 @@ mod replay_tests {
         let root = Scope::new_root(rcode_core::ConfigDocument::new());
         root.register_service::<dyn SessionStore>(store)
             .expect("register failing store");
-        let runtime = RuntimeCore::new(root);
+        let runtime = activated_test_runtime(root);
 
         let error = runtime
             .load_session_replay(&session_id, 10)
@@ -3506,5 +4452,280 @@ mod replay_tests {
             vec![("deep final answer", leaf_agent)]
         );
         assert_eq!(replay.child_replies[0].anchor.record_id, leaf_record);
+    }
+}
+/// Weak root-service binding to `RuntimeCore`; service registrations never retain their scope.
+pub(crate) struct RuntimeServiceBinding {
+    runtime: Weak<RuntimeCore>,
+}
+
+impl RuntimeServiceBinding {
+    fn new(runtime: &Arc<RuntimeCore>) -> Self {
+        Self {
+            runtime: Arc::downgrade(runtime),
+        }
+    }
+
+    pub(crate) fn upgrade_runtime(&self) -> CoreResult<Arc<RuntimeCore>> {
+        let runtime = self.runtime.upgrade().ok_or(CoreError::Cancelled)?;
+        runtime.ensure_activated()?;
+        Ok(runtime)
+    }
+
+    pub(crate) fn upgrade_for_roles(&self) -> CoreResult<Arc<RuntimeCore>> {
+        self.runtime.upgrade().ok_or(CoreError::Cancelled)
+    }
+}
+#[async_trait]
+impl SessionController for RuntimeServiceBinding {
+    async fn create_session(
+        &self,
+        operation: OperationContext,
+        title: Option<String>,
+        tags: Vec<String>,
+        metadata: BTreeMap<String, String>,
+    ) -> CoreResult<OperationResult<SessionMeta>> {
+        let runtime = self.upgrade_runtime()?;
+        runtime.create_session(operation, title, tags, metadata).await
+    }
+
+    async fn list_active_sessions(&self) -> CoreResult<Vec<SessionMeta>> {
+        let runtime = self.upgrade_runtime()?;
+        runtime.list_active_sessions().await
+    }
+
+    async fn list_stored_sessions(&self) -> CoreResult<Vec<SessionMeta>> {
+        let runtime = self.upgrade_runtime()?;
+        runtime.list_stored_sessions().await
+    }
+
+    async fn read_live_session_status(
+        &self,
+        session_id: &SessionId,
+        include_background_busy: bool,
+    ) -> CoreResult<Option<LiveSessionStatus>> {
+        let runtime = self.upgrade_runtime()?;
+        runtime
+            .read_live_session_status(session_id, include_background_busy)
+            .await
+    }
+
+    async fn attach_session(
+        &self,
+        operation: OperationContext,
+        session_id: &SessionId,
+    ) -> CoreResult<OperationResult<SessionMeta>> {
+        let runtime = self.upgrade_runtime()?;
+        runtime.attach_session(operation, session_id).await
+    }
+
+    async fn close_session(
+        &self,
+        operation: OperationContext,
+        session_id: &SessionId,
+        reason: String,
+    ) -> CoreResult<OperationResult<SessionCloseOutcome>> {
+        let runtime = self.upgrade_runtime()?;
+        runtime.close_session(operation, session_id, reason).await
+    }
+
+    async fn delete_session_confirmed(
+        &self,
+        operation: OperationContext,
+        session_id: &SessionId,
+    ) -> CoreResult<OperationResult<SessionDeleteOutcome>> {
+        let runtime = self.upgrade_runtime()?;
+        runtime
+            .delete_session_confirmed(operation, session_id)
+            .await
+    }
+
+    async fn update_session_metadata(
+        &self,
+        operation: OperationContext,
+        session_id: &SessionId,
+        metadata: BTreeMap<String, String>,
+    ) -> CoreResult<OperationResult<SessionMeta>> {
+        let runtime = self.upgrade_runtime()?;
+        runtime
+            .update_session_metadata(operation, session_id, metadata)
+            .await
+    }
+
+    async fn patch_session_model(
+        &self,
+        operation: OperationContext,
+        session_id: &SessionId,
+        patch: SessionModelPatch,
+    ) -> CoreResult<OperationResult<StoreModelPatchOutcome>> {
+        let runtime = self.upgrade_runtime()?;
+        runtime.patch_session_model(operation, session_id, patch).await
+    }
+
+    async fn cancel_turn(
+        &self,
+        operation: OperationContext,
+        session_id: &SessionId,
+        turn_id: Option<&TurnId>,
+    ) -> CoreResult<OperationResult<TurnCancelOutcome>> {
+        let runtime = self.upgrade_runtime()?;
+        runtime.cancel_turn(operation, session_id, turn_id).await
+    }
+
+    async fn submit_turn_and_wait(
+        &self,
+        operation: OperationContext,
+        session_id: &SessionId,
+        turn_id: TurnId,
+        input: String,
+        source_frontend: String,
+    ) -> CoreResult<OperationResult<TurnCompletedEvent>> {
+        let runtime = self.upgrade_runtime()?;
+        runtime
+            .submit_turn_and_wait(operation, session_id, turn_id, input, source_frontend)
+            .await
+    }
+
+    async fn load_session_messages(
+        &self,
+        session_id: &SessionId,
+    ) -> CoreResult<Vec<DialogMessage>> {
+        let runtime = self.upgrade_runtime()?;
+        runtime.load_session_messages(session_id).await
+    }
+
+    async fn load_turn_metrics_summary(
+        &self,
+        session_id: &SessionId,
+    ) -> CoreResult<Option<TurnMetricsSummary>> {
+        let runtime = self.upgrade_runtime()?;
+        runtime.load_turn_metrics_summary(session_id).await
+    }
+
+    async fn load_turn_metrics_page(
+        &self,
+        session_id: &SessionId,
+        after_record_id: Option<&str>,
+        limit: usize,
+    ) -> CoreResult<Option<TurnMetricsPage>> {
+        let runtime = self.upgrade_runtime()?;
+        runtime
+            .load_turn_metrics_page(session_id, after_record_id, limit)
+            .await
+    }
+
+    async fn load_turn_metrics_by_record_ids(
+        &self,
+        session_id: &SessionId,
+        record_ids: &[String],
+    ) -> CoreResult<Option<Vec<TurnMetricsView>>> {
+        let runtime = self.upgrade_runtime()?;
+        runtime
+            .load_turn_metrics_by_record_ids(session_id, record_ids)
+            .await
+    }
+
+    async fn load_session_replay(
+        &self,
+        session_id: &SessionId,
+        max_child_replies: usize,
+    ) -> CoreResult<Option<SessionReplay>> {
+        let runtime = self.upgrade_runtime()?;
+        runtime
+            .load_session_replay(session_id, max_child_replies)
+            .await
+    }
+}
+#[cfg(test)]
+mod runtime_service_lifecycle_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn root_services_do_not_retain_runtime_and_shutdown_seals_admission() {
+        let root = Scope::new_root(rcode_core::ConfigDocument::new());
+        let bindings = crate::config_bindings::register(&root)
+            .expect("register agent runtime configuration");
+        let runtime = RuntimeCore::new_with_bindings(root.clone(), bindings);
+        runtime.register(&root).expect("register weak runtime services");
+        let controller = root
+            .require_service::<dyn SessionController>()
+            .expect("session controller service");
+        let spawner = root
+            .require_service::<dyn SubagentSpawner>()
+            .expect("subagent spawner service");
+        let weak_runtime = Arc::downgrade(&runtime);
+        assert!(matches!(
+            controller.list_active_sessions().await,
+            Err(CoreError::InvalidLifecycleState { .. })
+        ));
+
+        runtime
+            .activate_config(&root.config())
+            .expect("activate valid default configuration");
+        runtime.seal_ingress();
+        assert!(runtime.admission.sealed());
+        assert!(
+            controller
+                .list_active_sessions()
+                .await
+                .expect("passive listing remains available after the ingress seal")
+                .is_empty()
+        );
+        let sealed_operation = OperationContext::new(
+            rcode_protocol::OperationIdIssuer::new()
+                .issue()
+                .expect("issue sealed test operation ID"),
+        );
+        assert!(matches!(
+            controller
+                .create_session(sealed_operation, None, Vec::new(), BTreeMap::new())
+                .await,
+            Err(CoreError::Cancelled)
+        ));
+        runtime.shutdown().await;
+        assert!(matches!(
+            controller.list_active_sessions().await,
+            Err(CoreError::Cancelled)
+        ));
+        assert!(runtime.admission.sealed());
+        assert!(runtime.shutdown_admission.sealed());
+        let operation = OperationContext::new(
+            rcode_protocol::OperationIdIssuer::new()
+                .issue()
+                .expect("issue test operation ID"),
+        );
+        assert!(matches!(
+            controller
+                .create_session(operation, None, Vec::new(), BTreeMap::new())
+                .await,
+            Err(CoreError::Cancelled)
+        ));
+        let spec = rcode_protocol::SubagentSpec {
+            name: None,
+            task: "must not run during shutdown".to_string(),
+            resume_agent_id: None,
+            context_mode: rcode_protocol::ContextMode::Isolated,
+            role: None,
+            system_prompt_override: None,
+            provider_override: None,
+            model_override: None,
+            thinking_level: None,
+            allowed_tools: None,
+            max_iterations: None,
+            timeout_ms: None,
+            extra: serde_json::Map::new(),
+        };
+        assert!(matches!(
+            spawner.run_subagent(&root, None, spec).await,
+            Err(CoreError::Cancelled)
+        ));
+        assert!(spawner.available_roles().is_empty());
+
+        drop(runtime);
+        assert!(weak_runtime.upgrade().is_none());
+        assert!(matches!(
+            controller.list_active_sessions().await,
+            Err(CoreError::Cancelled)
+        ));
     }
 }

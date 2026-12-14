@@ -10,9 +10,14 @@ use async_trait::async_trait;
 use rcode_checkpoint_support::{
     default_retention, CheckpointConfig, CheckpointNamespace, CheckpointSupport,
 };
+use rcode_config_contract::{
+    BindingRegistry, Disclosure, EvidenceSet, FieldSourceEvidence, PendingObservation,
+    PersistenceSensitivity, PresentationBatch, PresentationEvidence, PresentationInput,
+    PresentationRequest, PresentationView, SourceFlags, CONFIG_CONTRACT_PRESENTATION,
+};
 use rcode_core::{
     CheckpointBackend, CheckpointParticipation, ConfigDocument, ConfigPath, ConfigReloadStatus,
-    CoreError, CoreResult, Engine, EngineBuilder, Extension, Scope,
+    ConfigStore, CoreError, CoreResult, Engine, EngineBuilder, Extension, Scope,
 };
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -38,6 +43,10 @@ fn checkpoint_document(directory: Value, retention: usize) -> ConfigDocument {
 
 fn directory_path() -> ConfigPath {
     ConfigPath::new(["checkpoint", "directory"]).unwrap()
+}
+
+fn retention_path() -> ConfigPath {
+    ConfigPath::new(["checkpoint", "retention"]).unwrap()
 }
 
 fn build_engine(document: ConfigDocument) -> CoreResult<Engine> {
@@ -179,7 +188,7 @@ async fn invalid_checkpoint_sections_child_probe() {
         Err(error) => error,
     };
     assert!(
-        matches!(&error, CoreError::Config(_)),
+        matches!(&error, CoreError::ConfigReloadRejected { .. }),
         "unexpected startup error: {error}"
     );
 }
@@ -353,6 +362,225 @@ async fn startup_accepts_partial_fields_and_declares_exactly_the_restart_path() 
 }
 
 #[tokio::test]
+async fn owner_bindings_claim_only_exact_checkpoint_fields() {
+    let temp = tempfile::tempdir().unwrap();
+    let engine = build_engine(checkpoint_document(
+        json!(temp.path().to_string_lossy().into_owned()),
+        3,
+    ))
+    .unwrap();
+    engine.init().await.unwrap();
+
+    let scope = engine.root_scope();
+    let registry = scope.require_service::<BindingRegistry>().unwrap();
+    assert!(scope.hooks().has_handlers(&CONFIG_CONTRACT_PRESENTATION));
+
+    let metadata = registry.presentation_metadata().unwrap();
+    assert_eq!(metadata.len(), 2);
+    let directory = metadata
+        .iter()
+        .find(|item| item.key().path().segments().join(".") == "checkpoint.directory")
+        .unwrap();
+    let retention = metadata
+        .iter()
+        .find(|item| item.key().path().segments().join(".") == "checkpoint.retention")
+        .unwrap();
+    assert_eq!(directory.key().name(), "checkpoint.directory");
+    assert_eq!(directory.field_closure().len(), 1);
+    assert_eq!(directory.fact_closure().len(), 2);
+    assert_eq!(
+        directory.field_closure()[0].path().segments().join("."),
+        "checkpoint.directory"
+    );
+    assert_eq!(directory.restart_paths().len(), 1);
+    assert_eq!(
+        directory.restart_paths()[0].segments().join("."),
+        "checkpoint.directory"
+    );
+    assert_eq!(retention.key().name(), "checkpoint.retention");
+    assert_eq!(retention.field_closure().len(), 1);
+    assert_eq!(retention.fact_closure().len(), 2);
+    assert_eq!(
+        retention.field_closure()[0].path().segments().join("."),
+        "checkpoint.retention"
+    );
+    assert!(retention.restart_paths().is_empty());
+
+    let graph = registry.verify().unwrap();
+    assert_eq!(
+        graph
+            .restart_declaration_for_path(&directory_path())
+            .unwrap()
+            .comparator_id,
+        "checkpoint_support.directory"
+    );
+    assert!(graph.restart_declaration_for_path(&retention_path()).is_none());
+    assert_eq!(
+        registry.persistence_sensitivity(&directory_path()).unwrap(),
+        Some(PersistenceSensitivity::Ordinary)
+    );
+    assert_eq!(
+        registry.persistence_sensitivity(&retention_path()).unwrap(),
+        Some(PersistenceSensitivity::Ordinary)
+    );
+    assert_eq!(
+        registry
+            .persistence_sensitivity(&ConfigPath::new(["checkpoint"]).unwrap())
+            .unwrap(),
+        None,
+        "a namespace parent is not an owned leaf"
+    );
+    assert!(
+        registry
+            .presentation_for_path(&ConfigPath::new(["checkpoint"]).unwrap())
+            .unwrap()
+            .is_none(),
+        "presentation lookup must not match a parent path"
+    );
+    assert!(
+        registry
+            .presentation_for_path(
+                &ConfigPath::new(["checkpoint", "directory", "child"]).unwrap()
+            )
+            .unwrap()
+            .is_none(),
+        "presentation lookup must not match a child path"
+    );
+
+    engine.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn checkpoint_presentation_dispatch_uses_exact_pinned_evidence() {
+    let temp = tempfile::tempdir().unwrap();
+    let active_directory = temp.path().join("active");
+    let pinned_directory = temp.path().join("pinned");
+    let engine = build_engine(checkpoint_document(
+        json!(active_directory.to_string_lossy().into_owned()),
+        3,
+    ))
+    .unwrap();
+    engine.init().await.unwrap();
+    let scope = engine.root_scope();
+    let registry = scope.require_service::<BindingRegistry>().unwrap();
+    let snapshot = ConfigStore::new(checkpoint_document(
+        json!(pinned_directory.to_string_lossy().into_owned()),
+        7,
+    ))
+    .current();
+    let view = PresentationView::Pinned;
+    let metadata = registry
+        .presentation_for_path(&directory_path())
+        .unwrap()
+        .unwrap();
+    let fields: Vec<_> = metadata
+        .field_closure()
+        .iter()
+        .map(|field| FieldSourceEvidence {
+            path: *field.path(),
+            source: SourceFlags {
+                file: true,
+                ..SourceFlags::default()
+            },
+        })
+        .collect();
+    let evidence = PresentationEvidence::from_exact_view(
+        snapshot.clone(),
+        EvidenceSet::new(
+            fields,
+            Some(PendingObservation::from_exact_pin(
+                snapshot.clone(),
+                Vec::new(),
+            )),
+        ),
+    );
+    let input = PresentationInput::from_selected_view(view, snapshot.clone(), evidence);
+    let request = PresentationRequest { view, metadata };
+    let graph = registry.verify().unwrap();
+    let rows = PresentationBatch::new(vec![(request, input)], graph)
+        .unwrap()
+        .dispatch(&scope)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].key.name(), "checkpoint.directory");
+    assert!(matches!(
+        &rows[0].effective,
+        Disclosure::Known(value) if value.as_str() == pinned_directory.display().to_string()
+    ));
+    assert_eq!(rows[0].pending, Disclosure::Known(false));
+
+    let metadata = registry
+        .presentation_for_path(&retention_path())
+        .unwrap()
+        .unwrap();
+    let fields: Vec<_> = metadata
+        .field_closure()
+        .iter()
+        .map(|field| FieldSourceEvidence {
+            path: *field.path(),
+            source: SourceFlags {
+                file: true,
+                ..SourceFlags::default()
+            },
+        })
+        .collect();
+    let evidence = PresentationEvidence::from_exact_view(
+        snapshot.clone(),
+        EvidenceSet::new(
+            fields,
+            Some(PendingObservation::from_exact_pin(
+                snapshot.clone(),
+                Vec::new(),
+            )),
+        ),
+    );
+    let input = PresentationInput::from_selected_view(view, snapshot.clone(), evidence);
+    let request = PresentationRequest { view, metadata };
+    let rows = PresentationBatch::new(
+        vec![(request, input)],
+        registry.verify().unwrap(),
+    )
+    .unwrap()
+    .dispatch(&scope)
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].key.name(), "checkpoint.retention");
+    assert!(matches!(
+        &rows[0].default,
+        Disclosure::Known(Some(value)) if value.as_str() == "3"
+    ));
+    assert!(matches!(
+        &rows[0].effective,
+        Disclosure::Known(value) if value.as_str() == "7"
+    ));
+    assert_eq!(rows[0].pending, Disclosure::Known(false));
+
+    let metadata = registry
+        .presentation_for_path(&directory_path())
+        .unwrap()
+        .unwrap();
+    let input = PresentationInput::from_selected_view(
+        view,
+        snapshot.clone(),
+        PresentationEvidence::unknown(),
+    );
+    let request = PresentationRequest { view, metadata };
+    let rows = PresentationBatch::new(
+        vec![(request, input)],
+        registry.verify().unwrap(),
+    )
+    .unwrap()
+    .dispatch(&scope)
+    .await
+    .unwrap();
+    assert!(rows.is_empty(), "unknown evidence must disclose no config value");
+
+    engine.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn same_id_registration_is_idempotent_and_a_different_id_is_rejected() {
     let temp = tempfile::tempdir().unwrap();
     let recorded = Arc::new(Mutex::new((false, false)));
@@ -395,7 +623,7 @@ async fn reload_applies_normalized_equal_raw_changes_and_pends_directory_changes
     let initial_version = store.current().version();
 
     let applied = store
-        .propose_reload(&scope, checkpoint_document(json!(raw_equal.clone()), 3))
+        .propose_reload(&scope, checkpoint_document(json!(raw_equal.clone()), 4))
         .await
         .unwrap();
     assert_eq!(applied.status, ConfigReloadStatus::Applied);
@@ -411,13 +639,23 @@ async fn reload_applies_normalized_equal_raw_changes_and_pends_directory_changes
         Some(raw_equal.as_str()),
         "a normalized-equal raw change still applies to the effective snapshot"
     );
+    assert_eq!(
+        store
+            .current()
+            .document()
+            .get("checkpoint")
+            .and_then(|section| section.get("retention"))
+            .and_then(Value::as_u64),
+        Some(4),
+        "retention applies while the normalized-equal directory remains live"
+    );
 
     let pending = store
-        .propose_reload(&scope, checkpoint_document(json!(normalized_different), 3))
+        .propose_reload(&scope, checkpoint_document(json!(normalized_different.clone()), 5))
         .await
         .unwrap();
     assert_eq!(pending.status, ConfigReloadStatus::Partial);
-    assert_eq!(pending.version, applied.version);
+    assert_eq!(pending.version, applied.version + 1);
     assert_eq!(pending.pending_paths, vec![directory_path()]);
     assert_eq!(
         store
@@ -429,13 +667,25 @@ async fn reload_applies_normalized_equal_raw_changes_and_pends_directory_changes
         Some(raw_equal.as_str()),
         "a restart-required directory change is never applied live"
     );
+    assert_eq!(
+        store
+            .current()
+            .document()
+            .get("checkpoint")
+            .and_then(|section| section.get("retention"))
+            .and_then(Value::as_u64),
+        Some(5),
+        "hot retention applies independently of the pending directory"
+    );
+    assert!(Path::new(&active_raw).join(NAMESPACE).is_dir());
+    assert!(!Path::new(&normalized_different).exists());
 
     let cleared = store
         .propose_reload(&scope, store.current().document().clone())
         .await
         .unwrap();
     assert_eq!(cleared.status, ConfigReloadStatus::Unchanged);
-    assert_eq!(cleared.version, applied.version);
+    assert_eq!(cleared.version, pending.version);
     assert!(cleared.pending_paths.is_empty());
 
     let rejected = store
@@ -443,7 +693,7 @@ async fn reload_applies_normalized_equal_raw_changes_and_pends_directory_changes
         .await
         .unwrap_err();
     assert!(matches!(rejected, CoreError::ConfigReloadRejected { .. }));
-    assert_eq!(store.current().version(), applied.version);
+    assert_eq!(store.current().version(), pending.version);
     assert!(store.pending_restart_paths().is_empty());
 
     engine.shutdown().await.unwrap();

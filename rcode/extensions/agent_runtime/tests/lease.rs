@@ -127,9 +127,7 @@ async fn one_turn_lease_covers_iterations_mailbox_and_a_nested_forked_subagent()
             },
         ));
         let harness = Harness::start(&config, |root, providers, _tools| {
-            providers
-                .register(as_provider(Arc::clone(&provider)))
-                .unwrap();
+            providers.declare_provider(as_provider(Arc::clone(&provider)));
             root.register_service::<dyn SessionStore>(as_store(Arc::clone(&store)))
                 .unwrap();
             root.register_service::<dyn rcode_protocol::ToolExecutor>(as_executor(Arc::clone(
@@ -284,9 +282,7 @@ async fn short_circuit_failure_and_stream_cancellation_each_release_exactly_once
         );
         let store = MemoryStore::new();
         let harness = Harness::start(&config, |root, providers, _tools| {
-            providers
-                .register(as_provider(Arc::clone(&provider)))
-                .unwrap();
+            providers.declare_provider(as_provider(Arc::clone(&provider)));
             root.register_service::<dyn SessionStore>(as_store(Arc::clone(&store)))
                 .unwrap();
         })
@@ -323,9 +319,9 @@ async fn short_circuit_failure_and_stream_cancellation_each_release_exactly_once
         wait_until(|| provider.call_count() == 2).await;
         assert!(harness
             .controller
-            .cancel_turn(&meta.session_id, Some(&TurnId::new("cancel")))
+            .cancel_turn(common::operation_context(), &meta.session_id, Some(&TurnId::new("cancel")))
             .await
-            .unwrap());
+            .unwrap().outcome.accepted);
         let done = Harness::next_completion(&mut completed, &TurnId::new("cancel")).await;
         assert_eq!(done.status, TurnCompletionStatus::Cancelled);
         wait_until(|| store.active_lease_count() == 0).await;
@@ -362,9 +358,7 @@ async fn shutdown_cancels_the_active_turn_and_releases_its_lease() {
         );
         let store = MemoryStore::new();
         let harness = Harness::start(&config, |root, providers, _tools| {
-            providers
-                .register(as_provider(Arc::clone(&provider)))
-                .unwrap();
+            providers.declare_provider(as_provider(Arc::clone(&provider)));
             root.register_service::<dyn SessionStore>(as_store(Arc::clone(&store)))
                 .unwrap();
         })
@@ -420,9 +414,7 @@ async fn cancelling_a_turn_waiting_for_a_lease_drops_it_without_releasing_the_ho
             ),
         );
         let harness = Harness::start(&config, |root, providers, _tools| {
-            providers
-                .register(as_provider(Arc::clone(&provider)))
-                .unwrap();
+            providers.declare_provider(as_provider(Arc::clone(&provider)));
             root.register_service::<dyn SessionStore>(as_store(Arc::clone(&store)))
                 .unwrap();
         })
@@ -447,9 +439,9 @@ async fn cancelling_a_turn_waiting_for_a_lease_drops_it_without_releasing_the_ho
 
         assert!(harness
             .controller
-            .cancel_turn(&meta.session_id, Some(&TurnId::new("waiting")))
+            .cancel_turn(common::operation_context(), &meta.session_id, Some(&TurnId::new("waiting")))
             .await
-            .unwrap());
+            .unwrap().outcome.accepted);
         let done = Harness::next_completion(&mut completed, &TurnId::new("waiting")).await;
         assert_eq!(done.status, TurnCompletionStatus::Cancelled);
         assert_eq!(
@@ -482,7 +474,7 @@ async fn controller_loads_root_agent_messages_through_store_lease() {
             }),
         );
         let harness = Harness::start(&config, |_root, providers, _tools| {
-            providers.register(as_provider(Arc::clone(&provider))).unwrap();
+            providers.declare_provider(as_provider(Arc::clone(&provider)));
         })
         .await;
         let meta = harness.create_session().await;

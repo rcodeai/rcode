@@ -1,0 +1,9 @@
+[package]
+name = "rcode-command-contract"
+version = "0.1.0"
+edition = "2021"
+rust-version.workspace = true
+description = "Shared command descriptor contract for rcode frontends"
+
+[dependencies]
+rcode-protocol = { path = "../protocol" }

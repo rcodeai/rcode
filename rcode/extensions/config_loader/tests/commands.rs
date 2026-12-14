@@ -1,15 +1,21 @@
 //! `CFG-ACC-17`: `/reload` is registered as a shared command and reports reload outcomes.
 
 use rcode_core::{ConfigDocument, ConfigPath, Scope};
-use rcode_protocol::{CommandContext, CommandRegistry, StatusBarRegistry};
+use rcode_protocol::{
+    CommandContext, CommandKind, CommandRegistry, OperationContext, OperationIdIssuer,
+    StatusBarRegistry,
+};
 use serde_json::json;
 
 #[tokio::test]
 async fn reload_command_triggers_reload_and_formats_pending_restart_paths() {
     let directory = tempfile::tempdir().expect("temporary config directory");
     let config_path = directory.path().join("config.toml");
-    std::fs::write(&config_path, "[example]\nvalue = 1\n").expect("write initial config");
-
+    std::fs::write(
+        &config_path,
+        "[example]\nvalue = 1\n[ordinary]\nvalue = 1\n",
+    )
+    .expect("write initial config");
     let mut initial_config = ConfigDocument::new();
     initial_config.insert(
         "config_loader".to_string(),
@@ -30,18 +36,44 @@ async fn reload_command_triggers_reload_and_formats_pending_restart_paths() {
         .freeze_startup()
         .expect("freeze startup configuration");
 
-    std::fs::write(&config_path, "[example]\nvalue = 2\n").expect("write changed config");
+    std::fs::write(
+        &config_path,
+        "[example]\nvalue = 2\n[ordinary]\nvalue = 2\n",
+    )
+    .expect("write changed config");
     let registry = scope
         .require_service::<CommandRegistry>()
         .expect("shared command registry");
+
+    let rejected = registry.prepare("/reload unexpected");
+    assert!(rejected.is_err());
+    assert_eq!(scope.config().version(), 1);
+    assert_eq!(
+        scope
+            .config()
+            .document()
+            .get("ordinary")
+            .and_then(|value| value.get("value")),
+        Some(&json!(1))
+    );
+    let prepared = registry.prepare("/reload").expect("prepare reload command");
+    assert_eq!(prepared.kind(), CommandKind::Action);
+    let operation_id = OperationIdIssuer::new()
+        .issue()
+        .expect("issue reload operation ID");
     let output = registry
-        .execute(&scope, &CommandContext::default(), "/reload")
+        .execute(
+            &scope,
+            Some(OperationContext::new(operation_id)),
+            &CommandContext::default(),
+            prepared,
+        )
         .await
         .expect("reload command succeeds");
 
     assert_eq!(
         output.content,
-        "config reloaded: Partial (version 1); pending restart-required paths: example.value"
+        "config reloaded: Partial (version 2); pending restart-required paths: example.value"
     );
     assert!(!output.is_error);
     extension.shutdown(&scope).await.expect("shutdown config loader");

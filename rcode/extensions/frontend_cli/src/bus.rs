@@ -6,15 +6,73 @@ use rcode_core::{
 };
 use rcode_protocol::topics;
 use rcode_protocol::{
-    FrontendOutputDisplayEvent, LlmErrorEvent, LlmResponseChunkEvent, LlmResponseCompletedEvent,
-    SessionClosedEvent, SessionCreatedEvent, SessionMetadataUpdatedEvent, SessionMeta,
-    StatusBarUpdatedEvent, SubagentCompletedEvent, SubagentSpawnedEvent, ToolCallCompletedEvent,
-    ToolCallStartedEvent, ToolOutputChunkEvent, TurnCompletedEvent, TurnStartedEvent,
+    ActivityCompletedEvent, FrontendOutputDisplayEvent, LlmErrorEvent, LlmResponseChunkEvent,
+    LlmResponseCompletedEvent, SessionClosedEvent, SessionCreatedEvent, SessionDeletedEvent,
+    SessionMetadataUpdatedEvent, SessionMeta, StatusBarUpdatedEvent, SubagentCompletedEvent,
+    SubagentSpawnedEvent, ToolCallCompletedEvent, ToolCallStartedEvent, ToolOutputChunkEvent,
+    TurnCompletedEvent, TurnStartedEvent,
 };
 #[cfg(feature = "tui")]
 use rcode_protocol::LlmThinkingChunkEvent;
 use std::sync::Arc;
 use std::collections::VecDeque;
+/// Domain event delivered to the renderer.
+pub(crate) enum BusEvent {
+    SessionCreated(Arc<SessionCreatedEvent>),
+    SessionClosed(Arc<SessionClosedEvent>),
+    SessionDeleted(Arc<SessionDeletedEvent>),
+    SessionMetadataUpdated(SessionMeta),
+    TurnStarted(Arc<TurnStartedEvent>),
+    TurnCompleted(Arc<TurnCompletedEvent>),
+    ActivityCompleted(Arc<ActivityCompletedEvent>),
+    StatusBarUpdated {
+        payload: Arc<StatusBarUpdatedEvent>,
+        scope_id: ScopeId,
+    },
+    LlmChunk(Arc<LlmResponseChunkEvent>),
+    /// Provider-supplied thinking fragment; TUI-only and never answer text (`CLI-API-07`).
+    #[cfg(feature = "tui")]
+    LlmThinking(Arc<LlmThinkingChunkEvent>),
+    LlmCompleted(Arc<LlmResponseCompletedEvent>),
+    LlmError(Arc<LlmErrorEvent>),
+    ToolStarted(Arc<ToolCallStartedEvent>),
+    ToolOutput(Arc<ToolOutputChunkEvent>),
+    ToolCompleted(Arc<ToolCallCompletedEvent>),
+    SubagentSpawned(Arc<SubagentSpawnedEvent>),
+    SubagentCompleted(Arc<SubagentCompletedEvent>),
+    OutputDisplay(Arc<FrontendOutputDisplayEvent>, String),
+    ConfigReloaded(Arc<ConfigReloadedEvent>),
+    ConfigReloadFailed,
+}
+
+impl BusEvent {
+    /// Identifies queued session-scoped updates that must not revive deleted transcripts.
+    pub(crate) fn session_update_id(&self) -> Option<&rcode_protocol::SessionId> {
+        match self {
+            Self::SessionMetadataUpdated(meta) => Some(&meta.session_id),
+            Self::TurnStarted(event) => Some(&event.session_id),
+            Self::TurnCompleted(event) => Some(&event.session_id),
+            Self::LlmChunk(event) => Some(&event.session_id),
+            #[cfg(feature = "tui")]
+            Self::LlmThinking(event) => Some(&event.session_id),
+            Self::LlmCompleted(event) => Some(&event.session_id),
+            Self::LlmError(event) => Some(&event.session_id),
+            Self::ToolStarted(event) => Some(&event.session_id),
+            Self::ToolOutput(event) => Some(&event.session_id),
+            Self::ToolCompleted(event) => Some(&event.session_id),
+            Self::SubagentSpawned(event) => Some(&event.session_id),
+            Self::SubagentCompleted(event) => Some(&event.session_id),
+            Self::OutputDisplay(event, _) => event.session_id.as_ref(),
+            Self::SessionCreated(_)
+            | Self::SessionClosed(_)
+            | Self::SessionDeleted(_)
+            | Self::ActivityCompleted(_)
+            | Self::StatusBarUpdated { .. }
+            | Self::ConfigReloaded(_)
+            | Self::ConfigReloadFailed => None,
+        }
+    }
+}
 
 const SESSION_GENERATION_FENCE: EventTopic<()> =
     EventTopic::new("frontend_cli.internal.session_generation_fence", DeliveryMode::Reliable);
@@ -51,62 +109,14 @@ fn sequence_event<T: Send + Sync + 'static>(
     }
 }
 
-/// Domain event delivered to the renderer.
-pub(crate) enum BusEvent {
-    SessionCreated(Arc<SessionCreatedEvent>),
-    SessionClosed(Arc<SessionClosedEvent>),
-    SessionMetadataUpdated(SessionMeta),
-    TurnStarted(Arc<TurnStartedEvent>),
-    TurnCompleted(Arc<TurnCompletedEvent>),
-    StatusBarUpdated {
-        payload: Arc<StatusBarUpdatedEvent>,
-        scope_id: ScopeId,
-    },
-    LlmChunk(Arc<LlmResponseChunkEvent>),
-    /// Provider-supplied thinking fragment; TUI-only and never answer text (`CLI-API-07`).
-    #[cfg(feature = "tui")]
-    LlmThinking(Arc<LlmThinkingChunkEvent>),
-    LlmCompleted(Arc<LlmResponseCompletedEvent>),
-    LlmError(Arc<LlmErrorEvent>),
-    ToolStarted(Arc<ToolCallStartedEvent>),
-    ToolOutput(Arc<ToolOutputChunkEvent>),
-    ToolCompleted(Arc<ToolCallCompletedEvent>),
-    SubagentSpawned(Arc<SubagentSpawnedEvent>),
-    SubagentCompleted(Arc<SubagentCompletedEvent>),
-    OutputDisplay(Arc<FrontendOutputDisplayEvent>, String),
-    ConfigReloaded(Arc<ConfigReloadedEvent>),
-    ConfigReloadFailed(Arc<ConfigReloadFailedEvent>),
-}
 
-impl BusEvent {
-    /// Identifies queued session-scoped updates that must not revive deleted transcripts.
-    pub(crate) fn session_update_id(&self) -> Option<&rcode_protocol::SessionId> {
-        match self {
-            Self::SessionMetadataUpdated(meta) => Some(&meta.session_id),
-            Self::TurnStarted(event) => Some(&event.session_id),
-            Self::TurnCompleted(event) => Some(&event.session_id),
-            Self::LlmChunk(event) => Some(&event.session_id),
-            #[cfg(feature = "tui")]
-            Self::LlmThinking(event) => Some(&event.session_id),
-            Self::LlmCompleted(event) => Some(&event.session_id),
-            Self::LlmError(event) => Some(&event.session_id),
-            Self::ToolStarted(event) => Some(&event.session_id),
-            Self::ToolOutput(event) => Some(&event.session_id),
-            Self::ToolCompleted(event) => Some(&event.session_id),
-            Self::SubagentSpawned(event) => Some(&event.session_id),
-            Self::SubagentCompleted(event) => Some(&event.session_id),
-            Self::OutputDisplay(event, _) => event.session_id.as_ref(),
-            Self::SessionCreated(event) => Some(&event.meta.session_id),
-            Self::SessionClosed(event) => Some(&event.session_id),
-            Self::StatusBarUpdated { .. } | Self::ConfigReloaded(_) | Self::ConfigReloadFailed(_) => None,
-        }
-    }
-}
-
-/// Transcript topic whose relative delivery order is visible to the user.
+/// Slot identifying one retained lifecycle or transcript event head.
 #[cfg(feature = "tui")]
 #[derive(Clone, Copy)]
 enum TranscriptSlot {
+    SessionCreated,
+    SessionClosed,
+    SessionDeleted,
     Chunk,
     Completed,
     Thinking,
@@ -114,10 +124,13 @@ enum TranscriptSlot {
     TurnCompleted,
 }
 
-/// Classifies the events that must reach the renderer in `EventBus` envelope-id order.
+/// Classifies ready lifecycle and transcript events for envelope-id ordering.
 #[cfg(feature = "tui")]
 fn transcript_slot(event: &BusEvent) -> Option<TranscriptSlot> {
     match event {
+        BusEvent::SessionCreated(_) => Some(TranscriptSlot::SessionCreated),
+        BusEvent::SessionClosed(_) => Some(TranscriptSlot::SessionClosed),
+        BusEvent::SessionDeleted(_) => Some(TranscriptSlot::SessionDeleted),
         BusEvent::LlmChunk(_) => Some(TranscriptSlot::Chunk),
         BusEvent::LlmCompleted(_) => Some(TranscriptSlot::Completed),
         BusEvent::LlmThinking(_) => Some(TranscriptSlot::Thinking),
@@ -127,15 +140,18 @@ fn transcript_slot(event: &BusEvent) -> Option<TranscriptSlot> {
     }
 }
 
-/// Ready transcript heads lost to a biased poll, retained for the next delivery.
+/// Ready lifecycle and transcript heads lost to a biased poll, retained for the next delivery.
 ///
 /// At most one head is kept per topic. Each topic is FIFO, so the smallest retained head is the
-/// next published transcript event; five retained heads bound the buffer regardless of backlog.
+/// next published event; the fixed set of heads bounds this buffer regardless of backlog.
 /// `turn_completed` is acquired only through its own select branch so queued tool and subagent
 /// events keep their previous priority (`CTR-EVT-02`).
 #[cfg(feature = "tui")]
 #[derive(Default)]
 struct TranscriptHeads {
+    session_created: Option<SequencedBusEvent>,
+    session_closed: Option<SequencedBusEvent>,
+    session_deleted: Option<SequencedBusEvent>,
     chunk: Option<SequencedBusEvent>,
     completed: Option<SequencedBusEvent>,
     thinking: Option<SequencedBusEvent>,
@@ -146,7 +162,10 @@ struct TranscriptHeads {
 #[cfg(feature = "tui")]
 impl TranscriptHeads {
     fn is_empty(&self) -> bool {
-        self.chunk.is_none()
+        self.session_created.is_none()
+            && self.session_closed.is_none()
+            && self.session_deleted.is_none()
+            && self.chunk.is_none()
             && self.completed.is_none()
             && self.thinking.is_none()
             && self.turn_started.is_none()
@@ -156,13 +175,16 @@ impl TranscriptHeads {
     /// Stores one ready head; the blocking select only runs with no retained heads, so it is free.
     fn acquire(&mut self, slot: TranscriptSlot, event: SequencedBusEvent) {
         let target = match slot {
+            TranscriptSlot::SessionCreated => &mut self.session_created,
+            TranscriptSlot::SessionClosed => &mut self.session_closed,
+            TranscriptSlot::SessionDeleted => &mut self.session_deleted,
             TranscriptSlot::Chunk => &mut self.chunk,
             TranscriptSlot::Completed => &mut self.completed,
             TranscriptSlot::Thinking => &mut self.thinking,
             TranscriptSlot::TurnStarted => &mut self.turn_started,
             TranscriptSlot::TurnCompleted => &mut self.turn_completed,
         };
-        debug_assert!(target.is_none(), "transcript head slot is acquired twice");
+        debug_assert!(target.is_none(), "ready event head slot is acquired twice");
         *target = Some(event);
     }
 
@@ -170,6 +192,9 @@ impl TranscriptHeads {
     fn pop_min(&mut self) -> Option<SequencedBusEvent> {
         let (_, slot) = self.earliest()?;
         match slot {
+            TranscriptSlot::SessionCreated => self.session_created.take(),
+            TranscriptSlot::SessionClosed => self.session_closed.take(),
+            TranscriptSlot::SessionDeleted => self.session_deleted.take(),
             TranscriptSlot::Chunk => self.chunk.take(),
             TranscriptSlot::Completed => self.completed.take(),
             TranscriptSlot::Thinking => self.thinking.take(),
@@ -178,8 +203,28 @@ impl TranscriptHeads {
         }
     }
 
+    fn pop_min_lifecycle(&mut self) -> Option<SequencedBusEvent> {
+        let (_, slot) = [
+            (TranscriptSlot::SessionCreated, self.session_created.as_ref()),
+            (TranscriptSlot::SessionClosed, self.session_closed.as_ref()),
+            (TranscriptSlot::SessionDeleted, self.session_deleted.as_ref()),
+        ]
+        .into_iter()
+        .filter_map(|(slot, head)| head.map(|head| (head.id, slot)))
+        .min_by_key(|entry| entry.0)?;
+        match slot {
+            TranscriptSlot::SessionCreated => self.session_created.take(),
+            TranscriptSlot::SessionClosed => self.session_closed.take(),
+            TranscriptSlot::SessionDeleted => self.session_deleted.take(),
+            _ => unreachable!("only lifecycle heads are selected"),
+        }
+    }
+
     fn earliest(&self) -> Option<(u64, TranscriptSlot)> {
         [
+            (TranscriptSlot::SessionCreated, self.session_created.as_ref()),
+            (TranscriptSlot::SessionClosed, self.session_closed.as_ref()),
+            (TranscriptSlot::SessionDeleted, self.session_deleted.as_ref()),
             (TranscriptSlot::Chunk, self.chunk.as_ref()),
             (TranscriptSlot::Completed, self.completed.as_ref()),
             (TranscriptSlot::Thinking, self.thinking.as_ref()),
@@ -189,6 +234,68 @@ impl TranscriptHeads {
         .into_iter()
         .filter_map(|(slot, head)| head.map(|head| (head.id, slot)))
         .min_by_key(|entry| entry.0)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum LifecycleSlot {
+    SessionCreated,
+    SessionClosed,
+    SessionDeleted,
+}
+
+#[derive(Default)]
+struct LifecycleHeads {
+    session_created: Option<SequencedBusEvent>,
+    session_closed: Option<SequencedBusEvent>,
+    session_deleted: Option<SequencedBusEvent>,
+}
+
+impl LifecycleHeads {
+    fn acquire(&mut self, event: SequencedBusEvent) {
+        let target = match &event.event {
+            BusEvent::SessionCreated(_) => &mut self.session_created,
+            BusEvent::SessionClosed(_) => &mut self.session_closed,
+            BusEvent::SessionDeleted(_) => &mut self.session_deleted,
+            _ => unreachable!("only lifecycle events are staged"),
+        };
+        debug_assert!(target.is_none(), "lifecycle head slot is acquired twice");
+        *target = Some(event);
+    }
+
+    fn pop_min(&mut self) -> Option<SequencedBusEvent> {
+        let (_, slot) = [
+            (LifecycleSlot::SessionCreated, self.session_created.as_ref()),
+            (LifecycleSlot::SessionClosed, self.session_closed.as_ref()),
+            (LifecycleSlot::SessionDeleted, self.session_deleted.as_ref()),
+        ]
+        .into_iter()
+        .filter_map(|(slot, head)| head.map(|head| (head.id, slot)))
+        .min_by_key(|entry| entry.0)?;
+        match slot {
+            LifecycleSlot::SessionCreated => self.session_created.take(),
+            LifecycleSlot::SessionClosed => self.session_closed.take(),
+            LifecycleSlot::SessionDeleted => self.session_deleted.take(),
+        }
+    }
+
+    #[cfg(feature = "tui")]
+    fn transfer_to(&mut self, heads: &mut TranscriptHeads) {
+        if heads.session_created.is_none() {
+            if let Some(event) = self.session_created.take() {
+                heads.acquire(TranscriptSlot::SessionCreated, event);
+            }
+        }
+        if heads.session_closed.is_none() {
+            if let Some(event) = self.session_closed.take() {
+                heads.acquire(TranscriptSlot::SessionClosed, event);
+            }
+        }
+        if heads.session_deleted.is_none() {
+            if let Some(event) = self.session_deleted.take() {
+                heads.acquire(TranscriptSlot::SessionDeleted, event);
+            }
+        }
     }
 }
 
@@ -290,9 +397,11 @@ fn terminal_snapshot_lagged<T: Send + Sync + 'static>(
 struct DomainStreams {
     session_created: EventReceiver<SessionCreatedEvent>,
     session_closed: EventReceiver<SessionClosedEvent>,
+    session_deleted: EventReceiver<SessionDeletedEvent>,
     session_metadata_updated: EventReceiver<SessionMetadataUpdatedEvent>,
     turn_started: EventReceiver<TurnStartedEvent>,
     turn_completed: EventReceiver<TurnCompletedEvent>,
+    activity_completed: EventReceiver<ActivityCompletedEvent>,
     status_bar_updated: EventReceiver<rcode_protocol::StatusBarUpdatedEvent>,
     llm_chunk: EventReceiver<LlmResponseChunkEvent>,
     llm_completed: EventReceiver<LlmResponseCompletedEvent>,
@@ -305,8 +414,8 @@ struct DomainStreams {
     output_display: EventReceiver<FrontendOutputDisplayEvent>,
     config_reloaded: EventReceiver<ConfigReloadedEvent>,
     config_reload_failed: EventReceiver<ConfigReloadFailedEvent>,
+    lifecycle_heads: LifecycleHeads,
 }
-
 /// Pre-subscribed receivers for every topic the frontend renders (`CLI-API-01`).
 pub(crate) struct EventStreams {
     domain: DomainStreams,
@@ -337,6 +446,27 @@ impl EventStreams {
             staged_child_answers: StagedAnswerEvents::default(),
         })
     }
+    /// Drains every ready reliable lifecycle receiver in event order, including staged TUI heads.
+    pub(crate) async fn try_next_lifecycle(
+        &mut self,
+    ) -> CoreResult<Option<SequencedBusEvent>> {
+        #[cfg(feature = "tui")]
+        {
+            self.domain.fill_lifecycle_heads().await;
+            self.domain.lifecycle_heads.transfer_to(&mut self.heads);
+            if let Some(event) = self.heads.pop_min_lifecycle() {
+                return Ok(Some(event));
+            }
+        }
+        self.domain.try_next_lifecycle().await
+    }
+    /// Drains ready value-free activity completions at an admitted operation boundary.
+    pub(crate) async fn try_next_activity_completed(
+        &mut self,
+    ) -> Option<SequencedBusEvent> {
+        self.domain.try_next_activity_completed().await
+    }
+
 
     /// Awaits the next event across all subscribed topics.
     ///
@@ -365,7 +495,7 @@ impl EventStreams {
 
     /// Awaits the next event including TUI-only thinking chunks.
     ///
-    /// Ready transcript heads retain the existing per-topic ready-head priority. A scoped child
+    /// Ready lifecycle and transcript heads retain per-topic ready-head priority. A scoped child
     /// terminal takes one bounded observer snapshot before it is delivered; only that child's
     /// surviving earlier answer stream is pulled ahead of the terminal. Unrelated snapshot items
     /// remain staged per topic until after the terminal, and are served before another terminal
@@ -514,12 +644,14 @@ impl EventStreams {
         self.pending_child_terminal = Some(terminal);
     }
 
-    /// Retains the oldest ready envelope of each fillable transcript topic.
+    /// Retains the oldest ready lifecycle and transcript head for each fillable topic.
     ///
     /// `turn_completed` is deliberately excluded: acquiring it here would let a completion that
     /// lost to an earlier tool/subagent branch jump that queued event (`CLI-API-03`).
     #[cfg(feature = "tui")]
     async fn fill_heads(&mut self) {
+        self.domain.fill_lifecycle_heads().await;
+        self.domain.lifecycle_heads.transfer_to(&mut self.heads);
         if self.heads.chunk.is_none() {
             if let Some(envelope) = try_recv(&mut self.domain.llm_chunk).await {
                 self.heads.chunk =
@@ -554,12 +686,14 @@ impl DomainStreams {
         Ok(Self {
             session_created: bus.subscribe(&topics::SESSION_CREATED, ScopeFilter::All)?,
             session_closed: bus.subscribe(&topics::SESSION_CLOSED, ScopeFilter::All)?,
+            session_deleted: bus.subscribe(&topics::SESSION_DELETED, ScopeFilter::All)?,
             turn_started: bus.subscribe(&topics::SESSION_TURN_STARTED, ScopeFilter::All)?,
             session_metadata_updated: bus.subscribe(
                 &topics::SESSION_METADATA_UPDATED,
                 ScopeFilter::All,
             )?,
             turn_completed: bus.subscribe(&topics::SESSION_TURN_COMPLETED, ScopeFilter::All)?,
+            activity_completed: bus.subscribe(&topics::ACTIVITY_COMPLETED, ScopeFilter::All)?,
             status_bar_updated: bus.subscribe(&topics::STATUS_BAR_UPDATED, ScopeFilter::All)?,
             llm_chunk: bus.subscribe(&topics::LLM_RESPONSE_CHUNK, ScopeFilter::All)?,
             llm_completed: bus.subscribe(&topics::LLM_RESPONSE_COMPLETED, ScopeFilter::All)?,
@@ -574,12 +708,13 @@ impl DomainStreams {
             config_reloaded: bus.subscribe(&rcode_core::TOPIC_CONFIG_RELOADED, ScopeFilter::All)?,
             config_reload_failed: bus
                 .subscribe(&rcode_core::TOPIC_CONFIG_RELOAD_FAILED, ScopeFilter::All)?,
+            lifecycle_heads: LifecycleHeads::default(),
         })
     }
 
     /// Awaits the next event across all subscribed topics, paired with its envelope id.
     ///
-    /// The id lets TUI callers merge ready transcript events in `EventBus` order (`CTR-EVT-02`).
+    /// The id lets TUI callers merge ready lifecycle and transcript heads in `EventBus` order (`CTR-EVT-02`).
     /// Every `recv` is cancellation safe, so the run loop may race this future against input
     /// and cancellation without losing envelopes.
     async fn next(
@@ -587,9 +722,13 @@ impl DomainStreams {
         staged_chunks: &mut VecDeque<SequencedBusEvent>,
         staged_completed: &mut VecDeque<SequencedBusEvent>,
     ) -> CoreResult<SequencedBusEvent> {
+        self.fill_lifecycle_heads().await;
+        if let Some(event) = self.lifecycle_heads.pop_min() {
+            return Ok(event);
+        }
         let has_staged_chunk = !staged_chunks.is_empty();
         let has_staged_completed = !staged_completed.is_empty();
-        tokio::select! {
+        let event = tokio::select! {
             biased;
             envelope = self.session_created.recv() => envelope
                 .map(|envelope| {
@@ -601,6 +740,11 @@ impl DomainStreams {
                     sequence_event(envelope, |payload, _, _| BusEvent::SessionClosed(payload))
                 })
                 .ok_or_else(|| closed("session.closed")),
+            envelope = self.session_deleted.recv() => envelope
+                .map(|envelope| {
+                    sequence_event(envelope, |payload, _, _| BusEvent::SessionDeleted(payload))
+                })
+                .ok_or_else(|| closed("session.deleted")),
             envelope = self.session_metadata_updated.recv() => envelope
                 .map(|envelope| {
                     sequence_event(envelope, |payload, _, _| {
@@ -670,6 +814,13 @@ impl DomainStreams {
                     sequence_event(envelope, |payload, _, _| BusEvent::TurnCompleted(payload))
                 })
                 .ok_or_else(|| closed("session.turn.completed")),
+            envelope = self.activity_completed.recv() => envelope
+                .map(|envelope| {
+                    sequence_event(envelope, |payload, _, _| {
+                        BusEvent::ActivityCompleted(payload)
+                    })
+                })
+                .ok_or_else(|| closed("activity.completed")),
             envelope = self.status_bar_updated.recv() => envelope
                 .map(|envelope| {
                     sequence_event(envelope, |payload, scope_id, _| {
@@ -691,18 +842,64 @@ impl DomainStreams {
                 .ok_or_else(|| closed("config.reloaded")),
             envelope = self.config_reload_failed.recv() => envelope
                 .map(|envelope| {
-                    sequence_event(envelope, |payload, _, _| {
-                        BusEvent::ConfigReloadFailed(payload)
-                    })
+                    sequence_event(envelope, |_, _, _| BusEvent::ConfigReloadFailed)
                 })
                 .ok_or_else(|| closed("config.reload.failed")),
+        }?;
+        let is_lifecycle = matches!(
+            &event.event,
+            BusEvent::SessionCreated(_)
+                | BusEvent::SessionClosed(_)
+                | BusEvent::SessionDeleted(_)
+        );
+        if is_lifecycle {
+            self.lifecycle_heads.acquire(event);
+            self.fill_lifecycle_heads().await;
+            Ok(self
+                .lifecycle_heads
+                .pop_min()
+                .expect("a ready lifecycle head is queued"))
+        } else {
+            Ok(event)
+        }
+    }
+    async fn try_next_lifecycle(&mut self) -> CoreResult<Option<SequencedBusEvent>> {
+        self.fill_lifecycle_heads().await;
+        Ok(self.lifecycle_heads.pop_min())
+    }
+    async fn try_next_activity_completed(&mut self) -> Option<SequencedBusEvent> {
+        try_recv(&mut self.activity_completed).await.map(|envelope| {
+            sequence_event(envelope, |payload, _, _| BusEvent::ActivityCompleted(payload))
+        })
+    }
+
+    async fn fill_lifecycle_heads(&mut self) {
+        if self.lifecycle_heads.session_created.is_none() {
+            if let Some(envelope) = try_recv(&mut self.session_created).await {
+                self.lifecycle_heads.acquire(sequence_event(envelope, |payload, _, _| {
+                    BusEvent::SessionCreated(payload)
+                }));
+            }
+        }
+        if self.lifecycle_heads.session_closed.is_none() {
+            if let Some(envelope) = try_recv(&mut self.session_closed).await {
+                self.lifecycle_heads.acquire(sequence_event(envelope, |payload, _, _| {
+                    BusEvent::SessionClosed(payload)
+                }));
+            }
+        }
+        if self.lifecycle_heads.session_deleted.is_none() {
+            if let Some(envelope) = try_recv(&mut self.session_deleted).await {
+                self.lifecycle_heads.acquire(sequence_event(envelope, |payload, _, _| {
+                    BusEvent::SessionDeleted(payload)
+                }));
+            }
         }
     }
 }
 
 /// Polls one subscription once: a queued envelope wins over the immediately ready fallback, so a
 /// ready head is retained without blocking or dropping it (`CTR-EVT-02`).
-#[cfg(feature = "tui")]
 async fn try_recv<T: Send + Sync + 'static>(
     receiver: &mut EventReceiver<T>,
 ) -> Option<EventEnvelope<T>> {
@@ -780,6 +977,7 @@ mod tests {
             agent_id: agent(),
             turn_id: turn(),
             config_version: 1,
+            operation_id: None,
         }
     }
 
@@ -793,6 +991,7 @@ mod tests {
             error: None,
             total_usage: TokenUsage::default(),
             turn_metrics: None,
+            operation_id: None,
         }
     }
 
@@ -923,6 +1122,52 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn ready_lifecycle_events_merge_by_envelope_id() {
+        let (scope, mut events) = streams();
+        let session_id = session();
+        publish(
+            &scope,
+            &topics::SESSION_DELETED,
+            SessionDeletedEvent {
+                session_id: session_id.clone(),
+                operation_id: None,
+            },
+        )
+        .await;
+        publish(
+            &scope,
+            &topics::SESSION_CREATED,
+            SessionCreatedEvent {
+                meta: SessionMeta {
+                    session_id,
+                    title: Some("new generation".to_string()),
+                    created_at_ms: 1,
+                    tags: Vec::new(),
+                    metadata: Default::default(),
+                    extra: Default::default(),
+                },
+                scope_id: scope.id(),
+                operation_id: None,
+            },
+        )
+        .await;
+
+        let deleted = events
+            .next()
+            .await
+            .expect("stream is open")
+            .expect("deletion is delivered");
+        let created = events
+            .next()
+            .await
+            .expect("stream is open")
+            .expect("creation is delivered");
+        assert!(matches!(deleted.event, BusEvent::SessionDeleted(_)));
+        assert!(matches!(created.event, BusEvent::SessionCreated(_)));
+        assert!(deleted.id < created.id);
+    }
+
     /// A ready turn start must precede its own chunks so answer bookkeeping resets first.
     #[tokio::test]
     async fn turn_start_precedes_a_ready_same_turn_chunk() {
@@ -1040,6 +1285,7 @@ mod tests {
                 output: "done".to_string(),
                 total_usage: TokenUsage::default(),
                 turn_metrics: None,
+                operation_id: None,
             },
         )
         .await;
@@ -1122,6 +1368,7 @@ mod tests {
                 output: "done".to_string(),
                 total_usage: TokenUsage::default(),
                 turn_metrics: None,
+                operation_id: None,
             },
         )
         .await;
@@ -1181,6 +1428,7 @@ mod tests {
                 output: "done".to_string(),
                 total_usage: TokenUsage::default(),
                 turn_metrics: None,
+                operation_id: None,
             },
         )
         .await;

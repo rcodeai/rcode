@@ -55,8 +55,8 @@
 //! before releasing that state lock (`STR-ACC-09`).
 
 use crate::common::{
-    data_error, duplicate_session, prune_messages, released, released_lease, sort_sessions,
-    unknown_session,
+    data_error, duplicate_session, patch_session_model_meta, prune_messages, released,
+    released_lease, sort_sessions, unknown_session,
 };
 use crate::id;
 use crate::locks::{shared_session_gate, KeyedLocks};
@@ -67,8 +67,9 @@ use rcode_protocol::prompt_cache::{
 };
 use rcode_protocol::{
     child_history_prefix, AgentId, ChildConversation, DialogMessage, SessionId, SessionLease,
-    SessionMeta, TurnMetricsPage, TurnMetricsRecord, TurnMetricsSummary, TurnMetricsTotals,
-    TurnMetricsView, TURN_METRICS_PAGE_MAX_LIMIT,
+    SessionMeta, SessionModelPatch, StoreDeleteOutcome, StoreModelPatchOutcome, TurnMetricsPage,
+    TurnMetricsRecord, TurnMetricsSummary, TurnMetricsTotals, TurnMetricsView,
+    TURN_METRICS_PAGE_MAX_LIMIT,
 };
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
@@ -432,6 +433,46 @@ impl JsonlSessionStore {
         released(result, lease.release().await)
     }
 
+    /// Applies model-selection changes to the latest metadata under one exclusive session lease.
+    // Spec: PROTO-API-06, STR-API-05
+    pub(crate) async fn patch_session_model(
+        self: &Arc<Self>,
+        session_id: &SessionId,
+        patch: SessionModelPatch,
+    ) -> CoreResult<StoreModelPatchOutcome> {
+        let lease = self.existing_lease(session_id).await?;
+        let mut meta = lease
+            .validated_meta
+            .clone()
+            .expect("existing lease carries validated session metadata");
+        let changed = patch_session_model_meta(&mut meta, &patch);
+        if !changed {
+            return released(
+                Ok(StoreModelPatchOutcome { meta, changed: false }),
+                lease.release().await,
+            );
+        }
+
+        let operation = lease.begin_operation().await?;
+        let path = self.meta_path(session_id);
+        let fsync = self.runtime.hot().fsync_on_append;
+        #[cfg(test)]
+        let pause = self.test_pause();
+        let result = run_blocking(operation, move || -> CoreResult<StoreModelPatchOutcome> {
+            let encoded = serde_json::to_vec_pretty(&meta).map_err(|error| {
+                data_error(format!("failed to encode session metadata: {error}"))
+            })?;
+            #[cfg(test)]
+            let written = write_atomic_sync(&path, &encoded, fsync, &pause);
+            #[cfg(not(test))]
+            let written = write_atomic_sync(&path, &encoded, fsync);
+            written?;
+            Ok(StoreModelPatchOutcome { meta, changed: true })
+        })
+        .await;
+        released(result, lease.release().await)
+    }
+
     pub(crate) async fn list_sessions(&self) -> CoreResult<Vec<SessionMeta>> {
         let mut entries = match tokio::fs::read_dir(&self.sessions_root).await {
             Ok(entries) => entries,
@@ -469,27 +510,29 @@ impl JsonlSessionStore {
         Ok(metas)
     }
 
-    /// Standalone delete under the internally acquired lease; removing only
-    /// `<sessions_root>/<session_id>/` never touches the sibling lock file (`STR-API-05`,
-    /// `STR-ACC-08`). Deleting an unknown session is a no-op.
+    /// Deletes session data under the internally acquired lease without touching the stable
+    /// sibling lock file (`STR-API-05`, `STR-ACC-08`).
+    // Spec: PROTO-API-06, STR-API-05
     pub(crate) async fn delete_session(
         self: &Arc<Self>,
         session_id: &SessionId,
-    ) -> CoreResult<()> {
+    ) -> CoreResult<StoreDeleteOutcome> {
         let lease = self.acquire_lease(session_id).await?;
         if lease.validated_meta.is_none() {
-            return lease.release().await;
+            return released(Ok(StoreDeleteOutcome::NotFound), lease.release().await);
         }
         let operation = lease.begin_operation().await?;
         let session_root = self.layout.session_root(session_id);
         #[cfg(test)]
         let pause = self.test_pause();
-        let result = run_blocking(operation, move || -> CoreResult<()> {
+        let result = run_blocking(operation, move || -> CoreResult<StoreDeleteOutcome> {
             #[cfg(test)]
             pause.point();
             match std::fs::remove_dir_all(&session_root) {
-                Ok(()) => Ok(()),
-                Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+                Ok(()) => Ok(StoreDeleteOutcome::Deleted),
+                Err(error) if error.kind() == ErrorKind::NotFound => {
+                    Ok(StoreDeleteOutcome::NotFound)
+                }
                 Err(error) => Err(error.into()),
             }
         })

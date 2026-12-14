@@ -1,6 +1,6 @@
 # Authoring User Extensions
 
-`user_extensions/` is the home for independently authored Rust extensions. A runnable extension implements `rcode_core::Extension`, exports a static factory, and is compiled into a preset or standalone program through `rcode-build` metadata discovery. The intended boundary is zero modification to `core/`, `protocol/`, and unrelated official extensions: follow the core North Star's `DIR-INV-04` guarantee (the directory invariant is stated in [`core.spec.md`](../core.spec.md); core APIs are described in [`core/spec.md`](../core/spec.md)).
+`user_extensions/` is the home for independently authored Rust extensions. A runnable extension implements `rcode_core::Extension`, exports a static factory, and is compiled into a preset or standalone program through `rcode-build` metadata discovery. The intended boundary is zero modification to `core/`, `contracts/protocol/`, and unrelated official extensions: follow the core North Star's `DIR-INV-04` guarantee (the directory invariant is stated in [`core.spec.md`](../core.spec.md); core APIs are described in [`core/spec.md`](../core/spec.md)).
 
 The normative directory contract is [`spec.md`](spec.md): `UEXT-INV-01..06` and `UEXT-EXC-01..03`. The starter crate at [`starter_template/`](starter_template/README.md) demonstrates a tool, a reloadable config namespace, hooks, and isolated tests.
 
@@ -33,7 +33,7 @@ Export a public factory with the required signature and implement `Extension` wi
 
 For a new feature domain that needs stable types shared by multiple extensions, publish a thin crate such as `my_feature-contract`. `CTR-API-04` in [`contracts.spec.md`](../contracts.spec.md) allows this decentralized contract pattern: the contract crate has no `Extension` implementation, runtime I/O, or `[package.metadata.rcode]`; it exports only zero-I/O DTOs, traits, and typed keys/hooks/topics. It may depend on `rcode-core` and optionally `rcode-protocol`.
 
-Give every contract item a feature-owned namespace such as `my_feature.*`; do not claim the core namespaces (`config.*`, `signal.*`, `session.*`, `agent.*`, `llm.*`, `tool.*`, or `frontend.*`). Put the contract in one crate and let both the feature implementation and sibling hooks depend on it. This provides one shared type definition without changing `protocol/`, `contracts.spec.md`, or unrelated extensions. A contract crate is not a substitute for the runnable extension crate.
+Give every contract item a feature-owned namespace such as `my_feature.*`; do not claim the core namespaces (`config.*`, `signal.*`, `session.*`, `agent.*`, `llm.*`, `tool.*`, or `frontend.*`). Put the contract in one crate and let both the feature implementation and sibling hooks depend on it. This provides one shared type definition without changing `contracts/protocol/`, `contracts.spec.md`, or unrelated extensions. A contract crate is not a substitute for the runnable extension crate.
 
 ## Authoring Rules
 
@@ -42,21 +42,42 @@ The requirements below summarize [`UEXT-INV-01..06`](spec.md#child-entry-require
 1. **`UEXT-INV-01` — layout:** keep each in-repository extension under `user_extensions/<name>/` with `Cargo.toml`, root-level `spec.md`, `tasks.md`, `README.md`, and `src/lib.rs`.
 2. **`UEXT-INV-02` — discovery and ownership:** implement `rcode_core::Extension`, choose a unique extension name, declare the metadata entry, export the factory, and explicitly choose `Stateless` or a checkpoint participant. Participant IDs must be path-safe and must not collide with the root participant ID.
 3. **`UEXT-INV-03` — typed collaboration:** depend on `rcode-core`, `rcode-protocol`, and thin `*-contract` crates. Integrate with public registries, service traits, typed hooks, and topics instead of reaching into sibling implementation modules.
-4. **`UEXT-INV-04` — scope and reload safety:** read owned settings from `Scope::config()`; register a side-effect-free `HOOK_CONFIG_VALIDATE` callback for config that can reload; observe `HookOutcome::Continue` versus `ShortCircuit`; do not mutate sibling state. Read-only observers of `Reliable` topics use `EventBus::subscribe_observer`.
+4. **`UEXT-INV-04` — scope and reload safety:** read owned settings from `Scope::config()`; register side-effect-free `HOOK_CONFIG_VALIDATE` callbacks for reloadable config; honor `HookOutcome::Continue` versus `ShortCircuit`; do not mutate sibling state. Activate config-dependent resources in `post_init`, after successful startup validation and the restart-required registry freeze.
 5. **`UEXT-INV-05` — component specification:** document the purpose, public hooks/events/services, config namespace, checkpoint participation, quiesce/drain behavior, producer and publisher ownership, restore compatibility, external-state verification, and acceptance criteria in root `spec.md`.
 6. **`UEXT-INV-06` — isolation:** use `Scope::new_root` for pure unit tests. Tests that call `Engine::init` must register one in-memory `dyn CheckpointBackend` and explicitly declare root participation. Do not mutate process environment, current directory, or ports, and do not use a real home directory or production checkpoint path in tests.
 
 The exclusions in [`spec.md`](spec.md#exclusions-must-not) are equally binding:
 
 - **`UEXT-EXC-01`:** a component `spec.md` never lives under `src/` or another internal subdirectory.
-- **`UEXT-EXC-02`:** implementing or integrating a user extension never requires source edits to `core/`, `protocol/`, or `extensions/*`.
+- **`UEXT-EXC-02`:** implementing or integrating a user extension never requires source edits to `core/`, `contracts/protocol/`, or `extensions/*`.
 - **`UEXT-EXC-03`:** a user extension never depends on `presets/*`, `build_support/`, official extension internals, `rcode-checkpoint-support`, or another shared runtime component; it never provides the composition's checkpoint backend and never uses dynamic library loading.
 
 ## Configuration, Hooks, and Tools
 
-Give each extension its own stable top-level config namespace. Deserialize its section into a typed config owned by that extension, with explicit defaults and unknown-field handling. Read the committed snapshot on each operation rather than keeping an untracked copy. The core invokes `HOOK_CONFIG_VALIDATE` at startup and during atomic reload; reject malformed candidates with a value-free reason and leave the active snapshot unchanged.
+Give each extension its own stable top-level config namespace. Deserialize its section into a typed config owned by that extension, with explicit defaults and unknown-field handling. Read the committed snapshot on each operation rather than keeping an untracked copy.
+
+Register a side-effect-free `HOOK_CONFIG_VALIDATE` callback during `init`. It validates the supplied candidate and rejects malformed values with a value-free reason; validation must not activate or mutate runtime resources. Core runs this callback during startup and atomic reload. The existing `post_init` callback runs after successful startup validation and restart-required registry freeze, so activate resources derived from startup config there. Apply committed reloads from `run`.
+
+For owner-scoped typed config, register declarations and facts through `rcode-config-contract`'s `OwnerRegistration` during `init`; the existing validation callback calls `BindingRegistry::verify()` before evaluating its candidate. This uses the existing lifecycle and does not add a Core phase.
 
 Use the public typed hook constants in `rcode-protocol` for core protocol hooks (for example, `rcode_protocol::hooks::SESSION_BEFORE_TURN`). Hook callbacks must return the correct `HookOutcome`; a `ShortCircuit` is control flow, not an error. For tools and other shared capabilities, use the public protocol registry/service and preserve caller-supplied snapshots such as `&WorkspacePolicy`. Keep operations within the requested capabilities and output limits.
+### Provider Ownership
+
+`ProviderRegistry` is one root-scoped service; extensions must reuse it and child scopes must not create or shadow it. Declare each plugin ID exactly once during `init`, before the root config store freezes. The declaration returns a `PluginProviderOwner` limited to that exact ID:
+
+```rust
+use rcode_protocol::ProviderRegistry;
+use std::sync::Arc;
+
+let registry = scope.get_or_init_service(|| Arc::new(ProviderRegistry::new(scope)));
+let owner = registry.declare_plugin("local_provider")?;
+// Retain owner; activate a config-dependent provider in post_init.
+```
+
+Each declaration permanently reserves its exact ID in the disabled state. Duplicate plugin IDs and collisions with configured provider IDs are rejected even when the plugin reservation is disabled. Use only the returned owner's `enable`, `replace`, and `disable` methods; disabling or dropping the handle never releases its reservation. `get` and `list` expose enabled providers only, and requests that already captured a provider may finish after it is disabled or replaced. New native-continuation dispatches recheck that the provider is enabled.
+
+For a configuration-owned provider set, the sole owner claims `ConfiguredProviderOwner` once during `init`. Its existing `HOOK_CONFIG_VALIDATE` callback uses `validate_ids` for the candidate; `post_init` installs the complete validated set with `replace_all`. The same owner applies committed reloads atomically through `replace_all`; plugin reservations remain separate. The registry exposes no unrestricted `register`, `upsert`, or `remove`.
+
 
 ## Integrate a Runnable Extension
 
@@ -75,7 +96,7 @@ Use the public typed hook constants in `rcode-protocol` for core protocol hooks 
    rcode-user-starter-template = { path = "../../user_extensions/starter_template" }
    ```
 
-5. Let `rcode-build` discover the dependency's `[package.metadata.rcode]` factory during the normal preset build. Do not add a manual factory call or source registration to `core/`, `protocol/`, or official extension crates. If the crate is copied outside this repository's Cargo workspace, replace the template's inherited workspace dependency/version entries with entries appropriate to that workspace.
+5. Let `rcode-build` discover the dependency's `[package.metadata.rcode]` factory during the normal preset build. Do not add a manual factory call or source registration to `core/`, `contracts/protocol/`, or official extension crates. If the crate is copied outside this repository's Cargo workspace, replace the template's inherited workspace dependency/version entries with entries appropriate to that workspace.
 6. Update the copied crate's own root `spec.md`, `README.md`, and `tasks.md` to describe the actual extension, then run the owning composition's verification.
 
 Adding the dependency to your own composition is the integration boundary described by `DIR-INV-04`; copying a preset keeps upstream preset manifests and source untouched.
@@ -84,7 +105,7 @@ Adding the dependency to your own composition is the integration boundary descri
 
 An extension declares whether *its own state* participates in checkpointing; it does not choose or install checkpoint storage. A composition owns exactly one root `dyn CheckpointBackend`, restore ordering, and the checkpoint namespace. Production presets and custom programs using the standard file backend must explicitly register `CheckpointSupport` before `Engine::build()` (see [`checkpoint_support/spec.md`, “Preset and Custom-Program Integration”](../checkpoint_support/spec.md#preset-and-custom-program-integration)).
 
-Choose one stable, unique, path-safe namespace per independent composition, such as `my_app`. It is passed to `CheckpointNamespace::new`, never loaded from the extension's configuration. `CheckpointSupport` creates the effective namespace directory under the configured root. With the optional `checkpoint.directory` omitted, the root defaults to `~/.rcode/checkpoints`; with the namespace `my_app`, the effective directory is `~/.rcode/checkpoints/my_app`. The default retention is **3 complete generations**. The composition may override the directory or retention through the `checkpoint` config section, but a user extension does not own those settings.
+Choose one stable, unique, path-safe namespace per independent composition, such as `my_app`. It is passed to `CheckpointNamespace::new`, never loaded from the extension's configuration. `CheckpointSupport` creates the effective namespace directory under the configured root. With the optional `checkpoint.directory` omitted, the root defaults to `~/.rcode/local/checkpoints`; with the namespace `my_app`, the effective directory is `~/.rcode/local/checkpoints/my_app`. The default retention is **3 complete generations**. The composition may override the directory or retention through the `checkpoint` config section, but a user extension does not own those settings.
 
 A composition must set checkpoint preparation and ordinary run-task drain timeouts independently. The standard values are **30,000 ms** for checkpoint preparation and **5,000 ms** for the post-checkpoint run-task drain; the latter is not a substitute for the preparation deadline. A typical builder setup is:
 
@@ -101,7 +122,7 @@ let builder = EngineBuilder::new()
 let engine = builder.build()?;
 ```
 
-In an actual preset, compose this with its generated extension registry and other builder configuration. If the root scope owns persistent application state, replace root `Stateless` participation with the root participant instead of silently omitting it. Do not register a second backend: `CheckpointSupport` owns and registers the single backend service during its `init`.
+In an actual preset, compose this with its generated extension registry and other builder configuration. If the root scope owns persistent application state, replace root `Stateless` participation with the root participant instead of silently omitting it. Do not register a second backend: `CheckpointSupport` activates the backend and registers the single backend service from its `post_init`, after startup validation and the restart-required registry freeze and before restore.
 
 Even when the root or an extension is `Stateless`, every extension that owns event or data producers must implement the three `quiesce` phases (`StopIngress` → `DrainProducers` → `DrainObservers`): stop external ingress, keep trusted internal admission open through producer drain, join the extension's producer and publication futures before returning from `DrainProducers`, then seal internal admission at the start of `DrainObservers` and drain observers. A root-owned publisher outside a registered `Extension` must be stopped and joined before calling `request_shutdown()` or encapsulated in an ordered registered extension; the root has no `quiesce` hook (`CTR-INV-02`, `PRE-INV-03`, `UEXT-INV-05`).
 

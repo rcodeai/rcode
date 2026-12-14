@@ -6,8 +6,9 @@ rust-version.workspace = true
 description = "Multi-session and multi-context conversation persistence: zero-I/O memory and pure-Rust append-only JSONL backends"
 
 [dependencies]
+rcode-config-contract = { path = "../../contracts/config" }
 rcode-core = { path = "../../core" }
-rcode-protocol = { path = "../../protocol" }
+rcode-protocol = { path = "../../contracts/protocol" }
 async-trait = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }

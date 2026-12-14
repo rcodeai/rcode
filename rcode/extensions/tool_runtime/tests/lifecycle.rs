@@ -6,7 +6,7 @@
 mod common;
 
 use common::{
-    call, caller, caller_with_allowed, config_document, execute, init, initialized, register_tool,
+    call, caller, caller_with_allowed, config_document, execute, init, register_tool,
     section, section_with, workspace_policy, EchoTool, LongOutputTool, PinnedRun, SpawnerMock,
 };
 use rcode_core::{BoxFuture, ConfigDocument, CoreResult, HookOutcome, Scope};
@@ -29,23 +29,41 @@ fn factory_identity_and_ordering_match_contract() {
 }
 
 #[tokio::test]
-async fn init_installs_trusted_root_policy_and_services() {
+async fn init_defers_policy_and_callable_tools_until_post_init() {
     let temp = TempDir::new().expect("temp dir");
     let workspace = temp.path().join("workspace");
     std::fs::create_dir(&workspace).expect("workspace dir");
 
-    let (root, _extension) = initialized(section(&workspace)).await;
+    let root = Scope::new_root(config_document(section(&workspace)));
+    let extension = common::init_only(&root).await;
+    assert!(root
+        .get_inherited(&rcode_protocol::keys::WORKSPACE_POLICY)
+        .expect("policy state")
+        .is_none());
 
+    let registry = root
+        .require_service::<ToolRegistry>()
+        .expect("tool registry service");
+    assert!(registry.list().is_empty());
+    for name in [
+        "execute_command",
+        "read_file",
+        "spawn_custom_subagent",
+        "spawn_subagent",
+        "write_file",
+    ] {
+        assert!(registry.is_reserved(name), "{name} must be reserved during init");
+        assert!(!registry.is_registered(name), "{name} must not be bound during init");
+    }
+    assert!(root.require_service::<dyn ToolExecutor>().is_ok());
+
+    common::post_init(&extension, &root).await;
     let installed = workspace_policy(&root);
     assert!(installed.ancestor_roots.is_empty());
     assert_eq!(installed.workspace_root, workspace);
     assert_eq!(installed.default_timeout_ms, 5_000);
     assert_eq!(installed.max_output_bytes, 4_096);
     assert!(installed.allowed_commands.is_empty());
-
-    let registry = root
-        .require_service::<ToolRegistry>()
-        .expect("tool registry service");
     assert_eq!(
         registry.list(),
         vec![
@@ -57,7 +75,6 @@ async fn init_installs_trusted_root_policy_and_services() {
     assert!(registry.is_reserved("spawn_subagent"));
     assert!(!registry.is_registered("spawn_subagent"));
     assert!(registry.get("spawn_subagent").is_none());
-    assert!(root.require_service::<dyn ToolExecutor>().is_ok());
 }
 
 #[tokio::test]
@@ -88,7 +105,7 @@ async fn absent_section_uses_fallback_defaults() {
 }
 
 #[tokio::test]
-async fn invalid_startup_configuration_is_rejected() {
+async fn invalid_startup_configuration_is_rejected_before_activation() {
     let temp = TempDir::new().expect("temp dir");
     let workspace = temp.path().join("workspace");
     std::fs::create_dir(&workspace).expect("workspace dir");
@@ -98,7 +115,28 @@ async fn invalid_startup_configuration_is_rejected() {
         json!({ "max_parallel_calls": 0 }),
     )));
     let extension = rcode_tool_runtime::create_extension().expect("factory");
-    assert!(extension.init(&root).await.is_err());
+    extension
+        .init(&root)
+        .await
+        .expect("init installs stable services before validation");
+    let error = common::validate_startup(&root)
+        .await
+        .expect_err("invalid configuration rejects startup");
+    assert!(matches!(
+        error,
+        rcode_core::CoreError::ConfigReloadRejected { .. }
+    ));
+    assert!(root
+        .get_inherited(&rcode_protocol::keys::WORKSPACE_POLICY)
+        .expect("policy state")
+        .is_none());
+
+    let registry = root
+        .require_service::<ToolRegistry>()
+        .expect("tool registry service");
+    assert!(registry.is_reserved("read_file"));
+    assert!(!registry.is_registered("read_file"));
+    assert!(root.require_service::<dyn ToolExecutor>().is_ok());
 }
 
 #[tokio::test]

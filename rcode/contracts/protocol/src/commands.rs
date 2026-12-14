@@ -1,0 +1,524 @@
+//! Shared slash-command contract, thread-safe registry, and pure completion engine.
+//!
+//! Spec: PROTO-API-08, PROTO-API-10, PROTO-API-12
+
+use crate::SessionId;
+use crate::OperationContext;
+use rcode_core::{CoreError, CoreResult, Scope};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
+
+mod completion;
+mod lexer;
+mod parser;
+
+pub use completion::complete_input;
+pub use parser::{classify_command_name, parse_command};
+
+/// One argument accepted by a shared slash-command grammar.
+///
+/// Spec: PROTO-API-08
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CommandArgKind {
+    /// One decoded shell-like token.
+    Token,
+    /// One decoded token interpreted by the owner as a session identifier.
+    SessionId,
+    /// One token that must equal this case-sensitive literal.
+    Literal { value: String },
+    /// One token selected from these case-sensitive literal values.
+    Choice { values: Vec<String> },
+    /// The remaining shell-like words as one decoded value, retaining whitespace
+    /// between source words.
+    FreeTextRemainder,
+    /// The remaining source text, passed verbatim to the command's embedded syntax.
+    RawRemainder,
+}
+
+/// Cardinality of one grammar argument.
+///
+/// Spec: PROTO-API-08
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommandArgCardinality {
+    Required,
+    Optional,
+    ZeroOrMore,
+    OneOrMore,
+}
+
+/// Source of safe, logical values for argument completion.
+///
+/// Spec: PROTO-API-08
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CommandCandidateSource {
+    /// Values and safe display metadata come from `CommandCompletionContext::sessions`.
+    Sessions,
+    /// Values and safe display metadata come from the matching context key.
+    Context { key: String },
+}
+
+/// One argument descriptor in a shared command grammar.
+///
+/// Spec: PROTO-API-08
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandArgSpec {
+    pub name: String,
+    pub kind: CommandArgKind,
+    pub cardinality: CommandArgCardinality,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_source: Option<CommandCandidateSource>,
+}
+
+/// One complete accepted argument sequence.
+///
+/// Spec: PROTO-API-08
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandAlternative {
+    pub arguments: Vec<CommandArgSpec>,
+}
+
+/// Complete shared argument grammar for a command.
+///
+/// Spec: PROTO-API-08
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandGrammar {
+    /// Complete argument sequences accepted by this command. An empty `arguments`
+    /// sequence is the explicit no-argument form.
+    pub alternatives: Vec<CommandAlternative>,
+}
+
+/// Declarative metadata for one shared slash command.
+///
+/// Spec: PROTO-API-08
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandSpec {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
+    pub usage: String,
+    pub summary: String,
+    pub grammar: CommandGrammar,
+}
+
+/// Invocation context passed to a shared command.
+///
+/// Spec: PROTO-API-08
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandContext {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<SessionId>,
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub extra: Map<String, Value>,
+}
+
+/// Byte span in the original command line.
+///
+/// Spec: PROTO-API-08
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandByteSpan {
+    /// Inclusive UTF-8 byte offset in the original command line.
+    pub start: usize,
+    /// Exclusive UTF-8 byte offset in the original command line.
+    pub end: usize,
+}
+
+/// Lexical classification of the first slash-command verb before strict parsing.
+///
+/// Spec: PROTO-API-10
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandNameClassification {
+    /// Fully decoded first token, or the unambiguous decoded prefix when `ambiguous`.
+    /// Always includes the raw, literal leading `/`.
+    pub decoded_name: String,
+    /// UTF-8 byte span for `decoded_name`; excludes an uncertain suffix and arguments.
+    pub raw_span: CommandByteSpan,
+    /// True only when an unfinished quote or trailing escape obscures the token boundary.
+    pub ambiguous: bool,
+}
+
+/// One parsed argument value and its source span.
+///
+/// Spec: PROTO-API-08
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandArgument {
+    /// The descriptor's name; repeated values produce repeated entries with this name.
+    pub name: String,
+    /// Decoded logical value, except `RawRemainder`, which is the exact source text.
+    pub value: String,
+    /// Original source bytes, including quotes and escapes where applicable.
+    pub raw_span: CommandByteSpan,
+}
+
+/// Successfully parsed shared command invocation.
+///
+/// Spec: PROTO-API-08
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandInvocation {
+    /// Always the canonical command name, even when the input used an alias.
+    pub command_name: String,
+    pub arguments: Vec<CommandArgument>,
+}
+
+/// Result of executing a shared command.
+///
+/// Spec: PROTO-API-08
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandOutput {
+    pub content: String,
+    #[serde(default)]
+    pub is_error: bool,
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub extra: Map<String, Value>,
+}
+
+/// Classification of one complete parsed command invocation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandKind {
+    Query,
+    Action,
+}
+
+/// Strictly parsed handler invocation classified before action admission.
+///
+/// This value is intentionally neither `Clone` nor serializable, so a handler and its prepared
+/// invocation cannot be duplicated or reconstructed from a wire payload.
+pub struct PreparedCommand {
+    handler: Arc<dyn SharedCommand>,
+    invocation: CommandInvocation,
+    kind: CommandKind,
+}
+
+impl PreparedCommand {
+    /// Returns the command's pre-admission classification.
+    pub fn kind(&self) -> CommandKind {
+        self.kind
+    }
+}
+
+/// Executable command registered with [`CommandRegistry`].
+///
+/// Spec: PROTO-API-08
+#[async_trait::async_trait]
+pub trait SharedCommand: Send + Sync {
+    fn spec(&self) -> &CommandSpec;
+    /// Purely classifies the complete parsed invocation before operation admission.
+    fn kind(&self, invocation: &CommandInvocation) -> CommandKind;
+
+    async fn execute(
+        &self,
+        scope: &Scope,
+        operation: Option<OperationContext>,
+        ctx: &CommandContext,
+        invocation: &CommandInvocation,
+    ) -> CoreResult<CommandOutput>;
+}
+
+#[derive(Default)]
+struct RegistryState {
+    commands: HashMap<String, Arc<dyn SharedCommand>>,
+    names: HashMap<String, String>,
+}
+
+#[derive(Default)]
+struct RegistryInner {
+    entries: RwLock<RegistryState>,
+}
+
+impl RegistryInner {
+    fn read(&self) -> RwLockReadGuard<'_, RegistryState> {
+        self.entries.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn write(&self) -> RwLockWriteGuard<'_, RegistryState> {
+        self.entries.write().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn specs(&self) -> Vec<CommandSpec> {
+        let entries = self.read();
+        let mut specs: Vec<CommandSpec> = entries
+            .commands
+            .values()
+            .map(|command| command.spec().clone())
+            .collect();
+        specs.sort_unstable_by(|left, right| left.name.cmp(&right.name));
+        specs
+    }
+}
+
+/// Thread-safe slash-command name and alias registry.
+///
+/// The registry starts with only `/help`; that command holds a weak reference to the registry so
+/// its output always reflects the currently registered command specifications without creating a
+/// reference cycle.
+///
+/// Spec: PROTO-API-08
+pub struct CommandRegistry {
+    inner: Arc<RegistryInner>,
+}
+
+impl Default for CommandRegistry {
+    fn default() -> Self {
+        let inner = Arc::new(RegistryInner::default());
+        let spec = CommandSpec {
+            name: "/help".to_string(),
+            aliases: Vec::new(),
+            usage: "/help".to_string(),
+            summary: "show this help".to_string(),
+            grammar: CommandGrammar {
+                alternatives: vec![CommandAlternative {
+                    arguments: Vec::new(),
+                }],
+            },
+        };
+        let name = spec.name.clone();
+        let command = Arc::new(HelpCommand {
+            spec,
+            registry: Arc::downgrade(&inner),
+        });
+        {
+            let mut entries = inner.write();
+            entries.names.insert(name.clone(), name.clone());
+            entries.commands.insert(name, command);
+        }
+        Self { inner }
+    }
+}
+
+impl CommandRegistry {
+    /// Creates a registry pre-registered with only `/help`.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers a command after validating its canonical name, aliases, and grammar.
+    pub fn register(&self, command: Arc<dyn SharedCommand>) -> CoreResult<()> {
+        let spec = command.spec();
+        if !is_command_name(&spec.name) {
+            return Err(command_registry_error(
+                "command name must be '/' followed by ASCII letters, digits, '_' or '-'",
+            ));
+        }
+        if spec.aliases.iter().any(|alias| !is_command_name(alias)) {
+            return Err(command_registry_error(
+                "command alias must be '/' followed by ASCII letters, digits, '_' or '-'",
+            ));
+        }
+        parser::validate_spec(spec).map_err(command_registry_error)?;
+
+        let mut entries = self.inner.write();
+        if entries.names.contains_key(&spec.name) {
+            return Err(duplicate_command_name(&spec.name));
+        }
+        for (index, alias) in spec.aliases.iter().enumerate() {
+            if alias == &spec.name || spec.aliases[..index].contains(alias) {
+                return Err(duplicate_command_name(alias));
+            }
+            if entries.names.contains_key(alias) {
+                return Err(duplicate_command_name(alias));
+            }
+        }
+
+        entries
+            .names
+            .insert(spec.name.clone(), spec.name.clone());
+        for alias in &spec.aliases {
+            entries.names.insert(alias.clone(), spec.name.clone());
+        }
+        entries.commands.insert(spec.name.clone(), command);
+        Ok(())
+    }
+
+    /// Resolves a canonical command name or one of its aliases.
+    pub fn get(&self, name_or_alias: &str) -> Option<Arc<dyn SharedCommand>> {
+        let entries = self.inner.read();
+        let canonical_name = entries.names.get(name_or_alias)?;
+        entries.commands.get(canonical_name).map(Arc::clone)
+    }
+
+    /// Returns command specifications in deterministic canonical-name order.
+    pub fn specs(&self) -> Vec<CommandSpec> {
+        self.inner.specs()
+    }
+
+    /// Strictly parses one command line using its registered command grammar.
+    pub fn parse(&self, input: &str) -> CoreResult<CommandInvocation> {
+        parser::parse_registry(input, &self.inner)
+    }
+
+    /// Strictly parses an invocation, resolves its handler, and classifies it before admission.
+    pub fn prepare(&self, input: &str) -> CoreResult<PreparedCommand> {
+        let invocation = self.parse(input)?;
+        let handler = self
+            .get(&invocation.command_name)
+            .ok_or_else(|| command_registry_error("unknown command"))?;
+        let kind = handler.kind(&invocation);
+        Ok(PreparedCommand {
+            handler,
+            invocation,
+            kind,
+        })
+    }
+
+    /// Executes only an already prepared command without issuing or consuming an operation permit.
+    pub async fn execute(
+        &self,
+        scope: &Scope,
+        operation: Option<OperationContext>,
+        ctx: &CommandContext,
+        prepared: PreparedCommand,
+    ) -> CoreResult<CommandOutput> {
+        if prepared.kind == CommandKind::Query
+            && operation
+                .as_ref()
+                .is_some_and(|context| context.is_completion_owner())
+        {
+            return Err(command_registry_error(
+                "a standalone query cannot own an operation completion permit",
+            ));
+        }
+        if prepared.kind == CommandKind::Action && operation.is_none() {
+            return Err(command_registry_error(
+                "an action requires an operation context",
+            ));
+        }
+        let operation = match (prepared.kind, operation) {
+            (CommandKind::Query, Some(context)) => Some(context.nested()),
+            (_, operation) => operation,
+        };
+        prepared
+            .handler
+            .execute(scope, operation, ctx, &prepared.invocation)
+            .await
+    }
+}
+
+fn is_command_name(name: &str) -> bool {
+    name.strip_prefix('/')
+        .is_some_and(|suffix| {
+            !suffix.is_empty()
+                && suffix
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+        })
+}
+
+struct HelpCommand {
+    spec: CommandSpec,
+    registry: Weak<RegistryInner>,
+}
+
+#[async_trait::async_trait]
+impl SharedCommand for HelpCommand {
+    fn kind(&self, _invocation: &CommandInvocation) -> CommandKind {
+        CommandKind::Query
+    }
+    fn spec(&self) -> &CommandSpec {
+        &self.spec
+    }
+
+    async fn execute(
+        &self,
+        _scope: &Scope,
+        _operation: Option<OperationContext>,
+        _ctx: &CommandContext,
+        _invocation: &CommandInvocation,
+    ) -> CoreResult<CommandOutput> {
+        let registry = self
+            .registry
+            .upgrade()
+            .ok_or_else(|| command_registry_error("command registry is no longer available"))?;
+        let specs = registry.specs();
+        let mut content = String::from("commands:");
+        for spec in specs {
+            content.push('\n');
+            content.push_str("  ");
+            content.push_str(&spec.usage);
+            content.push_str(" — ");
+            content.push_str(&spec.summary);
+        }
+        Ok(CommandOutput {
+            content,
+            is_error: false,
+            extra: Map::new(),
+        })
+    }
+}
+
+pub(super) fn command_registry_error(message: impl Into<String>) -> CoreError {
+    CoreError::External {
+        extension: "protocol".into(),
+        message: message.into(),
+    }
+}
+
+fn duplicate_command_name(name: &str) -> CoreError {
+    command_registry_error(format!("duplicate command name or alias: {name}"))
+}
+
+/// Session metadata used to complete a `SessionId` command argument.
+///
+/// Spec: PROTO-API-08
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompletionSession {
+    pub id: SessionId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub focused: bool,
+    #[serde(default)]
+    pub busy: bool,
+}
+
+/// One logical value supplied for argument completion.
+///
+/// Spec: PROTO-API-08
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandCandidateValue {
+    /// Logical decoded value; completion encodes it for the active lexical context.
+    pub value: String,
+    pub label: String,
+    #[serde(default)]
+    pub description: String,
+}
+
+/// Explicit data available to the pure command completion engine.
+///
+/// Spec: PROTO-API-08
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandCompletionContext {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<SessionId>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sessions: Vec<CompletionSession>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub contextual_candidates: BTreeMap<String, Vec<CommandCandidateValue>>,
+}
+
+/// One safe lexical insertion offered during completion.
+///
+/// Spec: PROTO-API-08
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompletionCandidate {
+    /// Full lexical insertion for the returned replacement range, not an unescaped value.
+    pub insert_text: String,
+    pub label: String,
+    pub description: String,
+    pub trailing_space: bool,
+}
+
+/// Completion candidates, contextual hint, and the byte range to replace in the input.
+///
+/// Spec: PROTO-API-08
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompletionResult {
+    pub candidates: Vec<CompletionCandidate>,
+    pub hint: String,
+    /// UTF-8 byte offsets, start-inclusive and end-exclusive, into the input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replace_range: Option<(usize, usize)>,
+}

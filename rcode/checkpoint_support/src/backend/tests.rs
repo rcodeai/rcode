@@ -580,6 +580,26 @@ fn write_manifest(
     .expect("rewrite manifest");
 }
 
+#[cfg(unix)]
+#[test]
+fn unix_non_utf8_home_path_survives_config_resolution_and_backend_handoff() {
+    use std::os::unix::ffi::OsStringExt;
+
+    let home = PathBuf::from(std::ffi::OsString::from_vec(b"/tmp/rcode-home-\xff".to_vec()));
+    let context = rcode_core::ConfigResolutionContext::new(Some(home.clone()));
+    let resolved = crate::config::resolve_directory(
+        Path::new(crate::config::DEFAULT_DIRECTORY_TEMPLATE),
+        &context,
+    )
+    .unwrap();
+    let expected = home.join(".rcode/local/checkpoints");
+    assert_eq!(resolved, expected);
+    assert_eq!(
+        super::resolve_checkpoint_root(&Some(resolved), &FixedHome(None)).unwrap(),
+        expected
+    );
+}
+
 #[test]
 fn namespace_validation_accepts_and_rejects() {
     for bad in [

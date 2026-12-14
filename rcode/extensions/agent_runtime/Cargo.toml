@@ -9,8 +9,10 @@ description = "Multi-session, multi-iteration agent loop and hierarchical subage
 entry = "create_extension"
 
 [dependencies]
+rcode-command-contract = { path = "../../contracts/command" }
+rcode-config-contract = { path = "../../contracts/config" }
 rcode-core = { path = "../../core" }
-rcode-protocol = { path = "../../protocol" }
+rcode-protocol = { path = "../../contracts/protocol" }
 async-trait = { workspace = true }
 futures-util = { workspace = true }
 serde = { workspace = true, features = ["derive"] }

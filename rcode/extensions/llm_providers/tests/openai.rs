@@ -6,7 +6,7 @@
 
 mod common;
 
-use common::{MapEnv, MockServer, Reply};
+use common::{initialize_llm_providers, MapEnv, MockServer, Reply};
 use futures_util::StreamExt;
 use rcode_core::{ConfigDocument, CoreError, Extension, Scope};
 use rcode_llm_providers::{
@@ -97,7 +97,9 @@ async fn configured_authorization(
         }),
     );
     let scope = Scope::new_root(document);
-    extension.init(&scope).await.expect("initialize extension");
+    initialize_llm_providers(&extension, &scope)
+        .await
+        .expect("initialize extension");
     let registry = scope
         .service::<ProviderRegistry>()
         .expect("provider registry service");
@@ -1709,7 +1711,9 @@ async fn prompt_cache_chat_dialects_keep_wire_and_measurements_unchanged() {
         json!({"providers": entries}),
     );
     let scope = Scope::new_root(document);
-    extension.init(&scope).await.expect("initialize extension");
+    initialize_llm_providers(&extension, &scope)
+        .await
+        .expect("initialize extension");
     let registry = scope
         .service::<ProviderRegistry>()
         .expect("provider registry service");
@@ -1811,7 +1815,9 @@ async fn prompt_cache_chat_suppresses_redirect_observation_without_losing_usage(
         }),
     );
     let scope = Scope::new_root(document);
-    extension.init(&scope).await.expect("initialize extension");
+    initialize_llm_providers(&extension, &scope)
+        .await
+        .expect("initialize extension");
     let provider = scope
         .service::<ProviderRegistry>()
         .expect("provider registry service")
@@ -1895,7 +1901,9 @@ async fn prompt_cache_chat_keeps_native_continuation_validation() {
         }),
     );
     let scope = Scope::new_root(document);
-    extension.init(&scope).await.expect("initialize extension");
+    initialize_llm_providers(&extension, &scope)
+        .await
+        .expect("initialize extension");
     let provider = scope
         .service::<ProviderRegistry>()
         .expect("provider registry service")

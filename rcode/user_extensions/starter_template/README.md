@@ -35,7 +35,7 @@ For a renamed copy, use its package name and path, for example:
 my-guard = { path = "../../user_extensions/my_guard" }
 ```
 
-`rcode-build` discovers the dependency's `[package.metadata.rcode]` factory and links the extension into the preset. No manual factory call or edits to `core/`, `protocol/`, or official extension source are needed. The preset composition already owns checkpoint-backend setup; a user extension must not register or replace that backend. For a custom binary, explicitly register one checkpoint backend and choose root participation as described in the [authoring guide](../README.md#checkpoint-ownership-and-composition-setup).
+`rcode-build` discovers the dependency's `[package.metadata.rcode]` factory and links the extension into the preset. No manual factory call or edits to `core/`, `contracts/protocol/`, or official extension source are needed. The preset composition already owns checkpoint-backend setup; a user extension must not register or replace that backend. For a custom binary, explicitly register one checkpoint backend and choose root participation as described in the [authoring guide](../README.md#checkpoint-ownership-and-composition-setup).
 
 ## What to Customize
 

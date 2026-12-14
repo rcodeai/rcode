@@ -8,7 +8,7 @@
 
 Reference, copy-ready user extension crate under `user_extensions/starter_template/` that demonstrates the complete zero-modification integration surface of `user_extensions/` (`UEXT-INV-01..06`): `[package.metadata.rcode]` discovery with a `rcode-build` factory (`BLD-API-01`), a hot-reloadable configuration namespace validated through `HOOK_CONFIG_VALIDATE` (`UEXT-INV-04`), a `session.before_turn` guard hook honoring `HookOutcome` without sibling mutation, a custom `Tool` registered into `ToolRegistry` during `post_init`, explicit `CheckpointParticipation::Stateless`, and fully isolated unit tests including one `Engine` lifecycle with the core-owned in-memory backend (`CTR-INV-07`).
 
-The crate is a template: copying its layout, renaming the crate/extension/namespace, and adding it as a dependency of a preset or standalone binary integrates it with zero edits to `core/`, `protocol/`, `extensions/*`, or any upstream preset (`DIR-INV-04`, `UEXT-EXC-02`).
+The crate is a template: copying its layout, renaming the crate/extension/namespace, and adding it as a dependency of a preset or standalone binary integrates it with zero edits to `core/`, `contracts/protocol/`, `extensions/*`, or any upstream preset (`DIR-INV-04`, `UEXT-EXC-02`).
 
 ## Responsibilities
 
@@ -95,7 +95,7 @@ async fn execute(
 
 - **`USTR-EXC-01`**: MUST NOT depend on `presets/*`, `build_support/`, any official `extensions/*` crate, `rcode-checkpoint-support`, or any other shared runtime component (`UEXT-EXC-03`, `ARCH-INV-02`).
 - **`USTR-EXC-02`**: MUST NOT register, replace, or provide the root `dyn CheckpointBackend` service; the composition owns exactly one backend (`CORE-API-02`, `CORE-API-10`).
-- **`USTR-EXC-03`**: MUST NOT require edits to `core/`, `protocol/`, or `extensions/*` and MUST NOT use dynamic library loading (`UEXT-EXC-02`, `DIR-EXC-03`).
+- **`USTR-EXC-03`**: MUST NOT require edits to `core/`, `contracts/protocol/`, or `extensions/*` and MUST NOT use dynamic library loading (`UEXT-EXC-02`, `DIR-EXC-03`).
 - **`USTR-EXC-04`**: MUST NOT persist or checkpoint configuration, tool registrations, or hook state across restarts; all are rebuilt from current configuration and composition wiring.
 
 ## Dependencies & Configuration

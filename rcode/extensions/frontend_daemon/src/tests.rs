@@ -12,32 +12,39 @@ use crate::{
 use rcode_core::{
     CheckpointBackend, CheckpointData, CheckpointParticipation, CheckpointStaging,
     ConfigDocument, ConfigPath, ConfigReloadOutcome, ConfigReloadStatus, ConfigReloadedEvent,
-    ConfigReloader, CoreError, CoreResult, EngineBuilder, Extension, HookOutcome,
+    ConfigValidationPayload, ConfigReloader, CoreError, CoreResult, EngineBuilder, Extension,
+    HookOutcome,
     InMemoryCheckpointBackend, QuiescePhase, Scope, ScopeFilter, HOOK_CONFIG_VALIDATE,
-    TOPIC_CONFIG_RELOAD_FAILED, TOPIC_CONFIG_RELOADED, TOPIC_CONFIG_RESTART_REQUIRED,
+    TOPIC_CONFIG_RELOADED, TOPIC_CONFIG_RESTART_REQUIRED,
 };
 use rcode_protocol::{
-    topics, AgentId, AgentMetrics, CommandArgKind, CommandContext, CommandOutput, CommandRegistry,
-    CommandSpec, ContextMode, DialogMessage, FinishReason, LlmEventStream, LlmProvider, LlmRequest,
-    LlmResponse, LlmResponseChunkEvent, MetricsReader, ProviderRegistry, SessionClosedEvent,
-    SessionController, SessionCreatedEvent, SessionId, SessionMeta, SessionMetadataUpdatedEvent,
-    SharedCommand, StatusBarItemProvider, StatusBarRegistry, StatusBarUpdatedEvent,
-    SubagentCompletedEvent, SubagentSpawnedEvent, TokenUsage, ToolCallCompletedEvent,
-    ToolCallRequest, ToolCallResult, ToolCallStartedEvent, ToolOutputChunkEvent,
-    TurnCompletedEvent, TurnCompletionStatus, TurnId, TurnMetricCount, TurnMetricsPage,
-    TurnMetricsRecord, TurnMetricsTotals, TurnMetricsView, TurnStartedEvent,
-    TurnRequestOutputMetrics, TurnStreamOutputMetrics,
+    topics, ActivityStatus, AgentId, AgentMetrics, CommandAlternative, CommandArgCardinality,
+    CommandArgKind, CommandArgSpec, CommandCandidateSource, CommandContext, CommandGrammar,
+    CommandInvocation, CommandKind, CommandOutput, CommandRegistry, CommandSpec, ContextMode,
+    DialogMessage, FinishReason, LlmEventStream, LlmProvider, LlmRequest, LlmResponse,
+    LlmResponseChunkEvent, LlmResponseCompletedEvent, LiveSessionStatus, MetricsReader,
+    ModelFieldPatch, OperationContext, OperationId, OperationIdIssuer, OperationReloader,
+    OperationResult, PluginProviderOwner, ProviderRegistry, SessionCloseOutcome, SessionClosedEvent,
+    SessionController, SessionCreatedEvent, SessionDeleteOutcome, SessionDeleteStatus,
+    SessionDeletedEvent, SessionId, SessionMeta, SessionMetadataUpdatedEvent, SessionModelConfig,
+    SessionModelPatch, SharedCommand, StatusBarItemProvider, StatusBarRegistry,
+    StatusBarUpdatedEvent, StoreModelPatchOutcome, SubagentCompletedEvent, SubagentSpawnedEvent,
+    TokenUsage, ToolCallCompletedEvent, ToolCallRequest, ToolCallResult, ToolCallStartedEvent,
+    ToolOutputChunkEvent, TurnCancelOutcome, TurnCompletedEvent, TurnCompletionStatus, TurnId,
+    TurnMetricCount, TurnMetricsPage, TurnMetricsRecord, TurnMetricsTotals, TurnMetricsView,
+    TurnStartedEvent, TurnRequestOutputMetrics, TurnStreamOutputMetrics,
 };
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
+use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
-use tokio::sync::{Notify, Semaphore};
+use tokio::sync::Semaphore;
 #[cfg(unix)]
 use tokio::net::UnixStream;
 
@@ -69,6 +76,75 @@ fn raw_daemon_document(section: Value) -> ConfigDocument {
         "frontend".to_string(),
         json!({"daemon": section}),
     )])
+}
+
+fn ensure_operation_id_issuer(scope: &Scope) {
+    scope.get_or_init_service::<OperationIdIssuer, _>(|| Arc::new(OperationIdIssuer::new()));
+}
+async fn validate_daemon_startup(scope: &Scope) {
+    let snapshot = scope.config();
+    let mut payload = ConfigValidationPayload {
+        current: Arc::clone(&snapshot),
+        candidate: snapshot,
+        changed_sections: Vec::new(),
+        rejection_reason: None,
+    };
+    match scope
+        .hooks()
+        .trigger(&HOOK_CONFIG_VALIDATE, scope, &mut payload)
+        .await
+        .expect("trigger startup validation")
+    {
+        HookOutcome::Continue => {}
+        HookOutcome::ShortCircuit => panic!(
+            "valid daemon test configuration rejected: {}",
+            payload
+                .rejection_reason
+                .unwrap_or_else(|| "no rejection reason".to_string())
+        ),
+    }
+}
+
+async fn initialize_daemon(extension: &FrontendDaemonExtension, scope: &Scope) {
+    extension.init(scope).await.expect("init daemon");
+    validate_daemon_startup(scope).await;
+    scope
+        .config_store()
+        .freeze_startup()
+        .expect("freeze config store");
+    extension
+        .post_init(scope)
+        .await
+        .expect("post-init daemon");
+}
+
+fn operation_result<T>(operation_id: OperationId, outcome: T) -> OperationResult<T> {
+    OperationResult {
+        operation_id,
+        outcome,
+    }
+}
+
+async fn complete_mock_operation(
+    scope: &Scope,
+    operation: OperationContext,
+    kind: &str,
+    status: ActivityStatus,
+    session_id: Option<SessionId>,
+) -> CoreResult<()> {
+    if let Some(permit) = operation.take_completion() {
+        scope
+            .event_bus()
+            .publish(
+                &topics::ACTIVITY_COMPLETED,
+                scope,
+                "frontend_daemon_test",
+                None,
+                permit.into_event(kind.to_string(), status, session_id),
+            )
+            .await?;
+    }
+    Ok(())
 }
 
 fn daemon_section_mut(document: &mut ConfigDocument) -> &mut Value {
@@ -118,6 +194,7 @@ fn spawn_run(
     extension: &Arc<FrontendDaemonExtension>,
     scope: &Scope,
 ) -> tokio::task::JoinHandle<CoreResult<()>> {
+    ensure_operation_id_issuer(scope);
     let run_extension = Arc::clone(extension);
     let run_scope = scope.clone();
     spawn_gracefully(extension, scope, async move {
@@ -191,6 +268,100 @@ where
     );
 }
 
+#[derive(Default)]
+struct TestWriteGateState {
+    armed: bool,
+    blocked: bool,
+    waker: Option<std::task::Waker>,
+}
+
+struct TestWriteGate {
+    state: Mutex<TestWriteGateState>,
+    entered: Semaphore,
+}
+
+impl Default for TestWriteGate {
+    fn default() -> Self {
+        Self {
+            state: Mutex::new(TestWriteGateState::default()),
+            entered: Semaphore::new(0),
+        }
+    }
+}
+
+impl TestWriteGate {
+    fn arm_next_write(&self) {
+        let mut state = lock_or_recover(&self.state);
+        assert!(!state.blocked, "a write is already blocked");
+        state.armed = true;
+    }
+
+    fn release(&self) {
+        let waker = {
+            let mut state = lock_or_recover(&self.state);
+            state.blocked = false;
+            state.waker.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+
+    fn poll(&self, context: &mut std::task::Context<'_>) -> std::task::Poll<()> {
+        let mut state = lock_or_recover(&self.state);
+        if state.armed {
+            state.armed = false;
+            state.blocked = true;
+            self.entered.add_permits(1);
+        }
+        if state.blocked {
+            state.waker = Some(context.waker().clone());
+            std::task::Poll::Pending
+        } else {
+            std::task::Poll::Ready(())
+        }
+    }
+}
+
+struct TestGatedWriter<W> {
+    inner: W,
+    gate: Arc<TestWriteGate>,
+}
+
+impl<W> TestGatedWriter<W> {
+    fn new(inner: W, gate: Arc<TestWriteGate>) -> Self {
+        Self { inner, gate }
+    }
+}
+
+impl<W: AsyncWrite + Unpin> AsyncWrite for TestGatedWriter<W> {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+        buffer: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        if this.gate.poll(context).is_pending() {
+            return std::task::Poll::Pending;
+        }
+        std::pin::Pin::new(&mut this.inner).poll_write(context, buffer)
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_flush(context)
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_shutdown(context)
+    }
+}
+
 fn tcp_endpoint(extension: &FrontendDaemonExtension) -> SocketAddr {
     match extension.bound_endpoint() {
         Some(BoundEndpoint::Tcp(addr)) => addr,
@@ -219,8 +390,9 @@ async fn creator_client(
     DuplexJsonClient,
     tokio::task::JoinHandle<CoreResult<()>>,
 ) {
+    ensure_operation_id_issuer(scope);
     let extension = Arc::new(FrontendDaemonExtension::new());
-    extension.init(scope).await.expect("init daemon");
+    initialize_daemon(&extension, scope).await;
     let (client_stream, server_stream) = tokio::io::duplex(1 << 16);
     let (server_reader, server_writer) = tokio::io::split(server_stream);
     let serve_extension = Arc::clone(&extension);
@@ -243,6 +415,7 @@ async fn official_stdio_client(
     DuplexJsonClient,
     tokio::task::JoinHandle<CoreResult<()>>,
 ) {
+    ensure_operation_id_issuer(scope);
     let (client_stream, server_stream) = tokio::io::duplex(1 << 16);
     let (server_reader, server_writer) = tokio::io::split(server_stream);
     let inner = Arc::clone(&extension.inner);
@@ -266,17 +439,70 @@ async fn official_stdio_client(
     let (client_reader, client_writer) = tokio::io::split(client_stream);
     (JsonClient::new(client_reader, client_writer), serve_task)
 }
+
+async fn gated_stdio_client(
+    extension: &Arc<FrontendDaemonExtension>,
+    scope: &Scope,
+    gate: Arc<TestWriteGate>,
+) -> (
+    DuplexJsonClient,
+    tokio::task::JoinHandle<CoreResult<()>>,
+) {
+    ensure_operation_id_issuer(scope);
+    let (client_stream, server_stream) = tokio::io::duplex(1 << 16);
+    let (server_reader, server_writer) = tokio::io::split(server_stream);
+    let inner = Arc::clone(&extension.inner);
+    let setup_work = extension
+        .inner
+        .ingress()
+        .try_admit()
+        .expect("admit test stdio connection");
+    let serve_scope = scope.clone();
+    let serve_task = spawn_gracefully(extension, scope, async move {
+        crate::rpc::serve_connection(
+            inner,
+            serve_scope,
+            server_reader,
+            TestGatedWriter::new(server_writer, gate),
+            setup_work,
+            crate::transport::ConnectionOrigin::Stdio,
+        )
+        .await
+    });
+    let (client_reader, client_writer) = tokio::io::split(client_stream);
+    (JsonClient::new(client_reader, client_writer), serve_task)
+}
 // --- In-process mocks (CTR-INV-07: no sibling extension crates) ---
 
-#[derive(Default)]
 struct MockController {
+    scope: Scope,
     next_id: AtomicU64,
     created: Mutex<Vec<SessionMeta>>,
+    live_scopes: Mutex<BTreeMap<String, Scope>>,
     closed: Mutex<Vec<(String, String)>>,
     cancelled: Mutex<Vec<(String, Option<String>)>>,
+    delete_call_count: AtomicU64,
+    turn_fixture: Mutex<(usize, bool)>,
+    turn_gate: Mutex<Option<(Arc<Semaphore>, Arc<Semaphore>)>>,
+    turn_metrics: Mutex<(Option<TurnMetricsView>, Option<TurnMetricsView>)>,
 }
 
 impl MockController {
+    fn new(scope: &Scope) -> Self {
+        Self {
+            scope: scope.clone(),
+            next_id: AtomicU64::new(0),
+            created: Mutex::new(Vec::new()),
+            live_scopes: Mutex::new(BTreeMap::new()),
+            closed: Mutex::new(Vec::new()),
+            cancelled: Mutex::new(Vec::new()),
+            delete_call_count: AtomicU64::new(0),
+            turn_fixture: Mutex::new((1, false)),
+            turn_gate: Mutex::new(None),
+            turn_metrics: Mutex::new((None, None)),
+        }
+    }
+
     fn sessions(&self) -> Vec<SessionMeta> {
         lock_or_recover(&self.created).clone()
     }
@@ -288,72 +514,481 @@ impl MockController {
     fn closed_sessions(&self) -> Vec<(String, String)> {
         lock_or_recover(&self.closed).clone()
     }
+    fn delete_call_count(&self) -> u64 {
+        self.delete_call_count.load(Ordering::SeqCst)
+    }
+
+
+    fn session_scope(&self, session_id: &SessionId) -> Option<Scope> {
+        lock_or_recover(&self.live_scopes)
+            .get(&session_id.0)
+            .cloned()
+    }
+
+    fn replace_session_scope(&self, session_id: &SessionId) -> Scope {
+        let replacement = self.scope.fork();
+        lock_or_recover(&self.live_scopes)
+            .insert(session_id.0.clone(), replacement.clone());
+        replacement
+    }
+    fn configure_turn_fixture(&self, chunks: usize, call_events: bool) {
+        *lock_or_recover(&self.turn_fixture) = (chunks, call_events);
+    }
+
+    fn configure_turn_gate(&self, entered: Arc<Semaphore>, release: Arc<Semaphore>) {
+        *lock_or_recover(&self.turn_gate) = Some((entered, release));
+    }
+
+    fn configure_turn_metrics(
+        &self,
+        root: Option<TurnMetricsView>,
+        child: Option<TurnMetricsView>,
+    ) {
+        *lock_or_recover(&self.turn_metrics) = (root, child);
+    }
+
+    fn active_meta(&self, session_id: &SessionId) -> Option<SessionMeta> {
+        lock_or_recover(&self.created)
+            .iter()
+            .find(|meta| &meta.session_id == session_id)
+            .cloned()
+    }
 }
 
 #[async_trait::async_trait]
 impl SessionController for MockController {
     async fn create_session(
         &self,
+        operation: OperationContext,
         title: Option<String>,
         tags: Vec<String>,
         metadata: BTreeMap<String, String>,
-    ) -> CoreResult<SessionMeta> {
-        let id = format!(
-            "session-{}",
-            self.next_id.fetch_add(1, Ordering::SeqCst) + 1
-        );
+    ) -> CoreResult<OperationResult<SessionMeta>> {
+        let operation_id = operation.operation_id().clone();
         let meta = SessionMeta {
-            session_id: SessionId::new(id),
+            session_id: SessionId::new(format!(
+                "session-{}",
+                self.next_id.fetch_add(1, Ordering::SeqCst) + 1
+            )),
             title,
             created_at_ms: 1,
             tags,
             metadata,
             extra: serde_json::Map::new(),
         };
+        let session_scope = self.scope.fork();
         lock_or_recover(&self.created).push(meta.clone());
-        Ok(meta)
+        lock_or_recover(&self.live_scopes)
+            .insert(meta.session_id.0.clone(), session_scope.clone());
+        session_scope
+            .event_bus()
+            .publish(
+                &topics::SESSION_CREATED,
+                &session_scope,
+                "frontend_daemon_test",
+                None,
+                SessionCreatedEvent {
+                    meta: meta.clone(),
+                    scope_id: session_scope.id(),
+                    operation_id: Some(operation_id.clone()),
+                },
+            )
+            .await?;
+        complete_mock_operation(
+            &session_scope,
+            operation,
+            "session.create",
+            ActivityStatus::Succeeded,
+            Some(meta.session_id.clone()),
+        )
+        .await?;
+        Ok(operation_result(operation_id, meta))
     }
 
     async fn list_active_sessions(&self) -> CoreResult<Vec<SessionMeta>> {
+        let live = lock_or_recover(&self.live_scopes);
+        Ok(lock_or_recover(&self.created)
+            .iter()
+            .filter(|meta| live.contains_key(&meta.session_id.0))
+            .cloned()
+            .collect())
+    }
+
+    async fn list_stored_sessions(&self) -> CoreResult<Vec<SessionMeta>> {
         Ok(self.sessions())
     }
 
-    async fn attach_session(&self, session_id: &SessionId) -> CoreResult<SessionMeta> {
-        Ok(session_meta(&session_id.0))
+    async fn read_live_session_status(
+        &self,
+        session_id: &SessionId,
+        include_background_busy: bool,
+    ) -> CoreResult<Option<LiveSessionStatus>> {
+        let Some(scope) = self.session_scope(session_id) else {
+            return Ok(None);
+        };
+        let Some(meta) = self.active_meta(session_id) else {
+            return Ok(None);
+        };
+        Ok(Some(LiveSessionStatus {
+            scope_id: scope.id(),
+            title: meta.title,
+            created_at_ms: meta.created_at_ms,
+            busy: false,
+            turn_active: false,
+            primary_model: SessionModelConfig::from_metadata(&meta.metadata)
+                .ok()
+                .and_then(|models| models.primary),
+            background_busy_count: include_background_busy.then_some(0),
+        }))
     }
 
-    async fn close_session(&self, session_id: &SessionId, reason: String) -> CoreResult<()> {
-        lock_or_recover(&self.closed).push((session_id.0.clone(), reason));
-        Ok(())
+    async fn attach_session(
+        &self,
+        operation: OperationContext,
+        session_id: &SessionId,
+    ) -> CoreResult<OperationResult<SessionMeta>> {
+        let operation_id = operation.operation_id().clone();
+        let meta = {
+            let mut sessions = lock_or_recover(&self.created);
+            match sessions
+                .iter()
+                .find(|meta| &meta.session_id == session_id)
+                .cloned()
+            {
+                Some(meta) => meta,
+                None => {
+                    let meta = session_meta(&session_id.0);
+                    sessions.push(meta.clone());
+                    meta
+                }
+            }
+        };
+        let session_scope = self
+            .session_scope(session_id)
+            .unwrap_or_else(|| self.scope.fork());
+        lock_or_recover(&self.live_scopes)
+            .insert(session_id.0.clone(), session_scope.clone());
+        complete_mock_operation(
+            &session_scope,
+            operation,
+            "session.attach",
+            ActivityStatus::Succeeded,
+            Some(session_id.clone()),
+        )
+        .await?;
+        Ok(operation_result(operation_id, meta))
+    }
+
+    async fn close_session(
+        &self,
+        operation: OperationContext,
+        session_id: &SessionId,
+        reason: String,
+    ) -> CoreResult<OperationResult<SessionCloseOutcome>> {
+        let operation_id = operation.operation_id().clone();
+        lock_or_recover(&self.closed).push((session_id.0.clone(), reason.clone()));
+        let session_scope = lock_or_recover(&self.live_scopes).remove(&session_id.0);
+        if let Some(scope) = &session_scope {
+            scope
+                .event_bus()
+                .publish(
+                    &topics::SESSION_CLOSED,
+                    scope,
+                    "frontend_daemon_test",
+                    None,
+                    rcode_protocol::SessionClosedEvent {
+                        session_id: session_id.clone(),
+                        reason,
+                        operation_id: Some(operation_id.clone()),
+                    },
+                )
+                .await?;
+        }
+        let scope = session_scope.as_ref().unwrap_or(&self.scope);
+        complete_mock_operation(
+            scope,
+            operation,
+            "session.close",
+            if session_scope.is_some() {
+                ActivityStatus::Succeeded
+            } else {
+                ActivityStatus::NoOp
+            },
+            Some(session_id.clone()),
+        )
+        .await?;
+        Ok(operation_result(
+            operation_id,
+            SessionCloseOutcome {
+                closed: session_scope.is_some(),
+            },
+        ))
+    }
+
+    async fn delete_session_confirmed(
+        &self,
+        operation: OperationContext,
+        session_id: &SessionId,
+    ) -> CoreResult<OperationResult<SessionDeleteOutcome>> {
+        let operation_id = operation.operation_id().clone();
+        self.delete_call_count.fetch_add(1, Ordering::SeqCst);
+        let session_scope = lock_or_recover(&self.live_scopes).remove(&session_id.0);
+        if let Some(scope) = &session_scope {
+            scope
+                .event_bus()
+                .publish(
+                    &topics::SESSION_CLOSED,
+                    scope,
+                    "frontend_daemon_test",
+                    None,
+                    rcode_protocol::SessionClosedEvent {
+                        session_id: session_id.clone(),
+                        reason: "delete".to_string(),
+                        operation_id: Some(operation_id.clone()),
+                    },
+                )
+                .await?;
+        }
+        let deleted = {
+            let mut sessions = lock_or_recover(&self.created);
+            sessions
+                .iter()
+                .position(|meta| &meta.session_id == session_id)
+                .map(|index| sessions.remove(index))
+                .is_some()
+        };
+        let status = if deleted {
+            self.scope
+                .event_bus()
+                .publish(
+                    &topics::SESSION_DELETED,
+                    &self.scope,
+                    "frontend_daemon_test",
+                    None,
+                    SessionDeletedEvent {
+                        session_id: session_id.clone(),
+                        operation_id: Some(operation_id.clone()),
+                    },
+                )
+                .await?;
+            SessionDeleteStatus::Deleted
+        } else if session_scope.is_some() {
+            SessionDeleteStatus::ClosedButNotDeleted
+        } else {
+            SessionDeleteStatus::NotFound
+        };
+        let scope = session_scope.as_ref().unwrap_or(&self.scope);
+        complete_mock_operation(
+            scope,
+            operation,
+            "session.delete",
+            match status {
+                SessionDeleteStatus::Deleted => ActivityStatus::Succeeded,
+                SessionDeleteStatus::NotFound => ActivityStatus::NoOp,
+                SessionDeleteStatus::ClosedButNotDeleted => ActivityStatus::Partial,
+            },
+            Some(session_id.clone()),
+        )
+        .await?;
+        Ok(operation_result(
+            operation_id,
+            SessionDeleteOutcome {
+                session_id: session_id.clone(),
+                status,
+                was_live: session_scope.is_some(),
+            },
+        ))
     }
 
     async fn update_session_metadata(
         &self,
+        operation: OperationContext,
         session_id: &SessionId,
         metadata: BTreeMap<String, String>,
-    ) -> CoreResult<SessionMeta> {
-        let mut sessions = lock_or_recover(&self.created);
-        let meta = sessions
-            .iter_mut()
-            .find(|meta| &meta.session_id == session_id)
-            .ok_or_else(|| CoreError::Config(format!("unknown session: {}", session_id.0)))?;
-        meta.metadata = metadata;
-        Ok(meta.clone())
+    ) -> CoreResult<OperationResult<SessionMeta>> {
+        let operation_id = operation.operation_id().clone();
+        let (meta, changed) = {
+            let mut sessions = lock_or_recover(&self.created);
+            let meta = sessions
+                .iter_mut()
+                .find(|meta| &meta.session_id == session_id)
+                .ok_or_else(|| CoreError::Config(format!("unknown session: {}", session_id.0)))?;
+            let changed = meta.metadata != metadata;
+            if changed {
+                meta.metadata = metadata;
+            }
+            (meta.clone(), changed)
+        };
+        let scope = self
+            .session_scope(session_id)
+            .unwrap_or_else(|| self.scope.clone());
+        if changed {
+            scope
+                .event_bus()
+                .publish(
+                    &topics::SESSION_METADATA_UPDATED,
+                    &scope,
+                    "frontend_daemon_test",
+                    None,
+                    SessionMetadataUpdatedEvent {
+                        meta: meta.clone(),
+                        operation_id: Some(operation_id.clone()),
+                    },
+                )
+                .await?;
+        }
+        complete_mock_operation(
+            &scope,
+            operation,
+            "session.update_model",
+            if changed {
+                ActivityStatus::Succeeded
+            } else {
+                ActivityStatus::NoOp
+            },
+            Some(session_id.clone()),
+        )
+        .await?;
+        Ok(operation_result(operation_id, meta))
+    }
+
+    async fn patch_session_model(
+        &self,
+        operation: OperationContext,
+        session_id: &SessionId,
+        patch: SessionModelPatch,
+    ) -> CoreResult<OperationResult<StoreModelPatchOutcome>> {
+        let operation_id = operation.operation_id().clone();
+        let (meta, changed) = {
+            let mut sessions = lock_or_recover(&self.created);
+            let meta = sessions
+                .iter_mut()
+                .find(|meta| &meta.session_id == session_id)
+                .ok_or_else(|| CoreError::Config(format!("unknown session: {}", session_id.0)))?;
+            let original = meta.metadata.clone();
+            let mut models = SessionModelConfig::from_metadata(&meta.metadata)?;
+            match patch.primary {
+                ModelFieldPatch::Preserve => {}
+                ModelFieldPatch::Clear => models.primary = None,
+                ModelFieldPatch::Set(model) => models.primary = Some(model),
+            }
+            match patch.fallbacks {
+                ModelFieldPatch::Preserve => {}
+                ModelFieldPatch::Clear => models.fallbacks.clear(),
+                ModelFieldPatch::Set(fallbacks) => models.fallbacks = fallbacks,
+            }
+            models.apply_to_metadata(&mut meta.metadata);
+            (meta.clone(), meta.metadata != original)
+        };
+        let scope = self
+            .session_scope(session_id)
+            .unwrap_or_else(|| self.scope.clone());
+        if changed {
+            scope
+                .event_bus()
+                .publish(
+                    &topics::SESSION_METADATA_UPDATED,
+                    &scope,
+                    "frontend_daemon_test",
+                    None,
+                    SessionMetadataUpdatedEvent {
+                        meta: meta.clone(),
+                        operation_id: Some(operation_id.clone()),
+                    },
+                )
+                .await?;
+        }
+        complete_mock_operation(
+            &scope,
+            operation,
+            "session.update_model",
+            if changed {
+                ActivityStatus::Succeeded
+            } else {
+                ActivityStatus::NoOp
+            },
+            Some(session_id.clone()),
+        )
+        .await?;
+        Ok(operation_result(
+            operation_id,
+            StoreModelPatchOutcome { meta, changed },
+        ))
     }
 
     async fn cancel_turn(
         &self,
+        operation: OperationContext,
         session_id: &SessionId,
         turn_id: Option<&TurnId>,
-    ) -> CoreResult<bool> {
+    ) -> CoreResult<OperationResult<TurnCancelOutcome>> {
+        let operation_id = operation.operation_id().clone();
         lock_or_recover(&self.cancelled)
             .push((session_id.0.clone(), turn_id.map(|id| id.0.clone())));
-        Ok(true)
+        let scope = self
+            .session_scope(session_id)
+            .unwrap_or_else(|| self.scope.clone());
+        complete_mock_operation(
+            &scope,
+            operation,
+            "turn.cancel",
+            ActivityStatus::Succeeded,
+            Some(session_id.clone()),
+        )
+        .await?;
+        Ok(operation_result(
+            operation_id,
+            TurnCancelOutcome { accepted: true },
+        ))
+    }
+
+    async fn submit_turn_and_wait(
+        &self,
+        operation: OperationContext,
+        session_id: &SessionId,
+        turn_id: TurnId,
+        _input: String,
+        _source_frontend: String,
+    ) -> CoreResult<OperationResult<TurnCompletedEvent>> {
+        let session_scope = self
+            .session_scope(session_id)
+            .ok_or_else(|| CoreError::Config(format!("unknown session: {}", session_id.0)))?;
+        let turn_gate = lock_or_recover(&self.turn_gate).clone();
+        if let Some((entered, release)) = turn_gate {
+            entered.add_permits(1);
+            release.acquire().await.expect("turn gate open").forget();
+        }
+        let operation_id = operation.operation_id().clone();
+        let (chunks, call_events) = *lock_or_recover(&self.turn_fixture);
+        let (root_metrics, child_metrics) = lock_or_recover(&self.turn_metrics).clone();
+        let completed = publish_mock_turn_events(
+            &session_scope,
+            session_id,
+            &turn_id,
+            &operation_id,
+            chunks,
+            call_events,
+            root_metrics,
+            child_metrics,
+        )
+        .await?;
+        complete_mock_operation(
+            &session_scope,
+            operation,
+            "turn.submit",
+            ActivityStatus::Succeeded,
+            Some(session_id.clone()),
+        )
+        .await?;
+        Ok(operation_result(operation_id, completed))
     }
 }
 
 struct SessionContextCommand {
     spec: CommandSpec,
+    calls: Arc<AtomicU64>,
+    contexts: Arc<Mutex<Vec<Option<(String, bool)>>>>,
+    controller: Arc<MockController>,
 }
 
 #[async_trait::async_trait]
@@ -362,195 +997,70 @@ impl SharedCommand for SessionContextCommand {
         &self.spec
     }
 
+    fn kind(&self, invocation: &CommandInvocation) -> CommandKind {
+        if invocation
+            .arguments
+            .iter()
+            .any(|argument| argument.name == "target")
+        {
+            CommandKind::Action
+        } else {
+            CommandKind::Query
+        }
+    }
+
     async fn execute(
         &self,
-        _scope: &Scope,
+        scope: &Scope,
+        operation: Option<OperationContext>,
         context: &CommandContext,
-        args: Option<&str>,
+        invocation: &CommandInvocation,
     ) -> CoreResult<CommandOutput> {
-        Ok(CommandOutput {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        lock_or_recover(&self.contexts).push(operation.as_ref().map(|operation| {
+            (
+                operation.operation_id().as_str().to_string(),
+                operation.is_completion_owner(),
+            )
+        }));
+        let args = invocation
+            .arguments
+            .iter()
+            .map(|argument| argument.value.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let mut extra = serde_json::Map::new();
+        if let Some(session_id) = &context.session_id {
+            extra.insert("deleted_session_id".to_string(), session_id.0.clone().into());
+        }
+        let output = CommandOutput {
             content: format!(
-                "context={}; args={}",
+                "context={}; args={args}",
                 context
                     .session_id
                     .as_ref()
                     .map(|session_id| session_id.0.as_str())
                     .unwrap_or_default(),
-                args.unwrap_or_default()
             ),
             is_error: false,
-            extra: serde_json::Map::new(),
-        })
-    }
-}
-
-/// Receipt behavior selected by [`ReceiptController`] for one test.
-#[derive(Clone, Copy)]
-enum ReceiptMode {
-    /// Return the exact `EventBus::publish` ID for the in-window event.
-    Exact,
-    /// Publish inside the call but return no receipt.
-    None,
-    /// Publish inside the call but return a fabricated, non-matching ID.
-    Wrong,
-    /// Return a fixed receipt without publishing anything.
-    Fixed(u64),
-}
-
-/// In-process controller that publishes `session.created` synchronously inside
-/// `create_session_with_receipt` and returns configurable receipt behavior (`DMN-ACC-06`).
-struct ReceiptController {
-    scope: Scope,
-    next_id: AtomicU64,
-    publish: bool,
-    receipt: ReceiptMode,
-    fail: bool,
-    fixed_session_id: Option<SessionId>,
-}
-
-impl ReceiptController {
-    fn publishing(scope: &Scope, receipt: ReceiptMode) -> Arc<Self> {
-        Arc::new(Self {
-            scope: scope.clone(),
-            next_id: AtomicU64::new(0),
-            publish: true,
-            receipt,
-            fail: false,
-            fixed_session_id: None,
-        })
-    }
-
-    fn failing(scope: &Scope) -> Arc<Self> {
-        Arc::new(Self {
-            scope: scope.clone(),
-            next_id: AtomicU64::new(0),
-            publish: true,
-            receipt: ReceiptMode::Exact,
-            fail: true,
-            fixed_session_id: None,
-        })
-    }
-
-    fn stale_receipt(scope: &Scope, session_id: &str, event_id: u64) -> Arc<Self> {
-        Arc::new(Self {
-            scope: scope.clone(),
-            next_id: AtomicU64::new(0),
-            publish: false,
-            receipt: ReceiptMode::Fixed(event_id),
-            fail: false,
-            fixed_session_id: Some(SessionId::new(session_id)),
-        })
-    }
-
-    /// Returns a receipt for an event that will only be published after the create call.
-    fn future_receipt(scope: &Scope, event_id: u64) -> Arc<Self> {
-        Arc::new(Self {
-            scope: scope.clone(),
-            next_id: AtomicU64::new(0),
-            publish: false,
-            receipt: ReceiptMode::Fixed(event_id),
-            fail: false,
-            fixed_session_id: None,
-        })
-    }
-
-    fn build_meta(
-        &self,
-        title: Option<String>,
-        tags: Vec<String>,
-        metadata: BTreeMap<String, String>,
-    ) -> SessionMeta {
-        let session_id = self.fixed_session_id.clone().unwrap_or_else(|| {
-            SessionId::new(format!(
-                "session-{}",
-                self.next_id.fetch_add(1, Ordering::SeqCst) + 1
-            ))
-        });
-        SessionMeta {
-            session_id,
-            title,
-            created_at_ms: 1,
-            tags,
-            metadata,
-            extra: serde_json::Map::new(),
-        }
-    }
-
-    async fn publish_created(&self, meta: &SessionMeta) -> CoreResult<u64> {
-        self.scope
-            .event_bus()
-            .publish(
-                &topics::SESSION_CREATED,
-                &self.scope,
-                "test_creator",
-                None,
-                SessionCreatedEvent {
-                    meta: meta.clone(),
-                    scope_id: self.scope.id(),
-                },
+            extra,
+        };
+        if let Some(operation) = operation {
+            let owner_scope = context
+                .session_id
+                .as_ref()
+                .and_then(|session_id| self.controller.session_scope(session_id))
+                .unwrap_or_else(|| scope.clone());
+            complete_mock_operation(
+                &owner_scope,
+                operation,
+                "test.action",
+                ActivityStatus::Succeeded,
+                context.session_id.clone(),
             )
-            .await
-    }
-}
-
-#[async_trait::async_trait]
-impl SessionController for ReceiptController {
-    async fn create_session(
-        &self,
-        title: Option<String>,
-        tags: Vec<String>,
-        metadata: BTreeMap<String, String>,
-    ) -> CoreResult<SessionMeta> {
-        Ok(self.build_meta(title, tags, metadata))
-    }
-
-    async fn create_session_with_receipt(
-        &self,
-        title: Option<String>,
-        tags: Vec<String>,
-        metadata: BTreeMap<String, String>,
-    ) -> CoreResult<(SessionMeta, Option<u64>)> {
-        let meta = self.build_meta(title, tags, metadata);
-        let published = if self.publish {
-            Some(self.publish_created(&meta).await?)
-        } else {
-            None
-        };
-        if self.fail {
-            return Err(CoreError::External {
-                extension: "test_creator".to_string(),
-                message: "create failed after publication".to_string(),
-            });
+            .await?;
         }
-        let receipt = match (published, self.receipt) {
-            (Some(id), ReceiptMode::Exact) => Some(id),
-            (Some(_), ReceiptMode::None) => None,
-            (Some(id), ReceiptMode::Wrong) => Some(id.wrapping_add(1)),
-            (Some(_), ReceiptMode::Fixed(value)) => Some(value),
-            (None, ReceiptMode::Fixed(value)) => Some(value),
-            (None, ReceiptMode::Exact | ReceiptMode::None | ReceiptMode::Wrong) => None,
-        };
-        Ok((meta, receipt))
-    }
-
-    async fn list_active_sessions(&self) -> CoreResult<Vec<SessionMeta>> {
-        Ok(Vec::new())
-    }
-
-    async fn attach_session(&self, session_id: &SessionId) -> CoreResult<SessionMeta> {
-        Ok(session_meta(&session_id.0))
-    }
-
-    async fn close_session(&self, _session_id: &SessionId, _reason: String) -> CoreResult<()> {
-        Ok(())
-    }
-
-    async fn cancel_turn(
-        &self,
-        _session_id: &SessionId,
-        _turn_id: Option<&TurnId>,
-    ) -> CoreResult<bool> {
-        Ok(true)
+        Ok(output)
     }
 }
 
@@ -587,301 +1097,239 @@ impl StatusBarItemProvider for FixedStatusProvider {
 }
 
 
-#[derive(Default)]
 struct MockReloader {
+    scope: Scope,
     calls: AtomicU64,
 }
 
-#[async_trait::async_trait]
-impl ConfigReloader for MockReloader {
-    async fn reload_now(&self) -> CoreResult<ConfigReloadOutcome> {
-        self.calls.fetch_add(1, Ordering::SeqCst);
-        Ok(ConfigReloadOutcome {
-            status: ConfigReloadStatus::Applied,
-            version: 11,
-            pending_paths: Vec::new(),
-        })
+impl MockReloader {
+    fn new(scope: &Scope) -> Self {
+        Self {
+            scope: scope.clone(),
+            calls: AtomicU64::new(0),
+        }
     }
 }
 
-/// Minimal in-process stand-in for the agent runtime: streams a few deltas, tool/subagent
-/// events, and a terminal completion per submitted turn.
-fn spawn_fake_runtime(
+#[async_trait::async_trait]
+impl OperationReloader for MockReloader {
+    async fn reload_operation(
+        &self,
+        operation: OperationContext,
+    ) -> CoreResult<OperationResult<ConfigReloadOutcome>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let operation_id = operation.operation_id().clone();
+        let outcome = ConfigReloadOutcome {
+            status: ConfigReloadStatus::Applied,
+            version: 11,
+            pending_paths: Vec::new(),
+        };
+        complete_mock_operation(
+            &self.scope,
+            operation,
+            "config.reload",
+            ActivityStatus::Succeeded,
+            None,
+        )
+        .await?;
+        Ok(operation_result(operation_id, outcome))
+    }
+}
+
+async fn publish_mock_turn_events(
     scope: &Scope,
+    session_id: &SessionId,
+    turn_id: &TurnId,
+    operation_id: &OperationId,
     chunks_per_turn: usize,
     include_call_events: bool,
-) -> tokio::task::JoinHandle<()> {
-    let mut submitted = scope
-        .event_bus()
-        .subscribe(&topics::SESSION_TURN_SUBMITTED, ScopeFilter::All)
-        .expect("subscribe turn submissions");
-    let root = scope.clone();
-    tokio::spawn(async move {
-        while let Some(envelope) = submitted.recv().await {
-            let submitted = envelope.payload;
-            let event_scope = root.fork();
-            let session_id = submitted.session_id.clone();
-            let turn_id = submitted.turn_id.clone();
-            let agent_id = AgentId::new(format!("agent-{}", session_id.0));
-            for index in 0..chunks_per_turn {
-                let chunk = LlmResponseChunkEvent {
+    turn_metrics: Option<TurnMetricsView>,
+    subagent_metrics: Option<TurnMetricsView>,
+) -> CoreResult<TurnCompletedEvent> {
+    macro_rules! publish {
+        ($at:expr, $topic:expr, $payload:expr) => {
+            $at.event_bus()
+                .publish(
+                    $topic,
+                    $at,
+                    "frontend_daemon_test",
+                    None,
+                    $payload,
+                )
+                .await?
+        };
+    }
+
+    let agent_id = AgentId::new(format!("agent-{}", session_id.0));
+    publish!(
+        scope,
+        &topics::SESSION_TURN_STARTED,
+        TurnStartedEvent {
+            session_id: session_id.clone(),
+            agent_id: agent_id.clone(),
+            turn_id: turn_id.clone(),
+            config_version: 1,
+            operation_id: Some(operation_id.clone()),
+        }
+    );
+    for index in 0..chunks_per_turn {
+        publish!(
+            scope,
+            &topics::LLM_RESPONSE_CHUNK,
+            LlmResponseChunkEvent {
+                session_id: session_id.clone(),
+                agent_id: agent_id.clone(),
+                llm_call_id: if include_call_events && index == 0 {
+                    Some(1)
+                } else {
+                    None
+                },
+                turn_id: turn_id.clone(),
+                delta: format!("delta-{index}-{}", session_id.0),
+            }
+        );
+    }
+    let child_scope = scope.fork();
+    let child_agent_id = AgentId::new(format!("subagent-{}", session_id.0));
+    let child_turn_id = TurnId::new(format!("child-{}", turn_id.0));
+    if include_call_events {
+        publish!(
+            &child_scope,
+            &topics::LLM_RESPONSE_CHUNK,
+            LlmResponseChunkEvent {
+                session_id: session_id.clone(),
+                agent_id: child_agent_id.clone(),
+                llm_call_id: Some(1),
+                turn_id: child_turn_id.clone(),
+                delta: format!("child-delta-{}", session_id.0),
+            }
+        );
+        for (llm_call_id, content) in [
+            (Some(1), "accepted-streamed-message"),
+            (Some(2), "accepted-nonstream-message"),
+            (None, "synthetic-only-message"),
+        ] {
+            publish!(
+                scope,
+                &topics::LLM_RESPONSE_COMPLETED,
+                LlmResponseCompletedEvent {
                     session_id: session_id.clone(),
                     agent_id: agent_id.clone(),
-                    llm_call_id: if include_call_events && index == 0 {
-                        Some(1)
-                    } else {
-                        None
-                    },
                     turn_id: turn_id.clone(),
-                    delta: format!("delta-{index}-{}", session_id.0),
-                };
-                if event_scope
-                    .event_bus()
-                    .publish(
-                        &topics::LLM_RESPONSE_CHUNK,
-                        &event_scope,
-                        "test_runtime",
-                        None,
-                        chunk,
-                    )
-                    .await
-                    .is_err()
-                {
-                    return;
-                }
-            }
-            if include_call_events {
-                let child_scope = event_scope.fork();
-                let child_agent_id = AgentId::new(format!("subagent-{}", session_id.0));
-                let child_turn_id = TurnId::new(format!("child-{}", turn_id.0));
-                let child_chunk = LlmResponseChunkEvent {
-                    session_id: session_id.clone(),
-                    agent_id: child_agent_id.clone(),
-                    llm_call_id: Some(1),
-                    turn_id: child_turn_id.clone(),
-                    delta: format!("child-delta-{}", session_id.0),
-                };
-                if child_scope
-                    .event_bus()
-                    .publish(
-                        &topics::LLM_RESPONSE_CHUNK,
-                        &child_scope,
-                        "test_runtime",
-                        None,
-                        child_chunk,
-                    )
-                    .await
-                    .is_err()
-                {
-                    return;
-                }
-                let completions: [(Option<u64>, &str); 3] = [
-                    (Some(1), "accepted-streamed-message"),
-                    (Some(2), "accepted-nonstream-message"),
-                    (None, "synthetic-only-message"),
-                ];
-                for (llm_call_id, content) in completions {
-                    let completed = rcode_protocol::LlmResponseCompletedEvent {
-                        session_id: session_id.clone(),
-                        agent_id: agent_id.clone(),
-                        turn_id: turn_id.clone(),
-                        llm_call_id,
-                        message: DialogMessage::assistant(content, Vec::new(), 0),
-                        finish_reason: FinishReason::Stop,
-                        usage: TokenUsage::default(),
-                    };
-                    if event_scope
-                        .event_bus()
-                        .publish(
-                            &topics::LLM_RESPONSE_COMPLETED,
-                            &event_scope,
-                            "test_runtime",
-                            None,
-                            completed,
-                        )
-                        .await
-                        .is_err()
-                    {
-                        return;
-                    }
-                }
-                let child_completed = rcode_protocol::LlmResponseCompletedEvent {
-                    session_id: session_id.clone(),
-                    agent_id: child_agent_id,
-                    turn_id: child_turn_id,
-                    llm_call_id: Some(1),
-                    message: DialogMessage::assistant(
-                        "accepted-child-message",
-                        Vec::new(),
-                        0,
-                    ),
+                    llm_call_id,
+                    message: DialogMessage::assistant(content, Vec::new(), 0),
                     finish_reason: FinishReason::Stop,
                     usage: TokenUsage::default(),
-                };
-                if child_scope
-                    .event_bus()
-                    .publish(
-                        &topics::LLM_RESPONSE_COMPLETED,
-                        &child_scope,
-                        "test_runtime",
-                        None,
-                        child_completed,
-                    )
-                    .await
-                    .is_err()
-                {
-                    return;
                 }
-            }
-            let call_id = format!("call-{}", turn_id.0);
-            let started = ToolCallStartedEvent {
-                session_id: session_id.clone(),
-                agent_id: agent_id.clone(),
-                turn_id: turn_id.clone(),
-                call: ToolCallRequest {
-                    id: call_id.clone(),
-                    name: "echo".to_string(),
-                    arguments: serde_json::Map::new(),
-                },
-            };
-            if event_scope
-                .event_bus()
-                .publish(
-                    &topics::TOOL_CALL_STARTED,
-                    &event_scope,
-                    "test_runtime",
-                    None,
-                    started,
-                )
-                .await
-                .is_err()
-            {
-                return;
-            }
-            let output = ToolOutputChunkEvent {
-                session_id: session_id.clone(),
-                agent_id: agent_id.clone(),
-                turn_id: turn_id.clone(),
-                call_id: call_id.clone(),
-                stream: "stdout".to_string(),
-                chunk: format!("tool-out-{}", session_id.0),
-            };
-            if event_scope
-                .event_bus()
-                .publish(
-                    &topics::TOOL_CALL_OUTPUT_CHUNK,
-                    &event_scope,
-                    "test_runtime",
-                    None,
-                    output,
-                )
-                .await
-                .is_err()
-            {
-                return;
-            }
-            let completed_call = ToolCallCompletedEvent {
-                session_id: session_id.clone(),
-                agent_id: agent_id.clone(),
-                turn_id: turn_id.clone(),
-                result: ToolCallResult {
-                    call_id,
-                    name: "echo".to_string(),
-                    output: format!("tool-{}", session_id.0),
-                    is_error: false,
-                    truncated: false,
-                },
-                duration_ms: 1,
-            };
-            if event_scope
-                .event_bus()
-                .publish(
-                    &topics::TOOL_CALL_COMPLETED,
-                    &event_scope,
-                    "test_runtime",
-                    None,
-                    completed_call,
-                )
-                .await
-                .is_err()
-            {
-                return;
-            }
-            let spawned = SubagentSpawnedEvent {
-                session_id: session_id.clone(),
-                parent_agent_id: agent_id.clone(),
-                child_agent_id: AgentId::new(format!("subagent-{}", session_id.0)),
-                depth: 1,
-                context_mode: ContextMode::Isolated,
-                task_summary: "probe".to_string(),
-            };
-            if event_scope
-                .event_bus()
-                .publish(
-                    &topics::AGENT_SUBAGENT_SPAWNED,
-                    &event_scope,
-                    "test_runtime",
-                    None,
-                    spawned,
-                )
-                .await
-                .is_err()
-            {
-                return;
-            }
-            let subagent_completed = SubagentCompletedEvent {
-                session_id: session_id.clone(),
-                parent_agent_id: agent_id.clone(),
-                child_agent_id: AgentId::new(format!("subagent-{}", session_id.0)),
-                status: TurnCompletionStatus::Completed,
-                output: "done".to_string(),
-                total_usage: TokenUsage::default(),
-                turn_metrics: None,
-            };
-            if event_scope
-                .event_bus()
-                .publish(
-                    &topics::AGENT_SUBAGENT_COMPLETED,
-                    &event_scope,
-                    "test_runtime",
-                    None,
-                    subagent_completed,
-                )
-                .await
-                .is_err()
-            {
-                return;
-            }
-            let completed = TurnCompletedEvent {
-                session_id: session_id.clone(),
-                agent_id: agent_id.clone(),
-                turn_id: turn_id.clone(),
-                status: TurnCompletionStatus::Completed,
-                final_content: Some(format!("final-{}", session_id.0)),
-                error: None,
-                total_usage: TokenUsage {
-                    input_tokens: 3,
-                    output_tokens: 4,
-                    ..TokenUsage::default()
-                },
-                turn_metrics: None,
-            };
-            if event_scope
-                .event_bus()
-                .publish(
-                    &topics::SESSION_TURN_COMPLETED,
-                    &event_scope,
-                    "test_runtime",
-                    None,
-                    completed,
-                )
-                .await
-                .is_err()
-            {
-                return;
-            }
+            );
         }
-    })
+        publish!(
+            &child_scope,
+            &topics::LLM_RESPONSE_COMPLETED,
+            LlmResponseCompletedEvent {
+                session_id: session_id.clone(),
+                agent_id: child_agent_id.clone(),
+                turn_id: child_turn_id,
+                llm_call_id: Some(1),
+                message: DialogMessage::assistant("accepted-child-message", Vec::new(), 0),
+                finish_reason: FinishReason::Stop,
+                usage: TokenUsage::default(),
+            }
+        );
+    }
+
+    let call_id = format!("call-{}", turn_id.0);
+    publish!(
+        scope,
+        &topics::TOOL_CALL_STARTED,
+        ToolCallStartedEvent {
+            session_id: session_id.clone(),
+            agent_id: agent_id.clone(),
+            turn_id: turn_id.clone(),
+            call: ToolCallRequest {
+                id: call_id.clone(),
+                name: "echo".to_string(),
+                arguments: serde_json::Map::new(),
+            },
+        }
+    );
+    publish!(
+        scope,
+        &topics::TOOL_CALL_OUTPUT_CHUNK,
+        ToolOutputChunkEvent {
+            session_id: session_id.clone(),
+            agent_id: agent_id.clone(),
+            turn_id: turn_id.clone(),
+            call_id: call_id.clone(),
+            stream: "stdout".to_string(),
+            chunk: format!("tool-out-{}", session_id.0),
+        }
+    );
+    publish!(
+        scope,
+        &topics::TOOL_CALL_COMPLETED,
+        ToolCallCompletedEvent {
+            session_id: session_id.clone(),
+            agent_id: agent_id.clone(),
+            turn_id: turn_id.clone(),
+            result: ToolCallResult {
+                call_id,
+                name: "echo".to_string(),
+                output: format!("tool-{}", session_id.0),
+                is_error: false,
+                truncated: false,
+            },
+            duration_ms: 1,
+        }
+    );
+    publish!(
+        scope,
+        &topics::AGENT_SUBAGENT_SPAWNED,
+        SubagentSpawnedEvent {
+            session_id: session_id.clone(),
+            parent_agent_id: agent_id.clone(),
+            child_agent_id: child_agent_id.clone(),
+            depth: 1,
+            context_mode: ContextMode::Isolated,
+            task_summary: "probe".to_string(),
+            operation_id: Some(operation_id.clone()),
+        }
+    );
+    publish!(
+        &child_scope,
+        &topics::AGENT_SUBAGENT_COMPLETED,
+        SubagentCompletedEvent {
+            session_id: session_id.clone(),
+            parent_agent_id: agent_id.clone(),
+            child_agent_id,
+            status: TurnCompletionStatus::Completed,
+            output: "done".to_string(),
+            total_usage: TokenUsage::default(),
+            turn_metrics: subagent_metrics,
+            operation_id: Some(operation_id.clone()),
+        }
+    );
+    let completed = TurnCompletedEvent {
+        session_id: session_id.clone(),
+        agent_id,
+        turn_id: turn_id.clone(),
+        status: TurnCompletionStatus::Completed,
+        final_content: Some(format!("final-{}", session_id.0)),
+        error: None,
+        total_usage: TokenUsage {
+            input_tokens: 3,
+            output_tokens: 4,
+            ..TokenUsage::default()
+        },
+        turn_metrics,
+        operation_id: Some(operation_id.clone()),
+    };
+    publish!(
+        scope,
+        &topics::SESSION_TURN_COMPLETED,
+        completed.clone()
+    );
+    Ok(completed)
 }
 
 // --- Test JSON-RPC client over any duplex transport ---
@@ -1005,14 +1453,6 @@ where
     }
 
 
-    async fn assert_no_frame_for(&mut self, duration: Duration) {
-        match tokio::time::timeout(duration, self.read_frame()).await {
-            Err(_) => {}
-            Ok(Ok(Some(frame))) => panic!("unexpected daemon frame: {frame}"),
-            Ok(Ok(None)) => panic!("daemon closed before the assertion window elapsed"),
-            Ok(Err(error)) => panic!("daemon frame read failed: {error}"),
-        }
-    }
 
     /// Asserts the daemon closed this connection without emitting a frame. The timeout is a
     /// failure guard for the positive teardown signal (EOF or reset); it is never the evidence
@@ -1031,19 +1471,67 @@ where
         self.read_until_response(id).await.0
     }
 
-    async fn create_session(&mut self, title: &str) -> String {
+    async fn create_session_with_response(
+        &mut self,
+        title: &str,
+    ) -> (String, Value, Vec<Value>) {
         let id = self
             .send_request(
                 "session.create",
                 json!({ "title": title, "metadata": { "client": title } }),
             )
             .await;
-        let (response, _) = self.read_until_response(id).await;
-        response["result"]["session_id"]
+        let (response, notifications) = self.read_until_response(id).await;
+        assert_operation_envelope(&response);
+        let session_id = response["result"]["outcome"]["session_id"]
             .as_str()
             .expect("session id in create response")
-            .to_string()
+            .to_string();
+        (session_id, response, notifications)
     }
+
+    async fn create_session(&mut self, title: &str) -> String {
+        self.create_session_with_response(title).await.0
+    }
+
+    async fn subscribe_session_events(
+        &mut self,
+        session_id: &str,
+        events: &[&str],
+    ) -> (Value, Vec<Value>) {
+        let id = self
+            .send_request(
+                "events.subscribe",
+                json!({ "session_id": session_id, "events": events }),
+            )
+            .await;
+        self.read_until_response(id).await
+    }
+
+    async fn subscribe_global_events(&mut self, events: &[&str]) -> (Value, Vec<Value>) {
+        let id = self
+            .send_request(
+                "events.subscribe",
+                json!({ "global": true, "events": events }),
+            )
+            .await;
+        self.read_until_response(id).await
+    }
+
+    async fn unsubscribe_session_events(
+        &mut self,
+        session_id: &str,
+        events: &[&str],
+    ) -> (Value, Vec<Value>) {
+        let id = self
+            .send_request(
+                "events.unsubscribe",
+                json!({ "session_id": session_id, "events": events }),
+            )
+            .await;
+        self.read_until_response(id).await
+    }
+
 
     async fn submit_turn(&mut self, session_id: &str, input: &str) -> (Value, Vec<Value>) {
         let id = self
@@ -1070,13 +1558,17 @@ fn assert_isolated_stream(
     let mut chunks = Vec::new();
     let mut methods = std::collections::HashSet::new();
     for notification in notifications {
+        let method = notification["method"].as_str().expect("notification method");
+        methods.insert(method.to_string());
+        if method == "activity.completed" {
+            assert!(notification["params"].get("session_id").is_none());
+            continue;
+        }
         assert_eq!(
             notification_session(notification),
             Some(expected_session),
             "notification leaked another session: {notification}"
         );
-        let method = notification["method"].as_str().expect("notification method");
-        methods.insert(method.to_string());
         if method == "turn.chunk" {
             let params = notification["params"]
                 .as_object()
@@ -1110,21 +1602,25 @@ fn assert_isolated_stream(
     }
     assert!(chunks.contains(&format!("delta-0-{expected_session}")));
     assert!(chunks.contains(&format!("delta-1-{expected_session}")));
+    assert!(methods.contains("session.turn.started"));
+    assert!(methods.contains("session.turn.completed"));
     assert!(methods.contains("tool.event"), "tool.event stream missing");
     assert!(
         methods.contains("subagent.event"),
         "subagent.event stream missing"
     );
-    let output_chunk = format!("tool-out-{expected_session}");
-    assert!(
-        notifications.iter().any(|notification| {
-            notification["method"].as_str() == Some("tool.event")
-                && notification["params"]["topic"].as_str() == Some("tool.call.output_chunk")
-                && notification["params"]["payload"]["chunk"].as_str()
-                    == Some(output_chunk.as_str())
-        }),
-        "tool output stream missing"
-    );
+    assert!(notifications.iter().any(|notification| {
+        notification["method"].as_str() == Some("tool.event")
+            && notification["params"]["topic"].as_str() == Some("tool.call.started")
+    }));
+    assert!(notifications.iter().any(|notification| {
+        notification["method"].as_str() == Some("tool.event")
+            && notification["params"]["topic"].as_str() == Some("tool.call.completed")
+    }));
+    assert!(!notifications.iter().any(|notification| {
+        notification["method"].as_str() == Some("tool.event")
+            && notification["params"]["topic"].as_str() == Some("tool.call.output_chunk")
+    }));
     assert!(!notifications
         .iter()
         .any(|notification| notification_session(notification) == Some(forbidden_session)));
@@ -1334,26 +1830,89 @@ fn find_session_notification<'a>(
     })
 }
 
-fn assert_session_notification(
+fn assert_notification_header(notification: &Value, method: &str) {
+    assert_eq!(notification["jsonrpc"].as_str(), Some("2.0"));
+    assert_eq!(notification["method"].as_str(), Some(method));
+    assert!(notification.get("id").is_none());
+}
+
+fn assert_session_notification(notification: &Value, method: &str, session_id: &str) {
+    assert_notification_header(notification, method);
+    let params = notification["params"]
+        .as_object()
+        .expect("session event params object");
+    assert_eq!(params["session_id"].as_str(), Some(session_id));
+    assert!(params.len() == 1 || params.len() == 2);
+    if let Some(operation_id) = params.get("operation_id") {
+        assert!(operation_id.as_str().is_some());
+    }
+}
+
+fn assert_correlated_session_notification(
     notification: &Value,
     method: &str,
     session_id: &str,
+    operation_id: &str,
 ) {
-    assert_eq!(notification["jsonrpc"].as_str(), Some("2.0"));
-    assert_eq!(notification["method"].as_str(), Some(method));
-    assert!(
-        notification.get("id").is_none(),
-        "session lifecycle frame must be a notification: {notification}"
-    );
-    let params = notification["params"]
-        .as_object()
-        .expect("session lifecycle params must be an object");
+    assert_session_notification(notification, method, session_id);
+    assert_eq!(notification["params"]["operation_id"].as_str(), Some(operation_id));
+}
+
+fn turn_completed_outcome(response: &Value) -> TurnCompletedEvent {
+    serde_json::from_value(response["result"]["outcome"].clone())
+        .expect("typed turn completion outcome")
+}
+
+fn expected_turn_started_event(completed: &TurnCompletedEvent) -> TurnStartedEvent {
+    TurnStartedEvent {
+        session_id: completed.session_id.clone(),
+        agent_id: completed.agent_id.clone(),
+        turn_id: completed.turn_id.clone(),
+        config_version: 1,
+        operation_id: completed.operation_id.clone(),
+    }
+}
+
+fn assert_turn_started_notification(notification: &Value, expected: &TurnStartedEvent) {
+    assert_notification_header(notification, "session.turn.started");
+    let params = notification["params"].clone();
+    let event: TurnStartedEvent =
+        serde_json::from_value(params.clone()).expect("typed turn.started params");
+    assert_eq!(&event, expected);
     assert_eq!(
-        params.len(),
-        1,
-        "session lifecycle params must contain only session_id: {notification}"
+        params,
+        serde_json::to_value(expected).expect("serialize expected turn.started event")
     );
-    assert_eq!(params["session_id"].as_str(), Some(session_id));
+}
+
+fn assert_correlated_turn_started_notification(
+    notification: &Value,
+    expected: &TurnStartedEvent,
+    operation_id: &str,
+) {
+    assert_turn_started_notification(notification, expected);
+    assert_eq!(notification["params"]["operation_id"], json!(operation_id));
+}
+
+fn assert_turn_completed_notification(notification: &Value, expected: &TurnCompletedEvent) {
+    assert_notification_header(notification, "session.turn.completed");
+    let params = notification["params"].clone();
+    let event: TurnCompletedEvent =
+        serde_json::from_value(params.clone()).expect("typed turn.completed params");
+    assert_eq!(&event, expected);
+    assert_eq!(
+        params,
+        serde_json::to_value(expected).expect("serialize expected turn.completed event")
+    );
+}
+
+fn assert_correlated_turn_completed_notification(
+    notification: &Value,
+    expected: &TurnCompletedEvent,
+    operation_id: &str,
+) {
+    assert_turn_completed_notification(notification, expected);
+    assert_eq!(notification["params"]["operation_id"], json!(operation_id));
 }
 
 fn find_status_notification<'a>(
@@ -1375,19 +1934,33 @@ fn assert_status_notification(
 ) {
     assert_eq!(notification["jsonrpc"].as_str(), Some("2.0"));
     assert_eq!(notification["method"].as_str(), Some("status.updated"));
-    assert!(
-        notification.get("id").is_none(),
-        "status update must be a notification: {notification}"
-    );
-    let expected_params = match (session_id, key) {
-        (Some(session_id), Some(key)) => json!({ "session_id": session_id, "key": key }),
-        (Some(session_id), None) => json!({ "session_id": session_id }),
-        (None, Some(key)) => json!({ "key": key }),
-        (None, None) => json!({}),
-    };
+    assert!(notification.get("id").is_none());
     assert_eq!(
-        notification["params"], expected_params,
-        "status update must contain only its optional scope and key: {notification}"
+        notification["params"],
+        json!({ "session_id": session_id, "key": key }),
+        "status.updated always serializes its optional fields"
+    );
+}
+
+fn assert_operation_envelope(response: &Value) -> &str {
+    let result = response["result"]
+        .as_object()
+        .expect("business action result envelope");
+    assert_eq!(result.len(), 2);
+    let operation_id = result["operation_id"]
+        .as_str()
+        .expect("opaque operation id");
+    assert!(!operation_id.is_empty());
+    assert!(result.contains_key("outcome"));
+    operation_id
+}
+
+fn assert_fixed_error(response: &Value, code: i64, message: &str) {
+    assert_eq!(response["error"]["code"], json!(code));
+    assert_eq!(response["error"]["message"], json!(message));
+    assert!(
+        response["error"].get("data").is_none(),
+        "pre-admission and query errors have no operation correlation"
     );
 }
 
@@ -1395,7 +1968,7 @@ fn assert_status_notification(
 // --- DMN-ACC-01 / DMN-EXC-04: two concurrent clients, ephemeral TCP endpoint ---
 
 #[tokio::test]
-async fn tcp_ephemeral_endpoint_isolates_client_session_streams() {
+async fn tcp_ephemeral_endpoint_isolates_explicit_session_streams() {
     let config = DaemonConfig {
         transport: DaemonTransport::TcpLoopback { port: 0 },
         max_connections: 8,
@@ -1404,7 +1977,8 @@ async fn tcp_ephemeral_endpoint_isolates_client_session_streams() {
         ..DaemonConfig::default()
     };
     let scope = Scope::new_root(document(&config));
-    let controller = Arc::new(MockController::default());
+    let controller = Arc::new(MockController::new(&scope));
+    controller.configure_turn_fixture(2, true);
     scope
         .register_service::<dyn SessionController>(controller.clone())
         .expect("register session controller");
@@ -1412,42 +1986,161 @@ async fn tcp_ephemeral_endpoint_isolates_client_session_streams() {
     let extension = Arc::new(FrontendDaemonExtension::new());
     assert_eq!(extension.bound_endpoint(), None);
     extension.init(&scope).await.expect("init daemon");
+    assert_eq!(extension.bound_endpoint(), None);
+    scope
+        .config_store()
+        .freeze_startup()
+        .expect("freeze config store");
+    extension
+        .post_init(&scope)
+        .await
+        .expect("post-init daemon");
     let addr = tcp_endpoint(extension.as_ref());
     assert_eq!(addr.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
-    assert_ne!(addr.port(), 0, "ephemeral port must be resolved in init");
+    assert_ne!(addr.port(), 0, "ephemeral port must be resolved in post_init");
 
-    let runtime = spawn_fake_runtime(&scope, 2, true);
     let run_task = spawn_run(&extension, &scope);
-
     let mut alpha = tcp_client(addr).await;
     let mut beta = tcp_client(addr).await;
-    let alpha_session = alpha.create_session("alpha").await;
-    let beta_session = beta.create_session("beta").await;
+    let (alpha_session, alpha_create, alpha_create_notes) =
+        alpha.create_session_with_response("alpha").await;
+    let (beta_session, beta_create, beta_create_notes) =
+        beta.create_session_with_response("beta").await;
+    let alpha_create_operation = assert_operation_envelope(&alpha_create).to_string();
+    let beta_create_operation = assert_operation_envelope(&beta_create).to_string();
+    assert_ne!(alpha_create_operation, beta_create_operation);
+    assert!(alpha_create_notes.is_empty(), "create does not enroll its caller");
+    assert!(beta_create_notes.is_empty(), "create does not enroll its caller");
     assert_ne!(alpha_session, beta_session);
     assert_eq!(controller.sessions().len(), 2);
 
-    let ((alpha_response, alpha_notifications), (beta_response, beta_notifications)) = tokio::join!(
-        alpha.submit_turn(&alpha_session, "alpha input"),
-        beta.submit_turn(&beta_session, "beta input"),
+    let selected_events = [
+        "activity.completed",
+        "session.turn.completed",
+        "session.turn.started",
+        "subagent.event",
+        "tool.event",
+        "turn.call.completed",
+        "turn.chunk",
+    ];
+    let (alpha_subscribe, alpha_subscribe_notes) = alpha
+        .subscribe_session_events(&alpha_session, &selected_events)
+        .await;
+    let (beta_subscribe, beta_subscribe_notes) = beta
+        .subscribe_session_events(&beta_session, &selected_events)
+        .await;
+    assert_eq!(
+        alpha_subscribe["result"]["scope"],
+        json!({ "session_id": alpha_session })
+    );
+    assert_eq!(
+        beta_subscribe["result"]["scope"],
+        json!({ "session_id": beta_session })
+    );
+    assert_eq!(
+        alpha_subscribe["result"]["events"],
+        json!(selected_events)
+    );
+    assert_eq!(
+        beta_subscribe["result"]["events"],
+        json!(selected_events)
+    );
+    assert!(alpha_subscribe_notes.is_empty());
+    assert!(beta_subscribe_notes.is_empty());
+
+    let ((alpha_response, mut alpha_notifications), (beta_response, mut beta_notifications)) =
+        tokio::join!(
+            alpha.submit_turn(&alpha_session, "alpha input"),
+            beta.submit_turn(&beta_session, "beta input"),
+        );
+    let alpha_operation = assert_operation_envelope(&alpha_response).to_string();
+    let beta_operation = assert_operation_envelope(&beta_response).to_string();
+    assert_ne!(alpha_operation, beta_operation);
+    let alpha_completed = turn_completed_outcome(&alpha_response);
+    let beta_completed = turn_completed_outcome(&beta_response);
+    assert_eq!(
+        alpha_response["result"]["outcome"]["operation_id"],
+        json!(alpha_operation)
+    );
+    assert_eq!(
+        beta_response["result"]["outcome"]["operation_id"],
+        json!(beta_operation)
+    );
+    assert_eq!(
+        alpha_response["result"]["outcome"]["session_id"].as_str(),
+        Some(alpha_session.as_str())
+    );
+    assert_eq!(
+        alpha_response["result"]["outcome"]["status"].as_str(),
+        Some("completed")
+    );
+    assert_eq!(
+        alpha_response["result"]["outcome"]["final_content"].as_str(),
+        Some(format!("final-{alpha_session}").as_str())
+    );
+    assert_eq!(
+        beta_response["result"]["outcome"]["session_id"].as_str(),
+        Some(beta_session.as_str())
     );
 
+    extension
+        .quiesce(&scope, QuiescePhase::DrainObservers)
+        .await
+        .expect("drain observer queues");
+    while alpha_notifications.len() < 13 {
+        alpha_notifications.push(alpha.read_next_frame().await);
+    }
+    while beta_notifications.len() < 13 {
+        beta_notifications.push(beta.read_next_frame().await);
+    }
     assert_isolated_stream(&alpha_notifications, &alpha_session, &beta_session);
     assert_isolated_stream(&beta_notifications, &beta_session, &alpha_session);
     assert_call_identity_notifications(&alpha_notifications, &alpha_session);
     assert_call_identity_notifications(&beta_notifications, &beta_session);
-    assert_eq!(
-        alpha_response["result"]["session_id"].as_str(),
-        Some(alpha_session.as_str())
+    let alpha_terminal = find_session_notification(
+        &alpha_notifications,
+        "session.turn.completed",
+        &alpha_session,
+    )
+    .expect("terminal event is explicitly subscribed");
+    assert_correlated_turn_completed_notification(alpha_terminal, &alpha_completed, &alpha_operation);
+    let alpha_started = find_session_notification(
+        &alpha_notifications,
+        "session.turn.started",
+        &alpha_session,
+    )
+    .expect("correlated started event is explicitly subscribed");
+    assert_correlated_turn_started_notification(
+        alpha_started,
+        &expected_turn_started_event(&alpha_completed),
+        &alpha_operation,
     );
-    assert_eq!(alpha_response["result"]["status"].as_str(), Some("completed"));
-    assert_eq!(
-        alpha_response["result"]["final_content"].as_str(),
-        Some(format!("final-{alpha_session}").as_str())
+    let beta_terminal = find_session_notification(
+        &beta_notifications,
+        "session.turn.completed",
+        &beta_session,
+    )
+    .expect("beta terminal event is explicitly subscribed");
+    assert_correlated_turn_completed_notification(beta_terminal, &beta_completed, &beta_operation);
+    let beta_started = find_session_notification(
+        &beta_notifications,
+        "session.turn.started",
+        &beta_session,
+    )
+    .expect("beta started event is explicitly subscribed");
+    assert_correlated_turn_started_notification(
+        beta_started,
+        &expected_turn_started_event(&beta_completed),
+        &beta_operation,
     );
-    assert_eq!(
-        beta_response["result"]["session_id"].as_str(),
-        Some(beta_session.as_str())
-    );
+    let alpha_activity = alpha_notifications
+        .iter()
+        .find(|notification| notification["method"].as_str() == Some("activity.completed"))
+        .expect("session-scoped activity event is explicitly subscribed");
+    assert_eq!(alpha_activity["params"]["operation_id"], json!(alpha_operation));
+    assert_eq!(alpha_activity["params"]["kind"], json!("turn.submit"));
+    assert_eq!(alpha_activity["params"]["status"], json!("succeeded"));
+    assert!(alpha_activity["params"].get("session_id").is_none());
 
     scope.request_shutdown();
     finish_run(run_task).await.expect("graceful daemon shutdown");
@@ -1455,13 +2148,12 @@ async fn tcp_ephemeral_endpoint_isolates_client_session_streams() {
         TcpStream::connect(addr).await.is_err(),
         "TCP listener must be closed after shutdown"
     );
-    runtime.abort();
 }
 
 // --- DMN-ACC-01 / DMN-API-03: stdio transport over injected streams ---
 
 #[tokio::test]
-async fn stdio_ndjson_rpc_methods_generate_and_preserve_turn_ids() {
+async fn stdio_ndjson_rpc_methods_return_typed_operation_outcomes() {
     let config = DaemonConfig {
         transport: DaemonTransport::StdioNdjson,
         max_connections: 2,
@@ -1470,14 +2162,15 @@ async fn stdio_ndjson_rpc_methods_generate_and_preserve_turn_ids() {
         ..DaemonConfig::default()
     };
     let scope = Scope::new_root(document(&config));
-    let controller = Arc::new(MockController::default());
+    let controller = Arc::new(MockController::new(&scope));
+    controller.configure_turn_fixture(1, false);
     scope
         .register_service::<dyn SessionController>(controller.clone())
         .expect("register session controller");
-    let reloader = Arc::new(MockReloader::default());
+    let reloader = Arc::new(MockReloader::new(&scope));
     scope
-        .register_service::<dyn ConfigReloader>(reloader.clone())
-        .expect("register config reloader");
+        .register_service::<dyn OperationReloader>(reloader.clone())
+        .expect("register operation reloader");
     scope
         .register_service::<dyn MetricsReader>(Arc::new(MockMetrics {
             snapshot: AgentMetrics {
@@ -1488,48 +2181,84 @@ async fn stdio_ndjson_rpc_methods_generate_and_preserve_turn_ids() {
         .expect("register metrics reader");
 
     let extension = Arc::new(FrontendDaemonExtension::new());
-    extension.init(&scope).await.expect("init daemon");
+    initialize_daemon(&extension, &scope).await;
     assert_eq!(extension.bound_endpoint(), Some(BoundEndpoint::Stdio));
-
-    let runtime = spawn_fake_runtime(&scope, 1, false);
-    let (client_stream, server_stream) = tokio::io::duplex(1 << 20);
-    let (server_reader, server_writer) = tokio::io::split(server_stream);
-    let serve_extension = Arc::clone(&extension);
-    let serve_scope = scope.clone();
-    let serve_task = spawn_gracefully(&extension, &scope, async move {
-        serve_extension
-            .serve_stdio_for_test(serve_scope, server_reader, server_writer)
-            .await
-    });
-    let (client_reader, client_writer) = tokio::io::split(client_stream);
-    let mut client = JsonClient::new(client_reader, client_writer);
+    let run_task = spawn_run(&extension, &scope);
+    let (mut client, serve_task) = official_stdio_client(&extension, &scope).await;
 
     let health = client.health().await;
     assert_eq!(health["result"]["status"].as_str(), Some("ok"));
     assert_eq!(health["result"]["config_version"], 1);
     assert_eq!(health["result"]["metrics"]["total_turns"], 5);
 
-    let session_id = client.create_session("stdio").await;
+    let (session_id, create, create_notifications) =
+        client.create_session_with_response("stdio").await;
+    let create_operation = assert_operation_envelope(&create).to_string();
+    assert!(create_notifications.is_empty());
     let list_id = client.send_request("session.list", json!({})).await;
     let (list, _) = client.read_until_response(list_id).await;
     let listed = list["result"].as_array().expect("session list array");
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0]["session_id"].as_str(), Some(session_id.as_str()));
 
-    let (response, notifications) = client.submit_turn(&session_id, "stdio input").await;
-    assert_eq!(response["result"]["status"].as_str(), Some("completed"));
+    let (subscribe, _) = client
+        .subscribe_session_events(
+            &session_id,
+            &[
+                "activity.completed",
+                "session.turn.completed",
+                "session.turn.started",
+            ],
+        )
+        .await;
+    assert_eq!(subscribe["result"]["scope"], json!({ "session_id": session_id }));
+
+    let (turn, mut turn_notifications) = client.submit_turn(&session_id, "stdio input").await;
+    let turn_operation = assert_operation_envelope(&turn).to_string();
+    assert_ne!(create_operation, turn_operation);
+    let completed = turn_completed_outcome(&turn);
     assert_eq!(
-        response["result"]["session_id"].as_str(),
+        turn["result"]["outcome"]["operation_id"],
+        json!(turn_operation)
+    );
+    assert_eq!(
+        turn["result"]["outcome"]["status"].as_str(),
+        Some("completed")
+    );
+    assert_eq!(
+        turn["result"]["outcome"]["session_id"].as_str(),
         Some(session_id.as_str()),
         "turn.submit must use the supplied session_id verbatim"
     );
-    let rpc_turn = response["result"]["turn_id"]
+    let rpc_turn = turn["result"]["outcome"]["turn_id"]
         .as_str()
         .expect("turn completion must carry the generated turn_id");
     generated_turn_uuid(&TurnId::new(rpc_turn));
-    assert!(notifications
-        .iter()
-        .all(|notification| notification_session(notification) == Some(session_id.as_str())));
+    extension
+        .quiesce(&scope, QuiescePhase::DrainObservers)
+        .await
+        .expect("drain turn notifications");
+    while turn_notifications.len() < 3 {
+        turn_notifications.push(client.read_next_frame().await);
+    }
+    let terminal = find_session_notification(
+        &turn_notifications,
+        "session.turn.completed",
+        &session_id,
+    )
+    .expect("turn terminal event has an explicit subscription");
+    assert_correlated_turn_completed_notification(terminal, &completed, &turn_operation);
+    let started = find_session_notification(
+        &turn_notifications,
+        "session.turn.started",
+        &session_id,
+    )
+    .expect("turn started event has an explicit subscription");
+    assert_correlated_turn_started_notification(
+        started,
+        &expected_turn_started_event(&completed),
+        &turn_operation,
+    );
 
     let cancel_id = client
         .send_request(
@@ -1538,7 +2267,9 @@ async fn stdio_ndjson_rpc_methods_generate_and_preserve_turn_ids() {
         )
         .await;
     let (cancel, _) = client.read_until_response(cancel_id).await;
-    assert_eq!(cancel["result"], json!(true));
+    let cancel_operation = assert_operation_envelope(&cancel).to_string();
+    assert_eq!(cancel["result"]["outcome"], json!({ "accepted": true }));
+    assert_ne!(turn_operation, cancel_operation);
 
     let close_id = client
         .send_request(
@@ -1546,24 +2277,34 @@ async fn stdio_ndjson_rpc_methods_generate_and_preserve_turn_ids() {
             json!({ "session_id": session_id.as_str(), "reason": "bye" }),
         )
         .await;
-    let (close, _) = client.read_until_response(close_id).await;
-    assert_eq!(close["result"], json!({ "closed": true }));
+    let (close, close_notifications) = client.read_until_response(close_id).await;
+    let close_operation = assert_operation_envelope(&close).to_string();
+    assert_eq!(close["result"]["outcome"], json!({ "closed": true }));
+    assert!(close_notifications.iter().all(|notification| {
+        notification["method"].as_str() != Some("session.deleted")
+    }));
 
+    let (global_subscribe, _) = client
+        .subscribe_global_events(&["activity.completed"])
+        .await;
+    assert_eq!(global_subscribe["result"]["scope"], json!({ "global": true }));
     let reload_id = client.send_request("config.reload", json!({})).await;
     let (reload, _) = client.read_until_response(reload_id).await;
-    assert_eq!(reload["result"]["status"].as_str(), Some("Applied"));
-    assert_eq!(reload["result"]["version"], json!(11));
-    assert_eq!(reload["result"]["pending_paths"], json!([]));
+    let reload_operation = assert_operation_envelope(&reload).to_string();
+    assert_eq!(reload["result"]["outcome"]["status"].as_str(), Some("Applied"));
+    assert_eq!(reload["result"]["outcome"]["version"], json!(11));
+    assert_eq!(reload["result"]["outcome"]["pending_paths"], json!([]));
+    assert_ne!(close_operation, reload_operation);
 
     let unknown_id = client.send_request("does.not_exist", json!({})).await;
     let (unknown, _) = client.read_until_response(unknown_id).await;
-    assert_eq!(unknown["error"]["code"], json!(-32601));
+    assert_fixed_error(&unknown, -32601, "Method not found");
 
     let invalid_id = client
         .send_request("turn.submit", json!({ "session_id": session_id.as_str() }))
         .await;
     let (invalid, _) = client.read_until_response(invalid_id).await;
-    assert_eq!(invalid["error"]["code"], json!(-32602));
+    assert_fixed_error(&invalid, -32602, "Invalid params");
 
     assert_eq!(reloader.calls.load(Ordering::SeqCst), 1);
     assert_eq!(
@@ -1576,10 +2317,10 @@ async fn stdio_ndjson_rpc_methods_generate_and_preserve_turn_ids() {
     );
 
     scope.request_shutdown();
+    finish_run(run_task).await.expect("graceful daemon shutdown");
     finish_run(serve_task)
         .await
         .expect("stdio connection shutdown");
-    runtime.abort();
 }
 
 #[tokio::test]
@@ -1643,99 +2384,209 @@ async fn status_get_returns_empty_without_a_registry() {
 
 // Spec: DMN-ACC-14.
 #[tokio::test]
-async fn command_rpc_lists_completes_and_executes_shared_commands() {
+async fn command_rpc_classifies_queries_and_actions_from_parsed_arguments() {
     let config = DaemonConfig {
         transport: DaemonTransport::StdioNdjson,
         ..DaemonConfig::default()
     };
     let scope = Scope::new_root(document(&config));
+    let controller = Arc::new(MockController::new(&scope));
     scope
-        .register_service::<dyn SessionController>(Arc::new(MockController::default()))
+        .register_service::<dyn SessionController>(controller.clone())
         .expect("register session controller");
+    let command_calls = Arc::new(AtomicU64::new(0));
+    let command_contexts = Arc::new(Mutex::new(Vec::new()));
     let registry = Arc::new(CommandRegistry::new());
     registry
         .register(Arc::new(SessionContextCommand {
             spec: CommandSpec {
-                name: "/focus".to_string(),
-                aliases: vec!["/f".to_string()],
-                usage: "/focus <session_id>".to_string(),
-                summary: "select a session".to_string(),
-                takes_argument: true,
-                arg_kind: CommandArgKind::SessionId,
+                name: "/drop".to_string(),
+                aliases: Vec::new(),
+                usage: "/drop [<target> confirm | confirm]".to_string(),
+                summary: "drop a target or focus confirmation".to_string(),
+                grammar: CommandGrammar {
+                    alternatives: vec![
+                        CommandAlternative {
+                            arguments: vec![
+                                CommandArgSpec {
+                                    name: "target".to_string(),
+                                    kind: CommandArgKind::SessionId,
+                                    cardinality: CommandArgCardinality::Required,
+                                    candidate_source: Some(CommandCandidateSource::Sessions),
+                                },
+                                CommandArgSpec {
+                                    name: "confirmation".to_string(),
+                                    kind: CommandArgKind::Literal {
+                                        value: "confirm".to_string(),
+                                    },
+                                    cardinality: CommandArgCardinality::Required,
+                                    candidate_source: None,
+                                },
+                            ],
+                        },
+                        CommandAlternative {
+                            arguments: vec![CommandArgSpec {
+                                name: "intent".to_string(),
+                                kind: CommandArgKind::Literal {
+                                    value: "confirm".to_string(),
+                                },
+                                cardinality: CommandArgCardinality::Required,
+                                candidate_source: None,
+                            }],
+                        },
+                    ],
+                },
             },
+            calls: Arc::clone(&command_calls),
+            contexts: Arc::clone(&command_contexts),
+            controller: Arc::clone(&controller),
         }))
-        .expect("register focus command");
+        .expect("register drop command");
     scope
         .register_service::<CommandRegistry>(registry)
         .expect("register command registry");
-    let (mut client, serve_task) = creator_client(&scope).await;
-    let session_id = client.create_session("commands").await;
+    let extension = Arc::new(FrontendDaemonExtension::new());
+    initialize_daemon(&extension, &scope).await;
+    let (mut client, serve_task) = official_stdio_client(&extension, &scope).await;
+    let session_id = client.create_session("café").await;
+    let (subscribe, subscribe_notes) = client
+        .subscribe_session_events(&session_id, &["activity.completed", "session.deleted"])
+        .await;
+    assert_eq!(subscribe["result"]["scope"], json!({ "session_id": session_id }));
+    assert!(subscribe_notes.is_empty());
 
     let list_id = client.send_request("command.list", json!({})).await;
     let (list, _) = client.read_until_response(list_id).await;
     let specs = list["result"].as_array().expect("command spec array");
-    assert!(specs.iter().any(|spec| {
-        spec["name"].as_str() == Some("/focus") && spec["aliases"] == json!(["/f"])
-    }));
-    assert!(specs
+    let drop_spec = specs
         .iter()
-        .any(|spec| spec["name"].as_str() == Some("/help")));
-
-    let alias_id = client
-        .send_request("command.complete", json!({ "input": "/f" }))
-        .await;
-    let (alias_completion, _) = client.read_until_response(alias_id).await;
+        .find(|spec| spec["name"] == json!("/drop"))
+        .expect("shared drop command");
     assert_eq!(
-        alias_completion["result"]["candidates"][0]["insert_text"],
-        json!("/focus")
+        drop_spec["usage"],
+        json!("/drop [<target> confirm | confirm]")
     );
-    assert_eq!(alias_completion["result"]["replace_range"], json!([0, 2]));
+    assert_eq!(
+        drop_spec["grammar"]["alternatives"][0]["arguments"][0],
+        json!({
+            "name": "target",
+            "kind": { "kind": "session_id" },
+            "cardinality": "required",
+            "candidate_source": { "kind": "sessions" },
+        })
+    );
+    assert!(drop_spec.get("takes_argument").is_none());
+    assert!(drop_spec.get("arg_kind").is_none());
+    assert!(specs.iter().any(|spec| spec["name"].as_str() == Some("/help")));
+    assert!(!specs.iter().any(|spec| spec["name"] == json!("/config")));
 
-    let session_completion_id = client
+    let completion_id = client
         .send_request(
             "command.complete",
-            json!({ "input": "/focus ", "session_id": session_id.as_str() }),
+            json!({ "input": "/drop ", "session_id": session_id }),
         )
         .await;
-    let (session_completion, _) = client.read_until_response(session_completion_id).await;
-    let candidates = session_completion["result"]["candidates"]
+    let (completion, _) = client.read_until_response(completion_id).await;
+    let candidates = completion["result"]["candidates"]
         .as_array()
-        .expect("session completion candidates");
-    assert_eq!(candidates.len(), 1);
-    assert_eq!(candidates[0]["insert_text"], json!(session_id));
-    assert_eq!(
-        candidates[0]["label"],
-        json!(format!("{session_id} (commands) [*]"))
-    );
-    assert_eq!(
-        session_completion["result"]["replace_range"],
-        json!([7, 7])
-    );
+        .expect("completion candidates");
+    assert!(candidates
+        .iter()
+        .any(|candidate| candidate["insert_text"] == json!("confirm")));
+    assert!(candidates
+        .iter()
+        .any(|candidate| candidate["insert_text"] == json!(session_id)));
 
-    let execute_id = client
+    let query_id = client
+        .send_request(
+            "command.execute",
+            json!({ "input": "/drop confirm", "session_id": session_id }),
+        )
+        .await;
+    let (query, query_notifications) = client.read_until_response(query_id).await;
+    assert!(query["result"].get("operation_id").is_none());
+    assert_eq!(query["result"]["content"], json!(format!("context={session_id}; args=confirm")));
+    assert_eq!(query["result"]["extra"]["deleted_session_id"], json!(session_id));
+    assert!(query_notifications.is_empty());
+    assert_eq!(lock_or_recover(&command_contexts).as_slice(), &[None]);
+
+    let action_id = client
         .send_request(
             "command.execute",
             json!({
-                "input": format!("/focus {session_id}"),
-                "session_id": session_id.as_str(),
+                "input": format!("/drop \"{session_id}\" confirm"),
+                "session_id": session_id,
             }),
         )
         .await;
-    let (execute, _) = client.read_until_response(execute_id).await;
+    let (action, mut action_notifications) = client.read_until_response(action_id).await;
+    let action_operation = assert_operation_envelope(&action).to_string();
     assert_eq!(
-        execute["result"]["content"],
-        json!(format!("context={session_id}; args={session_id}"))
+        action["result"]["outcome"]["content"],
+        json!(format!("context={session_id}; args={session_id} confirm"))
     );
-    assert_eq!(execute["result"]["is_error"], json!(false));
+    assert_eq!(action["result"]["outcome"]["is_error"], json!(false));
+    assert_eq!(
+        action["result"]["outcome"]["extra"]["deleted_session_id"],
+        json!(session_id)
+    );
+    assert!(action_notifications
+        .iter()
+        .all(|notification| notification["method"].as_str() != Some("session.deleted")));
+    extension
+        .quiesce(&scope, QuiescePhase::DrainObservers)
+        .await
+        .expect("drain command activity");
+    while action_notifications
+        .iter()
+        .filter(|notification| notification["method"].as_str() == Some("activity.completed"))
+        .count()
+        < 1
+    {
+        action_notifications.push(client.read_next_frame().await);
+    }
+    let activities: Vec<_> = action_notifications
+        .iter()
+        .filter(|notification| notification["method"].as_str() == Some("activity.completed"))
+        .collect();
+    assert_eq!(activities.len(), 1, "query output never creates activity");
+    assert_eq!(activities[0]["params"]["operation_id"], json!(action_operation));
+    assert_eq!(activities[0]["params"]["kind"], json!("test.action"));
+    assert_eq!(activities[0]["params"]["status"], json!("succeeded"));
+    assert_eq!(
+        lock_or_recover(&command_contexts).as_slice(),
+        &[None, Some((action_operation.clone(), true))]
+    );
+    assert_eq!(command_calls.load(Ordering::SeqCst), 2);
+
+    let rejected_id = client
+        .send_request(
+            "command.execute",
+            json!({
+                "input": format!("/drop \"{session_id}\" confirm extra"),
+                "session_id": session_id,
+            }),
+        )
+        .await;
+    let (rejected, _) = client.read_until_response(rejected_id).await;
+    assert_fixed_error(&rejected, -32602, "Invalid params");
+    assert_eq!(command_calls.load(Ordering::SeqCst), 2);
+
+    let unknown_id = client
+        .send_request("command.execute", json!({ "input": "/unknown" }))
+        .await;
+    let (unknown, _) = client.read_until_response(unknown_id).await;
+    assert_fixed_error(&unknown, -32000, "Operation failed");
 
     let help_id = client
         .send_request("command.execute", json!({ "input": "/help" }))
         .await;
     let (help, _) = client.read_until_response(help_id).await;
+    assert!(help["result"].get("operation_id").is_none());
     assert!(help["result"]["content"]
         .as_str()
         .expect("help content")
-        .contains("/focus <session_id>"));
+        .contains("/drop [<target> confirm | confirm]"));
 
     scope.request_shutdown();
     finish_run(serve_task)
@@ -1752,7 +2603,7 @@ async fn command_rpc_handles_missing_registry() {
     };
     let scope = Scope::new_root(document(&config));
     scope
-        .register_service::<dyn SessionController>(Arc::new(MockController::default()))
+        .register_service::<dyn SessionController>(Arc::new(MockController::new(&scope)))
         .expect("register session controller");
     let (mut client, serve_task) = creator_client(&scope).await;
 
@@ -1770,11 +2621,7 @@ async fn command_rpc_handles_missing_registry() {
         .send_request("command.execute", json!({ "input": "/help" }))
         .await;
     let (execute, _) = client.read_until_response(execute_id).await;
-    assert_eq!(execute["error"]["code"], json!(-32603));
-    assert_eq!(
-        execute["error"]["message"],
-        json!("command registry not registered")
-    );
+    assert_fixed_error(&execute, -32603, "Internal error");
 
     scope.request_shutdown();
     finish_run(serve_task)
@@ -1790,12 +2637,13 @@ async fn session_update_model_sets_clears_and_preserves_metadata() {
         ..DaemonConfig::default()
     };
     let scope = Scope::new_root(document(&config));
-    let controller = Arc::new(MockController::default());
+    let controller = Arc::new(MockController::new(&scope));
     scope
         .register_service::<dyn SessionController>(controller.clone())
         .expect("register session controller");
     let (mut client, serve_task) = creator_client(&scope).await;
     let session_id = client.create_session("models").await;
+    let mut operation_ids = std::collections::HashSet::new();
 
     let set_id = client
         .send_request(
@@ -1808,13 +2656,14 @@ async fn session_update_model_sets_clears_and_preserves_metadata() {
         )
         .await;
     let (set, _) = client.read_until_response(set_id).await;
-    assert_eq!(set["result"]["session_id"], json!(session_id));
-    assert_eq!(set["result"]["metadata"]["model"], json!("provider/model:high"));
+    assert!(operation_ids.insert(assert_operation_envelope(&set).to_string()));
+    assert_eq!(set["result"]["outcome"]["session_id"], json!(session_id));
+    assert_eq!(set["result"]["outcome"]["metadata"]["model"], json!("provider/model:high"));
     assert_eq!(
-        set["result"]["metadata"]["model_fallbacks"],
+        set["result"]["outcome"]["metadata"]["model_fallbacks"],
         json!("backup/first:low,backup/second")
     );
-    assert_eq!(set["result"]["metadata"]["client"], json!("models"));
+    assert_eq!(set["result"]["outcome"]["metadata"]["client"], json!("models"));
 
     let model_only_id = client
         .send_request(
@@ -1823,9 +2672,13 @@ async fn session_update_model_sets_clears_and_preserves_metadata() {
         )
         .await;
     let (model_only, _) = client.read_until_response(model_only_id).await;
-    assert_eq!(model_only["result"]["metadata"]["model"], json!("provider/next:medium"));
+    assert!(operation_ids.insert(assert_operation_envelope(&model_only).to_string()));
     assert_eq!(
-        model_only["result"]["metadata"]["model_fallbacks"],
+        model_only["result"]["outcome"]["metadata"]["model"],
+        json!("provider/next:medium")
+    );
+    assert_eq!(
+        model_only["result"]["outcome"]["metadata"]["model_fallbacks"],
         json!("backup/first:low,backup/second")
     );
 
@@ -1839,9 +2692,13 @@ async fn session_update_model_sets_clears_and_preserves_metadata() {
         )
         .await;
     let (fallbacks_only, _) = client.read_until_response(fallbacks_only_id).await;
-    assert_eq!(fallbacks_only["result"]["metadata"]["model"], json!("provider/next:medium"));
+    assert!(operation_ids.insert(assert_operation_envelope(&fallbacks_only).to_string()));
     assert_eq!(
-        fallbacks_only["result"]["metadata"]["model_fallbacks"],
+        fallbacks_only["result"]["outcome"]["metadata"]["model"],
+        json!("provider/next:medium")
+    );
+    assert_eq!(
+        fallbacks_only["result"]["outcome"]["metadata"]["model_fallbacks"],
         json!("backup/third")
     );
 
@@ -1856,7 +2713,8 @@ async fn session_update_model_sets_clears_and_preserves_metadata() {
         )
         .await;
     let (cleared, _) = client.read_until_response(clear_id).await;
-    let cleared_metadata = &cleared["result"]["metadata"];
+    assert!(operation_ids.insert(assert_operation_envelope(&cleared).to_string()));
+    let cleared_metadata = &cleared["result"]["outcome"]["metadata"];
     assert!(cleared_metadata.get("model").is_none());
     assert!(cleared_metadata.get("model_fallbacks").is_none());
     assert_eq!(cleared_metadata["client"], json!("models"));
@@ -1871,8 +2729,9 @@ async fn session_update_model_sets_clears_and_preserves_metadata() {
         )
         .await;
     let (set_fallbacks, _) = client.read_until_response(set_fallbacks_id).await;
+    assert!(operation_ids.insert(assert_operation_envelope(&set_fallbacks).to_string()));
     assert_eq!(
-        set_fallbacks["result"]["metadata"]["model_fallbacks"],
+        set_fallbacks["result"]["outcome"]["metadata"]["model_fallbacks"],
         json!("backup/fourth")
     );
     let clear_empty_fallbacks_id = client
@@ -1882,13 +2741,15 @@ async fn session_update_model_sets_clears_and_preserves_metadata() {
         )
         .await;
     let (empty_fallbacks_cleared, _) = client.read_until_response(clear_empty_fallbacks_id).await;
-    assert!(empty_fallbacks_cleared["result"]["metadata"]
+    assert!(operation_ids.insert(assert_operation_envelope(&empty_fallbacks_cleared).to_string()));
+    assert!(empty_fallbacks_cleared["result"]["outcome"]["metadata"]
         .get("model_fallbacks")
         .is_none());
     assert_eq!(
-        empty_fallbacks_cleared["result"]["metadata"]["client"],
+        empty_fallbacks_cleared["result"]["outcome"]["metadata"]["client"],
         json!("models")
     );
+    assert_eq!(operation_ids.len(), 6);
 
     let saved = controller.sessions().remove(0);
     assert!(!saved.metadata.contains_key("model"));
@@ -1909,7 +2770,7 @@ async fn session_update_model_rejects_invalid_specs() {
         ..DaemonConfig::default()
     };
     let scope = Scope::new_root(document(&config));
-    let controller = Arc::new(MockController::default());
+    let controller = Arc::new(MockController::new(&scope));
     scope
         .register_service::<dyn SessionController>(controller.clone())
         .expect("register session controller");
@@ -1972,7 +2833,7 @@ async fn oversized_and_malformed_frames_are_rejected_without_affecting_others() 
     };
     let scope = Scope::new_root(document(&config));
     let extension = Arc::new(FrontendDaemonExtension::new());
-    extension.init(&scope).await.expect("init daemon");
+    initialize_daemon(&extension, &scope).await;
     let addr = tcp_endpoint(extension.as_ref());
     let run_task = spawn_run(&extension, &scope);
 
@@ -1990,11 +2851,7 @@ async fn oversized_and_malformed_frames_are_rejected_without_affecting_others() 
         .expect("read oversized error")
         .expect("oversized error frame");
     assert_eq!(oversized_error["id"], Value::Null);
-    assert_eq!(oversized_error["error"]["code"], json!(-32600));
-    assert!(oversized_error["error"]["message"]
-        .as_str()
-        .expect("error message")
-        .contains("max_frame_bytes"));
+    assert_fixed_error(&oversized_error, -32600, "Invalid Request");
 
     noisy.write_raw_line(b"this is not json").await;
     let parse_error = noisy
@@ -2002,7 +2859,7 @@ async fn oversized_and_malformed_frames_are_rejected_without_affecting_others() 
         .await
         .expect("read parse error")
         .expect("parse error frame");
-    assert_eq!(parse_error["error"]["code"], json!(-32700));
+    assert_fixed_error(&parse_error, -32700, "Parse error");
 
     let noisy_health = noisy.health().await;
     assert_eq!(noisy_health["result"]["status"].as_str(), Some("ok"));
@@ -2042,11 +2899,7 @@ async fn scheduled_turn_ids_follow_hot_reload_and_reject_invalid_updates() {
         .subscribe(&topics::SESSION_TURN_SUBMITTED, ScopeFilter::All)
         .expect("subscribe turn submissions");
     let extension = Arc::new(FrontendDaemonExtension::new());
-    extension.init(&scope).await.expect("init daemon");
-    scope
-        .config_store()
-        .freeze_startup()
-        .expect("freeze config store");
+    initialize_daemon(&extension, &scope).await;
     let run_task = spawn_run(&extension, &scope);
 
     let first = tokio::time::timeout(Duration::from_secs(5), submitted.recv())
@@ -2120,12 +2973,12 @@ async fn unix_socket_transport_cleans_up_after_root_shutdown() {
     };
     let scope = Scope::new_root(document(&config));
     let extension = Arc::new(FrontendDaemonExtension::new());
-    extension.init(&scope).await.expect("init daemon");
+    initialize_daemon(&extension, &scope).await;
     assert_eq!(
         extension.bound_endpoint(),
         Some(BoundEndpoint::Unix(path.clone()))
     );
-    assert!(path.exists(), "unix socket file must exist after init");
+    assert!(path.exists(), "unix socket file must exist after post_init");
     let run_task = spawn_run(&extension, &scope);
 
     let stream = tokio::time::timeout(Duration::from_secs(5), UnixStream::connect(&path))
@@ -2157,6 +3010,81 @@ async fn unix_socket_transport_cleans_up_after_root_shutdown() {
     );
     drop(idle);
 }
+#[cfg(unix)]
+struct LaterPostInitFailure {
+    socket_path: std::path::PathBuf,
+    saw_bound_socket: Arc<AtomicBool>,
+}
+
+#[cfg(unix)]
+#[async_trait::async_trait]
+impl Extension for LaterPostInitFailure {
+    fn name(&self) -> &str {
+        "later_post_init_failure"
+    }
+
+    fn after(&self) -> &[&str] {
+        &["frontend_daemon"]
+    }
+
+    fn checkpoint_participation(&self) -> CheckpointParticipation {
+        CheckpointParticipation::Stateless
+    }
+
+    async fn post_init(&self, _scope: &Scope) -> CoreResult<()> {
+        self.saw_bound_socket
+            .store(self.socket_path.exists(), Ordering::SeqCst);
+        Err(CoreError::External {
+            extension: self.name().to_string(),
+            message: "controlled post_init failure".to_string(),
+        })
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn later_post_init_failure_cleans_up_the_daemon_socket() {
+    let directory = tempfile::tempdir().expect("unique tempdir");
+    let path = directory.path().join("rcode-daemon.sock");
+    let config = DaemonConfig {
+        transport: DaemonTransport::UnixSocket { path: path.clone() },
+        ..DaemonConfig::default()
+    };
+    let daemon = Arc::new(FrontendDaemonExtension::new());
+    let failure = Arc::new(LaterPostInitFailure {
+        socket_path: path.clone(),
+        saw_bound_socket: Arc::new(AtomicBool::new(false)),
+    });
+    let daemon_extension: Arc<dyn Extension> = daemon.clone();
+    let failure_extension: Arc<dyn Extension> = failure.clone();
+    let engine = EngineBuilder::new()
+        .with_initial_config(raw_daemon_document(
+            serde_json::to_value(config).expect("serialize daemon config"),
+        ))
+        .register_arc(daemon_extension)
+        .expect("register daemon")
+        .register_arc(failure_extension)
+        .expect("register later failing extension")
+        .with_root_checkpoint_participation(CheckpointParticipation::Stateless)
+        .build()
+        .expect("build the controlled composition");
+
+    let error = engine
+        .init()
+        .await
+        .expect_err("the later post_init callback must fail startup");
+    assert!(error.to_string().contains("controlled post_init failure"));
+    assert!(
+        failure.saw_bound_socket.load(Ordering::SeqCst),
+        "the daemon socket must be bound before the later callback fails"
+    );
+    assert!(!path.exists(), "startup rollback must unlink the daemon socket");
+    assert_eq!(
+        daemon.bound_endpoint(),
+        None,
+        "shutdown must clear the published endpoint after rollback"
+    );
+}
 
 // --- DMN-ACC-05: per-connection token bucket + hot reload ---
 
@@ -2172,18 +3100,14 @@ async fn rate_limit_is_per_connection_and_hot_reloaded() {
     };
     let scope = Scope::new_root(document(&config));
     scope
-        .register_service::<dyn SessionController>(Arc::new(MockController::default()))
+        .register_service::<dyn SessionController>(Arc::new(MockController::new(&scope)))
         .expect("register session controller");
     let clock = Arc::new(TestClock::default());
     let extension = Arc::new(FrontendDaemonExtension::new());
     let clock_for_daemon = Arc::clone(&clock);
     let clock_for_daemon: Arc<dyn MonotonicClock> = clock_for_daemon;
     extension.set_clock_for_test(clock_for_daemon);
-    extension.init(&scope).await.expect("init daemon");
-    scope
-        .config_store()
-        .freeze_startup()
-        .expect("freeze config store");
+    initialize_daemon(&extension, &scope).await;
     let addr = tcp_endpoint(extension.as_ref());
     let run_task = spawn_run(&extension, &scope);
 
@@ -2293,11 +3217,7 @@ async fn start_rate_test_daemon(
     let extension = Arc::new(FrontendDaemonExtension::new());
     let test_clock: Arc<dyn MonotonicClock> = clock;
     extension.set_clock_for_test(test_clock);
-    extension.init(&scope).await.expect("init daemon");
-    scope
-        .config_store()
-        .freeze_startup()
-        .expect("freeze config store");
+    initialize_daemon(&extension, &scope).await;
     let addr = tcp_endpoint(extension.as_ref());
     let run_task = spawn_run(&extension, &scope);
     (extension, scope, run_task, addr)
@@ -2572,6 +3492,79 @@ fn gate_validation(
     }
 }
 
+/// Holds the config-store commit write gate so a frame can pause in admission before debit.
+struct TestConfigCommitGate {
+    entered: Arc<Semaphore>,
+    released: Mutex<bool>,
+    changed: Condvar,
+}
+
+impl TestConfigCommitGate {
+    fn new() -> Self {
+        Self {
+            entered: Arc::new(Semaphore::new(0)),
+            released: Mutex::new(false),
+            changed: Condvar::new(),
+        }
+    }
+
+    fn park(&self) {
+        self.entered.add_permits(1);
+        let mut released = lock_or_recover(&self.released);
+        while !*released {
+            released = self
+                .changed
+                .wait(released)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
+
+    fn release(&self) {
+        *lock_or_recover(&self.released) = true;
+        self.changed.notify_all();
+    }
+}
+
+struct AdmissionSignalForTest {
+    armed: AtomicBool,
+    waiting_for_result: AtomicBool,
+    entered: Arc<Semaphore>,
+    release: Arc<Semaphore>,
+    completed: Arc<Semaphore>,
+}
+
+impl crate::rpc::FrameAdmissionProbe for AdmissionSignalForTest {
+    fn before_config_admit<'a>(&'a self) -> rcode_core::BoxFuture<'a, ()> {
+        Box::pin(async move {
+            if self.armed.swap(false, Ordering::SeqCst) {
+                self.waiting_for_result.store(true, Ordering::SeqCst);
+                self.entered.add_permits(1);
+                let _permit = self
+                    .release
+                    .acquire()
+                    .await
+                    .expect("pre-admission gate open");
+            }
+        })
+    }
+
+    fn after_config_admit(&self) {
+        if self.waiting_for_result.swap(false, Ordering::SeqCst) {
+            self.completed.add_permits(1);
+        }
+    }
+}
+
+
+struct ReleaseTestConfigCommitGate(Arc<TestConfigCommitGate>);
+
+impl Drop for ReleaseTestConfigCommitGate {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
+
 #[tokio::test]
 async fn admit_gate_charges_pre_commit_requests_against_the_old_bucket() {
     let config = DaemonConfig {
@@ -2647,6 +3640,181 @@ async fn admit_gate_charges_pre_commit_requests_against_the_old_bucket() {
     scope.request_shutdown();
     finish_run(run_task).await.expect("graceful daemon shutdown");
 }
+#[tokio::test]
+async fn stop_ingress_discards_confirmed_delete_parked_before_token_debit() {
+    let config = DaemonConfig {
+        transport: DaemonTransport::TcpLoopback { port: 0 },
+        max_connections: 4,
+        max_frame_bytes: 16 * 1024,
+        max_requests_per_second: 100,
+        max_request_burst: 100,
+        schedules: Vec::new(),
+    };
+    let scope = Scope::new_root(document(&config));
+    let admission_entered = Arc::new(Semaphore::new(0));
+    let admission_release = Arc::new(Semaphore::new(0));
+    let admission_completed = Arc::new(Semaphore::new(0));
+    let admission_signal = Arc::new(AdmissionSignalForTest {
+        armed: AtomicBool::new(false),
+        waiting_for_result: AtomicBool::new(false),
+        entered: Arc::clone(&admission_entered),
+        release: Arc::clone(&admission_release),
+        completed: Arc::clone(&admission_completed),
+    });
+    scope
+        .register_service::<dyn crate::rpc::FrameAdmissionProbe>(admission_signal.clone())
+        .expect("register pre-admission signal");
+    let controller = Arc::new(MockController::new(&scope));
+    scope
+        .register_service::<dyn SessionController>(controller.clone())
+        .expect("register session controller");
+    let extension = Arc::new(FrontendDaemonExtension::new());
+    extension.init(&scope).await.expect("init daemon");
+
+    let commit_gate = Arc::new(TestConfigCommitGate::new());
+    let _release_gate_on_drop = ReleaseTestConfigCommitGate(Arc::clone(&commit_gate));
+    let observer_gate = Arc::clone(&commit_gate);
+    scope
+        .config_store()
+        .register_observer("frontend_daemon_test.owner_safety_gate", move |_, _| {
+            observer_gate.park();
+        })
+        .expect("register config commit gate");
+    scope
+        .config_store()
+        .freeze_startup()
+        .expect("freeze config store");
+    extension
+        .post_init(&scope)
+        .await
+        .expect("post-init daemon");
+    let addr = tcp_endpoint(extension.as_ref());
+    let run_task = spawn_run(&extension, &scope);
+    let mut client = tcp_client(addr).await;
+
+    let (session_id, _, create_notifications) =
+        client.create_session_with_response("parked-delete").await;
+    assert!(create_notifications.is_empty());
+    let (subscription, subscribe_notifications) = client
+        .subscribe_session_events(
+            &session_id,
+            &["activity.completed", "session.closed", "session.deleted"],
+        )
+        .await;
+    assert_eq!(
+        subscription["result"]["scope"],
+        json!({ "session_id": session_id })
+    );
+    assert!(subscribe_notifications.is_empty());
+
+    let reloaded = DaemonConfig {
+        max_request_burst: 101,
+        ..config.clone()
+    };
+    let (reload_complete, reload_result) = tokio::sync::oneshot::channel();
+    let reload_scope = scope.clone();
+    let reload_task = std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build config reload runtime");
+        let outcome = runtime.block_on(async move {
+            reload_scope
+                .config_store()
+                .propose_reload(&reload_scope, document(&reloaded))
+                .await
+        });
+        let _ = reload_complete.send(outcome);
+    });
+    tokio::time::timeout(Duration::from_secs(5), commit_gate.entered.acquire())
+        .await
+        .expect("config commit did not reach the admission gate")
+        .expect("config commit gate closed")
+        .forget();
+
+    admission_signal.armed.store(true, Ordering::SeqCst);
+    let _delete_request = client
+        .send_request(
+            "session.delete",
+            json!({ "session_id": session_id, "confirm": true }),
+        )
+        .await;
+    tokio::time::timeout(Duration::from_secs(5), admission_entered.acquire())
+        .await
+        .expect("confirmed delete did not reach the pre-admission signal")
+        .expect("pre-admission signal closed")
+        .forget();
+
+    extension
+        .quiesce(&scope, QuiescePhase::StopIngress)
+        .await
+        .expect("StopIngress");
+    let drain_entered = Arc::new(Semaphore::new(0));
+    extension.set_drain_entered_for_test(Arc::clone(&drain_entered));
+    let drain_extension = Arc::clone(&extension);
+    let drain_scope = scope.clone();
+    let mut drain = Box::pin(tokio::spawn(async move {
+        drain_extension
+            .quiesce(&drain_scope, QuiescePhase::DrainProducers)
+            .await
+    }));
+    tokio::time::timeout(Duration::from_secs(5), drain_entered.acquire())
+        .await
+        .expect("DrainProducers did not start")
+        .expect("drain entry signal closed")
+        .forget();
+    tokio::time::timeout(Duration::from_secs(5), drain.as_mut())
+        .await
+        .expect("DrainProducers waited for an unadmitted frame")
+        .expect("DrainProducers task panicked")
+        .expect("DrainProducers");
+
+    commit_gate.release();
+    let reload_outcome = tokio::time::timeout(Duration::from_secs(5), reload_result)
+        .await
+        .expect("config reload timed out")
+        .expect("config reload thread panicked")
+        .expect("config reload failed");
+    reload_task.join().expect("config reload thread panicked");
+    assert_eq!(reload_outcome.status, ConfigReloadStatus::Applied);
+    admission_release.add_permits(1);
+    tokio::time::timeout(Duration::from_secs(5), admission_completed.acquire())
+        .await
+        .expect("confirmed delete did not finish its admission attempt")
+        .expect("pre-admission completion signal closed")
+        .forget();
+    let drain_entered_after_release = Arc::new(Semaphore::new(0));
+    extension.set_drain_entered_for_test(Arc::clone(&drain_entered_after_release));
+    let drain_extension = Arc::clone(&extension);
+    let drain_scope = scope.clone();
+    let mut drain = Box::pin(tokio::spawn(async move {
+        drain_extension
+            .quiesce(&drain_scope, QuiescePhase::DrainProducers)
+            .await
+    }));
+    tokio::time::timeout(Duration::from_secs(5), drain_entered_after_release.acquire())
+        .await
+        .expect("post-admission DrainProducers did not start")
+        .expect("post-admission drain signal closed")
+        .forget();
+    tokio::time::timeout(Duration::from_secs(5), drain.as_mut())
+        .await
+        .expect("post-admission DrainProducers did not finish")
+        .expect("post-admission DrainProducers task panicked")
+        .expect("post-admission DrainProducers");
+
+    assert_eq!(controller.delete_call_count(), 0, "delete handler never ran");
+    assert_eq!(controller.sessions().len(), 1, "session metadata remains stored");
+    assert!(
+        controller
+            .session_scope(&SessionId::new(session_id.clone()))
+            .is_some(),
+        "live session scope remains attached"
+    );
+    scope.request_shutdown();
+    finish_run(run_task).await.expect("graceful daemon shutdown");
+    client.assert_closed_without_frame().await;
+}
 
 // --- DMN-ACC-09 / DMN-API-04: live `max_connections` shrink grandfathers connections ---
 
@@ -2687,17 +3855,14 @@ async fn max_connections_shrink_grandfathers_existing_connections_and_recovers()
         schedules: Vec::new(),
     };
     let scope = Scope::new_root(document(&config));
+    let controller = Arc::new(MockController::new(&scope));
+    controller.configure_turn_fixture(2, false);
     scope
-        .register_service::<dyn SessionController>(Arc::new(MockController::default()))
+        .register_service::<dyn SessionController>(controller)
         .expect("register session controller");
     let extension = Arc::new(FrontendDaemonExtension::new());
-    extension.init(&scope).await.expect("init daemon");
-    scope
-        .config_store()
-        .freeze_startup()
-        .expect("freeze config store");
+    initialize_daemon(&extension, &scope).await;
     let addr = tcp_endpoint(extension.as_ref());
-    let runtime = spawn_fake_runtime(&scope, 2, false);
     let run_task = spawn_run(&extension, &scope);
 
     // Three connections fill the initial limit, each answering one request.
@@ -2753,18 +3918,43 @@ async fn max_connections_shrink_grandfathers_existing_connections_and_recovers()
         );
     }
 
-    // Streaming also remains available to every grandfathered connection.
+    // Direct turn outcomes remain available after the connection limit shrinks.
     for (index, client) in [&mut first, &mut second, &mut third]
         .into_iter()
         .enumerate()
     {
         let session = client.create_session(&format!("grandfathered-{index}")).await;
-        let (response, notifications) = client.submit_turn(&session, "after shrink").await;
-        assert_eq!(response["result"]["status"].as_str(), Some("completed"));
+        let (subscribe, _) = client
+            .subscribe_session_events(
+                &session,
+                &[
+                    "activity.completed",
+                    "session.turn.completed",
+                    "session.turn.started",
+                    "subagent.event",
+                    "tool.event",
+                    "turn.chunk",
+                ],
+            )
+            .await;
+        assert_eq!(subscribe["result"]["scope"], json!({ "session_id": session }));
+        let (response, mut notifications) = client.submit_turn(&session, "after shrink").await;
+        assert_operation_envelope(&response);
         assert_eq!(
-            response["result"]["session_id"].as_str(),
+            response["result"]["outcome"]["status"].as_str(),
+            Some("completed")
+        );
+        assert_eq!(
+            response["result"]["outcome"]["session_id"].as_str(),
             Some(session.as_str())
         );
+        extension
+            .quiesce(&scope, QuiescePhase::DrainObservers)
+            .await
+            .expect("drain session observer notifications");
+        while notifications.len() < 9 {
+            notifications.push(client.read_next_frame().await);
+        }
         assert_isolated_stream(&notifications, &session, "session-unrelated");
     }
 
@@ -2796,13 +3986,92 @@ async fn max_connections_shrink_grandfathers_existing_connections_and_recovers()
 
     scope.request_shutdown();
     finish_run(run_task).await.expect("graceful daemon shutdown");
-    runtime.abort();
 }
 
+#[tokio::test]
+async fn in_flight_capacity_rejects_the_65th_action_before_owner_dispatch() {
+    let config = DaemonConfig {
+        transport: DaemonTransport::TcpLoopback { port: 0 },
+        max_connections: 2,
+        max_frame_bytes: 16 * 1024,
+        max_requests_per_second: 1000,
+        max_request_burst: 1000,
+        schedules: Vec::new(),
+    };
+    let scope = Scope::new_root(document(&config));
+    let controller = Arc::new(MockController::new(&scope));
+    scope
+        .register_service::<dyn SessionController>(controller.clone())
+        .expect("register session controller");
+    let extension = Arc::new(FrontendDaemonExtension::new());
+    initialize_daemon(&extension, &scope).await;
+    let addr = tcp_endpoint(extension.as_ref());
+    let run_task = spawn_run(&extension, &scope);
+
+    let mut client = tcp_client(addr).await;
+    assert_eq!(client.health().await["result"]["status"], "ok");
+    let gate = TestDispatchGate::new();
+    extension.set_handler_dispatch_gate_for_test(Arc::clone(&gate));
+    let mut ids = Vec::with_capacity(64);
+    for index in 0..64 {
+        ids.push(
+            client
+                .send_request(
+                    "session.create",
+                    json!({ "title": format!("capacity-{index}") }),
+                )
+                .await,
+        );
+    }
+    tokio::time::timeout(Duration::from_secs(5), gate.entered.acquire_many(64))
+        .await
+        .expect("not all 64 dispatch slots were occupied")
+        .expect("dispatch gate closed")
+        .forget();
+    assert!(
+        controller.sessions().is_empty(),
+        "owner work remains parked before dispatch"
+    );
+
+    let rejected_id = client
+        .send_request("session.create", json!({ "title": "capacity-65" }))
+        .await;
+    let (rejected, notifications) = client.read_until_response(rejected_id).await;
+    assert_fixed_error(&rejected, -32030, "Request capacity exceeded");
+    assert!(notifications.is_empty());
+    assert!(
+        controller.sessions().is_empty(),
+        "capacity rejection has no owner effect"
+    );
+
+    gate.proceed.add_permits(64);
+    let (responses, notifications) = client.read_until_responses(&ids).await;
+    assert!(notifications.is_empty());
+    assert_eq!(responses.len(), 64);
+    let mut operation_ids = BTreeSet::new();
+    let mut session_ids = BTreeSet::new();
+    for response in &responses {
+        operation_ids.insert(assert_operation_envelope(response).to_string());
+        assert!(
+            session_ids.insert(
+                response["result"]["outcome"]["session_id"]
+                    .as_str()
+                    .expect("created session ID")
+                    .to_string()
+            )
+        );
+    }
+    assert_eq!(operation_ids.len(), 64);
+    assert_eq!(session_ids.len(), 64);
+    assert_eq!(controller.sessions().len(), 64);
+
+    scope.request_shutdown();
+    finish_run(run_task).await.expect("graceful daemon shutdown");
+}
 // --- DMN-ACC-06: scoped session lifecycle notifications ---
 
 #[tokio::test]
-async fn session_lifecycle_notifications_are_scoped_and_not_replayed() {
+async fn event_subscriptions_are_explicit_scoped_and_retain_deletion_only_access() {
     let config = DaemonConfig {
         transport: DaemonTransport::TcpLoopback { port: 0 },
         max_connections: 8,
@@ -2812,167 +4081,399 @@ async fn session_lifecycle_notifications_are_scoped_and_not_replayed() {
         schedules: Vec::new(),
     };
     let scope = Scope::new_root(document(&config));
-    let controller = Arc::new(MockController::default());
+    let controller = Arc::new(MockController::new(&scope));
     scope
         .register_service::<dyn SessionController>(controller.clone())
         .expect("register session controller");
     let extension = Arc::new(FrontendDaemonExtension::new());
-    extension.init(&scope).await.expect("init daemon");
+    initialize_daemon(&extension, &scope).await;
     let addr = tcp_endpoint(extension.as_ref());
-    let runtime = spawn_fake_runtime(&scope, 1, false);
     let run_task = spawn_run(&extension, &scope);
+    let mut client = tcp_client(addr).await;
 
-    let mut alpha = tcp_client(addr).await;
-    let mut beta = tcp_client(addr).await;
+    let (session_id, create, create_notifications) =
+        client.create_session_with_response("explicit-events").await;
+    assert_operation_envelope(&create);
+    assert!(create_notifications.is_empty(), "create grants no event access");
 
-    // Published before alpha subscribes; it must not be replayed to alpha.
-    scope
-        .event_bus()
-        .publish(
-            &topics::SESSION_CLOSED,
-            &scope,
-            "test",
-            None,
-            SessionClosedEvent {
-                session_id: SessionId::new("session-1"),
-                reason: "before-subscription".to_string(),
-            },
-        )
-        .await
-        .expect("publish earlier closed");
+    let invalid_selectors = [
+        json!({ "session_id": session_id, "events": [] }),
+        json!({ "session_id": session_id, "events": ["session.closed", "session.closed"] }),
+        json!({ "session_id": session_id, "events": ["session.created", "unknown.event"] }),
+        json!({ "session_id": session_id, "global": true, "events": ["session.deleted"] }),
+        json!({ "events": ["session.deleted"] }),
+        json!({ "session_id": session_id, "events": ["session.deleted"], "extra": true }),
+        json!({ "global": 1, "events": ["activity.completed"] }),
+    ];
+    for params in invalid_selectors {
+        let id = client.send_request("events.subscribe", params).await;
+        let (response, _) = client.read_until_response(id).await;
+        assert_fixed_error(&response, -32602, "Invalid params");
+    }
 
-    let alpha_session = alpha.create_session("alpha").await;
-    assert_eq!(alpha_session, "session-1");
-    let beta_session = "beta-session".to_string();
-    let (beta_initial, _) = beta.submit_turn(&beta_session, "beta initial").await;
-    assert_eq!(beta_initial["result"]["status"].as_str(), Some("completed"));
-
-    scope
-        .event_bus()
-        .publish(
-            &topics::SESSION_CREATED,
-            &scope,
-            "test",
-            None,
-            SessionCreatedEvent {
-                meta: session_meta(&alpha_session),
-                scope_id: scope.id(),
-            },
-        )
-        .await
-        .expect("publish alpha created");
-
-    let (alpha_turn, alpha_notes) = alpha.submit_turn(&alpha_session, "alpha after created").await;
-    assert_eq!(alpha_turn["result"]["status"].as_str(), Some("completed"));
-    let created_index = alpha_notes
-        .iter()
-        .position(|notification| {
-            notification["method"].as_str() == Some("session.created")
-                && notification["params"]["session_id"].as_str()
-                    == Some(alpha_session.as_str())
-        })
-        .expect("alpha must receive its session.created");
-    assert_session_notification(&alpha_notes[created_index], "session.created", &alpha_session);
-    let created_status = alpha_notes
-        .get(created_index + 1)
-        .expect("session.created must be followed by a status refresh");
-    assert_status_notification(created_status, Some(&alpha_session), None);
-    assert!(
-        !alpha_notes
-            .iter()
-            .any(|notification| notification["method"].as_str() == Some("session.closed")),
-        "earlier session.closed must not be replayed: {alpha_notes:?}"
-    );
-
-    // Beta is subscribed to a different session and must not see alpha's lifecycle event.
-    let (beta_after_alpha, beta_notes) = beta.submit_turn(&beta_session, "beta after alpha").await;
-    assert_eq!(beta_after_alpha["result"]["status"].as_str(), Some("completed"));
-    assert!(
-        !beta_notes.iter().any(|notification| {
-            notification["method"].as_str() == Some("session.created")
-                && notification["params"]["session_id"].as_str() == Some(alpha_session.as_str())
-        }),
-        "cross-session session.created leaked: {beta_notes:?}"
-    );
-    assert!(
-        find_status_notification(&beta_notes, Some(&alpha_session), None).is_none(),
-        "cross-session status.updated leaked: {beta_notes:?}"
-    );
-
-    // A successful turn.submit also establishes a subscription.
-    scope
+    let old_scope = controller
+        .session_scope(&SessionId::new(session_id.clone()))
+        .expect("created live session scope");
+    client
+        .write_frame(&json!({
+            "jsonrpc": "2.0",
+            "method": "events.subscribe",
+            "params": { "session_id": session_id, "events": ["session.created"] }
+        }))
+        .await;
+    old_scope
         .event_bus()
         .publish(
             &topics::SESSION_CREATED,
-            &scope,
-            "test",
+            &old_scope,
+            "frontend_daemon_test",
             None,
             SessionCreatedEvent {
-                meta: session_meta(&beta_session),
-                scope_id: scope.id(),
+                meta: controller.active_meta(&SessionId::new(session_id.clone())).unwrap(),
+                scope_id: old_scope.id(),
+                operation_id: None,
             },
         )
         .await
-        .expect("publish beta created");
-    let (beta_turn, beta_notes) = beta.submit_turn(&beta_session, "beta after created").await;
-    assert_eq!(beta_turn["result"]["status"].as_str(), Some("completed"));
-    let beta_created = find_session_notification(&beta_notes, "session.created", &beta_session)
-        .expect("turn.submit must subscribe beta to session.created");
-    assert_session_notification(beta_created, "session.created", &beta_session);
-    let beta_status = find_status_notification(&beta_notes, Some(&beta_session), None)
-        .expect("beta must receive a status refresh for session.created");
-    assert_status_notification(beta_status, Some(&beta_session), None);
+        .expect("publish pre-subscription lifecycle event");
+    extension
+        .quiesce(&scope, QuiescePhase::DrainObservers)
+        .await
+        .expect("drain pre-subscription event");
 
-    scope
-        .event_bus()
-        .publish(
-            &topics::SESSION_CLOSED,
-            &scope,
-            "test",
-            None,
-            SessionClosedEvent {
-                session_id: SessionId::new(alpha_session.clone()),
-                reason: "shutdown".to_string(),
-            },
+    let (subscribe, subscribe_notifications) = client
+        .subscribe_session_events(
+            &session_id,
+            &[
+                "activity.completed",
+                "session.closed",
+                "session.deleted",
+                "session.metadata_updated",
+            ],
         )
-        .await
-        .expect("publish alpha closed");
-    let (alpha_closed_turn, alpha_notes) =
-        alpha.submit_turn(&alpha_session, "alpha after closed").await;
+        .await;
     assert_eq!(
-        alpha_closed_turn["result"]["status"].as_str(),
-        Some("completed")
+        subscribe["result"]["scope"],
+        json!({ "session_id": session_id })
     );
-    let closed_index = alpha_notes
-        .iter()
-        .position(|notification| {
-            notification["method"].as_str() == Some("session.closed")
-                && notification["params"]["session_id"].as_str()
-                    == Some(alpha_session.as_str())
-        })
-        .expect("alpha must receive its session.closed");
-    assert_session_notification(&alpha_notes[closed_index], "session.closed", &alpha_session);
-    let closed_status = alpha_notes
-        .get(closed_index + 1)
-        .expect("session.closed must be followed by a status refresh");
-    assert_status_notification(closed_status, Some(&alpha_session), None);
+    assert_eq!(
+        subscribe["result"]["events"],
+        json!([
+            "activity.completed",
+            "session.closed",
+            "session.deleted",
+            "session.metadata_updated"
+        ])
+    );
+    assert!(subscribe_notifications.is_empty(), "subscriptions do not replay");
 
-    let (beta_final, beta_notes) = beta.submit_turn(&beta_session, "beta after alpha closed").await;
-    assert_eq!(beta_final["result"]["status"].as_str(), Some("completed"));
-    assert!(
-        !beta_notes
-            .iter()
-            .any(|notification| notification["method"].as_str() == Some("session.closed")),
-        "cross-session session.closed leaked: {beta_notes:?}"
+    scope
+        .event_bus()
+        .publish(
+            &topics::SESSION_CLOSED,
+            &scope,
+            "frontend_daemon_test",
+            None,
+            rcode_protocol::SessionClosedEvent {
+                session_id: SessionId::new(session_id.clone()),
+                reason: "root-payload-spoof".to_string(),
+                operation_id: None,
+            },
+        )
+        .await
+        .expect("publish root-scoped matching payload");
+    extension
+        .quiesce(&scope, QuiescePhase::DrainObservers)
+        .await
+        .expect("drain root-scoped event");
+
+    let close_id = client
+        .send_request(
+            "session.close",
+            json!({ "session_id": session_id, "reason": "closed" }),
+        )
+        .await;
+    let (close, mut close_notifications) = client.read_until_response(close_id).await;
+    let close_operation = assert_operation_envelope(&close).to_string();
+    assert_eq!(close["result"]["outcome"], json!({ "closed": true }));
+    extension
+        .quiesce(&scope, QuiescePhase::DrainObservers)
+        .await
+        .expect("drain scoped close event");
+    while !close_notifications.iter().any(|notification| {
+        notification["method"].as_str() == Some("session.closed")
+            && notification["params"]["operation_id"].as_str() == Some(&close_operation)
+    }) {
+        close_notifications.push(client.read_next_frame().await);
+    }
+    let close_events: Vec<_> = close_notifications
+        .iter()
+        .filter(|notification| notification["method"].as_str() == Some("session.closed"))
+        .collect();
+    assert!(!close_notifications.iter().any(|notification| {
+        notification["method"].as_str() == Some("session.created")
+    }));
+    assert_eq!(close_events.len(), 1, "root scope cannot route by payload ID");
+    assert_correlated_session_notification(
+        close_events[0],
+        "session.closed",
+        &session_id,
+        &close_operation,
     );
-    assert!(
-        find_status_notification(&beta_notes, Some(&alpha_session), None).is_none(),
-        "cross-session status.updated leaked: {beta_notes:?}"
+
+    let replacement_scope = controller.replace_session_scope(&SessionId::new(session_id.clone()));
+    replacement_scope
+        .event_bus()
+        .publish(
+            &topics::SESSION_CREATED,
+            &replacement_scope,
+            "frontend_daemon_test",
+            None,
+            SessionCreatedEvent {
+                meta: controller.active_meta(&SessionId::new(session_id.clone())).unwrap(),
+                scope_id: replacement_scope.id(),
+                operation_id: None,
+            },
+        )
+        .await
+        .expect("publish replacement incarnation event");
+    extension
+        .quiesce(&scope, QuiescePhase::DrainObservers)
+        .await
+        .expect("drain replacement event");
+
+    let delete_id = client
+        .send_request(
+            "session.delete",
+            json!({ "session_id": session_id, "confirm": true }),
+        )
+        .await;
+    let (delete, mut delete_notifications) = client.read_until_response(delete_id).await;
+    let delete_operation = assert_operation_envelope(&delete).to_string();
+    assert_ne!(close_operation, delete_operation);
+    assert_eq!(
+        delete["result"]["outcome"],
+        json!({
+            "session_id": session_id,
+            "status": "deleted",
+            "was_live": true
+        })
+    );
+    extension
+        .quiesce(&scope, QuiescePhase::DrainObservers)
+        .await
+        .expect("drain retained deletion event");
+    while !delete_notifications.iter().any(|notification| {
+        notification["method"].as_str() == Some("session.deleted")
+            && notification["params"]["operation_id"].as_str() == Some(&delete_operation)
+    }) {
+        delete_notifications.push(client.read_next_frame().await);
+    }
+    let deleted: Vec<_> = delete_notifications
+        .iter()
+        .filter(|notification| notification["method"].as_str() == Some("session.deleted"))
+        .collect();
+    assert_eq!(deleted.len(), 1, "only retained deletion access survives close");
+    assert_correlated_session_notification(
+        deleted[0],
+        "session.deleted",
+        &session_id,
+        &delete_operation,
+    );
+    assert!(!delete_notifications.iter().any(|notification| {
+        notification["method"].as_str() == Some("session.created")
+    }));
+
+    let replacement_subscribe_id = client
+        .send_request(
+            "events.subscribe",
+            json!({ "session_id": session_id, "events": ["session.created"] }),
+        )
+        .await;
+    let (replacement_subscribe, _) = client.read_until_response(replacement_subscribe_id).await;
+    assert_fixed_error(
+        &replacement_subscribe,
+        -32000,
+        "Operation failed",
+    );
+    let (unsubscribe, _) = client
+        .unsubscribe_session_events(&session_id, &["session.deleted"])
+        .await;
+    assert_eq!(
+        unsubscribe["result"],
+        json!({
+            "scope": { "session_id": session_id },
+            "events": ["session.deleted"]
+        })
     );
 
     scope.request_shutdown();
     finish_run(run_task).await.expect("graceful daemon shutdown");
-    runtime.abort();
+}
+
+#[tokio::test]
+async fn unsubscribe_waits_for_the_current_write_and_purges_queued_session_frames() {
+    let config = DaemonConfig {
+        transport: DaemonTransport::StdioNdjson,
+        ..DaemonConfig::default()
+    };
+    let scope = Scope::new_root(document(&config));
+    let controller = Arc::new(MockController::new(&scope));
+    scope
+        .register_service::<dyn SessionController>(controller.clone())
+        .expect("register session controller");
+    let extension = Arc::new(FrontendDaemonExtension::new());
+    initialize_daemon(&extension, &scope).await;
+    let write_gate = Arc::new(TestWriteGate::default());
+    let (mut client, serve_task) =
+        gated_stdio_client(&extension, &scope, Arc::clone(&write_gate)).await;
+    let (session_id, _, create_notifications) =
+        client.create_session_with_response("unsubscribe-barrier").await;
+    assert!(create_notifications.is_empty());
+    let session_scope = controller
+        .session_scope(&SessionId::new(session_id.clone()))
+        .expect("live session scope");
+    let (session_subscription, _) = client
+        .subscribe_session_events(&session_id, &["session.metadata_updated"])
+        .await;
+    assert_eq!(
+        session_subscription["result"]["scope"],
+        json!({ "session_id": session_id })
+    );
+    let (global_subscription, _) = client
+        .subscribe_global_events(&["config.reloaded"])
+        .await;
+    assert_eq!(global_subscription["result"]["scope"], json!({ "global": true }));
+
+    let meta = controller
+        .active_meta(&SessionId::new(session_id.clone()))
+        .expect("session metadata");
+    write_gate.arm_next_write();
+    session_scope
+        .event_bus()
+        .publish(
+            &topics::SESSION_METADATA_UPDATED,
+            &session_scope,
+            "unsubscribe_barrier_test",
+            None,
+            SessionMetadataUpdatedEvent {
+                meta: meta.clone(),
+                operation_id: None,
+            },
+        )
+        .await
+        .expect("publish currently-writing frame");
+    extension
+        .quiesce(&scope, QuiescePhase::DrainObservers)
+        .await
+        .expect("enqueue first selected event");
+    tokio::time::timeout(Duration::from_secs(5), write_gate.entered.acquire())
+        .await
+        .expect("writer did not reach the deterministic gate")
+        .expect("writer gate closed")
+        .forget();
+
+    session_scope
+        .event_bus()
+        .publish(
+            &topics::SESSION_METADATA_UPDATED,
+            &session_scope,
+            "unsubscribe_barrier_test",
+            None,
+            SessionMetadataUpdatedEvent {
+                meta: meta.clone(),
+                operation_id: None,
+            },
+        )
+        .await
+        .expect("publish queued selected frame");
+    extension
+        .quiesce(&scope, QuiescePhase::DrainObservers)
+        .await
+        .expect("enqueue second selected event");
+
+    let dispatch_gate = TestDispatchGate::new();
+    extension.set_handler_dispatch_gate_for_test(Arc::clone(&dispatch_gate));
+    let unsubscribe_id = client
+        .send_request(
+            "events.unsubscribe",
+            json!({
+                "session_id": session_id,
+                "events": ["session.metadata_updated"]
+            }),
+        )
+        .await;
+    tokio::time::timeout(Duration::from_secs(5), dispatch_gate.entered.acquire())
+        .await
+        .expect("unsubscribe was not admitted")
+        .expect("dispatch gate closed")
+        .forget();
+    dispatch_gate.proceed.add_permits(1);
+    tokio::task::yield_now().await;
+    write_gate.release();
+    let (unsubscribe, notifications) = client.read_until_response(unsubscribe_id).await;
+    assert_eq!(
+        unsubscribe["result"],
+        json!({
+            "scope": { "session_id": session_id },
+            "events": ["session.metadata_updated"]
+        })
+    );
+    assert_eq!(
+        notifications.len(),
+        1,
+        "the in-progress frame finishes before the unsubscribe acknowledgement"
+    );
+    assert_session_notification(
+        &notifications[0],
+        "session.metadata_updated",
+        &session_id,
+    );
+
+    session_scope
+        .event_bus()
+        .publish(
+            &topics::SESSION_METADATA_UPDATED,
+            &session_scope,
+            "unsubscribe_barrier_test",
+            None,
+            SessionMetadataUpdatedEvent {
+                meta,
+                operation_id: None,
+            },
+        )
+        .await
+        .expect("publish post-unsubscribe session event");
+    scope
+        .event_bus()
+        .publish(
+            &TOPIC_CONFIG_RELOADED,
+            &scope,
+            "unsubscribe_barrier_test",
+            None,
+            ConfigReloadedEvent {
+                previous_version: 1,
+                new_version: 2,
+                changed_sections: Vec::new(),
+            },
+        )
+        .await
+        .expect("publish selected global marker");
+    extension
+        .quiesce(&scope, QuiescePhase::DrainObservers)
+        .await
+        .expect("drain post-unsubscribe events");
+    let marker = client.read_next_frame().await;
+    assert_eq!(
+        marker["method"],
+        "config.reloaded",
+        "no removed-route frame may follow the unsubscribe acknowledgement"
+    );
+
+    scope.request_shutdown();
+    finish_run(serve_task)
+        .await
+        .expect("stdio unsubscribe connection shutdown");
 }
 
 // --- DMN-API-03 / DMN-ACC-15: local session/status RPC contract ---
@@ -3119,10 +4620,12 @@ fn api_live_status(
 impl SessionController for ApiTestController {
     async fn create_session(
         &self,
+        operation: OperationContext,
         title: Option<String>,
         tags: Vec<String>,
         metadata: BTreeMap<String, String>,
-    ) -> CoreResult<SessionMeta> {
+    ) -> CoreResult<OperationResult<SessionMeta>> {
+        let operation_id = operation.operation_id().clone();
         lock_or_recover(&self.calls).create_calls += 1;
         let id = format!(
             "session-{}",
@@ -3141,7 +4644,7 @@ impl SessionController for ApiTestController {
             api_live_status(&meta, self.default_scope_id.clone(), false, false, Some(0)),
             None,
         );
-        Ok(meta)
+        Ok(operation_result(operation_id, meta))
     }
 
     async fn list_active_sessions(&self) -> CoreResult<Vec<SessionMeta>> {
@@ -3190,7 +4693,12 @@ impl SessionController for ApiTestController {
             .map(|session| session.status.clone()))
     }
 
-    async fn attach_session(&self, session_id: &SessionId) -> CoreResult<SessionMeta> {
+    async fn attach_session(
+        &self,
+        operation: OperationContext,
+        session_id: &SessionId,
+    ) -> CoreResult<OperationResult<SessionMeta>> {
+        let operation_id = operation.operation_id().clone();
         lock_or_recover(&self.calls)
             .attach_calls
             .push(session_id.0.clone());
@@ -3214,33 +4722,139 @@ impl SessionController for ApiTestController {
                 None,
             );
         }
-        Ok(meta)
+        Ok(operation_result(operation_id, meta))
     }
 
-    async fn close_session(&self, session_id: &SessionId, _reason: String) -> CoreResult<()> {
-        self.remove_live(&session_id.0);
-        Ok(())
+    async fn close_session(
+        &self,
+        operation: OperationContext,
+        session_id: &SessionId,
+        _reason: String,
+    ) -> CoreResult<OperationResult<SessionCloseOutcome>> {
+        let operation_id = operation.operation_id().clone();
+        let closed = lock_or_recover(&self.live)
+            .remove(&session_id.0)
+            .is_some();
+        Ok(operation_result(
+            operation_id,
+            SessionCloseOutcome { closed },
+        ))
+    }
+
+    async fn delete_session_confirmed(
+        &self,
+        operation: OperationContext,
+        session_id: &SessionId,
+    ) -> CoreResult<OperationResult<SessionDeleteOutcome>> {
+        let operation_id = operation.operation_id().clone();
+        let was_live = lock_or_recover(&self.live)
+            .remove(&session_id.0)
+            .is_some();
+        let found = self
+            .stored
+            .iter()
+            .any(|meta| &meta.session_id == session_id);
+        let status = if found {
+            SessionDeleteStatus::Deleted
+        } else if was_live {
+            SessionDeleteStatus::ClosedButNotDeleted
+        } else {
+            SessionDeleteStatus::NotFound
+        };
+        Ok(operation_result(
+            operation_id,
+            SessionDeleteOutcome {
+                session_id: session_id.clone(),
+                status,
+                was_live,
+            },
+        ))
     }
 
     async fn update_session_metadata(
         &self,
+        operation: OperationContext,
         session_id: &SessionId,
         metadata: BTreeMap<String, String>,
-    ) -> CoreResult<SessionMeta> {
+    ) -> CoreResult<OperationResult<SessionMeta>> {
+        let operation_id = operation.operation_id().clone();
         let mut live = lock_or_recover(&self.live);
         let session = live
             .get_mut(&session_id.0)
             .ok_or_else(|| CoreError::Config("missing test session".to_string()))?;
         session.meta.metadata = metadata;
-        Ok(session.meta.clone())
+        Ok(operation_result(operation_id, session.meta.clone()))
+    }
+
+    async fn patch_session_model(
+        &self,
+        operation: OperationContext,
+        session_id: &SessionId,
+        patch: SessionModelPatch,
+    ) -> CoreResult<OperationResult<StoreModelPatchOutcome>> {
+        let operation_id = operation.operation_id().clone();
+        let mut live = lock_or_recover(&self.live);
+        let session = live
+            .get_mut(&session_id.0)
+            .ok_or_else(|| CoreError::Config("missing test session".to_string()))?;
+        let original = session.meta.metadata.clone();
+        let mut models = SessionModelConfig::from_metadata(&session.meta.metadata)?;
+        match patch.primary {
+            ModelFieldPatch::Preserve => {}
+            ModelFieldPatch::Clear => models.primary = None,
+            ModelFieldPatch::Set(model) => models.primary = Some(model),
+        }
+        match patch.fallbacks {
+            ModelFieldPatch::Preserve => {}
+            ModelFieldPatch::Clear => models.fallbacks.clear(),
+            ModelFieldPatch::Set(fallbacks) => models.fallbacks = fallbacks,
+        }
+        models.apply_to_metadata(&mut session.meta.metadata);
+        let changed = session.meta.metadata != original;
+        Ok(operation_result(
+            operation_id,
+            StoreModelPatchOutcome {
+                meta: session.meta.clone(),
+                changed,
+            },
+        ))
     }
 
     async fn cancel_turn(
         &self,
+        operation: OperationContext,
         _session_id: &SessionId,
         _turn_id: Option<&TurnId>,
-    ) -> CoreResult<bool> {
-        Ok(true)
+    ) -> CoreResult<OperationResult<TurnCancelOutcome>> {
+        Ok(operation_result(
+            operation.operation_id().clone(),
+            TurnCancelOutcome { accepted: true },
+        ))
+    }
+
+    async fn submit_turn_and_wait(
+        &self,
+        operation: OperationContext,
+        session_id: &SessionId,
+        turn_id: TurnId,
+        _input: String,
+        _source_frontend: String,
+    ) -> CoreResult<OperationResult<TurnCompletedEvent>> {
+        let operation_id = operation.operation_id().clone();
+        Ok(operation_result(
+            operation_id.clone(),
+            TurnCompletedEvent {
+                session_id: session_id.clone(),
+                agent_id: AgentId::new(format!("agent-{}", session_id.0)),
+                turn_id,
+                status: TurnCompletionStatus::Completed,
+                final_content: Some("done".to_string()),
+                error: None,
+                total_usage: TokenUsage::default(),
+                turn_metrics: None,
+                operation_id: Some(operation_id),
+            },
+        ))
     }
 
     async fn load_turn_metrics_summary(
@@ -3481,6 +5095,7 @@ async fn publish_scoped_close(source: &Scope, session_id: &str) {
             SessionClosedEvent {
                 session_id: SessionId::new(session_id),
                 reason: "test close".to_string(),
+                operation_id: None,
             },
         )
         .await
@@ -3570,7 +5185,7 @@ async fn turn_metrics_list_pages_root_child_history_and_reconnects_with_explicit
         .register_service::<dyn SessionController>(controller.clone())
         .expect("register session controller");
     let extension = Arc::new(FrontendDaemonExtension::new());
-    extension.init(&scope).await.expect("init daemon");
+    initialize_daemon(&extension, &scope).await;
     let addr = tcp_endpoint(extension.as_ref());
     let run_task = spawn_run(&extension, &scope);
     let mut client = tcp_client(addr).await;
@@ -3652,10 +5267,7 @@ async fn turn_metrics_list_pages_root_child_history_and_reconnects_with_explicit
         .await;
     let (unknown_cursor, notifications) = client.read_until_response(unknown_cursor_id).await;
     assert!(notifications.is_empty());
-    assert_eq!(
-        unknown_cursor["error"]["message"],
-        "local daemon operation failed"
-    );
+    assert_fixed_error(&unknown_cursor, -32000, "Operation failed");
     assert!(!unknown_cursor.to_string().contains(session_id));
 
     publish_scoped_status(&session_scope, session_id, Some("metrics_read")).await;
@@ -3680,10 +5292,7 @@ async fn turn_metrics_list_pages_root_child_history_and_reconnects_with_explicit
         .await;
     let (detached, notifications) = reconnected.read_until_response(detached_id).await;
     assert!(notifications.is_empty());
-    assert_eq!(
-        detached["error"]["message"],
-        "local daemon operation failed"
-    );
+    assert_fixed_error(&detached, -32000, "Operation failed");
     assert_eq!(
         controller.calls().turn_metrics_page_calls.len(),
         page_call_count,
@@ -3698,7 +5307,8 @@ async fn turn_metrics_list_pages_root_child_history_and_reconnects_with_explicit
         .await;
     let (attached, notifications) = reconnected.read_until_response(attach_id).await;
     assert!(notifications.is_empty());
-    assert_eq!(attached["result"]["session_id"], session_id);
+    assert_operation_envelope(&attached);
+    assert_eq!(attached["result"]["outcome"]["session_id"], json!(session_id));
     let resumed_id = reconnected
         .send_request(
             "turn.metrics.list",
@@ -3746,7 +5356,7 @@ async fn turn_metrics_list_rejects_invalid_params_before_live_lookup() {
         .register_service::<dyn SessionController>(controller.clone())
         .expect("register session controller");
     let extension = Arc::new(FrontendDaemonExtension::new());
-    extension.init(&scope).await.expect("init daemon");
+    initialize_daemon(&extension, &scope).await;
     let addr = tcp_endpoint(extension.as_ref());
     let run_task = spawn_run(&extension, &scope);
     let mut client = tcp_client(addr).await;
@@ -3769,8 +5379,7 @@ async fn turn_metrics_list_rejects_invalid_params_before_live_lookup() {
         let id = client.send_request("turn.metrics.list", params).await;
         let (response, notifications) = client.read_until_response(id).await;
         assert!(notifications.is_empty());
-        assert_eq!(response["error"]["code"], -32602);
-        assert_eq!(response["error"]["message"], "invalid params");
+        assert_fixed_error(&response, -32602, "Invalid params");
         assert!(!response.to_string().contains(session_id));
         assert!(!response.to_string().contains("private-value"));
     }
@@ -3824,7 +5433,7 @@ async fn turn_metrics_idless_page_read_offloads_followup_health_and_cancel() {
         .register_service::<dyn SessionController>(controller.clone())
         .expect("register session controller");
     let extension = Arc::new(FrontendDaemonExtension::new());
-    extension.init(&scope).await.expect("init daemon");
+    initialize_daemon(&extension, &scope).await;
     let addr = tcp_endpoint(extension.as_ref());
     let run_task = spawn_run(&extension, &scope);
     let mut client = tcp_client(addr).await;
@@ -3903,7 +5512,7 @@ async fn turn_metrics_list_fails_privately_for_unsupported_and_oversized_pages()
         .register_service::<dyn SessionController>(controller.clone())
         .expect("register session controller");
     let extension = Arc::new(FrontendDaemonExtension::new());
-    extension.init(&scope).await.expect("init daemon");
+    initialize_daemon(&extension, &scope).await;
     let addr = tcp_endpoint(extension.as_ref());
     let run_task = spawn_run(&extension, &scope);
     let mut client = tcp_client(addr).await;
@@ -3916,10 +5525,7 @@ async fn turn_metrics_list_fails_privately_for_unsupported_and_oversized_pages()
         .await;
     let (unsupported, notifications) = client.read_until_response(unsupported_request).await;
     assert!(notifications.is_empty());
-    assert_eq!(
-        unsupported["error"]["message"],
-        "local daemon operation failed"
-    );
+    assert_fixed_error(&unsupported, -32000, "Operation failed");
     assert!(!unsupported.to_string().contains(unsupported_id));
 
     let oversized_request = client
@@ -3968,7 +5574,7 @@ async fn turn_metrics_list_discards_a_page_when_the_live_scope_is_replaced() {
         .register_service::<dyn SessionController>(controller.clone())
         .expect("register session controller");
     let extension = Arc::new(FrontendDaemonExtension::new());
-    extension.init(&scope).await.expect("init daemon");
+    initialize_daemon(&extension, &scope).await;
     let addr = tcp_endpoint(extension.as_ref());
     let run_task = spawn_run(&extension, &scope);
     let mut client = tcp_client(addr).await;
@@ -3989,10 +5595,7 @@ async fn turn_metrics_list_discards_a_page_when_the_live_scope_is_replaced() {
 
     let (response, notifications) = client.read_until_response(id).await;
     assert!(notifications.is_empty());
-    assert_eq!(
-        response["error"]["message"],
-        "local daemon operation failed"
-    );
+    assert_fixed_error(&response, -32000, "Operation failed");
     assert!(response.get("result").is_none());
     assert!(!response.to_string().contains("stale-record"));
     assert!(!response.to_string().contains(session_id));
@@ -4028,7 +5631,7 @@ async fn turn_metrics_list_accepts_official_stdio_provenance() {
         .register_service::<dyn SessionController>(controller.clone())
         .expect("register session controller");
     let extension = Arc::new(FrontendDaemonExtension::new());
-    extension.init(&scope).await.expect("init daemon");
+    initialize_daemon(&extension, &scope).await;
     let (mut client, serve_task) = official_stdio_client(&extension, &scope).await;
 
     let id = client
@@ -4114,7 +5717,7 @@ async fn turn_metrics_list_accepts_official_unix_socket_provenance() {
         .register_service::<dyn SessionController>(controller.clone())
         .expect("register session controller");
     let extension = Arc::new(FrontendDaemonExtension::new());
-    extension.init(&scope).await.expect("init daemon");
+    initialize_daemon(&extension, &scope).await;
     let run_task = spawn_run(&extension, &scope);
     let stream = tokio::time::timeout(Duration::from_secs(5), UnixStream::connect(&path))
         .await
@@ -4173,106 +5776,101 @@ async fn turn_metrics_list_accepts_official_unix_socket_provenance() {
 }
 
 #[tokio::test]
-async fn turn_metrics_submit_preserves_root_and_child_event_views() {
+async fn turn_submit_returns_root_metrics_and_forwards_child_metrics() {
     let config = api_test_config();
     let scope = Scope::new_root(document(&config));
-    let mut submitted = scope
-        .event_bus()
-        .subscribe(&topics::SESSION_TURN_SUBMITTED, ScopeFilter::All)
-        .expect("subscribe turn submissions");
-    let runtime_scope = scope.clone();
-    let runtime = tokio::spawn(async move {
-        let submission = submitted
-            .recv()
-            .await
-            .expect("turn submission stream closed");
-        let session_id = submission.payload.session_id.clone();
-        let turn_id = submission.payload.turn_id.clone();
-        let event_scope = runtime_scope.fork();
-        let child = SubagentCompletedEvent {
-            session_id: session_id.clone(),
-            parent_agent_id: AgentId::new("agent-root"),
-            child_agent_id: AgentId::new("agent-child"),
-            status: TurnCompletionStatus::Completed,
-            output: "child result".to_string(),
-            total_usage: TokenUsage::default(),
-            turn_metrics: Some(TurnMetricsView::from(api_turn_metrics_record(
-                "child-live-record",
-                Some("root-live-record"),
-                "agent-child",
-                "turn-child-live",
-                false,
-            ))),
-        };
-        event_scope
-            .event_bus()
-            .publish(
-                &topics::AGENT_SUBAGENT_COMPLETED,
-                &event_scope,
-                "turn_metrics_test",
-                None,
-                child,
-            )
-            .await
-            .expect("publish child completion");
-        let root = TurnCompletedEvent {
-            session_id,
-            agent_id: AgentId::new("agent-root"),
-            turn_id,
-            status: TurnCompletionStatus::Completed,
-            final_content: Some("root result".to_string()),
-            error: None,
-            total_usage: TokenUsage::default(),
-            turn_metrics: Some(TurnMetricsView::from(api_turn_metrics_record(
-                "root-live-record",
-                None,
-                "agent-root",
-                "turn-root-live",
-                true,
-            ))),
-        };
-        event_scope
-            .event_bus()
-            .publish(
-                &topics::SESSION_TURN_COMPLETED,
-                &event_scope,
-                "turn_metrics_test",
-                None,
-                root,
-            )
-            .await
-            .expect("publish root completion");
-    });
-
+    let controller = Arc::new(MockController::new(&scope));
+    controller.configure_turn_fixture(0, false);
+    scope
+        .register_service::<dyn SessionController>(controller.clone())
+        .expect("register session controller");
     let extension = Arc::new(FrontendDaemonExtension::new());
-    extension.init(&scope).await.expect("init daemon");
+    initialize_daemon(&extension, &scope).await;
     let addr = tcp_endpoint(extension.as_ref());
     let run_task = spawn_run(&extension, &scope);
     let mut client = tcp_client(addr).await;
-    let (response, notifications) = client
-        .submit_turn("metrics-submit-session", "measure this turn")
+    let (session_id, _, create_notifications) =
+        client.create_session_with_response("metrics-submit").await;
+    assert!(create_notifications.is_empty());
+    let root_agent_id = format!("agent-{session_id}");
+    let child_agent_id = format!("subagent-{session_id}");
+    controller.configure_turn_metrics(
+        Some(TurnMetricsView::from(api_turn_metrics_record(
+            "root-live-record",
+            None,
+            &root_agent_id,
+            "turn-root-live",
+            true,
+        ))),
+        Some(TurnMetricsView::from(api_turn_metrics_record(
+            "child-live-record",
+            Some("root-live-record"),
+            &child_agent_id,
+            "turn-child-live",
+            false,
+        ))),
+    );
+    let (subscribe, _) = client
+        .subscribe_session_events(
+            &session_id,
+            &[
+                "activity.completed",
+                "session.turn.completed",
+                "subagent.event",
+            ],
+        )
         .await;
-    runtime.await.expect("metrics test runtime");
-    assert_eq!(response["result"]["turn_metrics"]["record_id"], "root-live-record");
-    assert_eq!(response["result"]["turn_metrics"]["total_tokens"], 19);
-    assert!(response["result"]["total_usage"].is_object());
+    assert_eq!(subscribe["result"]["scope"], json!({ "session_id": session_id }));
+
+    let (response, mut notifications) = client
+        .submit_turn(&session_id, "measure this turn")
+        .await;
+    let operation_id = assert_operation_envelope(&response).to_string();
+    assert_eq!(
+        response["result"]["outcome"]["turn_metrics"]["record_id"],
+        "root-live-record"
+    );
+    assert_eq!(
+        response["result"]["outcome"]["turn_metrics"]["total_tokens"],
+        19
+    );
+    assert!(response["result"]["outcome"]["total_usage"].is_object());
+    let completed = turn_completed_outcome(&response);
+    extension
+        .quiesce(&scope, QuiescePhase::DrainObservers)
+        .await
+        .expect("drain terminal observations");
+    while notifications.len() < 4 {
+        notifications.push(client.read_next_frame().await);
+    }
+    let terminal = find_session_notification(
+        &notifications,
+        "session.turn.completed",
+        &session_id,
+    )
+    .expect("terminal turn event");
+    assert_correlated_turn_completed_notification(terminal, &completed, &operation_id);
     let child = notifications
         .iter()
         .find(|notification| {
             notification["method"] == "subagent.event"
-                && notification["params"]["payload"]["child_agent_id"] == "agent-child"
+                && notification["params"]["topic"] == "agent.subagent.completed"
+                && notification["params"]["payload"]["child_agent_id"] == json!(child_agent_id)
         })
         .expect("child completion notification");
     assert_eq!(
         child["params"]["payload"]["turn_metrics"]["record_id"],
         "child-live-record"
     );
-    assert!(
-        child["params"]["payload"]["turn_metrics"]
-            .get("total_tokens")
-            .is_none()
-    );
+    assert!(child["params"]["payload"]["turn_metrics"]
+        .get("total_tokens")
+        .is_none());
     assert!(child["params"]["payload"]["total_usage"].is_object());
+    let activity = notifications
+        .iter()
+        .find(|notification| notification["method"] == "activity.completed")
+        .expect("terminal activity");
+    assert_eq!(activity["params"]["operation_id"], json!(operation_id));
 
     scope.request_shutdown();
     finish_run(run_task).await.expect("daemon shutdown");
@@ -4299,7 +5897,7 @@ async fn stored_session_discovery_and_attach_are_passive_and_narrow() {
         .register_service::<dyn SessionController>(controller.clone())
         .expect("register session controller");
     let extension = Arc::new(FrontendDaemonExtension::new());
-    extension.init(&scope).await.expect("init daemon");
+    initialize_daemon(&extension, &scope).await;
     let addr = tcp_endpoint(extension.as_ref());
     let run_task = spawn_run(&extension, &scope);
     let mut client = tcp_client(addr).await;
@@ -4351,8 +5949,9 @@ async fn stored_session_discovery_and_attach_are_passive_and_narrow() {
         .send_request("session.attach", json!({ "session_id": "stored-1" }))
         .await;
     let (attached, notifications) = client.read_until_response(attach_id).await;
+    assert_operation_envelope(&attached);
     assert_eq!(
-        attached["result"],
+        attached["result"]["outcome"],
         json!({ "session_id": "stored-1", "title": "safe stored title" })
     );
     assert!(notifications.is_empty());
@@ -4365,8 +5964,9 @@ async fn stored_session_discovery_and_attach_are_passive_and_narrow() {
         )
         .await;
     let (unsafe_attached, notifications) = client.read_until_response(unsafe_attach_id).await;
+    assert_operation_envelope(&unsafe_attached);
     assert_eq!(
-        unsafe_attached["result"],
+        unsafe_attached["result"]["outcome"],
         json!({ "session_id": "unsafe-title-id", "title": "session" })
     );
     assert!(notifications.is_empty());
@@ -4375,8 +5975,9 @@ async fn stored_session_discovery_and_attach_are_passive_and_narrow() {
         .send_request("session.attach", json!({ "session_id": "stored-2" }))
         .await;
     let (untitled_attached, notifications) = client.read_until_response(untitled_attach_id).await;
+    assert_operation_envelope(&untitled_attached);
     assert_eq!(
-        untitled_attached["result"],
+        untitled_attached["result"]["outcome"],
         json!({ "session_id": "stored-2", "title": null })
     );
     assert!(notifications.is_empty());
@@ -4537,7 +6138,7 @@ async fn status_get_uses_selected_templates_and_safe_typed_values() {
         .register_service::<StatusBarRegistry>(registry)
         .expect("register status registry");
     let extension = Arc::new(FrontendDaemonExtension::new());
-    extension.init(&scope).await.expect("init daemon");
+    initialize_daemon(&extension, &scope).await;
     let addr = tcp_endpoint(extension.as_ref());
     let run_task = spawn_run(&extension, &scope);
     let mut client = tcp_client(addr).await;
@@ -4663,6 +6264,62 @@ async fn status_get_uses_selected_templates_and_safe_typed_values() {
 }
 
 #[tokio::test]
+async fn status_template_edges_use_shared_demand_without_extra_reads() {
+    let config = api_test_config();
+    let frontend = json!({
+        "top_status_bar": [
+            "{{session}}",
+            "{bold}{#12aBcF}{bg:#A1b2C3}{italic}{reset}",
+            "{unknown}",
+            "{busy}"
+        ]
+    });
+    let scope = Scope::new_root(api_test_document(&config, frontend));
+    let session_id = SessionId::new("status-demand-session");
+    let session_scope = scope.fork();
+    let mut meta = session_meta(session_id.0.as_str());
+    meta.title = Some("Undemanded title".to_string());
+    let controller = Arc::new(ApiTestController::new(scope.id(), Vec::new()));
+    controller.add_live(
+        meta.clone(),
+        api_live_status(&meta, session_scope.id(), false, false, Some(3)),
+        Some(rcode_protocol::TurnMetricsSummary {
+            root_turns: 9,
+            ..rcode_protocol::TurnMetricsSummary::default()
+        }),
+    );
+    scope
+        .register_service::<dyn SessionController>(controller.clone())
+        .expect("register session controller");
+
+    let response = crate::status_api::read(&scope, crate::status_api::Bar::Top, &session_id)
+        .await
+        .expect("read status with escaped, styled, and unknown tokens");
+
+    assert_eq!(
+        response["template"],
+        json!([
+            "{{session}}",
+            "{bold}{#12aBcF}{bg:#A1b2C3}{italic}{reset}",
+            "{unknown}",
+            "{busy}"
+        ])
+    );
+    assert_eq!(response["values"], json!({"busy": "false"}));
+    let calls = controller.calls();
+    assert_eq!(
+        calls.live_status_calls,
+        vec![(session_id.0.clone(), false)]
+    );
+    assert!(calls.summary_calls.is_empty());
+    assert_eq!(calls.active_list_calls, 0);
+    assert!(!crate::status_api::mentions_background_busy(
+        &scope,
+        crate::status_api::Bar::Top
+    ));
+}
+
+#[tokio::test]
 async fn optional_status_failures_omit_unknown_fields_only() {
     let config = api_test_config();
     let frontend_cli = json!({
@@ -4695,7 +6352,7 @@ async fn optional_status_failures_omit_unknown_fields_only() {
         .register_service::<dyn SessionController>(controller.clone())
         .expect("register session controller");
     let extension = Arc::new(FrontendDaemonExtension::new());
-    extension.init(&scope).await.expect("init daemon");
+    initialize_daemon(&extension, &scope).await;
     let addr = tcp_endpoint(extension.as_ref());
     let run_task = spawn_run(&extension, &scope);
     let mut client = tcp_client(addr).await;
@@ -4788,7 +6445,7 @@ async fn status_turn_get_projects_exact_root_and_child_records() {
         .register_service::<dyn SessionController>(controller.clone())
         .expect("register session controller");
     let extension = Arc::new(FrontendDaemonExtension::new());
-    extension.init(&scope).await.expect("init daemon");
+    initialize_daemon(&extension, &scope).await;
     let addr = tcp_endpoint(extension.as_ref());
     let run_task = spawn_run(&extension, &scope);
     let mut client = tcp_client(addr).await;
@@ -4955,7 +6612,7 @@ async fn status_turn_get_scopes_matching_record_ids_by_session() {
         .register_service::<dyn SessionController>(controller.clone())
         .expect("register session controller");
     let extension = Arc::new(FrontendDaemonExtension::new());
-    extension.init(&scope).await.expect("init daemon");
+    initialize_daemon(&extension, &scope).await;
     let addr = tcp_endpoint(extension.as_ref());
     let run_task = spawn_run(&extension, &scope);
     let mut client = tcp_client(addr).await;
@@ -5044,7 +6701,7 @@ async fn status_turn_get_ignores_idless_and_validates_strict_params_before_reads
         .register_service::<dyn SessionController>(controller.clone())
         .expect("register session controller");
     let extension = Arc::new(FrontendDaemonExtension::new());
-    extension.init(&scope).await.expect("init daemon");
+    initialize_daemon(&extension, &scope).await;
     let addr = tcp_endpoint(extension.as_ref());
     let run_task = spawn_run(&extension, &scope);
     let mut client = tcp_client(addr).await;
@@ -5069,8 +6726,7 @@ async fn status_turn_get_ignores_idless_and_validates_strict_params_before_reads
         let id = client.send_request("status.turn.get", params).await;
         let (response, notifications) = client.read_until_response(id).await;
         assert!(notifications.is_empty());
-        assert_eq!(response["error"]["code"], -32602);
-        assert_eq!(response["error"]["message"], "invalid params");
+        assert_fixed_error(&response, -32602, "Invalid params");
         assert!(!response.to_string().contains(session_id));
         assert!(!response.to_string().contains("private-param"));
     }
@@ -5169,7 +6825,7 @@ async fn status_turn_get_empty_and_literal_templates_return_no_values() {
             .register_service::<dyn SessionController>(controller.clone())
             .expect("register session controller");
         let extension = Arc::new(FrontendDaemonExtension::new());
-        extension.init(&scope).await.expect("init daemon");
+        initialize_daemon(&extension, &scope).await;
         let addr = tcp_endpoint(extension.as_ref());
         let run_task = spawn_run(&extension, &scope);
         let mut client = tcp_client(addr).await;
@@ -5239,7 +6895,7 @@ async fn status_turn_get_fails_for_pending_unsupported_and_wrong_records() {
         .register_service::<dyn SessionController>(controller.clone())
         .expect("register session controller");
     let extension = Arc::new(FrontendDaemonExtension::new());
-    extension.init(&scope).await.expect("init daemon");
+    initialize_daemon(&extension, &scope).await;
     let addr = tcp_endpoint(extension.as_ref());
     let run_task = spawn_run(&extension, &scope);
     let mut client = tcp_client(addr).await;
@@ -5257,10 +6913,7 @@ async fn status_turn_get_fails_for_pending_unsupported_and_wrong_records() {
             .await;
         let (response, notifications) = client.read_until_response(id).await;
         assert!(notifications.is_empty());
-        assert_eq!(
-            response["error"]["message"],
-            "local daemon operation failed"
-        );
+        assert_fixed_error(&response, -32000, "Operation failed");
         assert!(!response.to_string().contains(&session_id));
         assert!(!response.to_string().contains(requested_record));
         assert!(response.get("result").is_none());
@@ -5311,7 +6964,7 @@ async fn status_turn_get_discards_records_after_live_scope_replacement() {
         .register_service::<dyn SessionController>(controller.clone())
         .expect("register session controller");
     let extension = Arc::new(FrontendDaemonExtension::new());
-    extension.init(&scope).await.expect("init daemon");
+    initialize_daemon(&extension, &scope).await;
     let addr = tcp_endpoint(extension.as_ref());
     let run_task = spawn_run(&extension, &scope);
     let mut client = tcp_client(addr).await;
@@ -5335,10 +6988,7 @@ async fn status_turn_get_discards_records_after_live_scope_replacement() {
 
     let (response, notifications) = client.read_until_response(id).await;
     assert!(notifications.is_empty());
-    assert_eq!(
-        response["error"]["message"],
-        "local daemon operation failed"
-    );
+    assert_fixed_error(&response, -32000, "Operation failed");
     assert!(response.get("result").is_none());
     assert!(!response.to_string().contains(session_id));
     assert!(!response.to_string().contains("footer-stale-record"));
@@ -5373,7 +7023,7 @@ async fn status_turn_get_rejects_invalid_template_before_live_lookup() {
         .register_service::<dyn SessionController>(controller.clone())
         .expect("register session controller");
     let extension = Arc::new(FrontendDaemonExtension::new());
-    extension.init(&scope).await.expect("init daemon");
+    initialize_daemon(&extension, &scope).await;
     let addr = tcp_endpoint(extension.as_ref());
     let run_task = spawn_run(&extension, &scope);
     let mut client = tcp_client(addr).await;
@@ -5389,10 +7039,7 @@ async fn status_turn_get_rejects_invalid_template_before_live_lookup() {
         .await;
     let (response, notifications) = client.read_until_response(id).await;
     assert!(notifications.is_empty());
-    assert_eq!(
-        response["error"]["message"],
-        "local daemon operation failed"
-    );
+    assert_fixed_error(&response, -32000, "Operation failed");
     assert!(!response.to_string().contains("private-invalid-template"));
     assert!(controller.calls().live_status_calls.is_empty());
     assert!(controller.calls().turn_metrics_record_calls.is_empty());
@@ -5432,7 +7079,7 @@ async fn status_turn_get_rejects_oversized_serialized_results() {
         .register_service::<dyn SessionController>(controller.clone())
         .expect("register session controller");
     let extension = Arc::new(FrontendDaemonExtension::new());
-    extension.init(&scope).await.expect("init daemon");
+    initialize_daemon(&extension, &scope).await;
     let addr = tcp_endpoint(extension.as_ref());
     let run_task = spawn_run(&extension, &scope);
     let mut client = tcp_client(addr).await;
@@ -5448,10 +7095,7 @@ async fn status_turn_get_rejects_oversized_serialized_results() {
         .await;
     let (response, notifications) = client.read_until_response(id).await;
     assert!(notifications.is_empty());
-    assert_eq!(
-        response["error"]["message"],
-        "local daemon operation failed"
-    );
+    assert_fixed_error(&response, -32000, "Operation failed");
     assert!(!response.to_string().contains("private-footer-marker"));
     assert!(!response.to_string().contains(session_id));
     assert_eq!(
@@ -5509,12 +7153,12 @@ async fn unknown_injected_transport_denies_local_methods_and_idless_attach() {
         .await;
     let (malformed_error, notifications) = client.read_until_response(malformed_metrics).await;
     assert!(notifications.is_empty());
-    assert_eq!(malformed_error["error"]["code"], -32000);
-    assert_eq!(
-        malformed_error["error"]["message"],
-        "official local transport required",
-        "the provenance gate precedes metrics parameter validation"
+    assert_fixed_error(
+        &malformed_error,
+        -32000,
+        "Operation failed",
     );
+    assert!(!malformed_error.to_string().contains("private-session-id"));
 
     let malformed_turn_status = client
         .send_request("status.turn.get", json!(["private-session-id", "private-record-id"]))
@@ -5522,11 +7166,10 @@ async fn unknown_injected_transport_denies_local_methods_and_idless_attach() {
     let (malformed_turn_error, notifications) =
         client.read_until_response(malformed_turn_status).await;
     assert!(notifications.is_empty());
-    assert_eq!(malformed_turn_error["error"]["code"], -32000);
-    assert_eq!(
-        malformed_turn_error["error"]["message"],
-        "official local transport required",
-        "the provenance gate precedes turn-status parameter validation"
+    assert_fixed_error(
+        &malformed_turn_error,
+        -32000,
+        "Operation failed",
     );
     let first = client
         .send_request(
@@ -5607,7 +7250,7 @@ async fn status_watch_fence_drops_queued_pre_ack_updates_and_unwatch_stops_later
         .register_service::<dyn SessionController>(controller.clone())
         .expect("register session controller");
     let extension = Arc::new(FrontendDaemonExtension::new());
-    extension.init(&scope).await.expect("init daemon");
+    initialize_daemon(&extension, &scope).await;
     let addr = tcp_endpoint(extension.as_ref());
     let run_task = spawn_run(&extension, &scope);
     let mut client = tcp_client(addr).await;
@@ -5687,7 +7330,7 @@ async fn status_watch_routes_scoped_hints_and_fences_replaced_sessions() {
         .register_service::<dyn SessionController>(controller.clone())
         .expect("register session controller");
     let extension = Arc::new(FrontendDaemonExtension::new());
-    extension.init(&scope).await.expect("init daemon");
+    initialize_daemon(&extension, &scope).await;
     let addr = tcp_endpoint(extension.as_ref());
     let run_task = spawn_run(&extension, &scope);
     let mut watcher = tcp_client(addr).await;
@@ -5761,6 +7404,7 @@ async fn status_watch_routes_scoped_hints_and_fences_replaced_sessions() {
             SessionCreatedEvent {
                 meta: session_meta("session-a"),
                 scope_id: new_a_scope.id(),
+                operation_id: None,
             },
         )
         .await
@@ -5844,7 +7488,7 @@ async fn status_watch_capacity_does_not_evict_active_pairs() {
         .register_service::<dyn SessionController>(controller)
         .expect("register session controller");
     let extension = Arc::new(FrontendDaemonExtension::new());
-    extension.init(&scope).await.expect("init daemon");
+    initialize_daemon(&extension, &scope).await;
     let addr = tcp_endpoint(extension.as_ref());
     let run_task = spawn_run(&extension, &scope);
     let mut client = tcp_client(addr).await;
@@ -5901,18 +7545,28 @@ async fn status_watch_capacity_does_not_evict_active_pairs() {
 async fn status_updates_keep_legacy_and_watch_delivery_independent() {
     let config = api_test_config();
     let scope = Scope::new_root(document(&config));
-    let controller = Arc::new(ApiTestController::new(scope.id(), Vec::new()));
+    let controller = Arc::new(MockController::new(&scope));
     scope
         .register_service::<dyn SessionController>(controller.clone())
         .expect("register session controller");
     let extension = Arc::new(FrontendDaemonExtension::new());
-    extension.init(&scope).await.expect("init daemon");
+    initialize_daemon(&extension, &scope).await;
     let addr = tcp_endpoint(extension.as_ref());
     let run_task = spawn_run(&extension, &scope);
     let mut ordinary = tcp_client(addr).await;
     let session_id = ordinary.create_session("ordinary").await;
+    let session_scope = controller
+        .session_scope(&SessionId::new(session_id.clone()))
+        .expect("session scope");
+    let (subscribed, _) = ordinary
+        .subscribe_session_events(&session_id, &["status.updated"])
+        .await;
+    assert_eq!(
+        subscribed["result"]["scope"],
+        json!({ "session_id": session_id })
+    );
 
-    publish_scoped_status(&scope, &session_id, Some("canonical-only")).await;
+    publish_scoped_status(&session_scope, &session_id, Some("canonical-only")).await;
     let notifications =
         drain_and_collect_health(extension.as_ref(), &scope, &mut ordinary).await;
     assert_eq!(notifications.len(), 1);
@@ -5929,7 +7583,7 @@ async fn status_updates_keep_legacy_and_watch_delivery_independent() {
     assert_eq!(watch["result"], json!({ "watching": true }));
     assert!(notifications.is_empty());
 
-    publish_scoped_status(&scope, &session_id, Some("both-paths")).await;
+    publish_scoped_status(&session_scope, &session_id, Some("both-paths")).await;
     extension
         .quiesce(&scope, QuiescePhase::DrainObservers)
         .await
@@ -5975,7 +7629,7 @@ async fn busy_session_close_refreshes_ordinary_targets_without_bar_demand() {
         .register_service::<dyn SessionController>(controller.clone())
         .expect("register session controller");
     let extension = Arc::new(FrontendDaemonExtension::new());
-    extension.init(&scope).await.expect("init daemon");
+    initialize_daemon(&extension, &scope).await;
     let addr = tcp_endpoint(extension.as_ref());
     let run_task = spawn_run(&extension, &scope);
     let mut client = tcp_client(addr).await;
@@ -5994,9 +7648,7 @@ async fn busy_session_close_refreshes_ordinary_targets_without_bar_demand() {
     publish_scoped_close(&a_scope, "session-a").await;
     let notifications =
         drain_and_collect_health(extension.as_ref(), &scope, &mut client).await;
-    assert_eq!(notifications.len(), 1);
-    assert_status_notification(&notifications[0], Some(&target_id), None);
-    assert_eq!(notifications[0]["method"], "status.updated");
+    assert!(notifications.is_empty(), "close does not synthesize status.updated");
 
     scope.request_shutdown();
     finish_run(run_task).await.expect("daemon shutdown");
@@ -6022,7 +7674,7 @@ async fn background_busy_derivative_targets_only_selected_bar() {
         .register_service::<dyn SessionController>(controller.clone())
         .expect("register session controller");
     let extension = Arc::new(FrontendDaemonExtension::new());
-    extension.init(&scope).await.expect("init daemon");
+    initialize_daemon(&extension, &scope).await;
     let addr = tcp_endpoint(extension.as_ref());
     let run_task = spawn_run(&extension, &scope);
     let mut client = tcp_client(addr).await;
@@ -6040,17 +7692,15 @@ async fn background_busy_derivative_targets_only_selected_bar() {
     publish_scoped_status(&a_scope, "session-a", Some("session_state")).await;
     let notifications =
         drain_and_collect_health(extension.as_ref(), &scope, &mut client).await;
-    assert_eq!(notifications.len(), 2);
-    let legacy = notifications
-        .iter()
-        .find(|notification| notification["method"] == "status.updated")
-        .expect("ordinary target receives its canonical refresh");
-    assert_status_notification(legacy, Some(&target_id), None);
+    assert_eq!(notifications.len(), 1);
     let bottom = notifications
         .iter()
         .find(|notification| notification["method"] == "status.bottom.updated")
         .expect("selected bottom demand receives its derived hint");
     assert_bar_notification(bottom, "status.bottom.updated", Some(&target_id));
+    assert!(!notifications
+        .iter()
+        .any(|notification| notification["method"] == "status.updated"));
     assert!(!notifications
         .iter()
         .any(|notification| notification["method"] == "status.top.updated"));
@@ -6082,7 +7732,7 @@ async fn replaced_background_close_preserves_legacy_refresh_without_bar_hint() {
         .register_service::<dyn SessionController>(controller.clone())
         .expect("register session controller");
     let extension = Arc::new(FrontendDaemonExtension::new());
-    extension.init(&scope).await.expect("init daemon");
+    initialize_daemon(&extension, &scope).await;
     let addr = tcp_endpoint(extension.as_ref());
     let run_task = spawn_run(&extension, &scope);
     let mut client = tcp_client(addr).await;
@@ -6103,15 +7753,10 @@ async fn replaced_background_close_preserves_legacy_refresh_without_bar_hint() {
     publish_scoped_close(&old_a_scope, "session-a").await;
     let notifications =
         drain_and_collect_health(extension.as_ref(), &scope, &mut client).await;
-    assert_eq!(
-        notifications.len(),
-        1,
-        "the stale close still refreshes the ordinary B subscriber but adds no bar hint"
+    assert!(
+        notifications.is_empty(),
+        "a stale close does not synthesize status.updated or notify replacement scope"
     );
-    assert_status_notification(&notifications[0], Some(&target_id), None);
-    assert!(!notifications
-        .iter()
-        .any(|notification| notification["method"] == "status.bottom.updated"));
 
     scope.request_shutdown();
     finish_run(run_task).await.expect("daemon shutdown");
@@ -6140,7 +7785,7 @@ async fn global_status_hints_coalesce_and_live_count_invalidates_once() {
         .register_service::<dyn SessionController>(controller)
         .expect("register session controller");
     let extension = Arc::new(FrontendDaemonExtension::new());
-    extension.init(&scope).await.expect("init daemon");
+    initialize_daemon(&extension, &scope).await;
     let addr = tcp_endpoint(extension.as_ref());
     let run_task = spawn_run(&extension, &scope);
     let mut client = tcp_client(addr).await;
@@ -6158,6 +7803,10 @@ async fn global_status_hints_coalesce_and_live_count_invalidates_once() {
         assert_eq!(response["result"], json!({ "watching": true }));
         assert!(notifications.is_empty());
     }
+    let (global_subscription, notifications) =
+        client.subscribe_global_events(&["status.updated"]).await;
+    assert_eq!(global_subscription["result"]["scope"], json!({ "global": true }));
+    assert!(notifications.is_empty());
 
     scope
         .event_bus()
@@ -6225,11 +7874,12 @@ async fn status_updates_are_scoped_and_not_replayed() {
         ..DaemonConfig::default()
     };
     let scope = Scope::new_root(document(&config));
+    let controller = Arc::new(MockController::new(&scope));
     scope
-        .register_service::<dyn SessionController>(Arc::new(MockController::default()))
+        .register_service::<dyn SessionController>(controller.clone())
         .expect("register session controller");
     let extension = Arc::new(FrontendDaemonExtension::new());
-    extension.init(&scope).await.expect("init daemon");
+    initialize_daemon(&extension, &scope).await;
     let addr = tcp_endpoint(extension.as_ref());
     let run_task = spawn_run(&extension, &scope);
 
@@ -6239,8 +7889,13 @@ async fn status_updates_are_scoped_and_not_replayed() {
     let mut gamma = tcp_client(addr).await;
     assert_eq!(gamma.health().await["result"]["status"].as_str(), Some("ok"));
     let alpha_session = alpha.create_session("alpha").await;
-    let beta_session_id = SessionId::new("session-2");
+    let beta_session = beta.create_session("beta").await;
     assert_eq!(alpha_session, "session-1");
+    assert_eq!(beta_session, "session-2");
+    let beta_session_id = SessionId::new(beta_session.clone());
+    let beta_scope = controller
+        .session_scope(&beta_session_id)
+        .expect("live beta scope");
 
     scope
         .event_bus()
@@ -6255,26 +7910,26 @@ async fn status_updates_are_scoped_and_not_replayed() {
             },
         )
         .await
-        .expect("publish pre-subscription status update");
-
-    scope
+        .expect("publish root-scoped payload spoof");
+    beta_scope
         .event_bus()
         .publish(
             &topics::SESSION_METADATA_UPDATED,
-            &scope,
+            &beta_scope,
             "status_test",
             None,
             SessionMetadataUpdatedEvent {
-                meta: session_meta(&beta_session_id.0),
+                meta: session_meta(&beta_session),
+                operation_id: None,
             },
         )
         .await
         .expect("publish pre-subscription metadata update");
-    scope
+    beta_scope
         .event_bus()
         .publish(
             &topics::SESSION_TURN_STARTED,
-            &scope,
+            &beta_scope,
             "status_test",
             None,
             TurnStartedEvent {
@@ -6282,15 +7937,16 @@ async fn status_updates_are_scoped_and_not_replayed() {
                 agent_id: AgentId::new("agent-status"),
                 turn_id: TurnId::new("turn-stale"),
                 config_version: 1,
+                operation_id: None,
             },
         )
         .await
         .expect("publish pre-subscription turn start");
-    scope
+    beta_scope
         .event_bus()
         .publish(
             &topics::SESSION_TURN_COMPLETED,
-            &scope,
+            &beta_scope,
             "status_test",
             None,
             TurnCompletedEvent {
@@ -6302,18 +7958,37 @@ async fn status_updates_are_scoped_and_not_replayed() {
                 error: None,
                 total_usage: TokenUsage::default(),
                 turn_metrics: None,
+                operation_id: None,
             },
         )
         .await
         .expect("publish pre-subscription turn completion");
-    let beta_session = beta.create_session("beta").await;
-    assert_eq!(beta_session, beta_session_id.0);
+    extension
+        .quiesce(&scope, QuiescePhase::DrainObservers)
+        .await
+        .expect("drain pre-subscription event cutoffs");
 
-    scope
+    let (session_subscription, session_notifications) = beta
+        .subscribe_session_events(&beta_session, &["status.updated"])
+        .await;
+    assert_eq!(
+        session_subscription["result"]["scope"],
+        json!({ "session_id": beta_session })
+    );
+    assert!(session_notifications.is_empty());
+    for client in [&mut alpha, &mut beta, &mut gamma] {
+        let (subscription, notifications) = client
+            .subscribe_global_events(&["status.updated"])
+            .await;
+        assert_eq!(subscription["result"]["scope"], json!({ "global": true }));
+        assert!(notifications.is_empty());
+    }
+
+    beta_scope
         .event_bus()
         .publish(
             &topics::STATUS_BAR_UPDATED,
-            &scope,
+            &beta_scope,
             "status_test",
             None,
             StatusBarUpdatedEvent {
@@ -6322,7 +7997,7 @@ async fn status_updates_are_scoped_and_not_replayed() {
             },
         )
         .await
-        .expect("publish live scoped status update");
+        .expect("publish live session-scoped status update");
     scope
         .event_bus()
         .publish(
@@ -6336,7 +8011,11 @@ async fn status_updates_are_scoped_and_not_replayed() {
             },
         )
         .await
-        .expect("publish global status update");
+        .expect("publish live root-scoped status update");
+    extension
+        .quiesce(&scope, QuiescePhase::DrainObservers)
+        .await
+        .expect("drain live status events");
 
     let (alpha_barrier, alpha_preceding) = alpha.read_until_status_key("live_session_count").await;
     let (beta_barrier, beta_preceding) = beta.read_until_status_key("live_session_count").await;
@@ -6358,46 +8037,64 @@ async fn status_updates_are_scoped_and_not_replayed() {
 }
 
 #[tokio::test]
-async fn status_refreshes_follow_metadata_turn_and_config_events() {
+async fn status_refreshes_forward_only_actual_selected_events() {
     let config = DaemonConfig {
         transport: DaemonTransport::TcpLoopback { port: 0 },
         ..DaemonConfig::default()
     };
     let scope = Scope::new_root(document(&config));
+    let controller = Arc::new(MockController::new(&scope));
     scope
-        .register_service::<dyn SessionController>(Arc::new(MockController::default()))
+        .register_service::<dyn SessionController>(controller.clone())
         .expect("register session controller");
     let extension = Arc::new(FrontendDaemonExtension::new());
-    extension.init(&scope).await.expect("init daemon");
+    initialize_daemon(&extension, &scope).await;
     let addr = tcp_endpoint(extension.as_ref());
     let run_task = spawn_run(&extension, &scope);
     let mut client = tcp_client(addr).await;
     let session_id = client.create_session("status-refresh").await;
+    let session_scope = controller
+        .session_scope(&SessionId::new(session_id.clone()))
+        .expect("live session scope");
+    let (session_subscription, _) = client
+        .subscribe_session_events(
+            &session_id,
+            &[
+                "session.metadata_updated",
+                "session.turn.completed",
+                "session.turn.started",
+                "status.updated",
+            ],
+        )
+        .await;
+    assert_eq!(
+        session_subscription["result"]["scope"],
+        json!({ "session_id": session_id })
+    );
+    let (global_subscription, _) = client
+        .subscribe_global_events(&["config.reloaded", "status.updated"])
+        .await;
+    assert_eq!(global_subscription["result"]["scope"], json!({ "global": true }));
 
-    scope
+    session_scope
         .event_bus()
         .publish(
             &topics::SESSION_METADATA_UPDATED,
-            &scope,
+            &session_scope,
             "status_test",
             None,
             SessionMetadataUpdatedEvent {
                 meta: session_meta(&session_id),
+                operation_id: None,
             },
         )
         .await
         .expect("publish metadata update");
-    assert_status_notification(
-        &client.read_next_frame().await,
-        Some(&session_id),
-        None,
-    );
-
-    scope
+    session_scope
         .event_bus()
         .publish(
             &topics::SESSION_TURN_STARTED,
-            &scope,
+            &session_scope,
             "status_test",
             None,
             TurnStartedEvent {
@@ -6405,61 +8102,58 @@ async fn status_refreshes_follow_metadata_turn_and_config_events() {
                 agent_id: AgentId::new("agent-status"),
                 turn_id: TurnId::new("turn-status"),
                 config_version: 1,
+                operation_id: None,
             },
         )
         .await
         .expect("publish turn start");
-    assert_status_notification(
-        &client.read_next_frame().await,
-        Some(&session_id),
-        None,
-    );
-    let mut turn_submitted = scope
-        .event_bus()
-        .subscribe(&topics::SESSION_TURN_SUBMITTED, ScopeFilter::All)
-        .expect("subscribe to turn submissions");
-    let turn_request = client
-        .send_request(
-            "turn.submit",
-            json!({ "session_id": session_id.clone(), "input": "completion-order" }),
-        )
-        .await;
-    let submitted = tokio::time::timeout(Duration::from_secs(5), turn_submitted.recv())
-        .await
-        .expect("turn submission event timed out")
-        .expect("turn submission event stream closed");
-    let turn_id = submitted.payload.turn_id.clone();
-
-    scope
+    session_scope
         .event_bus()
         .publish(
             &topics::SESSION_TURN_COMPLETED,
-            &scope,
+            &session_scope,
             "status_test",
             None,
             TurnCompletedEvent {
                 session_id: SessionId::new(session_id.clone()),
                 agent_id: AgentId::new("agent-status"),
-                turn_id,
+                turn_id: TurnId::new("turn-status"),
                 status: TurnCompletionStatus::Completed,
                 final_content: None,
                 error: None,
                 total_usage: TokenUsage::default(),
                 turn_metrics: None,
+                operation_id: None,
             },
         )
         .await
         .expect("publish turn completion");
-    let (response, notifications) = client.read_until_response(turn_request).await;
-    assert_eq!(response["result"]["status"].as_str(), Some("completed"));
-    assert!(notifications
+    extension
+        .quiesce(&scope, QuiescePhase::DrainObservers)
+        .await
+        .expect("drain typed session events");
+    let mut session_notifications = Vec::new();
+    for _ in 0..3 {
+        session_notifications.push(client.read_next_frame().await);
+    }
+    let methods: BTreeSet<_> = session_notifications
         .iter()
-        .all(|frame| frame["method"].as_str() != Some("status.updated")));
-    assert_status_notification(
-        &client.read_next_frame().await,
-        Some(&session_id),
-        None,
+        .map(|frame| frame["method"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        methods,
+        BTreeSet::from([
+            "session.metadata_updated",
+            "session.turn.completed",
+            "session.turn.started",
+        ])
     );
+    assert!(session_notifications
+        .iter()
+        .all(|frame| frame["params"]["session_id"] == json!(session_id)));
+    assert!(session_notifications
+        .iter()
+        .all(|frame| frame["method"] != "status.updated"));
 
     scope
         .event_bus()
@@ -6476,7 +8170,13 @@ async fn status_refreshes_follow_metadata_turn_and_config_events() {
         )
         .await
         .expect("publish config reload");
-    assert_status_notification(&client.read_next_frame().await, None, None);
+    extension
+        .quiesce(&scope, QuiescePhase::DrainObservers)
+        .await
+        .expect("drain config event");
+    let config_notification = client.read_next_frame().await;
+    assert_eq!(config_notification["method"], "config.reloaded");
+    assert!(config_notification["params"].is_object());
 
     scope.request_shutdown();
     finish_run(run_task).await.expect("graceful daemon shutdown");
@@ -6495,41 +8195,83 @@ async fn slow_session_notifications_are_dropped_and_session_list_resyncs() {
         schedules: Vec::new(),
     };
     let scope = Scope::new_root(document(&config));
+    let controller = Arc::new(MockController::new(&scope));
     scope
-        .register_service::<dyn SessionController>(Arc::new(MockController::default()))
+        .register_service::<dyn SessionController>(controller.clone())
         .expect("register session controller");
     let extension = Arc::new(FrontendDaemonExtension::new());
-    extension.init(&scope).await.expect("init daemon");
+    initialize_daemon(&extension, &scope).await;
+    ensure_operation_id_issuer(&scope);
     let (client_stream, server_stream) = tokio::io::duplex(64);
     let (server_reader, server_writer) = tokio::io::split(server_stream);
-    let serve_extension = Arc::clone(&extension);
+    let inner = Arc::clone(&extension.inner);
+    let setup_work = extension
+        .inner
+        .ingress()
+        .try_admit()
+        .expect("admit official stdio connection");
     let serve_scope = scope.clone();
     let serve_task = spawn_gracefully(&extension, &scope, async move {
-        serve_extension
-            .serve_stdio_for_test(serve_scope, server_reader, server_writer)
-            .await
+        crate::rpc::serve_connection(
+            inner,
+            serve_scope,
+            server_reader,
+            server_writer,
+            setup_work,
+            crate::transport::ConnectionOrigin::Stdio,
+        )
+        .await
     });
     let (client_reader, client_writer) = tokio::io::split(client_stream);
     let mut client = JsonClient::new(client_reader, client_writer);
 
-    let session_id = client.create_session("slow").await;
-    let meta = session_meta(&session_id);
+    let (session_id, _, create_notifications) =
+        client.create_session_with_response("slow").await;
+    assert!(create_notifications.is_empty());
+    let session_scope = controller
+        .session_scope(&SessionId::new(session_id.clone()))
+        .expect("live session scope");
+    let (subscription, notifications) = client
+        .subscribe_session_events(&session_id, &["session.created", "session.deleted"])
+        .await;
+    assert_eq!(
+        subscription["result"]["scope"],
+        json!({ "session_id": session_id })
+    );
+    assert!(notifications.is_empty(), "created event is not replayed");
     let published = 1024usize;
+    for _ in 0..published {
+        session_scope
+            .event_bus()
+            .publish(
+                &topics::SESSION_CREATED,
+                &session_scope,
+                "test",
+                None,
+                SessionCreatedEvent {
+                    meta: session_meta(&session_id),
+                    scope_id: session_scope.id(),
+                    operation_id: None,
+                },
+            )
+            .await
+            .expect("publish scoped session.created");
+    }
     for _ in 0..published {
         scope
             .event_bus()
             .publish(
-                &topics::SESSION_CREATED,
+                &topics::SESSION_DELETED,
                 &scope,
                 "test",
                 None,
-                SessionCreatedEvent {
-                    meta: meta.clone(),
-                    scope_id: scope.id(),
+                SessionDeletedEvent {
+                    session_id: SessionId::new(session_id.clone()),
+                    operation_id: None,
                 },
             )
             .await
-            .expect("publish session.created");
+            .expect("publish root-scoped session.deleted");
     }
 
     // The client only starts reading now; the daemon must have bounded / dropped the backlog
@@ -6551,13 +8293,21 @@ async fn slow_session_notifications_are_dropped_and_session_list_resyncs() {
         delivered < published,
         "slow-client lifecycle buffering must be bounded (delivered {delivered} of {published})"
     );
+    let delivered_deleted = notifications
+        .iter()
+        .filter(|notification| notification["method"].as_str() == Some("session.deleted"))
+        .count();
+    assert!(
+        delivered_deleted < published,
+        "slow-client deletion buffering must be bounded (delivered {delivered_deleted} of {published})"
+    );
 
     drop(client);
     scope.request_shutdown();
     finish_run(serve_task).await.expect("stdio connection shutdown");
 }
 
-// --- DMN-ACC-06 / DMN-DEC-05: receipt-attributed creator notification ---
+// --- DMN-API-03: explicit event delivery never follows action results ---
 
 fn creator_config() -> DaemonConfig {
     DaemonConfig {
@@ -6571,164 +8321,22 @@ fn creator_config() -> DaemonConfig {
 }
 
 #[tokio::test]
-async fn creator_notification_follows_the_success_response_and_matches_the_receipt() {
+async fn action_results_do_not_enroll_or_fabricate_event_notifications() {
     let scope = Scope::new_root(document(&creator_config()));
+    let controller = Arc::new(MockController::new(&scope));
+    controller.configure_turn_fixture(0, false);
     scope
-        .register_service::<dyn SessionController>(ReceiptController::publishing(
-            &scope,
-            ReceiptMode::Exact,
-        ))
+        .register_service::<dyn SessionController>(controller)
         .expect("register session controller");
-    let (mut client, run_task) = creator_client(&scope).await;
+    let extension = Arc::new(FrontendDaemonExtension::new());
+    initialize_daemon(&extension, &scope).await;
+    let (mut client, run_task) = official_stdio_client(&extension, &scope).await;
 
-    let id = client
-        .send_request("session.create", json!({ "title": "creator" }))
-        .await;
-    let response = client.read_next_frame().await;
-    assert_eq!(response["id"], json!(id), "the success response must come first");
-    let session_id = response["result"]["session_id"]
-        .as_str()
-        .expect("created session id")
-        .to_string();
-    let notification = client.read_next_frame().await;
-    assert_session_notification(&notification, "session.created", &session_id);
-    let status = client.read_next_frame().await;
-    assert_status_notification(&status, Some(&session_id), None);
-    client.assert_no_frame_for(Duration::from_millis(100)).await;
-
-    scope.request_shutdown();
-    finish_run(run_task).await.expect("graceful daemon shutdown");
-}
-
-#[tokio::test]
-async fn creator_notification_is_suppressed_without_a_receipt() {
-    let scope = Scope::new_root(document(&creator_config()));
+    let (session_id, create, create_notifications) =
+        client.create_session_with_response("explicit-only").await;
+    assert_operation_envelope(&create);
+    assert!(create_notifications.is_empty(), "create does not enroll its connection");
     scope
-        .register_service::<dyn SessionController>(ReceiptController::publishing(
-            &scope,
-            ReceiptMode::None,
-        ))
-        .expect("register session controller");
-    let (mut client, run_task) = creator_client(&scope).await;
-
-    let id = client
-        .send_request("session.create", json!({ "title": "no-receipt" }))
-        .await;
-    let response = client.read_next_frame().await;
-    assert_eq!(response["id"], json!(id));
-    assert!(response["result"]["session_id"].is_string());
-    client.assert_no_frame_for(Duration::from_millis(100)).await;
-
-    scope.request_shutdown();
-    finish_run(run_task).await.expect("graceful daemon shutdown");
-}
-
-#[tokio::test]
-async fn creator_notification_requires_the_exact_in_window_event_id() {
-    let scope = Scope::new_root(document(&creator_config()));
-    scope
-        .register_service::<dyn SessionController>(ReceiptController::publishing(
-            &scope,
-            ReceiptMode::Wrong,
-        ))
-        .expect("register session controller");
-    let (mut client, run_task) = creator_client(&scope).await;
-
-    let id = client
-        .send_request("session.create", json!({ "title": "wrong-receipt" }))
-        .await;
-    let response = client.read_next_frame().await;
-    assert_eq!(response["id"], json!(id));
-    assert!(response["result"]["session_id"].is_string());
-    client.assert_no_frame_for(Duration::from_millis(100)).await;
-
-    scope.request_shutdown();
-    finish_run(run_task).await.expect("graceful daemon shutdown");
-}
-
-#[tokio::test]
-async fn creator_notification_never_replays_a_pre_window_event() {
-    let scope = Scope::new_root(document(&creator_config()));
-    let (mut client, run_task) = creator_client(&scope).await;
-    // The connection's lifecycle observer is open before the request. This event is published
-    // in the connection's pre-window backlog, and the controller's receipt names its exact ID.
-    let stale_event = scope
-        .event_bus()
-        .publish(
-            &topics::SESSION_CREATED,
-            &scope,
-            "test",
-            None,
-            SessionCreatedEvent {
-                meta: session_meta("session-old"),
-                scope_id: scope.id(),
-            },
-        )
-        .await
-        .expect("publish pre-window session.created");
-    scope
-        .register_service::<dyn SessionController>(ReceiptController::stale_receipt(
-            &scope,
-            "session-old",
-            stale_event,
-        ))
-        .expect("register session controller");
-
-    let id = client
-        .send_request("session.create", json!({ "title": "old-receipt" }))
-        .await;
-    let response = client.read_next_frame().await;
-    assert_eq!(response["id"], json!(id));
-    assert_eq!(
-        response["result"]["session_id"].as_str(),
-        Some("session-old"),
-        "the controller reuses the pre-window session id"
-    );
-    client.assert_no_frame_for(Duration::from_millis(100)).await;
-
-    scope.request_shutdown();
-    finish_run(run_task).await.expect("graceful daemon shutdown");
-}
-
-#[tokio::test]
-async fn creator_notification_is_suppressed_for_an_event_published_after_close() {
-    let scope = Scope::new_root(document(&creator_config()));
-    let (mut client, run_task) = creator_client(&scope).await;
-    // Learn the next bus-local ID; the session subscription consumes one private marker ID
-    // before the controller-named event is published.
-    let warmup = scope
-        .event_bus()
-        .publish(
-            &topics::SESSION_CLOSED,
-            &scope,
-            "test",
-            None,
-            SessionClosedEvent {
-                session_id: SessionId::new("unrelated"),
-                reason: "warmup".to_string(),
-            },
-        )
-        .await
-        .expect("publish warmup event");
-    let expected_id = warmup + 2;
-    scope
-        .register_service::<dyn SessionController>(ReceiptController::future_receipt(
-            &scope,
-            expected_id,
-        ))
-        .expect("register session controller");
-
-    let id = client
-        .send_request("session.create", json!({ "title": "late-receipt" }))
-        .await;
-    let response = client.read_next_frame().await;
-    assert_eq!(response["id"], json!(id));
-    let session_id = response["result"]["session_id"]
-        .as_str()
-        .expect("created session id")
-        .to_string();
-    // The controller receipt names this event, but it is published only after the window closed.
-    let published = scope
         .event_bus()
         .publish(
             &topics::SESSION_CREATED,
@@ -6738,135 +8346,96 @@ async fn creator_notification_is_suppressed_for_an_event_published_after_close()
             SessionCreatedEvent {
                 meta: session_meta(&session_id),
                 scope_id: scope.id(),
+                operation_id: None,
             },
         )
         .await
-        .expect("publish late session.created");
-    assert_eq!(published, expected_id);
-    let status = client.read_next_frame().await;
-    assert_status_notification(&status, Some(&session_id), None);
-    client.assert_no_frame_for(Duration::from_millis(100)).await;
-
-    scope.request_shutdown();
-    finish_run(run_task).await.expect("graceful daemon shutdown");
-}
-
-#[tokio::test]
-async fn failed_create_closes_the_window_without_a_creator_notification() {
-    let scope = Scope::new_root(document(&creator_config()));
+        .expect("publish unrelated root session.created");
     scope
-        .register_service::<dyn SessionController>(ReceiptController::failing(&scope))
-        .expect("register session controller");
-    let (mut client, run_task) = creator_client(&scope).await;
-
-    let id = client
-        .send_request("session.create", json!({ "title": "failure" }))
-        .await;
-    let response = client.read_next_frame().await;
-    assert_eq!(response["id"], json!(id));
-    assert_eq!(response["error"]["code"], json!(-32000));
-    client.assert_no_frame_for(Duration::from_millis(100)).await;
-
-    scope.request_shutdown();
-    finish_run(run_task).await.expect("graceful daemon shutdown");
-}
-
-#[tokio::test]
-async fn overlapping_create_windows_attribute_each_notification_by_receipt() {
-    let scope = Scope::new_root(document(&creator_config()));
-    scope
-        .register_service::<dyn SessionController>(ReceiptController::publishing(
+        .event_bus()
+        .publish(
+            &TOPIC_CONFIG_RELOADED,
             &scope,
-            ReceiptMode::Exact,
-        ))
-        .expect("register session controller");
-    let (mut client, run_task) = creator_client(&scope).await;
+            "test",
+            None,
+            ConfigReloadedEvent {
+                previous_version: 1,
+                new_version: 2,
+                changed_sections: Vec::new(),
+            },
+        )
+        .await
+        .expect("publish unselected global config event");
+    extension
+        .quiesce(&scope, QuiescePhase::DrainObservers)
+        .await
+        .expect("drain unselected creation events");
 
-    let first_id = client
-        .send_request("session.create", json!({ "title": "first" }))
+    let (subscribe, subscribe_notifications) = client
+        .subscribe_session_events(
+            &session_id,
+            &[
+                "activity.completed",
+                "session.created",
+                "session.turn.completed",
+            ],
+        )
         .await;
-    let second_id = client
-        .send_request("session.create", json!({ "title": "second" }))
-        .await;
-
-    let mut frames = Vec::new();
-    for _ in 0..6 {
-        frames.push(client.read_next_frame().await);
-    }
-
-    let mut responses = Vec::new();
-    let mut notifications = Vec::new();
-    let mut status_notifications = Vec::new();
-    for (index, frame) in frames.iter().enumerate() {
-        if let Some(request_id) = frame["id"].as_u64() {
-            let session_id = frame["result"]["session_id"]
-                .as_str()
-                .unwrap_or_else(|| panic!("create response missing session id: {frame}"))
-                .to_string();
-            responses.push((index, request_id, session_id));
-        } else {
-            let session_id = frame["params"]["session_id"]
-                .as_str()
-                .unwrap_or_else(|| panic!("creator notification missing session id: {frame}"))
-                .to_string();
-            match frame["method"].as_str() {
-                Some("session.created") => {
-                    assert_session_notification(frame, "session.created", &session_id);
-                    notifications.push((index, session_id));
-                }
-                Some("status.updated") => {
-                    assert_status_notification(frame, Some(&session_id), None);
-                    status_notifications.push((index, session_id));
-                }
-                _ => panic!("unexpected notification: {frame}"),
-            }
-        }
-    }
-    assert_eq!(responses.len(), 2, "both creates must respond: {frames:?}");
     assert_eq!(
-        notifications.len(),
-        2,
-        "each create must yield one own notification: {frames:?}"
+        subscribe["result"]["scope"],
+        json!({ "session_id": session_id })
     );
+    assert!(subscribe_notifications.is_empty(), "subscription does not replay history");
+
+    let (turn, mut notifications) = client.submit_turn(&session_id, "direct result").await;
+    let operation_id = assert_operation_envelope(&turn).to_string();
     assert_eq!(
-        status_notifications.len(),
-        2,
-        "each attributed creator notification must be followed by one status refresh: {frames:?}"
+        turn["result"]["outcome"]["status"],
+        json!("completed")
     );
-    let response_ids: Vec<u64> = responses.iter().map(|(_, id, _)| *id).collect();
-    assert!(response_ids.contains(&first_id));
-    assert!(response_ids.contains(&second_id));
-    for (response_index, _, session_id) in &responses {
-        let mut matching = notifications
-            .iter()
-            .filter(|(_, notification_session)| notification_session == session_id);
-        let (notification_index, _) = matching
-            .next()
-            .unwrap_or_else(|| panic!("missing creator notification for {session_id}"));
-        assert!(
-            matching.next().is_none(),
-            "duplicate creator notification for {session_id}: {frames:?}"
-        );
-        assert!(
-            notification_index > response_index,
-            "creator notification for {session_id} must follow its response: {frames:?}"
-        );
-        let mut matching_status = status_notifications
-            .iter()
-            .filter(|(_, status_session)| status_session == session_id);
-        let (status_index, _) = matching_status
-            .next()
-            .unwrap_or_else(|| panic!("missing creator status update for {session_id}"));
-        assert!(
-            matching_status.next().is_none(),
-            "duplicate creator status update for {session_id}: {frames:?}"
-        );
-        assert!(
-            status_index > notification_index,
-            "creator status update for {session_id} must follow session.created: {frames:?}"
-        );
+    let completed = turn_completed_outcome(&turn);
+    scope
+        .event_bus()
+        .publish(
+            &TOPIC_CONFIG_RELOADED,
+            &scope,
+            "test",
+            None,
+            ConfigReloadedEvent {
+                previous_version: 2,
+                new_version: 3,
+                changed_sections: Vec::new(),
+            },
+        )
+        .await
+        .expect("publish another unselected config event");
+    extension
+        .quiesce(&scope, QuiescePhase::DrainObservers)
+        .await
+        .expect("drain terminal events");
+    while notifications.len() < 2 {
+        notifications.push(client.read_next_frame().await);
     }
-    client.assert_no_frame_for(Duration::from_millis(100)).await;
+    let terminal = find_session_notification(
+        &notifications,
+        "session.turn.completed",
+        &session_id,
+    )
+    .expect("actual terminal event");
+    assert_correlated_turn_completed_notification(terminal, &completed, &operation_id);
+    let activity = notifications
+        .iter()
+        .find(|frame| frame["method"] == "activity.completed")
+        .expect("actual owner completion");
+    assert_eq!(activity["params"]["operation_id"], json!(operation_id));
+    assert!(
+        notifications
+            .iter()
+            .all(|frame| frame["method"] != "session.created"
+                && frame["method"] != "status.updated"
+                && frame["method"] != "config.reloaded"),
+        "only explicitly selected actual owner events may be delivered: {notifications:?}"
+    );
 
     scope.request_shutdown();
     finish_run(run_task).await.expect("graceful daemon shutdown");
@@ -7016,11 +8585,7 @@ async fn schema_equivalent_transport_change_applies_without_rebinding() {
     };
     let scope = Scope::new_root(document(&config));
     let extension = Arc::new(FrontendDaemonExtension::new());
-    extension.init(&scope).await.expect("init daemon");
-    scope
-        .config_store()
-        .freeze_startup()
-        .expect("freeze config store");
+    initialize_daemon(&extension, &scope).await;
     assert_eq!(
         scope.config_store().restart_required_paths(),
         vec![transport_path()],
@@ -7098,11 +8663,7 @@ async fn normalized_transport_difference_stays_pending_and_keeps_the_listener() 
     };
     let scope = Scope::new_root(document(&config));
     let extension = Arc::new(FrontendDaemonExtension::new());
-    extension.init(&scope).await.expect("init daemon");
-    scope
-        .config_store()
-        .freeze_startup()
-        .expect("freeze config store");
+    initialize_daemon(&extension, &scope).await;
     let bound = extension.bound_endpoint().expect("bound endpoint");
     let addr = tcp_endpoint(extension.as_ref());
     let run_task = spawn_run(&extension, &scope);
@@ -7183,64 +8744,132 @@ async fn normalized_transport_difference_stays_pending_and_keeps_the_listener() 
 }
 
 #[tokio::test]
-async fn present_section_without_transport_is_rejected_by_schema_validation() {
-    let config = DaemonConfig {
+async fn daemon_section_add_remove_uses_defaults_while_transport_is_pending() {
+    let active = DaemonConfig {
         transport: DaemonTransport::TcpLoopback { port: 0 },
-        max_connections: 8,
-        max_frame_bytes: 16 * 1024,
+        max_connections: 4,
+        max_frame_bytes: 4096,
         schedules: Vec::new(),
         ..DaemonConfig::default()
     };
-    let scope = Scope::new_root(document(&config));
+    let scope = Scope::new_root(document(&active));
     let extension = Arc::new(FrontendDaemonExtension::new());
+    initialize_daemon(&extension, &scope).await;
+    let bound = extension.bound_endpoint().expect("bound endpoint");
+
+    let desired = DaemonConfig {
+        transport: DaemonTransport::TcpLoopback { port: 1 },
+        ..active.clone()
+    };
+    let pending = scope
+        .config_store()
+        .propose_reload(&scope, document(&desired))
+        .await
+        .expect("a transport change must remain restart-pending");
+    assert_eq!(pending.status, ConfigReloadStatus::Partial);
+    assert_eq!(pending.pending_paths, vec![transport_path()]);
+
+    let removed = root_document(json!({
+        "frontend": { "top_status_bar": ["{session}"] }
+    }));
+    let removed = scope
+        .config_store()
+        .propose_reload(&scope, removed)
+        .await
+        .expect("removing the daemon table must default omitted fields");
+    assert_eq!(removed.status, ConfigReloadStatus::Partial);
+    assert_eq!(removed.pending_paths, vec![transport_path()]);
+    let defaults = DaemonConfig {
+        transport: active.transport.clone(),
+        ..DaemonConfig::default()
+    };
+    assert_eq!(&*extension.active_config_for_test(), &defaults);
+    assert_eq!(extension.bound_endpoint().as_ref(), Some(&bound));
+
+    let added = root_document(json!({
+        "frontend": { "daemon": { "max_connections": 8 } }
+    }));
+    let added = scope
+        .config_store()
+        .propose_reload(&scope, added)
+        .await
+        .expect("a partial daemon table must use defaults while transport is pending");
+    assert_eq!(added.status, ConfigReloadStatus::Partial);
+    assert_eq!(added.pending_paths, vec![transport_path()]);
+    let added_config = DaemonConfig {
+        transport: active.transport.clone(),
+        max_connections: 8,
+        ..DaemonConfig::default()
+    };
+    assert_eq!(&*extension.active_config_for_test(), &added_config);
+    assert_eq!(extension.bound_endpoint().as_ref(), Some(&bound));
+
+    let applied = root_document(json!({
+        "frontend": {
+            "daemon": {
+                "transport": { "type": "tcp_loopback", "port": 0 },
+                "max_connections": 9,
+            }
+        }
+    }));
+    let applied = scope
+        .config_store()
+        .propose_reload(&scope, applied)
+        .await
+        .expect("matching active transport clears pending");
+    assert_eq!(applied.status, ConfigReloadStatus::Applied);
+    assert!(applied.pending_paths.is_empty());
+    let applied_config = DaemonConfig {
+        transport: active.transport,
+        max_connections: 9,
+        ..DaemonConfig::default()
+    };
+    assert_eq!(&*extension.active_config_for_test(), &applied_config);
+    assert_eq!(extension.bound_endpoint().as_ref(), Some(&bound));
+
+    extension.shutdown(&scope).await.expect("shutdown daemon");
+}
+
+#[tokio::test]
+async fn post_init_keeps_the_latest_committed_hot_configuration() {
+    let initial = DaemonConfig {
+        transport: DaemonTransport::TcpLoopback { port: 0 },
+        max_connections: 4,
+        max_frame_bytes: 4096,
+        ..DaemonConfig::default()
+    };
+    let scope = Scope::new_root(document(&initial));
+    let extension = FrontendDaemonExtension::new();
     extension.init(&scope).await.expect("init daemon");
+    validate_daemon_startup(&scope).await;
     scope
         .config_store()
         .freeze_startup()
         .expect("freeze config store");
-    let bound = extension.bound_endpoint().expect("bound endpoint");
 
-    let mut failed = scope
-        .event_bus()
-        .subscribe(&TOPIC_CONFIG_RELOAD_FAILED, ScopeFilter::All)
-        .expect("subscribe config.reload.failed");
-    let candidate = root_document(json!({
-        "frontend": {
-            "daemon": {
-                "max_connections": 8,
-                "max_frame_bytes": 16 * 1024,
-                "max_requests_per_second": 20,
-                "max_request_burst": 40,
-                "schedules": [],
-            }
-        }
-    }));
-    let error = scope
+    let desired = DaemonConfig {
+        max_connections: 9,
+        ..initial
+    };
+    let outcome = scope
         .config_store()
-        .propose_reload(&scope, candidate)
+        .propose_reload(&scope, document(&desired))
         .await
-        .expect_err("a present section must declare its transport");
-    match error {
-        CoreError::ConfigReloadRejected { reason } => assert!(
-            reason.contains("transport"),
-            "unexpected validation rejection: {reason}"
-        ),
-        other => panic!("unexpected reload error: {other}"),
-    }
-    let event = tokio::time::timeout(Duration::from_millis(100), failed.recv())
+        .expect("commit a hot setting before activation");
+    assert_eq!(outcome.status, ConfigReloadStatus::Applied);
+
+    extension
+        .post_init(&scope)
         .await
-        .expect("schema rejection must emit config.reload.failed")
-        .expect("failure channel open");
-    assert_eq!(event.payload.active_version, 1);
-    assert!(
-        event.payload.reason.contains("transport"),
-        "unexpected failure reason: {}",
-        event.payload.reason
-    );
-    assert_eq!(scope.config().version(), 1);
-    assert!(scope.config_store().pending_restart_paths().is_empty());
-    assert_eq!(extension.bound_endpoint().as_ref(), Some(&bound));
+        .expect("post-init daemon from latest effective snapshot");
+    assert_eq!(extension.active_config_for_test().max_connections, 9);
+    assert!(matches!(
+        extension.bound_endpoint(),
+        Some(BoundEndpoint::Tcp(_))
+    ));
+    extension.shutdown(&scope).await.expect("shutdown daemon");
 }
+
 
 #[cfg(unix)]
 #[tokio::test]
@@ -7256,11 +8885,7 @@ async fn unix_transport_lexical_equivalence_applies_and_aliases_stay_pending() {
     };
     let scope = Scope::new_root(document(&config));
     let extension = Arc::new(FrontendDaemonExtension::new());
-    extension.init(&scope).await.expect("init daemon");
-    scope
-        .config_store()
-        .freeze_startup()
-        .expect("freeze config store");
+    initialize_daemon(&extension, &scope).await;
     assert_eq!(
         extension.bound_endpoint(),
         Some(BoundEndpoint::Unix(path.clone()))
@@ -7268,7 +8893,7 @@ async fn unix_transport_lexical_equivalence_applies_and_aliases_stay_pending() {
     assert!(path.exists(), "init binds the configured socket path");
 
     let lexical_equivalent = std::path::PathBuf::from(format!(
-        "{}//{}//",
+        "{}//{}",
         path.parent().expect("socket parent").display(),
         path.file_name()
             .expect("socket file name")
@@ -7382,7 +9007,7 @@ async fn unix_transport_lexical_equivalence_applies_and_aliases_stay_pending() {
 
 #[test]
 fn shared_only_frontend_and_legacy_namespace_use_daemon_defaults() {
-    let scope = Scope::new_root(root_document(json!({
+    let document = root_document(json!({
         "frontend": {
             "top_status_bar": ["{session}"],
             "status_bar": [],
@@ -7395,17 +9020,22 @@ fn shared_only_frontend_and_legacy_namespace_use_daemon_defaults() {
             "max_requests_per_second": 30,
             "max_request_burst": 60,
         }
-    })));
-    let config = crate::config_from_snapshot(
-        &scope.config(),
-        &rcode_core::ConfigResolutionContext::new(None),
-    )
-    .expect("shared-only frontend must leave the daemon config absent");
-    assert_eq!(config.as_ref(), &DaemonConfig::default());
+    }));
+    assert!(
+        crate::daemon_section(document.get("frontend"))
+            .expect("read only the owned frontend child")
+            .is_none()
+    );
+    let context = rcode_core::ConfigResolutionContext::new(None);
+    assert_eq!(
+        crate::resolve_config(&json!({}), &context).expect("empty daemon settings use defaults"),
+        DaemonConfig::default()
+    );
 }
 
+
 #[test]
-fn present_daemon_child_requires_transport_and_all_four_limits() {
+fn present_daemon_child_defaults_each_omitted_field() {
     let context = rcode_core::ConfigResolutionContext::new(None);
     for field in [
         "transport",
@@ -7413,6 +9043,7 @@ fn present_daemon_child_requires_transport_and_all_four_limits() {
         "max_frame_bytes",
         "max_requests_per_second",
         "max_request_burst",
+        "schedules",
     ] {
         let mut section = serde_json::to_value(DaemonConfig::default())
             .expect("serialize default daemon config");
@@ -7420,12 +9051,15 @@ fn present_daemon_child_requires_transport_and_all_four_limits() {
             .as_object_mut()
             .expect("daemon config object")
             .remove(field);
-        assert!(
-            crate::resolve_config(&section, &context).is_err(),
-            "a present daemon child missing {field} must fail deserialization"
+        assert_eq!(
+            crate::resolve_config(&section, &context)
+                .expect("an omitted field uses its own default"),
+            DaemonConfig::default(),
+            "omitted {field} must default in a present daemon section"
         );
     }
 }
+
 // --- DMN-API-01/02: factory identity, defaults, and init-time validation ---
 
 #[test]
@@ -7488,75 +9122,62 @@ async fn invalid_initial_configuration_is_rejected_before_binding() {
 }
 
 async fn assert_init_error(config: DaemonConfig, expected_field: &str) {
-    let scope = Scope::new_root(document(&config));
-    let extension = FrontendDaemonExtension::new();
-    let error = extension
-        .init(&scope)
+    assert_startup_error(
+        Arc::new(FrontendDaemonExtension::new()),
+        document(&config),
+        expected_field,
+    )
+    .await;
+}
+
+async fn assert_startup_error(
+    extension: Arc<FrontendDaemonExtension>,
+    initial: ConfigDocument,
+    expected_field: &str,
+) {
+    let extension_registration: Arc<dyn Extension> = extension.clone();
+    let engine = EngineBuilder::new()
+        .register_arc(extension_registration)
+        .expect("register daemon extension")
+        .with_root_checkpoint_participation(CheckpointParticipation::Stateless)
+        .build()
+        .expect("build validation engine");
+    let scope = engine.root_scope();
+    scope
+        .config_store()
+        .replace_initial(initial)
+        .expect("install initial candidate");
+    let error = engine
+        .init()
         .await
-        .expect_err("invalid daemon configuration must fail init");
+        .expect_err("invalid startup configuration must be rejected");
     match error {
-        CoreError::Config(message) => assert!(
-            message.contains(expected_field),
-            "unexpected validation message: {message}"
+        CoreError::ConfigReloadRejected { reason } => assert!(
+            reason.contains(expected_field),
+            "unexpected validation reason: {reason}"
         ),
-        other => panic!("unexpected init error: {other}"),
+        other => panic!("unexpected startup error: {other}"),
     }
     assert_eq!(extension.bound_endpoint(), None);
 }
 
+
+#[tokio::test]
+async fn invalid_transport_schema_is_rejected_before_listener_activation() {
+    let mut raw = serde_json::to_value(DaemonConfig::default())
+        .expect("serialize default daemon config");
+    raw["transport"] = json!({"type": "tcp_loopback", "port": 65536});
+    assert_startup_error(
+        Arc::new(FrontendDaemonExtension::new()),
+        raw_daemon_document(raw),
+        "transport",
+    )
+    .await;
+}
+
+
 // --- DMN-API-05 / DMN-ACC-11: graceful ingress sealing and producer/observer drain ---
 
-/// Runtime whose completion is gated, so `DrainProducers` can be observed while an admitted
-/// `turn.submit` is still awaiting its normal outcome (no cancellation, no synthetic events).
-fn spawn_gated_runtime(
-    scope: &Scope,
-) -> (tokio::task::JoinHandle<()>, Arc<Notify>, Arc<Semaphore>) {
-    let mut submitted = scope
-        .event_bus()
-        .subscribe(&topics::SESSION_TURN_SUBMITTED, ScopeFilter::All)
-        .expect("subscribe turn submissions");
-    let root = scope.clone();
-    let admitted = Arc::new(Notify::new());
-    let release = Arc::new(Semaphore::new(0));
-    let admitted_handle = Arc::clone(&admitted);
-    let release_handle = Arc::clone(&release);
-    let runtime = tokio::spawn(async move {
-        while let Some(envelope) = submitted.recv().await {
-            let event = envelope.payload;
-            admitted_handle.notify_one();
-            let Ok(permit) = release_handle.acquire().await else {
-                return;
-            };
-            permit.forget();
-            let event_scope = root.fork();
-            let completed = TurnCompletedEvent {
-                session_id: event.session_id.clone(),
-                agent_id: AgentId::new(format!("agent-{}", event.session_id.0)),
-                turn_id: event.turn_id.clone(),
-                status: TurnCompletionStatus::Completed,
-                final_content: Some("gated completion".to_string()),
-                error: None,
-                total_usage: TokenUsage::default(),
-                turn_metrics: None,
-            };
-            if event_scope
-                .event_bus()
-                .publish(
-                    &topics::SESSION_TURN_COMPLETED,
-                    &event_scope,
-                    "test_runtime",
-                    None,
-                    completed,
-                )
-                .await
-                .is_err()
-            {
-                return;
-            }
-        }
-    });
-    (runtime, admitted, release)
-}
 
 #[tokio::test]
 async fn stop_ingress_seals_admission_and_drain_producers_flushes_the_admitted_turn() {
@@ -7569,39 +9190,41 @@ async fn stop_ingress_seals_admission_and_drain_producers_flushes_the_admitted_t
         schedules: Vec::new(),
     };
     let scope = Scope::new_root(document(&config));
+    let controller = Arc::new(MockController::new(&scope));
+    let admitted = Arc::new(Semaphore::new(0));
+    let release = Arc::new(Semaphore::new(0));
+    controller.configure_turn_gate(Arc::clone(&admitted), Arc::clone(&release));
     scope
-        .register_service::<dyn SessionController>(Arc::new(MockController::default()))
+        .register_service::<dyn SessionController>(controller)
         .expect("register session controller");
     let extension = Arc::new(FrontendDaemonExtension::new());
-    extension.init(&scope).await.expect("init daemon");
-    scope
-        .config_store()
-        .freeze_startup()
-        .expect("freeze config store");
+    initialize_daemon(&extension, &scope).await;
     let addr = tcp_endpoint(extension.as_ref());
-    let (runtime, admitted, release) = spawn_gated_runtime(&scope);
     let run_task = spawn_run(&extension, &scope);
 
     let mut client = tcp_client(addr).await;
-    let session_id = client.create_session("drain").await;
+    let (session_id, _, create_notifications) =
+        client.create_session_with_response("drain").await;
+    assert!(create_notifications.is_empty());
     let turn_request = client
         .send_request(
             "turn.submit",
             json!({ "session_id": session_id, "input": "gated" }),
         )
         .await;
-    tokio::time::timeout(Duration::from_secs(5), admitted.notified())
+    tokio::time::timeout(Duration::from_secs(5), admitted.acquire())
         .await
-        .expect("admitted turn must reach the runtime");
+        .expect("admitted turn must reach the controller")
+        .expect("turn admission gate closed")
+        .forget();
 
     extension
         .quiesce(&scope, QuiescePhase::StopIngress)
         .await
         .expect("StopIngress");
 
-    // Post-seal frame and new-connection refusal are proven deterministically by
-    // `stop_ingress_refuses_post_seal_frames_and_new_connections`; this test keeps its focus
-    // on the admitted turn's real completion and response flush.
+    // The post-seal frame and new-connection refusal are proven by the dedicated ingress test;
+    // this test keeps its focus on the admitted turn's owner result and response flush.
     let drain_extension = Arc::clone(&extension);
     let drain_scope = scope.clone();
     let drain = tokio::spawn(async move {
@@ -7609,7 +9232,6 @@ async fn stop_ingress_seals_admission_and_drain_producers_flushes_the_admitted_t
             .quiesce(&drain_scope, QuiescePhase::DrainProducers)
             .await
     });
-
     release.add_permits(1);
     tokio::time::timeout(Duration::from_secs(5), drain)
         .await
@@ -7617,9 +9239,17 @@ async fn stop_ingress_seals_admission_and_drain_producers_flushes_the_admitted_t
         .expect("DrainProducers task panicked")
         .expect("DrainProducers");
 
-    // The admitted turn completed normally and its response was flushed during the drain.
-    let (response, _) = client.read_until_response(turn_request).await;
-    assert_eq!(response["result"]["status"].as_str(), Some("completed"));
+    let (response, notifications) = client.read_until_response(turn_request).await;
+    assert_operation_envelope(&response);
+    assert_eq!(
+        response["result"]["outcome"]["status"],
+        json!("completed")
+    );
+    assert!(response["result"]["outcome"]["final_content"]
+        .as_str()
+        .unwrap()
+        .starts_with("final-"));
+    assert!(notifications.is_empty(), "results do not enroll event subscriptions");
 
     extension
         .quiesce(&scope, QuiescePhase::DrainObservers)
@@ -7627,7 +9257,6 @@ async fn stop_ingress_seals_admission_and_drain_producers_flushes_the_admitted_t
         .expect("DrainObservers");
     scope.request_shutdown();
     finish_run(run_task).await.expect("graceful daemon shutdown");
-    runtime.abort();
 }
 
 #[tokio::test]
@@ -7652,11 +9281,7 @@ async fn stop_ingress_stops_scheduled_triggers_and_a_reload_cannot_reopen_admiss
         .subscribe(&topics::SESSION_TURN_SUBMITTED, ScopeFilter::All)
         .expect("subscribe turn submissions");
     let extension = Arc::new(FrontendDaemonExtension::new());
-    extension.init(&scope).await.expect("init daemon");
-    scope
-        .config_store()
-        .freeze_startup()
-        .expect("freeze config store");
+    initialize_daemon(&extension, &scope).await;
     let run_task = spawn_run(&extension, &scope);
 
     let first = tokio::time::timeout(Duration::from_secs(5), submitted.recv())
@@ -7711,14 +9336,10 @@ async fn stop_ingress_refuses_post_seal_frames_and_new_connections() {
     };
     let scope = Scope::new_root(document(&config));
     scope
-        .register_service::<dyn SessionController>(Arc::new(MockController::default()))
+        .register_service::<dyn SessionController>(Arc::new(MockController::new(&scope)))
         .expect("register session controller");
     let extension = Arc::new(FrontendDaemonExtension::new());
-    extension.init(&scope).await.expect("init daemon");
-    scope
-        .config_store()
-        .freeze_startup()
-        .expect("freeze config store");
+    initialize_daemon(&extension, &scope).await;
     let addr = tcp_endpoint(extension.as_ref());
     let run_task = spawn_run(&extension, &scope);
 
@@ -7775,11 +9396,7 @@ async fn stop_ingress_refuses_post_seal_unix_connection() {
     };
     let scope = Scope::new_root(document(&config));
     let extension = Arc::new(FrontendDaemonExtension::new());
-    extension.init(&scope).await.expect("init daemon");
-    scope
-        .config_store()
-        .freeze_startup()
-        .expect("freeze config store");
+    initialize_daemon(&extension, &scope).await;
     let run_task = spawn_run(&extension, &scope);
 
     let stream = UnixStream::connect(&path)
@@ -7823,14 +9440,10 @@ async fn stop_ingress_refuses_post_seal_unix_connection() {
     late.assert_closed_without_frame().await;
 }
 
-/// `DrainObservers` forwards queued lifecycle and status observer events.
-///
-/// `#[tokio::test]` uses the current-thread runtime, and publishing these observer events does
-/// not yield; both envelopes are therefore queued when `DrainObservers` sends its control
-/// message. The forwarder is biased to the control branch, so its `DrainObservers` handler
-/// performs the actual observer-drain pass.
+/// `DrainObservers` forwards queued lifecycle events only through explicit, exact-scope
+/// selectors; lifecycle invalidation is not a synthetic `status.updated`.
 #[tokio::test]
-async fn drain_observers_drains_queued_session_lifecycle_notifications() {
+async fn drain_observers_drains_only_explicitly_queued_session_events() {
     let config = DaemonConfig {
         transport: DaemonTransport::TcpLoopback { port: 0 },
         max_connections: 8,
@@ -7840,20 +9453,33 @@ async fn drain_observers_drains_queued_session_lifecycle_notifications() {
         schedules: Vec::new(),
     };
     let scope = Scope::new_root(document(&config));
+    let controller = Arc::new(MockController::new(&scope));
     scope
-        .register_service::<dyn SessionController>(Arc::new(MockController::default()))
+        .register_service::<dyn SessionController>(controller.clone())
         .expect("register session controller");
     let extension = Arc::new(FrontendDaemonExtension::new());
-    extension.init(&scope).await.expect("init daemon");
-    scope
-        .config_store()
-        .freeze_startup()
-        .expect("freeze config store");
+    initialize_daemon(&extension, &scope).await;
     let addr = tcp_endpoint(extension.as_ref());
     let run_task = spawn_run(&extension, &scope);
 
     let mut client = tcp_client(addr).await;
-    let session_id = client.create_session("drain-observers").await;
+    let (session_id, _, create_notifications) =
+        client.create_session_with_response("drain-observers").await;
+    assert!(create_notifications.is_empty());
+    let session_scope = controller
+        .session_scope(&SessionId::new(session_id.clone()))
+        .expect("live session scope");
+    let (subscription, notifications) = client
+        .subscribe_session_events(
+            &session_id,
+            &["session.closed", "session.created"],
+        )
+        .await;
+    assert_eq!(
+        subscription["result"]["scope"],
+        json!({ "session_id": session_id })
+    );
+    assert!(notifications.is_empty(), "session.created is not replayed");
 
     extension
         .quiesce(&scope, QuiescePhase::StopIngress)
@@ -7865,31 +9491,35 @@ async fn drain_observers_drains_queued_session_lifecycle_notifications() {
         .expect("DrainProducers");
 
     // No await yields to the forwarder between these publications and `DrainObservers`, so
-    // both observer envelopes are still queued when the phase starts.
-    scope
+    // both exact-scope envelopes remain queued for the observer-drain pass.
+    session_scope
         .event_bus()
         .publish(
             &topics::SESSION_CREATED,
-            &scope,
+            &session_scope,
             "drain_observer_test",
             None,
             SessionCreatedEvent {
-                meta: session_meta(&session_id),
-                scope_id: scope.id(),
+                meta: controller
+                    .active_meta(&SessionId::new(session_id.clone()))
+                    .expect("session metadata"),
+                scope_id: session_scope.id(),
+                operation_id: None,
             },
         )
         .await
         .expect("publish queued session.created");
-    scope
+    session_scope
         .event_bus()
         .publish(
             &topics::SESSION_CLOSED,
-            &scope,
+            &session_scope,
             "drain_observer_test",
             None,
             SessionClosedEvent {
                 session_id: SessionId::new(session_id.clone()),
                 reason: "drain-window".to_string(),
+                operation_id: None,
             },
         )
         .await
@@ -7902,14 +9532,9 @@ async fn drain_observers_drains_queued_session_lifecycle_notifications() {
 
     let created = client.read_next_frame().await;
     assert_session_notification(&created, "session.created", &session_id);
-    let created_status = client.read_next_frame().await;
-    assert_status_notification(&created_status, Some(&session_id), None);
     let closed = client.read_next_frame().await;
     assert_session_notification(&closed, "session.closed", &session_id);
-    let closed_status = client.read_next_frame().await;
-    assert_status_notification(&closed_status, Some(&session_id), None);
 
-    // Teardown closes the connection; no notification is replayed or fabricated afterwards.
     scope.request_shutdown();
     finish_run(run_task).await.expect("graceful daemon shutdown");
     client.assert_closed_without_frame().await;
@@ -7940,11 +9565,7 @@ async fn stop_ingress_returns_before_an_admitted_schedule_publication_and_drain_
         .subscribe(&topics::SESSION_TURN_SUBMITTED, ScopeFilter::All)
         .expect("subscribe scheduled turns");
     let extension = Arc::new(FrontendDaemonExtension::new());
-    extension.init(&scope).await.expect("init daemon");
-    scope
-        .config_store()
-        .freeze_startup()
-        .expect("freeze config store");
+    initialize_daemon(&extension, &scope).await;
 
     let schedule_gate = TestDispatchGate::new();
     extension.set_schedule_dispatch_gate_for_test(Arc::clone(&schedule_gate));
@@ -8008,8 +9629,8 @@ async fn stop_ingress_returns_before_an_admitted_schedule_publication_and_drain_
 }
 
 /// An admitted handler must still complete and flush after the virtual clock passes the real,
-/// unmodified 5-second per-layer teardown cap. DrainProducers is proven pending before and
-/// after the advance, then released and observed through a real JSON-RPC response.
+/// unmodified 5-second per-layer teardown cap. DrainProducers remains pending on the owner
+/// terminal future, not an event-bus submission/completion round trip.
 #[tokio::test(start_paused = true)]
 async fn admitted_turn_completes_after_virtual_time_exceeds_the_5s_teardown_cap() {
     let config = DaemonConfig {
@@ -8021,21 +9642,22 @@ async fn admitted_turn_completes_after_virtual_time_exceeds_the_5s_teardown_cap(
         schedules: Vec::new(),
     };
     let scope = Scope::new_root(document(&config));
+    let controller = Arc::new(MockController::new(&scope));
+    let turn_entered = Arc::new(Semaphore::new(0));
+    let turn_release = Arc::new(Semaphore::new(0));
+    controller.configure_turn_gate(Arc::clone(&turn_entered), Arc::clone(&turn_release));
     scope
-        .register_service::<dyn SessionController>(Arc::new(MockController::default()))
+        .register_service::<dyn SessionController>(controller)
         .expect("register session controller");
     let extension = Arc::new(FrontendDaemonExtension::new());
-    extension.init(&scope).await.expect("init daemon");
-    scope
-        .config_store()
-        .freeze_startup()
-        .expect("freeze config store");
+    initialize_daemon(&extension, &scope).await;
     let addr = tcp_endpoint(extension.as_ref());
-    let runtime = spawn_fake_runtime(&scope, 0, false);
     let run_task = spawn_run(&extension, &scope);
 
     let mut client = tcp_client(addr).await;
-    let session_id = client.create_session("virtual-time").await;
+    let (session_id, _, create_notifications) =
+        client.create_session_with_response("virtual-time").await;
+    assert!(create_notifications.is_empty());
 
     let handler_gate = TestDispatchGate::new();
     extension.set_handler_dispatch_gate_for_test(Arc::clone(&handler_gate));
@@ -8075,29 +9697,37 @@ async fn admitted_turn_completes_after_virtual_time_exceeds_the_5s_teardown_cap(
         .forget();
     assert_pending_once(drain.as_mut());
 
-    // Advance the actual unmodified virtual clock six seconds: past the shipped 5s teardown
-    // cap. A private drain timeout would complete the JoinHandle here.
     tokio::time::advance(Duration::from_secs(6)).await;
     assert_pending_once(drain.as_mut());
 
     handler_gate.proceed.add_permits(1);
+    tokio::time::timeout(Duration::from_secs(5), turn_entered.acquire())
+        .await
+        .expect("direct turn owner was not invoked")
+        .expect("turn owner gate closed")
+        .forget();
+    assert_pending_once(drain.as_mut());
+    turn_release.add_permits(1);
     tokio::time::timeout(Duration::from_secs(5), drain.as_mut())
         .await
-        .expect("DrainProducers did not finish after the handler release")
+        .expect("DrainProducers did not finish after the owner release")
         .expect("DrainProducers task panicked")
         .expect("DrainProducers");
 
-    let (response, _) = client.read_until_response(turn_request).await;
-    assert_eq!(response["result"]["status"].as_str(), Some("completed"));
+    let (response, notifications) = client.read_until_response(turn_request).await;
+    assert_operation_envelope(&response);
     assert_eq!(
-        response["result"]["final_content"].as_str(),
-        Some("final-session-1")
+        response["result"]["outcome"]["status"],
+        json!("completed")
     );
-    assert!(response["result"]["error"].is_null());
+    assert_eq!(
+        response["result"]["outcome"]["final_content"],
+        json!("final-session-1")
+    );
+    assert!(notifications.is_empty());
 
     scope.request_shutdown();
     finish_run(run_task).await.expect("graceful daemon shutdown");
-    runtime.abort();
 }
 
 // --- DMN-ACC-12 / DMN-EXC-02: real cross-extension drain-window regression ---
@@ -8176,6 +9806,43 @@ impl LlmProvider for MockTextProvider {
         })
     }
 }
+
+struct MockTextProviderExtension {
+    provider: Arc<MockTextProvider>,
+    _owner: Mutex<Option<PluginProviderOwner>>,
+}
+
+impl MockTextProviderExtension {
+    fn new(provider: Arc<MockTextProvider>) -> Self {
+        Self {
+            provider,
+            _owner: Mutex::new(None),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl Extension for MockTextProviderExtension {
+    fn name(&self) -> &str {
+        "dmn_acc_12_mock_provider"
+    }
+
+    fn checkpoint_participation(&self) -> CheckpointParticipation {
+        CheckpointParticipation::Stateless
+    }
+
+    async fn init(&self, scope: &Scope) -> CoreResult<()> {
+        let registry = scope.get_or_init_service::<ProviderRegistry, _>(|| {
+            Arc::new(ProviderRegistry::new(scope))
+        });
+        let owner = registry.declare_plugin("mock")?;
+        let provider: Arc<dyn LlmProvider> = self.provider.clone();
+        owner.enable(provider)?;
+        *lock_or_recover(&self._owner) = Some(owner);
+        Ok(())
+    }
+}
+
 
 /// Delegating extension wrapper that signals only after a real `StopIngress` callback returns.
 ///
@@ -8379,10 +10046,15 @@ async fn dmn_acc_12_real_composition_drain_window_helper() {
         proceed: Arc::clone(&stage_proceed),
     });
 
+    let provider_extension: Arc<dyn Extension> = Arc::new(MockTextProviderExtension::new(
+        Arc::clone(&provider),
+    ));
     let loader_extension: Arc<dyn Extension> = loader.clone();
     let agent_extension: Arc<dyn Extension> = agent.clone();
     let daemon_extension: Arc<dyn Extension> = daemon.clone();
     let engine = EngineBuilder::new()
+        .register_arc(provider_extension)
+        .expect("register the text-only mock provider extension")
         .register_arc(loader_extension)
         .expect("register the real config loader")
         .register_arc(agent_extension)
@@ -8394,13 +10066,6 @@ async fn dmn_acc_12_real_composition_drain_window_helper() {
         .expect("build the real composition");
 
     let root = engine.root_scope();
-    let providers = Arc::new(ProviderRegistry::new());
-    let provider_service: Arc<dyn LlmProvider> = provider.clone();
-    providers
-        .register(provider_service)
-        .expect("register the text-only mock provider");
-    root.register_service::<ProviderRegistry>(providers)
-        .expect("register the provider registry");
     let backend_service: Arc<dyn CheckpointBackend> = gated_backend;
     root.register_service::<dyn CheckpointBackend>(backend_service)
         .expect("register the gated in-memory checkpoint backend");
@@ -8518,31 +10183,36 @@ async fn dmn_acc_12_real_composition_drain_window_helper() {
         .find(|frame| (*frame).get("id").and_then(Value::as_u64) == Some(reload_request))
         .expect("config.reload response");
 
-    assert_eq!(turn_response["result"]["status"].as_str(), Some("completed"));
+    let turn_operation_id = assert_operation_envelope(turn_response);
+    let turn_outcome = &turn_response["result"]["outcome"];
+    assert_eq!(turn_outcome["status"].as_str(), Some("completed"));
     assert_eq!(
-        turn_response["result"]["final_content"].as_str(),
+        turn_outcome["final_content"].as_str(),
         Some("dmn-acc-12-mock-completion")
     );
-    assert!(turn_response["result"]["error"].is_null());
+    assert!(turn_outcome["error"].is_null());
     assert_eq!(
         provider.calls.load(Ordering::SeqCst),
         1,
         "the admitted turn must call the real agent loop exactly once"
     );
+    assert!(notifications.is_empty(), "direct results do not synthesize wire events");
     assert!(
-        !notifications.iter().any(|frame| matches!(
-            frame["method"].as_str(),
-            Some("session.closed") | Some("turn.cancelled")
-        )),
-        "quiesce emitted a cancellation/lifecycle notification: {notifications:?}"
+        tokio::time::timeout(Duration::ZERO, submissions.recv())
+            .await
+            .is_err(),
+        "turn.submit must not publish SESSION_TURN_SUBMITTED"
     );
 
-    let reload_version = reload_response["result"]["version"]
+    let reload_operation_id = assert_operation_envelope(reload_response);
+    assert_ne!(turn_operation_id, reload_operation_id);
+    let reload_outcome = &reload_response["result"]["outcome"];
+    let reload_version = reload_outcome["version"]
         .as_u64()
-        .expect("reload result version");
-    assert_eq!(reload_response["result"]["status"].as_str(), Some("Applied"));
+        .expect("reload outcome version");
+    assert_eq!(reload_outcome["status"].as_str(), Some("Applied"));
     assert_eq!(reload_version, 2);
-    assert_eq!(reload_response["result"]["pending_paths"], json!([]));
+    assert_eq!(reload_outcome["pending_paths"], json!([]));
     assert_eq!(root.config().version(), reload_version);
     assert_eq!(
         root.config()
@@ -8575,18 +10245,18 @@ async fn dmn_acc_12_real_composition_drain_window_helper() {
         .expect("graceful engine run failed");
     assert_eq!(backend.latest_generation(), Some(1));
 
-    let mut submitted_turns = 0;
+    let mut submitted_events = 0;
     while tokio::time::timeout(Duration::ZERO, submissions.recv())
         .await
         .ok()
         .flatten()
         .is_some()
     {
-        submitted_turns += 1;
+        submitted_events += 1;
     }
     assert_eq!(
-        submitted_turns, 1,
-        "the daemon must publish exactly the one pre-admitted turn and nothing afterwards"
+        submitted_events, 0,
+        "direct turn.submit must not publish SESSION_TURN_SUBMITTED"
     );
 
     // The loader's DrainObservers seal must leave no further commit possible.
@@ -8630,7 +10300,7 @@ async fn unit_strings_and_expand_home_resolve_at_startup_without_mutating_raw_sn
     let scope = Scope::new_root(raw_daemon_document(raw));
     let extension = Arc::new(FrontendDaemonExtension::new());
     extension.set_home_dir_for_test(Some(home.path().to_path_buf()));
-    extension.init(&scope).await.expect("init resolves typed config");
+    initialize_daemon(&extension, &scope).await;
 
     assert_eq!(
         extension.bound_endpoint(),
@@ -8669,22 +10339,87 @@ async fn missing_home_rejects_unix_path_expansion_value_free() {
         "max_request_burst": 40,
         "schedules": [],
     });
-    let scope = Scope::new_root(raw_daemon_document(raw));
     let extension = Arc::new(FrontendDaemonExtension::new());
     extension.set_home_dir_for_test(None);
-    let error = extension
-        .init(&scope)
-        .await
-        .expect_err("a home expansion without home must fail");
-    match error {
-        CoreError::Config(reason) => {
-            assert!(reason.contains("transport.path"));
-            assert!(reason.contains("missing_home"));
-            assert!(!reason.contains("~/daemon.sock"));
+    assert_startup_error(
+        extension,
+        raw_daemon_document(raw),
+        "transport.path",
+    )
+    .await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unix_socket_directory_shaped_paths_are_rejected_before_commit() {
+    let directory = tempfile::tempdir().expect("unique tempdir");
+    let path = directory.path().join("daemon.sock");
+    let config = DaemonConfig {
+        transport: DaemonTransport::UnixSocket { path: path.clone() },
+        max_connections: 4,
+        max_frame_bytes: 4096,
+        ..DaemonConfig::default()
+    };
+    let scope = Scope::new_root(document(&config));
+    let extension = FrontendDaemonExtension::new();
+    initialize_daemon(&extension, &scope).await;
+    let endpoint = extension.bound_endpoint();
+    let invalid_paths = [
+        format!("{}/", path.display()),
+        format!("{}/.", path.display()),
+        format!("{}/..", directory.path().join("child").display()),
+    ];
+
+    for invalid_path in invalid_paths {
+        let error = scope
+            .config_store()
+            .propose_reload(
+                &scope,
+                raw_daemon_document(json!({
+                    "transport": {
+                        "type": "unix_socket",
+                        "path": invalid_path,
+                    }
+                })),
+            )
+            .await
+            .expect_err("directory-shaped socket paths must be rejected");
+        match error {
+            CoreError::ConfigReloadRejected { reason } => {
+                assert!(reason.contains("transport.path"));
+                assert!(!reason.contains(&invalid_path));
+            }
+            other => panic!("unexpected reload error: {other}"),
         }
-        other => panic!("unexpected error: {other:?}"),
+        assert_eq!(scope.config().version(), 1);
+        assert!(scope.config_store().pending_restart_paths().is_empty());
+        assert_eq!(extension.bound_endpoint(), endpoint);
+        assert!(path.exists());
     }
-    assert_eq!(extension.bound_endpoint(), None);
+
+    extension.shutdown(&scope).await.expect("shutdown daemon");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unix_socket_directory_shapes_after_expansion_fail_startup_validation() {
+    let home = tempfile::tempdir().expect("unique tempdir");
+    for suffix in ["/", "/.", "/.."] {
+        let home_dir = std::path::PathBuf::from(format!(
+            "{}{suffix}",
+            home.path().display()
+        ));
+        let extension = Arc::new(FrontendDaemonExtension::new());
+        extension.set_home_dir_for_test(Some(home_dir));
+        assert_startup_error(
+            extension,
+            raw_daemon_document(json!({
+                "transport": { "type": "unix_socket", "path": "~" }
+            })),
+            "transport.path",
+        )
+        .await;
+    }
 }
 
 #[tokio::test]
@@ -8698,11 +10433,7 @@ async fn invalid_byte_size_reload_is_rejected_without_changing_the_active_snapsh
     };
     let scope = Scope::new_root(document(&config));
     let extension = Arc::new(FrontendDaemonExtension::new());
-    extension.init(&scope).await.expect("init daemon");
-    scope
-        .config_store()
-        .freeze_startup()
-        .expect("freeze config store");
+    initialize_daemon(&extension, &scope).await;
 
     let mut invalid = serde_json::to_value(config).expect("serialize daemon config");
     invalid["max_frame_bytes"] = json!("1.5KB");
@@ -8720,6 +10451,40 @@ async fn invalid_byte_size_reload_is_rejected_without_changing_the_active_snapsh
         other => panic!("unexpected error: {other:?}"),
     }
     assert_eq!(scope.config().version(), 1);
+
+    extension.shutdown(&scope).await.expect("shutdown daemon");
+}
+
+#[tokio::test]
+async fn invalid_daemon_settings_reload_preserves_effective_and_runtime_state() {
+    let config = DaemonConfig {
+        transport: DaemonTransport::TcpLoopback { port: 0 },
+        max_connections: 4,
+        max_frame_bytes: 4096,
+        schedules: Vec::new(),
+        ..DaemonConfig::default()
+    };
+    let scope = Scope::new_root(document(&config));
+    let extension = Arc::new(FrontendDaemonExtension::new());
+    initialize_daemon(&extension, &scope).await;
+    let endpoint = extension.bound_endpoint();
+
+    let mut invalid = serde_json::to_value(config).expect("serialize daemon config");
+    invalid["max_connections"] = json!(0);
+    let error = scope
+        .config_store()
+        .propose_reload(&scope, raw_daemon_document(invalid))
+        .await
+        .expect_err("invalid daemon limits must reject the candidate");
+    match error {
+        CoreError::ConfigReloadRejected { reason } => {
+            assert!(reason.contains("max_connections"));
+        }
+        other => panic!("unexpected reload error: {other:?}"),
+    }
+    assert_eq!(scope.config().version(), 1);
+    assert_eq!(extension.active_config_for_test().max_connections, 4);
+    assert_eq!(extension.bound_endpoint(), endpoint);
 
     extension.shutdown(&scope).await.expect("shutdown daemon");
 }

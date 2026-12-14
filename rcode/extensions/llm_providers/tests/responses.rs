@@ -6,11 +6,9 @@
 
 mod common;
 
-use common::{MapEnv, MockServer, Reply};
+use common::{initialize_llm_providers, MapEnv, MockServer, Reply};
 use futures_util::StreamExt;
 use rcode_core::{ConfigDocument, Scope};
-#[cfg(feature = "openai-compat")]
-use rcode_core::Extension;
 use rcode_llm_providers::{ApiKeySource, ProviderSettings, ResponsesDialect, ResponsesProvider};
 #[cfg(feature = "openai-compat")]
 use rcode_llm_providers::{
@@ -2160,7 +2158,9 @@ async fn deepseek_cache_provider(
         "test-deepseek-key",
     )])))
         .expect("construct providers extension");
-    extension.init(&scope).await.expect("register configured provider");
+    initialize_llm_providers(&extension, &scope)
+        .await
+        .expect("register configured provider");
     let provider = scope
         .service::<ProviderRegistry>()
         .expect("provider registry")

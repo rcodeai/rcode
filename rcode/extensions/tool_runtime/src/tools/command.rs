@@ -5,12 +5,15 @@
 
 use crate::events::{self, Identity};
 use crate::policy;
-use crate::tools::{optional_string_argument, string_argument, string_array_argument};
+use crate::tools::{
+    optional_string_argument, parameter, raw_schema_from_parameters, string_argument,
+    string_array_argument,
+};
 use async_trait::async_trait;
 use futures_util::future::{self, Either};
 use futures_util::pin_mut;
 use rcode_core::{CoreError, CoreResult, Scope};
-use rcode_protocol::{ParamType, ParameterSpec, Tool, ToolDefinition, WorkspacePolicy};
+use rcode_protocol::{ParamType, Tool, ToolDefinition, WorkspacePolicy};
 use serde_json::{Map, Value};
 use std::io::ErrorKind;
 use std::path::Path;
@@ -21,6 +24,9 @@ use tokio::process::{Child, Command};
 
 /// Reserved built-in name shared by registration, execution dispatch, and detection.
 pub(crate) const EXECUTE_COMMAND_TOOL_NAME: &str = "execute_command";
+const PROGRAM_ARGUMENT: &str = "program";
+const ARGS_ARGUMENT: &str = "args";
+const CWD_ARGUMENT: &str = "cwd";
 
 /// Internal out-of-band key carrying the request id into the streaming capture loop; inserted
 /// after argument validation and never exposed to the model or hooks.
@@ -34,37 +40,35 @@ pub(crate) struct ExecuteCommandTool;
 #[async_trait]
 impl Tool for ExecuteCommandTool {
     fn definition(&self) -> ToolDefinition {
+        let parameters = vec![
+            parameter(
+                PROGRAM_ARGUMENT,
+                "Executable name or path; must appear verbatim in allowed_commands",
+                ParamType::String,
+                true,
+                None,
+            ),
+            parameter(
+                ARGS_ARGUMENT,
+                "Arguments passed directly as argv, without shell interpretation",
+                ParamType::Array,
+                false,
+                Some(Value::Array(Vec::new())),
+            ),
+            parameter(
+                CWD_ARGUMENT,
+                "Working directory inside the workspace (defaults to the root)",
+                ParamType::String,
+                false,
+                None,
+            ),
+        ];
         ToolDefinition {
             name: EXECUTE_COMMAND_TOOL_NAME.to_string(),
             description: "Run one allowlisted executable with an argv array inside the workspace"
                 .to_string(),
-            parameters: vec![
-                ParameterSpec {
-                    name: "program".to_string(),
-                    description: "Executable name or path; must appear verbatim in allowed_commands"
-                        .to_string(),
-                    param_type: ParamType::String,
-                    required: true,
-                    default: None,
-                },
-                ParameterSpec {
-                    name: "args".to_string(),
-                    description: "Arguments passed directly as argv, without shell interpretation"
-                        .to_string(),
-                    param_type: ParamType::Array,
-                    required: false,
-                    default: Some(Value::Array(Vec::new())),
-                },
-                ParameterSpec {
-                    name: "cwd".to_string(),
-                    description: "Working directory inside the workspace (defaults to the root)"
-                        .to_string(),
-                    param_type: ParamType::String,
-                    required: false,
-                    default: None,
-                },
-            ],
-            raw_json_schema: None,
+            raw_json_schema: Some(raw_schema_from_parameters(&parameters)),
+            parameters,
         }
     }
 
@@ -77,9 +81,9 @@ impl Tool for ExecuteCommandTool {
         let call_id = arguments
             .remove(CALL_ID_ARGUMENT)
             .and_then(|value| value.as_str().map(str::to_owned));
-        let program = string_argument(&arguments, "program")?;
-        let argv = string_array_argument(&arguments, "args")?;
-        let requested_cwd = optional_string_argument(&arguments, "cwd")?;
+        let program = string_argument(&arguments, PROGRAM_ARGUMENT)?;
+        let argv = string_array_argument(&arguments, ARGS_ARGUMENT)?;
+        let requested_cwd = optional_string_argument(&arguments, CWD_ARGUMENT)?;
         let boundaries = policy::resolve_boundaries(workspace_policy).await?;
 
         if !workspace_policy

@@ -14,8 +14,8 @@ use common::{
 use futures_util::FutureExt;
 use rcode_core::{BoxFuture, CoreError, CoreResult, HookOutcome, Scope, ScopeFilter, StateKey};
 use rcode_protocol::{
-    hooks, topics, AgentId, SessionId, Tool, ToolErrorHookPayload, ToolExecuteHookPayload,
-    ToolRegistry, TurnId,
+    hooks, topics, AgentId, ParamType, SessionId, Tool, ToolErrorHookPayload,
+    ToolExecuteHookPayload, ToolRegistry, TurnId,
 };
 use serde_json::json;
 #[cfg(unix)]
@@ -1179,3 +1179,77 @@ async fn direct_execute_observes_caller_cancellation() {
     }
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn execute_command_omitted_args_preserve_workspace_cwd_default() {
+    let temp = TempDir::new().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).expect("workspace dir");
+    let (root, _extension) = initialized(section_with(
+        &workspace,
+        json!({ "allowed_commands": ["/bin/pwd"] }),
+    ))
+    .await;
+
+    let definition = common::registry(&root)
+        .get("execute_command")
+        .expect("execute_command tool")
+        .definition();
+    let schema = definition
+        .raw_json_schema
+        .as_ref()
+        .expect("command JSON Schema");
+    assert_eq!(schema["properties"]["args"]["items"]["type"], "string");
+    assert_eq!(schema["properties"]["args"]["default"], json!([]));
+    let args = definition
+        .parameters
+        .iter()
+        .find(|parameter| parameter.name == "args")
+        .expect("args parameter");
+    assert!(!args.required);
+    assert_eq!(args.param_type, ParamType::Array);
+    assert_eq!(args.default, Some(json!([])));
+    let cwd = definition
+        .parameters
+        .iter()
+        .find(|parameter| parameter.name == "cwd")
+        .expect("cwd parameter");
+    assert!(!cwd.required);
+    assert!(cwd.default.is_none());
+
+    let caller = caller(&root);
+    let omitted = execute(
+        &caller,
+        vec![call(
+            "omitted-default",
+            "execute_command",
+            json!({ "program": "/bin/pwd" }),
+        )],
+    )
+    .await;
+    let explicit = execute(
+        &caller,
+        vec![call(
+            "explicit-default",
+            "execute_command",
+            json!({
+                "program": "/bin/pwd",
+                "args": [],
+                "cwd": workspace.to_string_lossy().into_owned()
+            }),
+        )],
+    )
+    .await;
+
+    assert!(!omitted[0].is_error, "{}", omitted[0].output);
+    assert!(!explicit[0].is_error, "{}", explicit[0].output);
+    assert_eq!(omitted[0].output, explicit[0].output);
+    assert_eq!(
+        omitted[0].output.trim_end(),
+        workspace
+            .canonicalize()
+            .expect("canonical workspace")
+            .to_string_lossy()
+            .into_owned()
+    );
+}

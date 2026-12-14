@@ -13,11 +13,122 @@ use serde_json::{Map, Value};
 use std::path::PathBuf;
 use toml::Value as TomlValue;
 
+/// Captured structured environment inputs used to reproduce one accepted source bundle.
+///
+/// Raw values stay private to the loader; assignment paths record whole environment writes,
+/// which replace lower-layer subtrees rather than recursively merging like presets.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub(crate) struct EnvironmentSample {
+    variables: Vec<(String, String)>,
+    assignments: Vec<Vec<String>>,
+}
+
+impl EnvironmentSample {
+    pub(crate) fn new(
+        variables: Vec<(String, String)>,
+        assignments: Vec<Vec<String>>,
+    ) -> Self {
+        Self { variables, assignments }
+    }
+
+    pub(crate) fn variables(&self) -> &[(String, String)] {
+        &self.variables
+    }
+
+    pub(crate) fn assignments(&self) -> &[Vec<String>] {
+        &self.assignments
+    }
+}
+
+
 /// Owner-static duration conversion for `config_loader.debounce_ms`.
 const DEBOUNCE_RESOLVER: DurationResolver = DurationResolver::new(DurationUnit::Milliseconds);
 /// Static field label used for value-free resolver diagnostics.
 const PATH_FIELD: &str = "config_loader.path";
 const DEBOUNCE_FIELD: &str = "config_loader.debounce_ms";
+
+/// Resolves a path field only after validating its original platform-specific selector shape.
+pub(crate) fn resolve_path_value(
+    value: &Value,
+    context: &ConfigResolutionContext,
+) -> CoreResult<PathBuf> {
+    if let Some(raw) = value.as_str() {
+        validate_path_shape(raw)?;
+    }
+    CONFIG_PATH_RESOLVER
+        .resolve(value, PATH_FIELD, context)
+        .map_err(Into::into)
+}
+
+/// Rejects directory-shaped selector spellings without normalizing or consulting the filesystem.
+pub(crate) fn validate_path_shape(raw: &str) -> CoreResult<()> {
+    let invalid = raw.chars().last().is_some_and(is_path_separator)
+        || matches!(raw.rsplit(is_path_separator).next(), Some("." | ".."));
+    if invalid {
+        return Err(CoreError::Config(format!(
+            "invalid '{PATH_FIELD}' configuration: path must identify a file"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn is_path_separator(character: char) -> bool {
+    matches!(character, '/' | '\\')
+}
+
+#[cfg(not(windows))]
+fn is_path_separator(character: char) -> bool {
+    character == '/'
+}
+
+pub(crate) fn debounce_ms_from(value: &Value) -> CoreResult<u64> {
+    DEBOUNCE_RESOLVER
+        .resolve(value, DEBOUNCE_FIELD)
+        .map_err(Into::into)
+}
+
+pub(crate) fn path_value_from(
+    value: Option<&Value>,
+    default: Option<PathBuf>,
+    context: &ConfigResolutionContext,
+) -> CoreResult<Option<PathBuf>> {
+    match value {
+        None => Ok(default),
+        Some(Value::Null) => Ok(None),
+        Some(value) => resolve_path_value(value, context).map(Some),
+    }
+}
+
+pub(crate) fn watch_enabled_value_from(
+    value: Option<&Value>,
+    default: bool,
+) -> CoreResult<bool> {
+    match value {
+        None => Ok(default),
+        Some(Value::Bool(value)) => Ok(*value),
+        Some(_) => Err(invalid_loader_config()),
+    }
+}
+
+pub(crate) fn debounce_ms_value_from(
+    value: Option<&Value>,
+    default: u64,
+) -> CoreResult<u64> {
+    value.map_or(Ok(default), debounce_ms_from)
+}
+
+pub(crate) fn env_prefix_value_from(
+    value: Option<&Value>,
+    default: String,
+) -> CoreResult<String> {
+    match value {
+        None => Ok(default),
+        Some(Value::String(value)) => Ok(value.clone()),
+        Some(_) => Err(invalid_loader_config()),
+    }
+}
+
 
 /// Parses a TOML document into the schema-agnostic root configuration map.
 ///
@@ -32,7 +143,7 @@ pub(crate) fn parse_toml_document(contents: &str) -> Result<ConfigDocument, Stri
     }
 }
 
-fn toml_to_json(value: TomlValue) -> Result<Value, String> {
+pub(crate) fn toml_to_json(value: TomlValue) -> Result<Value, String> {
     Ok(match value {
         TomlValue::String(value) => Value::String(value),
         TomlValue::Integer(value) => Value::Number(value.into()),
@@ -103,13 +214,33 @@ pub(crate) fn apply_env_overrides(
     variables: &[(String, String)],
     prefix: &str,
 ) {
-    // An empty prefix would match the entire process environment and could leak secrets
-    // (`CFG-EXC-04`); callers disable merging in that case, and this guard is defense in depth.
+    apply_env_overrides_inner(document, variables, prefix, false);
+}
+
+/// Applies structured environment assignments and reports their exact normalized paths.
+///
+/// Unlike preset overrides, each environment entry assigns the value at its complete path;
+/// an object assignment therefore masks every lower-layer descendant, including missing keys.
+pub(crate) fn apply_env_overrides_with_assignments(
+    document: &mut ConfigDocument,
+    variables: &[(String, String)],
+    prefix: &str,
+) -> Vec<Vec<String>> {
+    apply_env_overrides_inner(document, variables, prefix, true)
+}
+
+fn apply_env_overrides_inner(
+    document: &mut ConfigDocument,
+    variables: &[(String, String)],
+    prefix: &str,
+    collect_assignments: bool,
+) -> Vec<Vec<String>> {
     if prefix.is_empty() {
-        return;
+        return Vec::new();
     }
 
     let mut overrides = Vec::new();
+    let mut assignments = Vec::new();
     for (name, raw) in variables {
         let Some(remainder) = name.strip_prefix(prefix) else {
             continue;
@@ -125,14 +256,22 @@ pub(crate) fn apply_env_overrides(
             .iter()
             .map(|segment| segment.to_ascii_lowercase())
             .collect::<Vec<_>>();
+        if collect_assignments {
+            assignments.push(path.clone());
+        }
         overrides.push((path, parse_environment_value(raw)));
     }
 
     // Deterministic application order independent of platform environment iteration order.
     overrides.sort_by(|left, right| left.0.cmp(&right.0));
+    if collect_assignments {
+        assignments.sort();
+        assignments.dedup();
+    }
     for (path, value) in overrides {
         insert_nested_map(document, &path, value);
     }
+    assignments
 }
 
 fn parse_environment_value(raw: &str) -> Value {
@@ -245,7 +384,7 @@ pub(crate) fn configured_path_from(
     match value {
         Value::Null => Ok(None),
         Value::String(raw) => {
-            let resolved = CONFIG_PATH_RESOLVER.resolve(value, PATH_FIELD, context)?;
+            let resolved = resolve_path_value(value, context)?;
             Ok(Some(SelectedPath { raw: PathBuf::from(raw), resolved }))
         }
         _ => Err(CoreError::Config(format!(
@@ -293,28 +432,15 @@ pub(crate) fn loader_config_from(
     };
     let defaults = ConfigLoaderConfig::default();
 
-    let path = match object.get("path") {
-        None | Some(Value::Null) => None,
-        Some(value) => Some(CONFIG_PATH_RESOLVER.resolve(value, PATH_FIELD, context)?),
-    };
-    let watch_enabled = match object.get("watch_enabled") {
-        None => defaults.watch_enabled,
-        Some(Value::Bool(value)) => *value,
-        Some(_) => return Err(invalid_loader_config()),
-    };
-    let debounce_ms = match object.get("debounce_ms") {
-        None => defaults.debounce_ms,
-        Some(value) => DEBOUNCE_RESOLVER.resolve(value, DEBOUNCE_FIELD)?,
-    };
-    let env_prefix = match object.get("env_prefix") {
-        None => defaults.env_prefix,
-        Some(Value::String(prefix)) => prefix.clone(),
-        Some(_) => return Err(invalid_loader_config()),
-    };
+    let path = path_value_from(object.get("path"), defaults.path, context)?;
+    let watch_enabled =
+        watch_enabled_value_from(object.get("watch_enabled"), defaults.watch_enabled)?;
+    let debounce_ms = debounce_ms_value_from(object.get("debounce_ms"), defaults.debounce_ms)?;
+    let env_prefix = env_prefix_value_from(object.get("env_prefix"), defaults.env_prefix)?;
 
     Ok(ConfigLoaderConfig { path, watch_enabled, debounce_ms, env_prefix })
 }
 
-fn invalid_loader_config() -> CoreError {
+pub(crate) fn invalid_loader_config() -> CoreError {
     CoreError::Config(format!("invalid '{}' configuration", NAMESPACE))
 }

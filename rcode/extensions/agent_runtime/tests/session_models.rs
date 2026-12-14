@@ -12,8 +12,9 @@ use rcode_agent_runtime::AgentRuntimeConfig;
 use rcode_core::{BoxFuture, ConfigReloadStatus, CoreError, CoreResult, Scope};
 use rcode_protocol::{
     keys, topics, LlmEventStream, LlmProvider, LlmRequest, LlmResponse, LlmStreamEvent,
-    PromptCacheBinding, PromptCacheCandidate, PromptCacheStrategy, SessionMeta, SessionStore,
-    ThinkingLevel, TokenMeasurements, TurnCompletionStatus, TurnId, TurnState,
+    ModelFieldPatch, ModelSpec, PromptCacheBinding, PromptCacheCandidate, PromptCacheStrategy,
+    SessionMeta, SessionModelPatch, SessionStore, ThinkingLevel, TokenMeasurements,
+    TurnCompletionStatus, TurnId, TurnState,
 };
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -64,15 +65,9 @@ async fn sessions_without_model_overrides_follow_hot_reloaded_defaults_and_fallb
         let reloaded_for_setup = Arc::clone(&reloaded_primary);
         let fallback_for_setup = Arc::clone(&fallback);
         let harness = Harness::start(&config, move |_root, providers, _tools| {
-            providers
-                .register(as_provider(initial_for_setup))
-                .expect("register initial provider");
-            providers
-                .register(as_provider(reloaded_for_setup))
-                .expect("register reloaded primary");
-            providers
-                .register(as_provider(fallback_for_setup))
-                .expect("register fallback provider");
+            providers.declare_provider(as_provider(initial_for_setup));
+            providers.declare_provider(as_provider(reloaded_for_setup));
+            providers.declare_provider(as_provider(fallback_for_setup));
         })
         .await;
 
@@ -168,33 +163,25 @@ async fn metadata_updates_validate_sync_publish_and_apply_to_subsequent_turns() 
         let defaults_for_setup = Arc::clone(&defaults);
         let selected_for_setup = Arc::clone(&selected);
         let harness = Harness::start(&config, move |_root, providers, _tools| {
-            providers
-                .register(as_provider(defaults_for_setup))
-                .expect("register default provider");
-            providers
-                .register(as_provider(selected_for_setup))
-                .expect("register selected provider");
+            providers.declare_provider(as_provider(defaults_for_setup));
+            providers.declare_provider(as_provider(selected_for_setup));
         })
         .await;
 
         let mut initial_metadata = BTreeMap::new();
         initial_metadata.insert("custom".to_string(), "original".to_string());
+        initial_metadata.insert(
+            "model_fallbacks".to_string(),
+            "backup/backup-model:low".to_string(),
+        );
         let initial = harness
-            .controller
-            .create_session(
-                Some("session title".to_string()),
-                vec!["tag".to_string()],
-                initial_metadata,
-            )
-            .await
-            .expect("create session");
+            .controller.create_session(common::operation_context(), Some("session title".to_string()), vec!["tag".to_string()], initial_metadata).await.expect("create session").outcome;
         let mut updated_events = harness.subscribe(&topics::SESSION_METADATA_UPDATED);
 
         let mut invalid_model = BTreeMap::new();
         invalid_model.insert("model".to_string(), "invalid-model-spec".to_string());
         let error = harness
-            .controller
-            .update_session_metadata(&initial.session_id, invalid_model)
+            .controller.update_session_metadata(common::operation_context(), &initial.session_id, invalid_model)
             .await
             .expect_err("invalid primary model metadata must be rejected");
         assert!(matches!(error, CoreError::Config(_)));
@@ -202,8 +189,7 @@ async fn metadata_updates_validate_sync_publish_and_apply_to_subsequent_turns() 
         let mut invalid_fallbacks = BTreeMap::new();
         invalid_fallbacks.insert("model_fallbacks".to_string(), "invalid-fallback".to_string());
         let error = harness
-            .controller
-            .update_session_metadata(&initial.session_id, invalid_fallbacks)
+            .controller.update_session_metadata(common::operation_context(), &initial.session_id, invalid_fallbacks)
             .await
             .expect_err("invalid fallback metadata must be rejected");
         assert!(matches!(error, CoreError::Config(_)));
@@ -216,13 +202,13 @@ async fn metadata_updates_validate_sync_publish_and_apply_to_subsequent_turns() 
             vec![initial.clone()]
         );
 
-        let mut selected_metadata = BTreeMap::new();
-        selected_metadata.insert("custom".to_string(), "updated".to_string());
-        selected_metadata.insert("model".to_string(), "selected/selected-model:high".to_string());
-        selected_metadata.insert(
-            "model_fallbacks".to_string(),
-            "backup/backup-model:low".to_string(),
-        );
+        let selected_patch = SessionModelPatch {
+            primary: ModelFieldPatch::Set(
+                ModelSpec::parse("selected/selected-model:high")
+                    .expect("valid selected model"),
+            ),
+            fallbacks: ModelFieldPatch::Preserve,
+        };
         let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
         harness
             .submit(&initial.session_id, "in-flight-turn", "in-flight")
@@ -231,12 +217,13 @@ async fn metadata_updates_validate_sync_publish_and_apply_to_subsequent_turns() 
 
         let update_controller = Arc::clone(&harness.controller);
         let update_session_id = initial.session_id.clone();
-        let update_metadata = selected_metadata.clone();
+        let update_patch = selected_patch;
         let (update_started_tx, update_started_rx) = tokio::sync::oneshot::channel();
+        let (update_operation, update_operation_id) = common::operation_context_with_id();
         let mut update = tokio::spawn(async move {
             let _ = update_started_tx.send(());
             update_controller
-                .update_session_metadata(&update_session_id, update_metadata)
+                .patch_session_model(update_operation, &update_session_id, update_patch)
                 .await
         });
         update_started_rx
@@ -255,12 +242,17 @@ async fn metadata_updates_validate_sync_publish_and_apply_to_subsequent_turns() 
         assert_eq!(defaults.request(0).provider, "defaults");
         assert_eq!(defaults.request(0).model, "default-model");
 
-        let updated = update
+        let update_result = update
             .await
             .expect("metadata update task")
-            .expect("valid metadata update");
+            .expect("valid model patch");
+        assert_eq!(update_result.operation_id, update_operation_id);
+        assert!(update_result.outcome.changed);
+        let updated = update_result.outcome.meta;
         let mut expected = initial.clone();
-        expected.metadata = selected_metadata;
+        expected
+            .metadata
+            .insert("model".to_string(), "selected/selected-model:high".to_string());
         assert_eq!(updated, expected);
         assert_eq!(
             harness
@@ -275,6 +267,32 @@ async fn metadata_updates_validate_sync_publish_and_apply_to_subsequent_turns() 
             .await
             .expect("metadata update event must be published");
         assert_eq!(event.payload.meta, updated);
+        assert_eq!(
+            event.payload.operation_id,
+            Some(update_operation_id.clone())
+        );
+        let no_op = harness
+            .controller
+            .patch_session_model(
+                common::operation_context(),
+                &initial.session_id,
+                SessionModelPatch {
+                    primary: ModelFieldPatch::Set(
+                        ModelSpec::parse("selected/selected-model:high")
+                            .expect("valid selected model"),
+                    ),
+                    fallbacks: ModelFieldPatch::Preserve,
+                },
+            )
+            .await
+            .expect("repeat model patch");
+        assert!(!no_op.outcome.changed);
+        assert_eq!(no_op.outcome.meta, updated);
+        tokio::select! {
+            biased;
+            _ = updated_events.recv() => panic!("unchanged model patch emitted metadata_updated"),
+            _ = tokio::task::yield_now() => {}
+        }
         harness
             .submit(&initial.session_id, "selected-turn", "use session model")
             .await;
@@ -293,28 +311,47 @@ async fn metadata_updates_validate_sync_publish_and_apply_to_subsequent_turns() 
         assert_eq!(scoped_meta, updated);
 
         harness
-            .controller
-            .close_session(&initial.session_id, "reattach for persistence check".to_string())
+            .controller.close_session(common::operation_context(), &initial.session_id, "reattach for persistence check".to_string())
             .await
             .expect("close session before store read");
         let stored_update = harness
-            .controller
-            .attach_session(&initial.session_id)
-            .await
-            .expect("attach reads updated metadata from the store");
+            .controller.attach_session(common::operation_context(), &initial.session_id).await.expect("attach reads updated metadata from the store").outcome;
         assert_eq!(stored_update, updated);
 
+        let (clear_operation, clear_operation_id) = common::operation_context_with_id();
         let cleared = harness
             .controller
-            .update_session_metadata(&initial.session_id, BTreeMap::new())
+            .patch_session_model(
+                clear_operation,
+                &initial.session_id,
+                SessionModelPatch {
+                    primary: ModelFieldPatch::Clear,
+                    fallbacks: ModelFieldPatch::Preserve,
+                },
+            )
             .await
-            .expect("clearing model metadata must succeed");
-        assert!(cleared.metadata.is_empty());
+            .expect("clearing primary model must succeed");
+        assert_eq!(cleared.operation_id, clear_operation_id);
+        assert!(cleared.outcome.changed);
+        let cleared = cleared.outcome.meta;
+        assert_eq!(
+            cleared.metadata.get("custom").map(String::as_str),
+            Some("original")
+        );
+        assert!(!cleared.metadata.contains_key("model"));
+        assert_eq!(
+            cleared.metadata.get("model_fallbacks").map(String::as_str),
+            Some("backup/backup-model:low")
+        );
         let clear_event = updated_events
             .recv()
             .await
-            .expect("clearing metadata must publish an event");
+            .expect("clearing primary model must publish an event");
         assert_eq!(clear_event.payload.meta, cleared);
+        assert_eq!(
+            clear_event.payload.operation_id,
+            Some(clear_operation_id)
+        );
 
         harness
             .submit(&initial.session_id, "default-turn", "use config model")
@@ -333,15 +370,11 @@ async fn metadata_updates_validate_sync_publish_and_apply_to_subsequent_turns() 
         assert_eq!(scoped_meta, cleared);
 
         harness
-            .controller
-            .close_session(&initial.session_id, "reattach after clear".to_string())
+            .controller.close_session(common::operation_context(), &initial.session_id, "reattach after clear".to_string())
             .await
             .expect("close session before final store read");
         let stored_clear = harness
-            .controller
-            .attach_session(&initial.session_id)
-            .await
-            .expect("attach reads cleared metadata from the store");
+            .controller.attach_session(common::operation_context(), &initial.session_id).await.expect("attach reads cleared metadata from the store").outcome;
         assert_eq!(stored_clear, cleared);
         harness.stop().await;
     })
@@ -416,15 +449,9 @@ async fn pre_stream_failure_uses_fallback_but_mid_stream_failure_stops_routing()
         let fallback_for_setup = Arc::clone(&fallback);
         let mid_stream_for_setup: Arc<dyn LlmProvider> = mid_stream.clone();
         let harness = Harness::start(&config, move |_root, providers, _tools| {
-            providers
-                .register(as_provider(pre_stream_for_setup))
-                .expect("register pre-stream failure provider");
-            providers
-                .register(as_provider(fallback_for_setup))
-                .expect("register fallback provider");
-            providers
-                .register(mid_stream_for_setup)
-                .expect("register mid-stream failure provider");
+            providers.declare_provider(as_provider(pre_stream_for_setup));
+            providers.declare_provider(as_provider(fallback_for_setup));
+            providers.declare_provider(mid_stream_for_setup);
         })
         .await;
 
@@ -450,10 +477,7 @@ async fn pre_stream_failure_uses_fallback_but_mid_stream_failure_stops_routing()
             "fallback/fallback-model:low".to_string(),
         );
         let mid_session = harness
-            .controller
-            .create_session(None, Vec::new(), metadata)
-            .await
-            .expect("create session with mid-stream override");
+            .controller.create_session(common::operation_context(), None, Vec::new(), metadata).await.expect("create session with mid-stream override").outcome;
         harness
             .submit(&mid_session.session_id, "mid-stream-turn", "do not switch")
             .await;
@@ -556,12 +580,8 @@ async fn prompt_cache_pre_stream_fallback_accepts_only_final_provider_candidate(
         let fallback_setup = Arc::clone(&fallback);
         let store_setup = Arc::clone(&store);
         let harness = Harness::start(&config, move |root, providers, _tools| {
-            providers
-                .register(as_cache_provider(primary_setup))
-                .expect("register primary cache provider");
-            providers
-                .register(as_cache_provider(fallback_setup))
-                .expect("register fallback provider");
+            providers.declare_provider(as_cache_provider(primary_setup));
+            providers.declare_provider(as_cache_provider(fallback_setup));
             root.register_service::<dyn SessionStore>(as_store(store_setup))
                 .expect("register session store");
         })

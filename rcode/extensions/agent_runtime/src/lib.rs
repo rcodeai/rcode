@@ -1,6 +1,7 @@
 mod checkpoint;
 mod commands;
 mod config;
+mod config_bindings;
 mod execution_metrics;
 mod lease;
 mod memory;
@@ -16,7 +17,7 @@ pub use config::{AgentRuntimeConfig, SubagentRoleConfig};
 
 use crate::checkpoint::AgentRuntimeParticipant;
 use crate::runtime::{
-    DrainCommand, DrainReport, GatedIngress, IngressReceivers, RuntimeCore,
+    DrainCommand, DrainReport, GatedIngress, IngressReceivers, RuntimeCore, TurnJob,
 };
 use crate::util::lock_or_recover;
 use async_trait::async_trait;
@@ -93,15 +94,11 @@ impl Extension for AgentRuntimeExtension {
         ))))
     }
 
-    /// Reads/validates initial configuration, registers `config.validate`,
-    /// `SessionController`/`SubagentSpawner`, shared command/status providers, then subscribes
-    /// to the two consumed topics before `run` starts.
+    /// Registers owner-static configuration evaluation and validation, early controller/spawner
+    /// services, shared command/status providers, and subscriptions before `run` starts.
     ///
     /// Spec: AGT-API-01, AGT-API-02, AGT-API-09, AGT-API-10, CTR-API-02, PROTO-API-06, PROTO-API-09
     async fn init(&self, scope: &Scope) -> CoreResult<()> {
-        let initial_config = config::read_config(scope)?;
-        initial_config.validate()?;
-
         if lock_or_recover(&self.runtime).is_some() {
             return Err(CoreError::InvalidLifecycleState {
                 expected: "uninitialized",
@@ -109,8 +106,9 @@ impl Extension for AgentRuntimeExtension {
             });
         }
 
-        config::register_validator(scope)?;
-        let runtime = RuntimeCore::new(scope.clone());
+        let bindings = config_bindings::register(scope)?;
+        config::register_validator(scope, Arc::clone(&bindings))?;
+        let runtime = RuntimeCore::new_with_bindings(scope.clone(), bindings);
         runtime.register(scope)?;
         let registry = scope.get_or_init_service::<CommandRegistry, _>(|| {
             Arc::new(CommandRegistry::default())
@@ -139,6 +137,18 @@ impl Extension for AgentRuntimeExtension {
         Ok(())
     }
 
+    /// Activates typed settings from the effective, startup-validated snapshot.
+    async fn post_init(&self, scope: &Scope) -> CoreResult<()> {
+        let runtime = {
+            let runtime = lock_or_recover(&self.runtime);
+            runtime.clone().ok_or(CoreError::InvalidLifecycleState {
+                expected: "initialized",
+                actual: "uninitialized",
+            })?
+        };
+        runtime.activate_config(&scope.config())
+    }
+
     /// Supervises session turn dispatch and mailbox routing until root cancellation, and services
     /// the `DrainProducers`/`DrainObservers` reliable-receiver fences (`AGT-API-08`).
     ///
@@ -151,6 +161,7 @@ impl Extension for AgentRuntimeExtension {
                 actual: "uninitialized",
             })?
         };
+        runtime.ensure_activated()?;
         // Announce liveness before taking ownership so a concurrent quiesce phase fences through
         // this task instead of concluding no consumer exists.
         runtime.set_run_alive(true);
@@ -232,7 +243,9 @@ impl Extension for AgentRuntimeExtension {
                     drop(admission);
                 }
                 IngressStep::Turn(GatedIngress::Event(envelope, admission)) => {
-                    runtime.dispatch_turn(envelope.payload.clone()).await;
+                    runtime
+                        .dispatch_turn(TurnJob::from_event(envelope.payload.clone()))
+                        .await;
                     drop(admission);
                 }
                 IngressStep::Mailbox(GatedIngress::Sealed)
@@ -295,13 +308,18 @@ mod tests {
     use async_trait::async_trait;
     use rcode_core::{CheckpointParticipant, ConfigDocument, Extension, HookOutcome};
     use rcode_protocol::{
-        hooks, AgentId, ContextMode, DialogMessage, FinishReason, LlmResponse, SessionController,
-        SessionMeta, SubagentSpec, SubagentSpawner, TokenUsage, ToolCallRequest, ToolCallResult,
-        ToolExecutor, TurnCompletionStatus, TurnId,
+        hooks, AgentId, ContextMode, DialogMessage, FinishReason, LlmResponse, OperationContext,
+        OperationIdIssuer, SessionController, SessionMeta, SubagentSpec, SubagentSpawner,
+        TokenUsage, ToolCallRequest, ToolCallResult, ToolExecutor, TurnCompletionStatus, TurnId,
     };
     use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::sync::Notify;
+
+    fn test_operation(root: &Scope) -> OperationContext {
+        let issuer = root.get_or_init_service(|| Arc::new(OperationIdIssuer::new()));
+        OperationContext::new(issuer.issue().expect("issue test operation ID"))
+    }
 
     /// Real extension/runtime pair with its ingress `run` loop executing as a runtime task and a
     /// per-instance boundary that parks both initial seal-gated receives before they poll their
@@ -324,13 +342,24 @@ mod tests {
         root.config_store()
             .freeze_startup()
             .expect("freeze startup configuration");
+        let early_controller = root
+            .require_service::<dyn SessionController>()
+            .expect("session controller");
+        assert!(matches!(
+            early_controller
+                .create_session(test_operation(&root), None, Vec::new(), BTreeMap::new())
+                .await,
+            Err(CoreError::InvalidLifecycleState { .. })
+        ));
+        extension.post_init(&root).await.expect("post init");
         let controller = root
             .require_service::<dyn SessionController>()
             .expect("session controller");
         let session = controller
-            .create_session(None, Vec::new(), BTreeMap::new())
+            .create_session(test_operation(&root), None, Vec::new(), BTreeMap::new())
             .await
-            .expect("create session");
+            .expect("create session")
+            .outcome;
         let runtime = {
             let slot = lock_or_recover(&extension.runtime);
             slot.as_ref().expect("runtime").clone()
@@ -485,6 +514,7 @@ mod tests {
                     turn_id: turn_id.clone(),
                     input: "pre-seal".to_string(),
                     source_frontend: "test".to_string(),
+                    operation_id: None,
                 },
             )
             .await
@@ -568,6 +598,7 @@ mod tests {
                     turn_id: TurnId::new("post-fence-turn"),
                     input: "post-fence".to_string(),
                     source_frontend: "test".to_string(),
+                    operation_id: None,
                 },
             )
             .await
@@ -640,6 +671,7 @@ mod tests {
                     turn_id: turn_id.clone(),
                     input: "race".to_string(),
                     source_frontend: "test".to_string(),
+                    operation_id: None,
                 },
             )
             .await
@@ -722,6 +754,7 @@ mod tests {
                     turn_id: TurnId::new("post-fence-turn"),
                     input: "post-fence".to_string(),
                     source_frontend: "test".to_string(),
+                    operation_id: None,
                 },
             )
             .await
@@ -868,6 +901,7 @@ mod tests {
                     turn_id: turn_id.clone(),
                     input: "combined-input".to_string(),
                     source_frontend: "test".to_string(),
+                    operation_id: None,
                 },
             )
             .await
@@ -972,6 +1006,7 @@ mod tests {
                     turn_id: parent_turn.clone(),
                     input: "parent-input".to_string(),
                     source_frontend: "test".to_string(),
+                    operation_id: None,
                 },
             )
             .await

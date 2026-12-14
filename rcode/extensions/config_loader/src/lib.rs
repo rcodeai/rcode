@@ -6,13 +6,19 @@
 //! drives native filesystem, `SIGHUP`, and programmatic reloads through the core two-phase
 //! transaction (`CFG-API-01..07`, `CFG-EXC-02..04`, `CTR-INV-04`, `CTR-INV-06`, `CTR-INV-07`).
 //! Configuration is startup-derived and never checkpointed; `StopIngress` seals watcher,
-//! `SIGHUP`, and debounce ingress while programmatic reloads stay admitted through
+//! SIGHUP, and debounce ingress while manual reload and editor operations stay admitted through
 //! `DrainProducers`, and `DrainObservers` seals that gate and drains every previously admitted
-//! transaction before a graceful generation is captured (`CFG-API-07`, `CFG-DEC-07`).
+//! loader transaction before a graceful generation is captured (`CFG-API-07`, `CFG-DEC-07`).
 
 #![forbid(unsafe_code)]
 
+mod editor;
+mod editor_read;
+mod provenance;
 mod merge;
+mod bindings;
+mod persistence;
+mod transaction;
 mod watch;
 
 #[cfg(test)]
@@ -26,9 +32,13 @@ use rcode_core::{
     HookOutcome, PathExpansion, PathResolver, QuiescePhase, Scope, HOOK_CONFIG_VALIDATE,
     TOPIC_CONFIG_RELOAD_FAILED,
 };
+use rcode_config_contract::{BindingRegistry, OwnerRegistration, CONFIG_CONTRACT_PRESENTATION};
+use rcode_command_contract::reload_command_spec;
 use rcode_protocol::{
-    CommandArgKind, CommandContext, CommandOutput, CommandRegistry, CommandSpec, SessionId,
-    SharedCommand, StatusBarItemProvider, StatusBarRegistry,
+    topics, ActivityStatus, CommandContext, CommandInvocation, CommandKind, CommandOutput,
+    CommandRegistry, CommandSpec, OperationContext, OperationIdIssuer, OperationResult,
+    OperationReloader, ReloadTerminalStatus, SafeReloadFailure, SessionId, SharedCommand,
+    StatusBarItemProvider, StatusBarRegistry,
 };
 use serde::{Deserialize, Serialize};
 use std::io::Write;
@@ -36,10 +46,11 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 #[cfg(test)]
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use tokio::process::Command;
-use tokio::sync::{mpsc, watch as ingress_watch, Notify};
+use tokio::sync::{mpsc, watch as ingress_watch, Mutex as AsyncMutex, Notify};
 use tokio::time::Instant;
 
 /// Configuration namespace owned by this extension.
@@ -88,6 +99,11 @@ const CONFIG_PATH_RESOLVER: PathResolver = PathResolver::new(PathExpansion::Expa
 pub(crate) struct SelectedPath {
     pub(crate) raw: PathBuf,
     pub(crate) resolved: PathBuf,
+}
+
+struct PathSelection {
+    selected: Option<SelectedPath>,
+    source: provenance::SourceLayer,
 }
 
 /// `"config_loader"` namespace settings (`CFG-API-02`).
@@ -213,6 +229,11 @@ impl CommandRunner for ShellCommandRunner {
     }
 }
 
+struct OwnPublishedSource {
+    bytes: Vec<u8>,
+    accepted_source_generation: u64,
+}
+
 struct LoaderState {
     /// Root scope captured during `init` so the registered `ConfigReloader` service can
     /// run the same two-phase transaction as watcher/SIGHUP reloads (`CFG-API-03`).
@@ -221,6 +242,8 @@ struct LoaderState {
     resolution_context: Option<Arc<ConfigResolutionContext>>,
     /// Resolved active file; fixed for the process lifetime of the extension.
     path: Option<PathBuf>,
+    /// Raw and resolved selector identity for the active file, independent of pending selectors.
+    active_selected_path: Option<SelectedPath>,
     /// Preset initial document captured before the first merge; reapplied on every reload.
     preset_overrides: ConfigDocument,
     /// PresetDefaults document captured once; reapplied on every reload.
@@ -233,49 +256,165 @@ struct LoaderState {
     /// watcher may be started and no watcher/SIGHUP/debounce reload may be admitted
     /// (`CFG-API-07`).
     external_ingress_closed: bool,
-    /// Durable programmatic-reload latch installed at the start of `quiesce(DrainObservers)`.
-    /// Once set, every `reload_now()` is refused with `CoreError::Cancelled` (`CFG-API-07`).
+    /// Durable programmatic transaction latch installed at the start of `quiesce(DrainObservers)`.
+    /// Once set, reload and editor operations are refused with `CoreError::Cancelled`.
     reload_gate_closed: bool,
-    /// Reload transactions admitted through either ingress path that have not committed or
-    /// rejected yet (`CFG-API-07`).
+    /// Loader transactions admitted through either ingress path that have not settled yet.
     in_flight_reloads: usize,
+    /// Process-lifetime raw editor overlay, kept separate from resolved snapshots.
+    overlay: BTreeMap<Vec<String>, toml::Value>,
+    /// Advances only when an accepted overlay edit changes raw entries.
+    overlay_generation: u64,
+    /// Advances when the accepted raw source bundle (file, environment, or selected path) changes.
+    accepted_source_generation: u64,
+    /// Last safely observed regular file accepted with the active source bundle.
+    accepted_source_observation: Option<persistence::FileObservation>,
+    /// Structured environment inputs captured with the accepted source bundle.
+    accepted_environment: merge::EnvironmentSample,
+    /// Selected raw/resolved path captured with the accepted source bundle.
+    accepted_desired_path: Option<SelectedPath>,
+    /// Source layer that selected the active path; retained with accepted source bookkeeping.
+    accepted_path_source: provenance::SourceLayer,
+    /// Exact active identity and value-free source/taint evidence from Loader transactions.
+    proof: Option<provenance::SnapshotProof>,
+    /// Accepted source participation associated with one exact active snapshot identity.
+    participation: Option<provenance::SnapshotParticipation>,
+    /// Successful save receipts are independent of a pending confirmation plan.
+    save_receipts: transaction::PublishedSaveReceipts,
+    /// Published bytes retained until an accepted source generation changes.
+    own_published_source: Option<OwnPublishedSource>,
+    /// A private, single-use save plan awaiting optional masked-write confirmation.
+    pending_save: Option<transaction::PendingSave>,
     /// Pending debounce deadline; `StopIngress` clears it under the same latch (`CFG-API-07`).
     debounce_deadline: Option<Instant>,
 }
 
-/// Admission permit for one reload transaction (`CFG-API-07`).
+#[cfg(test)]
+struct BlockingPublishGate {
+    entered: Notify,
+    released: (Mutex<bool>, std::sync::Condvar),
+}
+
+#[cfg(test)]
+impl BlockingPublishGate {
+    fn new() -> Self {
+        Self {
+            entered: Notify::new(),
+            released: (Mutex::new(false), std::sync::Condvar::new()),
+        }
+    }
+
+    fn wait(&self) {
+        self.entered.notify_one();
+        let (released, condition) = &self.released;
+        let mut released = lock(released);
+        while !*released {
+            released = condition
+                .wait(released)
+                .unwrap_or_else(|error| error.into_inner());
+        }
+    }
+
+    fn release(&self) {
+        *lock(&self.released.0) = true;
+        self.released.1.notify_one();
+    }
+}
+
+/// Admission permit for one loader transaction (`CFG-API-07`).
 ///
 /// Dropping it marks the transaction finished so `DrainObservers` can await quiescence; the
 /// permit never cancels or interrupts the transaction itself.
-struct ReloadPermit<'a> {
-    core: &'a LoaderCore,
+struct ReloadPermit {
+    state: Arc<Mutex<LoaderState>>,
+    reload_idle: Arc<Notify>,
 }
 
-impl Drop for ReloadPermit<'_> {
+impl Drop for ReloadPermit {
     fn drop(&mut self) {
         let idle = {
-            let mut state = lock(&self.core.state);
+            let mut state = lock(&self.state);
             debug_assert!(state.in_flight_reloads > 0);
             state.in_flight_reloads = state.in_flight_reloads.saturating_sub(1);
             state.in_flight_reloads == 0
         };
         if idle {
-            self.core.reload_idle.notify_waiters();
+            self.reload_idle.notify_waiters();
         }
     }
 }
+async fn observe_document_owned(
+    path: PathBuf,
+    permit: ReloadPermit,
+    transaction: tokio::sync::OwnedMutexGuard<()>,
+) -> Result<
+    (
+        Result<persistence::FileObservation, persistence::PersistenceError>,
+        ReloadPermit,
+        tokio::sync::OwnedMutexGuard<()>,
+    ),
+    tokio::task::JoinError,
+> {
+    tokio::task::spawn_blocking(move || {
+        (
+            persistence::observe_document(&path),
+            permit,
+            transaction,
+        )
+    })
+    .await
+}
+
+async fn observe_document_blocking(
+    path: PathBuf,
+) -> Result<persistence::FileObservation, persistence::PersistenceError> {
+    tokio::task::spawn_blocking(move || persistence::observe_document(&path))
+        .await
+        .map_err(|_| persistence::PersistenceError::Io)?
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReloadTrigger {
+    Manual,
+    Signal,
+    Watcher,
+}
+
+fn set_terminal_failure(
+    terminal_failure: &mut Option<&mut SafeReloadFailure>,
+    failure: SafeReloadFailure,
+) {
+    if let Some(terminal_failure) = terminal_failure.as_mut() {
+        **terminal_failure = failure;
+    }
+}
+
+fn safe_reload_failure(error: &CoreError) -> SafeReloadFailure {
+    match error {
+        CoreError::ConfigObserverPanicked { .. } => SafeReloadFailure::ObserverPanicked,
+        CoreError::Cancelled => SafeReloadFailure::Cancelled,
+        CoreError::ConfigStoreNotReady => SafeReloadFailure::Unavailable,
+        CoreError::ConfigReloadRejected { .. } => SafeReloadFailure::Validation,
+        _ => SafeReloadFailure::Other,
+    }
+}
+
 
 /// Shared loader core: owned by the extension for lifecycle and registered as
 /// `Arc<dyn ConfigReloader>` for frontends and user extensions (`CFG-API-03`, `CTR-API-02`).
 struct LoaderCore {
     environment: Arc<dyn Environment>,
     command_runner: Arc<dyn CommandRunner>,
-    state: Mutex<LoaderState>,
-    /// Wakes `DrainObservers` when the last admitted reload transaction finishes (`CFG-API-07`).
-    reload_idle: Notify,
+    state: Arc<Mutex<LoaderState>>,
+    /// Distinguishes this Loader's task-local proposal receipts from every other store/lane.
+    provenance_receipt: Arc<()>,
+    /// Wakes `DrainObservers` when the last admitted loader transaction finishes (`CFG-API-07`).
+    reload_idle: Arc<Notify>,
     /// Broadcasts the durable external-ingress latch to the run loop so it promptly drops the
     /// watcher, the signal receiver, and any pending debounce deadline (`CFG-API-07`).
     ingress: ingress_watch::Sender<bool>,
+    #[cfg(test)]
+    blocking_publish_gate: Mutex<Option<Arc<BlockingPublishGate>>>,
     #[cfg(test)]
     test_signals: Mutex<Option<mpsc::UnboundedReceiver<()>>>,
     #[cfg(test)]
@@ -284,6 +423,8 @@ struct LoaderCore {
     debounce_scheduled: AtomicBool,
     #[cfg(test)]
     default_config_file: Option<PathBuf>,
+    /// Serializes loader source capture, candidate submission, saves, and source bookkeeping.
+    transaction: Arc<AsyncMutex<()>>,
 }
 
 impl LoaderCore {
@@ -292,10 +433,11 @@ impl LoaderCore {
         Self {
             environment: Arc::new(ProcessEnvironment),
             command_runner: Arc::new(ShellCommandRunner),
-            state: Mutex::new(LoaderState {
+            state: Arc::new(Mutex::new(LoaderState {
                 scope: None,
                 resolution_context: None,
                 path: None,
+                active_selected_path: None,
                 preset_overrides: ConfigDocument::new(),
                 preset_defaults: ConfigDocument::new(),
                 settings: ConfigLoaderConfig::default(),
@@ -303,18 +445,34 @@ impl LoaderCore {
                 external_ingress_closed: false,
                 reload_gate_closed: false,
                 in_flight_reloads: 0,
+                overlay: BTreeMap::new(),
+                overlay_generation: 0,
+                accepted_source_generation: 0,
+                accepted_source_observation: None,
+                accepted_environment: merge::EnvironmentSample::default(),
+                accepted_desired_path: None,
+                accepted_path_source: provenance::SourceLayer::BuiltInDefault,
+                proof: None,
+                participation: None,
+                save_receipts: transaction::PublishedSaveReceipts::default(),
+                own_published_source: None,
+                pending_save: None,
                 debounce_deadline: None,
-            }),
-            reload_idle: Notify::new(),
+            })),
+            reload_idle: Arc::new(Notify::new()),
             ingress,
             #[cfg(test)]
             test_signals: Mutex::new(None),
             #[cfg(test)]
             run_ready: tokio::sync::Notify::new(),
             #[cfg(test)]
+            blocking_publish_gate: Mutex::new(None),
+            #[cfg(test)]
             debounce_scheduled: AtomicBool::new(false),
             #[cfg(test)]
             default_config_file: None,
+            transaction: Arc::new(AsyncMutex::new(())),
+            provenance_receipt: Arc::new(()),
         }
     }
 
@@ -352,28 +510,34 @@ impl LoaderCore {
     /// The check and the in-flight count update happen under the same lock as
     /// [`Self::stop_external_ingress`]'s latch, so a reload that passed the check is counted
     /// before the latch can be installed and `DrainObservers` can await it.
-    fn admit_external_reload(&self) -> Option<ReloadPermit<'_>> {
+    fn admit_external_reload(&self) -> Option<ReloadPermit> {
         let mut state = lock(&self.state);
         if state.external_ingress_closed {
             return None;
         }
         state.in_flight_reloads += 1;
-        Some(ReloadPermit { core: self })
+        Some(ReloadPermit {
+            state: Arc::clone(&self.state),
+            reload_idle: Arc::clone(&self.reload_idle),
+        })
     }
 
-    /// Admits one programmatic `reload_now()` transaction unless `DrainObservers` has sealed
-    /// the programmatic reload gate (`CFG-API-07`).
+    /// Admits one programmatic reload or editor operation unless `DrainObservers` has sealed
+    /// the shared transaction gate (`CFG-API-07`).
     ///
     /// The check and the in-flight count update are linearized with
-    /// [`Self::drain_observers`]'s seal, so a concurrent `reload_now()` is either admitted
-    /// before the seal and drained there, or refused afterwards with `CoreError::Cancelled`.
-    fn admit_programmatic_reload(&self) -> Option<ReloadPermit<'_>> {
+    /// [`Self::drain_observers`]'s seal, so a concurrent operation is either admitted before
+    /// the seal and drained there, or refused afterwards with `CoreError::Cancelled`.
+    fn admit_programmatic_reload(&self) -> Option<ReloadPermit> {
         let mut state = lock(&self.state);
         if state.reload_gate_closed {
             return None;
         }
         state.in_flight_reloads += 1;
-        Some(ReloadPermit { core: self })
+        Some(ReloadPermit {
+            state: Arc::clone(&self.state),
+            reload_idle: Arc::clone(&self.reload_idle),
+        })
     }
 
     /// Runs one external reload only while external ingress is open; `None` means the durable
@@ -381,9 +545,10 @@ impl LoaderCore {
     async fn reload_if_admitted(
         &self,
         scope: &Scope,
-    ) -> Option<CoreResult<ConfigReloadOutcome>> {
-        let _permit = self.admit_external_reload()?;
-        Some(self.reload_and_report(scope).await)
+        trigger: ReloadTrigger,
+    ) -> Option<CoreResult<Option<ConfigReloadOutcome>>> {
+        let permit = self.admit_external_reload()?;
+        Some(self.reload_and_report(scope, trigger, permit, None).await)
     }
 
     /// Installs the durable external-ingress latch, drops watcher/signal ingress, and clears
@@ -406,12 +571,11 @@ impl LoaderCore {
         self.ingress.send_replace(true);
     }
 
-    /// Installs the durable programmatic-reload seal and awaits every reload transaction
+    /// Installs the durable programmatic transaction seal and awaits every loader operation
     /// admitted before it, without cancelling any (`CFG-API-07`).
     ///
     /// The seal is linearized with [`Self::admit_programmatic_reload`] under the state lock,
-    /// and the external latch installed by [`Self::stop_external_ingress`] already prevents
-    /// new watcher/SIGHUP/debounce admissions, so the in-flight count only decreases here.
+    /// and the external latch already prevents new watcher/SIGHUP/debounce admissions.
     async fn drain_observers(&self) {
         lock(&self.state).reload_gate_closed = true;
         loop {
@@ -441,7 +605,7 @@ impl LoaderCore {
         let context = Arc::new(ConfigResolutionContext::new(environment_home(
             self.environment.as_ref(),
         )));
-        let selected_path = resolve_path_selectors(
+        let path_selection = resolve_path_selectors(
             self.environment.as_ref(),
             &context,
             &preset_overrides,
@@ -450,12 +614,15 @@ impl LoaderCore {
             true,
         )
         .await?;
+        let selected_path = path_selection.selected;
+        let selected_path_source = path_selection.source;
 
         {
             let mut state = lock(&self.state);
             state.scope = Some(scope.clone());
             state.resolution_context = Some(Arc::clone(&context));
             state.path = selected_path.as_ref().map(|selected| selected.resolved.clone());
+            state.active_selected_path = selected_path.clone();
             state.preset_overrides = preset_overrides;
             state.preset_defaults = preset_defaults;
             state.settings = ConfigLoaderConfig::default();
@@ -463,22 +630,91 @@ impl LoaderCore {
 
         let active_path = selected_path.as_ref().map(|selected| selected.resolved.as_path());
         let desired_raw = selected_path.as_ref().map(|selected| selected.raw.as_path());
-        let merged = self.build_candidate(active_path, desired_raw).await?;
+        let source_observation = match active_path {
+            Some(path) => Some(
+                observe_document_blocking(path.to_path_buf())
+                    .await
+                    .map_err(|_| {
+                        CoreError::Config(
+                            "failed to read the active configuration file".to_string(),
+                        )
+                    })?,
+            ),
+            None => None,
+        };
+        let source_contents = source_observation
+            .as_ref()
+            .map(|observation| {
+                observation.contents().ok_or_else(|| {
+                    CoreError::Config(
+                        "failed to read the active configuration file".to_string(),
+                    )
+                })
+            })
+            .transpose()?;
+        let sources = self
+            .build_sources(
+                active_path,
+                desired_raw,
+                &BTreeMap::new(),
+                source_contents,
+                None,
+                selected_path_source,
+            )
+            .await?;
+        let accepted_environment = sources.environment;
+        let candidate_provenance = sources.provenance;
+        let mut merged = sources.document;
+        resolve_command_values(&mut merged, self.command_runner.as_ref()).await?;
         let effective_settings = merge::loader_config_from(&merged, &context)?;
         {
             lock(&self.state).settings = effective_settings;
         }
 
         scope.config_store().replace_initial(merged)?;
-        let hook_context = Arc::clone(&context);
+        let snapshot = scope.config_store().current();
+        {
+            let mut state = lock(&self.state);
+            state.accepted_source_observation = source_observation;
+            state.accepted_environment = accepted_environment;
+            state.accepted_desired_path = selected_path;
+            state.accepted_path_source = selected_path_source;
+            state.accepted_source_generation = 1;
+            state.participation = Some(provenance::SnapshotParticipation::from_provenance(
+                Arc::clone(&snapshot),
+                &candidate_provenance,
+            ));
+            state.proof = Some(provenance::SnapshotProof::new(snapshot, candidate_provenance));
+        }
+        self.register_receipt_observer(scope)?;
+        let binding_registry =
+            scope.get_or_init_service(|| Arc::new(BindingRegistry::new()));
+        let binding_owner = bindings::register(&binding_registry, &context)?;
+        let validation_registry = Arc::clone(&binding_registry);
+        let validation_owner = binding_owner.clone();
+        let presentation_owner = binding_owner.clone();
         scope
             .hooks()
             .register(&HOOK_CONFIG_VALIDATE, 0, move |_scope, payload| {
-                let context = Arc::clone(&hook_context);
+                let registry = Arc::clone(&validation_registry);
+                let owner = validation_owner.clone();
                 Box::pin(async move {
-                    Ok::<HookOutcome, CoreError>(validate_loader_config(&context, payload))
+                    Ok::<HookOutcome, CoreError>(validate_loader_config(
+                        &registry, &owner, payload,
+                    ))
                 })
             })?;
+        scope.hooks().register(
+            &CONFIG_CONTRACT_PRESENTATION,
+            0,
+            move |_scope, payload| {
+                let owner = presentation_owner.clone();
+                Box::pin(async move {
+                    bindings::present(&owner, payload)?;
+                    Ok::<HookOutcome, CoreError>(HookOutcome::Continue)
+                })
+            },
+        )?;
         let restart_path = ConfigPath::new([NAMESPACE, "path"])?;
         scope
             .config_store()
@@ -490,13 +726,16 @@ impl LoaderCore {
         Ok(())
     }
 
-    /// Rebuilds the full layered candidate from the active file + preset layers + environment,
-    /// then writes the selected/desired path into the candidate without changing the reader.
-    async fn build_candidate(
+    /// Builds unresolved source and candidate documents, keeping raw command expressions intact.
+    async fn build_sources(
         &self,
         active_path: Option<&Path>,
         desired_path: Option<&Path>,
-    ) -> CoreResult<ConfigDocument> {
+        overlay: &BTreeMap<Vec<String>, toml::Value>,
+        source_contents: Option<&str>,
+        environment_sample: Option<&merge::EnvironmentSample>,
+        selected_path_source: provenance::SourceLayer,
+    ) -> CoreResult<transaction::CandidateSources> {
         let (preset_overrides, preset_defaults) = {
             let state = lock(&self.state);
             (
@@ -505,14 +744,26 @@ impl LoaderCore {
             )
         };
 
-        let mut document = ConfigDocument::new();
-        merge::merge_document(&mut document, preset_defaults);
+        let source_bytes = match active_path {
+            Some(_) => Some(
+                source_contents
+                    .ok_or_else(|| {
+                        CoreError::Config(
+                            "failed to read the active configuration file".to_string(),
+                        )
+                    })?
+                    .to_owned(),
+            ),
+            None => None,
+        };
 
-        if let Some(path) = active_path {
-            let contents = tokio::fs::read_to_string(path).await.map_err(|_| {
-                CoreError::Config("failed to read the active configuration file".to_string())
-            })?;
-            let from_file = merge::parse_toml_document(&contents).map_err(|_| {
+        let mut source = ConfigDocument::new();
+        let mut provenance = provenance::CandidateProvenance::default();
+        provenance.merge_layer(&preset_defaults, provenance::SourceLayer::PresetDefault);
+        merge::merge_document(&mut source, preset_defaults);
+
+        if let Some(contents) = source_bytes.as_deref() {
+            let from_file = merge::parse_toml_document(contents).map_err(|_| {
                 CoreError::Config("invalid TOML in the active configuration file".to_string())
             })?;
             if merge::toml_defines_path(&from_file) {
@@ -520,109 +771,333 @@ impl LoaderCore {
                     "the selected TOML file must not define '{NAMESPACE}.path'"
                 )));
             }
-            merge::merge_document(&mut document, from_file);
+            provenance.merge_layer(&from_file, provenance::SourceLayer::File);
+            merge::merge_document(&mut source, from_file);
         }
 
-        merge::merge_document(&mut document, preset_overrides);
+        provenance.merge_layer(
+            &preset_overrides,
+            provenance::SourceLayer::PresetOverride,
+        );
+        merge::merge_document(&mut source, preset_overrides.clone());
 
         // Derive the prefix from file/preset layers before merging env. Environment variables
-        // cannot choose which environment variables are read (`CFG-API-02`). An empty prefix
-        // disables normal overrides while fixed selectors stay active (`CFG-EXC-04`).
-        let env_prefix = merge::env_prefix_from(&document)?;
-        if env_prefix.is_empty() {
+        // cannot choose which environment variables are read (`CFG-API-02`).
+        let env_prefix = merge::env_prefix_from(&source)?;
+        let preset_for_mask = preset_overrides.clone();
+        let mut higher_sources = preset_overrides;
+        let environment = if env_prefix.is_empty() {
             tracing::warn!(
                 "'{}.env_prefix' is empty; environment overrides are disabled",
                 NAMESPACE
             );
+            merge::EnvironmentSample::default()
         } else {
-            let variables = self.environment.prefixed(&env_prefix);
-            let normal: Vec<(String, String)> = variables
-                .into_iter()
-                .filter(|(name, _)| name != BOOTSTRAP_PATH_ENV)
-                .collect();
-            if merge::env_attempts_env_prefix_override(&normal, &env_prefix) {
+            let mut sample = environment_sample.cloned().unwrap_or_else(|| {
+                let mut normal: Vec<(String, String)> = self
+                    .environment
+                    .prefixed(&env_prefix)
+                    .into_iter()
+                    .filter(|(name, _)| name != BOOTSTRAP_PATH_ENV)
+                    .collect();
+                normal.sort_by(|left, right| left.0.cmp(&right.0));
+                merge::EnvironmentSample::new(normal, Vec::new())
+            });
+            if merge::env_attempts_env_prefix_override(sample.variables(), &env_prefix) {
                 return Err(CoreError::Config(format!(
                     "environment overrides may not modify '{}.env_prefix'",
                     NAMESPACE
                 )));
             }
-            if merge::env_attempts_path_override(&normal, &env_prefix) {
+            if merge::env_attempts_path_override(sample.variables(), &env_prefix) {
                 return Err(CoreError::Config(format!(
                     "environment overrides may not modify '{}.path'",
                     NAMESPACE
                 )));
             }
-            merge::apply_env_overrides(&mut document, &normal, &env_prefix);
-        }
-        resolve_command_values(&mut document, self.command_runner.as_ref()).await?;
+            if environment_sample.is_some() {
+                merge::apply_env_overrides(&mut source, sample.variables(), &env_prefix);
+            } else {
+                let assignments = merge::apply_env_overrides_with_assignments(
+                    &mut source,
+                    sample.variables(),
+                    &env_prefix,
+                );
+                sample = merge::EnvironmentSample::new(
+                    sample.variables().to_vec(),
+                    assignments,
+                );
+            }
+            merge::apply_env_overrides(
+                &mut higher_sources,
+                sample.variables(),
+                &env_prefix,
+            );
+            sample
+        };
+        provenance.apply_environment(environment.variables(), &env_prefix, &source);
 
-        write_selected_path(&mut document, desired_path);
-        Ok(document)
+        write_selected_path(&mut source, desired_path);
+        write_selected_path(&mut higher_sources, desired_path);
+        provenance.set_selected_path_source(&source, selected_path_source);
+        let mut document = source;
+        if !overlay.is_empty() {
+            let overlay_document = transaction::overlay_document(overlay)?;
+            provenance.merge_layer(
+                &overlay_document,
+                provenance::SourceLayer::TemporaryOverlay,
+            );
+            merge::merge_document(&mut document, overlay_document);
+        }
+        provenance.mark_commands(&document);
+        provenance.matches_document(&document);
+
+        Ok(transaction::CandidateSources {
+            document,
+            higher_sources,
+            preset_overrides: preset_for_mask,
+            environment,
+            provenance,
+        })
     }
 
-    /// Resolves desired selectors, reads only the active file, and commits through the core
-    /// two-phase transaction (`CFG-API-03`, `CFG-API-05`).
-    async fn reload_and_report(&self, scope: &Scope) -> CoreResult<ConfigReloadOutcome> {
-        let context = self.resolution_context()?;
-        let (active_path, preset_overrides, preset_defaults) = {
+
+    async fn desired_path(
+        &self,
+        context: &ConfigResolutionContext,
+    ) -> CoreResult<PathSelection> {
+        let (preset_overrides, preset_defaults) = {
             let state = lock(&self.state);
             (
-                state.path.clone(),
                 state.preset_overrides.clone(),
                 state.preset_defaults.clone(),
             )
         };
-
-        let desired_path = match resolve_path_selectors(
+        resolve_path_selectors(
             self.environment.as_ref(),
-            &context,
+            context,
             &preset_overrides,
             &preset_defaults,
             self.default_file(),
             false,
         )
         .await
-        {
+    }
+
+    fn record_accepted_source(
+        &self,
+        scope: &Scope,
+        context: &ConfigResolutionContext,
+        source_observation: Option<persistence::FileObservation>,
+        environment: merge::EnvironmentSample,
+        desired_path: Option<SelectedPath>,
+        path_source: provenance::SourceLayer,
+    ) {
+        let settings = merge::loader_config_from(scope.config().document(), context).ok();
+        let mut state = lock(&self.state);
+        let changed = state.accepted_source_observation != source_observation
+            || state.accepted_environment != environment
+            || state.accepted_desired_path != desired_path
+            || state.accepted_path_source != path_source;
+        if changed {
+            state.accepted_source_generation =
+                state.accepted_source_generation.wrapping_add(1);
+            state.own_published_source = None;
+            state.pending_save = None;
+        }
+        state.save_receipts.reconcile_source(source_observation.as_ref());
+        state.accepted_source_observation = source_observation;
+        state.accepted_environment = environment;
+        state.accepted_desired_path = desired_path;
+        state.accepted_path_source = path_source;
+        if let Some(settings) = settings {
+            state.settings = settings;
+        }
+    }
+
+    /// Resolves sources and commits them through Core while retaining their raw provenance.
+    async fn reload_and_report(
+        &self,
+        scope: &Scope,
+        trigger: ReloadTrigger,
+        permit: ReloadPermit,
+        mut terminal_failure: Option<&mut SafeReloadFailure>,
+    ) -> CoreResult<Option<ConfigReloadOutcome>> {
+        let transaction = Arc::clone(&self.transaction).lock_owned().await;
+        let context = match self.resolution_context() {
+            Ok(context) => context,
+            Err(error) => {
+                set_terminal_failure(&mut terminal_failure, SafeReloadFailure::Unavailable);
+                return Err(error);
+            }
+        };
+        let (active_path, overlay) = {
+            let state = lock(&self.state);
+            (state.path.clone(), state.overlay.clone())
+        };
+
+        let path_selection = match self.desired_path(&context).await {
             Ok(path) => path,
             Err(error) => {
+                set_terminal_failure(&mut terminal_failure, SafeReloadFailure::Source);
                 let reason = error.to_string();
                 tracing::warn!(reason = %reason, "configuration selector resolution failed");
                 self.publish_failure(scope, &reason).await;
                 return Err(CoreError::ConfigReloadRejected { reason });
             }
         };
+        let desired_path = path_selection.selected;
+        let desired_path_source = path_selection.source;
 
-        let desired_raw = desired_path.as_ref().map(|selected| selected.raw.as_path());
-        let candidate = match self
-            .build_candidate(active_path.as_deref(), desired_raw)
+        let (source_observation, _permit, _transaction) = match active_path.as_deref() {
+            Some(path) => match observe_document_owned(
+                path.to_path_buf(),
+                permit,
+                transaction,
+            )
+            .await
+            {
+                Ok((Ok(observation), permit, transaction)) => {
+                    (Some(observation), permit, transaction)
+                }
+                Ok((Err(_), permit, transaction)) => {
+                    set_terminal_failure(&mut terminal_failure, SafeReloadFailure::Source);
+                    let _permit = permit;
+                    let _transaction = transaction;
+                    let reason = "failed to read the active configuration file".to_string();
+                    tracing::warn!(reason = %reason, "configuration reload failed");
+                    self.publish_failure(scope, &reason).await;
+                    return Err(CoreError::ConfigReloadRejected { reason });
+                }
+                Err(_) => {
+                    set_terminal_failure(&mut terminal_failure, SafeReloadFailure::Source);
+                    let reason = "failed to read the active configuration file".to_string();
+                    tracing::warn!(reason = %reason, "configuration reload failed");
+                    self.publish_failure(scope, &reason).await;
+                    return Err(CoreError::ConfigReloadRejected { reason });
+                }
+            },
+            None => (None, permit, transaction),
+        };
+        let source_contents = match source_observation.as_ref() {
+            Some(observation) => match observation.contents() {
+                Some(contents) => Some(contents),
+                None => {
+                    let reason = "failed to read the active configuration file".to_string();
+                    set_terminal_failure(&mut terminal_failure, SafeReloadFailure::Source);
+                    tracing::warn!(reason = %reason, "configuration reload failed");
+                    self.publish_failure(scope, &reason).await;
+                    return Err(CoreError::ConfigReloadRejected { reason });
+                }
+            },
+            None => None,
+        };
+
+        if trigger == ReloadTrigger::Watcher {
+            let mut state = lock(&self.state);
+            let published_matches = state.own_published_source.as_ref().is_some_and(|owned| {
+                owned.accepted_source_generation == state.accepted_source_generation
+                    && source_observation
+                        .as_ref()
+                        .and_then(persistence::FileObservation::regular_bytes)
+                        == Some(owned.bytes.as_slice())
+            });
+            if published_matches {
+                return Ok(None);
+            }
+            if state.own_published_source.is_some() {
+                state.own_published_source = None;
+            }
+        }
+
+        let sources = match self
+            .build_sources(
+                active_path.as_deref(),
+                desired_path.as_ref().map(|selected| selected.raw.as_path()),
+                &overlay,
+                source_contents,
+                None,
+                desired_path_source,
+            )
             .await
         {
-            Ok(candidate) => candidate,
+            Ok(sources) => sources,
             Err(error) => {
+                set_terminal_failure(&mut terminal_failure, SafeReloadFailure::Source);
                 let reason = error.to_string();
                 tracing::warn!(reason = %reason, "configuration reload failed");
                 self.publish_failure(scope, &reason).await;
                 return Err(CoreError::ConfigReloadRejected { reason });
             }
         };
-
-        match scope.config_store().propose_reload(scope, candidate).await {
+        let environment = sources.environment;
+        let candidate_provenance = sources.provenance;
+        let mut candidate = sources.document;
+        if let Err(error) = resolve_command_values(&mut candidate, self.command_runner.as_ref()).await
+        {
+            set_terminal_failure(&mut terminal_failure, SafeReloadFailure::Source);
+            let reason = error.to_string();
+            tracing::warn!(reason = %reason, "configuration reload failed");
+            self.publish_failure(scope, &reason).await;
+            return Err(CoreError::ConfigReloadRejected { reason });
+        }
+        match self.propose_attested(scope, candidate, candidate_provenance).await {
             Ok(outcome) => {
-                if let Ok(settings) =
-                    merge::loader_config_from(scope.config().document(), &context)
-                {
-                    lock(&self.state).settings = settings;
-                }
+                self.record_accepted_source(
+                    scope,
+                    &context,
+                    source_observation,
+                    environment,
+                    desired_path,
+                    desired_path_source,
+                );
                 tracing::debug!(
                     version = outcome.version,
                     pending = outcome.pending_paths.len(),
                     "configuration snapshot reloaded"
                 );
-                Ok(outcome)
+                Ok(Some(outcome))
             }
             Err(error) => {
+                set_terminal_failure(&mut terminal_failure, safe_reload_failure(&error));
                 tracing::warn!(%error, "configuration reload rejected by validation");
                 Err(error)
+            }
+        }
+    }
+
+    async fn reload_now_with_failure(
+        &self,
+        terminal_failure: &mut SafeReloadFailure,
+    ) -> CoreResult<ConfigReloadOutcome> {
+        let permit = self.admit_programmatic_reload().ok_or_else(|| {
+            *terminal_failure = SafeReloadFailure::Cancelled;
+            CoreError::Cancelled
+        })?;
+        let scope = match lock(&self.state).scope.clone() {
+            Some(scope) => scope,
+            None => {
+                *terminal_failure = SafeReloadFailure::Unavailable;
+                return Err(CoreError::Config(format!(
+                    "'{NAMESPACE}' has not been initialized"
+                )));
+            }
+        };
+        match self
+            .reload_and_report(
+                &scope,
+                ReloadTrigger::Manual,
+                permit,
+                Some(terminal_failure),
+            )
+            .await?
+        {
+            Some(outcome) => Ok(outcome),
+            None => {
+                *terminal_failure = SafeReloadFailure::Other;
+                Err(CoreError::Config(
+                    "manual configuration reload was skipped".to_string(),
+                ))
             }
         }
     }
@@ -790,7 +1265,9 @@ impl LoaderCore {
                     if received {
                         lock(&self.state).debounce_deadline = None;
                         self.mark_debounce_scheduled(false);
-                        let _ = self.reload_if_admitted(&scope).await;
+                        let _ = self
+                            .reload_if_admitted(&scope, ReloadTrigger::Signal)
+                            .await;
                     }
                 }
                 event = watch::next_watch_event(&mut watcher_receiver) => {
@@ -823,7 +1300,9 @@ impl LoaderCore {
                 _ = watch::wait_deadline(lock(&self.state).debounce_deadline) => {
                     if lock(&self.state).debounce_deadline.take().is_some() {
                         self.mark_debounce_scheduled(false);
-                        let _ = self.reload_if_admitted(&scope).await;
+                        let _ = self
+                            .reload_if_admitted(&scope, ReloadTrigger::Watcher)
+                            .await;
                     }
                 }
             }
@@ -853,9 +1332,108 @@ impl ConfigReloader for LoaderCore {
             .ok_or_else(|| {
                 CoreError::Config(format!("'{NAMESPACE}' has not been initialized"))
             })?;
-        let outcome = self.reload_and_report(&scope).await;
-        drop(permit);
-        outcome
+        let outcome = self
+            .reload_and_report(&scope, ReloadTrigger::Manual, permit, None)
+            .await?
+            .ok_or_else(|| CoreError::Config("manual configuration reload was skipped".into()))?;
+        Ok(outcome)
+    }
+}
+
+struct OperationReloadService {
+    core: Arc<LoaderCore>,
+    scope: Scope,
+}
+
+#[async_trait]
+impl OperationReloader for OperationReloadService {
+    async fn reload_operation(
+        &self,
+        operation: OperationContext,
+    ) -> CoreResult<OperationResult<ConfigReloadOutcome>> {
+        let core = Arc::clone(&self.core);
+        let scope = self.scope.clone();
+
+        tokio::spawn(async move {
+            let operation_id = operation.operation_id().clone();
+            let reload = tokio::spawn(async move {
+                let mut terminal_failure = SafeReloadFailure::Other;
+                let result = core.reload_now_with_failure(&mut terminal_failure).await;
+                (result, terminal_failure)
+            });
+            let (result, terminal_failure) = match reload.await {
+                Ok(result) => result,
+                Err(_) => (
+                    Err(CoreError::External {
+                        extension: NAMESPACE.to_string(),
+                        message: "configuration reload task failed".to_string(),
+                    }),
+                    SafeReloadFailure::Other,
+                ),
+            };
+
+            let (terminal_status, version, activity_status) = match &result {
+                Ok(outcome) => match outcome.status {
+                    ConfigReloadStatus::Applied => (
+                        ReloadTerminalStatus::Applied,
+                        Some(outcome.version),
+                        ActivityStatus::Succeeded,
+                    ),
+                    ConfigReloadStatus::Partial => (
+                        ReloadTerminalStatus::Partial,
+                        Some(outcome.version),
+                        ActivityStatus::Partial,
+                    ),
+                    ConfigReloadStatus::Unchanged => (
+                        ReloadTerminalStatus::Unchanged,
+                        Some(outcome.version),
+                        ActivityStatus::NoOp,
+                    ),
+                },
+                Err(CoreError::ConfigObserverPanicked { version, .. }) => (
+                    ReloadTerminalStatus::Failed(SafeReloadFailure::ObserverPanicked),
+                    Some(*version),
+                    ActivityStatus::Failed,
+                ),
+                Err(CoreError::Cancelled) => (
+                    ReloadTerminalStatus::Failed(SafeReloadFailure::Cancelled),
+                    None,
+                    ActivityStatus::Cancelled,
+                ),
+                Err(CoreError::ConfigStoreNotReady) => (
+                    ReloadTerminalStatus::Failed(SafeReloadFailure::Unavailable),
+                    None,
+                    ActivityStatus::Failed,
+                ),
+                Err(_) => (
+                    ReloadTerminalStatus::Failed(terminal_failure),
+                    None,
+                    ActivityStatus::Failed,
+                ),
+            };
+
+            let _ = operation.notify_reload_terminal(terminal_status, version);
+            if let Some(permit) = operation.take_completion() {
+                let event = permit.into_event("config.reload".to_string(), activity_status, None);
+                if let Err(error) = scope
+                    .event_bus()
+                    .publish(&topics::ACTIVITY_COMPLETED, &scope, EVENT_SOURCE, None, event)
+                    .await
+                {
+                    tracing::warn!(%error, "failed to publish configuration reload activity completion");
+                }
+            }
+
+            result.map(|outcome| OperationResult {
+                operation_id,
+                outcome,
+            })
+        })
+        .await
+        .map_err(|_| CoreError::External {
+            extension: NAMESPACE.to_string(),
+            message: "configuration reload task failed".to_string(),
+        })?
     }
 }
 
@@ -866,14 +1444,7 @@ struct ReloadCommand {
 impl ReloadCommand {
     fn new() -> Self {
         Self {
-            spec: CommandSpec {
-                name: "/reload".to_string(),
-                aliases: Vec::new(),
-                usage: "/reload".to_string(),
-                summary: "reload configuration from disk/environment".to_string(),
-                takes_argument: false,
-                arg_kind: CommandArgKind::None,
-            },
+            spec: reload_command_spec(),
         }
     }
 }
@@ -883,19 +1454,27 @@ impl SharedCommand for ReloadCommand {
     fn spec(&self) -> &CommandSpec {
         &self.spec
     }
+    fn kind(&self, _invocation: &CommandInvocation) -> CommandKind {
+        CommandKind::Action
+    }
+
 
     async fn execute(
         &self,
         scope: &Scope,
+        operation: Option<OperationContext>,
         _ctx: &CommandContext,
-        _args: Option<&str>,
+        _invocation: &CommandInvocation,
     ) -> CoreResult<CommandOutput> {
-        let reloader = scope
-            .service::<dyn ConfigReloader>()
-            .ok_or(CoreError::ServiceMissing(std::any::type_name::<dyn ConfigReloader>()))?;
-        let outcome = reloader.reload_now().await?;
+        let operation = operation.ok_or_else(|| {
+            CoreError::Config("reload command requires an operation context".to_string())
+        })?;
+        let reloader = scope.service::<dyn OperationReloader>().ok_or(
+            CoreError::ServiceMissing(std::any::type_name::<dyn OperationReloader>()),
+        )?;
+        let result = reloader.reload_operation(operation).await?;
         Ok(CommandOutput {
-            content: format_reload_outcome(&outcome),
+            content: format_reload_outcome(&result.outcome),
             is_error: false,
             extra: serde_json::Map::new(),
         })
@@ -964,8 +1543,7 @@ impl Extension for ConfigLoaderExtension {
 
     /// `StopIngress` seals watcher/SIGHUP/debounce ingress without waiting on admitted
     /// reloads, `DrainProducers` has no loader producer to drain, and `DrainObservers` seals
-    /// programmatic admission and awaits every previously admitted transaction
-    /// (`CFG-API-07`).
+    /// reload/editor admission and awaits every previously admitted loader transaction.
     async fn quiesce(&self, _scope: &Scope, phase: QuiescePhase) -> CoreResult<()> {
         match phase {
             QuiescePhase::StopIngress => self.core.stop_external_ingress(),
@@ -981,9 +1559,24 @@ impl Extension for ConfigLoaderExtension {
             self.core.shutdown_cleanup();
             return Err(error);
         }
+        scope.get_or_init_service(|| Arc::new(OperationIdIssuer::new()));
+        if let Err(error) = editor::register_editor(scope, Arc::clone(&self.core)) {
+            self.core.shutdown_cleanup();
+            return Err(error);
+        }
         let core: Arc<LoaderCore> = Arc::clone(&self.core);
         let service: Arc<dyn ConfigReloader> = core;
         if let Err(error) = scope.register_service::<dyn ConfigReloader>(service) {
+            self.core.shutdown_cleanup();
+            return Err(error);
+        }
+
+        let operation_service: Arc<dyn OperationReloader> =
+            Arc::new(OperationReloadService {
+                core: Arc::clone(&self.core),
+                scope: scope.clone(),
+            });
+        if let Err(error) = scope.register_service::<dyn OperationReloader>(operation_service) {
             self.core.shutdown_cleanup();
             return Err(error);
         }
@@ -1031,18 +1624,30 @@ async fn resolve_path_selectors(
     preset_defaults: &ConfigDocument,
     default_file: Option<&Path>,
     create_default_if_missing: bool,
-) -> CoreResult<Option<SelectedPath>> {
+) -> CoreResult<PathSelection> {
     if let Some(path) = selected_environment_path(environment, context, CONFIG_PATH_ENV)? {
-        return Ok(Some(path));
+        return Ok(PathSelection {
+            selected: Some(path),
+            source: provenance::SourceLayer::Environment,
+        });
     }
     if let Some(path) = selected_environment_path(environment, context, BOOTSTRAP_PATH_ENV)? {
-        return Ok(Some(path));
+        return Ok(PathSelection {
+            selected: Some(path),
+            source: provenance::SourceLayer::Environment,
+        });
     }
     if let Some(path) = non_empty_path(merge::configured_path_from(preset_overrides, context)?) {
-        return Ok(Some(path));
+        return Ok(PathSelection {
+            selected: Some(path),
+            source: provenance::SourceLayer::PresetOverride,
+        });
     }
     if let Some(path) = non_empty_path(merge::configured_path_from(preset_defaults, context)?) {
-        return Ok(Some(path));
+        return Ok(PathSelection {
+            selected: Some(path),
+            source: provenance::SourceLayer::PresetDefault,
+        });
     }
 
     let default_path = default_file
@@ -1052,27 +1657,32 @@ async fn resolve_path_selectors(
         if create_default_if_missing {
             tracing::warn!("default configuration file unavailable: HOME (Unix) or USERPROFILE (Windows) is not set; continuing without a configuration file");
         }
-        return Ok(None);
+        return Ok(PathSelection {
+            selected: None,
+            source: provenance::SourceLayer::BuiltInDefault,
+        });
     };
 
-    if create_default_if_missing {
-        Ok(ensure_default_config_file(&default_path)
-            .await
-            .map(selected_default_path))
+    let selected = if create_default_if_missing {
+        ensure_default_config_file(&default_path).await.map(selected_default_path)
     } else {
         match tokio::fs::try_exists(&default_path).await {
-            Ok(true) => Ok(Some(selected_default_path(default_path))),
-            Ok(false) => Ok(None),
+            Ok(true) => Some(selected_default_path(default_path)),
+            Ok(false) => None,
             Err(error) => {
                 tracing::debug!(
                     %error,
                     path = %default_path.display(),
                     "unable to probe the default configuration path"
                 );
-                Ok(None)
+                None
             }
         }
-    }
+    };
+    Ok(PathSelection {
+        selected,
+        source: provenance::SourceLayer::BuiltInDefault,
+    })
 }
 
 fn default_config_path(home: &Path) -> PathBuf {
@@ -1096,7 +1706,22 @@ fn environment_home(environment: &dyn Environment) -> Option<PathBuf> {
 
 /// Creates a missing startup default without racing or overwriting another process (`CFG-ACC-10`).
 async fn ensure_default_config_file(path: &Path) -> Option<PathBuf> {
-    match tokio::fs::try_exists(path).await {
+    let logged_path = path.to_path_buf();
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || ensure_default_config_file_sync(&path))
+        .await
+        .unwrap_or_else(|error| {
+            tracing::warn!(
+                %error,
+                path = %logged_path.display(),
+                "failed to auto-create default configuration file; continuing without a configuration file"
+            );
+            None
+        })
+}
+
+fn ensure_default_config_file_sync(path: &Path) -> Option<PathBuf> {
+    match path.try_exists() {
         Ok(true) => return Some(path.to_path_buf()),
         Ok(false) => {}
         Err(error) => {
@@ -1113,7 +1738,7 @@ async fn ensure_default_config_file(path: &Path) -> Option<PathBuf> {
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
     {
-        if let Err(error) = tokio::fs::create_dir_all(parent).await {
+        if let Err(error) = std::fs::create_dir_all(parent) {
             tracing::warn!(
                 %error,
                 path = %path.display(),
@@ -1123,14 +1748,12 @@ async fn ensure_default_config_file(path: &Path) -> Option<PathBuf> {
         }
     }
 
-    match tokio::fs::OpenOptions::new()
+    match std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(path)
-        .await
     {
-        Ok(file) => {
-            let mut file = file.into_std().await;
+        Ok(mut file) => {
             let write_result = match file.write_all(DEFAULT_CONFIG_TEMPLATE.as_bytes()) {
                 Ok(()) => file.flush(),
                 Err(error) => Err(error),
@@ -1142,7 +1765,7 @@ async fn ensure_default_config_file(path: &Path) -> Option<PathBuf> {
                     "failed to auto-create default configuration file; continuing without a configuration file"
                 );
                 drop(file);
-                if let Err(cleanup_error) = tokio::fs::remove_file(path).await {
+                if let Err(cleanup_error) = std::fs::remove_file(path) {
                     tracing::warn!(
                         %cleanup_error,
                         path = %path.display(),
@@ -1176,7 +1799,7 @@ fn selected_environment_path(
         return Ok(None);
     };
     let value = serde_json::Value::String(raw.clone());
-    let resolved = CONFIG_PATH_RESOLVER.resolve(&value, "config_loader.path", context)?;
+    let resolved = merge::resolve_path_value(&value, context)?;
     Ok(Some(SelectedPath { raw: PathBuf::from(raw), resolved }))
 }
 
@@ -1316,13 +1939,24 @@ fn normalized_path<'a>(
             "restart-required path must not be empty".to_string(),
         ));
     };
-    let mut value = document.get(first.as_str());
+    let Some(section) = document.get(first) else {
+        return Ok(None);
+    };
+    if !section.is_object() {
+        return Err(CoreError::Config(format!(
+            "invalid '{NAMESPACE}.path' configuration"
+        )));
+    }
+    let mut value = Some(section);
     for segment in rest {
         value = value.and_then(|value| value.get(segment.as_str()));
     }
     match value {
         None | Some(serde_json::Value::Null) => Ok(None),
-        Some(serde_json::Value::String(path)) => Ok(Some(Path::new(path))),
+        Some(serde_json::Value::String(path)) => {
+            merge::validate_path_shape(path)?;
+            Ok(Some(Path::new(path)))
+        }
         Some(_) => Err(CoreError::Config(format!(
             "invalid '{}.path' configuration: expected a string",
             NAMESPACE
@@ -1330,31 +1964,55 @@ fn normalized_path<'a>(
     }
 }
 
+
 /// Startup and reload validator for the owning namespace (`CFG-API-02`, `CFG-API-05`).
 ///
 /// Side-effect-free and value-free: it neither reads files nor mutates loader state, and its
 /// rejection reasons never echo configuration values.
 fn validate_loader_config(
-    context: &ConfigResolutionContext,
+    registry: &BindingRegistry,
+    owner: &OwnerRegistration,
     payload: &mut ConfigValidationPayload,
 ) -> HookOutcome {
-    let outcome = match merge::loader_config_from(payload.candidate.document(), context) {
-        Err(error) => Err(format!(
-            "invalid '{NAMESPACE}' configuration: {error}"
-        )),
-        Ok(config) if config.debounce_ms < MIN_DEBOUNCE_MS => Err(format!(
-            "'{NAMESPACE}.debounce_ms' must be at least {MIN_DEBOUNCE_MS}ms"
-        )),
-        Ok(_) => Ok(HookOutcome::Continue),
+    let graph = match registry.verify() {
+        Ok(graph) => graph,
+        Err(error) => {
+            payload.rejection_reason = Some(error.to_string());
+            return HookOutcome::ShortCircuit;
+        }
+    };
+    let evaluation = match owner.evaluation(&graph, Arc::clone(&payload.candidate)) {
+        Ok(evaluation) => evaluation,
+        Err(_) => {
+            payload.rejection_reason =
+                Some("config_loader binding evaluation failed".to_string());
+            return HookOutcome::ShortCircuit;
+        }
     };
 
-    match outcome {
-        Ok(outcome) => outcome,
-        Err(reason) => {
-            payload.rejection_reason = Some(reason);
-            HookOutcome::ShortCircuit
-        }
+    if evaluation.get(&bindings::PATH_VALUE).is_err()
+        || evaluation.get(&bindings::WATCH_ENABLED_VALUE).is_err()
+        || evaluation.get(&bindings::ENV_PREFIX_VALUE).is_err()
+    {
+        payload.rejection_reason =
+            Some("invalid 'config_loader' configuration".to_string());
+        return HookOutcome::ShortCircuit;
     }
+    let debounce_ms = match evaluation.get(&bindings::DEBOUNCE_MS_VALUE) {
+        Ok(value) => *value,
+        Err(_) => {
+            payload.rejection_reason =
+                Some("invalid 'config_loader' configuration".to_string());
+            return HookOutcome::ShortCircuit;
+        }
+    };
+    if debounce_ms < MIN_DEBOUNCE_MS {
+        payload.rejection_reason = Some(format!(
+            "'{NAMESPACE}.debounce_ms' must be at least {MIN_DEBOUNCE_MS}ms"
+        ));
+        return HookOutcome::ShortCircuit;
+    }
+    HookOutcome::Continue
 }
 
 /// Recovers from poisoned locks: no loader invariant can be left half-updated by a panic.

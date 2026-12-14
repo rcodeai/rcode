@@ -5,16 +5,83 @@
 
 use crate::policy;
 use crate::executor::SubagentToolOutcome;
-use crate::tools::{optional_string_argument, optional_string_array_argument, string_argument};
+use crate::tools::{
+    optional_string_argument, optional_string_array_argument, parameter,
+    raw_schema_from_parameters, string_argument,
+};
 use async_trait::async_trait;
 use rcode_core::{CoreResult, Scope};
 use rcode_protocol::{
-    AgentId, ContextMode, ModelSpec, ParamType, ParameterSpec, SubagentSpawner, SubagentSpec, Tool,
-    ToolDefinition, TurnCompletionStatus, WorkspacePolicy,
+    AgentId, ContextMode, ModelSpec, ParamType, ParameterSpec, SubagentSpawner, SubagentSpec,
+    Tool, ToolDefinition, TurnCompletionStatus, WorkspacePolicy,
 };
 use serde_json::{json, Map, Value};
 use std::sync::Arc;
 
+const SPAWN_SUBAGENT_TOOL_NAME: &str = "spawn_subagent";
+const SPAWN_CUSTOM_SUBAGENT_TOOL_NAME: &str = "spawn_custom_subagent";
+const ROLE_ARGUMENT: &str = "role";
+const TASK_ARGUMENT: &str = "task";
+const CONTEXT_MODE_ARGUMENT: &str = "context_mode";
+const ALLOWED_TOOLS_ARGUMENT: &str = "allowed_tools";
+const NAME_ARGUMENT: &str = "name";
+const RESUME_AGENT_ID_ARGUMENT: &str = "resume_agent_id";
+const MODEL_ARGUMENT: &str = "model";
+const SYSTEM_PROMPT_ARGUMENT: &str = "system_prompt";
+const MAX_ITERATIONS_ARGUMENT: &str = "max_iterations";
+const DEFAULT_CONTEXT_MODE: &str = "isolated";
+const CONTEXT_MODE_DESCRIPTION: &str =
+    "isolated | forked_snapshot | shared_workspace (defaults to isolated)";
+
+fn task_parameter() -> ParameterSpec {
+    parameter(
+        TASK_ARGUMENT,
+        "Task prompt for the child subagent",
+        ParamType::String,
+        true,
+        None,
+    )
+}
+
+fn context_mode_parameter() -> ParameterSpec {
+    parameter(
+        CONTEXT_MODE_ARGUMENT,
+        CONTEXT_MODE_DESCRIPTION,
+        ParamType::String,
+        false,
+        Some(json!(DEFAULT_CONTEXT_MODE)),
+    )
+}
+
+fn allowed_tools_parameter() -> ParameterSpec {
+    parameter(
+        ALLOWED_TOOLS_ARGUMENT,
+        "Optional narrowed tool-name allowlist for the child",
+        ParamType::Array,
+        false,
+        None,
+    )
+}
+
+fn name_parameter() -> ParameterSpec {
+    parameter(
+        NAME_ARGUMENT,
+        "Optional display name for the child subagent",
+        ParamType::String,
+        false,
+        None,
+    )
+}
+
+fn resume_agent_id_parameter() -> ParameterSpec {
+    parameter(
+        RESUME_AGENT_ID_ARGUMENT,
+        "Optional existing child agent ID to resume",
+        ParamType::String,
+        false,
+        None,
+    )
+}
 /// Delegates a task to `dyn SubagentSpawner`, always passing the caller's scope.
 ///
 /// Spec: TOOL-API-04, TOOL-DEC-03, TOOL-EXC-04
@@ -36,12 +103,12 @@ impl SpawnSubagentTool {
         workspace_policy: &WorkspacePolicy,
         arguments: Map<String, Value>,
     ) -> CoreResult<SubagentToolOutcome> {
-        let task = string_argument(&arguments, "task")?;
-        let role = string_argument(&arguments, "role")?.to_string();
+        let task = string_argument(&arguments, TASK_ARGUMENT)?;
+        let role = string_argument(&arguments, ROLE_ARGUMENT)?.to_string();
         let context_mode = context_mode_argument(&arguments)?;
-        let allowed_tools = optional_string_array_argument(&arguments, "allowed_tools")?;
-        let name = optional_string_argument(&arguments, "name")?.map(str::to_owned);
-        let resume_agent_id = optional_string_argument(&arguments, "resume_agent_id")?
+        let allowed_tools = optional_string_array_argument(&arguments, ALLOWED_TOOLS_ARGUMENT)?;
+        let name = optional_string_argument(&arguments, NAME_ARGUMENT)?.map(str::to_owned);
+        let resume_agent_id = optional_string_argument(&arguments, RESUME_AGENT_ID_ARGUMENT)?
             .map(|id| AgentId::new(id.to_owned()));
 
         run_subagent(
@@ -87,98 +154,34 @@ impl Tool for SpawnSubagentTool {
             }
             description
         };
-        let mut role_schema = json!({
-            "type": "string",
-            "description": role_description,
-        });
+        let parameters = vec![
+            parameter(
+                ROLE_ARGUMENT,
+                &role_description,
+                ParamType::String,
+                true,
+                None,
+            ),
+            task_parameter(),
+            context_mode_parameter(),
+            allowed_tools_parameter(),
+            name_parameter(),
+            resume_agent_id_parameter(),
+        ];
+        let mut raw_json_schema = raw_schema_from_parameters(&parameters);
         if !roles.is_empty() {
-            role_schema["enum"] = Value::Array(
+            raw_json_schema["properties"][ROLE_ARGUMENT]["enum"] = Value::Array(
                 roles
                     .iter()
                     .map(|role| Value::String(role.name.clone()))
                     .collect(),
             );
         }
-        let raw_json_schema = json!({
-            "type": "object",
-            "properties": {
-                "role": role_schema,
-                "task": {
-                    "type": "string",
-                    "description": "Task prompt for the child subagent",
-                },
-                "context_mode": {
-                    "type": "string",
-                    "description": "isolated | forked_snapshot | shared_workspace (defaults to isolated)",
-                    "default": "isolated",
-                },
-                "allowed_tools": {
-                    "type": "array",
-                    "items": { "type": "string" },
-                    "description": "Optional narrowed tool-name allowlist for the child",
-                },
-                "name": {
-                    "type": "string",
-                    "description": "Optional display name for the child subagent",
-                },
-                "resume_agent_id": {
-                    "type": "string",
-                    "description": "Optional existing child agent ID to resume",
-                },
-            },
-            "required": ["role", "task"],
-            "additionalProperties": false,
-        });
         ToolDefinition {
-            name: "spawn_subagent".to_string(),
+            name: SPAWN_SUBAGENT_TOOL_NAME.to_string(),
             description: "Spawn a child subagent under the caller's scope and return its output"
                 .to_string(),
-            parameters: vec![
-                ParameterSpec {
-                    name: "role".to_string(),
-                    description: role_description,
-                    param_type: ParamType::String,
-                    required: true,
-                    default: None,
-                },
-                ParameterSpec {
-                    name: "task".to_string(),
-                    description: "Task prompt for the child subagent".to_string(),
-                    param_type: ParamType::String,
-                    required: true,
-                    default: None,
-                },
-                ParameterSpec {
-                    name: "context_mode".to_string(),
-                    description:
-                        "isolated | forked_snapshot | shared_workspace (defaults to isolated)"
-                            .to_string(),
-                    param_type: ParamType::String,
-                    required: false,
-                    default: Some(Value::String("isolated".to_string())),
-                },
-                ParameterSpec {
-                    name: "allowed_tools".to_string(),
-                    description: "Optional narrowed tool-name allowlist for the child".to_string(),
-                    param_type: ParamType::Array,
-                    required: false,
-                    default: None,
-                },
-                ParameterSpec {
-                    name: "name".to_string(),
-                    description: "Optional display name for the child subagent".to_string(),
-                    param_type: ParamType::String,
-                    required: false,
-                    default: None,
-                },
-                ParameterSpec {
-                    name: "resume_agent_id".to_string(),
-                    description: "Optional existing child agent ID to resume".to_string(),
-                    param_type: ParamType::String,
-                    required: false,
-                    default: None,
-                },
-            ],
+            parameters,
             raw_json_schema: Some(raw_json_schema),
         }
     }
@@ -207,15 +210,15 @@ impl SpawnCustomSubagentTool {
         workspace_policy: &WorkspacePolicy,
         arguments: Map<String, Value>,
     ) -> CoreResult<SubagentToolOutcome> {
-        let task = string_argument(&arguments, "task")?;
+        let task = string_argument(&arguments, TASK_ARGUMENT)?;
         let context_mode = context_mode_argument(&arguments)?;
-        let resume_agent_id = optional_string_argument(&arguments, "resume_agent_id")?
+        let resume_agent_id = optional_string_argument(&arguments, RESUME_AGENT_ID_ARGUMENT)?
             .map(|id| AgentId::new(id.to_owned()));
-        let allowed_tools = optional_string_array_argument(&arguments, "allowed_tools")?;
-        let name = optional_string_argument(&arguments, "name")?.map(str::to_owned);
+        let allowed_tools = optional_string_array_argument(&arguments, ALLOWED_TOOLS_ARGUMENT)?;
+        let name = optional_string_argument(&arguments, NAME_ARGUMENT)?.map(str::to_owned);
         let system_prompt_override =
-            optional_string_argument(&arguments, "system_prompt")?.map(str::to_owned);
-        let model = optional_string_argument(&arguments, "model")?
+            optional_string_argument(&arguments, SYSTEM_PROMPT_ARGUMENT)?.map(str::to_owned);
+        let model = optional_string_argument(&arguments, MODEL_ARGUMENT)?
             .map(ModelSpec::parse)
             .transpose()
             .map_err(|error| policy::tool_error(error.to_string()))?;
@@ -257,74 +260,40 @@ impl SpawnCustomSubagentTool {
 #[async_trait]
 impl Tool for SpawnCustomSubagentTool {
     fn definition(&self) -> ToolDefinition {
+        let parameters = vec![
+            task_parameter(),
+            resume_agent_id_parameter(),
+            context_mode_parameter(),
+            allowed_tools_parameter(),
+            name_parameter(),
+            parameter(
+                MODEL_ARGUMENT,
+                "Optional model override in <provider>/<model>[:<thinking_level>] format",
+                ParamType::String,
+                false,
+                None,
+            ),
+            parameter(
+                SYSTEM_PROMPT_ARGUMENT,
+                "Optional system prompt override for the child",
+                ParamType::String,
+                false,
+                None,
+            ),
+            parameter(
+                MAX_ITERATIONS_ARGUMENT,
+                "Optional maximum number of child iterations (at least 1)",
+                ParamType::Integer,
+                false,
+                None,
+            ),
+        ];
         ToolDefinition {
-            name: "spawn_custom_subagent".to_string(),
+            name: SPAWN_CUSTOM_SUBAGENT_TOOL_NAME.to_string(),
             description: "Spawn a child subagent with optional custom model and prompt overrides"
                 .to_string(),
-            parameters: vec![
-                ParameterSpec {
-                    name: "task".to_string(),
-                    description: "Task prompt for the child subagent".to_string(),
-                    param_type: ParamType::String,
-                    required: true,
-                    default: None,
-                },
-                ParameterSpec {
-                    name: "resume_agent_id".to_string(),
-                    description: "Optional existing child agent ID to resume".to_string(),
-                    param_type: ParamType::String,
-                    required: false,
-                    default: None,
-                },
-                ParameterSpec {
-                    name: "context_mode".to_string(),
-                    description:
-                        "isolated | forked_snapshot | shared_workspace (defaults to isolated)"
-                            .to_string(),
-                    param_type: ParamType::String,
-                    required: false,
-                    default: Some(Value::String("isolated".to_string())),
-                },
-                ParameterSpec {
-                    name: "allowed_tools".to_string(),
-                    description: "Optional narrowed tool-name allowlist for the child".to_string(),
-                    param_type: ParamType::Array,
-                    required: false,
-                    default: None,
-                },
-                ParameterSpec {
-                    name: "name".to_string(),
-                    description: "Optional display name for the child subagent".to_string(),
-                    param_type: ParamType::String,
-                    required: false,
-                    default: None,
-                },
-                ParameterSpec {
-                    name: "model".to_string(),
-                    description:
-                        "Optional model override in <provider>/<model>[:<thinking_level>] format"
-                            .to_string(),
-                    param_type: ParamType::String,
-                    required: false,
-                    default: None,
-                },
-                ParameterSpec {
-                    name: "system_prompt".to_string(),
-                    description: "Optional system prompt override for the child".to_string(),
-                    param_type: ParamType::String,
-                    required: false,
-                    default: None,
-                },
-                ParameterSpec {
-                    name: "max_iterations".to_string(),
-                    description: "Optional maximum number of child iterations (at least 1)"
-                        .to_string(),
-                    param_type: ParamType::Integer,
-                    required: false,
-                    default: None,
-                },
-            ],
-            raw_json_schema: None,
+            raw_json_schema: Some(raw_schema_from_parameters(&parameters)),
+            parameters,
         }
     }
 
@@ -341,18 +310,18 @@ impl Tool for SpawnCustomSubagentTool {
 }
 
 fn context_mode_argument(arguments: &Map<String, Value>) -> CoreResult<ContextMode> {
-    match optional_string_argument(arguments, "context_mode")? {
-        None | Some("isolated") => Ok(ContextMode::Isolated),
-        Some("forked_snapshot") => Ok(ContextMode::ForkedSnapshot),
-        Some("shared_workspace") => Ok(ContextMode::SharedWorkspace),
-        Some(other) => Err(policy::tool_error(format!(
+    match string_argument(arguments, CONTEXT_MODE_ARGUMENT)? {
+        "isolated" => Ok(ContextMode::Isolated),
+        "forked_snapshot" => Ok(ContextMode::ForkedSnapshot),
+        "shared_workspace" => Ok(ContextMode::SharedWorkspace),
+        other => Err(policy::tool_error(format!(
             "unknown subagent context_mode '{other}'"
         ))),
     }
 }
 
 fn max_iterations_argument(arguments: &Map<String, Value>) -> CoreResult<Option<u32>> {
-    let Some(value) = arguments.get("max_iterations") else {
+    let Some(value) = arguments.get(MAX_ITERATIONS_ARGUMENT) else {
         return Ok(None);
     };
     let max_iterations = value
@@ -360,9 +329,9 @@ fn max_iterations_argument(arguments: &Map<String, Value>) -> CoreResult<Option<
         .and_then(|value| u32::try_from(value).ok())
         .filter(|value| *value >= 1)
         .ok_or_else(|| {
-            policy::tool_error(
-                "parameter 'max_iterations' must be an integer greater than or equal to 1",
-            )
+            policy::tool_error(format!(
+                "parameter '{MAX_ITERATIONS_ARGUMENT}' must be an integer greater than or equal to 1"
+            ))
         })?;
     Ok(Some(max_iterations))
 }

@@ -12,9 +12,11 @@
 
 mod codec;
 mod rpc;
+mod outbound;
 mod status_api;
 mod schedule;
 mod transport;
+mod config_bindings;
 #[cfg(test)]
 mod tests;
 
@@ -24,15 +26,15 @@ use rcode_core::{
     CoreError, CoreResult, DurationResolver, DurationUnit, EventReceiver, Extension, HookOutcome,
     QuiescePhase, Scope, ScopeFilter, HOOK_CONFIG_VALIDATE, TOPIC_CONFIG_RELOADED,
 };
-#[cfg(unix)]
-use rcode_core::{PathExpansion, PathResolver};
-use rcode_protocol::TurnId;
+use rcode_protocol::{OperationIdIssuer, TurnId};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
 use std::time::Duration as StdDuration;
+#[cfg(unix)]
+use rcode_core::{PathExpansion, PathResolver};
 
 /// Raw parent namespace containing shared and component-owned frontend settings.
 pub(crate) const FRONTEND_CONFIG_NAMESPACE: &str = "frontend";
@@ -174,7 +176,7 @@ pub enum DaemonTransport {
     UnixSocket { path: PathBuf },
     /// Loopback TCP socket (cross-platform; default transport: `127.0.0.1:7878`).
     ///
-    /// `port: 0` requests an OS-assigned ephemeral loopback port resolved during `init`
+    /// `port: 0` requests an OS-assigned ephemeral loopback port resolved during `post_init`
     /// (`CTR-INV-07`); the actual address is exposed through
     /// [`FrontendDaemonExtension::bound_endpoint`].
     TcpLoopback { port: u16 },
@@ -186,7 +188,7 @@ impl Default for DaemonTransport {
     }
 }
 
-/// Actual endpoint bound by [`FrontendDaemonExtension::init`], exposed through
+/// Actual endpoint bound by [`FrontendDaemonExtension::post_init`], exposed through
 /// [`FrontendDaemonExtension::bound_endpoint`] (`DMN-API-02`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BoundEndpoint {
@@ -248,28 +250,27 @@ impl DaemonConfig {
     fn validate(&self) -> Result<(), String> {
         if self.max_connections < 1 {
             return Err(format!(
-                "{CONFIG_NAMESPACE}.max_connections must be >= 1 (got {})",
-                self.max_connections
+                "invalid value for '{CONFIG_NAMESPACE}.max_connections': invalid_value (must be >= 1)"
             ));
         }
         if self.max_frame_bytes < 1024 {
-            return Err(format!("{CONFIG_NAMESPACE}.max_frame_bytes must be >= 1024"));
+            return Err(format!(
+                "invalid value for '{CONFIG_NAMESPACE}.max_frame_bytes': invalid_value (must be >= 1024)"
+            ));
         }
         if self.max_requests_per_second < 1 {
             return Err(format!(
-                "{CONFIG_NAMESPACE}.max_requests_per_second must be >= 1 (got {})",
-                self.max_requests_per_second
+                "invalid value for '{CONFIG_NAMESPACE}.max_requests_per_second': invalid_value (must be >= 1)"
             ));
         }
         if self.max_request_burst < 1 {
             return Err(format!(
-                "{CONFIG_NAMESPACE}.max_request_burst must be >= 1 (got {})",
-                self.max_request_burst
+                "invalid value for '{CONFIG_NAMESPACE}.max_request_burst': invalid_value (must be >= 1)"
             ));
         }
         if self.schedules.iter().any(|trigger| trigger.interval_secs < 1) {
             return Err(format!(
-                "{CONFIG_NAMESPACE}.schedules[*].interval_secs must be >= 1"
+                "invalid value for '{CONFIG_NAMESPACE}.schedules[*].interval_secs': invalid_value (must be >= 1)"
             ));
         }
         Ok(())
@@ -285,7 +286,7 @@ fn daemon_section(frontend: Option<&Value>) -> CoreResult<Option<&Value>> {
     };
     let frontend = frontend.as_object().ok_or_else(|| {
         CoreError::Config(format!(
-            "configuration section '{CONFIG_NAMESPACE}' requires the parent '{FRONTEND_CONFIG_NAMESPACE}' section to be an object"
+            "invalid value for '{CONFIG_NAMESPACE}': invalid_type (parent '{FRONTEND_CONFIG_NAMESPACE}' must be an object)"
         ))
     })?;
     Ok(frontend.get(DAEMON_CONFIG_SECTION))
@@ -294,10 +295,8 @@ fn daemon_section(frontend: Option<&Value>) -> CoreResult<Option<&Value>> {
 /// Restart equivalence for `["frontend", "daemon", "transport"]`
 /// (`DMN-API-04`, `DMN-DEC-06`).
 ///
-/// An absent `[frontend.daemon]` section uses the default transport. A present section must
-/// declare a valid transport and the complete required daemon schema. Serde ignores unknown
-/// transport fields and tag/field order; Unix socket paths compare lexically through `Path`
-/// equality without canonicalization or any filesystem/socket I/O (`CORE-API-07`).
+/// An absent or partial `[frontend.daemon]` section uses per-field defaults. Explicit malformed
+/// transport values remain invalid; serde ignores unknown fields and tag/field order.
 fn transport_comparator(
     active: &ConfigDocument,
     desired: &ConfigDocument,
@@ -306,14 +305,14 @@ fn transport_comparator(
     Ok(normalized_transport(active, path)? == normalized_transport(desired, path)?)
 }
 
-/// Resolves the hot numeric unit fields in a local copy of the daemon child.
-fn resolve_numeric_fields(resolved: &mut ConfigDocument) -> CoreResult<()> {
-    if let Some(value) = resolved.get_mut("max_frame_bytes") {
-        let bytes = ByteSizeResolver::new()
-            .resolve_usize(value, "frontend.daemon.max_frame_bytes")?;
-        *value = Value::from(bytes as u64);
-    }
-    if let Some(schedules) = resolved.get_mut("schedules").and_then(Value::as_array_mut) {
+/// Resolves the owner-local byte-size field without changing the snapshot.
+fn resolve_max_frame_bytes(value: &Value) -> CoreResult<usize> {
+    Ok(ByteSizeResolver::new()
+        .resolve_usize(value, "frontend.daemon.max_frame_bytes")?)
+}
+/// Resolves every statically known schedule interval in an owner-local value.
+fn resolve_schedules(schedules: &mut Value) -> CoreResult<()> {
+    if let Some(schedules) = schedules.as_array_mut() {
         let resolver = DurationResolver::new(DurationUnit::Seconds);
         for trigger in schedules {
             if let Some(value) = trigger.get_mut("interval_secs") {
@@ -328,10 +327,84 @@ fn resolve_numeric_fields(resolved: &mut ConfigDocument) -> CoreResult<()> {
     Ok(())
 }
 
+/// Resolves one typed transport, including the immutable Unix-path context.
+fn resolve_transport_value(
+    value: &Value,
+    context: &ConfigResolutionContext,
+) -> CoreResult<DaemonTransport> {
+    validate_transport_spelling(value)?;
+    let transport = DaemonTransport::deserialize(value).map_err(|_| invalid_transport())?;
+    #[cfg(unix)]
+    if matches!(transport, DaemonTransport::UnixSocket { .. }) {
+        let path_value = value.get("path").ok_or_else(invalid_transport)?;
+        let path = PathResolver::new(PathExpansion::ExpandHome).resolve(
+            path_value,
+            "frontend.daemon.transport.path",
+            context,
+        )?;
+        validate_unix_socket_path(&path)?;
+        return Ok(DaemonTransport::UnixSocket { path });
+    }
+    #[cfg(not(unix))]
+    let _ = context;
+    Ok(transport)
+}
+
+fn invalid_transport() -> CoreError {
+    CoreError::Config(format!(
+        "invalid value for '{CONFIG_NAMESPACE}.transport': invalid_value"
+    ))
+}
+
+fn validate_transport_spelling(value: &Value) -> CoreResult<()> {
+    #[cfg(unix)]
+    if value.get("type").and_then(Value::as_str) == Some("unix_socket") {
+        let raw_path = value
+            .get("path")
+            .and_then(Value::as_str)
+            .ok_or_else(|| CoreError::Config(format!(
+                "invalid value for '{CONFIG_NAMESPACE}.transport.path': invalid_type"
+            )))?;
+        validate_unix_socket_path(std::path::Path::new(raw_path))?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn validate_unix_socket_path(path: &std::path::Path) -> CoreResult<()> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let bytes = path.as_os_str().as_bytes();
+    let final_component = bytes.rsplit(|byte| *byte == b'/').next().unwrap_or(bytes);
+    if bytes.is_empty()
+        || bytes.last() == Some(&b'/')
+        || final_component == b"."
+        || final_component == b".."
+    {
+        return Err(CoreError::Config(format!(
+            "invalid value for '{CONFIG_NAMESPACE}.transport.path': invalid_value"
+        )));
+    }
+    Ok(())
+}
+
+/// Resolves the owner-local unit fields in a local section copy.
+#[cfg(test)]
+fn resolve_numeric_fields(resolved: &mut ConfigDocument) -> CoreResult<()> {
+    if let Some(value) = resolved.get_mut("max_frame_bytes") {
+        let bytes = resolve_max_frame_bytes(value)?;
+        *value = Value::from(bytes as u64);
+    }
+    if let Some(schedules) = resolved.get_mut("schedules") {
+        resolve_schedules(schedules)?;
+    }
+    Ok(())
+}
+
 /// Normalizes one document's `[frontend.daemon].transport` under the declared serde schema.
 ///
-/// The owner validates hot fields separately. Only the raw transport is deserialized here;
-/// no field resolvers run in the comparator (`DMN-DEC-08`).
+/// Missing fields use their owner defaults; explicit malformed transport values remain invalid.
+/// Only the raw transport is deserialized here, with no resolver or filesystem I/O.
 fn normalized_transport(
     document: &ConfigDocument,
     path: &ConfigPath,
@@ -351,34 +424,18 @@ fn normalized_transport(
     };
     let section = section.as_object().ok_or_else(|| {
         CoreError::Config(format!(
-            "configuration section '{CONFIG_NAMESPACE}' must be an object"
+            "invalid value for '{CONFIG_NAMESPACE}': invalid_type"
         ))
     })?;
-    for field in [
-        "transport",
-        "max_connections",
-        "max_frame_bytes",
-        "max_requests_per_second",
-        "max_request_burst",
-    ] {
-        if !section.contains_key(field) {
-            return Err(CoreError::Config(format!(
-                "invalid configuration section '{CONFIG_NAMESPACE}': missing required field '{field}'"
-            )));
-        }
-    }
-    section
-        .get("transport")
-        .and_then(|transport| DaemonTransport::deserialize(transport).ok())
-        .ok_or_else(|| {
-            CoreError::Config(format!(
-                "{CONFIG_NAMESPACE}.transport is not a valid daemon transport"
-            ))
-        })
+    let Some(transport) = section.get("transport") else {
+        return Ok(DaemonConfig::default().transport);
+    };
+    validate_transport_spelling(transport)?;
+    DaemonTransport::deserialize(transport).map_err(|_| invalid_transport())
 }
 
-/// Resolves one raw `[frontend.daemon]` child through the owner-static field resolvers before
-/// ordinary numeric deserialization. Raw snapshots and comparator inputs are never mutated.
+/// Parses a present raw daemon section for focused owner-parser assertions.
+#[cfg(test)]
 pub(crate) fn resolve_config(
     section: &Value,
     context: &ConfigResolutionContext,
@@ -386,51 +443,30 @@ pub(crate) fn resolve_config(
     let mut resolved = section.as_object().cloned().ok_or_else(|| {
         CoreError::Config(format!("configuration section '{CONFIG_NAMESPACE}' must be an object"))
     })?;
+    let defaults =
+        serde_json::to_value(DaemonConfig::default()).expect("daemon defaults serialize");
+    for (field, default) in defaults
+        .as_object()
+        .expect("daemon defaults serialize as an object")
+    {
+        resolved
+            .entry(field.clone())
+            .or_insert_with(|| default.clone());
+    }
     resolve_numeric_fields(&mut resolved)?;
-
-    #[cfg(not(unix))]
-    let _ = context;
-    // Let the path resolver diagnose invalid raw values, and keep the result as a native path.
-    #[cfg(unix)]
-    let unix_transport = resolved
+    let transport = resolved
         .get("transport")
-        .filter(|transport| transport.get("type").and_then(Value::as_str) == Some("unix_socket"))
-        .and_then(|transport| transport.get("path"))
-        .map(|path| {
-            PathResolver::new(PathExpansion::ExpandHome)
-                .resolve(path, "frontend.daemon.transport.path", context)
-                .map(|path| DaemonTransport::UnixSocket { path })
-        })
+        .map(|value| resolve_transport_value(value, context))
         .transpose()?;
-
     let config = serde_json::from_value(Value::Object(resolved)).map_err(|error| {
         CoreError::Config(format!(
             "invalid configuration section '{CONFIG_NAMESPACE}': {error}"
         ))
     })?;
-    #[cfg(unix)]
-    let config = match unix_transport {
+    Ok(match transport {
         Some(transport) => DaemonConfig { transport, ..config },
         None => config,
-    };
-    Ok(config)
-}
-
-/// Parses daemon configuration from one commit-linearized snapshot (`DMN-API-04`).
-///
-/// An absent `[frontend.daemon]` child normalizes to [`DaemonConfig::default`], including when
-/// `[frontend]` exists only for shared templates. A present malformed child is an error.
-/// Admission and the commit observer use this over the effective snapshot, never over raw
-/// desired or pending values (`CORE-API-07`).
-pub(crate) fn config_from_snapshot(
-    snapshot: &ConfigSnapshot,
-    context: &ConfigResolutionContext,
-) -> CoreResult<Arc<DaemonConfig>> {
-    let config = match daemon_section(snapshot.raw_section(FRONTEND_CONFIG_NAMESPACE))? {
-        None => DaemonConfig::default(),
-        Some(section) => resolve_config(section, context)?,
-    };
-    Ok(Arc::new(config))
+    })
 }
 
 /// Durable graceful-ingress latch and admitted-work accounting for checkpoint preparation
@@ -442,6 +478,12 @@ pub(crate) fn config_from_snapshot(
 /// its token-bucket debit plus handler enqueue, one scheduled trigger publication) holds an
 /// [`AdmittedWork`] permit; `DrainProducers` waits for the count to reach zero, which proves no
 /// daemon task can mutate producer-visible state after the drain returns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IngressAdmissionFailure {
+    Closed,
+    RateLimited,
+}
+
 #[derive(Clone)]
 pub(crate) struct IngressGate {
     inner: Arc<IngressGateInner>,
@@ -490,11 +532,10 @@ impl IngressGate {
         lock_or_recover(&self.inner.state).closed
     }
 
-    /// Reserves one unit of external work, or reports that ingress is already sealed
-    /// (`DMN-API-05`). The check and the count increment are linearized with [`Self::close`],
-    /// so `DrainProducers` can never observe zero while a frame is between the reader and its
-    /// token-bucket debit plus handler enqueue. A reservation that never reaches a dispatch
-    /// (parse error, rate limit, or closed connection) releases it like any other permit.
+    /// Reserves one unit of external work that needs no per-frame token debit (`DMN-API-05`).
+    /// The check and count increment are linearized with [`Self::close`], so
+    /// `DrainProducers` cannot observe zero while admitted setup or scheduled work is active.
+    /// Frame ingress uses `try_admit_charged` to combine its debit and reservation.
     pub(crate) fn try_admit(&self) -> Option<AdmittedWork> {
         let mut state = lock_or_recover(&self.inner.state);
         if state.closed {
@@ -505,6 +546,29 @@ impl IngressGate {
             gate: Arc::clone(&self.inner),
         })
     }
+
+    /// Debits and reserves one frame atomically with the ingress latch (`DMN-API-05`).
+    ///
+    /// The caller runs this inside `ConfigStore::admit`, so effective limits and the ingress
+    /// decision share one commit boundary. The latch lock is held only around the synchronous
+    /// debit and permit count; `StopIngress` never waits for the config admission guard.
+    pub(crate) fn try_admit_charged(
+        &self,
+        charge: impl FnOnce() -> bool,
+    ) -> Result<AdmittedWork, IngressAdmissionFailure> {
+        let mut state = lock_or_recover(&self.inner.state);
+        if state.closed {
+            return Err(IngressAdmissionFailure::Closed);
+        }
+        if !charge() {
+            return Err(IngressAdmissionFailure::RateLimited);
+        }
+        state.admitted += 1;
+        Ok(AdmittedWork {
+            gate: Arc::clone(&self.inner),
+        })
+    }
+
 
     /// Clears the latch for a fresh daemon lifetime (`DMN-API-01`).
     ///
@@ -553,19 +617,6 @@ pub(crate) struct AdmittedWork {
     gate: Arc<IngressGateInner>,
 }
 
-impl AdmittedWork {
-    /// Splits one admitted frame into a second permit for a deferred `turn.submit` response.
-    ///
-    /// The response is produced by the connection forwarder after the handler returned, so it
-    /// must keep a producer slot until the completion response is enqueued. Splitting (rather
-    /// than re-admitting) is legal after the latch because the work was already admitted.
-    pub(crate) fn split(&self) -> Self {
-        lock_or_recover(&self.gate.state).admitted += 1;
-        Self {
-            gate: Arc::clone(&self.gate),
-        }
-    }
-}
 
 impl Drop for AdmittedWork {
     fn drop(&mut self) {
@@ -628,8 +679,8 @@ impl FrontendDaemonExtension {
         Self { inner: Arc::new(DaemonInner::new()) }
     }
 
-    /// Returns the actual bound endpoint once `init` succeeds, e.g. the resolved ephemeral port
-    /// when configured with `TcpLoopback { port: 0 }` (`DMN-API-02`, `CTR-INV-07`).
+    /// Returns the actual bound endpoint once `post_init` succeeds, e.g. the resolved
+    /// ephemeral port when configured with `TcpLoopback { port: 0 }` (`DMN-API-02`, `CTR-INV-07`).
     pub fn bound_endpoint(&self) -> Option<BoundEndpoint> {
         self.inner.bound_endpoint()
     }
@@ -697,7 +748,7 @@ impl FrontendDaemonExtension {
             reader,
             writer,
             setup_work,
-            crate::transport::ConnectionOrigin::Unknown,
+            crate::transport::ConnectionOrigin::Stdio,
         )
         .await
     }
@@ -735,32 +786,34 @@ impl Extension for FrontendDaemonExtension {
     }
 
     async fn init(&self, scope: &Scope) -> CoreResult<()> {
-        if lock_or_recover(&self.inner.prepared).is_some() {
+        if lock_or_recover(&self.inner.prepared).is_some()
+            || lock_or_recover(&self.inner.reload_rx).is_some()
+            || lock_or_recover(&self.inner.bound).is_some()
+        {
             return Err(CoreError::External {
                 extension: EXTENSION_NAME.to_string(),
                 message: "frontend_daemon is already initialized".to_string(),
             });
         }
-        // Spec: DMN-API-05. `init` starts a new daemon lifetime; a latch sealed by a previous
-        // lifetime's quiescence must not leak into this one. Hot reloads never reopen it.
+        scope.get_or_init_service::<OperationIdIssuer, _>(|| Arc::new(OperationIdIssuer::new()));
         self.inner.ingress().reopen();
         let context = self.inner.config_context();
-        let config = config_from_snapshot(&scope.config(), context.as_ref())?;
-        config.validate().map_err(CoreError::Config)?;
+        let bindings =
+            config_bindings::DaemonConfigBindings::register(scope, context.as_ref())?;
+        self.inner.set_config_bindings(bindings.clone());
         let reload_rx = scope.event_bus().subscribe(&TOPIC_CONFIG_RELOADED, ScopeFilter::All)?;
-        let hook_context = Arc::clone(&context);
+        let hook_bindings = bindings.clone();
         scope
             .hooks()
             .register(&HOOK_CONFIG_VALIDATE, 0, move |scope, payload| {
-                validate_daemon_reload(Arc::clone(&hook_context), scope, payload)
+                validate_daemon_reload(hook_bindings.clone(), scope, payload)
             })?;
+        config_bindings::register_presentation_hook(scope, bindings.presentation_owner())?;
         scope.config_store().declare_restart_required_with_comparator(
             ConfigPath::new([FRONTEND_CONFIG_NAMESPACE, DAEMON_CONFIG_SECTION, "transport"])?,
             TRANSPORT_COMPARATOR_ID,
             transport_comparator,
         )?;
-        // Spec: DMN-API-04, CORE-INV-08. The observer is short, synchronous, panic-free, and
-        // never re-enters the store; it only refreshes daemon-owned derived state.
         let observer_inner = Arc::downgrade(&self.inner);
         scope
             .config_store()
@@ -769,18 +822,61 @@ impl Extension for FrontendDaemonExtension {
                     inner.apply_commit(previous, effective);
                 }
             })?;
+        *lock_or_recover(&self.inner.reload_rx) = Some(reload_rx);
+        Ok(())
+    }
+
+    // Spec: DMN-API-02, CORE-API-02. Core has validated and frozen the effective startup
+    // candidate before this callback; no endpoint or transport resource is published in init.
+    async fn post_init(&self, scope: &Scope) -> CoreResult<()> {
+        if lock_or_recover(&self.inner.prepared).is_some()
+            || lock_or_recover(&self.inner.bound).is_some()
+        {
+            return Err(CoreError::External {
+                extension: EXTENSION_NAME.to_string(),
+                message: "frontend_daemon is already initialized".to_string(),
+            });
+        }
+        if lock_or_recover(&self.inner.reload_rx).is_none() {
+            return Err(CoreError::External {
+                extension: EXTENSION_NAME.to_string(),
+                message: "frontend_daemon post_init called before init completed".to_string(),
+            });
+        }
+        let bindings = self.inner.config_bindings().ok_or_else(|| CoreError::External {
+            extension: EXTENSION_NAME.to_string(),
+            message: "frontend_daemon config bindings are not initialized".to_string(),
+        })?;
+        let graph = bindings
+            .verify()
+            .map_err(|error| CoreError::Config(error.to_string()))?;
+        let config = Arc::new(bindings.evaluate(&graph, scope.config())?);
+        config.validate().map_err(CoreError::Config)?;
         let (prepared, endpoint) = transport::PreparedListener::bind(&config.transport)?;
-        self.inner.set_config(config);
+        match scope.config_store().admit(|snapshot| {
+            let current = bindings.evaluate(&graph, Arc::new(snapshot.clone()))?;
+            current.validate().map_err(CoreError::Config)?;
+            self.inner.set_config(Arc::new(current));
+            Ok(())
+        }) {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) | Err(error) => {
+                #[cfg(unix)]
+                if let BoundEndpoint::Unix(path) = &endpoint {
+                    remove_unix_socket(path);
+                }
+                return Err(error);
+            }
+        }
         *lock_or_recover(&self.inner.bound) = Some(endpoint);
         *lock_or_recover(&self.inner.prepared) = Some(prepared);
-        *lock_or_recover(&self.inner.reload_rx) = Some(reload_rx);
         Ok(())
     }
 
     async fn run(&self, scope: Scope) -> CoreResult<()> {
         let prepared = self.inner.take_prepared().ok_or_else(|| CoreError::External {
             extension: EXTENSION_NAME.to_string(),
-            message: "run called before init completed".to_string(),
+            message: "run called before post_init completed".to_string(),
         })?;
         // Spec: DMN-API-05. Application-level admission begins only here, after core restore.
         // Publish the scheduler-stop acknowledgement slot before sampling the latch, so a
@@ -794,10 +890,11 @@ impl Extension for FrontendDaemonExtension {
         } else {
             let scheduler_inner = Arc::clone(&self.inner);
             let scheduler_scope = scope.fork();
+            let publish_scope = scope.clone();
             Some((
                 scheduler_scope.clone(),
                 tokio::spawn(async move {
-                    schedule::run_scheduler(scheduler_inner, scheduler_scope).await;
+                    schedule::run_scheduler(scheduler_inner, scheduler_scope, publish_scope).await;
                     // Ack only after every trigger timer stopped; `DrainProducers` awaits this.
                     let _ = stop_tx.send(());
                 }),
@@ -838,14 +935,8 @@ impl Extension for FrontendDaemonExtension {
                 // future once to prove the task remains pending on the admitted work.
                 #[cfg(test)]
                 self.inner.signal_drain_entered();
-                // Spec: DMN-API-05. Join the `run`-spawned schedule producer and every
-                // already-admitted handler/publication/turn completion before flushing the
-                // existing per-connection forwarders. No scope is cancelled, no turn is failed,
-                // no admitted `config.reload` is converted into a shutdown error, and the phase
-                // is bounded only by the core preparation deadline.
                 self.inner.wait_scheduler_stopped().await;
                 ingress.wait_drained().await;
-                rpc::flush_connections(self.inner.connections()).await;
             }
             QuiescePhase::DrainObservers => {
                 // Drain queued lifecycle and status notifications through existing bounded
@@ -863,12 +954,13 @@ impl Extension for FrontendDaemonExtension {
         // `run` and unlink a created Unix socket file (`DMN-API-01`, `DMN-ACC-04`).
         self.inner.ingress().close();
         drop(lock_or_recover(&self.inner.prepared).take());
+        let endpoint = lock_or_recover(&self.inner.bound).take();
         #[cfg(unix)]
-        {
-            if let Some(BoundEndpoint::Unix(path)) = self.inner.bound_endpoint() {
-                remove_unix_socket(&path);
-            }
+        if let Some(BoundEndpoint::Unix(path)) = endpoint {
+            remove_unix_socket(&path);
         }
+        #[cfg(not(unix))]
+        let _ = endpoint;
         Ok(())
     }
 }
@@ -880,12 +972,19 @@ pub fn create_extension() -> CoreResult<Arc<dyn Extension>> {
 
 /// `config.validate` gatekeeper for the `[frontend.daemon]` section (`DMN-API-02`).
 fn validate_daemon_reload<'a>(
-    context: Arc<ConfigResolutionContext>,
+    bindings: config_bindings::DaemonConfigBindings,
     _scope: &'a Scope,
     payload: &'a mut ConfigValidationPayload,
 ) -> BoxFuture<'a, CoreResult<HookOutcome>> {
     Box::pin(async move {
-        let candidate = match config_from_snapshot(&payload.candidate, context.as_ref()) {
+        let graph = match bindings.verify() {
+            Ok(graph) => graph,
+            Err(error) => {
+                payload.rejection_reason = Some(error.to_string());
+                return Ok(HookOutcome::ShortCircuit);
+            }
+        };
+        let candidate = match bindings.evaluate(&graph, Arc::clone(&payload.candidate)) {
             Ok(candidate) => candidate,
             Err(error) => {
                 payload.rejection_reason = Some(format!("{CONFIG_NAMESPACE}: {error}"));
@@ -907,6 +1006,7 @@ pub(crate) struct DaemonInner {
     config: RwLock<Arc<DaemonConfig>>,
     /// Immutable owner context used to resolve raw path/timeout/byte-size fields.
     config_context: RwLock<Arc<ConfigResolutionContext>>,
+    config_bindings: Mutex<Option<config_bindings::DaemonConfigBindings>>,
     clock: RwLock<Arc<dyn MonotonicClock>>,
     prepared: Mutex<Option<transport::PreparedListener>>,
     bound: Mutex<Option<BoundEndpoint>>,
@@ -940,6 +1040,7 @@ impl DaemonInner {
             config_context: RwLock::new(Arc::new(ConfigResolutionContext::new(
                 process_home_dir(),
             ))),
+            config_bindings: Mutex::new(None),
             clock: RwLock::new(Arc::new(SystemClock::new())),
             prepared: Mutex::new(None),
             bound: Mutex::new(None),
@@ -966,6 +1067,14 @@ impl DaemonInner {
     pub(crate) fn config_context(&self) -> Arc<ConfigResolutionContext> {
         let context = read_lock_or_recover(&self.config_context);
         Arc::clone(&context)
+    }
+
+    pub(crate) fn set_config_bindings(&self, bindings: config_bindings::DaemonConfigBindings) {
+        *lock_or_recover(&self.config_bindings) = Some(bindings);
+    }
+
+    pub(crate) fn config_bindings(&self) -> Option<config_bindings::DaemonConfigBindings> {
+        lock_or_recover(&self.config_bindings).clone()
     }
 
     /// Test-only replacement of the injected home used by `ExpandHome` resolution.
@@ -1091,16 +1200,15 @@ impl DaemonInner {
     /// Runs synchronously under the store commit write gate: no admission can observe a torn
     /// pair, and the boundary is sampled once from the injected clock. Parse failures are
     /// impossible for validated commits and merely leave the previous derived state intact.
-    fn apply_commit(&self, previous: &ConfigSnapshot, effective: &ConfigSnapshot) {
-        // Validated commits always parse; an unexpected failure leaves derived state untouched
-        // rather than panicking or logging I/O from inside the commit gate.
-        let context = self.config_context();
-        let (Ok(previous_config), Ok(effective_config)) = (
-            config_from_snapshot(previous, context.as_ref()),
-            config_from_snapshot(effective, context.as_ref()),
-        ) else {
+    fn apply_commit(&self, _previous: &ConfigSnapshot, effective: &ConfigSnapshot) {
+        let Some(bindings) = self.config_bindings() else {
             return;
         };
+        let previous_config = self.config();
+        let Ok(effective_config) = bindings.evaluate_snapshot(Arc::new(effective.clone())) else {
+            return;
+        };
+        let effective_config = Arc::new(effective_config);
         let boundary = self.clock().now();
         self.set_config(Arc::clone(&effective_config));
         self.apply_rate_boundary(&previous_config, &effective_config, boundary);

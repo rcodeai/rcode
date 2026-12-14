@@ -123,12 +123,22 @@ backend never silently disables restore.
     required method (`CORE-API-01`/`CORE-API-09`); there is no undeclared default.
     The backend's durable files are the checkpoint mechanism; the extension has no
     application state to checkpoint.
-  - `init(&Scope)`: registers `HOOK_CONFIG_VALIDATE`, reads the effective `"checkpoint"`
-    section, resolves the namespace directory, opens the backend, acquires the namespace
-    lock, retains a cloned `rcode_core::ConfigStore` handle for sampling hot retention at
-    each `stage` start (never a `Scope` clone, which would create a
-    `Scope → Services → backend → Scope` reference cycle), and registers the backend as
-    the root service `Arc<dyn rcode_core::CheckpointBackend>`.
+- `init(&Scope)`: constructs the immutable `ConfigResolutionContext` through the
+  injectable `HomeDir` seam, registers `HOOK_CONFIG_VALIDATE`, registers the owner-static
+  `"checkpoint"` typed declaration/evaluation (`CQC-API-01`) and safe
+  `config_contract.presentation` callback (`CQC-API-02`), and declares the exact restart
+  path/comparator before startup freeze (`CSP-API-02`). It performs no checkpoint
+  directory, lock, or backend activation.
+- CQC registration is explicit and composition-scoped through the unique root `BindingRegistry`, not process-global state or a checkpoint-local registry. This component registers only during `init`; all owner registrations close logically when every extension's `init` has returned. Before any typed fact evaluation, the first existing `HOOK_CONFIG_VALIDATE` invocation performs read-only immutable graph verification; it does not close or mutate the registry, register owners, or finalize bindings. The checkpoint owner declares exact field paths and policies, including absence/null/partial/unknown, apply-timing, restart, and disclosure. Every producer is bound to its owner's immutable resolution context and reads only its declared raw-field paths; checkpoint path resolution always uses the `ConfigResolutionContext` captured by this owner in `init`, never a consumer-supplied context. Consumers receive declared typed facts only, not arbitrary snapshot/document access. Each exact desired/effective candidate is evaluated independently; owner validation remains authoritative and CQC supplies no defaults or document normalization. The registered presentation callback is a read-only projection for the selected effective or already-pinned view, emits only owner-approved safe values with complete known evidence, withholds unknown/executable/unproven values, and is neither a resolver nor a validator.
+- `post_init(&Scope)`: after every extension's `init`, successful startup validation, and
+  restart-registry freeze, evaluates the single current effective `"checkpoint"` candidate
+  through the owner-local declaration, opens the backend with a cloned `ConfigStore`
+  retention source (never a `Scope` clone, which would create a
+  `Scope → Services → backend → Scope` reference cycle), acquires the namespace lock, and
+  registers the root `Arc<dyn rcode_core::CheckpointBackend>`. It completes before Core's
+  mandatory backend check and restore. If service registration fails after open, it awaits
+  `release_lock` before returning the error; a later startup rollback releases an activated
+  backend through `shutdown`.
   - `run(Scope)`: waits for root work cancellation and exits. It registers no checkpoint
     hooks and keeps no cached retention value; a `config.reloaded` observation is
     diagnostic only and never the source of correctness.
@@ -138,12 +148,13 @@ backend never silently disables restore.
     final internal seal at the start of `DrainObservers`, and capture ordering are owned by
     the core coordinator and the owning extensions (`CORE-API-09`; see
     `Extension Participation Contract`).
-  - `shutdown(&Scope)`: awaits `FileCheckpointBackend::release_lock()`, which atomically
-    seals admission, waits for every tracked blocking filesystem/commit/abort worker to
-    exit, and only then releases the namespace lock; it never deletes committed
-    generations. Shutdown may wait if a blocking I/O worker stalls and applies no early
-    unlock, timeout, or untracked cleanup. A release failure is returned after the wait;
-    no new core or protocol API is introduced.
+- `shutdown(&Scope)`: if activation succeeded, awaits `FileCheckpointBackend::release_lock()`,
+  which atomically seals admission, waits for every tracked blocking filesystem/commit/
+  abort worker to exit, and only then releases the namespace lock; it never deletes
+  committed generations. Startup rollback before restore follows the same awaited cleanup.
+  Shutdown may wait if a blocking I/O worker stalls and applies no early unlock, timeout,
+  or untracked cleanup. A release failure is returned after the wait; shutdown before
+  activation has no lock to release. No new core or protocol API is introduced.
 - The crate MUST NOT declare `[package.metadata.rcode]` and MUST NOT be auto-discovered by
   `rcode-build`. It is a workspace-level shared component (`rcode/checkpoint_support/`):
   compositions register exactly one `CheckpointSupport` explicitly so the namespace cannot be omitted. The root
@@ -208,24 +219,28 @@ impl Default for CheckpointConfig {
   (`CTR-API-05`, `CTR-INV-09`); there is no automatic type detection and no global
   raw-document normalization. Expansion applies only to exactly `~` or a path starting
   with `~/` (or `~\` on Windows); `~user`, relative paths, paths containing a
-  parent-directory (`..`) component, and empty values are rejected with
-  `CoreError::Config`. Typed resolution is synchronous, pure, and performs no filesystem
-  I/O, shell, or network access; error values are value-free (`ConfigValueError`
-  identifying only the field and failure kind). An explicitly supplied absolute path
-  requires no home lookup.
-  Deserialization stays raw; the owner explicitly applies its static `ExpandHome` resolver during `init` and for each desired/effective validation candidate to derive owner-local typed runtime configuration.
-  `ConfigSnapshot::section<T>` performs ordinary deserialization only; resolved paths never replace or write back to raw snapshots, comparator inputs, or event payloads.
+  parent-directory (`..`) component, and empty values are rejected by owner validation as
+  value-free candidate rejections. Typed resolution is synchronous, pure, and performs no
+  filesystem I/O, shell, or network access; `ConfigValueError` identifies only the field
+  and failure kind. An explicitly supplied absolute path requires no home lookup.
+- Deserialization stays raw; the owner explicitly applies its static `ExpandHome` resolver
+  for each desired/effective validation candidate and for the one effective candidate used
+  by `post_init` to derive owner-local typed runtime configuration.
+  `ConfigSnapshot::section<T>` performs ordinary deserialization only; resolved paths never
+  replace or write back to raw snapshots, comparator inputs, or event payloads.
 - The immutable `ConfigResolutionContext` (`CTR-INV-09`) is constructed once during `init`
   from the injectable home seam (`HomeDir`, `CTR-INV-07`: `HOME` on Unix, `USERPROFILE` on
-  Windows) and captured by `HOOK_CONFIG_VALIDATE`; it is never re-read per candidate and
-  never persisted. `HomeDir` remains the only environment-reading seam. A missing home
-  makes a `~`-bearing directory unresolvable and rejects the candidate before commit:
-  startup fails with `CoreError::Config`, and a reload fails with
-  `config.reload.failed` while the active snapshot, lock, and generation store remain
-  unchanged. This strict pre-commit rejection applies to a restart-required desired value
-  as well and replaces any prior accept-as-pending behavior for an unresolvable path. The
-  backend creates the resolved directory only when it opens; validation never does.
-- A retention value below 1 is rejected with `CoreError::Config`.
+  Windows) and captured by this owner; it is never replaced by a consumer context,
+  re-read per candidate, or persisted. `HomeDir` remains the only environment-reading seam.
+  A missing home makes a `~`-bearing directory unresolvable and rejects the candidate
+  before commit. The validator records a value-free `rejection_reason` and returns
+  `HookOutcome::ShortCircuit`; `Engine::init` and a reload report
+  `CoreError::ConfigReloadRejected`, while a rejected reload also publishes
+  `config.reload.failed` and leaves the active snapshot, lock, and generation store
+  unchanged. Direct constructor or restart-declaration errors retain their own variants;
+  a FailFast validator returning `Err` is a hook execution failure at startup.
+- A retention value below 1 is rejected by `HOOK_CONFIG_VALIDATE` as a value-free candidate
+  rejection, with the startup/reload error mapping above.
 - The effective namespace directory is `<resolved directory>/<namespace>`. The namespace
   is supplied to `CheckpointSupport::new` and is never read from TOML or the environment,
   so presets and custom programs cannot silently share a namespace by configuration
@@ -255,17 +270,18 @@ impl Default for CheckpointConfig {
   this comparator contract. The typed `ExpandHome` conversion above is a separate
   validation/runtime step and never feeds this comparator.
 - `retention` is hot: the next `stage` samples the latest committed effective value; a
-  reload does not immediately prune existing generations. `retention < 1` is rejected by
-  `HOOK_CONFIG_VALIDATE`.
-- `HOOK_CONFIG_VALIDATE` validates the section side-effect-free and idempotently for every
-  candidate supplied by `ConfigStore`: object shape, non-empty/absolute-or-`~` directory,
-  retention range. It typed-resolves the effective directory — the configured value or the
-  implicit default template `~/.rcode/local/checkpoints` when the field is absent — through
-  the statically declared `ExpandHome` policy with the captured immutable context and
-  rejects an unresolvable `~` path (missing home, `~user`) before commit with a value-free
-  error; an explicit absolute path performs no home lookup. It MUST NOT create directories,
-  open locks, or touch checkpoint files, and typed resolution performs no filesystem I/O. A
-  resolvable directory change is pending, not a rejection.
+  reload does not immediately prune existing generations. A value below 1 is rejected by
+  `HOOK_CONFIG_VALIDATE` as a value-free candidate rejection.
+- `HOOK_CONFIG_VALIDATE` validates the section side-effect-free for every candidate supplied
+  by `ConfigStore`: object shape, non-empty/absolute-or-`~` directory, and retention range.
+  It typed-resolves the effective directory — the configured value or the implicit default
+  template `~/.rcode/local/checkpoints` when the field is absent — through the statically
+  declared `ExpandHome` policy with this owner's captured immutable context. It MUST NOT
+  create directories, open locks, or touch checkpoint files, and typed resolution performs
+  no filesystem I/O. On a candidate error, the validator sets a value-free rejection reason
+  and returns `HookOutcome::ShortCircuit`, not `Err`; startup and reload therefore return
+  `CoreError::ConfigReloadRejected` as specified above. An explicit absolute path performs
+  no home lookup. A resolvable directory change is pending, not a rejection.
 
 ### `CSP-API-03`: Namespace Identity and Lifetime OS File Lock
 
@@ -301,8 +317,8 @@ impl CheckpointNamespace {
 - Acquisition uses `std::fs::File::try_lock()` (stabilized in Rust 1.89, available at the
   project's Rust 1.99 minimum). `Err(std::fs::TryLockError::WouldBlock)` maps to a clear
   startup error using `CoreError::Checkpoint` (`CTR-ERR-01`); other errors map to
-  `CoreError::Io`. The lock is acquired in `CheckpointSupport::init` before the backend
-  service is registered.
+  `CoreError::Io`. The lock is acquired in `CheckpointSupport::post_init`, after successful
+  startup validation and registry freeze, before the backend service is registered.
 - The lock is held from acquisition for the **backend lifetime**, not per checkpoint and
   not per restore. `release_lock` is the orderly release path: it atomically seals
   admission, waits for every tracked blocking filesystem/commit/abort worker to exit, and
@@ -351,9 +367,10 @@ impl CheckpointNamespace {
 pub struct FileCheckpointBackend { /* ... */ }
 
 impl FileCheckpointBackend {
-    /// Production constructor used by `CheckpointSupport::init`. Reads the initial
-    /// `"checkpoint"` section and samples hot `retention` from the current effective
-    /// configuration at each `stage` start through the retained `ConfigStore` handle.
+    /// Production constructor used by `CheckpointSupport::post_init`. Reads the validated
+    /// effective `"checkpoint"` section and samples hot `retention` from the current
+    /// effective configuration at each `stage` start through the retained `ConfigStore`
+    /// handle.
     pub async fn open_default(
         namespace: CheckpointNamespace,
         config_store: rcode_core::ConfigStore,
@@ -661,7 +678,8 @@ impl rcode_core::CheckpointBackend for FileCheckpointBackend {
 
 - The backend implements the core-owned `dyn CheckpointBackend` service
   (`CORE-API-10`). It is registered once on the root `Scope` during
-  `CheckpointSupport::init` and operates only on the core-owned opaque
+  `CheckpointSupport::post_init`, after configuration validation and backend activation,
+  and before Core's backend check/restore. It operates only on the core-owned opaque
   `CheckpointData`/`ParticipantSnapshot` types; it introduces no domain types.
 - The core-owned `rcode_core::InMemoryCheckpointBackend` is a test-only backend and is
   never auto-installed or used in production. This crate neither provides nor registers
@@ -784,7 +802,9 @@ impl rcode_core::CheckpointBackend for FileCheckpointBackend {
   phase, an `EventBus` admission API, or an admission capability; it only stores bytes
   after capture.
 - **`CSP-EXC-02`**: MUST NOT depend on `rcode-protocol`, any extension crate, a preset, or
-  `rcode-build`; the backend is generic and domain-free (`ARCH-INV-02`).
+  `rcode-build`; its only additional internal dependency beyond `rcode-core` is the
+  explicitly approved `rcode-config-contract` for owner-local configuration registration
+  and safe presentation (`ARCH-INV-02`, `CQC-API-01..02`).
 - **`CSP-EXC-03`**: MUST NOT open, read, lock, verify, repair, or delete the shared JSONL
   session store, session files, or frontend history backing files; it only stores and
   returns opaque participant payload bytes. It MUST NOT parse, compare, or resolve session
@@ -820,6 +840,8 @@ impl rcode_core::CheckpointBackend for FileCheckpointBackend {
   - `rcode-core` (`Extension`, `Scope`, `CoreError`, `ConfigStore`,
     `CheckpointBackend`, `CheckpointStaging`, `CheckpointParticipation`,
     `CheckpointData`, `ParticipantSnapshot` — `CORE-API-09`/`CORE-API-10`)
+  - `rcode-config-contract` (`CQC-API-01..02` only; owner-local declaration/evaluation
+    and registered safe presentation; no loader or extension dependency)
   - `tokio` (`fs`, `sync`, `time`, `rt`, `macros` — declared directly)
   - `async-trait`
   - `serde` (with `derive`), `serde_json`
@@ -828,8 +850,9 @@ impl rcode_core::CheckpointBackend for FileCheckpointBackend {
 - **Test-Only Dependencies**:
   - `tokio` (`macros`, `rt`, `rt-multi-thread`)
   - `tempfile` (`3`) for unique per-test temporary directories
-- **Forbidden Dependencies**: `rcode-protocol`, any extension crate, `rcode-build`, UI/HTTP/
-  TLS crates, `nix`/`rustix`/`fs2`, and any C-linked native library.
+- **Forbidden Dependencies**: `rcode-protocol`, `rcode-command-contract`, any extension
+  crate, `rcode-build`, UI/HTTP/TLS crates, `nix`/`rustix`/`fs2`, and any C-linked native
+  library.
 - **Configuration Namespace**: `"checkpoint"` with `directory` (restart-required) and
   `retention` (hot, next commit). The namespace path segment is a constructor argument, not
   configuration.
@@ -842,9 +865,12 @@ impl rcode_core::CheckpointBackend for FileCheckpointBackend {
 The preset composition contract is; custom programs using this component MUST also satisfy
 it:
 
-1. Depend on `rcode-checkpoint-support`.
+1. Depend on `rcode-checkpoint-support` (which alone may add the direct
+   `rcode-config-contract` project dependency among shared components).
 2. Register exactly one `CheckpointSupport::new(CheckpointNamespace::new("<namespace>")?)`
-   before `Engine::build()` so the backend service exists at `Engine::init`.
+   before `Engine::build()`. The extension explicitly registers its root backend service
+   during `post_init`, after startup validation and before Core's mandatory backend check
+   and restore.
 3. Declare the root checkpoint participation through
    `EngineBuilder::with_root_checkpoint_participation(CheckpointParticipation::Stateless)`
    for the three current presets; a preset that owns persistent root `Scope` state instead
@@ -976,9 +1002,13 @@ contract rather than a mechanically enforced capability model:
   normalize equal, no filesystem/home/symlink access, no pending path for normalized-equal
   changes, the core-specified effective-version behavior, the stable comparator ID
   `"checkpoint_support.directory"`, same-ID re-registration idempotence, and different-ID
-  rejection. They also verify `HomeDir` is the only environment-reading seam: production
-  may read only `HOME`/`USERPROFILE` for `~` resolution, and an injected home sentinel is
-  absent from manifests, payloads, logs, and errors.
+  rejection. The owner-local CQC declaration and presentation callback are explicitly
+  registered before validation; the callback projects only the safe `directory` and
+  `retention` owner values from its supplied candidate and never receives or returns a raw
+  document, snapshot, arbitrary path request, or unproven executable-expression result.
+  They also verify `HomeDir` is the only environment-reading seam: production may read
+  only `HOME`/`USERPROFILE` for `~` resolution, and an injected home sentinel is absent
+  from manifests, payloads, logs, and errors.
 - **`CSP-ACC-02`**: Namespace/lock tests verify `CheckpointNamespace` rejects empty, `.`,
   `..`, separators, NUL, and Windows-reserved names; `File::try_lock` acquisition on the
   stable `<namespace root>/lock` file; `WouldBlock` startup failure for a second backend
@@ -1077,17 +1107,18 @@ contract rather than a mechanically enforced capability model:
   directories are owner-only (`0o700`) and files are owner-only (`0o600`); non-Unix builds
   rely on platform default ACLs.
 - **`CSP-ACC-13`**: Composition tests verify that an omitted root checkpoint participation
-  fails `EngineBuilder::build()` with `CoreError::Config`, that a missing
-  `dyn CheckpointBackend` fails `Engine::init` with the `CoreError::ServiceMissing` variant
-  (without asserting a hardcoded payload string), that an isolated test `Engine` works only
-  after explicitly registering the core-owned `InMemoryCheckpointBackend`, and that
-  `EngineBuilder` never auto-installs a backend. They also verify the root-publisher
-  discipline: a publisher encapsulated in a registered `Extension` that declares the
-  existing `after(consumer)` ordering has every admitted publication drained before
-  capture; a composition whose root wiring owns a publisher stops and joins it before
-  `request_shutdown()`, and every publication it made is visible before capture. The root
-  participant has no `quiesce` hook, so capture cannot drain root-owned producers
-  retroactively.
+  fails `EngineBuilder::build()` with `CoreError::Config`, that `CheckpointSupport`
+  registers the backend only in `post_init` after successful validation and before restore,
+  and that a missing `dyn CheckpointBackend` fails `Engine::init` with the
+  `CoreError::ServiceMissing` variant (without asserting a hardcoded payload string). An
+  isolated test `Engine` works only after explicitly registering the core-owned
+  `InMemoryCheckpointBackend`, and `EngineBuilder` never auto-installs a backend. They also
+  verify the root-publisher discipline: a publisher encapsulated in a registered
+  `Extension` that declares the existing `after(consumer)` ordering has every admitted
+  publication drained before capture; a composition whose root wiring owns a publisher
+  stops and joins it before `request_shutdown()`, and every publication it made is visible
+  before capture. The root participant has no `quiesce` hook, so capture cannot drain
+  root-owned producers retroactively.
 - **`CSP-ACC-14`**: Downstream-contract boundary acceptance verifies the selected external
   state policies are represented without backend interpretation: enabled/loaded CLI
   history accepts exactly the capture-time baseline or the exact canonical post-capture
@@ -1130,21 +1161,30 @@ contract rather than a mechanically enforced capability model:
   where release waits and the commit publishes before unlock; post-seal `abort` returning
   `Ok(())` with zero `CheckpointFs` calls and safely releasing its handle/slot; and a
   dropped staging handle spawning no untracked I/O.
-- **`CSP-ACC-16`**: Config-value lifecycle tests verify the statically declared
-  `ExpandHome` conversion for `checkpoint.directory` (`CTR-API-05`, `CTR-INV-09`) with an
-  injected immutable context and an injected home seam, never the real home directory
-  (`CTR-INV-07`). `~` and `~/...` resolve under the injected home (and `~\...` on
-  Windows); an absolute path resolves without consulting home; `~user`, relative, `..`,
-  and empty values fail with value-free `CoreError::Config`. Validation resolves both the
-  desired and effective candidates before commit: with the home seam unavailable, a
-  `~`-bearing desired directory (including a restart-required pending change) aborts the
-  reload with `config.reload.failed`, leaves the pending restart-required set, active
-  snapshot/lock/generation store unchanged, and publishes no `config.reloaded`; startup
-  fails the same way. Validation performs no `CheckpointFs` operation, creates no directory,
-  and opens no lock. The comparator remains raw and I/O-free: it never expands `~`,
-  consults home, or observes the typed resolution, and a raw representation-only change
-  still applies with no pending path. Resolution errors and logs never contain the
-  directory value, the home value, or other configuration/env contents (`CSP-INV-06`).
+- **`CSP-ACC-16`**: Config-value lifecycle acceptance verifies the statically declared
+  `ExpandHome` conversion for `checkpoint.directory` (`CTR-API-05`, `CTR-INV-09`) using an
+  injected immutable context and home seam, never the real home directory (`CTR-INV-07`).
+  `~` and `~/...` resolve under the injected home (and `~\...` on Windows); an absolute
+  path needs no home lookup. `~user`, relative, `..`, and empty values yield a value-free
+  `ConfigValueError` during typed resolution and a validator `ShortCircuit`; startup and
+  reload return `CoreError::ConfigReloadRejected`. With home unavailable, a `~`-bearing
+  desired directory, including a restart-required pending change, rejects before commit,
+  leaves the active snapshot and pending set unchanged, and publishes only
+  `config.reload.failed` on reload; startup creates no directory or lock. Validation
+  performs no `CheckpointFs` operation; only successful startup validation and registry
+  freeze permit `post_init` to create the namespace and acquire the lock. The comparator
+  stays raw and I/O-free, never expands `~`, consults home, or observes typed resolution;
+  a raw representation-only change still applies with no pending path. Resolution errors
+  and logs never contain directory/home values or other configuration/environment contents
+  (`CSP-INV-06`).
+- **`CSP-ACC-17`**: Lifecycle fault-injection verifies that invalid startup configuration
+  creates no checkpoint directory, opens no lock, and registers no backend service. If
+  `post_init` opens the backend but cannot register the service, it awaits lock release
+  before failing; if a later `post_init` or restore fails, Core's reverse startup rollback
+  reaches `shutdown`, which awaits release before `Engine::init` returns. The registered
+  backend is visible to Core before its backend check/restore, while explicit composition
+  registration and the absence of auto-discovery remain unchanged.
+- **`CSP-ACC-18`**: Owner-fact tests verify the `"checkpoint"` declaration and statically selected producers are explicitly registered in the composition-scoped registry, preserve `CSP-ACC-01..02` defaults and exact absence/null/partial/unknown policies, and read only each exact candidate, immutable context, and declared typed inputs; CQC supplies no default or merged normalization. Validation finalizes bindings before evaluation, uses separate fresh evaluations for desired and raw-different effective candidates, and retains owner rejection behavior. Presentation invokes only the registered canonical callback for the requested effective or already-pinned view; it projects only owner-approved safe typed values with complete known evidence, withholds unknown/executable/unproven rows, and never emits raw snapshots/documents or resolves or validates configuration.
 
 ## Core Interface Contract (`CORE-API-09`/`CORE-API-10`)
 
@@ -1341,3 +1381,4 @@ Semantics this component relies on:
 | `CSP-DEC-12` | Self-contained participant payloads: JSONL captures only process-local live sessions with leases held through capture, full metadata/history (user-authored content verbatim, including secret-shaped text), and per-file fingerprints; JSONL restore validation is point-in-time at participant preflight, with drift observed there failing closed, later changes accepted and not revalidated, and newer JSONL never overwritten; CLI captures only enabled, successfully loaded input history (entries verbatim) and accepts exactly the capture-time baseline or the same CLI's canonical post-capture bytes on same-path restore, with any other CLI drift failing closed; metrics are preserved in full; newer external data is never overwritten | Reference-only/watermark payloads; resolving external paths during restore; overwriting newer JSONL; scanning or redacting user-authored payload text; capturing `history_file = None`/disabled input or rendered output/transcript history | Keeps every restorable state self-contained while preserving the owning component's exact external-state verification and no-migration rules; application-managed credentials stay out by provenance, while user-authored content is preserved faithfully. |
 | `CSP-DEC-13` | Production `Engine`s must register a real backend explicitly; isolated tests explicitly register the core-owned in-memory backend; `EngineBuilder` never auto-installs one | Auto-install an in-memory default; weaken the backend check under `cfg(test)`; make `rcode-core` depend on this crate | Preserves "missing backend is a startup error" in production and tests, keeps `rcode-core` I/O-free, and gives tests a pure-RAM backend without a filesystem dependency. |
 | `CSP-DEC-14` | Statically opt `checkpoint.directory` into the core-owned `Path` config type with `ExpandHome` and resolve it through the immutable injected context during desired/effective validation before commit; a missing home rejects the candidate instead of accepting it as restart-pending | Ad-hoc `~` parsing in this crate; automatic type detection or loader normalization; expanding only at backend open; silently treating an unresolvable path as pending | Uses one shared pure resolution lifecycle (`CTR-API-05`, `CTR-INV-09`), rejects environment-dependent configuration before it can commit, and keeps the raw snapshot/comparator unchanged and I/O-free (`CSP-DEC-11`). |
+| `CSP-DEC-15` | Register checkpoint's owner-local typed configuration and safe presentation during `init`, then activate/open the directory-backed backend, acquire its stable namespace lock, and register the Core service in `post_init` after validation/freeze | Opening the lock or publishing the backend during `init`; loader-owned schema or implicit discovery | Ensures config-dependent I/O follows validated current effective configuration while preserving explicit composition registration, the stable lock lifetime, and availability before restore (`CQC-API-01..02`, `CORE-API-02`). |

@@ -15,6 +15,7 @@
 #![forbid(unsafe_code)]
 
 mod checkpoint;
+mod bindings;
 mod config;
 mod logging;
 mod metrics;
@@ -23,14 +24,15 @@ pub use config::{LogFormat, ObservabilityConfig};
 
 use crate::checkpoint::MetricsParticipant;
 use crate::config::{
-    format_comparator, load_config, log_file_comparator, read_config, system_home,
-    validate_candidate, FORMAT_COMPARATOR_ID, LOG_FILE_COMPARATOR_ID, NAMESPACE,
+    format_comparator, log_file_comparator, system_home, FORMAT_COMPARATOR_ID,
+    LOG_FILE_COMPARATOR_ID, NAMESPACE,
 };
 use crate::logging::{install_subscriber, open_writer, LiveConfig, SharedWriter};
 use crate::metrics::{MetricsCollector, TrackingConfig};
+use rcode_config_contract::{BindingGraph, BindingRegistry, OwnerRegistration};
 use rcode_core::{
-    CheckpointParticipant, CheckpointParticipation, ConfigPath,
-    ConfigResolutionContext, ConfigValidationPayload, CoreResult, EventEnvelope, EventReceiver,
+    CheckpointParticipant, CheckpointParticipation, ConfigPath, ConfigResolutionContext,
+    ConfigSnapshot, ConfigValidationPayload, CoreError, CoreResult, EventEnvelope, EventReceiver,
     Extension, HookOutcome, QuiescePhase, Scope, ScopeFilter, HOOK_CONFIG_VALIDATE,
     TOPIC_CONFIG_RELOAD_FAILED, TOPIC_CONFIG_RELOADED,
 };
@@ -38,10 +40,9 @@ use rcode_protocol::topics;
 use rcode_protocol::MetricsReader;
 use std::future::{poll_fn, Future};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::task::{Context, Poll, Waker};
 use tracing_subscriber::filter::EnvFilter;
-
 /// One boxed event-drain task. Draining is polled by [`ObservabilityExtension::run`] without
 /// spawning or blocking, so a slow observer can only lose its own broadcast ring entries.
 type EventDrain = Pin<Box<dyn Future<Output = ()> + Send>>;
@@ -53,21 +54,18 @@ enum MetricKind {
     SubagentTree,
 }
 
-/// Samples the three tracking flags from one current effective snapshot (`OBS-API-04`).
+/// Evaluates owner-bound tracking facts against one effective snapshot (`OBS-API-04`).
 ///
-/// Called exactly once at the start of processing each metric-bearing event; a later commit
-/// cannot affect this event (`OBS-ACC-07`).
-fn sample_tracking(scope: &Scope) -> TrackingConfig {
-    match scope.config().section::<ObservabilityConfig>(NAMESPACE) {
-        Ok(Some(config)) => TrackingConfig::from_config(&config),
-        Ok(None) => TrackingConfig::default(),
+/// Called exactly once at the start of processing each metric-bearing event (`OBS-ACC-07`).
+fn sample_tracking(scope: &Scope, owner: &OwnerBindings) -> TrackingConfig {
+    match owner.tracking(scope.config()) {
+        Ok(tracking) => tracking,
         Err(error) => {
             tracing::warn!(%error, "failed to sample observability tracking configuration");
             TrackingConfig::default()
         }
     }
 }
-
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SamplePhase {
@@ -82,8 +80,9 @@ trait ObserverEntryProbe: Send + Sync {
     fn at_apply(&self, kind: MetricKind);
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct EventProbe {
+    owner: OwnerBindings,
     #[cfg(test)]
     probe: Option<Arc<dyn ObserverEntryProbe>>,
 }
@@ -96,7 +95,7 @@ impl EventProbe {
         if let Some(probe) = &self.probe {
             probe.at_sample(kind, SamplePhase::Before);
         }
-        let tracking = sample_tracking(scope);
+        let tracking = sample_tracking(scope, &self.owner);
         #[cfg(test)]
         if let Some(probe) = &self.probe {
             probe.at_sample(kind, SamplePhase::After);
@@ -116,6 +115,47 @@ impl EventProbe {
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+#[derive(Clone)]
+struct OwnerBindings {
+    registration: OwnerRegistration,
+    registry: Arc<BindingRegistry>,
+    graph: Arc<OnceLock<Arc<BindingGraph>>>,
+}
+
+impl OwnerBindings {
+    fn new(registration: OwnerRegistration, registry: Arc<BindingRegistry>) -> Self {
+        Self { registration, registry, graph: Arc::new(OnceLock::new()) }
+    }
+
+    fn initialize_runtime_graph(&self) -> CoreResult<()> {
+        let graph = self.registry.verify().map_err(|error| {
+            CoreError::Config(format!(
+                "observability configuration binding graph verification failed: {error}"
+            ))
+        })?;
+        self.graph.set(Arc::new(graph)).map_err(|_| {
+            CoreError::Config("observability runtime bindings were already initialized".to_string())
+        })
+    }
+
+    fn graph(&self) -> CoreResult<Arc<BindingGraph>> {
+        self.graph
+            .get()
+            .cloned()
+            .ok_or_else(|| CoreError::Config("observability bindings were not initialized".to_string()))
+    }
+
+    fn evaluate(&self, snapshot: Arc<ConfigSnapshot>) -> CoreResult<ObservabilityConfig> {
+        let graph = self.graph()?;
+        bindings::evaluate_config(&self.registration, &graph, snapshot)
+    }
+
+    fn tracking(&self, snapshot: Arc<ConfigSnapshot>) -> CoreResult<TrackingConfig> {
+        let graph = self.graph()?;
+        let evaluation = self.registration.evaluation(&graph, snapshot)?;
+        bindings::tracking_from_evaluation(&evaluation)
+    }
 }
 
 fn observer_drain<T, F>(mut receiver: EventReceiver<T>, mut handler: F) -> EventDrain
@@ -255,21 +295,37 @@ impl ObserverDrains {
     }
 }
 
-/// Applies the extension's validation rules to one candidate.
-///
-/// Invalid filter syntax, a malformed section, or an unresolvable present `log_file` short-
-/// circuits the candidate before the active snapshot can change (`OBS-API-02`, `OBS-ACC-02`).
+/// Verifies the whole composition before validating one exact candidate (`CQC-API-01`).
 fn validation_outcome(
     payload: &mut ConfigValidationPayload,
-    resolution: &ConfigResolutionContext,
+    registry: &BindingRegistry,
+    owner: &OwnerBindings,
 ) -> CoreResult<HookOutcome> {
-    match validate_candidate(&payload.candidate, resolution) {
-        Ok(()) => Ok(HookOutcome::Continue),
-        Err(reason) => {
-            payload.rejection_reason = Some(reason);
-            Ok(HookOutcome::ShortCircuit)
+    let graph = match registry.verify() {
+        Ok(graph) => graph,
+        Err(error) => {
+            payload.rejection_reason = Some(format!(
+                "observability configuration binding graph verification failed: {error}"
+            ));
+            return Ok(HookOutcome::ShortCircuit);
         }
+    };
+    let config = match bindings::evaluate_config(
+        &owner.registration,
+        &graph,
+        Arc::clone(&payload.candidate),
+    ) {
+        Ok(config) => config,
+        Err(error) => {
+            payload.rejection_reason = Some(error.to_string());
+            return Ok(HookOutcome::ShortCircuit);
+        }
+    };
+    if EnvFilter::try_new(&config.log_filter).is_err() {
+        payload.rejection_reason = Some("observability.log_filter is invalid".to_string());
+        return Ok(HookOutcome::ShortCircuit);
     }
+    Ok(HookOutcome::Continue)
 }
 
 /// Declares the output settings that only take effect at init/restart (`OBS-API-04`).
@@ -301,8 +357,11 @@ pub struct ObservabilityExtension {
     metrics: Arc<MetricsCollector>,
     drains: Arc<ObserverDrains>,
     checkpoint: Arc<dyn CheckpointParticipant>,
+    pending_drains: Mutex<Option<Vec<EventDrain>>>,
     writer: Mutex<Option<SharedWriter>>,
+    live: Arc<Mutex<Option<LiveConfig>>>,
     resolution: Arc<ConfigResolutionContext>,
+    owner_bindings: Mutex<Option<OwnerBindings>>,
     install_global: bool,
     #[cfg(test)]
     observer_probe: Option<Arc<dyn ObserverEntryProbe>>,
@@ -320,8 +379,11 @@ impl ObservabilityExtension {
             metrics,
             drains,
             checkpoint,
+            pending_drains: Mutex::new(None),
             writer: Mutex::new(None),
+            live: Arc::new(Mutex::new(None)),
             resolution: Arc::new(ConfigResolutionContext::new(system_home())),
+            owner_bindings: Mutex::new(None),
             install_global: true,
             #[cfg(test)]
             observer_probe: None,
@@ -343,23 +405,29 @@ impl ObservabilityExtension {
         extension
     }
 
-    fn register_validation_hook(&self, scope: &Scope) -> CoreResult<()> {
-        let resolution = Arc::clone(&self.resolution);
+    fn register_validation_hook(
+        &self,
+        scope: &Scope,
+        registry: Arc<BindingRegistry>,
+        owner: OwnerBindings,
+    ) -> CoreResult<()> {
         scope.hooks().register(&HOOK_CONFIG_VALIDATE, 0, move |_scope, payload| {
-            let resolution = Arc::clone(&resolution);
-            Box::pin(async move { validation_outcome(payload, &resolution) })
+            let registry = Arc::clone(&registry);
+            let owner = owner.clone();
+            Box::pin(async move { validation_outcome(payload, &registry, &owner) })
         })
     }
 
     fn subscribe_observers(
         &self,
         scope: &Scope,
-        live: Arc<LiveConfig>,
+        owner_bindings: OwnerBindings,
     ) -> CoreResult<Vec<EventDrain>> {
         let bus = scope.event_bus();
         let metrics = &self.metrics;
-        let resolution = Arc::clone(&self.resolution);
+        let live = Arc::clone(&self.live);
         let event_probe = EventProbe {
+            owner: owner_bindings.clone(),
             #[cfg(test)]
             probe: self.observer_probe.clone(),
         };
@@ -373,8 +441,8 @@ impl ObservabilityExtension {
             {
                 let metrics = Arc::clone(metrics);
                 let live = Arc::clone(&live);
-                let scope = scope.clone();
-                let resolution = Arc::clone(&resolution);
+                let scope = (*scope).clone();
+                let owner_bindings = owner_bindings.clone();
                 move |envelope| {
                     let event = &envelope.payload;
                     tracing::info!(
@@ -383,14 +451,15 @@ impl ObservabilityExtension {
                         changed_sections = ?event.changed_sections,
                         "configuration reloaded"
                     );
-                    let snapshot = scope.config();
-                    match read_config(snapshot.as_ref(), &resolution) {
-                        Ok(Some(config)) => live.apply(&config),
-                        Ok(None) => live.apply(&ObservabilityConfig::default()),
-                        Err(error) => tracing::warn!(
-                            %error,
-                            "failed to read the reloaded observability configuration"
-                        ),
+                    let live = lock(&live);
+                    if let Some(live) = live.as_ref() {
+                        match owner_bindings.evaluate(scope.config()) {
+                            Ok(config) => live.apply(&config),
+                            Err(error) => tracing::warn!(
+                                %error,
+                                "failed to read the reloaded observability configuration"
+                            ),
+                        }
                     }
                     // Recorded after the live filter is applied so consumers can use this counter
                     // as a "reload fully observed" barrier.
@@ -685,77 +754,68 @@ impl Extension for ObservabilityExtension {
 
     /// Spec: OBS-API-01, OBS-API-02, OBS-ACC-03
     async fn init(&self, scope: &Scope) -> CoreResult<()> {
-        let loaded = load_config(scope, &self.resolution)?;
+        let registry = scope.get_or_init_service(|| Arc::new(BindingRegistry::new()));
+        let registration = bindings::register_owner(&registry, &self.resolution)?;
+        let owner_bindings = OwnerBindings::new(registration.clone(), Arc::clone(&registry));
         declare_restart_required_paths(scope)?;
-        self.register_validation_hook(scope)?;
+        self.register_validation_hook(scope, Arc::clone(&registry), owner_bindings.clone())?;
+        bindings::register_presentation_hook(scope, registration)?;
+        let drains = self.subscribe_observers(scope, owner_bindings.clone())?;
 
-        let (writer, open_error) = open_writer(&loaded.config);
-        let (installed, filter_error) = if self.install_global {
-            match EnvFilter::try_new(&loaded.config.log_filter) {
-                Ok(filter) => (
-                    install_subscriber(&loaded.config.format, filter, writer.clone()),
-                    None,
-                ),
-                Err(error) => (
-                    install_subscriber(
-                        &loaded.config.format,
-                        EnvFilter::new(crate::config::DEFAULT_LOG_FILTER),
-                        writer.clone(),
-                    ),
-                    Some(error.to_string()),
-                ),
-            }
+        // Service identity and event receivers are needed before validation; resources stay
+        // inactive until post_init (`OBS-API-01`).
+        let metrics = Arc::clone(&self.metrics);
+        let service: Arc<dyn MetricsReader> = metrics;
+        scope.register_service::<dyn MetricsReader>(service)?;
+        *lock(&self.pending_drains) = Some(drains);
+        *lock(&self.owner_bindings) = Some(owner_bindings);
+        Ok(())
+    }
+
+    /// Activates the validated effective output configuration before restore (`OBS-API-01`).
+    async fn post_init(&self, scope: &Scope) -> CoreResult<()> {
+        let owner_bindings = lock(&self.owner_bindings)
+            .clone()
+            .ok_or_else(|| CoreError::Config("observability was not initialized".to_string()))?;
+        owner_bindings.initialize_runtime_graph()?;
+        let config = owner_bindings.evaluate(scope.config())?;
+        let filter = EnvFilter::try_new(&config.log_filter)
+            .map_err(|_| CoreError::Config("observability.log_filter is invalid".to_string()))?;
+        let drains = lock(&self.pending_drains)
+            .take()
+            .ok_or_else(|| CoreError::Config("observability was not initialized".to_string()))?;
+        let (writer, open_error) = open_writer(&config);
+        let installed = if self.install_global {
+            install_subscriber(&config.format, filter, writer.clone())
         } else {
-            (None, None)
+            None
         };
+        let has_subscriber = installed.is_some();
 
-        *lock(&self.writer) = Some(writer);
+        *lock(&self.writer) = has_subscriber.then_some(writer);
+        *lock(&self.live) = Some(LiveConfig::new(installed, &config));
+        self.drains.install(drains);
 
-        if let Some(error) = loaded.error {
-            tracing::warn!(%error, "invalid observability configuration; using defaults");
-        }
         if let Some(error) = open_error {
-            let path = loaded
-                .config
-                .log_file
-                .as_ref()
-                .map(|path| path.display().to_string())
-                .unwrap_or_default();
             tracing::warn!(
-                path = %path,
                 %error,
                 "failed to open the observability log file; falling back to stderr"
             );
         }
-        if let Some(error) = filter_error {
-            tracing::warn!(%error, "invalid observability log filter; using the default filter");
-        }
-        if self.install_global && installed.is_none() {
+        if self.install_global && !has_subscriber {
             tracing::warn!(
                 "a global tracing subscriber is already installed; \
                  live observability log filtering is disabled"
             );
         }
 
-        let has_subscriber = installed.is_some();
-        let live = Arc::new(LiveConfig::new(installed, &loaded.config));
-        let drains = self.subscribe_observers(scope, live)?;
-        self.drains.install(drains);
-
-        // Register only after all fallible setup so a failed init leaves no half service behind.
-        let metrics = Arc::clone(&self.metrics);
-        let service: Arc<dyn MetricsReader> = metrics;
-        scope.register_service::<dyn MetricsReader>(service)?;
-
         tracing::info!(
-            log_filter = %loaded.config.log_filter,
-            format = ?loaded.config.format,
-            log_file = ?loaded.config.log_file,
             global_subscriber = has_subscriber,
             "observability extension initialization complete"
         );
         Ok(())
     }
+
 
     /// Aggregates observed events and applies live `EnvFilter` reloads until root cancellation.
     ///
@@ -788,7 +848,9 @@ impl Extension for ObservabilityExtension {
     ///
     /// Spec: OBS-API-01
     async fn shutdown(&self, _scope: &Scope) -> CoreResult<()> {
+        drop(lock(&self.pending_drains).take());
         self.drains.close();
+        // A process-global subscriber installed in post_init cannot be uninstalled on rollback.
 
         let metrics = self.metrics.global_snapshot();
         let sessions = self.metrics.session_count();
@@ -809,8 +871,8 @@ impl Extension for ObservabilityExtension {
             "observability shutdown summary"
         );
 
-        let writer = lock(&self.writer);
-        if let Some(writer) = writer.as_ref() {
+        let writer = lock(&self.writer).take();
+        if let Some(writer) = writer {
             if let Err(error) = writer.flush() {
                 tracing::warn!(%error, "failed to flush the observability log writer");
             }

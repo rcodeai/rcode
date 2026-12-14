@@ -11,6 +11,7 @@
 mod backend;
 mod config;
 
+mod bindings;
 pub use backend::{
     CheckpointClock, CheckpointFile, CheckpointFs, CheckpointNamespace, FileCheckpointBackend,
     FsEntryKind, FsMetadata, HomeDir, ProcessHomeDir, StdCheckpointFs, SystemCheckpointClock,
@@ -18,10 +19,12 @@ pub use backend::{
 pub use config::{default_retention, CheckpointConfig};
 
 use async_trait::async_trait;
+use rcode_config_contract::{
+    BindingRegistry, ConfigPresentationPayload, OwnerRegistration, CONFIG_CONTRACT_PRESENTATION,
+};
 use rcode_core::{
-    CheckpointBackend, CheckpointParticipation, ConfigPath, ConfigResolutionContext,
-    ConfigValidationPayload, CoreError, CoreResult, Extension, HookOutcome, Scope,
-    HOOK_CONFIG_VALIDATE,
+    CheckpointBackend, CheckpointParticipation, ConfigPath, ConfigResolutionContext, CoreError,
+    CoreResult, Extension, HookOutcome, Scope, HOOK_CONFIG_VALIDATE,
 };
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -31,11 +34,12 @@ const EXTENSION_NAME: &str = "checkpoint_support";
 
 /// Explicit lifetime wrapper around one file-backed namespace backend.
 ///
-/// The extension itself is stateless for checkpoint purposes (`CSP-API-01`): the durable
-/// generation store is the checkpoint mechanism and the wrapper captures no self-state.
+/// The extension is stateless for checkpoint participation (`CSP-API-01`): its stored
+/// owner registration and backend handles do not contain application checkpoint state.
 pub struct CheckpointSupport {
     namespace: CheckpointNamespace,
-    /// The opened backend, created and registered by `init` and released by `shutdown`.
+    owner_registration: Mutex<Option<OwnerRegistration>>,
+    /// The opened backend, created and registered by `post_init` and released by `shutdown`.
     backend: Mutex<Option<Arc<FileCheckpointBackend>>>,
 }
 
@@ -45,7 +49,11 @@ impl CheckpointSupport {
     /// The namespace is supplied here and never read from configuration, so two compositions
     /// cannot silently share a namespace by configuration accident (`CSP-API-02`).
     pub fn new(namespace: CheckpointNamespace) -> CoreResult<Self> {
-        Ok(Self { namespace, backend: Mutex::new(None) })
+        Ok(Self {
+            namespace,
+            owner_registration: Mutex::new(None),
+            backend: Mutex::new(None),
+        })
     }
 }
 
@@ -70,20 +78,38 @@ impl Extension for CheckpointSupport {
 
     /// Spec: CSP-API-01, CSP-API-02, CSP-API-03.
     ///
-    /// Registers the side-effect-free validator and the normalized restart comparator before
-    /// the core startup freeze, opens the backend and acquires the namespace lock, and only
-    /// then registers the singular root `dyn CheckpointBackend` service. The backend retains
-    /// a cloned `ConfigStore` for hot retention sampling; the extension never clones a
-    /// `Scope`, which would create a `Scope -> Services -> backend -> Scope` cycle.
+    /// Registers the side-effect-free validator and normalized restart comparator before the
+    /// core startup freeze. Backend activation is deferred to `post_init`, after validation.
     async fn init(&self, scope: &Scope) -> CoreResult<()> {
-        let context = Arc::new(ConfigResolutionContext::new(ProcessHomeDir.home()));
-        let hook_context = Arc::clone(&context);
+        let context = ConfigResolutionContext::new(ProcessHomeDir.home());
+        let registry =
+            scope.get_or_init_service(|| Arc::new(BindingRegistry::new()));
+        let owner = bindings::register(&registry, &context)?;
+        *self.owner_registration.lock().await = Some(owner.clone());
+
+        let validation_registry = Arc::clone(&registry);
+        let validation_owner = owner.clone();
         scope
             .hooks()
             .register(&HOOK_CONFIG_VALIDATE, 0, move |_scope, payload| {
-                let context = Arc::clone(&hook_context);
+                let registry = Arc::clone(&validation_registry);
+                let owner = validation_owner.clone();
                 Box::pin(async move {
-                    Ok::<HookOutcome, CoreError>(validate_checkpoint_config(&context, payload))
+                    Ok::<HookOutcome, CoreError>(bindings::validate_candidate(
+                        &registry, &owner, payload,
+                    ))
+                })
+            })?;
+        let presentation_owner = owner.clone();
+        scope
+            .hooks()
+            .register(&CONFIG_CONTRACT_PRESENTATION, 0, move |_scope, batch| {
+                let owner = presentation_owner.clone();
+                Box::pin(async move {
+                    batch.for_owner(&owner, |payload: &mut ConfigPresentationPayload| {
+                        bindings::present(&owner, payload)
+                    })?;
+                    Ok::<HookOutcome, CoreError>(HookOutcome::Continue)
                 })
             })?;
         scope.config_store().declare_restart_required_with_comparator(
@@ -91,30 +117,51 @@ impl Extension for CheckpointSupport {
             config::DIRECTORY_COMPARATOR_ID,
             config::compare_directory,
         )?;
-        // Fail before any filesystem work on a malformed section; the startup validation
-        // pass repeats this side-effect-free check for every candidate (`CSP-API-02`).
-        let config: CheckpointConfig =
-            match scope.config().section(config::CONFIG_NAMESPACE) {
-                Ok(Some(config)) => config,
-                Ok(None) => CheckpointConfig::default(),
-                Err(_) => {
-                    return Err(CoreError::Config(
-                        "invalid 'checkpoint' configuration".to_string(),
-                    ))
-                }
-            };
-        config::validate(&config, &context)?;
+        Ok(())
+    }
 
+
+    /// Opens the validated effective backend after startup validation and restart freeze.
+    ///
+    /// The backend retains a cloned `ConfigStore` for hot retention sampling; the extension
+    /// never clones a `Scope`, which would create a `Scope -> Services -> backend -> Scope`
+    /// cycle.
+    async fn post_init(&self, scope: &Scope) -> CoreResult<()> {
+        let owner = self
+            .owner_registration
+            .lock()
+            .await
+            .clone()
+            .ok_or_else(|| {
+                CoreError::Config("checkpoint configuration owner is unavailable".to_string())
+            })?;
+        let registry = scope.require_service::<BindingRegistry>()?;
+        let graph = bindings::verify(&registry)?;
+        let store = scope.config_store().clone();
+        let config = bindings::runtime_config(&owner, &graph, store.current())?;
+        let retention_owner = owner.clone();
+        let retention_graph = graph.clone();
+        let retention_store = store.clone();
+        let retention: Arc<dyn Fn() -> CoreResult<usize> + Send + Sync> = Arc::new(move || {
+            bindings::retention_value(
+                &retention_owner,
+                &retention_graph,
+                retention_store.current(),
+            )
+        });
         let backend = Arc::new(
-            FileCheckpointBackend::open_default(
+            FileCheckpointBackend::open(
                 self.namespace.clone(),
-                scope.config_store().clone(),
+                config,
+                retention,
+                Arc::new(ProcessHomeDir),
+                Arc::new(StdCheckpointFs),
+                Arc::new(SystemCheckpointClock),
             )
             .await?,
         );
         // Record the opened backend before the (synchronous) service registration so a
-        // dropped init future can never leave a registered service with no `shutdown`
-        // handle to release its namespace lock.
+        // startup rollback always has a handle to release its namespace lock.
         *self.backend.lock().await = Some(Arc::clone(&backend));
         // A second backend for the same root service is a composition error. The namespace
         // lock must not leak on that failure, so release it before propagating the error.
@@ -132,6 +179,7 @@ impl Extension for CheckpointSupport {
         Ok(())
     }
 
+
     /// Spec: CSP-API-01. Waits for root work cancellation; it owns no ingress or producers.
     async fn run(&self, scope: Scope) -> CoreResult<()> {
         scope.cancellation().cancelled().await;
@@ -139,7 +187,7 @@ impl Extension for CheckpointSupport {
     }
 
     /// Spec: CSP-API-01, CSP-INV-03. Awaits the backend's tracked, cancellation-resumable
-    /// release; committed generations are never deleted here.
+    /// release; committed generations are never deleted.
     async fn shutdown(&self, _scope: &Scope) -> CoreResult<()> {
         let backend = self.backend.lock().await.clone();
         match backend {
@@ -149,27 +197,3 @@ impl Extension for CheckpointSupport {
     }
 }
 
-/// Startup and reload validator for the optional `"checkpoint"` section (`CSP-API-02`).
-///
-/// Side-effect-free and idempotent: it resolves only through the immutable injected context,
-/// never reads home again, creates directories, opens locks, or touches checkpoint files.
-/// Rejection reasons are value-free resolver or field diagnostics.
-fn validate_checkpoint_config(
-    context: &ConfigResolutionContext,
-    payload: &mut ConfigValidationPayload,
-) -> HookOutcome {
-    let validated = match payload.candidate.section::<CheckpointConfig>(config::CONFIG_NAMESPACE) {
-        Ok(Some(config)) => config::validate(&config, context),
-        Ok(None) => config::validate(&CheckpointConfig::default(), context),
-        Err(_) => Err(CoreError::Config(
-            "invalid 'checkpoint' configuration".to_string(),
-        )),
-    };
-    match validated {
-        Ok(()) => HookOutcome::Continue,
-        Err(error) => {
-            payload.rejection_reason = Some(error.to_string());
-            HookOutcome::ShortCircuit
-        }
-    }
-}

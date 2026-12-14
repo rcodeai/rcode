@@ -26,7 +26,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal"] }
 
 [dev-dependencies]
 futures-core = "0.3"
-rcode-protocol = { path = "../../protocol" }
+rcode-protocol = { path = "../../contracts/protocol" }
 tempfile = "3"
 
 [workspace]

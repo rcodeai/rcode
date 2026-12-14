@@ -3,14 +3,13 @@
 //! Spec: OBS-API-02, OBS-API-04, OBS-ACC-02, OBS-ACC-08
 
 use rcode_core::{
-    ConfigDocument, ConfigPath, ConfigResolutionContext, ConfigSnapshot, ConfigValueError,
-    CoreError, CoreResult, PathExpansion, PathResolver, Scope,
+    ConfigDocument, ConfigPath, ConfigResolutionContext, ConfigValueError, CoreError, CoreResult,
+    PathExpansion, PathResolver,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use tracing_subscriber::filter::EnvFilter;
 
 /// Configuration namespace owned by `rcode-observability`.
 ///
@@ -96,24 +95,39 @@ pub(crate) fn system_home() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-/// Resolves a present, non-null raw `log_file` through the declared `ExpandHome` policy.
+/// Resolves one present, non-null raw `log_file` value through the declared `ExpandHome` policy.
 ///
-/// An absent field, an explicit `null`, or a non-object section leaves the stderr sink
-/// untouched. Only a present raw value is handed to the resolver.
+/// An absent field or explicit `null` leaves the stderr sink untouched. Only a present raw value
+/// is handed to the resolver.
 pub(crate) fn resolve_log_file(
-    section: Option<&Value>,
+    value: Option<&Value>,
     context: &ConfigResolutionContext,
 ) -> Result<Option<PathBuf>, ConfigValueError> {
-    let field = section
-        .and_then(Value::as_object)
-        .and_then(|section| section.get(LOG_FILE_FIELD));
-    match field {
+    match value {
         None | Some(Value::Null) => Ok(None),
         Some(value) => LOG_FILE_RESOLVER
             .resolve(value, LOG_FILE_FIELD, context)
             .map(Some),
     }
 }
+pub(crate) fn is_file_shaped_path(path: &str) -> bool {
+    if path == "~" || path.chars().last().is_some_and(is_path_separator) {
+        return false;
+    }
+    !matches!(path.rsplit(is_path_separator).next().unwrap_or(path), "." | "..")
+}
+fn is_path_separator(character: char) -> bool {
+    #[cfg(windows)]
+    {
+        matches!(character, '/' | '\\')
+    }
+    #[cfg(not(windows))]
+    {
+        character == '/'
+    }
+}
+
+
 
 /// Owner-local raw-read failure: a malformed section or failed typed field resolution.
 #[derive(Debug)]
@@ -122,6 +136,8 @@ pub(crate) enum ConfigReadError {
     Section,
     /// A present raw field failed the declared resolver.
     Value(ConfigValueError),
+    /// The configured output path names a directory rather than a file.
+    DirectoryShapedPath,
 }
 
 impl fmt::Display for ConfigReadError {
@@ -131,6 +147,9 @@ impl fmt::Display for ConfigReadError {
                 write!(formatter, "invalid '{NAMESPACE}' configuration section")
             }
             Self::Value(error) => write!(formatter, "{error}"),
+            Self::DirectoryShapedPath => {
+                write!(formatter, "observability.log_file must name a file")
+            }
         }
     }
 }
@@ -141,23 +160,6 @@ impl From<ConfigReadError> for CoreError {
     }
 }
 
-/// Reads one snapshot's raw `"observability"` section and resolves present non-null fields.
-///
-/// Ordinary serde deserialization remains the shape gate; only the owner-declared path field
-/// is typed-resolved afterward. Raw snapshots and documents are never mutated.
-pub(crate) fn read_config(
-    snapshot: &ConfigSnapshot,
-    context: &ConfigResolutionContext,
-) -> Result<Option<ObservabilityConfig>, ConfigReadError> {
-    let Some(section) = snapshot.raw_section(NAMESPACE) else {
-        return Ok(None);
-    };
-    let mut config = ObservabilityConfig::deserialize(section.clone())
-        .map_err(|_| ConfigReadError::Section)?;
-    config.log_file =
-        resolve_log_file(Some(section), context).map_err(ConfigReadError::Value)?;
-    Ok(Some(config))
-}
 
 /// Borrows the `"observability"` section, treating an absent section as all-defaults.
 fn section(document: &ConfigDocument) -> CoreResult<Option<&ConfigDocument>> {
@@ -191,7 +193,12 @@ fn log_file_at(document: &ConfigDocument) -> CoreResult<Option<&Path>> {
     };
     match section.get("log_file") {
         None | Some(serde_json::Value::Null) => Ok(None),
-        Some(serde_json::Value::String(path)) => Ok(Some(Path::new(path))),
+        Some(serde_json::Value::String(path)) if is_file_shaped_path(path) => {
+            Ok(Some(Path::new(path)))
+        }
+        Some(serde_json::Value::String(_)) => Err(CoreError::Config(
+            "observability.log_file must name a file".to_string(),
+        )),
         Some(_) => Err(CoreError::Config(
             "observability.log_file must be a string or null".to_string(),
         )),
@@ -222,57 +229,6 @@ pub(crate) fn log_file_comparator(
     Ok(log_file_at(active)? == log_file_at(desired)?)
 }
 
-/// Result of reading the extension's namespace from the active snapshot.
-#[derive(Debug)]
-pub(crate) struct LoadedConfig {
-    pub config: ObservabilityConfig,
-    /// Set when the section existed but could not be deserialized; the default is used meanwhile.
-    pub error: Option<String>,
-}
-
-/// Loads the active `"observability"` section, falling back to defaults for an absent or invalid
-/// section. Invalid sections are still rejected later by the startup `config.validate` pass.
-/// A present raw `log_file` that cannot be resolved (for example a `~` value without a sampled
-/// home) rejects startup before any sink is opened.
-///
-/// Spec: OBS-API-02
-pub(crate) fn load_config(
-    scope: &Scope,
-    context: &ConfigResolutionContext,
-) -> CoreResult<LoadedConfig> {
-    match read_config(scope.config().as_ref(), context) {
-        Ok(Some(config)) => Ok(LoadedConfig { config, error: None }),
-        Ok(None) => Ok(LoadedConfig {
-            config: ObservabilityConfig::default(),
-            error: None,
-        }),
-        Err(ConfigReadError::Section) => Ok(LoadedConfig {
-            config: ObservabilityConfig::default(),
-            error: Some(ConfigReadError::Section.to_string()),
-        }),
-        Err(error) => Err(CoreError::from(error)),
-    }
-}
-
-/// Validates a reload candidate's `"observability"` section (`HOOK_CONFIG_VALIDATE` phase).
-///
-/// Rejects malformed sections, invalid `EnvFilter` directive syntax, and unresolvable present
-/// `log_file` values with a value-free reason. An absent section validates successfully and
-/// means "use defaults".
-///
-/// Spec: OBS-API-02, OBS-ACC-02
-pub(crate) fn validate_candidate(
-    candidate: &ConfigSnapshot,
-    context: &ConfigResolutionContext,
-) -> Result<(), String> {
-    match read_config(candidate, context) {
-        Ok(Some(config)) => EnvFilter::try_new(&config.log_filter)
-            .map(|_| ())
-            .map_err(|error| format!("observability.log_filter is invalid: {error}")),
-        Ok(None) => Ok(()),
-        Err(error) => Err(error.to_string()),
-    }
-}
 
 #[cfg(test)]
 mod tests {
@@ -290,75 +246,77 @@ mod tests {
     }
 
     #[test]
-    fn startup_load_expands_a_leading_home_reference() {
-        let scope = Scope::new_root(document(json!({ "log_file": "~/logs/rcode.log" })));
-        let loaded = load_config(&scope, &context(Some("/home/user"))).expect("load succeeds");
+    fn resolver_expands_a_leading_home_reference() {
+        let raw = json!("~/logs/rcode.log");
         assert_eq!(
-            loaded.config.log_file.as_deref(),
-            Some(Path::new("/home/user/logs/rcode.log"))
+            resolve_log_file(Some(&raw), &context(Some("/home/user"))).expect("resolve"),
+            Some(PathBuf::from("/home/user/logs/rcode.log"))
         );
     }
 
     #[test]
-    fn literal_null_and_missing_paths_keep_their_existing_meaning() {
-        let literal = Scope::new_root(document(json!({ "log_file": "~user/logs/rcode.log" })));
+    fn resolver_preserves_null_and_literal_path_behavior() {
+        let null = Value::Null;
+        assert_eq!(resolve_log_file(Some(&null), &context(None)).expect("null"), None);
+
+        let literal = json!("~user/logs/rcode.log");
         assert_eq!(
-            load_config(&literal, &context(Some("/home/user")))
-                .expect("literal path loads")
-                .config
-                .log_file,
+            resolve_log_file(Some(&literal), &context(None)).expect("literal path"),
             Some(PathBuf::from("~user/logs/rcode.log"))
         );
-
-        let null = Scope::new_root(document(json!({ "log_file": null })));
-        assert_eq!(
-            load_config(&null, &context(None))
-                .expect("null disables the sink")
-                .config
-                .log_file,
-            None
-        );
-
-        let absent = Scope::new_root(document(json!({})));
-        assert_eq!(
-            load_config(&absent, &context(None))
-                .expect("absent field uses stderr")
-                .config
-                .log_file,
-            None
-        );
+        assert_eq!(resolve_log_file(None, &context(None)).expect("missing"), None);
     }
 
     #[test]
-    fn missing_home_rejects_startup_before_a_sink_is_opened() {
-        let scope = Scope::new_root(document(json!({ "log_file": "~/logs/rcode.log" })));
-        let error = load_config(&scope, &context(None)).expect_err("missing home rejects");
+    fn resolver_rejects_a_missing_home_without_rendering_the_path() {
+        let raw = json!("~/logs/rcode.log");
+        let error = resolve_log_file(Some(&raw), &context(None)).expect_err("missing home");
         assert!(error.to_string().contains("missing_home"));
+        assert!(!error.to_string().contains("/logs/rcode.log"));
     }
 
     #[test]
-    fn validator_reports_an_unresolvable_path_without_the_raw_value() {
-        let scope = Scope::new_root(document(json!({ "log_file": "~/logs/rcode.log" })));
-        let error = validate_candidate(&scope.config(), &context(None))
-            .expect_err("missing home rejects the candidate");
-        assert!(error.contains("missing_home"));
-        assert!(!error.contains("/logs/rcode.log"));
+    fn directory_shaped_paths_are_rejected_lexically() {
+        #[cfg(windows)]
+        let paths = [
+            "~",
+            "relative/",
+            "relative/.",
+            "relative/..",
+            "relative\\",
+            "relative\\.",
+            "relative\\..",
+        ];
+        #[cfg(not(windows))]
+        let paths = ["~", "relative/", "relative/.", "relative/.."];
+        for path in paths {
+            assert!(!is_file_shaped_path(path));
+        }
+        assert!(is_file_shaped_path("~/logs/rcode.log"));
+        assert!(is_file_shaped_path("~user/logs/rcode.log"));
     }
 
     #[test]
-    fn invalid_section_still_falls_back_to_defaults_until_validation() {
-        let scope = Scope::new_root(document(json!({ "format": "unknown" })));
-        let loaded = load_config(&scope, &context(None)).expect("load falls back");
-        assert_eq!(loaded.config.format, LogFormat::Compact);
-        assert!(loaded.error.is_some());
-        assert!(validate_candidate(&scope.config(), &context(None)).is_err());
+    fn log_file_comparator_rejects_directory_shaped_paths() {
+        let active = document(json!({ "log_file": "active.log" }));
+        let desired = document(json!({ "log_file": "logs/.." }));
+        let path = ConfigPath::new([NAMESPACE, "log_file"]).expect("valid path");
+        assert!(log_file_comparator(&active, &desired, &path).is_err());
     }
 
     #[test]
-    fn restart_comparator_stays_lexical_and_never_expands_home() {
+    fn restart_comparators_keep_schema_defaults_and_lexical_paths() {
+        let absent = ConfigDocument::new();
+        let explicit_default = document(json!({ "format": "compact", "log_file": null }));
+        let format_path = ConfigPath::new([NAMESPACE, "format"]).expect("valid path");
+        let log_file_path = ConfigPath::new([NAMESPACE, "log_file"]).expect("valid path");
+        assert!(format_comparator(&absent, &explicit_default, &format_path).expect("format"));
+        assert!(log_file_comparator(&absent, &explicit_default, &log_file_path).expect("file"));
+
         let active = document(json!({ "log_file": "~/logs/rcode.log" }));
         let desired = document(json!({ "log_file": "/home/user/logs/rcode.log" }));
-        let path = ConfigPath::new([NAMESPACE, "log_file"]).expect("valid path");
-        assert!(!log_file_comparator(&active, &desired, &path).expect("comparator"));
+        assert!(
+            !log_file_comparator(&active, &desired, &log_file_path).expect("lexical compare")
+        );
     }
 }

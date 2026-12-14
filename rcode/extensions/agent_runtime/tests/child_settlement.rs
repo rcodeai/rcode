@@ -226,7 +226,7 @@ async fn ancestor_cancellation_settles_ordered_unknown_results_for_child_resume(
             let executor = Arc::clone(&executor);
             let store = Arc::clone(&store);
             move |root, providers, _tools| {
-                providers.register(as_provider(provider)).unwrap();
+                providers.declare_provider(as_provider(provider));
                 root.register_service::<dyn rcode_protocol::ToolExecutor>(as_executor(executor))
                     .unwrap();
                 root.register_service::<dyn SessionStore>(store).unwrap();
@@ -246,9 +246,9 @@ async fn ancestor_cancellation_settles_ordered_unknown_results_for_child_resume(
         let child_agent = child_id.lock().unwrap().clone().expect("child started");
         assert!(harness
             .controller
-            .cancel_turn(&session.session_id, Some(&TurnId::new("parent-cancel")))
+            .cancel_turn(common::operation_context(), &session.session_id, Some(&TurnId::new("parent-cancel")))
             .await
-            .expect("cancel root turn"));
+            .expect("cancel root turn").outcome.accepted);
         let cancelled = Harness::next_completion(&mut completed, &TurnId::new("parent-cancel")).await;
         assert_eq!(cancelled.status, TurnCompletionStatus::Cancelled);
         child_executor_dropped.wait().await;
@@ -372,8 +372,19 @@ impl SessionStore for GatedStore {
             .update_session_metadata(session_id, metadata)
             .await
     }
+    async fn patch_session_model(
+        &self,
+        session_id: &SessionId,
+        patch: rcode_protocol::SessionModelPatch,
+    ) -> CoreResult<rcode_protocol::StoreModelPatchOutcome> {
+        self.inner.patch_session_model(session_id, patch).await
+    }
 
-    async fn delete_session(&self, session_id: &SessionId) -> CoreResult<()> {
+
+    async fn delete_session(
+        &self,
+        session_id: &SessionId,
+    ) -> CoreResult<rcode_protocol::StoreDeleteOutcome> {
         self.inner.delete_session(session_id).await
     }
 
@@ -625,7 +636,7 @@ async fn validated_child_append_completes_once_before_cancel_and_resume() {
             let executor = Arc::clone(&executor);
             let store_service = Arc::clone(&store_service);
             move |root, providers, _tools| {
-                providers.register(as_provider(provider)).unwrap();
+                providers.declare_provider(as_provider(provider));
                 root.register_service::<dyn rcode_protocol::ToolExecutor>(as_executor(executor))
                     .unwrap();
                 root.register_service::<dyn SessionStore>(store_service).unwrap();
@@ -644,9 +655,9 @@ async fn validated_child_append_completes_once_before_cancel_and_resume() {
         let child_agent = target_agent.lock().unwrap().clone().expect("target child append");
         assert!(harness
             .controller
-            .cancel_turn(&session.session_id, Some(&TurnId::new("append-cancel")))
+            .cancel_turn(common::operation_context(), &session.session_id, Some(&TurnId::new("append-cancel")))
             .await
-            .expect("cancel root turn"));
+            .expect("cancel root turn").outcome.accepted);
         parent_executor_dropped.wait().await;
         assert_eq!(memory_store.active_lease_count(), 1);
         assert_eq!(started.load(Ordering::SeqCst), 1);
@@ -820,7 +831,7 @@ async fn child_deadline_can_resume_same_id_immediately_under_root_lease() {
             let executor = Arc::clone(&executor);
             let store = Arc::clone(&store);
             move |root, providers, _tools| {
-                providers.register(as_provider(provider)).unwrap();
+                providers.declare_provider(as_provider(provider));
                 root.register_service::<dyn rcode_protocol::ToolExecutor>(as_executor(executor))
                     .unwrap();
                 root.register_service::<dyn SessionStore>(store).unwrap();
@@ -998,7 +1009,7 @@ async fn child_deadline_cancels_blocked_prompt_cache_load_and_reuses_lease() {
         let executor_setup = Arc::clone(&executor);
         let store_setup = Arc::clone(&store);
         let harness = Harness::start(&config, move |root, providers, _tools| {
-            providers.register(as_cache_provider(provider_setup)).unwrap();
+            providers.declare_provider(as_cache_provider(provider_setup));
             root.register_service::<dyn rcode_protocol::ToolExecutor>(as_executor(executor_setup))
                 .unwrap();
             root.register_service::<dyn SessionStore>(as_store(store_setup))
@@ -1166,7 +1177,7 @@ async fn child_deadline_surfaces_task_append_failure_and_blocks_same_turn_resume
             let provider = Arc::clone(&provider);
             let executor = Arc::clone(&executor);
             move |root, providers, _tools| {
-                providers.register(as_provider(provider)).unwrap();
+                providers.declare_provider(as_provider(provider));
                 root.register_service::<dyn rcode_protocol::ToolExecutor>(as_executor(executor))
                     .unwrap();
                 root.register_service::<dyn SessionStore>(Arc::clone(&gated_store))
@@ -1346,7 +1357,7 @@ async fn ancestor_drop_surfaces_suspended_final_assistant_failure_at_root_settle
             let provider = Arc::clone(&provider);
             let executor = Arc::clone(&executor);
             move |root, providers, _tools| {
-                providers.register(as_provider(provider)).unwrap();
+                providers.declare_provider(as_provider(provider));
                 root.register_service::<dyn rcode_protocol::ToolExecutor>(as_executor(executor))
                     .unwrap();
                 root.register_service::<dyn SessionStore>(Arc::clone(&gated_store))
@@ -1370,11 +1381,12 @@ async fn ancestor_drop_surfaces_suspended_final_assistant_failure_at_root_settle
         assert!(harness
             .controller
             .cancel_turn(
+                common::operation_context(),
                 &session.session_id,
                 Some(&TurnId::new("assistant-append-cancel")),
             )
             .await
-            .expect("cancel ancestor turn"));
+            .expect("cancel ancestor turn").outcome.accepted);
         parent_executor_dropped.wait().await;
         assert_eq!(memory_store.lease_releases(), releases_before);
         let completion_while_suspended = completed.recv().now_or_never();
@@ -1473,7 +1485,7 @@ async fn cancellation_during_tool_call_append_never_dispatches_and_records_known
             let provider = Arc::clone(&provider);
             let executor = Arc::clone(&executor);
             move |root, providers, _tools| {
-                providers.register(as_provider(provider)).unwrap();
+                providers.declare_provider(as_provider(provider));
                 root.register_service::<dyn rcode_protocol::ToolExecutor>(as_executor(executor))
                     .unwrap();
                 root.register_service::<dyn SessionStore>(Arc::clone(&gated_store))
@@ -1503,11 +1515,12 @@ async fn cancellation_during_tool_call_append_never_dispatches_and_records_known
         assert!(harness
             .controller
             .cancel_turn(
+                common::operation_context(),
                 &session.session_id,
                 Some(&TurnId::new("pending-tool-cancel")),
             )
             .await
-            .expect("cancel turn during assistant append"));
+            .expect("cancel turn during assistant append").outcome.accepted);
         let completion_while_suspended = completed.recv().now_or_never();
         release_append.open();
         assert!(

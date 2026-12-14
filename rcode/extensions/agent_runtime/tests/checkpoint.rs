@@ -10,6 +10,7 @@ use common::{
     as_cache_provider, as_executor, as_provider, as_store, config_document, ok_results,
     subagent_spec, text_response, tool_call, tool_response, within, FakeExecutor, FakeProvider,
     Gate, MemoryStore, PromptCacheOutcome, PromptCacheProvider, PromptCacheRespond, Respond,
+    TestProviderPlugin,
 };
 use rcode_agent_runtime::{create_extension, AgentRuntimeConfig};
 use rcode_core::{
@@ -20,8 +21,8 @@ use rcode_core::{
 use rcode_protocol::{
     hooks, keys, topics, AgentContextState, AgentId, AgentMailboxMessage, ArtifactEntry,
     ArtifactStore, ContextMode, PromptCacheBinding, PromptCacheCandidate, PromptCacheStrategy,
-    ProviderRegistry, Role, SessionController, SessionId, SessionMeta, SessionLease, SessionStore,
-    SubagentSpawner, TokenMeasurements, ToolRegistry, TurnCompletionStatus, TurnId,
+    Role, SessionController, SessionId, SessionMeta, SessionLease, SessionStore, SubagentSpawner,
+    TokenMeasurements, ToolRegistry, TurnCompletionStatus, TurnId,
     TurnSubmittedEvent,
 };
 use std::collections::BTreeMap;
@@ -48,7 +49,14 @@ fn build_engine(
     provider: Option<Arc<FakeProvider>>,
 ) -> (Engine, Scope, Arc<dyn Extension>) {
     let extension = create_extension().expect("agent runtime factory");
+    let provider_plugin = Arc::new(TestProviderPlugin::default());
+    if let Some(provider) = provider {
+        provider_plugin.declare_provider(as_provider(provider));
+    }
+    let provider_plugin_extension: Arc<dyn Extension> = provider_plugin;
     let engine = EngineBuilder::new()
+        .register_arc(provider_plugin_extension)
+        .expect("register test provider plugin")
         .register_arc(Arc::clone(&extension))
         .expect("register extension")
         .with_initial_config(config_document(config))
@@ -64,14 +72,6 @@ fn build_engine(
         root.register_service::<dyn SessionStore>(as_store(Arc::clone(store)))
             .expect("session store service");
     }
-    let providers = Arc::new(ProviderRegistry::new());
-    if let Some(provider) = provider {
-        providers
-            .register(as_provider(provider))
-            .expect("provider registration");
-    }
-    root.register_service::<ProviderRegistry>(providers)
-        .expect("provider registry service");
     root.register_service::<ToolRegistry>(Arc::new(ToolRegistry::new()))
         .expect("tool registry service");
     (engine, root, extension)
@@ -135,6 +135,7 @@ fn completion(
 }
 
 async fn submit(root: &Scope, session_id: &SessionId, turn: &str, input: &str) {
+    let operation_id = common::operation_id();
     root.event_bus()
         .publish(
             &topics::SESSION_TURN_SUBMITTED,
@@ -146,6 +147,7 @@ async fn submit(root: &Scope, session_id: &SessionId, turn: &str, input: &str) {
                 turn_id: TurnId::new(turn),
                 input: input.to_string(),
                 source_frontend: "test".to_string(),
+                operation_id: Some(operation_id),
             },
         )
         .await
@@ -189,14 +191,11 @@ async fn participation_is_structural_and_capture_requires_completed_quiescence()
             .quiesce(&root, QuiescePhase::StopIngress)
             .await
             .expect("stop ingress");
-        let admitted = controller
-            .create_session(Some("admitted".to_string()), Vec::new(), BTreeMap::new())
-            .await
-            .expect("create after StopIngress must remain admitted");
+        let admitted = controller.create_session(common::operation_context(), Some("admitted".to_string()), Vec::new(), BTreeMap::new()).await.expect("create after StopIngress must remain admitted").outcome;
         assert!(
             matches!(
                 controller
-                    .attach_session(&SessionId::new("missing"))
+                    .attach_session(common::operation_context(), &SessionId::new("missing"))
                     .await
                     .expect_err("missing session attach"),
                 CoreError::External { .. }
@@ -205,14 +204,14 @@ async fn participation_is_structural_and_capture_requires_completed_quiescence()
         );
         assert!(matches!(
             controller
-                .close_session(&SessionId::new("missing"), "missing".to_string())
+                .close_session(common::operation_context(), &SessionId::new("missing"), "missing".to_string())
                 .await
                 .expect_err("missing session close"),
             CoreError::Config(_)
         ));
         assert!(matches!(
             controller
-                .cancel_turn(&SessionId::new("missing"), None)
+                .cancel_turn(common::operation_context(), &SessionId::new("missing"), None)
                 .await
                 .expect_err("missing session cancel"),
             CoreError::Config(_)
@@ -223,10 +222,7 @@ async fn participation_is_structural_and_capture_requires_completed_quiescence()
             .quiesce(&root, QuiescePhase::DrainProducers)
             .await
             .expect("drain producers");
-        let second = controller
-            .create_session(Some("admitted-during-drain".to_string()), Vec::new(), BTreeMap::new())
-            .await
-            .expect("create during DrainProducers must remain admitted");
+        let second = controller.create_session(common::operation_context(), Some("admitted-during-drain".to_string()), Vec::new(), BTreeMap::new()).await.expect("create during DrainProducers must remain admitted").outcome;
 
         // `DrainObservers` installs the durable seal first; later controller calls are cancelled.
         extension
@@ -234,20 +230,16 @@ async fn participation_is_structural_and_capture_requires_completed_quiescence()
             .await
             .expect("drain observers");
         for error in [
-            controller
-                .create_session(None, Vec::new(), BTreeMap::new())
+            controller.create_session(common::operation_context(), None, Vec::new(), BTreeMap::new())
                 .await
                 .expect_err("create after the final seal"),
-            controller
-                .attach_session(&SessionId::new("missing"))
+            controller.attach_session(common::operation_context(), &SessionId::new("missing"))
                 .await
                 .expect_err("attach after the final seal"),
-            controller
-                .close_session(&SessionId::new("missing"), "sealed".to_string())
+            controller.close_session(common::operation_context(), &SessionId::new("missing"), "sealed".to_string())
                 .await
                 .expect_err("close after the final seal"),
-            controller
-                .cancel_turn(&SessionId::new("missing"), None)
+            controller.cancel_turn(common::operation_context(), &SessionId::new("missing"), None)
                 .await
                 .expect_err("cancel after the final seal"),
         ] {
@@ -353,9 +345,7 @@ async fn stop_ingress_keeps_admission_open_and_drain_producers_drains_late_work(
             ..AgentRuntimeConfig::default()
         };
         let harness = common::Harness::start(&config, |root, providers, _tools| {
-            providers
-                .register(as_provider(Arc::clone(&provider)))
-                .expect("provider registration");
+            providers.declare_provider(as_provider(Arc::clone(&provider)));
             root.register_service::<dyn SessionStore>(as_store(Arc::clone(&store)))
                 .expect("session store service");
         })
@@ -386,33 +376,34 @@ async fn stop_ingress_keeps_admission_open_and_drain_producers_drains_late_work(
         // `StopIngress` returns promptly and seals nothing.
         harness.quiesce(QuiescePhase::StopIngress).await;
         let late_session = harness
-            .controller
-            .create_session(Some("late-session".to_string()), Vec::new(), BTreeMap::new())
-            .await
-            .expect("create after StopIngress must remain admitted");
+            .controller.create_session(common::operation_context(), Some("late-session".to_string()), Vec::new(), BTreeMap::new()).await.expect("create after StopIngress must remain admitted").outcome;
         assert!(
             matches!(
                 harness
                     .controller
-                    .attach_session(&SessionId::new("missing"))
+                    .attach_session(common::operation_context(), &SessionId::new("missing"))
                     .await
                     .expect_err("attach after StopIngress"),
                 CoreError::External { .. }
             ),
             "attach after StopIngress must reach the store, not the seal"
         );
+        let (close_operation, close_operation_id) = common::operation_context_with_id();
+        let close = harness
+            .controller
+            .close_session(
+                close_operation,
+                &SessionId::new("missing"),
+                "missing".to_string(),
+            )
+            .await
+            .expect("close after StopIngress remains admitted");
+        assert_eq!(close.operation_id, close_operation_id);
+        assert!(!close.outcome.closed);
         assert!(matches!(
             harness
                 .controller
-                .close_session(&SessionId::new("missing"), "missing".to_string())
-                .await
-                .expect_err("close after StopIngress"),
-            CoreError::Config(_)
-        ));
-        assert!(matches!(
-            harness
-                .controller
-                .cancel_turn(&SessionId::new("missing"), None)
+                .cancel_turn(common::operation_context(), &SessionId::new("missing"), None)
                 .await
                 .expect_err("cancel after StopIngress"),
             CoreError::Config(_)
@@ -507,23 +498,19 @@ async fn stop_ingress_keeps_admission_open_and_drain_producers_drains_late_work(
         harness.quiesce(QuiescePhase::DrainObservers).await;
         for error in [
             harness
-                .controller
-                .create_session(None, Vec::new(), BTreeMap::new())
+                .controller.create_session(common::operation_context(), None, Vec::new(), BTreeMap::new())
                 .await
                 .expect_err("create after the final seal"),
             harness
-                .controller
-                .attach_session(&SessionId::new("missing"))
+                .controller.attach_session(common::operation_context(), &SessionId::new("missing"))
                 .await
                 .expect_err("attach after the final seal"),
             harness
-                .controller
-                .close_session(&SessionId::new("missing"), "sealed".to_string())
+                .controller.close_session(common::operation_context(), &SessionId::new("missing"), "sealed".to_string())
                 .await
                 .expect_err("close after the final seal"),
             harness
-                .controller
-                .cancel_turn(&SessionId::new("missing"), None)
+                .controller.cancel_turn(common::operation_context(), &SessionId::new("missing"), None)
                 .await
                 .expect_err("cancel after the final seal"),
         ] {
@@ -620,9 +607,7 @@ async fn drain_producers_fences_a_queued_trusted_publication_before_declaring_qu
             ..AgentRuntimeConfig::default()
         };
         let harness = common::Harness::start(&config, |root, providers, _tools| {
-            providers
-                .register(as_provider(Arc::clone(&provider)))
-                .expect("provider registration");
+            providers.declare_provider(as_provider(Arc::clone(&provider)));
             root.register_service::<dyn SessionStore>(as_store(Arc::clone(&store)))
                 .expect("session store service");
         })
@@ -736,23 +721,19 @@ async fn drain_producers_fences_a_queued_trusted_publication_before_declaring_qu
         harness.quiesce(QuiescePhase::DrainObservers).await;
         for error in [
             harness
-                .controller
-                .create_session(None, Vec::new(), BTreeMap::new())
+                .controller.create_session(common::operation_context(), None, Vec::new(), BTreeMap::new())
                 .await
                 .expect_err("create after the final seal"),
             harness
-                .controller
-                .attach_session(&SessionId::new("missing"))
+                .controller.attach_session(common::operation_context(), &SessionId::new("missing"))
                 .await
                 .expect_err("attach after the final seal"),
             harness
-                .controller
-                .close_session(&SessionId::new("missing"), "sealed".to_string())
+                .controller.close_session(common::operation_context(), &SessionId::new("missing"), "sealed".to_string())
                 .await
                 .expect_err("close after the final seal"),
             harness
-                .controller
-                .cancel_turn(&SessionId::new("missing"), None)
+                .controller.cancel_turn(common::operation_context(), &SessionId::new("missing"), None)
                 .await
                 .expect_err("cancel after the final seal"),
         ] {
@@ -808,9 +789,7 @@ async fn pre_seal_controller_calls_settle_and_post_seal_calls_are_cancelled() {
             ..AgentRuntimeConfig::default()
         };
         let harness = common::Harness::start(&config, |root, providers, _tools| {
-            providers
-                .register(as_provider(Arc::clone(&provider)))
-                .expect("provider registration");
+            providers.declare_provider(as_provider(Arc::clone(&provider)));
             root.register_service::<dyn SessionStore>(as_store(Arc::clone(&store)))
                 .expect("session store service");
         })
@@ -836,27 +815,17 @@ async fn pre_seal_controller_calls_settle_and_post_seal_calls_are_cancelled() {
             .await
             .expect("store an attachable session");
         let attached = harness
-            .controller
-            .attach_session(&stored.session_id)
-            .await
-            .expect("attach after StopIngress is admitted");
+            .controller.attach_session(common::operation_context(), &stored.session_id).await.expect("attach after StopIngress is admitted").outcome;
         assert_eq!(attached, stored);
         let created = harness
-            .controller
-            .create_session(
-                Some("created-late".to_string()),
-                Vec::new(),
-                BTreeMap::new(),
-            )
-            .await
-            .expect("create after StopIngress is admitted");
+            .controller.create_session(common::operation_context(), Some("created-late".to_string()), Vec::new(), BTreeMap::new()).await.expect("create after StopIngress is admitted").outcome;
 
         // `cancel_turn` admitted in the window is user intent and settles normally.
         assert!(harness
             .controller
-            .cancel_turn(&session.session_id, Some(&TurnId::new("cancelled-turn")))
+            .cancel_turn(common::operation_context(), &session.session_id, Some(&TurnId::new("cancelled-turn")))
             .await
-            .expect("cancel after StopIngress is admitted"));
+            .expect("cancel after StopIngress is admitted").outcome.accepted);
         let completion =
             common::Harness::next_completion(&mut completed, &TurnId::new("cancelled-turn"))
                 .await;
@@ -864,8 +833,7 @@ async fn pre_seal_controller_calls_settle_and_post_seal_calls_are_cancelled() {
 
         // An admitted `close_session` leaves the session stored-only, not restorable live.
         harness
-            .controller
-            .close_session(&session.session_id, "user-close".to_string())
+            .controller.close_session(common::operation_context(), &session.session_id, "user-close".to_string())
             .await
             .expect("close after StopIngress is admitted");
         let closed_event = closed.recv().await.expect("session.closed from the admitted close");
@@ -876,23 +844,19 @@ async fn pre_seal_controller_calls_settle_and_post_seal_calls_are_cancelled() {
         harness.quiesce(QuiescePhase::DrainObservers).await;
         for error in [
             harness
-                .controller
-                .create_session(None, Vec::new(), BTreeMap::new())
+                .controller.create_session(common::operation_context(), None, Vec::new(), BTreeMap::new())
                 .await
                 .expect_err("create after the final seal"),
             harness
-                .controller
-                .attach_session(&stored.session_id)
+                .controller.attach_session(common::operation_context(), &stored.session_id)
                 .await
                 .expect_err("attach after the final seal"),
             harness
-                .controller
-                .close_session(&stored.session_id, "sealed".to_string())
+                .controller.close_session(common::operation_context(), &stored.session_id, "sealed".to_string())
                 .await
                 .expect_err("close after the final seal"),
             harness
-                .controller
-                .cancel_turn(&stored.session_id, None)
+                .controller.cancel_turn(common::operation_context(), &stored.session_id, None)
                 .await
                 .expect_err("cancel after the final seal"),
         ] {
@@ -991,9 +955,7 @@ async fn drain_producers_waits_for_a_subagent_spawned_after_stop_ingress() {
         let harness = common::Harness::start(&config, {
             let parent_turn = parent_turn.clone();
             move |root, providers, _tools| {
-                providers
-                    .register(as_provider(Arc::clone(&setup_provider)))
-                    .expect("provider registration");
+                providers.declare_provider(as_provider(Arc::clone(&setup_provider)));
                 root.hooks()
                     .register(&hooks::SESSION_AFTER_TURN, 0, move |scope, payload| {
                         let fire = payload.event.turn_id == parent_turn;
@@ -1075,7 +1037,7 @@ async fn drain_producers_waits_for_a_subagent_spawned_after_stop_ingress() {
         assert!(matches!(
             harness
                 .controller
-                .create_session(None, Vec::new(), BTreeMap::new())
+                .create_session(common::operation_context(), None, Vec::new(), BTreeMap::new())
                 .await
                 .expect_err("create after the final seal"),
             CoreError::Cancelled
@@ -1188,20 +1150,11 @@ async fn external_round_trip_restores_ids_mailboxes_artifacts_and_current_config
             .expect("completed subscription");
         let run = tokio::spawn(async move { engine.run().await });
 
-        let live_a = controller
-            .create_session(Some("alpha".to_string()), vec!["tag".to_string()], BTreeMap::new())
-            .await
-            .expect("live alpha");
+        let live_a = controller.create_session(common::operation_context(), Some("alpha".to_string()), vec!["tag".to_string()], BTreeMap::new()).await.expect("live alpha").outcome;
         created.recv().await.expect("alpha created event");
-        let live_b = controller
-            .create_session(Some("beta".to_string()), Vec::new(), BTreeMap::new())
-            .await
-            .expect("live beta");
+        let live_b = controller.create_session(common::operation_context(), Some("beta".to_string()), Vec::new(), BTreeMap::new()).await.expect("live beta").outcome;
         created.recv().await.expect("beta created event");
-        let stored_only = controller
-            .create_session(Some("closed".to_string()), Vec::new(), BTreeMap::new())
-            .await
-            .expect("stored-only candidate");
+        let stored_only = controller.create_session(common::operation_context(), Some("closed".to_string()), Vec::new(), BTreeMap::new()).await.expect("stored-only candidate").outcome;
         created.recv().await.expect("closed candidate created event");
 
         submit(&root, &live_a.session_id, "turn-a", "hello-a").await;
@@ -1210,8 +1163,7 @@ async fn external_round_trip_restores_ids_mailboxes_artifacts_and_current_config
         assert_eq!(completion.status, TurnCompletionStatus::Completed);
         assert_eq!(completion.final_content.as_deref(), Some("echo:hello-a"));
 
-        controller
-            .close_session(&stored_only.session_id, "stored-only".to_string())
+        controller.close_session(common::operation_context(), &stored_only.session_id, "stored-only".to_string())
             .await
             .expect("close stored-only session");
         wait_for_idle_leases(&store).await;
@@ -1351,10 +1303,7 @@ async fn external_round_trip_restores_ids_mailboxes_artifacts_and_current_config
         );
 
         let attach_loads = store_restore.load_session_calls();
-        let attached = controller2
-            .attach_session(&live_a.session_id)
-            .await
-            .expect("restored handle attach is idempotent");
+        let attached = controller2.attach_session(common::operation_context(), &live_a.session_id).await.expect("restored handle attach is idempotent").outcome;
         assert_eq!(attached.session_id, live_a.session_id);
         assert_eq!(
             store_restore.load_session_calls(),
@@ -1363,8 +1312,7 @@ async fn external_round_trip_restores_ids_mailboxes_artifacts_and_current_config
         );
         assert_no_event(&mut created2).await;
 
-        match controller2
-            .create_session(None, Vec::new(), BTreeMap::new())
+        match controller2.create_session(common::operation_context(), None, Vec::new(), BTreeMap::new())
             .await
             .expect_err("current max_concurrent_sessions must govern new creates")
         {
@@ -1376,10 +1324,7 @@ async fn external_round_trip_restores_ids_mailboxes_artifacts_and_current_config
         }
 
         // A stored-only external session stays non-live until the normal leased attach path.
-        let restored_stored_only = controller2
-            .attach_session(&stored_only.session_id)
-            .await
-            .expect("stored-only external session attaches through load_session");
+        let restored_stored_only = controller2.attach_session(common::operation_context(), &stored_only.session_id).await.expect("stored-only external session attaches through load_session").outcome;
         assert_eq!(restored_stored_only.session_id, stored_only.session_id);
         assert_eq!(restored_stored_only.title, stored_only.title);
         assert_eq!(
@@ -1388,8 +1333,7 @@ async fn external_round_trip_restores_ids_mailboxes_artifacts_and_current_config
             "stored-only attach performs exactly one standalone leased read"
         );
         assert_no_event(&mut created2).await;
-        controller2
-            .close_session(&stored_only.session_id, "stored-only".to_string())
+        controller2.close_session(common::operation_context(), &stored_only.session_id, "stored-only".to_string())
             .await
             .expect("close re-attached stored-only session");
 
@@ -1502,23 +1446,15 @@ async fn fallback_round_trip_restores_complete_store_and_stored_only_sessions() 
         };
         let provider = FakeProvider::new("fake", echo_responder());
         let harness = common::Harness::start(&config, |_root, providers, _tools| {
-            providers
-                .register(as_provider(Arc::clone(&provider)))
-                .expect("provider registration");
+            providers.declare_provider(as_provider(Arc::clone(&provider)));
         })
         .await;
 
         let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
         let live = harness
-            .controller
-            .create_session(Some("live-title".to_string()), vec!["tag".to_string()], BTreeMap::new())
-            .await
-            .expect("live session");
+            .controller.create_session(common::operation_context(), Some("live-title".to_string()), vec!["tag".to_string()], BTreeMap::new()).await.expect("live session").outcome;
         let stored_only = harness
-            .controller
-            .create_session(Some("stored-title".to_string()), Vec::new(), BTreeMap::new())
-            .await
-            .expect("stored-only session");
+            .controller.create_session(common::operation_context(), Some("stored-title".to_string()), Vec::new(), BTreeMap::new()).await.expect("stored-only session").outcome;
 
         submit(&harness.root, &live.session_id, "live-turn", "live-question").await;
         let completion =
@@ -1550,8 +1486,7 @@ async fn fallback_round_trip_restores_complete_store_and_stored_only_sessions() 
         assert_eq!(live_summary.root_turns, 1);
         assert_eq!(stored_summary.root_turns, 1);
         harness
-            .controller
-            .close_session(&stored_only.session_id, "keep-stored".to_string())
+            .controller.close_session(common::operation_context(), &stored_only.session_id, "keep-stored".to_string())
             .await
             .expect("close stored-only session");
 
@@ -1632,25 +1567,32 @@ async fn fallback_round_trip_restores_complete_store_and_stored_only_sessions() 
         harness.stop().await;
 
         // Restore into a fresh fallback-only runtime and prove the store is complete.
-        let root = Scope::new_root(config_document(&config));
-        let providers = Arc::new(ProviderRegistry::new());
+        let provider_plugin = Arc::new(TestProviderPlugin::default());
         let provider_restore = FakeProvider::new("fake", echo_responder());
-        providers
-            .register(as_provider(Arc::clone(&provider_restore)))
-            .expect("provider registration");
-        root.register_service::<ProviderRegistry>(providers)
-            .expect("provider registry");
+        provider_plugin.declare_provider(as_provider(Arc::clone(&provider_restore)));
+        let provider_plugin_extension: Arc<dyn Extension> = provider_plugin.clone();
+        let extension = create_extension().expect("factory");
+        let engine = EngineBuilder::new()
+            .register_arc(provider_plugin_extension)
+            .expect("register test provider plugin")
+            .register_arc(Arc::clone(&extension))
+            .expect("register agent runtime")
+            .with_initial_config(config_document(&config))
+            .with_root_checkpoint_participation(CheckpointParticipation::Stateless)
+            .build()
+            .expect("build restore engine");
+        let root = engine.root_scope();
+        let backend: Arc<dyn CheckpointBackend> =
+            Arc::new(InMemoryCheckpointBackend::new());
+        root.register_service::<dyn CheckpointBackend>(backend)
+            .expect("checkpoint backend");
         root.register_service::<ToolRegistry>(Arc::new(ToolRegistry::new()))
             .expect("tool registry");
         let mut created = root
             .event_bus()
             .subscribe(&topics::SESSION_CREATED, ScopeFilter::All)
             .expect("created subscription");
-        let extension = create_extension().expect("factory");
-        extension.init(&root).await.expect("restore init");
-        root.config_store()
-            .freeze_startup()
-            .expect("freeze startup configuration");
+        engine.init().await.expect("restore engine init");
         let restored_participant = participant_of(&extension);
         let prepared = restored_participant
             .prepare_restore(&root, 2, &payload)
@@ -1670,10 +1612,7 @@ async fn fallback_round_trip_restores_complete_store_and_stored_only_sessions() 
         assert_eq!(active[0].session_id, live.session_id);
         assert_eq!(active[0].title, live.title);
 
-        let stored_meta = controller
-            .attach_session(&stored_only.session_id)
-            .await
-            .expect("stored-only session remains attachable from the restored fallback store");
+        let stored_meta = controller.attach_session(common::operation_context(), &stored_only.session_id).await.expect("stored-only session remains attachable from the restored fallback store").outcome;
         assert_eq!(stored_meta.session_id, stored_only.session_id);
         assert_eq!(stored_meta.title, stored_only.title);
         assert_no_event(&mut created).await;
@@ -1853,9 +1792,7 @@ async fn fallback_checkpoint_restore_resumes_registered_child_with_history() {
         }));
         let executor_for_setup = Arc::clone(&executor);
         let harness = common::Harness::start(&config, move |root, providers, _tools| {
-            providers
-                .register(as_provider(Arc::clone(&provider)))
-                .expect("provider registration");
+            providers.declare_provider(as_provider(Arc::clone(&provider)));
             root.register_service::<dyn rcode_protocol::ToolExecutor>(as_executor(
                 executor_for_setup,
             ))
@@ -1904,22 +1841,29 @@ async fn fallback_checkpoint_restore_resumes_registered_child_with_history() {
         *child_task.lock().unwrap() = "child resumed task".to_string();
         harness.stop().await;
 
-        let root = Scope::new_root(config_document(&config));
-        let providers = Arc::new(ProviderRegistry::new());
-        providers
-            .register(as_provider(Arc::clone(&provider_restore)))
-            .expect("restored provider registration");
-        root.register_service::<ProviderRegistry>(providers)
-            .expect("provider registry service");
+        let provider_plugin = Arc::new(TestProviderPlugin::default());
+        provider_plugin.declare_provider(as_provider(Arc::clone(&provider_restore)));
+        let provider_plugin_extension: Arc<dyn Extension> = provider_plugin;
+        let extension = create_extension().expect("agent runtime factory");
+        let engine = EngineBuilder::new()
+            .register_arc(provider_plugin_extension)
+            .expect("register test provider plugin")
+            .register_arc(Arc::clone(&extension))
+            .expect("register agent runtime")
+            .with_initial_config(config_document(&config))
+            .with_root_checkpoint_participation(CheckpointParticipation::Stateless)
+            .build()
+            .expect("build restore engine");
+        let root = engine.root_scope();
+        let backend: Arc<dyn CheckpointBackend> =
+            Arc::new(InMemoryCheckpointBackend::new());
+        root.register_service::<dyn CheckpointBackend>(backend)
+            .expect("checkpoint backend");
         root.register_service::<ToolRegistry>(Arc::new(ToolRegistry::new()))
             .expect("tool registry service");
         root.register_service::<dyn rcode_protocol::ToolExecutor>(as_executor(executor))
             .expect("restored tool executor service");
-        let extension = create_extension().expect("agent runtime factory");
-        extension.init(&root).await.expect("restore init");
-        root.config_store()
-            .freeze_startup()
-            .expect("freeze startup configuration");
+        engine.init().await.expect("restore engine init");
         let participant = participant_of(&extension);
         let prepared = participant
             .prepare_restore(&root, 2, &payload)
@@ -2451,10 +2395,7 @@ async fn forced_shutdown_skips_checkpoint_preparation() {
             .require_service::<dyn SessionController>()
             .expect("controller");
         let run = tokio::spawn(async move { engine.run().await });
-        let session = controller
-            .create_session(None, Vec::new(), BTreeMap::new())
-            .await
-            .expect("create session");
+        let session = controller.create_session(common::operation_context(), None, Vec::new(), BTreeMap::new()).await.expect("create session").outcome;
 
         root.request_forced_shutdown();
         run.await
@@ -2522,14 +2463,7 @@ async fn graceful_shutdown_waits_for_an_active_nested_subagent_before_commit() {
             .expect("spawner");
         let run = tokio::spawn(async move { engine.run().await });
 
-        let session = controller
-            .create_session(
-                Some("nested-drain".to_string()),
-                Vec::new(),
-                BTreeMap::new(),
-            )
-            .await
-            .expect("session");
+        let session = controller.create_session(common::operation_context(), Some("nested-drain".to_string()), Vec::new(), BTreeMap::new()).await.expect("session").outcome;
         let lease = store
             .lease_session(&session.session_id)
             .await
@@ -2570,7 +2504,7 @@ async fn graceful_shutdown_waits_for_an_active_nested_subagent_before_commit() {
         // has waited for every admitted turn and nested tree. While the child still holds its
         // quota, a controller call is admitted through to the store instead of being rejected.
         let probe = SessionId::new("shutdown-seal-probe");
-        match controller.attach_session(&probe).await {
+        match controller.attach_session(common::operation_context(), &probe).await {
             Err(CoreError::External { .. }) => {}
             other => panic!(
                 "graceful preparation must keep controller admission open while the child runs: \
@@ -2621,7 +2555,7 @@ async fn graceful_shutdown_waits_for_an_active_nested_subagent_before_commit() {
         assert_eq!(provider.call_count(), 1);
         assert!(
             matches!(
-                controller.attach_session(&probe).await,
+                controller.attach_session(common::operation_context(), &probe).await,
                 Err(CoreError::Cancelled)
             ),
             "the completed graceful drain leaves the internal seal installed"
@@ -2719,12 +2653,7 @@ async fn drain_observers_waits_for_an_in_flight_admitted_lifecycle_call() {
         let entered = store.create_entered();
         let controller = Arc::clone(&harness.controller);
         let create = tokio::spawn(async move {
-            controller
-                .create_session(
-                    Some("in-flight-created".to_string()),
-                    Vec::new(),
-                    BTreeMap::new(),
-                )
+            controller.create_session(common::operation_context(), Some("in-flight-created".to_string()), Vec::new(), BTreeMap::new())
                 .await
         });
         entered.wait().await;
@@ -2754,7 +2683,7 @@ async fn drain_observers_waits_for_an_in_flight_admitted_lifecycle_call() {
         assert!(matches!(
             harness
                 .controller
-                .create_session(None, Vec::new(), BTreeMap::new())
+                .create_session(common::operation_context(), None, Vec::new(), BTreeMap::new())
                 .await
                 .expect_err("create after the final seal"),
             CoreError::Cancelled
@@ -2770,7 +2699,7 @@ async fn drain_observers_waits_for_an_in_flight_admitted_lifecycle_call() {
             .map(|entry| entry["session_id"].as_str().expect("session id").to_string())
             .collect();
         live_ids.sort();
-        let mut expected = vec![base.session_id.0.clone(), created.session_id.0.clone()];
+        let mut expected = vec![base.session_id.0.clone(), created.outcome.session_id.0.clone()];
         expected.sort();
         assert_eq!(
             live_ids, expected,
@@ -2812,9 +2741,7 @@ async fn drain_producers_waits_for_a_controller_call_admitted_during_the_phase()
             ..AgentRuntimeConfig::default()
         };
         let harness = common::Harness::start(&config, |root, providers, _tools| {
-            providers
-                .register(as_provider(Arc::clone(&provider)))
-                .expect("provider registration");
+            providers.declare_provider(as_provider(Arc::clone(&provider)));
             root.register_service::<dyn SessionStore>(as_store(Arc::clone(&store)))
                 .expect("session store service");
         })
@@ -2843,12 +2770,7 @@ async fn drain_producers_waits_for_a_controller_call_admitted_during_the_phase()
         let create_entered = store.create_entered();
         let controller = Arc::clone(&harness.controller);
         let create = tokio::spawn(async move {
-            controller
-                .create_session(
-                    Some("during-drain".to_string()),
-                    Vec::new(),
-                    BTreeMap::new(),
-                )
+            controller.create_session(common::operation_context(), Some("during-drain".to_string()), Vec::new(), BTreeMap::new())
                 .await
         });
         create_entered.wait().await;
@@ -2876,23 +2798,19 @@ async fn drain_producers_waits_for_a_controller_call_admitted_during_the_phase()
         harness.quiesce(QuiescePhase::DrainObservers).await;
         for error in [
             harness
-                .controller
-                .create_session(None, Vec::new(), BTreeMap::new())
+                .controller.create_session(common::operation_context(), None, Vec::new(), BTreeMap::new())
                 .await
                 .expect_err("create after the final seal"),
             harness
-                .controller
-                .attach_session(&SessionId::new("missing"))
+                .controller.attach_session(common::operation_context(), &SessionId::new("missing"))
                 .await
                 .expect_err("attach after the final seal"),
             harness
-                .controller
-                .close_session(&SessionId::new("missing"), "sealed".to_string())
+                .controller.close_session(common::operation_context(), &SessionId::new("missing"), "sealed".to_string())
                 .await
                 .expect_err("close after the final seal"),
             harness
-                .controller
-                .cancel_turn(&SessionId::new("missing"), None)
+                .controller.cancel_turn(common::operation_context(), &SessionId::new("missing"), None)
                 .await
                 .expect_err("cancel after the final seal"),
         ] {
@@ -2909,7 +2827,7 @@ async fn drain_producers_waits_for_a_controller_call_admitted_during_the_phase()
             .map(|entry| entry["session_id"].as_str().expect("session id").to_string())
             .collect();
         live_ids.sort();
-        let mut expected = vec![session.session_id.0.clone(), created.session_id.0.clone()];
+        let mut expected = vec![session.session_id.0.clone(), created.outcome.session_id.0.clone()];
         expected.sort();
         assert_eq!(
             live_ids, expected,
@@ -2959,8 +2877,13 @@ async fn prompt_cache_fallback_checkpoint_restores_without_cache_records() {
         });
         let provider = PromptCacheProvider::new("checkpoint-cache", responder);
         let backend = Arc::new(InMemoryCheckpointBackend::new());
+        let provider_plugin = Arc::new(TestProviderPlugin::default());
+        provider_plugin.declare_provider(as_cache_provider(Arc::clone(&provider)));
+        let provider_plugin_extension: Arc<dyn Extension> = provider_plugin;
 
         let engine = EngineBuilder::new()
+            .register_arc(provider_plugin_extension)
+            .expect("register test provider plugin")
             .register_arc(create_extension().expect("agent_runtime factory"))
             .expect("register agent_runtime")
             .with_initial_config(config_document(&config))
@@ -2973,12 +2896,6 @@ async fn prompt_cache_fallback_checkpoint_restores_without_cache_records() {
         let backend_service: Arc<dyn CheckpointBackend> = backend.clone();
         root.register_service::<dyn CheckpointBackend>(backend_service)
             .expect("register checkpoint backend");
-        let providers = Arc::new(ProviderRegistry::new());
-        providers
-            .register(as_cache_provider(Arc::clone(&provider)))
-            .expect("register prompt-cache provider");
-        root.register_service::<ProviderRegistry>(providers)
-            .expect("register provider registry");
         root.register_service::<ToolRegistry>(Arc::new(ToolRegistry::new()))
             .expect("register tool registry");
 
@@ -2987,10 +2904,7 @@ async fn prompt_cache_fallback_checkpoint_restores_without_cache_records() {
         let controller = root
             .require_service::<dyn SessionController>()
             .expect("session controller");
-        let session = controller
-            .create_session(None, Vec::new(), BTreeMap::new())
-            .await
-            .expect("create fallback session");
+        let session = controller.create_session(common::operation_context(), None, Vec::new(), BTreeMap::new()).await.expect("create fallback session").outcome;
         let mut completed = root
             .event_bus()
             .subscribe(&topics::SESSION_TURN_COMPLETED, ScopeFilter::All)
@@ -3040,7 +2954,12 @@ async fn prompt_cache_fallback_checkpoint_restores_without_cache_records() {
         assert_eq!(payload_value["store_mode"], "fallback");
         assert!(!payload_value.to_string().contains(&binding.digest));
 
+        let provider_plugin = Arc::new(TestProviderPlugin::default());
+        provider_plugin.declare_provider(as_cache_provider(Arc::clone(&provider)));
+        let provider_plugin_extension: Arc<dyn Extension> = provider_plugin;
         let engine = EngineBuilder::new()
+            .register_arc(provider_plugin_extension)
+            .expect("register test provider plugin")
             .register_arc(create_extension().expect("agent_runtime factory"))
             .expect("register agent_runtime")
             .with_initial_config(config_document(&config))
@@ -3053,12 +2972,6 @@ async fn prompt_cache_fallback_checkpoint_restores_without_cache_records() {
         let backend_service: Arc<dyn CheckpointBackend> = backend;
         root.register_service::<dyn CheckpointBackend>(backend_service)
             .expect("register checkpoint backend");
-        let providers = Arc::new(ProviderRegistry::new());
-        providers
-            .register(as_cache_provider(Arc::clone(&provider)))
-            .expect("register restored prompt-cache provider");
-        root.register_service::<ProviderRegistry>(providers)
-            .expect("register provider registry");
         root.register_service::<ToolRegistry>(Arc::new(ToolRegistry::new()))
             .expect("register tool registry");
         let engine = Arc::new(engine);

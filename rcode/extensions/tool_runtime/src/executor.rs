@@ -8,7 +8,6 @@ use crate::events::{self, Identity};
 use crate::output;
 use crate::policy;
 use crate::tools::{SpawnCustomSubagentTool, SpawnSubagentTool, CALL_ID_ARGUMENT};
-use crate::validation;
 use futures_util::future::{self, Either};
 use futures_util::stream::{self, StreamExt};
 use futures_util::pin_mut;
@@ -221,7 +220,7 @@ impl ToolRuntimeExecutor {
         let registry = scope
             .service::<ToolRegistry>()
             .unwrap_or_else(|| Arc::clone(&self.registry));
-        let Some(tool) = registry.get(&name) else {
+        let Some((tool, definition)) = registry.get_with_definition(&name) else {
             return self
                 .reject_pre_capture(
                     scope,
@@ -252,8 +251,7 @@ impl ToolRuntimeExecutor {
             }
         }
 
-        let definition = tool.definition();
-        let arguments = match validation::validate_arguments(&definition, arguments) {
+        let arguments = match definition.normalize_arguments(arguments) {
             Ok(arguments) => arguments,
             Err(reason) => {
                 return self
@@ -312,7 +310,27 @@ impl ToolRuntimeExecutor {
                     .await;
             }
         }
-        let call = before.call;
+        let ToolCallRequest { id, name, arguments } = before.call;
+        let arguments = if scope.hooks().has_handlers(&hooks::TOOL_BEFORE_EXECUTE) {
+            match definition.normalize_arguments(arguments) {
+                Ok(arguments) => arguments,
+                Err(reason) => {
+                    return self
+                        .reject_pre_capture(
+                            scope,
+                            caller,
+                            &id,
+                            &name,
+                            format!("invalid arguments for tool '{name}': {reason}"),
+                            started,
+                        )
+                        .await;
+                }
+            }
+        } else {
+            arguments
+        };
+        let call = ToolCallRequest { id, name, arguments };
 
         self.publish(
             scope,

@@ -1,0 +1,736 @@
+//! Optional root configuration editor service (`CFG-API-09`, `CQC-API-03`).
+use super::{transaction, LoaderCore, ReloadPermit};
+use rcode_config_contract::{
+    ConfigEditor, EditOutcome, EditorError, EditorFuture, EditorStatus, Inspection, SaveConfirmation,
+    SaveOutcome, SafePathCandidate,
+};
+use rcode_core::{CoreError, CoreResult, Scope};
+use rcode_protocol::{topics, ActivityStatus, OperationContext, OperationIdIssuer};
+use std::future::Future;
+use std::sync::{Arc, Weak};
+use tokio::sync::OwnedMutexGuard;
+
+struct EditorService {
+    // The root Services registry owns this service. A weak LoaderCore reference avoids adding
+    // another strong edge from that registry back into LoaderCore's retained root Scope.
+    core: Weak<LoaderCore>,
+}
+
+impl EditorService {
+    fn core_and_scope(&self) -> Result<(Arc<LoaderCore>, Scope), EditorError> {
+        let core = self.core.upgrade().ok_or(EditorError::SourceUnavailable)?;
+        let (sealed, scope) = {
+            let state = super::lock(&core.state);
+            (state.reload_gate_closed, state.scope.clone())
+        };
+        if sealed {
+            return Err(EditorError::Cancelled);
+        }
+        let scope = scope.ok_or(EditorError::Cancelled)?;
+        Ok((core, scope))
+    }
+}
+
+/// Registers the single optional root editor service (`CFG-API-09`).
+pub(super) fn register_editor(scope: &Scope, core: Arc<LoaderCore>) -> CoreResult<()> {
+    let service: Arc<dyn ConfigEditor> = Arc::new(EditorService {
+        core: Arc::downgrade(&core),
+    });
+    scope.register_service::<dyn ConfigEditor>(service)
+}
+
+/// Rejects editor work after Core has latched an observer panic or root cancellation.
+fn preflight_terminal(scope: &Scope) -> Result<(), EditorError> {
+    if let Some(CoreError::ConfigObserverPanicked {
+        observer_id,
+        version,
+    }) = scope.config_store().terminal_error()
+    {
+        return Err(EditorError::TerminalObserverPanic {
+            observer_id,
+            effective_version: version,
+        });
+    }
+    if scope.cancellation().is_cancelled() {
+        return Err(EditorError::Cancelled);
+    }
+    Ok(())
+}
+
+/// Enters Loader quiescence tracking before preflight or source-serialization waiting, then
+/// repeats the terminal check after obtaining the one transaction guard (`CFG-API-07`).
+async fn enter_editor(
+    core: &LoaderCore,
+    scope: &Scope,
+) -> Result<(ReloadPermit, OwnedMutexGuard<()>), EditorError> {
+    let permit = core
+        .admit_programmatic_reload()
+        .ok_or(EditorError::Cancelled)?;
+    preflight_terminal(scope)?;
+    let transaction = Arc::clone(&core.transaction).lock_owned().await;
+    preflight_terminal(scope)?;
+    Ok((permit, transaction))
+}
+
+fn issue_operation(scope: &Scope) -> Result<OperationContext, EditorError> {
+    scope
+        .require_service::<OperationIdIssuer>()
+        .map_err(|_| EditorError::SaveFailed)?
+        .issue()
+        .map(OperationContext::new)
+        .map_err(|_| EditorError::SaveFailed)
+}
+
+/// Parses exactly one TOML value expression, then rejects executable strings at every depth.
+fn parse_toml_value(raw: &str) -> Result<toml::Value, EditorError> {
+    let expression = raw
+        .parse::<toml_edit::Value>()
+        .map_err(|_| EditorError::InvalidInput)?;
+    let source = format!("value = {expression}");
+    let mut document = toml::from_str::<toml::Value>(&source)
+        .map_err(|_| EditorError::InvalidInput)?;
+    let toml::Value::Table(table) = &mut document else {
+        return Err(EditorError::InvalidInput);
+    };
+    let value = table.remove("value").ok_or(EditorError::InvalidInput)?;
+    if contains_executable_string(&value) {
+        return Err(EditorError::InvalidInput);
+    }
+    Ok(value)
+}
+
+fn contains_executable_string(value: &toml::Value) -> bool {
+    match value {
+        toml::Value::String(value) => value.starts_with('!'),
+        toml::Value::Array(values) => values.iter().any(contains_executable_string),
+        toml::Value::Table(values) => values.values().any(contains_executable_string),
+        _ => false,
+    }
+}
+
+fn edit_activity_status(result: &Result<EditOutcome, EditorError>) -> ActivityStatus {
+    match result {
+        Ok(outcome) => match outcome.reload.status {
+            super::ConfigReloadStatus::Applied => ActivityStatus::Succeeded,
+            super::ConfigReloadStatus::Partial => ActivityStatus::Partial,
+            super::ConfigReloadStatus::Unchanged => ActivityStatus::NoOp,
+        },
+        Err(EditorError::Cancelled) => ActivityStatus::Cancelled,
+        Err(_) => ActivityStatus::Failed,
+    }
+}
+
+fn save_activity_status(result: &Result<SaveOutcome, EditorError>) -> ActivityStatus {
+    match result {
+        Ok(SaveOutcome::Saved { .. }) => ActivityStatus::Succeeded,
+        Ok(SaveOutcome::NoEntries | SaveOutcome::ConfirmationRequired { .. }) => {
+            ActivityStatus::NoOp
+        }
+        Err(EditorError::Cancelled) => ActivityStatus::Cancelled,
+        Err(_) => ActivityStatus::Failed,
+    }
+}
+
+/// Runs an admitted inner operation under its single outer completion authority.
+async fn settle_action<T, F, C>(
+    scope: Scope,
+    operation: OperationContext,
+    kind: &'static str,
+    permit: ReloadPermit,
+    transaction: OwnedMutexGuard<()>,
+    work: F,
+    classify: C,
+) -> Result<T, EditorError>
+where
+    T: Send + 'static,
+    F: Future<Output = Result<T, EditorError>> + Send + 'static,
+    C: FnOnce(&Result<T, EditorError>) -> ActivityStatus + Send + 'static,
+{
+    let worker_scope = scope.clone();
+    let guarded_work = async move {
+        preflight_terminal(&worker_scope)?;
+        work.await
+    };
+    let work = tokio::spawn(guarded_work);
+    let result = match work.await {
+        Ok(result) => result,
+        Err(error) if error.is_cancelled() => Err(EditorError::Cancelled),
+        Err(_) => Err(EditorError::SaveFailed),
+    };
+    let status = classify(&result);
+    drop(transaction);
+    if let Some(completion) = operation.take_completion() {
+        let event = completion.into_event(kind.to_string(), status, None);
+        if scope
+            .event_bus()
+            .publish(
+                &topics::ACTIVITY_COMPLETED,
+                &scope,
+                "config_loader",
+                None,
+                event,
+            )
+            .await
+            .is_err()
+        {
+            tracing::warn!("failed to publish configuration editor activity completion");
+        }
+    }
+    drop(permit);
+    result
+}
+
+/// Detaches the owner task before awaiting admitted work, so dropping the caller cannot release
+/// Loader's guards or completion authority.
+async fn detached_action<T, F, C>(
+    scope: Scope,
+    operation: OperationContext,
+    kind: &'static str,
+    permit: ReloadPermit,
+    transaction: OwnedMutexGuard<()>,
+    work: F,
+    classify: C,
+) -> Result<T, EditorError>
+where
+    T: Send + 'static,
+    F: Future<Output = Result<T, EditorError>> + Send + 'static,
+    C: FnOnce(&Result<T, EditorError>) -> ActivityStatus + Send + 'static,
+{
+    tokio::spawn(async move {
+        settle_action(scope, operation, kind, permit, transaction, work, classify).await
+    })
+    .await
+    .map_err(|_| EditorError::SaveFailed)?
+}
+
+/// Detaches `save(None)` planning before any filesystem observation. A preview or empty plan
+/// settles without identity/completion; a ready plan becomes an admitted action in this owner.
+async fn detached_save_plan(
+    core: Arc<LoaderCore>,
+    scope: Scope,
+    permit: ReloadPermit,
+    transaction: OwnedMutexGuard<()>,
+) -> Result<SaveOutcome, EditorError> {
+    tokio::spawn(async move {
+        let plan_core = Arc::clone(&core);
+        let plan_scope = scope.clone();
+        let planning = tokio::spawn(async move {
+            preflight_terminal(&plan_scope)?;
+            plan_core.plan_editor_save(&plan_scope).await
+        })
+        .await;
+        preflight_terminal(&scope)?;
+        let disposition = match planning {
+            Ok(result) => result?,
+            Err(error) if error.is_cancelled() => return Err(EditorError::Cancelled),
+            Err(_) => return Err(EditorError::SaveFailed),
+        };
+        match disposition {
+            transaction::SaveDisposition::Reply(outcome) => {
+                drop(transaction);
+                drop(permit);
+                Ok(outcome)
+            }
+            transaction::SaveDisposition::Ready(plan) => {
+                let operation = issue_operation(&scope)?;
+                let worker_core = Arc::clone(&core);
+                let worker_scope = scope.clone();
+                settle_action(
+                    scope,
+                    operation,
+                    "config.save",
+                    permit,
+                    transaction,
+                    async move {
+                        worker_core
+                            .publish_editor_save(
+                                &worker_scope,
+                                transaction::SaveRequest::Ready(plan),
+                            )
+                            .await
+                    },
+                    save_activity_status,
+                )
+                .await
+            }
+        }
+    })
+    .await
+    .map_err(|_| EditorError::SaveFailed)?
+}
+
+impl ConfigEditor for EditorService {
+    fn inspect<'a>(&'a self, path: Option<String>) -> EditorFuture<'a, Inspection> {
+        Box::pin(async move {
+            let (core, scope) = self.core_and_scope()?;
+            preflight_terminal(&scope)?;
+            core.inspect_editor(&scope, path).await
+        })
+    }
+
+    fn status<'a>(&'a self) -> EditorFuture<'a, EditorStatus> {
+        Box::pin(async move {
+            let (core, scope) = self.core_and_scope()?;
+            preflight_terminal(&scope)?;
+            core.status_editor(&scope)
+        })
+    }
+
+    fn complete_path<'a>(
+        &'a self,
+        prefix: &'a [String],
+    ) -> EditorFuture<'a, Vec<SafePathCandidate>> {
+        Box::pin(async move {
+            let (core, scope) = self.core_and_scope()?;
+            preflight_terminal(&scope)?;
+            core.complete_editor_path(&scope, prefix)
+        })
+    }
+
+    fn set<'a>(&'a self, path: String, raw_toml_value: String) -> EditorFuture<'a, EditOutcome> {
+        Box::pin(async move {
+            let (core, scope) = self.core_and_scope()?;
+            let (permit, transaction) = enter_editor(&core, &scope).await?;
+            let path = super::editor_read::parse_editor_path(&path)?;
+            let value = parse_toml_value(&raw_toml_value)?;
+            let operation = issue_operation(&scope)?;
+            let worker_core = Arc::clone(&core);
+            let worker_scope = scope.clone();
+            detached_action(
+                scope,
+                operation,
+                "config.edit",
+                permit,
+                transaction,
+                async move {
+                    preflight_terminal(&worker_scope)?;
+                    worker_core
+                        .update_editor(&worker_scope, path, Some(value))
+                        .await
+                },
+                edit_activity_status,
+            )
+            .await
+        })
+    }
+
+    fn unset<'a>(&'a self, path: String) -> EditorFuture<'a, EditOutcome> {
+        Box::pin(async move {
+            let (core, scope) = self.core_and_scope()?;
+            let (permit, transaction) = enter_editor(&core, &scope).await?;
+            let path = super::editor_read::parse_editor_path(&path)?;
+            let operation = issue_operation(&scope)?;
+            let worker_core = Arc::clone(&core);
+            let worker_scope = scope.clone();
+            detached_action(
+                scope,
+                operation,
+                "config.edit",
+                permit,
+                transaction,
+                async move {
+                    preflight_terminal(&worker_scope)?;
+                    worker_core.update_editor(&worker_scope, path, None).await
+                },
+                edit_activity_status,
+            )
+            .await
+        })
+    }
+
+    fn save<'a>(&'a self, confirmation: Option<SaveConfirmation>) -> EditorFuture<'a, SaveOutcome> {
+        Box::pin(async move {
+            let (core, scope) = self.core_and_scope()?;
+            let (permit, transaction) = enter_editor(&core, &scope).await?;
+            if let Some(confirmation) = confirmation {
+                let operation = issue_operation(&scope)?;
+                let worker_core = Arc::clone(&core);
+                let worker_scope = scope.clone();
+                return detached_action(
+                    scope,
+                    operation,
+                    "config.save",
+                    permit,
+                    transaction,
+                    async move {
+                        preflight_terminal(&worker_scope)?;
+                        worker_core
+                            .publish_editor_save(
+                                &worker_scope,
+                                transaction::SaveRequest::Confirm(confirmation),
+                            )
+                            .await
+                    },
+                    save_activity_status,
+                )
+                .await;
+            }
+
+            detached_save_plan(core, scope, permit, transaction).await
+        })
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::{detached_action, enter_editor, preflight_terminal, register_editor};
+    use crate::{LoaderCore, ReloadPermit};
+    use rcode_config_contract::{ConfigEditor, EditorError};
+    use rcode_core::{
+        ConfigDocument, ConfigReloadOutcome, ConfigReloadStatus, Scope, ScopeFilter,
+    };
+    use rcode_protocol::{topics, ActivityStatus, OperationContext, OperationIdIssuer};
+    use std::sync::Arc;
+
+    #[test]
+    fn editor_values_require_one_literal_toml_expression() {
+        use super::parse_toml_value;
+
+        assert_eq!(
+            parse_toml_value("42").expect("integer is a TOML expression"),
+            toml::Value::Integer(42)
+        );
+        assert!(matches!(
+            parse_toml_value("42\nextra = 7"),
+            Err(EditorError::InvalidInput)
+        ));
+        assert!(matches!(
+            parse_toml_value(r#""!root""#),
+            Err(EditorError::InvalidInput)
+        ));
+        assert!(matches!(
+            parse_toml_value(r#"[{ nested = ["!command"] }]"#),
+            Err(EditorError::InvalidInput)
+        ));
+        assert_eq!(
+            parse_toml_value(r#"{ nested = '\!literal' }"#)
+                .expect("escaped command marker remains literal"),
+            toml::Value::Table(
+                [(
+                    "nested".to_string(),
+                    toml::Value::String("\\!literal".to_string())
+                )]
+                .into_iter()
+                .collect()
+            )
+        );
+    }
+
+    #[test]
+    fn registered_editor_does_not_retain_loader_core_strongly() {
+        let scope = Scope::new_root(ConfigDocument::new());
+        let core = Arc::new(LoaderCore::new());
+        register_editor(&scope, Arc::clone(&core)).expect("editor registration succeeds");
+        assert_eq!(Arc::strong_count(&core), 1);
+        assert!(scope.service::<dyn ConfigEditor>().is_some());
+    }
+
+    #[tokio::test]
+    async fn service_rejects_nested_commands_before_action_admission() {
+        let scope = Scope::new_root(ConfigDocument::new());
+        let mut activity = scope
+            .event_bus()
+            .subscribe_observer(
+                &topics::ACTIVITY_COMPLETED,
+                ScopeFilter::Exact(scope.id()),
+            )
+            .expect("activity observer subscribes");
+        let core = Arc::new(LoaderCore::new());
+        crate::lock(&core.state).scope = Some(scope.clone());
+        register_editor(&scope, Arc::clone(&core)).expect("editor registration succeeds");
+        let editor = scope
+            .require_service::<dyn ConfigEditor>()
+            .expect("editor service is registered");
+        let result = editor
+            .set(
+                "foo.bar".to_string(),
+                r#"{ nested = ["!command"] }"#.to_string(),
+            )
+            .await;
+        assert!(matches!(result, Err(EditorError::InvalidInput)));
+        assert_eq!(crate::lock(&core.state).in_flight_reloads, 0);
+        assert!(activity
+            .drain_observer_snapshot()
+            .expect("observer has an event queue")
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn post_seal_call_is_cancelled_without_a_retained_scope() {
+        let scope = Scope::new_root(ConfigDocument::new());
+        let core = Arc::new(LoaderCore::new());
+        crate::lock(&core.state).reload_gate_closed = true;
+        register_editor(&scope, Arc::clone(&core)).expect("editor registration succeeds");
+        let editor = scope
+            .require_service::<dyn ConfigEditor>()
+            .expect("editor service is registered");
+        assert!(matches!(
+            editor.status().await,
+            Err(EditorError::Cancelled)
+        ));
+    }
+
+    #[tokio::test]
+    async fn force_cancel_while_waiting_for_transaction_is_rechecked() {
+        let scope = Scope::new_root(ConfigDocument::new());
+        let core = Arc::new(LoaderCore::new());
+        let transaction = Arc::clone(&core.transaction).lock_owned().await;
+        let waiting_core = Arc::clone(&core);
+        let waiting_scope = scope.clone();
+        let waiting = tokio::spawn(async move {
+            enter_editor(&waiting_core, &waiting_scope).await
+        });
+        tokio::task::yield_now().await;
+        assert_eq!(crate::lock(&core.state).in_flight_reloads, 1);
+        scope.request_forced_shutdown();
+        drop(transaction);
+        assert!(matches!(waiting.await.unwrap(), Err(EditorError::Cancelled)));
+        assert_eq!(crate::lock(&core.state).in_flight_reloads, 0);
+    }
+
+    #[tokio::test]
+    async fn editor_admission_is_drained_and_sealed() {
+        let scope = Scope::new_root(ConfigDocument::new());
+        let core = Arc::new(LoaderCore::new());
+        let (permit, transaction) = enter_editor(&core, &scope)
+            .await
+            .expect("editor operation is admitted");
+        let draining_core = Arc::clone(&core);
+        let drain = tokio::spawn(async move { draining_core.drain_observers().await });
+        tokio::task::yield_now().await;
+        {
+            let state = crate::lock(&core.state);
+            assert!(state.reload_gate_closed);
+            assert_eq!(state.in_flight_reloads, 1);
+        }
+        drop(transaction);
+        drop(permit);
+        drain.await.expect("drain task completes");
+        assert!(matches!(
+            enter_editor(&core, &scope).await,
+            Err(EditorError::Cancelled)
+        ));
+    }
+
+    #[tokio::test]
+    async fn terminal_observer_panic_preflight_is_value_free() {
+        let scope = Scope::new_root(ConfigDocument::new());
+        scope
+            .config_store()
+            .register_observer("editor-test-panic", |_, _| panic!("private observer payload"))
+            .expect("observer registers before freeze");
+        scope
+            .config_store()
+            .freeze_startup()
+            .expect("configuration store freezes");
+        let mut candidate = scope.config().document().clone();
+        candidate.insert("changed".to_string(), serde_json::Value::Bool(true));
+        let error = scope
+            .config_store()
+            .propose_reload(&scope, candidate)
+            .await
+            .expect_err("observer panic is terminal");
+        assert!(matches!(error, rcode_core::CoreError::ConfigObserverPanicked { .. }));
+        assert_eq!(
+            preflight_terminal(&scope),
+            Err(EditorError::TerminalObserverPanic {
+                observer_id: "editor-test-panic",
+                effective_version: 2,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn admitted_noop_attempts_one_value_free_activity_completion() {
+        let scope = Scope::new_root(ConfigDocument::new());
+        let mut events = scope
+            .event_bus()
+            .subscribe_observer(
+                &topics::ACTIVITY_COMPLETED,
+                ScopeFilter::Exact(scope.id()),
+            )
+            .expect("activity observer subscribes");
+        let core = LoaderCore::new();
+        let permit: ReloadPermit = core
+            .admit_programmatic_reload()
+            .expect("activity transaction is admitted");
+        let transaction = Arc::clone(&core.transaction).lock_owned().await;
+        let operation = OperationContext::new(
+            OperationIdIssuer::new()
+                .issue()
+                .expect("operation ID is issued"),
+        );
+        let result = detached_action(
+            scope.clone(),
+            operation,
+            "config.edit",
+            permit,
+            transaction,
+            async {
+                Ok(rcode_config_contract::EditOutcome {
+                    reload: ConfigReloadOutcome {
+                        status: ConfigReloadStatus::Unchanged,
+                        version: 1,
+                        pending_paths: Vec::new(),
+                    },
+                })
+            },
+            super::edit_activity_status,
+        )
+        .await;
+        assert!(result.is_ok());
+        let activity = events
+            .drain_observer_snapshot()
+            .expect("observer has an event queue");
+        assert_eq!(activity.len(), 1);
+        assert_eq!(activity[0].payload.kind, "config.edit");
+        assert_eq!(activity[0].payload.status, ActivityStatus::NoOp);
+        assert!(activity[0].payload.session_id.is_none());
+        assert!(activity[0]
+            .payload
+            .operation_id
+            .as_str()
+            .starts_with("op-"));
+        assert!(events.drain_observer_snapshot().unwrap().is_empty());
+    }
+
+
+    #[tokio::test]
+    async fn settled_success_is_not_relabelled_by_later_cancellation() {
+        let scope = Scope::new_root(ConfigDocument::new());
+        let mut events = scope
+            .event_bus()
+            .subscribe_observer(
+                &topics::ACTIVITY_COMPLETED,
+                ScopeFilter::Exact(scope.id()),
+            )
+            .expect("activity observer subscribes");
+        let core = LoaderCore::new();
+        let permit = core
+            .admit_programmatic_reload()
+            .expect("activity transaction is admitted");
+        let transaction = Arc::clone(&core.transaction).lock_owned().await;
+        let operation = OperationContext::new(
+            OperationIdIssuer::new()
+                .issue()
+                .expect("operation ID is issued"),
+        );
+        let worker_scope = scope.clone();
+        let result = detached_action(
+            scope,
+            operation,
+            "config.edit",
+            permit,
+            transaction,
+            async move {
+                worker_scope.request_forced_shutdown();
+                Ok::<(), EditorError>(())
+            },
+            |_| ActivityStatus::Succeeded,
+        )
+        .await;
+        assert!(result.is_ok());
+        let activity = events
+            .drain_observer_snapshot()
+            .expect("observer has an event queue");
+        assert_eq!(activity.len(), 1);
+        assert_eq!(activity[0].payload.status, ActivityStatus::Succeeded);
+    }
+
+    #[tokio::test]
+    async fn dropping_caller_keeps_editor_guards_until_completion() {
+        let scope = Scope::new_root(ConfigDocument::new());
+        let mut events = scope
+            .event_bus()
+            .subscribe_observer(
+                &topics::ACTIVITY_COMPLETED,
+                ScopeFilter::Exact(scope.id()),
+            )
+            .expect("activity observer subscribes");
+        let core = Arc::new(LoaderCore::new());
+        let permit = core
+            .admit_programmatic_reload()
+            .expect("activity transaction is admitted");
+        let transaction = Arc::clone(&core.transaction).lock_owned().await;
+        let operation = OperationContext::new(
+            OperationIdIssuer::new()
+                .issue()
+                .expect("operation ID is issued"),
+        );
+        let (started_sender, started_receiver) = tokio::sync::oneshot::channel();
+        let (release_sender, release_receiver) = tokio::sync::oneshot::channel();
+        let caller = tokio::spawn(detached_action(
+            scope,
+            operation,
+            "config.edit",
+            permit,
+            transaction,
+            async move {
+                started_sender.send(()).expect("caller is still attached");
+                release_receiver
+                    .await
+                    .map_err(|_| EditorError::Cancelled)?;
+                Ok::<(), EditorError>(())
+            },
+            |_| ActivityStatus::Succeeded,
+        ));
+        started_receiver
+            .await
+            .expect("detached owner started the mutation");
+        caller.abort();
+        let _ = caller.await;
+        tokio::task::yield_now().await;
+        assert_eq!(crate::lock(&core.state).in_flight_reloads, 1);
+        release_sender.send(()).expect("detached owner remains alive");
+        core.drain_observers().await;
+        let activity = events
+            .drain_observer_snapshot()
+            .expect("observer has an event queue");
+        assert_eq!(activity.len(), 1);
+        assert_eq!(activity[0].payload.status, ActivityStatus::Succeeded);
+    }
+
+    #[tokio::test]
+    async fn admitted_worker_panic_attempts_failure_activity() {
+        let scope = Scope::new_root(ConfigDocument::new());
+        let mut events = scope
+            .event_bus()
+            .subscribe_observer(
+                &topics::ACTIVITY_COMPLETED,
+                ScopeFilter::Exact(scope.id()),
+            )
+            .expect("activity observer subscribes");
+        let core = LoaderCore::new();
+        let permit = core
+            .admit_programmatic_reload()
+            .expect("activity transaction is admitted");
+        let transaction = Arc::clone(&core.transaction).lock_owned().await;
+        let operation = OperationContext::new(
+            OperationIdIssuer::new()
+                .issue()
+                .expect("operation ID is issued"),
+        );
+        let result = detached_action(
+            scope,
+            operation,
+            "config.edit",
+            permit,
+            transaction,
+            async {
+                let panic_work: fn() -> Result<(), EditorError> =
+                    || panic!("private mutation payload");
+                panic_work()
+            },
+            |_| ActivityStatus::Failed,
+        )
+        .await;
+        assert_eq!(result, Err(EditorError::SaveFailed));
+        let events = events
+            .drain_observer_snapshot()
+            .expect("observer has an event queue");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].payload.status, ActivityStatus::Failed);
+        assert!(events[0].payload.session_id.is_none());
+    }
+}

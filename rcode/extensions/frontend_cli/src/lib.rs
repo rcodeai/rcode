@@ -10,9 +10,11 @@
 #![forbid(unsafe_code)]
 
 mod bus;
+mod bindings;
 mod checkpoint;
 mod commands;
 mod config;
+mod config_editor;
 mod history;
 mod io;
 #[cfg(feature = "tui")]
@@ -35,6 +37,7 @@ pub use io::CliIo;
 
 use crate::bus::EventStreams;
 use crate::checkpoint::{DrainControl, HistoryCheckpointParticipant};
+use crate::bindings::CliBindings;
 use crate::config::{read_section, system_home, ResolvedFrontendConfig, CONFIG_NAMESPACE};
 use crate::plain::PlainSurface;
 use crate::runtime::Ui;
@@ -46,7 +49,7 @@ use rcode_core::{
     CoreError, CoreResult, Extension, HookOutcome, InterruptSignalPayload, QuiescePhase, Scope,
     StateKey, HOOK_CONFIG_VALIDATE, HOOK_SIGNAL_INTERRUPT,
 };
-use rcode_protocol::SessionController;
+use rcode_protocol::{OperationContext, OperationIdIssuer, SessionController};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -169,14 +172,17 @@ impl Extension for FrontendCliExtension {
                 message: "frontend_cli extension initialized more than once".to_string(),
             });
         }
+        scope.get_or_init_service(|| Arc::new(OperationIdIssuer::new()));
 
+        let bindings = CliBindings::register(scope, &self.resolution)?;
         let config = load_config(scope, &self.resolution)?;
         lock(&self.state).config = config;
 
         let resolution = Arc::clone(&self.resolution);
         scope.hooks().register(&HOOK_CONFIG_VALIDATE, 0, move |_scope, payload| {
             let resolution = Arc::clone(&resolution);
-            Box::pin(async move { validate_config(payload, &resolution) })
+            let bindings = Arc::clone(&bindings);
+            Box::pin(async move { validate_config(payload, &resolution, &bindings) })
         })?;
         scope.hooks().register(&HOOK_SIGNAL_INTERRUPT, 0, interrupt_hook)?;
         scope.set_local(&INTERRUPT_STATE, Arc::clone(&self.state));
@@ -223,12 +229,8 @@ impl Extension for FrontendCliExtension {
         let Some(path) = state.history_path.as_ref() else {
             return Ok(());
         };
-        if let Err(error) = state.history.save(path) {
-            tracing::warn!(
-                path = %path.display(),
-                %error,
-                "failed to persist CLI input history"
-            );
+        if state.history.save(path).is_err() {
+            tracing::warn!("failed to persist CLI input history");
         }
         Ok(())
     }
@@ -298,16 +300,35 @@ fn stdio_terminal_available() -> bool {
     false
 }
 
-/// `config.validate` validator for CLI-owned settings under `"frontend.cli"` and shared settings
+/// `config.validate` validator for CLI-owned settings and shared frontend templates.
 fn validate_config(
     payload: &mut ConfigValidationPayload,
     resolution: &ConfigResolutionContext,
+    bindings: &CliBindings,
 ) -> CoreResult<HookOutcome> {
-    match read_section(payload.candidate.raw_section(CONFIG_NAMESPACE), resolution) {
-        Ok(_) => Ok(HookOutcome::Continue),
+    let graph = match bindings.verify() {
+        Ok(graph) => graph,
         Err(error) => {
-            // Validation reasons flow into config.reload.failed and reload notices; resolver
-            // failures are value-free and serde details are never echoed.
+            payload.rejection_reason = Some(error.to_string());
+            return Ok(HookOutcome::ShortCircuit);
+        }
+    };
+    match read_section(payload.candidate.raw_section(CONFIG_NAMESPACE), resolution) {
+        Ok(parsed) => match bindings.resolve_with_graph(&graph, Arc::clone(&payload.candidate)) {
+            Ok(evaluated) if evaluated == parsed => Ok(HookOutcome::Continue),
+            Ok(_) => {
+                payload.rejection_reason =
+                    Some("frontend configuration facts do not match parsed values".to_string());
+                Ok(HookOutcome::ShortCircuit)
+            }
+            Err(_) => {
+                payload.rejection_reason =
+                    Some("frontend configuration values could not be resolved".to_string());
+                Ok(HookOutcome::ShortCircuit)
+            }
+        },
+        Err(error) => {
+            // Resolver failures are value-free and serde details are never echoed.
             payload.rejection_reason = Some(error.to_string());
             Ok(HookOutcome::ShortCircuit)
         }
@@ -357,15 +378,30 @@ fn interrupt_hook<'a>(
             );
             return Ok(HookOutcome::Continue);
         };
+        let Some(issuer) = scope.service::<OperationIdIssuer>() else {
+            tracing::warn!("frontend_cli cannot cancel the active turn: operation ID issuer missing");
+            return Ok(HookOutcome::Continue);
+        };
+        let operation_id = match issuer.issue() {
+            Ok(operation_id) => operation_id,
+            Err(error) => {
+                tracing::warn!(%error, "frontend_cli cannot issue a cancel operation ID");
+                return Ok(HookOutcome::Continue);
+            }
+        };
         match controller
-            .cancel_turn(&session_id, turn_id.as_ref())
+            .cancel_turn(
+                OperationContext::new(operation_id),
+                &session_id,
+                turn_id.as_ref(),
+            )
             .await
         {
-            Ok(true) => {
+            Ok(result) if result.outcome.accepted => {
                 payload.handled_by = Some(EXTENSION_NAME.to_string());
                 Ok(HookOutcome::ShortCircuit)
             }
-            Ok(false) => Ok(HookOutcome::Continue),
+            Ok(_) => Ok(HookOutcome::Continue),
             Err(error) => {
                 tracing::warn!(
                     session = %session_id.0,
@@ -410,6 +446,85 @@ mod tests {
         assert_eq!(
             plan_surface(false, || true),
             SurfacePlan::PlainStdio
+        );
+    }
+
+    #[test]
+    fn validator_rejects_invalid_candidate_after_verifying_owner_bindings() {
+        let scope = Scope::new_root(rcode_core::ConfigDocument::new());
+        let resolution =
+            ConfigResolutionContext::new(Some(std::path::PathBuf::from("/home/user")));
+        let bindings = CliBindings::register(&scope, &resolution)
+            .expect("frontend owner bindings register");
+        let mut invalid_document = rcode_core::ConfigDocument::new();
+        invalid_document.insert(
+            CONFIG_NAMESPACE.to_string(),
+            serde_json::json!({ "top_status_bar": null }),
+        );
+        let invalid = Scope::new_root(invalid_document);
+        let mut payload = ConfigValidationPayload {
+            current: scope.config(),
+            candidate: invalid.config(),
+            changed_sections: vec![CONFIG_NAMESPACE.to_string()],
+            rejection_reason: None,
+        };
+
+        assert!(matches!(
+            validate_config(&mut payload, &resolution, &bindings)
+                .expect("validator returns short circuit"),
+            HookOutcome::ShortCircuit
+        ));
+        assert_eq!(
+            payload.rejection_reason.as_deref(),
+            Some("invalid 'frontend.top_status_bar' configuration value")
+        );
+    }
+
+    #[test]
+    fn validator_returns_stable_graph_diagnostic_before_candidate_parsing() {
+        let scope = Scope::new_root(rcode_core::ConfigDocument::new());
+        let registry = scope.get_or_init_service(|| {
+            Arc::new(rcode_config_contract::BindingRegistry::new())
+        });
+        registry.register_owner(rcode_config_contract::OwnerDeclaration::new(
+            "frontend_cli",
+            "other.frontend_cli",
+            "other.frontend_cli.config.validate",
+            rcode_config_contract::SectionAbsent::Defaults,
+            rcode_config_contract::SectionNull::Reject,
+            rcode_config_contract::PartialSection::FillFieldDefaults,
+            rcode_config_contract::UnknownFields::Ignore,
+            Vec::new(),
+        ));
+        let resolution =
+            ConfigResolutionContext::new(Some(std::path::PathBuf::from("/home/user")));
+        let bindings = CliBindings::register(&scope, &resolution)
+            .expect("frontend owner bindings register");
+        let expected_reason = match bindings.verify() {
+            Err(error) => error.to_string(),
+            Ok(_) => panic!("duplicate owner graph should be rejected"),
+        };
+        let mut invalid_document = rcode_core::ConfigDocument::new();
+        invalid_document.insert(
+            CONFIG_NAMESPACE.to_string(),
+            serde_json::json!({ "top_status_bar": null }),
+        );
+        let invalid = Scope::new_root(invalid_document);
+        let mut payload = ConfigValidationPayload {
+            current: scope.config(),
+            candidate: invalid.config(),
+            changed_sections: vec![CONFIG_NAMESPACE.to_string()],
+            rejection_reason: None,
+        };
+
+        assert!(matches!(
+            validate_config(&mut payload, &resolution, &bindings)
+                .expect("validator returns short circuit"),
+            HookOutcome::ShortCircuit
+        ));
+        assert_eq!(
+            payload.rejection_reason.as_deref(),
+            Some(expected_reason.as_str())
         );
     }
 

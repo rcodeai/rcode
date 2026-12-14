@@ -4,7 +4,6 @@
 //! (`CLI-EXC-03`). Terminal restoration is RAII-guarded so raw mode is never left active
 //! (`CLI-EXC-04`).
 
-use crate::commands::LOCAL_COMMAND_SPECS;
 use crate::config::{
     parse_tui_color, CliConfig, ResolvedFrontendConfig, SharedFrontendTemplates, TuiColor,
     TuiKeybindings, DEFAULT_PROMPT,
@@ -15,9 +14,9 @@ use crate::surface::{
 };
 use async_trait::async_trait;
 use crossterm::event::{
-    DisableMouseCapture, EnableMouseCapture, Event, KeyboardEnhancementFlags, KeyCode, KeyEvent,
-    KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind, PopKeyboardEnhancementFlags,
-    PushKeyboardEnhancementFlags,
+    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
+    KeyboardEnhancementFlags, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent,
+    MouseEventKind, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen};
 use crossterm::{cursor::Hide, execute};
@@ -25,13 +24,13 @@ use ratatui::backend::{Backend, CrosstermBackend};
 use ratatui::layout::{Constraint, Layout};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use ratatui::{Frame, Terminal};
 use rcode_core::{CoreError, CoreResult, ScopeId};
 use rcode_protocol::{
-    AgentId, CompletionSession, LlmThinkingChunkEvent, SessionId, SessionReplay,
-    SessionReplayChildReply, ThinkingDisplay, TurnDisplayAnchor, TurnDisplayAnchorKind,
-    TurnId, TurnMetricsView, THINKING_DISPLAY_KEY,
+    AgentId, CommandCandidateValue, CommandCompletionContext, CompletionSession,
+    LlmThinkingChunkEvent, SessionId, SessionReplay, SessionReplayChildReply, ThinkingDisplay,
+    TurnDisplayAnchor, TurnDisplayAnchorKind, TurnId, TurnMetricsView, THINKING_DISPLAY_KEY,
 };
 use std::borrow::Cow;
 use std::cell::OnceCell;
@@ -206,16 +205,6 @@ fn parse_styled_text(
     rendered
 }
 
-pub(crate) fn status_template_mentions(template: &[String], keys: &[&str]) -> bool {
-    template.iter().any(|template| {
-        rcode_protocol::scan_status_template(template).any(|token| {
-            matches!(
-                token,
-                rcode_protocol::StatusTemplateToken::Placeholder(key) if keys.contains(&key)
-            )
-        })
-    })
-}
 
 fn format_status_templates(
     templates: &[String],
@@ -2197,7 +2186,6 @@ struct VisualInputRow<'a> {
     display_width: usize,
 }
 
-type SessionTab = CompletionSession;
 type CompletionCandidate = rcode_protocol::CompletionCandidate;
 
 struct CompletionPopup {
@@ -2215,23 +2203,11 @@ enum ModelKeyOutcome {
 
 enum TerminalInput {
     Key(KeyEvent),
+    Paste(String),
     MouseScroll(bool),
     Resize { _width: u16, _height: u16 },
 }
 
-fn completion_specs(shared: &[rcode_protocol::CommandSpec]) -> Vec<rcode_protocol::CommandSpec> {
-    let mut specs = Vec::with_capacity(LOCAL_COMMAND_SPECS.len() + shared.len());
-    specs.extend(LOCAL_COMMAND_SPECS.iter().map(|spec| rcode_protocol::CommandSpec {
-        name: spec.name.to_string(),
-        aliases: spec.aliases.iter().map(|alias| (*alias).to_string()).collect(),
-        usage: spec.usage.to_string(),
-        summary: spec.summary.to_string(),
-        takes_argument: spec.takes_argument,
-        arg_kind: spec.arg_kind,
-    }));
-    specs.extend_from_slice(shared);
-    specs
-}
 
 struct TuiModel {
     lines: Vec<TuiLine>,
@@ -2254,7 +2230,7 @@ struct TuiModel {
     highlight: bool,
     bindings: ParsedKeybindings,
     bindings_source: Option<TuiKeybindings>,
-    sessions: Vec<SessionTab>,
+    completion_context: CommandCompletionContext,
     completion_specs: Vec<rcode_protocol::CommandSpec>,
     history: Vec<String>,
     history_index: Option<usize>,
@@ -2271,6 +2247,7 @@ struct TuiModel {
     mouse_scroll_enabled: bool,
     selected_index: usize,
     popup_dismissed: bool,
+    private_feedback: Option<String>,
 }
 
 impl TuiModel {
@@ -2304,8 +2281,8 @@ impl TuiModel {
             highlight: false,
             bindings: ParsedKeybindings::default(),
             bindings_source: None,
-            sessions: Vec::new(),
-            completion_specs: completion_specs(&[]),
+            completion_context: CommandCompletionContext::default(),
+            completion_specs: Vec::new(),
             history: Vec::new(),
             history_index: None,
             history_draft: None,
@@ -2321,6 +2298,7 @@ impl TuiModel {
             mouse_scroll_enabled: config.enable_mouse_scroll,
             selected_index: 0,
             popup_dismissed: false,
+            private_feedback: None,
         };
         model.set_config(config, shared, false);
         model.refresh_status_bars();
@@ -2402,11 +2380,25 @@ impl TuiModel {
 
     fn apply_view(&mut self, view: &UiView<'_>) {
         let history_file_changed = self.history_file != view.config.cli.history_file;
-        let history_replaced = self.history.as_slice() != view.history
-            && !view.history.starts_with(self.history.as_slice());
-        if self.history.as_slice() != view.history {
+        let mut history = view
+            .history
+            .iter()
+            .filter(|input| !crate::commands::is_private_config_input(input));
+        let history_prefix_matches = history
+            .by_ref()
+            .take(self.history.len())
+            .map(String::as_str)
+            .eq(self.history.iter().map(String::as_str));
+        let history_replaced = !history_prefix_matches;
+        let history_changed = history_replaced || history.next().is_some();
+        if history_changed {
             self.history.clear();
-            self.history.extend(view.history.iter().cloned());
+            self.history.extend(
+                view.history
+                    .iter()
+                    .filter(|input| !crate::commands::is_private_config_input(input))
+                    .cloned(),
+            );
         }
         self.history_file.clone_from(&view.config.cli.history_file);
         if history_file_changed
@@ -2418,19 +2410,52 @@ impl TuiModel {
         {
             self.reset_history_navigation();
         }
-        let local_spec_count = LOCAL_COMMAND_SPECS.len();
-        let specs_match = self.completion_specs.len()
-            == local_spec_count + view.command_specs.len()
-            && self.completion_specs.get(local_spec_count..) == Some(view.command_specs);
-        if !specs_match {
-            self.completion_specs = completion_specs(view.command_specs);
+        if self.completion_specs.as_slice() != view.command_specs {
+            self.completion_specs.clear();
+            self.completion_specs.extend_from_slice(view.command_specs);
         }
-        self.sessions.clear();
+        let path_candidate_key = crate::commands::CONFIG_PATH_CANDIDATES;
+        let path_candidates_changed = self
+            .completion_context
+            .contextual_candidates
+            .get(path_candidate_key)
+            .map_or(!view.config_paths.is_empty(), |candidates| {
+                candidates.len() != view.config_paths.len()
+                    || candidates
+                        .iter()
+                        .zip(view.config_paths)
+                        .any(|(candidate, path)| {
+                            candidate.value.as_str() != path.as_str()
+                                || candidate.label.as_str() != path.as_str()
+                                || !candidate.description.is_empty()
+                        })
+            });
+        if path_candidates_changed {
+            if view.config_paths.is_empty() {
+                self.completion_context
+                    .contextual_candidates
+                    .remove(path_candidate_key);
+            } else {
+                self.completion_context.contextual_candidates.insert(
+                    path_candidate_key.to_string(),
+                    view.config_paths
+                        .iter()
+                        .map(|path| CommandCandidateValue {
+                            value: path.clone(),
+                            label: path.clone(),
+                            description: String::new(),
+                        })
+                        .collect(),
+                );
+            }
+        }
+        self.completion_context.session_id = view.focused.cloned();
+        self.completion_context.sessions.clear();
         for meta in view.sessions {
             let focused = view.focused == Some(&meta.session_id);
             let busy = view.busy.contains(&meta.session_id)
                 || view.active_turns.contains_key(&meta.session_id);
-            self.sessions.push(CompletionSession {
+            self.completion_context.sessions.push(CompletionSession {
                 id: meta.session_id.clone(),
                 title: meta.title.clone(),
                 focused,
@@ -3209,36 +3234,6 @@ impl TuiModel {
         true
     }
 
-    fn close_completion(&self, cursor: usize) -> Option<rcode_protocol::CompletionResult> {
-        let spec = self.completion_specs.iter().find(|spec| spec.name == "/close")?;
-        let prefix = &self.input[..cursor];
-        let after_command = prefix.trim_start().strip_prefix("/close")?;
-        if !after_command.chars().next().is_some_and(char::is_whitespace) {
-            return None;
-        }
-        let after_confirm = after_command.trim_start().strip_prefix("confirm")?;
-        if !after_confirm.chars().next().is_some_and(char::is_whitespace) {
-            return None;
-        }
-        let session_prefix = after_confirm.trim_start();
-        let session_start = prefix.len() - session_prefix.len();
-        let synthetic_prefix = "/switch ";
-        let synthetic = format!("{synthetic_prefix}{}", &self.input[session_start..]);
-        let synthetic_cursor = synthetic_prefix.len() + cursor - session_start;
-        let mut result = rcode_protocol::complete_input(
-            &synthetic,
-            synthetic_cursor,
-            &self.completion_specs,
-            &self.sessions,
-        )?;
-        result.replace_range = result.replace_range.map(|(start, end)| {
-            (session_start + start - synthetic_prefix.len(), session_start + end - synthetic_prefix.len())
-        });
-        if !self.sessions.is_empty() {
-            result.hint = format!("{} — {}", spec.usage, spec.summary);
-        }
-        Some(result)
-    }
 
     fn completion_popup(&self) -> Option<CompletionPopup> {
         if let Some(index) = self.history_index {
@@ -3250,14 +3245,12 @@ impl TuiModel {
         }
 
         let cursor = self.byte_index(self.cursor);
-        let result = self.close_completion(cursor).or_else(|| {
-            rcode_protocol::complete_input(
-                &self.input,
-                cursor,
-                &self.completion_specs,
-                &self.sessions,
-            )
-        })?;
+        let result = rcode_protocol::complete_input(
+            &self.input,
+            cursor,
+            &self.completion_specs,
+            &self.completion_context,
+        )?;
         let hint = if result.hint == "Command completion" {
             self.completion_navigation_hint()
         } else {
@@ -3284,24 +3277,28 @@ impl TuiModel {
         let Some((start, end)) = popup.replace_range else {
             return false;
         };
-        if popup.candidates.is_empty() {
+        if self.input.get(start..end).is_none() || popup.candidates.is_empty() {
             return false;
         }
         let index = self.selected_index.min(popup.candidates.len() - 1);
         let candidate = &popup.candidates[index];
         let insert_text = candidate.insert_text.as_str();
         let trailing_space = candidate.trailing_space;
+        let Some(insert_end) = start.checked_add(insert_text.len()) else {
+            return false;
+        };
         self.input.replace_range(start..end, insert_text);
-        let insert_end = start + insert_text.len();
         let followed_by_whitespace = self
             .input
             .get(insert_end..)
             .and_then(|suffix| suffix.chars().next())
             .is_some_and(char::is_whitespace);
-        if trailing_space && !followed_by_whitespace {
+        let insert_space = trailing_space && !followed_by_whitespace;
+        if insert_space {
             self.input.insert_str(insert_end, " ");
         }
-        self.cursor = self.input.chars().count();
+        let cursor_byte = insert_end + usize::from(insert_space);
+        self.cursor = self.input[..cursor_byte].chars().count();
         self.clear_history_navigation();
         self.popup_dismissed = false;
         self.selected_index = 0;
@@ -3309,6 +3306,7 @@ impl TuiModel {
     }
 
     fn handle_key(&mut self, key: &KeyEvent) -> ModelKeyOutcome {
+        self.private_feedback = None;
         // CLI-API-02: configured actions take precedence over built-in key handling.
         let matched = self.bindings.matching_actions(key);
         let mut tier_start = 0;
@@ -3518,6 +3516,9 @@ impl TuiModel {
     }
 
     fn echo_submitted(&mut self, line: &str) {
+        if crate::commands::is_private_config_input(line) {
+            return;
+        }
         let trimmed = line.trim();
         if trimmed.is_empty() {
             return;
@@ -3533,11 +3534,26 @@ impl TuiModel {
         self.scroll = 0;
     }
 
+    fn set_private_feedback(&mut self, text: &str) {
+        self.private_feedback = Some(escape_private_block(text));
+    }
+
     fn insert_char(&mut self, character: char) {
         let byte = self.byte_index(self.cursor);
         self.input.insert(byte, character);
         self.cursor += 1;
         self.input_edited();
+    }
+
+    fn insert_paste(&mut self, text: &str) -> bool {
+        if text.is_empty() {
+            return false;
+        }
+        let byte = self.byte_index(self.cursor);
+        self.input.insert_str(byte, text);
+        self.cursor += text.chars().count();
+        self.input_edited();
+        true
     }
 
     fn edit(&mut self, key: &KeyEvent) -> bool {
@@ -3676,6 +3692,7 @@ impl TuiModel {
         self.render_status_items(frame, status_area, &self.rendered_status);
         self.render_input(frame, input_area);
         self.render_popup(frame, body_area);
+        self.render_private_feedback(frame, body_area);
     }
 
     /// Wrapping and scrolling use the visible projection; retained thinking shares the bound.
@@ -3873,6 +3890,18 @@ impl TuiModel {
             .collect::<Vec<_>>();
         frame.render_widget(Paragraph::new(visible), area);
     }
+
+    fn render_private_feedback(&self, frame: &mut Frame, area: ratatui::layout::Rect) {
+        let Some(text) = self.private_feedback.as_deref() else {
+            return;
+        };
+        if area.width == 0 || area.height == 0 {
+            return;
+        }
+        frame.render_widget(Clear, area);
+        frame.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }), area);
+    }
+
 
     fn render_divider(&self, frame: &mut Frame, area: ratatui::layout::Rect) {
         if area.width == 0 || area.height == 0 {
@@ -4288,6 +4317,11 @@ impl<B: Backend + Send> Surface for TuiSurface<B> {
         self.draw()
     }
 
+    async fn write_private(&mut self, text: &str) -> CoreResult<()> {
+        self.model.set_private_feedback(text);
+        self.draw()
+    }
+
     async fn write_session(
         &mut self,
         session_id: Option<&SessionId>,
@@ -4490,11 +4524,21 @@ impl<B: Backend + Send> Surface for TuiSurface<B> {
                         ModelKeyOutcome::Ignored => {}
                     }
                 }
+                TerminalInput::Paste(text) => {
+                    if self.model.insert_paste(&text) {
+                        self.draw()?;
+                    }
+                }
                 TerminalInput::Resize { .. } => self.draw()?,
             }
         }
     }
 
+    fn prepare_prompt(&mut self, view: &UiView<'_>) -> CoreResult<()> {
+        self.model
+            .set_prompt(&view.config.cli.prompt, view.prompt_explicit);
+        Ok(())
+    }
     fn sync(&mut self, view: &UiView<'_>) -> CoreResult<()> {
         let mouse_capture_enabled = view.config.cli.enable_mouse_scroll;
         if mouse_capture_enabled != self.mouse_capture_enabled {
@@ -4544,6 +4588,7 @@ fn spawn_key_reader(
 fn terminal_input_from_event(event: Event) -> Option<TerminalInput> {
     match event {
         Event::Key(key) => Some(TerminalInput::Key(key)),
+        Event::Paste(text) => Some(TerminalInput::Paste(text)),
         Event::Mouse(mouse) => mouse_scroll_input(mouse),
         Event::Resize(width, height) => Some(TerminalInput::Resize {
             _width: width,
@@ -4566,6 +4611,7 @@ fn mouse_scroll_input(mouse: MouseEvent) -> Option<TerminalInput> {
 struct TerminalGuard {
     active: bool,
     keyboard_enhancement: bool,
+    bracketed_paste: bool,
 }
 
 impl TerminalGuard {
@@ -4574,12 +4620,15 @@ impl TerminalGuard {
         let mut guard = Self {
             active: true,
             keyboard_enhancement: false,
+            bracketed_paste: false,
         };
         let mut stdout = std::io::stdout();
         if let Err(error) = execute!(stdout, EnterAlternateScreen, Hide) {
             guard.restore();
             return Err(error);
         }
+        guard.bracketed_paste = true;
+        let _ = execute!(stdout, EnableBracketedPaste);
         guard.keyboard_enhancement = execute!(
             stdout,
             PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
@@ -4594,6 +4643,10 @@ impl TerminalGuard {
         }
         self.active = false;
         let mut stdout = std::io::stdout();
+        if self.bracketed_paste {
+            self.bracketed_paste = false;
+            let _ = execute!(stdout, DisableBracketedPaste);
+        }
         if self.keyboard_enhancement {
             self.keyboard_enhancement = false;
             let _ = execute!(stdout, PopKeyboardEnhancementFlags);
@@ -4778,10 +4831,6 @@ mod tests {
         metrics
     }
 
-    fn test_surface(config: &CliConfig) -> TuiSurface<TestBackend> {
-        test_surface_with_templates(config, &SharedFrontendTemplates::default())
-    }
-
     fn test_surface_with_templates(
         config: &CliConfig,
         shared: &SharedFrontendTemplates,
@@ -4847,16 +4896,7 @@ mod tests {
         origin
     }
     fn shared_test_command_specs() -> Vec<rcode_protocol::CommandSpec> {
-        let mut specs = rcode_protocol::CommandRegistry::default().specs();
-        specs.push(rcode_protocol::CommandSpec {
-            name: "/close".to_string(),
-            aliases: Vec::new(),
-            usage: "/close confirm [id]".to_string(),
-            summary: "close and delete a session after confirmation".to_string(),
-            takes_argument: true,
-            arg_kind: rcode_protocol::CommandArgKind::Custom,
-        });
-        specs
+        crate::commands::completion_specs(None, true)
     }
 
     fn apply_test_view(
@@ -4874,6 +4914,35 @@ mod tests {
             false,
             &status_items,
         );
+    }
+
+    fn apply_test_view_with_config_paths(
+        model: &mut TuiModel,
+        config: &CliConfig,
+        config_paths: &[String],
+    ) {
+        let resolved = ResolvedFrontendConfig {
+            cli: config.clone(),
+            shared: SharedFrontendTemplates::default(),
+        };
+        let active_turns = HashMap::new();
+        let busy = HashSet::new();
+        let status_items = BTreeMap::new();
+        let command_specs = shared_test_command_specs();
+        let view = UiView {
+            config: &resolved,
+            command_specs: &command_specs,
+            config_paths,
+            sessions: &[],
+            focused: None,
+            history: &[],
+            active_turns: &active_turns,
+            busy: &busy,
+            prompt_explicit: false,
+            status_items: &status_items,
+            show_thinking: false,
+        };
+        model.apply_view(&view);
     }
 
     fn apply_test_view_with_status(
@@ -4914,6 +4983,7 @@ mod tests {
         let view = UiView {
             config: &resolved,
             command_specs: &command_specs,
+            config_paths: &[],
             sessions,
             focused: None,
             history,
@@ -4962,6 +5032,7 @@ mod tests {
         let view = UiView {
             config: &resolved,
             command_specs: &command_specs,
+            config_paths: &[],
             sessions,
             focused,
             history: &[],
@@ -7234,7 +7305,7 @@ mod tests {
 
     #[tokio::test]
     async fn newline_terminated_answer_completion_closes_its_parser_block() {
-        let mut config = CliConfig::default();
+        let config = CliConfig::default();
         let resolved = ResolvedFrontendConfig {
             cli: config,
             shared: SharedFrontendTemplates::default(),
@@ -7259,6 +7330,7 @@ mod tests {
         let view = UiView {
             config: &resolved,
             command_specs: &command_specs,
+            config_paths: &[],
             sessions: &sessions,
             focused: Some(&focused_session),
             history: &[],
@@ -8618,20 +8690,6 @@ mod tests {
         assert_eq!(buffer_row_text(&updated_buffer, 0).trim_end(), "top: updated");
         assert_eq!(buffer_row_text(&updated_buffer, 6).trim_end(), "updated");
     }
-    #[test]
-    fn status_template_mentions_only_unescaped_placeholders() {
-        let templates = vec![
-            "{{session}}".to_string(),
-            "{bold}{#12aBcD}formatted{reset}".to_string(),
-            "{live_session_count}".to_string(),
-            "{#invalid}".to_string(),
-        ];
-        assert!(status_template_mentions(
-            &templates,
-            &["live_session_count", "#invalid"]
-        ));
-        assert!(!status_template_mentions(&templates, &["session", "bold", "#12aBcD"]));
-    }
 
     #[test]
     fn compact_layout_preserves_bottom_before_top_and_divider() {
@@ -9039,6 +9097,7 @@ mod tests {
         let view = UiView {
             config: &resolved,
             command_specs: &[],
+            config_paths: &[],
             sessions: &sessions,
             focused,
             history: &[],
@@ -9056,7 +9115,11 @@ mod tests {
         assert!(rendered.contains("alpha"), "focused status label is visible");
         assert!(!rendered.contains("session-1"), "full session IDs stay hidden");
         assert!(!rendered.contains("session-2"), "background session IDs stay hidden");
-        assert_eq!(model.sessions.len(), 2, "session navigation data is retained");
+        assert_eq!(
+            model.completion_context.sessions.len(),
+            2,
+            "completion session data is retained"
+        );
         assert!(rendered.contains("rcode> "), "prompt is visible");
         assert!(rendered.contains("config v4"), "config version is visible");
     }
@@ -9103,6 +9166,7 @@ mod tests {
         let view = UiView {
             config: &resolved,
             command_specs: &[],
+            config_paths: &[],
             sessions: &sessions,
             focused: None,
             history: &[],
@@ -9150,6 +9214,257 @@ mod tests {
         assert!(rendered.contains("/help"), "submitted input is echoed");
     }
 
+    #[test]
+    fn bracketed_paste_is_atomic_at_utf8_cursor_and_editable() {
+        let text = "β\nγ";
+        assert!(matches!(
+            terminal_input_from_event(Event::Paste(text.to_string())),
+            Some(TerminalInput::Paste(pasted)) if pasted == text
+        ));
+
+        let mut model = TuiModel::new(&CliConfig::default());
+        model.input = "αz".to_string();
+        model.cursor = 1;
+        model.history_index = Some(0);
+        model.history_draft = Some("history draft".to_string());
+
+        assert!(model.insert_paste(text));
+        assert_eq!(model.input, "αβ\nγz");
+        assert_eq!(model.cursor, 4);
+        assert_eq!(model.history_index, None);
+        assert_eq!(model.history_draft, None);
+        assert!(model.edit(&KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE)));
+        assert_eq!(model.input, "αβ\nz");
+        assert_eq!(model.cursor, 3);
+    }
+
+    #[tokio::test]
+    async fn pasted_private_draft_submits_once_without_echo_or_history() {
+        let config = CliConfig::default();
+        let existing_history = vec!["previous prompt".to_string()];
+        let mut model = TuiModel::new(&config);
+        apply_test_view(&mut model, &config, &[], &existing_history);
+        let terminal = Terminal::new(TestBackend::new(80, 16)).expect("test terminal");
+        let (sender, keys) = mpsc::unbounded_channel();
+        let mut surface = TuiSurface {
+            terminal,
+            model,
+            keys,
+            stop: Arc::new(AtomicBool::new(false)),
+            mouse_capture_enabled: false,
+            _guard: None,
+        };
+        let pasted = "/config set private.token 'pasted-secret\n/exit";
+        assert!(sender
+            .send(terminal_input_from_event(Event::Paste(pasted.to_string())).unwrap())
+            .is_ok());
+        assert!(sender
+            .send(TerminalInput::Key(KeyEvent::new(
+                KeyCode::Enter,
+                KeyModifiers::NONE,
+            )))
+            .is_ok());
+        drop(sender);
+
+        assert_eq!(
+            surface.next_input().await.expect("input event"),
+            Some(InputEvent::Line(pasted.to_string()))
+        );
+        assert!(surface.model.lines.is_empty(), "private paste is not echoed");
+        assert_eq!(surface.model.history, existing_history);
+        assert!(surface.model.input.is_empty());
+        assert_eq!(surface.next_input().await.expect("no trailing input"), None);
+    }
+
+    #[tokio::test]
+    async fn private_output_is_literal_and_keeps_notice_history_separate() {
+        let config = CliConfig::default();
+        let existing_history = vec!["previous prompt".to_string()];
+        let mut model = TuiModel::new(&config);
+        apply_test_view(&mut model, &config, &[], &existing_history);
+        let terminal = Terminal::new(TestBackend::new(80, 16)).expect("test terminal");
+        let (_sender, keys) = mpsc::unbounded_channel();
+        let mut surface = TuiSurface {
+            terminal,
+            model,
+            keys,
+            stop: Arc::new(AtomicBool::new(false)),
+            mouse_capture_enabled: false,
+            _guard: None,
+        };
+
+        surface
+            .write_private("**literal**\u{001b}[2J\nsecond line")
+            .await
+            .expect("private output draws");
+        let buffer = surface.terminal.backend().buffer();
+        let rendered = (0..buffer.area.height)
+            .map(|row| buffer_row_text(buffer, row))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered.contains("**literal**\\u001B[2J"));
+        assert!(rendered.contains("second line"));
+        assert!(!rendered.contains('\u{001b}'));
+        assert!(surface.model.lines.is_empty());
+        assert_eq!(surface.model.history, existing_history);
+
+        surface
+            .write(OutputKind::Notice, "ordinary notice", false)
+            .await
+            .expect("normal notice remains on the transcript");
+        assert!(surface
+            .model
+            .lines
+            .iter()
+            .any(|line| line.text.contains("ordinary notice")));
+        assert_eq!(surface.model.history, existing_history);
+    }
+
+
+    #[test]
+    fn private_config_input_is_not_echoed_and_does_not_disturb_interleaved_draft() {
+        let config = CliConfig::default();
+        for line in [
+            "/config set service.token \"exact-secret\"",
+            " \u{2003}/config set service.token 'malformed-secret",
+            "/config\"ambiguous-secret",
+        ] {
+            let mut model = TuiModel::new(&config);
+            // Populate the draft in one step to cover input pasted as a complete string.
+            model.input.push_str(line);
+            model.cursor = line.chars().count();
+
+            model.push(OutputKind::Content, "interleaved assistant output", false);
+            assert_eq!(model.input, line, "output leaves the live draft untouched");
+            assert_eq!(model.cursor, line.chars().count());
+
+            assert_eq!(
+                model.handle_key(&KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+                ModelKeyOutcome::Input(InputEvent::Line(line.to_string()))
+            );
+            assert!(
+                model.lines.iter().all(|row| !row.text.contains("secret")),
+                "private command text is not echoed into the transcript"
+            );
+            assert!(
+                model.lines.iter().any(|row| row.text.contains("interleaved assistant output")),
+                "interleaved output remains visible"
+            );
+        }
+    }
+
+    #[test]
+    fn quoted_and_escaped_config_slashes_remain_normal_input() {
+        let config = CliConfig::default();
+        for (line, visible_text) in [
+            ("\"/config set service.token quoted-secret\"", "quoted-secret"),
+            (r"\/config set service.token escaped-secret", "escaped-secret"),
+        ] {
+            let mut model = TuiModel::new(&config);
+            model.input.push_str(line);
+            model.cursor = line.chars().count();
+
+            assert_eq!(
+                model.handle_key(&KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+                ModelKeyOutcome::Input(InputEvent::Line(line.to_string()))
+            );
+            assert!(
+                model.lines.iter().any(|row| row.text.contains(visible_text)),
+                "quoted or escaped leading slashes are echoed as ordinary input"
+            );
+        }
+    }
+
+    #[test]
+    fn private_config_history_is_filtered_without_breaking_draft_recall() {
+        let config = CliConfig::default();
+        let history = vec![
+            "older prompt".to_string(),
+            "/config set service.token \"history-secret\"".to_string(),
+            "/config\"unfinished-history-secret".to_string(),
+            "\"/config quoted prompt\"".to_string(),
+            "\\/config escaped prompt".to_string(),
+            "newer prompt".to_string(),
+        ];
+        let mut model = TuiModel::new(&config);
+        apply_test_view(&mut model, &config, &[], &history);
+
+        assert_eq!(
+            model.history.iter().map(String::as_str).collect::<Vec<_>>(),
+            vec![
+                "older prompt",
+                "\"/config quoted prompt\"",
+                "\\/config escaped prompt",
+                "newer prompt",
+            ]
+        );
+
+        type_input(&mut model, "unsent draft");
+        assert_eq!(
+            model.handle_key(&KeyEvent::new(KeyCode::Up, KeyModifiers::NONE)),
+            ModelKeyOutcome::Consumed
+        );
+        assert_eq!(model.input, "newer prompt");
+        model.handle_key(&KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        assert_eq!(model.input, "\\/config escaped prompt");
+        model.handle_key(&KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        model.handle_key(&KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(model.input, "unsent draft");
+    }
+
+    #[test]
+    fn config_path_completion_uses_only_safe_context_candidates() {
+        let config = CliConfig::default();
+        let paths = vec![
+            "agent.model".to_string(),
+            "providers.\"a.b\".api_key".to_string(),
+        ];
+        let mut model = TuiModel::new(&config);
+        apply_test_view_with_config_paths(&mut model, &config, &paths);
+
+        type_input(&mut model, "/config unset providers.");
+        let popup = model.completion_popup().expect("path completion popup");
+        assert_eq!(popup.candidates.len(), 1);
+        assert_eq!(popup.candidates[0].label, "providers.\"a.b\".api_key");
+        assert_eq!(
+            model.handle_key(&KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)),
+            ModelKeyOutcome::Consumed
+        );
+        let invocation = rcode_protocol::parse_command(&model.input, &model.completion_specs)
+            .expect("completed path remains one decoded argument");
+        assert!(invocation
+            .arguments
+            .iter()
+            .any(|argument| argument.name == "path" && argument.value == paths[1]));
+        assert_eq!(
+            model.completion_context
+                .contextual_candidates
+                .get(crate::commands::CONFIG_PATH_CANDIDATES)
+                .unwrap()
+                .iter()
+                .map(|candidate| candidate.value.as_str())
+                .collect::<Vec<_>>(),
+            vec!["agent.model", "providers.\"a.b\".api_key"]
+        );
+
+        model.input = "/config set providers.\"a.b\".api_key \"private-raw-value\"".to_string();
+        model.cursor = model.input.chars().count();
+        let popup = model.completion_popup();
+        assert!(
+            popup.map_or(true, |popup| popup.candidates.is_empty()),
+            "RawRemainder values never receive path candidates"
+        );
+        assert!(
+            model
+                .completion_context
+                .contextual_candidates
+                .values()
+                .flatten()
+                .all(|candidate| !candidate.value.contains("private-raw-value")
+                    && !candidate.label.contains("private-raw-value")),
+            "raw input is never forwarded through completion context"
+        );
+    }
     #[test]
     fn shift_enter_inserts_and_renders_multiline_input_with_anchored_hint() {
         let config = CliConfig::default();
@@ -9333,6 +9648,7 @@ mod tests {
         let view = UiView {
             config: &resolved,
             command_specs: &[],
+            config_paths: &[],
             sessions: &sessions,
             history: &[],
             focused,
@@ -9921,7 +10237,7 @@ mod tests {
     }
 
     #[test]
-    fn complete_commands_show_syntax_and_empty_sessions_show_a_hint() {
+    fn complete_commands_show_syntax_and_empty_sessions_show_shared_hint() {
         let config = CliConfig::default();
         let mut help_model = TuiModel::new(&config);
         apply_test_view(&mut help_model, &config, &[], &[]);
@@ -9932,18 +10248,23 @@ mod tests {
         assert!(help_popup.hint.contains("show this help"));
 
         let mut switch_model = TuiModel::new(&config);
+        apply_test_view(&mut switch_model, &config, &[], &[]);
         type_input(&mut switch_model, "/switch ");
         let switch_popup = switch_model
             .completion_popup()
             .expect("session hint popup");
         assert!(switch_popup.candidates.is_empty());
-        assert_eq!(switch_popup.hint, "no active sessions");
+        assert_eq!(
+            switch_popup.hint,
+            "/switch <id> — focus another session"
+        );
     }
 
     #[test]
     fn exit_alias_shows_hint_and_command_completion() {
         let config = CliConfig::default();
         let mut exit_model = TuiModel::new(&config);
+        apply_test_view(&mut exit_model, &config, &[], &[]);
         type_input(&mut exit_model, "/q");
         let exit_popup = exit_model.completion_popup().expect("exit alias hint popup");
         assert!(exit_popup.candidates.is_empty());
@@ -9951,6 +10272,7 @@ mod tests {
         assert!(exit_popup.hint.contains("exit the CLI"));
 
         let mut slash_model = TuiModel::new(&config);
+        apply_test_view(&mut slash_model, &config, &[], &[]);
         type_input(&mut slash_model, "/");
         let slash_popup = slash_model
             .completion_popup()
@@ -9979,20 +10301,76 @@ mod tests {
 
         model.take_input();
         type_input(&mut model, "/close bet");
-        assert!(model.completion_popup().unwrap().candidates.is_empty());
-        model.take_input();
-        type_input(&mut model, "/close confirm bet");
-        let popup = model.completion_popup().expect("confirmed title-matched popup");
+        let popup = model.completion_popup().expect("session ID completion popup");
         assert_eq!(popup.candidates.len(), 1);
         assert_eq!(popup.candidates[0].insert_text, "session-2");
-        assert!(model.complete_selected());
-        assert_eq!(model.input, "/close confirm session-2");
+        assert_eq!(
+            model.handle_key(&KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)),
+            ModelKeyOutcome::Consumed
+        );
+        assert_eq!(model.input, "/close session-2 ");
+        type_input(&mut model, "con");
+        let popup = model.completion_popup().expect("confirmation completion popup");
+        assert_eq!(popup.candidates.len(), 1);
+        assert_eq!(popup.candidates[0].insert_text, "confirm");
+        assert_eq!(
+            model.handle_key(&KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)),
+            ModelKeyOutcome::Consumed
+        );
+        assert_eq!(model.input, "/close session-2 confirm");
+    }
+
+    #[test]
+    fn focused_close_completion_uses_the_confirmation_alternative() {
+        let config = CliConfig::default();
+        let sessions = vec![session("session-2", Some("Beta"))];
+        let focused_id = SessionId::new("session-2");
+        let mut model = TuiModel::new(&config);
+        apply_thinking_view(&mut model, &config, &sessions, Some(&focused_id), false);
+        assert_eq!(model.completion_context.session_id.as_ref(), Some(&focused_id));
+
+        type_input(&mut model, "/close con");
+        let popup = model.completion_popup().expect("focused confirmation popup");
+        assert_eq!(popup.candidates.len(), 1);
+        assert_eq!(popup.candidates[0].insert_text, "confirm");
+        assert_eq!(
+            model.handle_key(&KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)),
+            ModelKeyOutcome::Consumed
+        );
+        assert_eq!(model.input, "/close confirm");
+    }
+
+    #[test]
+    fn completion_replaces_quoted_unicode_tokens_at_the_cursor() {
+        let config = CliConfig::default();
+        let sessions = vec![session("session café", None)];
+        let mut model = TuiModel::new(&config);
+        apply_test_view(&mut model, &config, &sessions, &[]);
+        model.input = "/close \"ses\" confirm".to_string();
+        model.cursor = "/close \"ses".chars().count();
+
+        let popup = model
+            .completion_popup()
+            .expect("quoted session completion popup");
+        assert_eq!(popup.candidates.len(), 1);
+        assert_eq!(popup.candidates[0].insert_text, "\"session café\"");
+        assert_eq!(
+            model.handle_key(&KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)),
+            ModelKeyOutcome::Consumed
+        );
+        assert_eq!(model.input, "/close \"session café\" confirm");
+        assert_eq!(
+            model.cursor,
+            "/close \"session café\"".chars().count(),
+            "cursor remains after the replaced token instead of jumping past the suffix"
+        );
     }
 
     #[test]
     fn completion_uses_cursor_and_replaces_the_full_token() {
         let config = CliConfig::default();
         let mut command_model = TuiModel::new(&config);
+        apply_test_view(&mut command_model, &config, &[], &[]);
         command_model.input = "/switch".to_string();
         command_model.cursor = 3;
         assert_eq!(
@@ -10547,4 +10925,16 @@ mod tests {
     fn pty_raw_mode_enabled() -> bool {
         crossterm::terminal::is_raw_mode_enabled().expect("query PTY raw mode")
     }
+}
+fn escape_private_block(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        if let Some(content) = line.strip_suffix('\n') {
+            escaped.push_str(&crate::config_editor::escape_private_text(content));
+            escaped.push('\n');
+        } else {
+            escaped.push_str(&crate::config_editor::escape_private_text(line));
+        }
+    }
+    escaped
 }

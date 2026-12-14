@@ -11,7 +11,8 @@
 //! internally and release it before returning (`STR-API-05`).
 
 use crate::common::{
-    duplicate_session, prune_messages, released, released_lease, sort_sessions, unknown_session,
+    duplicate_session, patch_session_model_meta, prune_messages, released, released_lease,
+    sort_sessions, unknown_session,
 };
 use crate::id;
 use crate::locks::KeyedLocks;
@@ -19,8 +20,9 @@ use crate::runtime::StoreRuntime;
 use rcode_core::CoreResult;
 use rcode_protocol::{
     child_history_prefix, AgentId, ChildConversation, DialogMessage, SessionId, SessionLease,
-    SessionMeta, TurnMetricsPage, TurnMetricsRecord, TurnMetricsSummary, TurnMetricsTotals,
-    TurnMetricsView, TURN_METRICS_PAGE_MAX_LIMIT,
+    SessionMeta, SessionModelPatch, StoreDeleteOutcome, StoreModelPatchOutcome, TurnMetricsPage,
+    TurnMetricsRecord, TurnMetricsSummary, TurnMetricsTotals, TurnMetricsView,
+    TURN_METRICS_PAGE_MAX_LIMIT,
 };
 use rcode_protocol::prompt_cache::{
     PromptCacheStrategy, SessionPromptCache, SessionPromptCacheState,
@@ -239,6 +241,22 @@ impl MemorySessionStore {
         released(result, lease.release().await)
     }
 
+    /// Applies model-selection changes to current metadata under the session's exclusive lease.
+    // Spec: PROTO-API-06, STR-API-05
+    pub(crate) async fn patch_session_model(
+        self: &Arc<Self>,
+        session_id: &SessionId,
+        patch: SessionModelPatch,
+    ) -> CoreResult<StoreModelPatchOutcome> {
+        let lease = self.existing_lease(session_id).await?;
+        let result = self.session(session_id).map(|session| {
+            let mut meta = crate::locks::lock_or_recover(&session.meta);
+            let changed = patch_session_model_meta(&mut meta, &patch);
+            StoreModelPatchOutcome { meta: meta.clone(), changed }
+        });
+        released(result, lease.release().await)
+    }
+
     /// Passive, lease-free metadata list sorted ascending (`PROTO-API-06`).
     pub(crate) fn list_sessions(&self) -> Vec<SessionMeta> {
         let mut metas = {
@@ -249,12 +267,20 @@ impl MemorySessionStore {
         metas
     }
 
-    /// Removes the session and every agent history under its internally acquired lease;
-    /// deleting an unknown session is a no-op (`PROTO-API-06`, `STR-API-05`).
-    pub(crate) async fn delete_session(self: &Arc<Self>, session_id: &SessionId) -> CoreResult<()> {
+    /// Removes the session and every agent history under its internally acquired lease.
+    // Spec: PROTO-API-06, STR-API-05
+    pub(crate) async fn delete_session(
+        self: &Arc<Self>,
+        session_id: &SessionId,
+    ) -> CoreResult<StoreDeleteOutcome> {
         let lease = self.acquire_lease(session_id).await;
-        crate::locks::lock_or_recover(&self.sessions).remove(session_id);
-        lease.release().await
+        let removed = crate::locks::lock_or_recover(&self.sessions).remove(session_id);
+        let result = if removed.is_some() {
+            StoreDeleteOutcome::Deleted
+        } else {
+            StoreDeleteOutcome::NotFound
+        };
+        released(Ok(result), lease.release().await)
     }
 
     /// Atomically replaces the complete process-local state with a prepared restore

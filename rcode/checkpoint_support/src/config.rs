@@ -52,17 +52,24 @@ impl Default for CheckpointConfig {
     }
 }
 
-/// Side-effect-free schema and value validation shared by `init` and the validate hook.
-///
-/// It never checks existence, creates directories, opens locks, or touches checkpoint files
-/// (`CSP-API-02`); a valid directory change is pending, not a rejection. The statically
-/// declared `ExpandHome` conversion runs here so an unresolvable `~` or built-in template is
-/// rejected before commit, without any filesystem access.
-pub(crate) fn validate(
+/// Runs the complete owner validation path with an injected context in config tests.
+#[cfg(test)]
+fn validate(
     config: &CheckpointConfig,
     context: &ConfigResolutionContext,
 ) -> CoreResult<()> {
-    if config.retention < MIN_RETENTION {
+    validate_fields(config, config.retention)?;
+    let raw = config
+        .directory
+        .as_deref()
+        .unwrap_or_else(|| Path::new(DEFAULT_DIRECTORY_TEMPLATE));
+    let resolved = resolve_directory(raw, context)?;
+    validate_resolved_directory(&resolved)
+}
+
+/// Validates parser-owned fields using the candidate's typed retention fact.
+pub(crate) fn validate_fields(config: &CheckpointConfig, retention: usize) -> CoreResult<()> {
+    if retention < MIN_RETENTION {
         return Err(CoreError::Config(
             "'checkpoint.retention' must be at least 1".to_string(),
         ));
@@ -71,9 +78,11 @@ pub(crate) fn validate(
         .directory
         .as_deref()
         .unwrap_or_else(|| Path::new(DEFAULT_DIRECTORY_TEMPLATE));
-    validate_directory(raw)?;
-    let resolved = resolve_directory(raw, context)?;
-    if !resolved.is_absolute() {
+    validate_directory(raw)
+}
+
+pub(crate) fn validate_resolved_directory(directory: &Path) -> CoreResult<()> {
+    if !directory.is_absolute() {
         return Err(CoreError::Config(
             "'checkpoint.directory' must resolve to an absolute path".to_string(),
         ));
@@ -82,7 +91,7 @@ pub(crate) fn validate(
 }
 
 /// Applies the owner-static `ExpandHome` conversion to a validated raw directory.
-fn resolve_directory(
+pub(crate) fn resolve_directory(
     directory: &Path,
     context: &ConfigResolutionContext,
 ) -> CoreResult<PathBuf> {
@@ -94,6 +103,7 @@ fn resolve_directory(
         .resolve(&raw, DIRECTORY_FIELD_LABEL, context)
         .map_err(CoreError::from)
 }
+
 
 fn validate_directory(directory: &Path) -> CoreResult<()> {
     let text = directory.as_os_str().to_string_lossy();

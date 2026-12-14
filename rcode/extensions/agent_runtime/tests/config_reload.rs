@@ -80,7 +80,7 @@ async fn reload_applies_to_new_turns_without_mutating_the_pinned_turn() {
         });
         let provider = FakeProvider::new("fake", responder);
         let harness = Harness::start(&config, |_root, providers, _tools| {
-            providers.register(as_provider(Arc::clone(&provider))).unwrap();
+            providers.declare_provider(as_provider(Arc::clone(&provider)));
         })
         .await;
         let mut started = harness.observe(&topics::SESSION_TURN_STARTED);
@@ -144,7 +144,7 @@ async fn invalid_reload_is_rejected_and_the_active_snapshot_is_unchanged() {
         );
         let provider = FakeProvider::new("fake", responder);
         let harness = Harness::start(&config, |_root, providers, _tools| {
-            providers.register(as_provider(Arc::clone(&provider))).unwrap();
+            providers.declare_provider(as_provider(Arc::clone(&provider)));
         })
         .await;
         let active_version = harness.root.config().version();

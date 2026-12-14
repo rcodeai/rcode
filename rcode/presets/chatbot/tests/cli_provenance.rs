@@ -1,6 +1,6 @@
 mod common;
 
-use common::MockProvider;
+use common::{MockProvider, ProviderPlugin};
 use rcode_agent_runtime::AgentRuntimeConfig;
 use rcode_checkpoint_support::{CheckpointNamespace, CheckpointSupport};
 use rcode_core::{
@@ -9,8 +9,7 @@ use rcode_core::{
 };
 use rcode_frontend_cli::{CliIo, FrontendCliExtension};
 use rcode_protocol::{
-    hooks, topics, FrontendOutputDisplayEvent, ProviderRegistry, ToolRegistry,
-    TurnCompletionStatus,
+    hooks, topics, FrontendOutputDisplayEvent, ToolRegistry, TurnCompletionStatus,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -167,6 +166,9 @@ async fn cli_checkpoint_keeps_user_history_and_excludes_rendered_and_managed_dat
         output: Box::new(output_writer),
     };
 
+    let mut provider = MockProvider::new(PROVIDER_ID, FINAL_ASSISTANT_RESPONSE);
+    // Reasoning deltas are rendered, but only the final response belongs to conversation history.
+    provider.streamed_reasoning = Some(format!("{ASSISTANT_RESPONSE} "));
     let mut registry = ExtensionRegistry::new();
     registry
         .register(rcode_agent_runtime::create_extension().expect("agent_runtime factory"))
@@ -186,6 +188,9 @@ async fn cli_checkpoint_keeps_user_history_and_excludes_rendered_and_managed_dat
                 .expect("checkpoint support extension"),
         ))
         .expect("register file checkpoint support");
+    registry
+        .register(Arc::new(ProviderPlugin::new(Arc::new(provider))))
+        .expect("register mock provider plugin");
 
     let engine = EngineBuilder::new()
         .with_registry(registry)
@@ -197,15 +202,6 @@ async fn cli_checkpoint_keeps_user_history_and_excludes_rendered_and_managed_dat
         .build()
         .expect("build provenance integration engine");
     let root = engine.root_scope();
-    let providers = Arc::new(ProviderRegistry::new());
-    let mut provider = MockProvider::new(PROVIDER_ID, FINAL_ASSISTANT_RESPONSE);
-    // Reasoning deltas are rendered, but only the final response belongs to conversation history.
-    provider.streamed_reasoning = Some(format!("{ASSISTANT_RESPONSE} "));
-    providers
-        .register(Arc::new(provider))
-        .expect("register mock provider");
-    root.register_service::<ProviderRegistry>(providers)
-        .expect("register provider registry");
     root.register_service::<ToolRegistry>(Arc::new(ToolRegistry::new()))
         .expect("register tool registry");
 

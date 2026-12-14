@@ -2,14 +2,18 @@
 //!
 //! Spec: TOOL-API-02, TOOL-API-01, CTR-INV-04
 
+use crate::bindings::OwnerBindings;
 use rcode_core::{
     ByteSizeResolver, ConfigResolutionContext, ConfigSnapshot, ConfigValidationPayload,
-    ConfigValueError, CoreError, CoreResult, DurationResolver, DurationUnit, HookOutcome,
-    PathExpansion, PathResolver, Scope, HOOK_CONFIG_VALIDATE,
+    ConfigValueError, CoreResult, DurationResolver, DurationUnit, HookOutcome, PathExpansion,
+    PathResolver, Scope, HOOK_CONFIG_VALIDATE,
 };
+#[cfg(test)]
+use rcode_core::CoreError;
 use rcode_protocol::WorkspacePolicy;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+#[cfg(test)]
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -31,6 +35,21 @@ const DEFAULT_TIMEOUT_MS_RESOLVER: DurationResolver =
 /// Declared native byte unit for `max_output_bytes`.
 const MAX_OUTPUT_BYTES_RESOLVER: ByteSizeResolver = ByteSizeResolver::new();
 
+pub(crate) fn resolve_workspace_root(
+    value: &Value,
+    context: &ConfigResolutionContext,
+) -> Result<PathBuf, ConfigValueError> {
+    WORKSPACE_ROOT_RESOLVER.resolve(value, WORKSPACE_ROOT_FIELD, context)
+}
+
+pub(crate) fn resolve_default_timeout_ms(value: &Value) -> Result<u64, ConfigValueError> {
+    DEFAULT_TIMEOUT_MS_RESOLVER.resolve(value, DEFAULT_TIMEOUT_MS_FIELD)
+}
+
+pub(crate) fn resolve_max_output_bytes(value: &Value) -> Result<usize, ConfigValueError> {
+    MAX_OUTPUT_BYTES_RESOLVER.resolve_usize(value, MAX_OUTPUT_BYTES_FIELD)
+}
+
 /// Samples the process home directory once for the owner's resolution lifetime.
 ///
 /// The value is captured as a native [`PathBuf`] by the extension constructor and reused for
@@ -45,6 +64,7 @@ pub(crate) fn system_home() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+#[cfg(test)]
 /// Raw owner shape: numeric and path fields keep their JSON spelling until resolution.
 ///
 /// Ordinary serde cannot parse unit strings into `u64`/`usize`, so those fields are retained as
@@ -64,25 +84,17 @@ struct RawToolRuntimeConfig {
     enable_custom_subagent: bool,
 }
 
+#[cfg(test)]
 impl RawToolRuntimeConfig {
     /// Applies the owner's static resolvers to every raw field.
     fn resolve(
         self,
         context: &ConfigResolutionContext,
     ) -> Result<ToolRuntimeConfig, ConfigValueError> {
-        let workspace_root = WORKSPACE_ROOT_RESOLVER.resolve(
-            &self.workspace_root,
-            WORKSPACE_ROOT_FIELD,
-            context,
-        )?;
-        let default_timeout_ms = DEFAULT_TIMEOUT_MS_RESOLVER.resolve(
-            &self.default_timeout_ms,
-            DEFAULT_TIMEOUT_MS_FIELD,
-        )?;
-        let max_output_bytes = MAX_OUTPUT_BYTES_RESOLVER.resolve_usize(
-            &self.max_output_bytes,
-            MAX_OUTPUT_BYTES_FIELD,
-        )?;
+        let workspace_root =
+            resolve_workspace_root(&self.workspace_root, context)?;
+        let default_timeout_ms = resolve_default_timeout_ms(&self.default_timeout_ms)?;
+        let max_output_bytes = resolve_max_output_bytes(&self.max_output_bytes)?;
         Ok(ToolRuntimeConfig {
             workspace_root,
             default_timeout_ms,
@@ -97,6 +109,7 @@ impl RawToolRuntimeConfig {
     }
 }
 
+#[cfg(test)]
 /// Owner-local raw-read failure: a malformed section or failed typed field resolution.
 #[derive(Debug)]
 pub(crate) enum ConfigReadError {
@@ -106,6 +119,7 @@ pub(crate) enum ConfigReadError {
     Value(ConfigValueError),
 }
 
+#[cfg(test)]
 impl fmt::Display for ConfigReadError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -117,6 +131,7 @@ impl fmt::Display for ConfigReadError {
     }
 }
 
+#[cfg(test)]
 impl From<ConfigReadError> for CoreError {
     fn from(error: ConfigReadError) -> Self {
         CoreError::Config(error.to_string())
@@ -127,6 +142,7 @@ impl From<ConfigReadError> for CoreError {
 ///
 /// Deserialization is the shape gate; only present raw path/numeric fields are typed-resolved,
 /// and raw documents are never mutated.
+#[cfg(test)]
 pub(crate) fn read_section(
     section: &Value,
     context: &ConfigResolutionContext,
@@ -137,6 +153,7 @@ pub(crate) fn read_section(
 }
 
 /// Reads and resolves one snapshot's raw `"tool_runtime"` section, or defaults when absent.
+#[cfg(test)]
 pub(crate) fn read_snapshot(
     snapshot: &ConfigSnapshot,
     context: &ConfigResolutionContext,
@@ -193,16 +210,10 @@ impl ToolRuntimeConfig {
     /// Spec: TOOL-API-02
     pub(crate) fn validate(&self) -> Result<(), String> {
         if self.default_timeout_ms < 50 {
-            return Err(format!(
-                "tool_runtime.default_timeout_ms must be at least 50 (got {})",
-                self.default_timeout_ms
-            ));
+            return Err("tool_runtime.default_timeout_ms must be at least 50".to_string());
         }
         if self.max_output_bytes < 256 {
-            return Err(format!(
-                "tool_runtime.max_output_bytes must be at least 256 (got {})",
-                self.max_output_bytes
-            ));
+            return Err("tool_runtime.max_output_bytes must be at least 256".to_string());
         }
         if self.max_parallel_calls < 1 {
             return Err("tool_runtime.max_parallel_calls must be at least 1".to_string());
@@ -234,10 +245,10 @@ impl ToolRuntimeConfig {
 ///
 /// Spec: TOOL-API-01, TOOL-API-02
 pub(crate) fn load(
-    scope: &Scope,
-    context: &ConfigResolutionContext,
+    owner: &OwnerBindings,
+    snapshot: Arc<ConfigSnapshot>,
 ) -> CoreResult<ToolRuntimeConfig> {
-    read_snapshot(scope.config().as_ref(), context).map_err(CoreError::from)
+    owner.evaluate_snapshot(snapshot)
 }
 
 /// Registers the atomic hot-reload validation gate for this extension's namespace.
@@ -245,24 +256,28 @@ pub(crate) fn load(
 /// Spec: TOOL-API-02, CTR-INV-04
 pub(crate) fn register_validation(
     scope: &Scope,
-    context: Arc<ConfigResolutionContext>,
+    owner: OwnerBindings,
 ) -> CoreResult<()> {
     scope
         .hooks()
         .register(&HOOK_CONFIG_VALIDATE, 0, move |_scope, payload| {
-            let context = Arc::clone(&context);
-            Box::pin(async move { validate_candidate(payload, &context) })
+            let owner = owner.clone();
+            Box::pin(async move { validate_candidate(payload, &owner) })
         })
 }
 
 fn validate_candidate(
     payload: &mut ConfigValidationPayload,
-    context: &ConfigResolutionContext,
+    owner: &OwnerBindings,
 ) -> CoreResult<HookOutcome> {
-    let Some(section) = payload.candidate.raw_section(NAMESPACE) else {
-        return Ok(HookOutcome::Continue);
+    let graph = match owner.verify() {
+        Ok(graph) => graph,
+        Err(error) => {
+            payload.rejection_reason = Some(crate::bindings::graph_failure_reason(&error));
+            return Ok(HookOutcome::ShortCircuit);
+        }
     };
-    let configuration = match read_section(section, context) {
+    let configuration = match owner.evaluate(&graph, Arc::clone(&payload.candidate)) {
         Ok(configuration) => configuration,
         Err(error) => {
             payload.rejection_reason = Some(error.to_string());
@@ -277,7 +292,6 @@ fn validate_candidate(
         }
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -425,11 +439,23 @@ mod tests {
     fn converted_values_keep_the_existing_bounds() {
         let configuration =
             resolve(json!({ "default_timeout_ms": "49ms" }), None).expect("conversion succeeds");
-        assert!(configuration.validate().is_err());
+        let error = configuration
+            .validate()
+            .expect_err("timeout below minimum rejects");
+        assert_eq!(
+            error,
+            "tool_runtime.default_timeout_ms must be at least 50"
+        );
 
         let configuration =
             resolve(json!({ "max_output_bytes": "255B" }), None).expect("conversion succeeds");
-        assert!(configuration.validate().is_err());
+        let error = configuration
+            .validate()
+            .expect_err("output cap below minimum rejects");
+        assert_eq!(
+            error,
+            "tool_runtime.max_output_bytes must be at least 256"
+        );
     }
 
     #[test]

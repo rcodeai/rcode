@@ -3,19 +3,29 @@ use crate::config::SharedFrontendTemplates;
 use async_trait::async_trait;
 use rcode_core::{ConfigDocument, ScopeFilter};
 use rcode_protocol::{
-    AgentId, CommandArgKind, CommandOutput, DialogMessage, LlmResponseChunkEvent,
-    SessionClosedEvent, SessionCreatedEvent, SessionLease, SessionMeta, SessionReplay,
-    LiveSessionStatus,
-    SessionReplayChildReply, SharedCommand, StatusBarItemProvider, StatusBarUpdatedEvent,
-    TurnDisplayAnchor, TurnDisplayAnchorKind, TurnMetricsRecord, TurnMetricsSummary,
-    TurnMetricsTotals, TurnMetricsView,
+    ActivityStatus, AgentId, CommandInvocation, CommandKind, CommandOutput, DialogMessage,
+    LiveSessionStatus, ModelFieldPatch, OperationContext, OperationId,
+    OperationIdIssuer, OperationResult, SessionCloseOutcome, SessionClosedEvent,
+    SessionCreatedEvent, SessionDeleteOutcome, SessionDeleteStatus, SessionDeletedEvent,
+    SessionLease, SessionMeta, SessionMetadataUpdatedEvent, SessionModelConfig,
+    SessionModelPatch, SessionReplay, SessionReplayChildReply, SessionStore, SharedCommand,
+    StatusBarItemProvider, StatusBarUpdatedEvent, StoreDeleteOutcome, StoreModelPatchOutcome,
+    TurnCancelOutcome, TurnDisplayAnchor, TurnDisplayAnchorKind, TurnMetricsRecord,
+    TurnMetricsSummary, TurnMetricsTotals, TurnMetricsView, LlmResponseChunkEvent,
 };
 use serde_json::{json, Map, Value};
+use rcode_config_contract::{
+    EditOutcome, EditorError, EditorFuture, EditorStatus, Inspection, SafePathCandidate,
+    SaveConfirmation, SaveOutcome, SaveStatus,
+};
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 const WAIT: Duration = Duration::from_secs(5);
+const RELIABLE_EVENT_CAPACITY: usize = 256;
 
 fn meta(id: &str, title: Option<&str>) -> SessionMeta {
     SessionMeta {
@@ -46,7 +56,63 @@ fn fixture_error() -> CoreError {
         message: "fixture failure".to_string(),
     }
 }
+fn issue_test_operation_id(scope: &Scope) -> CoreResult<OperationId> {
+    let issuer = scope.get_or_init_service(|| Arc::new(OperationIdIssuer::new()));
+    issuer.issue()
+}
 
+fn test_operation(scope: &Scope) -> OperationContext {
+    OperationContext::new(issue_test_operation_id(scope).expect("operation ID issues"))
+}
+
+async fn complete_test_operation(
+    scope: &Scope,
+    operation: OperationContext,
+    kind: &str,
+    status: ActivityStatus,
+    session_id: Option<SessionId>,
+) -> CoreResult<()> {
+    if let Some(permit) = operation.take_completion() {
+        scope
+            .event_bus()
+            .publish(
+                &topics::ACTIVITY_COMPLETED,
+                scope,
+                "frontend_cli_test",
+                None,
+                permit.into_event(kind.to_string(), status, session_id),
+            )
+            .await?;
+    }
+    Ok(())
+}
+
+fn apply_test_model_patch(
+    metadata: &mut BTreeMap<String, String>,
+    patch: SessionModelPatch,
+) -> CoreResult<bool> {
+    let mut config = SessionModelConfig::from_metadata(metadata)?;
+    match patch.primary {
+        ModelFieldPatch::Preserve => {}
+        ModelFieldPatch::Clear => config.primary = None,
+        ModelFieldPatch::Set(primary) => config.primary = Some(primary),
+    }
+    match patch.fallbacks {
+        ModelFieldPatch::Preserve => {}
+        ModelFieldPatch::Clear => config.fallbacks.clear(),
+        ModelFieldPatch::Set(fallbacks) => config.fallbacks = fallbacks,
+    }
+    let original = metadata.clone();
+    config.apply_to_metadata(metadata);
+    Ok(*metadata != original)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CreationEventMode {
+    Matching,
+    Mismatched,
+    Missing,
+}
 fn metric_summary(root_turns: u64, subagent_turns: u64) -> TurnMetricsSummary {
     TurnMetricsSummary {
         root_turns,
@@ -57,6 +123,8 @@ fn metric_summary(root_turns: u64, subagent_turns: u64) -> TurnMetricsSummary {
 }
 
 struct TestController {
+    scope: Scope,
+    created_event_mode: Mutex<CreationEventMode>,
     live: Mutex<Vec<SessionMeta>>,
     live_status: Mutex<HashMap<SessionId, LiveSessionStatus>>,
     stored: Vec<SessionMeta>,
@@ -84,18 +152,61 @@ struct TestController {
 impl SessionController for TestController {
     async fn create_session(
         &self,
+        operation: OperationContext,
         title: Option<String>,
-        _tags: Vec<String>,
-        _metadata: BTreeMap<String, String>,
-    ) -> CoreResult<SessionMeta> {
+        tags: Vec<String>,
+        metadata: BTreeMap<String, String>,
+    ) -> CoreResult<OperationResult<SessionMeta>> {
+        let operation_id = operation.operation_id().clone();
         let created = {
             let mut created = self.created.lock().expect("created lock");
             *created += 1;
             *created
         };
-        let meta = meta(&format!("session-created-{created}"), title.as_deref());
-        self.live.lock().expect("live lock").push(meta.clone());
-        Ok(meta)
+        let mut created_meta = meta(&format!("session-created-{created}"), title.as_deref());
+        created_meta.tags = tags;
+        created_meta.metadata = metadata;
+        self.live.lock().expect("live lock").push(created_meta.clone());
+        let store = self.scope.require_service::<dyn SessionStore>()?;
+        store.create_session(created_meta.clone()).await?;
+
+        let event_mode = *self
+            .created_event_mode
+            .lock()
+            .expect("creation event mode lock");
+        if event_mode != CreationEventMode::Missing {
+            let event_operation_id = match event_mode {
+                CreationEventMode::Matching => operation_id.clone(),
+                CreationEventMode::Mismatched => issue_test_operation_id(&self.scope)?,
+                CreationEventMode::Missing => unreachable!(),
+            };
+            self.scope
+                .event_bus()
+                .publish(
+                    &topics::SESSION_CREATED,
+                    &self.scope,
+                    "frontend_cli_test",
+                    None,
+                    SessionCreatedEvent {
+                        meta: created_meta.clone(),
+                        scope_id: self.scope.id(),
+                        operation_id: Some(event_operation_id),
+                    },
+                )
+                .await?;
+        }
+        complete_test_operation(
+            &self.scope,
+            operation,
+            "session.create",
+            ActivityStatus::Succeeded,
+            Some(created_meta.session_id.clone()),
+        )
+        .await?;
+        Ok(OperationResult {
+            operation_id,
+            outcome: created_meta,
+        })
     }
 
     async fn list_active_sessions(&self) -> CoreResult<Vec<SessionMeta>> {
@@ -103,30 +214,285 @@ impl SessionController for TestController {
         Ok(self.live.lock().expect("live lock").clone())
     }
 
-    async fn attach_session(&self, session_id: &SessionId) -> CoreResult<SessionMeta> {
-        self.attached.lock().expect("attached lock").push(session_id.clone());
-        if self.fail_attach.as_ref() == Some(session_id) {
-            return Err(fixture_error());
+    async fn attach_session(
+        &self,
+        operation: OperationContext,
+        session_id: &SessionId,
+    ) -> CoreResult<OperationResult<SessionMeta>> {
+        let operation_id = operation.operation_id().clone();
+        self.attached
+            .lock()
+            .expect("attached lock")
+            .push(session_id.clone());
+        let attached = if self.fail_attach.as_ref() == Some(session_id) {
+            Err(fixture_error())
+        } else {
+            self.live
+                .lock()
+                .expect("live lock")
+                .iter()
+                .find(|meta| &meta.session_id == session_id)
+                .cloned()
+                .or_else(|| {
+                    self.stored
+                        .iter()
+                        .find(|meta| &meta.session_id == session_id)
+                        .cloned()
+                })
+                .ok_or_else(fixture_error)
+        };
+        match attached {
+            Ok(meta) => {
+                {
+                    let mut live = self.live.lock().expect("live lock");
+                    if !live.iter().any(|existing| &existing.session_id == session_id) {
+                        live.push(meta.clone());
+                    }
+                }
+                complete_test_operation(
+                    &self.scope,
+                    operation,
+                    "session.attach",
+                    ActivityStatus::Succeeded,
+                    Some(session_id.clone()),
+                )
+                .await?;
+                Ok(OperationResult {
+                    operation_id,
+                    outcome: meta,
+                })
+            }
+            Err(error) => {
+                complete_test_operation(
+                    &self.scope,
+                    operation,
+                    "session.attach",
+                    ActivityStatus::Failed,
+                    Some(session_id.clone()),
+                )
+                .await?;
+                Err(error)
+            }
         }
-        let meta = self.live.lock().expect("live lock").iter()
-            .find(|meta| &meta.session_id == session_id)
-            .cloned()
-            .or_else(|| self.stored.iter().find(|meta| &meta.session_id == session_id).cloned())
-            .ok_or_else(fixture_error)?;
-        let mut live = self.live.lock().expect("live lock");
-        if !live.iter().any(|existing| &existing.session_id == session_id) {
-            live.push(meta.clone());
-        }
-        Ok(meta)
     }
 
-    async fn close_session(&self, session_id: &SessionId, _reason: String) -> CoreResult<()> {
+    async fn close_session(
+        &self,
+        operation: OperationContext,
+        session_id: &SessionId,
+        reason: String,
+    ) -> CoreResult<OperationResult<SessionCloseOutcome>> {
+        let operation_id = operation.operation_id().clone();
         if let Some(waiting) = self.close_waiting.lock().expect("close waiter lock").take() {
             let _ = waiting.send(());
         }
-        let _lease = Arc::clone(&self.session_lease).lock_owned().await;
-        self.live.lock().expect("live lock").retain(|meta| &meta.session_id != session_id);
-        Ok(())
+        let lease = Arc::clone(&self.session_lease).lock_owned().await;
+        let closed = {
+            let mut live = self.live.lock().expect("live lock");
+            let previous_len = live.len();
+            live.retain(|meta| &meta.session_id != session_id);
+            live.len() != previous_len
+        };
+        drop(lease);
+        if closed {
+            self.scope
+                .event_bus()
+                .publish(
+                    &topics::SESSION_CLOSED,
+                    &self.scope,
+                    "frontend_cli_test",
+                    None,
+                    SessionClosedEvent {
+                        session_id: session_id.clone(),
+                        reason,
+                        operation_id: Some(operation_id.clone()),
+                    },
+                )
+                .await?;
+        }
+        complete_test_operation(
+            &self.scope,
+            operation,
+            "session.close",
+            if closed {
+                ActivityStatus::Succeeded
+            } else {
+                ActivityStatus::NoOp
+            },
+            Some(session_id.clone()),
+        )
+        .await?;
+        Ok(OperationResult {
+            operation_id,
+            outcome: SessionCloseOutcome { closed },
+        })
+    }
+
+    async fn delete_session_confirmed(
+        &self,
+        operation: OperationContext,
+        session_id: &SessionId,
+    ) -> CoreResult<OperationResult<SessionDeleteOutcome>> {
+        let operation_id = operation.operation_id().clone();
+        let was_live = self
+            .live
+            .lock()
+            .expect("live lock")
+            .iter()
+            .any(|meta| &meta.session_id == session_id);
+        if was_live {
+            self.close_session(
+                operation.nested(),
+                session_id,
+                "confirmed delete".to_string(),
+            )
+            .await?;
+        }
+        let store = self.scope.require_service::<dyn SessionStore>()?;
+        let store_outcome = store.delete_session(session_id).await?;
+        let status = match store_outcome {
+            StoreDeleteOutcome::Deleted => {
+                self.scope
+                    .event_bus()
+                    .publish(
+                        &topics::SESSION_DELETED,
+                        &self.scope,
+                        "frontend_cli_test",
+                        None,
+                        SessionDeletedEvent {
+                            session_id: session_id.clone(),
+                            operation_id: Some(operation_id.clone()),
+                        },
+                    )
+                    .await?;
+                SessionDeleteStatus::Deleted
+            }
+            StoreDeleteOutcome::NotFound if was_live => SessionDeleteStatus::ClosedButNotDeleted,
+            StoreDeleteOutcome::NotFound => SessionDeleteStatus::NotFound,
+        };
+        complete_test_operation(
+            &self.scope,
+            operation,
+            "session.delete",
+            match status {
+                SessionDeleteStatus::Deleted => ActivityStatus::Succeeded,
+                SessionDeleteStatus::NotFound => ActivityStatus::NoOp,
+                SessionDeleteStatus::ClosedButNotDeleted => ActivityStatus::Partial,
+            },
+            Some(session_id.clone()),
+        )
+        .await?;
+        Ok(OperationResult {
+            operation_id,
+            outcome: SessionDeleteOutcome {
+                session_id: session_id.clone(),
+                status,
+                was_live,
+            },
+        })
+    }
+
+    async fn update_session_metadata(
+        &self,
+        operation: OperationContext,
+        session_id: &SessionId,
+        metadata: BTreeMap<String, String>,
+    ) -> CoreResult<OperationResult<SessionMeta>> {
+        let operation_id = operation.operation_id().clone();
+        let store = self.scope.require_service::<dyn SessionStore>()?;
+        let updated_meta = store.update_session_metadata(session_id, metadata).await?;
+        let changed = {
+            let mut live = self.live.lock().expect("live lock");
+            if let Some(live_meta) = live.iter_mut().find(|meta| &meta.session_id == session_id) {
+                let changed = live_meta.metadata != updated_meta.metadata;
+                *live_meta = updated_meta.clone();
+                changed
+            } else {
+                true
+            }
+        };
+        if changed {
+            self.scope
+                .event_bus()
+                .publish(
+                    &topics::SESSION_METADATA_UPDATED,
+                    &self.scope,
+                    "frontend_cli_test",
+                    None,
+                    SessionMetadataUpdatedEvent {
+                        meta: updated_meta.clone(),
+                        operation_id: Some(operation_id.clone()),
+                    },
+                )
+                .await?;
+        }
+        complete_test_operation(
+            &self.scope,
+            operation,
+            "session.update_model",
+            if changed {
+                ActivityStatus::Succeeded
+            } else {
+                ActivityStatus::NoOp
+            },
+            Some(session_id.clone()),
+        )
+        .await?;
+        Ok(OperationResult {
+            operation_id,
+            outcome: updated_meta,
+        })
+    }
+
+    async fn patch_session_model(
+        &self,
+        operation: OperationContext,
+        session_id: &SessionId,
+        patch: SessionModelPatch,
+    ) -> CoreResult<OperationResult<StoreModelPatchOutcome>> {
+        let operation_id = operation.operation_id().clone();
+        let store = self.scope.require_service::<dyn SessionStore>()?;
+        let outcome = store.patch_session_model(session_id, patch).await?;
+        if let Some(live) = self
+            .live
+            .lock()
+            .expect("live lock")
+            .iter_mut()
+            .find(|meta| &meta.session_id == session_id)
+        {
+            *live = outcome.meta.clone();
+        }
+        if outcome.changed {
+            self.scope
+                .event_bus()
+                .publish(
+                    &topics::SESSION_METADATA_UPDATED,
+                    &self.scope,
+                    "frontend_cli_test",
+                    None,
+                    SessionMetadataUpdatedEvent {
+                        meta: outcome.meta.clone(),
+                        operation_id: Some(operation_id.clone()),
+                    },
+                )
+                .await?;
+        }
+        complete_test_operation(
+            &self.scope,
+            operation,
+            "session.update_model",
+            if outcome.changed {
+                ActivityStatus::Succeeded
+            } else {
+                ActivityStatus::NoOp
+            },
+            Some(session_id.clone()),
+        )
+        .await?;
+        Ok(OperationResult {
+            operation_id,
+            outcome,
+        })
     }
 
     async fn read_live_session_status(
@@ -149,14 +515,46 @@ impl SessionController for TestController {
             .expect("live status lock")
             .get(session_id)
             .cloned())
-
     }
+
     async fn cancel_turn(
         &self,
-        _session_id: &SessionId,
+        operation: OperationContext,
+        session_id: &SessionId,
         _turn_id: Option<&TurnId>,
-    ) -> CoreResult<bool> {
-        Ok(false)
+    ) -> CoreResult<OperationResult<TurnCancelOutcome>> {
+        let operation_id = operation.operation_id().clone();
+        complete_test_operation(
+            &self.scope,
+            operation,
+            "turn.cancel",
+            ActivityStatus::NoOp,
+            Some(session_id.clone()),
+        )
+        .await?;
+        Ok(OperationResult {
+            operation_id,
+            outcome: TurnCancelOutcome { accepted: false },
+        })
+    }
+
+    async fn submit_turn_and_wait(
+        &self,
+        operation: OperationContext,
+        session_id: &SessionId,
+        _turn_id: TurnId,
+        _input: String,
+        _source_frontend: String,
+    ) -> CoreResult<OperationResult<rcode_protocol::TurnCompletedEvent>> {
+        complete_test_operation(
+            &self.scope,
+            operation,
+            "turn.submit",
+            ActivityStatus::Failed,
+            Some(session_id.clone()),
+        )
+        .await?;
+        Err(fixture_error())
     }
 
     async fn load_session_messages(&self, session_id: &SessionId) -> CoreResult<Vec<DialogMessage>> {
@@ -174,6 +572,7 @@ impl SessionController for TestController {
         }
         Ok(vec![DialogMessage::user(format!("history for {}", session_id.0), 1)])
     }
+
     async fn load_turn_metrics_summary(
         &self,
         session_id: &SessionId,
@@ -200,6 +599,7 @@ impl SessionController for TestController {
             .get(session_id)
             .cloned())
     }
+
     async fn load_session_replay(
         &self,
         session_id: &SessionId,
@@ -262,9 +662,46 @@ impl SessionStore for TestStore {
             .find(|meta| &meta.session_id == session_id).cloned().ok_or_else(fixture_error)
     }
 
-    async fn delete_session(&self, session_id: &SessionId) -> CoreResult<()> {
-        self.sessions.lock().expect("store lock").retain(|meta| &meta.session_id != session_id);
-        Ok(())
+
+    async fn update_session_metadata(
+        &self,
+        session_id: &SessionId,
+        metadata: BTreeMap<String, String>,
+    ) -> CoreResult<SessionMeta> {
+        let mut sessions = self.sessions.lock().expect("store lock");
+        let meta = sessions
+            .iter_mut()
+            .find(|meta| &meta.session_id == session_id)
+            .ok_or_else(fixture_error)?;
+        meta.metadata = metadata;
+        Ok(meta.clone())
+    }
+    async fn patch_session_model(
+        &self,
+        session_id: &SessionId,
+        patch: SessionModelPatch,
+    ) -> CoreResult<StoreModelPatchOutcome> {
+        let mut sessions = self.sessions.lock().expect("store lock");
+        let meta = sessions
+            .iter_mut()
+            .find(|meta| &meta.session_id == session_id)
+            .ok_or_else(fixture_error)?;
+        let changed = apply_test_model_patch(&mut meta.metadata, patch)?;
+        Ok(StoreModelPatchOutcome {
+            meta: meta.clone(),
+            changed,
+        })
+    }
+
+    async fn delete_session(&self, session_id: &SessionId) -> CoreResult<StoreDeleteOutcome> {
+        let mut sessions = self.sessions.lock().expect("store lock");
+        let previous_len = sessions.len();
+        sessions.retain(|meta| &meta.session_id != session_id);
+        Ok(if sessions.len() == previous_len {
+            StoreDeleteOutcome::NotFound
+        } else {
+            StoreDeleteOutcome::Deleted
+        })
     }
 
     async fn lease_session(&self, _session_id: &SessionId) -> CoreResult<Arc<dyn SessionLease>> {
@@ -289,6 +726,7 @@ struct SurfaceLog {
     replayed: Vec<(SessionId, SessionReplay)>,
     hydrated_metrics: Vec<(SessionId, Vec<TurnMetricsView>)>,
     forgotten: Vec<SessionId>,
+    session_transcripts: HashMap<SessionId, Vec<String>>,
     writes: Vec<String>,
     prompt_explicit_at_seed: Vec<bool>,
     timeline: Vec<String>,
@@ -315,6 +753,24 @@ impl Surface for TestSurface {
         log.writes.push(content.to_string());
         log.timeline.push(format!("write:{content}"));
         Ok(())
+    }
+    async fn write_session(
+        &mut self,
+        session_id: Option<&SessionId>,
+        kind: OutputKind,
+        content: &str,
+        stream_chunk: bool,
+    ) -> CoreResult<()> {
+        if let Some(session_id) = session_id {
+            self.log
+                .lock()
+                .expect("surface lock")
+                .session_transcripts
+                .entry(session_id.clone())
+                .or_default()
+                .push(content.to_string());
+        }
+        self.write(kind, content, stream_chunk).await
     }
 
     async fn seed_session_history(
@@ -373,6 +829,7 @@ impl Surface for TestSurface {
     async fn forget_session(&mut self, session_id: &SessionId) -> CoreResult<()> {
         let mut log = self.log.lock().expect("surface lock");
         log.forgotten.push(session_id.clone());
+        log.session_transcripts.remove(session_id);
         log.timeline.push(format!("forget:{}", session_id.0));
         Ok(())
     }
@@ -521,10 +978,13 @@ fn answer_footer_ui(
 }
 
 fn replay_controller(
+    scope: &Scope,
     replay: Option<SessionReplay>,
     exact_metrics: Vec<TurnMetricsView>,
 ) -> Arc<TestController> {
     Arc::new(TestController {
+        scope: scope.clone(),
+        created_event_mode: Mutex::new(CreationEventMode::Matching),
         live: Mutex::new(Vec::new()),
         live_status: Mutex::new(HashMap::new()),
         stored: Vec::new(),
@@ -645,7 +1105,7 @@ impl StatusBarItemProvider for TestStatus {
 }
 
 #[derive(Clone, Copy)]
-enum CloseResult { Deleted, Partial }
+enum CloseResult { Deleted, DeletedAndPublishEvent, Partial }
 
 struct TestCloseCommand {
     spec: CommandSpec,
@@ -654,75 +1114,118 @@ struct TestCloseCommand {
 
 #[async_trait]
 impl SharedCommand for TestCloseCommand {
-    fn spec(&self) -> &CommandSpec { &self.spec }
+    fn spec(&self) -> &CommandSpec {
+        &self.spec
+    }
+
+    fn kind(&self, invocation: &CommandInvocation) -> CommandKind {
+        if command_argument(invocation, "confirm") == Some("confirm") {
+            CommandKind::Action
+        } else {
+            CommandKind::Query
+        }
+    }
 
     async fn execute(
         &self,
         scope: &Scope,
+        operation: Option<OperationContext>,
         context: &CommandContext,
-        args: Option<&str>,
+        invocation: &CommandInvocation,
     ) -> CoreResult<CommandOutput> {
         let output = |content: &str, is_error: bool, extra: Map<String, Value>| CommandOutput {
-            content: content.to_string(), is_error, extra,
+            content: content.to_string(),
+            is_error,
+            extra,
         };
-        let Some(args) = args else {
-            return Ok(output("warning: /close confirm [id] deletes session data", false, Map::new()));
+        if invocation.arguments.is_empty() {
+            return Ok(output(
+                "warning: /close [<id>] confirm deletes session data",
+                false,
+                Map::new(),
+            ));
+        }
+        if command_argument(invocation, "confirm") != Some("confirm") {
+            return Ok(output("usage: /close [<id>] confirm", true, Map::new()));
+        }
+        let operation = operation.ok_or_else(fixture_error)?;
+        let operation_id = operation.operation_id().clone();
+        let target = command_argument(invocation, "session_id")
+            .map(SessionId::new)
+            .or_else(|| context.session_id.clone());
+        let Some(target) = target else {
+            complete_test_operation(
+                scope,
+                operation,
+                "session.delete",
+                ActivityStatus::NoOp,
+                None,
+            )
+            .await?;
+            return Ok(output("usage: /close [<id>] confirm", true, Map::new()));
         };
-        let mut args = args.split_whitespace();
-        if args.next() != Some("confirm") {
-            return Ok(output("usage: /close confirm [id]", true, Map::new()));
-        }
-        let target = args.next().map(SessionId::new).or_else(|| context.session_id.clone());
-        if args.next().is_some() || target.is_none() {
-            return Ok(output("usage: /close confirm [id]", true, Map::new()));
-        }
-        let target = target.expect("target is present");
         let controller = scope.require_service::<dyn SessionController>()?;
         let store = scope.require_service::<dyn SessionStore>()?;
-        let mut stale_meta = store.load_session(&target).await.ok();
-        let closed = controller.list_active_sessions().await?.iter()
-            .any(|meta| meta.session_id == target);
-        if closed {
-            controller.close_session(&target, "test close".to_string()).await?;
-            scope.event_bus().publish(
-                &topics::SESSION_CLOSED,
-                scope,
-                "frontend_cli_test",
-                None,
-                SessionClosedEvent { session_id: target.clone(), reason: "test close".to_string() },
-            ).await?;
-        }
-        let deleted = matches!(self.result, CloseResult::Deleted);
-        if deleted {
-            store.delete_session(&target).await?;
-            if let Some(mut stale_meta) = stale_meta.take() {
-                stale_meta.created_at_ms = stale_meta.created_at_ms.saturating_add(1);
-                scope.event_bus().publish(
-                    &topics::SESSION_CREATED,
+        let closed = controller
+            .close_session(operation.nested(), &target, "test close".to_string())
+            .await?
+            .outcome
+            .closed;
+        let deleted = if matches!(self.result, CloseResult::Partial) {
+            false
+        } else {
+            matches!(
+                store.delete_session(&target).await?,
+                StoreDeleteOutcome::Deleted
+            )
+        };
+        if deleted && matches!(self.result, CloseResult::DeletedAndPublishEvent) {
+            scope
+                .event_bus()
+                .publish(
+                    &topics::SESSION_DELETED,
                     scope,
                     "frontend_cli_test",
                     None,
-                    SessionCreatedEvent { meta: stale_meta, scope_id: scope.id() },
-                ).await?;
-            }
-            scope.event_bus().publish(
-                &topics::LLM_RESPONSE_CHUNK,
-                scope,
-                "frontend_cli_test",
-                None,
-                LlmResponseChunkEvent {
-                    session_id: target.clone(),
-                    agent_id: AgentId::new("agent-0"),
-                    turn_id: TurnId::new("turn-old"),
-                    delta: "late deleted content".to_string(),
-                    llm_call_id: None,
-                },
-            ).await?;
+                    SessionDeletedEvent {
+                        session_id: target.clone(),
+                        operation_id: Some(operation_id),
+                    },
+                )
+                .await?;
         }
         let mut extra = Map::new();
         extra.insert("session_closed".to_string(), Value::Bool(closed));
         extra.insert("session_deleted".to_string(), Value::Bool(deleted));
-        Ok(output(if deleted { "session deleted" } else { "session closed but deletion failed" }, !deleted, extra))
+        if deleted {
+            extra.insert(
+                "deleted_session_id".to_string(),
+                Value::String(target.0.clone()),
+            );
+        }
+        complete_test_operation(
+            scope,
+            operation,
+            "session.delete",
+            if deleted {
+                ActivityStatus::Succeeded
+            } else if closed {
+                ActivityStatus::Partial
+            } else {
+                ActivityStatus::NoOp
+            },
+            Some(target),
+        )
+        .await?;
+        Ok(output(
+            if deleted {
+                "session deleted"
+            } else {
+                "session closed but deletion failed"
+            },
+            !deleted,
+            extra,
+        ))
     }
 }
 
@@ -783,6 +1286,8 @@ impl Harness {
             frontend_config_document(&config, &SharedFrontendTemplates::default());
         let scope = Scope::new_root(document);
         let controller = Arc::new(TestController {
+            scope: scope.clone(),
+            created_event_mode: Mutex::new(CreationEventMode::Matching),
             live: Mutex::new(live),
             live_status: Mutex::new(HashMap::new()),
             stored: stored.clone(),
@@ -935,6 +1440,55 @@ impl Harness {
         .expect("survivor history load starts");
     }
 
+    async fn wait_for_write(&mut self, content: &str) {
+        let log = Arc::clone(&self.log);
+        self.next_view(|_| {
+            log.lock()
+                .expect("surface lock")
+                .writes
+                .iter()
+                .any(|line| line.contains(content))
+        })
+        .await;
+    }
+    async fn wait_for_logged_write(&self, content: &str) -> bool {
+        tokio::time::timeout(WAIT, async {
+            loop {
+                let written = self
+                    .log
+                    .lock()
+                    .expect("surface lock")
+                    .writes
+                    .iter()
+                    .any(|line| line.contains(content));
+                if written {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .is_ok()
+    }
+
+    async fn wait_for_forget(&self, session_id: &SessionId) {
+        tokio::time::timeout(WAIT, async {
+            loop {
+                let forgotten = self
+                    .log
+                    .lock()
+                    .expect("surface lock")
+                    .forgotten
+                    .contains(session_id);
+                if forgotten {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("deletion event forgets the session");
+    }
     async fn set_templates(&mut self, top: Vec<String>, bottom: Vec<String>) {
         if !self.config_frozen {
             self.scope
@@ -976,6 +1530,10 @@ impl Harness {
         tokio::time::timeout(WAIT, self.task).await
             .expect("frontend exits").expect("frontend task joins").expect("frontend succeeds");
     }
+    async fn abort(self) {
+        self.task.abort();
+        let _ = self.task.await;
+    }
 }
 
 fn frontend_config_document(
@@ -1014,15 +1572,29 @@ fn read_state(directory: &Path) -> Value {
 
 fn close_registry(result: CloseResult) -> Arc<CommandRegistry> {
     let registry = Arc::new(CommandRegistry::new());
-    registry.register(Arc::new(TestCloseCommand {
-        spec: CommandSpec {
-            name: "/close".to_string(), aliases: Vec::new(),
-            usage: "/close confirm [id]".to_string(), summary: "delete a session".to_string(),
-            takes_argument: true, arg_kind: CommandArgKind::Custom,
-        },
-        result,
-    })).expect("close command registers");
+    let spec = crate::commands::completion_specs(None, false)
+        .into_iter()
+        .find(|spec| spec.name == "/close")
+        .expect("fallback close grammar exists");
+    registry.register(Arc::new(TestCloseCommand { spec, result }))
+        .expect("close command registers");
     registry
+}
+async fn publish_session_deleted(scope: &Scope, session_id: &SessionId) {
+    scope
+        .event_bus()
+        .publish(
+            &topics::SESSION_DELETED,
+            scope,
+            "frontend_cli_test",
+            None,
+            SessionDeletedEvent {
+                operation_id: None,
+                session_id: session_id.clone(),
+            },
+        )
+        .await
+        .expect("session deletion event publishes");
 }
 
 struct TestNewCommand {
@@ -1031,20 +1603,57 @@ struct TestNewCommand {
 
 #[async_trait]
 impl SharedCommand for TestNewCommand {
-    fn spec(&self) -> &CommandSpec { &self.spec }
+    fn spec(&self) -> &CommandSpec {
+        &self.spec
+    }
+
+    fn kind(&self, _invocation: &CommandInvocation) -> CommandKind {
+        CommandKind::Action
+    }
 
     async fn execute(
         &self,
         scope: &Scope,
+        operation: Option<OperationContext>,
         _context: &CommandContext,
-        args: Option<&str>,
+        invocation: &CommandInvocation,
     ) -> CoreResult<CommandOutput> {
+        let operation = operation.ok_or_else(fixture_error)?;
+        let title = command_argument(invocation, "title").map(str::to_string);
         let controller = scope.require_service::<dyn SessionController>()?;
-        let meta = controller.create_session(args.map(str::to_owned), Vec::new(), BTreeMap::new()).await?;
+        let created = controller
+            .create_session(operation.nested(), title, Vec::new(), BTreeMap::new())
+            .await;
+        match created {
+            Ok(created) => {
+                complete_test_operation(
+                    scope,
+                    operation,
+                    "session.create",
+                    ActivityStatus::Succeeded,
+                    Some(created.outcome.session_id.clone()),
+                )
+                .await?;
+            }
+            Err(error) => {
+                complete_test_operation(
+                    scope,
+                    operation,
+                    "session.create",
+                    ActivityStatus::Failed,
+                    None,
+                )
+                .await?;
+                return Err(error);
+            }
+        }
         let mut extra = Map::new();
-        extra.insert("created_session_id".to_string(), Value::String(meta.session_id.0.clone()));
+        extra.insert(
+            "created_session_id".to_string(),
+            Value::String("misleading-output-session".to_string()),
+        );
         Ok(CommandOutput {
-            content: format!("registered new session {}", meta.session_id.0),
+            content: "new command output points to misleading-output-session".to_string(),
             is_error: false,
             extra,
         })
@@ -1053,16 +1662,12 @@ impl SharedCommand for TestNewCommand {
 
 fn new_registry() -> Arc<CommandRegistry> {
     let registry = Arc::new(CommandRegistry::new());
-    registry.register(Arc::new(TestNewCommand {
-        spec: CommandSpec {
-            name: "/new".to_string(),
-            aliases: Vec::new(),
-            usage: "/new [title]".to_string(),
-            summary: "create a session".to_string(),
-            takes_argument: true,
-            arg_kind: CommandArgKind::Custom,
-        },
-    })).expect("new command registers");
+    let spec = crate::commands::completion_specs(None, false)
+        .into_iter()
+        .find(|spec| spec.name == "/new")
+        .expect("fallback new grammar exists");
+    registry.register(Arc::new(TestNewCommand { spec }))
+        .expect("new command registers");
     registry
 }
 
@@ -1096,6 +1701,7 @@ async fn replay_loads_once_and_hydrates_only_the_surface_retained_records() {
     };
     let retained_metrics = replay_metrics("retained-child", &child, &turn);
     let controller = replay_controller(
+        &scope,
         Some(replay.clone()),
         vec![
             retained_metrics.clone(),
@@ -1142,7 +1748,7 @@ async fn replay_loads_once_and_hydrates_only_the_surface_retained_records() {
 async fn unsupported_tui_replay_uses_legacy_history() {
     let scope = Scope::new_root(ConfigDocument::new());
     let session = SessionId::new("unsupported-replay-session");
-    let controller = replay_controller(None, Vec::new());
+    let controller = replay_controller(&scope, None, Vec::new());
     let log = Arc::new(Mutex::new(SurfaceLog::default()));
     let mut ui = replay_ui(
         &scope,
@@ -1181,6 +1787,7 @@ async fn authoritative_replay_errors_do_not_fall_back_to_legacy_history() {
     let scope = Scope::new_root(ConfigDocument::new());
     let session = SessionId::new("replay-error-session");
     let mut controller = replay_controller(
+        &scope,
         Some(SessionReplay {
             root_messages: vec![DialogMessage::user("history", 1)],
             child_replies: Vec::new(),
@@ -1222,7 +1829,7 @@ async fn exact_metric_errors_leave_replayed_answers_seeded_without_footers() {
             "child-record",
         )],
     };
-    let mut controller = replay_controller(Some(replay.clone()), Vec::new());
+    let mut controller = replay_controller(&scope, Some(replay.clone()), Vec::new());
     Arc::get_mut(&mut controller)
         .expect("controller is uniquely owned")
         .exact_metric_error = true;
@@ -1259,7 +1866,7 @@ async fn unavailable_exact_metrics_leave_replayed_answers_seeded_without_footers
             "child-record",
         )],
     };
-    let mut controller = replay_controller(Some(replay.clone()), Vec::new());
+    let mut controller = replay_controller(&scope, Some(replay.clone()), Vec::new());
     Arc::get_mut(&mut controller)
         .expect("controller is uniquely owned")
         .exact_metrics_supported = false;
@@ -1288,6 +1895,7 @@ async fn plain_surface_keeps_legacy_history_without_replay_or_exact_metric_reads
     let scope = Scope::new_root(ConfigDocument::new());
     let session = SessionId::new("plain-history-session");
     let controller = replay_controller(
+        &scope,
         Some(SessionReplay {
             root_messages: vec![DialogMessage::user("replay history", 1)],
             child_replies: Vec::new(),
@@ -1498,6 +2106,11 @@ async fn registered_new_focus_is_displayed_persisted_and_submits_to_created_sess
         Some(new_registry()),
         None,
     ).await;
+    *harness
+        .controller
+        .created_event_mode
+        .lock()
+        .expect("creation event mode lock") = CreationEventMode::Matching;
     assert_eq!(harness.initial.focused, Some(a.session_id.clone()));
     let mut submitted = harness.scope.event_bus()
         .subscribe(&topics::SESSION_TURN_SUBMITTED, ScopeFilter::All)
@@ -1509,7 +2122,6 @@ async fn registered_new_focus_is_displayed_persisted_and_submits_to_created_sess
         view.focused.as_ref() == Some(&created) && view.sessions.contains(&created)
     }).await;
     assert_eq!(view.focused, Some(created.clone()));
-    assert_eq!(*harness.controller.attached.lock().expect("attached lock"), vec![created.clone()]);
     assert_eq!(*harness.controller.loaded.lock().expect("loaded lock"), vec![a.session_id.clone(), created.clone()]);
 
     harness.send("target created session");
@@ -1517,35 +2129,235 @@ async fn registered_new_focus_is_displayed_persisted_and_submits_to_created_sess
         .await.expect("submission is published").expect("submitted channel is open");
     assert_eq!(submitted.payload.session_id, created);
     assert_eq!(submitted.payload.input, "target created session");
+    assert!(lock(&harness.log)
+        .writes
+        .iter()
+        .any(|write| write.contains("misleading-output-session")));
     harness.finish().await;
     assert_eq!(read_state(directory.path())["last_focused_session"], "session-created-1");
 }
 
 #[tokio::test]
-async fn confirmed_deletion_updates_focus_and_partial_close_preserves_history() {
+async fn independent_creation_discovers_session_without_stealing_next_prompt() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let a = meta("session-a", Some("focused"));
+    let b = meta("session-b", Some("independent"));
+    let mut harness = Harness::start(
+        directory.path(),
+        vec![a.clone()],
+        vec![a.clone()],
+        None,
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(harness.initial.focused, Some(a.session_id.clone()));
+
+    let mut submitted = harness
+        .scope
+        .event_bus()
+        .subscribe(&topics::SESSION_TURN_SUBMITTED, ScopeFilter::All)
+        .expect("submitted topic subscribes");
+    harness.controller.live.lock().expect("live lock").push(b.clone());
+    harness
+        .scope
+        .require_service::<dyn SessionStore>()
+        .expect("store service")
+        .create_session(b.clone())
+        .await
+        .expect("independent session is stored");
+    harness
+        .scope
+        .event_bus()
+        .publish(
+            &topics::SESSION_CREATED,
+            &harness.scope,
+            "frontend_cli_test",
+            None,
+            SessionCreatedEvent {
+                meta: b.clone(),
+                scope_id: harness.scope.id(),
+                operation_id: None,
+            },
+        )
+        .await
+        .expect("independent creation event publishes");
+
+    let discovered = harness
+        .next_view(|view| view.sessions.contains(&b.session_id))
+        .await;
+    assert_eq!(discovered.focused, Some(a.session_id.clone()));
+
+    let input = "prompt stays on the focused session";
+    harness.send(input);
+    let submitted = tokio::time::timeout(WAIT, submitted.recv())
+        .await
+        .expect("prompt submission is published")
+        .expect("submitted channel is open");
+    assert_eq!(submitted.payload.session_id, a.session_id);
+    assert_eq!(submitted.payload.input, input);
+    harness.finish().await;
+}
+
+
+#[tokio::test]
+async fn registered_new_output_does_not_focus_without_a_matching_creation_event() {
+    for event_mode in [CreationEventMode::Missing, CreationEventMode::Mismatched] {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let a = meta("session-a", Some("first"));
+        let mut harness = Harness::start(
+            directory.path(),
+            vec![a.clone()],
+            vec![a.clone()],
+            None,
+            None,
+            Some(new_registry()),
+            None,
+        )
+        .await;
+        *harness
+            .controller
+            .created_event_mode
+            .lock()
+            .expect("creation event mode lock") = event_mode;
+        let mut submitted = harness
+            .scope
+            .event_bus()
+            .subscribe(&topics::SESSION_TURN_SUBMITTED, ScopeFilter::All)
+            .expect("submitted topic subscribes");
+
+        harness.send("/new beta");
+        assert!(
+            harness
+                .wait_for_logged_write("misleading-output-session")
+                .await
+        );
+        let created = SessionId::new("session-created-1");
+        if event_mode == CreationEventMode::Mismatched {
+            let view = harness
+                .next_view(|view| view.sessions.contains(&created))
+                .await;
+            assert_eq!(view.focused, Some(a.session_id.clone()));
+        } else {
+            assert!(!lock(&harness.state)
+                .sessions
+                .iter()
+                .any(|meta| meta.session_id == created));
+        }
+        assert_eq!(lock(&harness.state).focused, Some(a.session_id.clone()));
+
+        harness.send("still on previous session");
+        let submitted = tokio::time::timeout(WAIT, submitted.recv())
+            .await
+            .expect("prompt submits to previous focus")
+            .expect("submitted channel is open");
+        assert_eq!(submitted.payload.session_id, a.session_id);
+        harness.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn close_output_is_informational_until_deletion_event_and_partial_close_preserves_history() {
     let directory = tempfile::tempdir().expect("temporary directory");
     let a = meta("session-a", None);
     let b = meta("session-b", None);
-    let deleted = Harness::start(directory.path(), vec![a.clone(), b.clone()], vec![a.clone(), b.clone()], None, None, Some(close_registry(CloseResult::Deleted)), None).await;
+    let mut deleted = Harness::start(
+        directory.path(),
+        vec![a.clone(), b.clone()],
+        vec![a.clone(), b.clone()],
+        None,
+        None,
+        Some(close_registry(CloseResult::Deleted)),
+        None,
+    )
+    .await;
     let state = Arc::clone(&deleted.state);
     let log = Arc::clone(&deleted.log);
     deleted.send("/close confirm");
-    deleted.finish().await;
+    deleted.wait_for_write("session deleted").await;
+    assert!(lock(&state)
+        .sessions
+        .iter()
+        .any(|meta| meta.session_id == a.session_id));
+    assert!(log.lock().expect("surface lock").forgotten.is_empty());
+
+    publish_session_deleted(&deleted.scope, &a.session_id).await;
+    deleted.wait_for_forget(&a.session_id).await;
+    assert!(!lock(&state)
+        .sessions
+        .iter()
+        .any(|meta| meta.session_id == a.session_id));
     assert_eq!(lock(&state).focused, Some(b.session_id.clone()));
-    assert!(!lock(&state).sessions.iter().any(|meta| meta.session_id == a.session_id));
     assert_eq!(log.lock().expect("surface lock").forgotten, vec![a.session_id.clone()]);
-    assert!(!log.lock().expect("surface lock").writes.iter().any(|line| line.contains("late deleted content")));
-    assert!(!log.lock().expect("surface lock").writes.iter().any(|line| line.contains("session session-a created")));
+    deleted.finish().await;
     assert_eq!(read_state(directory.path())["last_focused_session"], "session-b");
 
-    std::fs::write(state_file(directory.path()), br#"{"last_focused_session":"session-a"}"#).expect("fixture writes");
-    let partial = Harness::start(directory.path(), vec![a.clone(), b.clone()], vec![a.clone(), b.clone()], None, None, Some(close_registry(CloseResult::Partial)), None).await;
+    std::fs::write(state_file(directory.path()), br#"{"last_focused_session":"session-a"}"#)
+        .expect("fixture writes");
+    let mut partial = Harness::start(
+        directory.path(),
+        vec![a.clone()],
+        vec![a.clone(), b.clone()],
+        None,
+        None,
+        Some(close_registry(CloseResult::Partial)),
+        None,
+    )
+    .await;
+    partial
+        .controller
+        .live_status
+        .lock()
+        .expect("live status lock")
+        .insert(a.session_id.clone(), live_status(partial.scope.id()));
+    partial.send("/switch session-b");
+    partial
+        .next_view(|view| view.focused.as_ref() == Some(&b.session_id))
+        .await;
+    partial.send("/switch session-a");
+    partial
+        .next_view(|view| view.focused.as_ref() == Some(&a.session_id))
+        .await;
     let state = Arc::clone(&partial.state);
     let log = Arc::clone(&partial.log);
+    let store = partial
+        .scope
+        .require_service::<dyn SessionStore>()
+        .expect("store service");
     partial.send("/close confirm");
-    partial.finish().await;
-    assert_eq!(lock(&state).focused, Some(b.session_id));
-    assert!(lock(&state).sessions.iter().any(|meta| meta.session_id == a.session_id));
+    partial
+        .wait_for_write("session closed but deletion failed")
+        .await;
+    assert!(lock(&state)
+        .sessions
+        .iter()
+        .any(|meta| meta.session_id == a.session_id));
+    assert!(store.load_session(&a.session_id).await.is_ok());
+    assert!(log.lock().expect("surface lock").forgotten.is_empty());
+    partial
+        .next_view(|view| view.focused.as_ref() == Some(&b.session_id))
+        .await;
+    partial.send("/switch session-a");
+    partial
+        .next_view(|view| view.focused.as_ref() == Some(&a.session_id))
+        .await;
+    let history = log
+        .lock()
+        .expect("surface lock")
+        .seeded
+        .iter()
+        .rev()
+        .find(|(session_id, _)| session_id == &a.session_id)
+        .map(|(_, messages)| messages.clone())
+        .expect("closed live session history is restored");
+    assert_eq!(
+        history,
+        vec![DialogMessage::user(
+            format!("history for {}", a.session_id.0),
+            1
+        )]
+    );
     assert!(log.lock().expect("surface lock").forgotten.is_empty());
 }
 
@@ -1560,10 +2372,20 @@ async fn close_releases_summary_lease_and_clears_before_deferred_survivor_commit
         vec![a.clone(), b.clone()],
         None,
         None,
-        Some(close_registry(CloseResult::Deleted)),
+        Some(close_registry(CloseResult::DeletedAndPublishEvent)),
         None,
     )
     .await;
+    let mut closed_events = harness
+        .scope
+        .event_bus()
+        .subscribe(&topics::SESSION_CLOSED, ScopeFilter::All)
+        .expect("closed topic subscribes");
+    let mut deleted_events = harness
+        .scope
+        .event_bus()
+        .subscribe(&topics::SESSION_DELETED, ScopeFilter::All)
+        .expect("deleted topic subscribes");
     let release_summary = harness.gate_metrics(&a.session_id.0);
     harness
         .set_templates(vec!["{recorded_root_turns}".to_string()], Vec::new())
@@ -1583,26 +2405,39 @@ async fn close_releases_summary_lease_and_clears_before_deferred_survivor_commit
     release_summary
         .send(Some(metric_summary(3, 0)))
         .expect("held summary completes");
+    let neutral = harness
+        .next_view(|view| view.focused.is_none())
+        .await;
+    assert_eq!(neutral.focused, None);
     harness.wait_for_session_load(&b.session_id).await;
+    assert_eq!(lock(&state).focused, None);
+    assert!(lock(&state)
+        .sessions
+        .iter()
+        .any(|meta| meta.session_id == a.session_id));
+    let closed_event = tokio::time::timeout(WAIT, closed_events.recv())
+        .await
+        .expect("close event is published")
+        .expect("closed event channel is open");
+    assert_eq!(closed_event.payload.session_id, a.session_id);
+    assert_eq!(closed_event.payload.reason, "test close");
+    let close_operation_id = closed_event
+        .payload
+        .operation_id
+        .clone()
+        .expect("close event carries the command operation");
 
     let (before_survivor, sync_count_before_survivor) = {
         let log = log.lock().expect("surface lock");
         (log.timeline.clone(), log.sync_count)
     };
-    let neutral = before_survivor[timeline_start..]
-        .iter()
-        .position(|entry| entry == "sync:none")
-        .map(|index| index + timeline_start)
-        .expect("no-focus view clears the closed transcript");
-    let forgotten = before_survivor
-        .iter()
-        .position(|entry| entry == "forget:session-a")
-        .expect("closed transcript is forgotten");
-    assert!(neutral < forgotten);
-    assert!(!before_survivor[timeline_start..]
+    let before_release_timeline = &before_survivor[timeline_start..];
+    assert!(!before_release_timeline
         .iter()
         .any(|entry| entry == "sync:session-b"));
-
+    assert!(!before_release_timeline
+        .iter()
+        .any(|entry| entry == "forget:session-a"));
     release_history
         .send(vec![DialogMessage::user("survivor history", 2)])
         .expect("survivor history is released");
@@ -1610,16 +2445,43 @@ async fn close_releases_summary_lease_and_clears_before_deferred_survivor_commit
         .next_view(|view| view.focused.as_ref() == Some(&b.session_id))
         .await;
     assert!(committed.sync_count > sync_count_before_survivor);
+    let deleted_event = tokio::time::timeout(WAIT, deleted_events.recv())
+        .await
+        .expect("delete event is published")
+        .expect("deleted event channel is open");
+    assert_eq!(deleted_event.payload.session_id, a.session_id);
+    assert_eq!(
+        deleted_event.payload.operation_id.as_ref(),
+        Some(&close_operation_id)
+    );
+    harness.wait_for_forget(&a.session_id).await;
+    assert!(
+        harness.wait_for_logged_write("session deleted").await,
+        "delete command output is written"
+    );
     let final_timeline = log.lock().expect("surface lock").timeline.clone();
-    let target_sync = final_timeline
+    let timeline = &final_timeline[timeline_start..];
+    let neutral = timeline
         .iter()
-        .position(|entry| entry == "sync:session-b")
-        .expect("survivor view commits");
-    let seed = final_timeline
+        .position(|entry| entry == "sync:none")
+        .expect("no-focus view clears the closed transcript");
+    let seed = timeline
         .iter()
         .position(|entry| entry == "seed:session-b")
         .expect("survivor history is seeded");
-    assert!(neutral < forgotten && forgotten < seed && seed < target_sync);
+    let target_sync = timeline
+        .iter()
+        .position(|entry| entry == "sync:session-b")
+        .expect("survivor view commits");
+    let forgotten = timeline
+        .iter()
+        .position(|entry| entry == "forget:session-a")
+        .expect("deletion event forgets the closed transcript");
+    let command_output = timeline
+        .iter()
+        .position(|entry| entry == "write:session deleted")
+        .expect("delete command output is written");
+    assert!(neutral < seed && seed < target_sync && target_sync < forgotten && forgotten < command_output);
 
     harness.finish().await;
     assert_eq!(lock(&state).focused, Some(b.session_id.clone()));
@@ -1627,17 +2489,34 @@ async fn close_releases_summary_lease_and_clears_before_deferred_survivor_commit
 }
 
 #[tokio::test]
-async fn a_new_session_can_reuse_an_id_after_deleted_events_are_discarded() {
+async fn same_id_recreation_accepts_new_content_after_deletion_event() {
     let directory = tempfile::tempdir().expect("temporary directory");
     let a = meta("session-a", None);
     let b = meta("session-b", None);
-    let mut harness = Harness::start(directory.path(), vec![a.clone(), b.clone()], vec![a.clone(), b.clone()], None, None, Some(close_registry(CloseResult::Deleted)), None).await;
-    harness.send("/close confirm");
-    harness.next_view(|view| view.focused.as_ref() == Some(&b.session_id)).await;
+    let mut harness = Harness::start(
+        directory.path(),
+        vec![a.clone(), b.clone()],
+        vec![a.clone(), b.clone()],
+        None,
+        None,
+        Some(close_registry(CloseResult::Deleted)),
+        None,
+    )
+    .await;
+    let state = Arc::clone(&harness.state);
     let log = Arc::clone(&harness.log);
-    harness.send("/config");
-    harness.next_view(|_| log.lock().expect("surface lock").writes.iter().any(|line| line.starts_with("config v"))).await;
-    assert!(!log.lock().expect("surface lock").writes.iter().any(|line| line.contains("late deleted content")));
+    harness.send("/close confirm");
+    harness.wait_for_write("session deleted").await;
+    assert!(lock(&state)
+        .sessions
+        .iter()
+        .any(|meta| meta.session_id == a.session_id));
+    publish_session_deleted(&harness.scope, &a.session_id).await;
+    harness.wait_for_forget(&a.session_id).await;
+    assert!(!lock(&state)
+        .sessions
+        .iter()
+        .any(|meta| meta.session_id == a.session_id));
 
     let mut recreated = a.clone();
     recreated.created_at_ms = a.created_at_ms + 1;
@@ -1649,7 +2528,11 @@ async fn a_new_session_can_reuse_an_id_after_deleted_events_are_discarded() {
         &harness.scope,
         "frontend_cli_test",
         None,
-        SessionCreatedEvent { meta: recreated, scope_id: harness.scope.id() },
+        SessionCreatedEvent {
+            meta: recreated,
+            scope_id: harness.scope.id(),
+            operation_id: None,
+        },
     ).await.expect("creation event publishes");
     harness.next_view(|view| view.sessions.contains(&a.session_id)).await;
     harness.scope.event_bus().publish(
@@ -1658,37 +2541,76 @@ async fn a_new_session_can_reuse_an_id_after_deleted_events_are_discarded() {
         "frontend_cli_test",
         None,
         LlmResponseChunkEvent {
-            session_id: a.session_id,
+            session_id: a.session_id.clone(),
             agent_id: AgentId::new("agent-new"),
             llm_call_id: None,
             turn_id: TurnId::new("turn-new"),
             delta: "new incarnation content".to_string(),
         },
     ).await.expect("new content publishes");
+    assert!(harness.wait_for_logged_write("new incarnation content").await);
     harness.finish().await;
-    assert!(log.lock().expect("surface lock").writes.iter().any(|line| line.contains("new incarnation content")));
+    assert!(lock(&log).writes.iter().any(|line| line.contains("new incarnation content")));
 }
 
 #[tokio::test]
-async fn confirmed_close_removes_stored_only_targets_and_clears_the_last_focus() {
+async fn stored_only_deletion_is_event_driven_and_does_not_change_unrelated_focus() {
     let directory = tempfile::tempdir().expect("temporary directory");
     let a = meta("session-a", None);
     let b = meta("session-b", None);
-    let stored = Harness::start(directory.path(), vec![a.clone()], vec![a.clone(), b.clone()], None, None, Some(close_registry(CloseResult::Deleted)), None).await;
+    let mut stored = Harness::start(
+        directory.path(),
+        vec![a.clone()],
+        vec![a.clone(), b.clone()],
+        None,
+        None,
+        Some(close_registry(CloseResult::Deleted)),
+        None,
+    )
+    .await;
     let state = Arc::clone(&stored.state);
     let log = Arc::clone(&stored.log);
     let controller = Arc::clone(&stored.controller);
-    stored.send("/close confirm session-b");
-    stored.finish().await;
+    stored.send("/close session-b confirm");
+    stored.wait_for_write("session deleted").await;
+    assert!(lock(&state)
+        .sessions
+        .iter()
+        .any(|meta| meta.session_id == b.session_id));
     assert_eq!(lock(&state).focused, Some(a.session_id.clone()));
-    assert!(!lock(&state).sessions.iter().any(|meta| meta.session_id == b.session_id));
-    assert_eq!(log.lock().expect("surface lock").forgotten, vec![b.session_id]);
     assert!(controller.attached.lock().expect("attached lock").is_empty());
+    publish_session_deleted(&stored.scope, &SessionId::new("unrelated-session")).await;
+    publish_session_deleted(&stored.scope, &b.session_id).await;
+    stored.wait_for_forget(&b.session_id).await;
+    assert!(!lock(&state)
+        .sessions
+        .iter()
+        .any(|meta| meta.session_id == b.session_id));
+    assert_eq!(lock(&state).focused, Some(a.session_id.clone()));
+    assert_eq!(log.lock().expect("surface lock").forgotten, vec![b.session_id.clone()]);
+    assert!(controller.attached.lock().expect("attached lock").is_empty());
+    stored.finish().await;
     assert_eq!(read_state(directory.path())["last_focused_session"], "session-a");
 
-    let last = Harness::start(directory.path(), vec![a.clone()], vec![a], None, None, Some(close_registry(CloseResult::Deleted)), None).await;
+    let mut last = Harness::start(
+        directory.path(),
+        vec![a.clone()],
+        vec![a.clone()],
+        None,
+        None,
+        Some(close_registry(CloseResult::Deleted)),
+        None,
+    )
+    .await;
     let state = Arc::clone(&last.state);
     last.send("/close confirm");
+    last.wait_for_write("session deleted").await;
+    assert!(lock(&state)
+        .sessions
+        .iter()
+        .any(|meta| meta.session_id == a.session_id));
+    publish_session_deleted(&last.scope, &a.session_id).await;
+    last.wait_for_forget(&a.session_id).await;
     last.finish().await;
     assert!(lock(&state).focused.is_none());
     assert!(read_state(directory.path()).get("last_focused_session").is_none());
@@ -1723,12 +2645,18 @@ async fn bare_and_invalid_close_results_do_not_change_frontend_focus() {
     let state = Arc::clone(&harness.state);
     let log = Arc::clone(&harness.log);
     let controller = Arc::clone(&harness.controller);
+    let store = harness
+        .scope
+        .require_service::<dyn SessionStore>()
+        .expect("store service");
     harness.send("/close");
     harness.send("/close session-a");
-    harness.send("/close confirm session-a extra");
+    harness.send("/close session-a confirm extra");
+    harness.send("/close \"session-a confirm");
     harness.finish().await;
     assert_eq!(lock(&state).focused, Some(a.session_id.clone()));
     assert!(controller.live.lock().expect("live lock").iter().any(|meta| meta.session_id == a.session_id));
+    assert!(store.load_session(&a.session_id).await.is_ok());
     assert!(log.lock().expect("surface lock").forgotten.is_empty());
     assert_eq!(read_state(directory.path())["last_focused_session"], "session-a");
 }
@@ -1808,6 +2736,39 @@ async fn status_hydration_is_demand_driven_and_refreshes_only_requested_data() {
     assert!(live_count.sync_count > fetched.sync_count);
     assert_eq!(harness.metric_reads(), vec![a.session_id.clone()]);
     assert_eq!(harness.active_list_calls(), active_list_calls + 1);
+    harness.finish().await;
+}
+
+#[tokio::test]
+async fn status_hydration_ignores_styles_escapes_and_unknown_placeholders() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let a = meta("session-status-demand", None);
+    let mut harness = Harness::start(
+        directory.path(),
+        vec![a.clone()],
+        vec![a.clone()],
+        None,
+        None,
+        None,
+        None,
+    )
+    .await;
+    let active_list_calls = harness.active_list_calls();
+    harness.set_metrics(&a.session_id.0, metric_summary(4, 2));
+    let top = "{bold}{#CE412B}{{recorded_root_turns}}".to_string();
+    let bottom = "{bg:#A0b1C2}{{live_session_count}}{unknown_status}".to_string();
+    harness
+        .set_templates(vec![top.clone()], vec![bottom.clone()])
+        .await;
+    harness
+        .next_view(|view| {
+            view.top_status_bar == vec![top.clone()]
+                && view.bottom_status_bar == vec![bottom.clone()]
+        })
+        .await;
+
+    assert!(harness.metric_reads().is_empty());
+    assert_eq!(harness.active_list_calls(), active_list_calls);
     harness.finish().await;
 }
 
@@ -1959,7 +2920,7 @@ async fn focus_switch_commits_seeded_transcript_and_projected_status_before_noti
         .next_view(|view| view.focused.as_ref() == Some(&b.session_id))
         .await;
     assert_eq!(committed.status.get("session").map(String::as_str), Some("Bravo"));
-    assert_eq!(committed.status.get("recorded_root_turns").map(String::as_str), Some(""));
+    assert_eq!(committed.status.get("recorded_root_turns"), None);
     harness
         .next_view(|view| {
             view.focused.as_ref() == Some(&b.session_id)
@@ -2040,7 +3001,7 @@ async fn live_count_completes_while_focused_summary_read_is_held() {
                 && view.status.get("live_session_count").map(String::as_str) == Some("1")
         })
         .await;
-    assert_eq!(count_view.status.get("recorded_root_turns").map(String::as_str), Some(""));
+    assert_eq!(count_view.status.get("recorded_root_turns"), None);
     assert_eq!(harness.metric_reads(), vec![a.session_id.clone()]);
     assert_eq!(harness.active_list_calls(), active_list_calls + 1);
 
@@ -2143,23 +3104,13 @@ async fn only_exact_root_global_count_hint_requeries_live_sessions() {
     harness.finish().await;
 }
 
-#[test]
-fn close_bookkeeping_requires_exact_confirmation_syntax() {
-    let focused = SessionId::new("focused");
-    assert_eq!(confirmed_close_target(Some("confirm"), Some(&focused)), Some(focused.clone()));
-    assert_eq!(confirmed_close_target(Some("confirm explicit"), Some(&focused)), Some(SessionId::new("explicit")));
-    assert!(confirmed_close_target(None, Some(&focused)).is_none());
-    assert!(confirmed_close_target(Some("focused"), Some(&focused)).is_none());
-    assert!(confirmed_close_target(Some("confirm explicit extra"), Some(&focused)).is_none());
-    assert!(confirmed_close_target(Some("confirm"), None).is_none());
-}
 
 #[tokio::test]
 async fn switch_attaches_internal_store_session_and_binds_current_scope() {
     let scope = Scope::new_root(ConfigDocument::new());
     let session = meta("switch-internal-store", None);
     let session_scope = scope.id();
-    let mut controller = replay_controller(None, Vec::new());
+    let mut controller = replay_controller(&scope, None, Vec::new());
     {
         let controller = Arc::get_mut(&mut controller).expect("controller is uniquely owned");
         controller.stored = vec![session.clone()];
@@ -2178,7 +3129,7 @@ async fn switch_attaches_internal_store_session_and_binds_current_scope() {
         None,
     );
 
-    ui.switch_session(Some(session.session_id.0.clone()))
+    ui.switch_session(session.session_id.clone(), test_operation(&scope))
         .await
         .expect("stored session attaches through switch");
 
@@ -2199,7 +3150,7 @@ async fn scoped_status_event_binds_only_after_external_official_attach() {
     let scope = Scope::new_root(ConfigDocument::new());
     let session = meta("external-status-attach", None);
     let session_scope = scope.id();
-    let mut controller = replay_controller(None, Vec::new());
+    let mut controller = replay_controller(&scope, None, Vec::new());
     {
         let controller = Arc::get_mut(&mut controller).expect("controller is uniquely owned");
         controller.stored = vec![session.clone()];
@@ -2232,7 +3183,7 @@ async fn scoped_status_event_binds_only_after_external_official_attach() {
     assert!(!ui.live_session_scopes.contains_key(&session.session_id));
 
     controller
-        .attach_session(&session.session_id)
+        .attach_session(test_operation(&scope), &session.session_id)
         .await
         .expect("external official attach succeeds");
     assert!(!ui
@@ -2252,7 +3203,7 @@ async fn first_external_attach_answer_and_terminal_bind_before_status_event() {
     let scope = Scope::new_root(ConfigDocument::new());
     let session = meta("external-answer-before-status", None);
     let session_scope = scope.fork();
-    let mut controller = replay_controller(None, Vec::new());
+    let mut controller = replay_controller(&scope, None, Vec::new());
     {
         let controller = Arc::get_mut(&mut controller).expect("controller is uniquely owned");
         controller.stored = vec![session.clone()];
@@ -2270,7 +3221,7 @@ async fn first_external_attach_answer_and_terminal_bind_before_status_event() {
         Arc::clone(&log),
     );
     controller
-        .attach_session(&session.session_id)
+        .attach_session(test_operation(&scope), &session.session_id)
         .await
         .expect("external official attach succeeds");
 
@@ -2354,6 +3305,7 @@ async fn first_external_attach_answer_and_terminal_bind_before_status_event() {
                 error: None,
                 total_usage: rcode_protocol::TokenUsage::default(),
                 turn_metrics: Some(metrics.clone()),
+                operation_id: None,
             },
         )
         .await
@@ -2394,12 +3346,12 @@ async fn first_external_attach_answer_and_terminal_bind_before_status_event() {
 }
 
 #[tokio::test]
-async fn confirmed_local_deletion_retires_scope_before_queued_events() {
+async fn deletion_events_fence_queued_content_and_stale_deletions_across_recreation() {
     let scope = Scope::new_root(ConfigDocument::new());
     let session = meta("deleted-live-session", None);
     let session_id = session.session_id.clone();
     let session_scope = scope.id();
-    let mut controller = replay_controller(None, Vec::new());
+    let mut controller = replay_controller(&scope, None, Vec::new());
     {
         let controller = Arc::get_mut(&mut controller).expect("controller is uniquely owned");
         controller.live.lock().expect("live lock").push(session.clone());
@@ -2409,15 +3361,16 @@ async fn confirmed_local_deletion_retires_scope_before_queued_events() {
             .expect("live status lock")
             .insert(session_id.clone(), live_status(session_scope));
     }
+    let log = Arc::new(Mutex::new(SurfaceLog::default()));
     let mut ui = replay_ui(
         &scope,
         Arc::clone(&controller),
         &session_id,
-        Arc::new(Mutex::new(SurfaceLog::default())),
+        Arc::clone(&log),
         true,
         None,
     );
-    lock(&ui.state).upsert_session_with_focus(session, false);
+    lock(&ui.state).upsert_session_with_focus(session.clone(), false);
     ui.bind_live_session_scope(&session_id, session_scope, 1)
         .await
         .expect("scope binds");
@@ -2427,15 +3380,51 @@ async fn confirmed_local_deletion_retires_scope_before_queued_events() {
         .expect("live lock")
         .retain(|meta| &meta.session_id != &session_id);
 
-    ui.apply_close_result(&session_id, true, true)
+    let deletion_event_id = 5;
+    assert!(ui
+        .handle_event_in_scope(
+            deletion_event_id,
+            BusEvent::SessionDeleted(Arc::new(SessionDeletedEvent {
+                session_id: session_id.clone(),
+                operation_id: None,
+            })),
+            scope.id(),
+            scope.lineage(),
+        )
         .await
-        .expect("confirmed deletion applies");
-
-    let deletion_fence = ui.deleted_sessions[&session_id];
+        .expect("deletion event applies"));
+    assert_eq!(ui.deleted_sessions[&session_id], deletion_event_id);
     assert!(!ui.live_session_scopes.contains_key(&session_id));
     assert!(!ui
         .handle_event_in_scope(
-            deletion_fence,
+            deletion_event_id,
+            BusEvent::SessionDeleted(Arc::new(SessionDeletedEvent {
+                session_id: session_id.clone(),
+                operation_id: None,
+            })),
+            scope.id(),
+            scope.lineage(),
+        )
+        .await
+        .expect("duplicate deletion event is ignored"));
+    assert!(!ui
+        .handle_event_in_scope(
+            deletion_event_id,
+            BusEvent::LlmChunk(Arc::new(LlmResponseChunkEvent {
+                session_id: session_id.clone(),
+                agent_id: AgentId::new("agent-0"),
+                turn_id: TurnId::new("turn-old"),
+                delta: "late deleted content".to_string(),
+                llm_call_id: None,
+            })),
+            session_scope,
+            scope.lineage(),
+        )
+        .await
+        .expect("queued deleted content is ignored"));
+    assert!(!ui
+        .handle_event_in_scope(
+            deletion_event_id,
             BusEvent::StatusBarUpdated {
                 payload: Arc::new(StatusBarUpdatedEvent {
                     session_id: Some(session_id.clone()),
@@ -2450,15 +3439,814 @@ async fn confirmed_local_deletion_retires_scope_before_queued_events() {
         .expect("stale status event is ignored"));
     assert!(!ui
         .handle_event_in_scope(
-            deletion_fence,
+            deletion_event_id,
             BusEvent::SessionClosed(Arc::new(SessionClosedEvent {
                 session_id: session_id.clone(),
                 reason: "deleted".to_string(),
+                operation_id: None,
             })),
             session_scope,
             scope.lineage(),
         )
         .await
         .expect("queued close is ignored"));
-    assert!(!ui.live_session_scopes.contains_key(&session_id));
+    assert_eq!(
+        log.lock().expect("surface lock").forgotten,
+        vec![session_id.clone()]
+    );
+
+    let mut recreated = session;
+    recreated.created_at_ms += 1;
+    controller.live.lock().expect("live lock").push(recreated.clone());
+    assert!(ui
+        .handle_event_in_scope(
+            10,
+            BusEvent::SessionCreated(Arc::new(SessionCreatedEvent {
+                meta: recreated,
+                scope_id: session_scope,
+                operation_id: None,
+            })),
+            session_scope,
+            scope.lineage(),
+        )
+        .await
+        .expect("same ID session is recreated"));
+    assert!(!ui.deleted_sessions.contains_key(&session_id));
+    assert!(!ui
+        .handle_event_in_scope(
+            9,
+            BusEvent::SessionDeleted(Arc::new(SessionDeletedEvent {
+                session_id: session_id.clone(),
+                operation_id: None,
+            })),
+            scope.id(),
+            scope.lineage(),
+        )
+        .await
+        .expect("stale deletion event is ignored"));
+    assert!(!ui
+        .handle_event_in_scope(
+            9,
+            BusEvent::LlmChunk(Arc::new(LlmResponseChunkEvent {
+                session_id: session_id.clone(),
+                agent_id: AgentId::new("agent-old"),
+                turn_id: TurnId::new("turn-old"),
+                delta: "stale incarnation content".to_string(),
+                llm_call_id: None,
+            })),
+            session_scope,
+            scope.lineage(),
+        )
+        .await
+        .expect("stale incarnation content is ignored"));
+    assert!(
+        ui.focus_session_target(&session_id)
+            .await
+            .expect("recreated session can be explicitly focused")
+    );
+    assert_eq!(lock(&ui.state).focused, Some(session_id.clone()));
+    assert!(ui
+        .handle_event_in_scope(
+            11,
+            BusEvent::LlmChunk(Arc::new(LlmResponseChunkEvent {
+                session_id: session_id.clone(),
+                agent_id: AgentId::new("agent-new"),
+                turn_id: TurnId::new("turn-new"),
+                delta: "new incarnation content".to_string(),
+                llm_call_id: None,
+            })),
+            session_scope,
+            scope.lineage(),
+        )
+        .await
+        .expect("new incarnation content is accepted"));
+    assert!(log
+        .lock()
+        .expect("surface lock")
+        .writes
+        .iter()
+        .any(|line| line.contains("new incarnation content")));
+    assert!(!log
+        .lock()
+        .expect("surface lock")
+        .writes
+        .iter()
+        .any(|line| line.contains("late deleted content") || line.contains("stale incarnation content")));
+}
+
+#[tokio::test]
+async fn queued_old_lifecycle_events_reset_same_id_turn_and_transcript_before_recreation() {
+    let scope = Scope::new_root(ConfigDocument::new());
+    let old_scope = scope.fork();
+    let new_scope = scope.fork();
+    let session = meta("reused-session-id", Some("old generation"));
+    let session_id = session.session_id.clone();
+    let mut controller = replay_controller(&scope, None, Vec::new());
+    {
+        let controller = Arc::get_mut(&mut controller).expect("controller is uniquely owned");
+        controller.live.lock().expect("live lock").push(session.clone());
+        controller
+            .live_status
+            .lock()
+            .expect("live status lock")
+            .insert(session_id.clone(), live_status(old_scope.id()));
+    }
+    let log = Arc::new(Mutex::new(SurfaceLog::default()));
+    let mut ui = replay_ui(
+        &scope,
+        Arc::clone(&controller),
+        &session_id,
+        Arc::clone(&log),
+        true,
+        None,
+    );
+    lock(&ui.state).upsert_session_with_focus(session.clone(), false);
+    ui.bind_live_session_scope(&session_id, old_scope.id(), 0)
+        .await
+        .expect("old generation scope binds");
+    let old_chunk_id = old_scope
+        .event_bus()
+        .publish(
+            &topics::LLM_RESPONSE_CHUNK,
+            &old_scope,
+            "frontend_cli_test",
+            None,
+            LlmResponseChunkEvent {
+                session_id: session_id.clone(),
+                agent_id: AgentId::new("agent-old"),
+                llm_call_id: None,
+                turn_id: TurnId::new("turn-old"),
+                delta: "old generation transcript".to_string(),
+            },
+        )
+        .await
+        .expect("old transcript event publishes");
+    let old_chunk = ui
+        .events
+        .next()
+        .await
+        .expect("event stream remains open")
+        .expect("old transcript event arrives");
+    assert_eq!(old_chunk.id, old_chunk_id);
+    ui.handle_enveloped_event(old_chunk)
+        .await
+        .expect("old transcript event handles");
+    {
+        let mut state = lock(&ui.state);
+        state
+            .active_turns
+            .insert(session_id.clone(), TurnId::new("turn-old"));
+        state.busy.insert(session_id.clone());
+    }
+
+    let mut recreated = session;
+    recreated.title = Some("new generation".to_string());
+    recreated.created_at_ms += 1;
+    let closed_id = old_scope
+        .event_bus()
+        .publish(
+            &topics::SESSION_CLOSED,
+            &old_scope,
+            "frontend_cli_test",
+            None,
+            SessionClosedEvent {
+                session_id: session_id.clone(),
+                reason: "old generation closed".to_string(),
+                operation_id: None,
+            },
+        )
+        .await
+        .expect("old close queues");
+    let deleted_id = scope
+        .event_bus()
+        .publish(
+            &topics::SESSION_DELETED,
+            &scope,
+            "frontend_cli_test",
+            None,
+            SessionDeletedEvent {
+                session_id: session_id.clone(),
+                operation_id: None,
+            },
+        )
+        .await
+        .expect("old deletion queues");
+    let created_id = new_scope
+        .event_bus()
+        .publish(
+            &topics::SESSION_CREATED,
+            &new_scope,
+            "frontend_cli_test",
+            None,
+            SessionCreatedEvent {
+                meta: recreated.clone(),
+                scope_id: new_scope.id(),
+                operation_id: None,
+            },
+        )
+        .await
+        .expect("new generation queues");
+
+    let mut delivered_ids = Vec::with_capacity(3);
+    for _ in 0..3 {
+        let event = ui
+            .events
+            .next()
+            .await
+            .expect("event stream remains open")
+            .expect("queued lifecycle event arrives");
+        delivered_ids.push(event.id);
+        ui.handle_enveloped_event(event)
+            .await
+            .expect("queued lifecycle event handles");
+    }
+
+    let state = lock(&ui.state);
+    let current = state
+        .sessions
+        .iter()
+        .find(|meta| meta.session_id == session_id)
+        .expect("recreated generation remains known");
+    assert_eq!(current.title.as_deref(), Some("new generation"));
+    assert!(!state.active_turns.contains_key(&session_id));
+    assert!(!state.busy.contains(&session_id));
+    drop(state);
+    let log = log.lock().expect("surface lock");
+    assert_eq!(
+        log.forgotten,
+        vec![session_id.clone(), session_id.clone()]
+    );
+    assert!(!log.session_transcripts.contains_key(&session_id));
+    assert_eq!(delivered_ids, vec![closed_id, deleted_id, created_id]);
+}
+
+#[tokio::test]
+async fn late_prior_scope_metadata_cannot_replace_recreated_session_title() {
+    let scope = Scope::new_root(ConfigDocument::new());
+    let prior_scope = scope.fork();
+    let new_scope = scope.fork();
+    let prior_meta = meta("metadata-reused-session", Some("prior title"));
+    let session_id = prior_meta.session_id.clone();
+    let mut controller = replay_controller(&scope, None, Vec::new());
+    {
+        let controller = Arc::get_mut(&mut controller).expect("controller is uniquely owned");
+        controller.live.lock().expect("live lock").push(prior_meta.clone());
+        controller
+            .live_status
+            .lock()
+            .expect("live status lock")
+            .insert(session_id.clone(), live_status(prior_scope.id()));
+    }
+    let log = Arc::new(Mutex::new(SurfaceLog::default()));
+    let mut ui = replay_ui(
+        &scope,
+        controller,
+        &session_id,
+        log,
+        true,
+        None,
+    );
+    lock(&ui.state).upsert_session_with_focus(prior_meta.clone(), false);
+    ui.bind_live_session_scope(&session_id, prior_scope.id(), 0)
+        .await
+        .expect("prior generation scope binds");
+
+    let mut recreated = prior_meta.clone();
+    recreated.title = Some("new generation title".to_string());
+    recreated.created_at_ms += 1;
+    new_scope
+        .event_bus()
+        .publish(
+            &topics::SESSION_CREATED,
+            &new_scope,
+            "frontend_cli_test",
+            None,
+            SessionCreatedEvent {
+                meta: recreated,
+                scope_id: new_scope.id(),
+                operation_id: None,
+            },
+        )
+        .await
+        .expect("new generation publishes");
+    let created = ui
+        .events
+        .next()
+        .await
+        .expect("event stream remains open")
+        .expect("new generation event arrives");
+    ui.handle_enveloped_event(created)
+        .await
+        .expect("new generation event handles");
+    assert_eq!(
+        lock(&ui.state)
+            .sessions
+            .iter()
+            .find(|meta| meta.session_id == session_id)
+            .and_then(|meta| meta.title.as_deref()),
+        Some("new generation title")
+    );
+
+    let mut stale_meta = prior_meta;
+    stale_meta.title = Some("late prior-scope title".to_string());
+    prior_scope
+        .event_bus()
+        .publish(
+            &topics::SESSION_METADATA_UPDATED,
+            &prior_scope,
+            "frontend_cli_test",
+            None,
+            SessionMetadataUpdatedEvent {
+                meta: stale_meta,
+                operation_id: None,
+            },
+        )
+        .await
+        .expect("late prior-scope metadata publishes");
+    let metadata = ui
+        .events
+        .next()
+        .await
+        .expect("event stream remains open")
+        .expect("late metadata event arrives");
+    ui.handle_enveloped_event(metadata)
+        .await
+        .expect("late metadata event is processed");
+    assert_eq!(
+        lock(&ui.state)
+            .sessions
+            .iter()
+            .find(|meta| meta.session_id == session_id)
+            .and_then(|meta| meta.title.as_deref()),
+        Some("new generation title")
+    );
+}
+
+#[tokio::test]
+async fn pending_registered_close_drains_full_reliable_deletion_queue() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let target = meta("pending-close-target", None);
+    let first_filler = meta("stored-only-first-filler", None);
+    let last_filler = meta("stored-only-last-filler", None);
+    let queued_fillers = (0..RELIABLE_EVENT_CAPACITY)
+        .map(|index| meta(&format!("stored-only-queued-filler-{index}"), None))
+        .collect::<Vec<_>>();
+    let mut harness = Harness::start(
+        directory.path(),
+        vec![target.clone()],
+        vec![target.clone(), first_filler.clone(), last_filler.clone()],
+        None,
+        None,
+        Some(close_registry(CloseResult::DeletedAndPublishEvent)),
+        None,
+    )
+    .await;
+    let store = harness
+        .scope
+        .require_service::<dyn SessionStore>()
+        .expect("store service");
+    for filler in &queued_fillers {
+        store
+            .create_session(filler.clone())
+            .await
+            .expect("stored-only queue filler is created");
+    }
+    {
+        let mut state = lock(&harness.state);
+        state.sessions = queued_fillers
+            .iter()
+            .cloned()
+            .chain([
+                target.clone(),
+                first_filler.clone(),
+                last_filler.clone(),
+            ])
+            .collect();
+    }
+
+    let last_loads_before = harness
+        .controller
+        .loaded
+        .lock()
+        .expect("loaded lock")
+        .iter()
+        .filter(|session_id| **session_id == last_filler.session_id)
+        .count();
+    let release_history = harness.gate_history(&last_filler.session_id.0);
+    let switch_input = format!("/switch {}", first_filler.session_id.0);
+    harness.send(&switch_input);
+    harness
+        .next_view(|view| view.focused.as_ref() == Some(&first_filler.session_id))
+        .await;
+
+    let release_summary = harness.gate_metrics(&target.session_id.0);
+    let summary_controller = Arc::clone(&harness.controller);
+    let summary_target = target.session_id.clone();
+    let summary_read = tokio::spawn(async move {
+        summary_controller
+            .load_turn_metrics_summary(&summary_target)
+            .await
+    });
+    harness.wait_for_metric_reads(1).await;
+
+    let close_waiting = harness.wait_for_close();
+    let close_input = format!("/close {} confirm", target.session_id.0);
+    harness.send(&close_input);
+    tokio::time::timeout(WAIT, close_waiting)
+        .await
+        .expect("registered close reaches its lease wait")
+        .expect("close wait signal arrives");
+    store
+        .delete_session(&first_filler.session_id)
+        .await
+        .expect("focused stored-only session is deleted");
+    publish_session_deleted(&harness.scope, &first_filler.session_id).await;
+
+    let handler_entered_history_gate = tokio::time::timeout(WAIT, async {
+        loop {
+            let loads = harness
+                .controller
+                .loaded
+                .lock()
+                .expect("loaded lock")
+                .iter()
+                .filter(|session_id| **session_id == last_filler.session_id)
+                .count();
+            if loads > last_loads_before {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .is_ok();
+    if !handler_entered_history_gate {
+        harness.abort().await;
+        let _ = release_summary.send(Some(metric_summary(1, 0)));
+        let _ = summary_read.await;
+        panic!("stored-only deletion does not enter the gated survivor history load");
+    }
+
+    let mut filled_reliable_queue = true;
+    for filler in &queued_fillers {
+        store
+            .delete_session(&filler.session_id)
+            .await
+            .expect("stored-only queue filler is deleted");
+        if tokio::time::timeout(
+            WAIT,
+            publish_session_deleted(&harness.scope, &filler.session_id),
+        )
+        .await
+        .is_err()
+        {
+            filled_reliable_queue = false;
+            break;
+        }
+    }
+    if !filled_reliable_queue {
+        harness.abort().await;
+        let _ = release_summary.send(Some(metric_summary(1, 0)));
+        let _ = summary_read.await;
+        panic!("stored-only deletion events do not fill the reliable queue");
+    }
+
+    release_summary
+        .send(Some(metric_summary(1, 0)))
+        .expect("held summary completes");
+    summary_read
+        .await
+        .expect("summary lease reader joins")
+        .expect("summary lease reader succeeds");
+    assert!(!harness
+        .log
+        .lock()
+        .expect("surface lock")
+        .writes
+        .iter()
+        .any(|line| line.contains("session deleted")));
+    release_history
+        .send(vec![DialogMessage::user("surviving history", 1)])
+        .expect("history gate releases");
+
+    if !harness.wait_for_logged_write("session deleted").await {
+        harness.abort().await;
+        panic!("registered close does not finish after reliable delivery resumes");
+    }
+    let target_removed = tokio::time::timeout(WAIT, async {
+        loop {
+            let removed = !lock(&harness.state)
+                .sessions
+                .iter()
+                .any(|meta| meta.session_id == target.session_id);
+            let forgotten = harness
+                .log
+                .lock()
+                .expect("surface lock")
+                .forgotten
+                .contains(&target.session_id);
+            if removed && forgotten {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .is_ok();
+    if !target_removed {
+        harness.abort().await;
+        panic!("target is not removed by its deletion event");
+    }
+    harness.finish().await;
+    assert!(handler_entered_history_gate);
+    assert!(filled_reliable_queue);
+}
+
+#[tokio::test]
+async fn tui_private_config_inputs_stay_out_of_history_hooks_and_display_events() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let session = meta("tui-config-session", Some("active"));
+    let harness = Harness::start(
+        directory.path(),
+        vec![session.clone()],
+        vec![session.clone()],
+        None,
+        None,
+        None,
+        None,
+    )
+    .await;
+    let scope = harness.scope.clone();
+    let state = Arc::clone(&harness.state);
+    let log = Arc::clone(&harness.log);
+    let mut displayed = scope
+        .event_bus()
+        .subscribe(&topics::FRONTEND_OUTPUT_DISPLAY, ScopeFilter::All)
+        .expect("display topic subscribes");
+    let mut submitted_events = scope
+        .event_bus()
+        .subscribe(&topics::SESSION_TURN_SUBMITTED, ScopeFilter::All)
+        .expect("submitted topic subscribes");
+    let hook_outputs = Arc::new(Mutex::new(Vec::<String>::new()));
+    let hook_outputs_for_handler = Arc::clone(&hook_outputs);
+    scope
+        .hooks()
+        .register(&hooks::FRONTEND_ON_OUTPUT_DISPLAY, 0, move |_scope, payload| {
+            let hook_outputs = Arc::clone(&hook_outputs_for_handler);
+            Box::pin(async move {
+                hook_outputs
+                    .lock()
+                    .expect("output hook observations lock")
+                    .push(payload.content.clone());
+                Ok(HookOutcome::Continue)
+            })
+        })
+        .expect("output hook registers");
+
+    harness.send("/config status");
+    harness.send("/config set private.path \"TUI_RAW_PRIVATE_TOKEN\"");
+    harness.send("/config show \"TUI_MALFORMED_PRIVATE_TOKEN");
+    harness.send("/config\"TUI_AMBIGUOUS_PRIVATE_TOKEN");
+    harness.send("/conf\"TUI_PREFIX_PRIVATE_TOKEN");
+    let escaped_input = "\\/config ordinary TUI prompt";
+    harness.send(escaped_input);
+
+    let submitted = tokio::time::timeout(WAIT, submitted_events.recv())
+        .await
+        .expect("escaped leading slash is submitted as a prompt")
+        .expect("submitted channel remains open");
+    assert_eq!(submitted.payload.input, escaped_input);
+
+    harness.finish().await;
+    let writes = log.lock().expect("surface lock").writes.clone();
+    let history = lock(&state).history.entries().to_vec();
+    let output_events = displayed
+        .drain_observer_snapshot()
+        .expect("output display receiver is an observer");
+    let hook_outputs = hook_outputs.lock().expect("hook observations lock").clone();
+
+    assert!(writes.iter().any(|line| line.contains("Configuration editor is unavailable.")));
+    assert!(writes.iter().any(|line| line.contains("invalid /config syntax")));
+    assert_eq!(
+        history,
+        vec![escaped_input.to_string(), "/exit".to_string()]
+    );
+    assert!(hook_outputs.is_empty());
+    assert!(output_events.is_empty());
+    for marker in [
+        "TUI_RAW_PRIVATE_TOKEN",
+        "TUI_MALFORMED_PRIVATE_TOKEN",
+        "TUI_AMBIGUOUS_PRIVATE_TOKEN",
+        "TUI_PREFIX_PRIVATE_TOKEN",
+    ] {
+        assert!(writes.iter().all(|line| !line.contains(marker)), "{writes:?}");
+        assert!(history.iter().all(|line| !line.contains(marker)), "{history:?}");
+    }
+}
+
+struct GatedConfigEditor {
+    set_started: Mutex<Option<oneshot::Sender<()>>>,
+    set_release: Mutex<Option<oneshot::Receiver<()>>>,
+    status_calls: AtomicUsize,
+}
+
+impl GatedConfigEditor {
+    fn new() -> (
+        Arc<Self>,
+        oneshot::Receiver<()>,
+        oneshot::Sender<()>,
+    ) {
+        let (started_sender, started_receiver) = oneshot::channel();
+        let (release_sender, release_receiver) = oneshot::channel();
+        (
+            Arc::new(Self {
+                set_started: Mutex::new(Some(started_sender)),
+                set_release: Mutex::new(Some(release_receiver)),
+                status_calls: AtomicUsize::new(0),
+            }),
+            started_receiver,
+            release_sender,
+        )
+    }
+}
+
+impl rcode_config_contract::ConfigEditor for GatedConfigEditor {
+    fn inspect<'a>(&'a self, _path: Option<String>) -> EditorFuture<'a, Inspection> {
+        Box::pin(async { Ok(Inspection { rows: Vec::new() }) })
+    }
+
+    fn status<'a>(&'a self) -> EditorFuture<'a, EditorStatus> {
+        let status_calls = &self.status_calls;
+        Box::pin(async move {
+            status_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(EditorStatus {
+                effective_version: 1,
+                pending_paths: Vec::new(),
+                override_hint: rcode_config_contract::OverrideHint::Unknown,
+                save: SaveStatus {
+                    unsaved_entries: 0,
+                    saved_but_masked_entries: 0,
+                },
+            })
+        })
+    }
+
+    fn complete_path<'a>(
+        &'a self,
+        _prefix: &'a [String],
+    ) -> EditorFuture<'a, Vec<SafePathCandidate>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn set<'a>(
+        &'a self,
+        _path: String,
+        _raw_toml_value: String,
+    ) -> EditorFuture<'a, EditOutcome> {
+        let started = self.set_started.lock().expect("set started lock").take();
+        let release = self.set_release.lock().expect("set release lock").take();
+        Box::pin(async move {
+            if let Some(started) = started {
+                let _ = started.send(());
+            }
+            if let Some(release) = release {
+                let _ = release.await;
+            }
+            Err(EditorError::Cancelled)
+        })
+    }
+
+    fn unset<'a>(&'a self, _path: String) -> EditorFuture<'a, EditOutcome> {
+        Box::pin(async { Err(EditorError::Cancelled) })
+    }
+
+    fn save<'a>(
+        &'a self,
+        _confirmation: Option<SaveConfirmation>,
+    ) -> EditorFuture<'a, SaveOutcome> {
+        Box::pin(async { Ok(SaveOutcome::NoEntries) })
+    }
+}
+
+#[tokio::test]
+async fn tui_private_config_wait_keeps_lifecycle_responsive_and_input_serialized() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let mut harness = Harness::start(
+        directory.path(),
+        Vec::new(),
+        Vec::new(),
+        None,
+        None,
+        None,
+        None,
+    )
+    .await;
+    let (editor, started, release) = GatedConfigEditor::new();
+    let service: Arc<dyn rcode_config_contract::ConfigEditor> = editor.clone();
+    harness
+        .scope
+        .register_service::<dyn rcode_config_contract::ConfigEditor>(service)
+        .expect("config editor registers");
+    let mut displayed = harness
+        .scope
+        .event_bus()
+        .subscribe(&topics::FRONTEND_OUTPUT_DISPLAY, ScopeFilter::All)
+        .expect("output display topic subscribes");
+    let hook_outputs = Arc::new(Mutex::new(Vec::<String>::new()));
+    let hook_outputs_for_handler = Arc::clone(&hook_outputs);
+    harness
+        .scope
+        .hooks()
+        .register(&hooks::FRONTEND_ON_OUTPUT_DISPLAY, 0, move |_scope, payload| {
+            let hook_outputs = Arc::clone(&hook_outputs_for_handler);
+            Box::pin(async move {
+                hook_outputs
+                    .lock()
+                    .expect("output hook observations lock")
+                    .push(payload.content.clone());
+                Ok(HookOutcome::Continue)
+            })
+        })
+        .expect("output hook registers");
+
+    harness.send("/config set private.path \"TUI_GATED_PRIVATE_TOKEN\"");
+    let editor_started = matches!(tokio::time::timeout(WAIT, started).await, Ok(Ok(())));
+    harness.send("/config status");
+    harness.send("/config show \"TUI_GATED_MALFORMED_TOKEN");
+    harness.send("/config\"TUI_GATED_AMBIGUOUS_TOKEN");
+    harness.send("/conf\"TUI_GATED_PREFIX_TOKEN");
+
+    let creation_published = matches!(
+        tokio::time::timeout(
+            WAIT,
+            harness.controller.create_session(
+                test_operation(&harness.scope),
+                Some("independent".to_string()),
+                Vec::new(),
+                BTreeMap::new(),
+            ),
+        )
+        .await,
+        Ok(Ok(_))
+    );
+    let lifecycle_notice_seen = if creation_published {
+        harness
+            .wait_for_logged_write("created session session-created-1 (independent)")
+            .await
+    } else {
+        false
+    };
+    let input_serialized = editor.status_calls.load(Ordering::SeqCst) == 0;
+
+    let _ = release.send(());
+    harness.send("/exit");
+    let run_result = tokio::time::timeout(WAIT, &mut harness.task).await;
+    let run_completed = matches!(run_result, Ok(Ok(Ok(()))));
+    if !run_completed {
+        harness.task.abort();
+        let _ = harness.task.await;
+    }
+
+    let writes = harness.log.lock().expect("surface lock").writes.clone();
+    let history = lock(&harness.state).history.entries().to_vec();
+    let output_events = displayed
+        .drain_observer_snapshot()
+        .expect("output display receiver is an observer");
+    let hook_outputs = hook_outputs
+        .lock()
+        .expect("hook observations lock")
+        .clone();
+
+    assert!(editor_started, "the private edit reaches the optional editor");
+    assert!(creation_published, "the independent session is created");
+    assert!(
+        lifecycle_notice_seen,
+        "the lifecycle event is rendered while the private edit is held"
+    );
+    assert!(
+        input_serialized,
+        "the next private command waits behind the held edit"
+    );
+    assert_eq!(editor.status_calls.load(Ordering::SeqCst), 1);
+    assert!(run_completed, "queued input completes after the editor is released");
+    assert_eq!(history, vec!["/exit".to_string()]);
+    for marker in [
+        "TUI_GATED_PRIVATE_TOKEN",
+        "TUI_GATED_MALFORMED_TOKEN",
+        "TUI_GATED_AMBIGUOUS_TOKEN",
+        "TUI_GATED_PREFIX_TOKEN",
+    ] {
+        assert!(writes.iter().all(|line| !line.contains(marker)), "{writes:?}");
+        assert!(history.iter().all(|line| !line.contains(marker)), "{history:?}");
+        assert!(
+            hook_outputs.iter().all(|line| !line.contains(marker)),
+            "{hook_outputs:?}"
+        );
+        assert!(
+            output_events
+                .iter()
+                .all(|event| !event.payload.content.contains(marker)),
+            "{output_events:?}"
+        );
+    }
 }

@@ -1,0 +1,1058 @@
+use crate::config::{self, ToolRuntimeConfig, NAMESPACE};
+use rcode_config_contract::{
+    ApplyTiming, BindingGraph, BindingGraphError, BindingRegistry, Candidate, Compute,
+    ConfigPresentationPayload, DeclaredInputs, Disclosure, DisclosurePolicy, FactDeclaration,
+    FactKey, FieldAbsent, FieldDeclaration, FieldKey, FieldNull, FieldPath, InputDeclaration,
+    OwnerDeclaration, OwnerRegistration, PartialSection, PersistenceSensitivity,
+    PresentationBatch, PresentationDeclaration, PresentationKey, PresentationRow,
+    SafeDisplayValue, SectionAbsent,
+    SectionNull, UnknownFields, CONFIG_CONTRACT_PRESENTATION,
+};
+use rcode_core::{
+    ConfigDocument, ConfigResolutionContext, ConfigSnapshot, CoreError, CoreResult, HookOutcome,
+    Scope,
+};
+use serde_json::Value;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+const WORKSPACE_ROOT_FIELD: FieldKey = FieldKey::new("workspace_root");
+const DEFAULT_TIMEOUT_MS_FIELD: FieldKey = FieldKey::new("default_timeout_ms");
+const MAX_OUTPUT_BYTES_FIELD: FieldKey = FieldKey::new("max_output_bytes");
+const ALLOWED_COMMANDS_FIELD: FieldKey = FieldKey::new("allowed_commands");
+const MAX_PARALLEL_CALLS_FIELD: FieldKey = FieldKey::new("max_parallel_calls");
+const ENABLE_BUILTIN_FS_FIELD: FieldKey = FieldKey::new("enable_builtin_fs");
+const ENABLE_BUILTIN_COMMAND_FIELD: FieldKey = FieldKey::new("enable_builtin_command");
+const ENABLE_BUILTIN_SUBAGENT_TOOL_FIELD: FieldKey =
+    FieldKey::new("enable_builtin_subagent_tool");
+const ENABLE_CUSTOM_SUBAGENT_FIELD: FieldKey = FieldKey::new("enable_custom_subagent");
+
+const WORKSPACE_ROOT_PATH: FieldPath =
+    FieldPath::new(&["tool_runtime", "workspace_root"]);
+const DEFAULT_TIMEOUT_MS_PATH: FieldPath =
+    FieldPath::new(&["tool_runtime", "default_timeout_ms"]);
+const MAX_OUTPUT_BYTES_PATH: FieldPath =
+    FieldPath::new(&["tool_runtime", "max_output_bytes"]);
+const ALLOWED_COMMANDS_PATH: FieldPath =
+    FieldPath::new(&["tool_runtime", "allowed_commands"]);
+const MAX_PARALLEL_CALLS_PATH: FieldPath =
+    FieldPath::new(&["tool_runtime", "max_parallel_calls"]);
+const ENABLE_BUILTIN_FS_PATH: FieldPath =
+    FieldPath::new(&["tool_runtime", "enable_builtin_fs"]);
+const ENABLE_BUILTIN_COMMAND_PATH: FieldPath =
+    FieldPath::new(&["tool_runtime", "enable_builtin_command"]);
+const ENABLE_BUILTIN_SUBAGENT_TOOL_PATH: FieldPath =
+    FieldPath::new(&["tool_runtime", "enable_builtin_subagent_tool"]);
+const ENABLE_CUSTOM_SUBAGENT_PATH: FieldPath =
+    FieldPath::new(&["tool_runtime", "enable_custom_subagent"]);
+
+const WORKSPACE_ROOT_DEFAULT: FactKey<PathBuf> =
+    FactKey::new("tool_runtime.owner_default.workspace_root");
+const DEFAULT_TIMEOUT_MS_DEFAULT: FactKey<u64> =
+    FactKey::new("tool_runtime.owner_default.default_timeout_ms");
+const MAX_OUTPUT_BYTES_DEFAULT: FactKey<usize> =
+    FactKey::new("tool_runtime.owner_default.max_output_bytes");
+const ALLOWED_COMMANDS_DEFAULT: FactKey<Vec<String>> =
+    FactKey::new("tool_runtime.owner_default.allowed_commands");
+const MAX_PARALLEL_CALLS_DEFAULT: FactKey<usize> =
+    FactKey::new("tool_runtime.owner_default.max_parallel_calls");
+const ENABLE_BUILTIN_FS_DEFAULT: FactKey<bool> =
+    FactKey::new("tool_runtime.owner_default.enable_builtin_fs");
+const ENABLE_BUILTIN_COMMAND_DEFAULT: FactKey<bool> =
+    FactKey::new("tool_runtime.owner_default.enable_builtin_command");
+const ENABLE_BUILTIN_SUBAGENT_TOOL_DEFAULT: FactKey<bool> =
+    FactKey::new("tool_runtime.owner_default.enable_builtin_subagent_tool");
+const ENABLE_CUSTOM_SUBAGENT_DEFAULT: FactKey<bool> =
+    FactKey::new("tool_runtime.owner_default.enable_custom_subagent");
+
+const WORKSPACE_ROOT_FINAL: FactKey<PathBuf> =
+    FactKey::new("tool_runtime.owner_value.workspace_root");
+const DEFAULT_TIMEOUT_MS_FINAL: FactKey<u64> =
+    FactKey::new("tool_runtime.owner_value.default_timeout_ms");
+const MAX_OUTPUT_BYTES_FINAL: FactKey<usize> =
+    FactKey::new("tool_runtime.owner_value.max_output_bytes");
+const ALLOWED_COMMANDS_FINAL: FactKey<Vec<String>> =
+    FactKey::new("tool_runtime.owner_value.allowed_commands");
+const MAX_PARALLEL_CALLS_FINAL: FactKey<usize> =
+    FactKey::new("tool_runtime.owner_value.max_parallel_calls");
+const ENABLE_BUILTIN_FS_FINAL: FactKey<bool> =
+    FactKey::new("tool_runtime.owner_value.enable_builtin_fs");
+const ENABLE_BUILTIN_COMMAND_FINAL: FactKey<bool> =
+    FactKey::new("tool_runtime.owner_value.enable_builtin_command");
+const ENABLE_BUILTIN_SUBAGENT_TOOL_FINAL: FactKey<bool> =
+    FactKey::new("tool_runtime.owner_value.enable_builtin_subagent_tool");
+const ENABLE_CUSTOM_SUBAGENT_FINAL: FactKey<bool> =
+    FactKey::new("tool_runtime.owner_value.enable_custom_subagent");
+
+const WORKSPACE_ROOT_PRESENTATION: PresentationKey =
+    PresentationKey::new("tool_runtime.workspace_root", WORKSPACE_ROOT_PATH);
+const DEFAULT_TIMEOUT_MS_PRESENTATION: PresentationKey =
+    PresentationKey::new("tool_runtime.default_timeout_ms", DEFAULT_TIMEOUT_MS_PATH);
+const MAX_OUTPUT_BYTES_PRESENTATION: PresentationKey =
+    PresentationKey::new("tool_runtime.max_output_bytes", MAX_OUTPUT_BYTES_PATH);
+const ALLOWED_COMMANDS_PRESENTATION: PresentationKey =
+    PresentationKey::new("tool_runtime.allowed_commands", ALLOWED_COMMANDS_PATH);
+const MAX_PARALLEL_CALLS_PRESENTATION: PresentationKey =
+    PresentationKey::new("tool_runtime.max_parallel_calls", MAX_PARALLEL_CALLS_PATH);
+const ENABLE_BUILTIN_FS_PRESENTATION: PresentationKey =
+    PresentationKey::new("tool_runtime.enable_builtin_fs", ENABLE_BUILTIN_FS_PATH);
+const ENABLE_BUILTIN_COMMAND_PRESENTATION: PresentationKey =
+    PresentationKey::new("tool_runtime.enable_builtin_command", ENABLE_BUILTIN_COMMAND_PATH);
+const ENABLE_BUILTIN_SUBAGENT_TOOL_PRESENTATION: PresentationKey = PresentationKey::new(
+    "tool_runtime.enable_builtin_subagent_tool",
+    ENABLE_BUILTIN_SUBAGENT_TOOL_PATH,
+);
+const ENABLE_CUSTOM_SUBAGENT_PRESENTATION: PresentationKey =
+    PresentationKey::new("tool_runtime.enable_custom_subagent", ENABLE_CUSTOM_SUBAGENT_PATH);
+
+#[derive(Clone)]
+pub(crate) struct OwnerBindings {
+    registry: Arc<BindingRegistry>,
+    registration: OwnerRegistration,
+}
+
+impl OwnerBindings {
+    pub(crate) fn verify(&self) -> Result<BindingGraph, BindingGraphError> {
+        self.registry.verify()
+    }
+
+    pub(crate) fn evaluate(
+        &self,
+        graph: &BindingGraph,
+        snapshot: Arc<ConfigSnapshot>,
+    ) -> CoreResult<ToolRuntimeConfig> {
+        let evaluation = self.registration.evaluation(graph, snapshot)?;
+        Ok(ToolRuntimeConfig {
+            workspace_root: (*evaluation.get(&WORKSPACE_ROOT_FINAL)?).clone(),
+            default_timeout_ms: *evaluation.get(&DEFAULT_TIMEOUT_MS_FINAL)?,
+            max_output_bytes: *evaluation.get(&MAX_OUTPUT_BYTES_FINAL)?,
+            allowed_commands: (*evaluation.get(&ALLOWED_COMMANDS_FINAL)?).clone(),
+            max_parallel_calls: *evaluation.get(&MAX_PARALLEL_CALLS_FINAL)?,
+            enable_builtin_fs: *evaluation.get(&ENABLE_BUILTIN_FS_FINAL)?,
+            enable_builtin_command: *evaluation.get(&ENABLE_BUILTIN_COMMAND_FINAL)?,
+            enable_builtin_subagent_tool: *evaluation.get(&ENABLE_BUILTIN_SUBAGENT_TOOL_FINAL)?,
+            enable_custom_subagent: *evaluation.get(&ENABLE_CUSTOM_SUBAGENT_FINAL)?,
+        })
+    }
+
+    pub(crate) fn evaluate_snapshot(
+        &self,
+        snapshot: Arc<ConfigSnapshot>,
+    ) -> CoreResult<ToolRuntimeConfig> {
+        let graph = self
+            .verify()
+            .map_err(|error| CoreError::Config(graph_failure_reason(&error)))?;
+        self.evaluate(&graph, snapshot)
+    }
+}
+
+pub(crate) fn graph_failure_reason(error: &BindingGraphError) -> String {
+    format!("invalid tool_runtime configuration bindings: {error}")
+}
+
+pub(crate) fn register(
+    scope: &Scope,
+    context: &ConfigResolutionContext,
+) -> CoreResult<OwnerBindings> {
+    let registry = scope
+        .get_or_init_service::<BindingRegistry, _>(|| Arc::new(BindingRegistry::new()));
+    let registration = registry.register_owner(declaration());
+
+    register_field(
+        &registration,
+        context,
+        WORKSPACE_ROOT_FIELD,
+        WORKSPACE_ROOT_DEFAULT,
+        WORKSPACE_ROOT_FINAL,
+        default_workspace_root,
+        workspace_root,
+    )?;
+    register_field(
+        &registration,
+        context,
+        DEFAULT_TIMEOUT_MS_FIELD,
+        DEFAULT_TIMEOUT_MS_DEFAULT,
+        DEFAULT_TIMEOUT_MS_FINAL,
+        compute_default_timeout_ms,
+        default_timeout_ms,
+    )?;
+    register_field(
+        &registration,
+        context,
+        MAX_OUTPUT_BYTES_FIELD,
+        MAX_OUTPUT_BYTES_DEFAULT,
+        MAX_OUTPUT_BYTES_FINAL,
+        default_max_output_bytes,
+        max_output_bytes,
+    )?;
+    register_field(
+        &registration,
+        context,
+        ALLOWED_COMMANDS_FIELD,
+        ALLOWED_COMMANDS_DEFAULT,
+        ALLOWED_COMMANDS_FINAL,
+        default_allowed_commands,
+        allowed_commands,
+    )?;
+    register_field(
+        &registration,
+        context,
+        MAX_PARALLEL_CALLS_FIELD,
+        MAX_PARALLEL_CALLS_DEFAULT,
+        MAX_PARALLEL_CALLS_FINAL,
+        default_max_parallel_calls,
+        max_parallel_calls,
+    )?;
+    register_field(
+        &registration,
+        context,
+        ENABLE_BUILTIN_FS_FIELD,
+        ENABLE_BUILTIN_FS_DEFAULT,
+        ENABLE_BUILTIN_FS_FINAL,
+        default_enable_builtin_fs,
+        enable_builtin_fs,
+    )?;
+    register_field(
+        &registration,
+        context,
+        ENABLE_BUILTIN_COMMAND_FIELD,
+        ENABLE_BUILTIN_COMMAND_DEFAULT,
+        ENABLE_BUILTIN_COMMAND_FINAL,
+        default_enable_builtin_command,
+        enable_builtin_command,
+    )?;
+    register_field(
+        &registration,
+        context,
+        ENABLE_BUILTIN_SUBAGENT_TOOL_FIELD,
+        ENABLE_BUILTIN_SUBAGENT_TOOL_DEFAULT,
+        ENABLE_BUILTIN_SUBAGENT_TOOL_FINAL,
+        default_enable_builtin_subagent_tool,
+        enable_builtin_subagent_tool,
+    )?;
+    register_field(
+        &registration,
+        context,
+        ENABLE_CUSTOM_SUBAGENT_FIELD,
+        ENABLE_CUSTOM_SUBAGENT_DEFAULT,
+        ENABLE_CUSTOM_SUBAGENT_FINAL,
+        default_enable_custom_subagent,
+        enable_custom_subagent,
+    )?;
+
+    register_presentations(&registration)?;
+    register_presentation_hook(
+        scope,
+        Arc::clone(&registry),
+        registration.clone(),
+    )?;
+
+    Ok(OwnerBindings { registry, registration })
+}
+
+fn declaration() -> OwnerDeclaration {
+    OwnerDeclaration::new(
+        "tool_runtime",
+        NAMESPACE,
+        "tool_runtime.config.validate",
+        SectionAbsent::Defaults,
+        SectionNull::Reject,
+        PartialSection::OwnerSpecific("serde_required_except_enable_custom_subagent"),
+        UnknownFields::Ignore,
+        vec![
+            field_declaration(
+                WORKSPACE_ROOT_FIELD,
+                WORKSPACE_ROOT_PATH,
+                WORKSPACE_ROOT_FINAL,
+                WORKSPACE_ROOT_DEFAULT,
+                FieldAbsent::OwnerSpecific("required_when_section_present"),
+            ),
+            field_declaration(
+                DEFAULT_TIMEOUT_MS_FIELD,
+                DEFAULT_TIMEOUT_MS_PATH,
+                DEFAULT_TIMEOUT_MS_FINAL,
+                DEFAULT_TIMEOUT_MS_DEFAULT,
+                FieldAbsent::OwnerSpecific("required_when_section_present"),
+            ),
+            field_declaration(
+                MAX_OUTPUT_BYTES_FIELD,
+                MAX_OUTPUT_BYTES_PATH,
+                MAX_OUTPUT_BYTES_FINAL,
+                MAX_OUTPUT_BYTES_DEFAULT,
+                FieldAbsent::OwnerSpecific("required_when_section_present"),
+            ),
+            field_declaration(
+                ALLOWED_COMMANDS_FIELD,
+                ALLOWED_COMMANDS_PATH,
+                ALLOWED_COMMANDS_FINAL,
+                ALLOWED_COMMANDS_DEFAULT,
+                FieldAbsent::OwnerSpecific("required_when_section_present"),
+            ),
+            field_declaration(
+                MAX_PARALLEL_CALLS_FIELD,
+                MAX_PARALLEL_CALLS_PATH,
+                MAX_PARALLEL_CALLS_FINAL,
+                MAX_PARALLEL_CALLS_DEFAULT,
+                FieldAbsent::OwnerSpecific("required_when_section_present"),
+            ),
+            field_declaration(
+                ENABLE_BUILTIN_FS_FIELD,
+                ENABLE_BUILTIN_FS_PATH,
+                ENABLE_BUILTIN_FS_FINAL,
+                ENABLE_BUILTIN_FS_DEFAULT,
+                FieldAbsent::OwnerSpecific("required_when_section_present"),
+            ),
+            field_declaration(
+                ENABLE_BUILTIN_COMMAND_FIELD,
+                ENABLE_BUILTIN_COMMAND_PATH,
+                ENABLE_BUILTIN_COMMAND_FINAL,
+                ENABLE_BUILTIN_COMMAND_DEFAULT,
+                FieldAbsent::OwnerSpecific("required_when_section_present"),
+            ),
+            field_declaration(
+                ENABLE_BUILTIN_SUBAGENT_TOOL_FIELD,
+                ENABLE_BUILTIN_SUBAGENT_TOOL_PATH,
+                ENABLE_BUILTIN_SUBAGENT_TOOL_FINAL,
+                ENABLE_BUILTIN_SUBAGENT_TOOL_DEFAULT,
+                FieldAbsent::OwnerSpecific("required_when_section_present"),
+            ),
+            field_declaration(
+                ENABLE_CUSTOM_SUBAGENT_FIELD,
+                ENABLE_CUSTOM_SUBAGENT_PATH,
+                ENABLE_CUSTOM_SUBAGENT_FINAL,
+                ENABLE_CUSTOM_SUBAGENT_DEFAULT,
+                FieldAbsent::DefaultFact,
+            ),
+        ],
+    )
+}
+
+fn field_declaration<T>(
+    key: FieldKey,
+    path: FieldPath,
+    final_fact: FactKey<T>,
+    default_fact: FactKey<T>,
+    absent: FieldAbsent,
+) -> FieldDeclaration {
+    FieldDeclaration::new(
+        key,
+        path,
+        final_fact.id(),
+        Some(default_fact.id()),
+        absent,
+        FieldNull::Reject,
+        ApplyTiming::NextUse,
+        None,
+        DisclosurePolicy::OwnerSafeProjection,
+        PersistenceSensitivity::Ordinary,
+    )
+}
+
+fn register_field<T: Send + Sync + 'static>(
+    registration: &OwnerRegistration,
+    context: &ConfigResolutionContext,
+    field: FieldKey,
+    default_fact: FactKey<T>,
+    final_fact: FactKey<T>,
+    default_compute: Compute<T>,
+    final_compute: Compute<T>,
+) -> CoreResult<()> {
+    registration.register_fact(FactDeclaration::new(
+        default_fact,
+        copy_context(context),
+        [],
+        [],
+        default_compute,
+    ))?;
+    registration.register_fact(FactDeclaration::new(
+        final_fact,
+        copy_context(context),
+        [field],
+        [InputDeclaration::required(default_fact)],
+        final_compute,
+    ))
+}
+
+fn copy_context(context: &ConfigResolutionContext) -> ConfigResolutionContext {
+    ConfigResolutionContext::new(context.home_dir().map(PathBuf::from))
+}
+
+fn register_presentations(registration: &OwnerRegistration) -> CoreResult<()> {
+    register_presentation(
+        registration,
+        WORKSPACE_ROOT_PRESENTATION,
+        WORKSPACE_ROOT_FIELD,
+        WORKSPACE_ROOT_DEFAULT,
+        WORKSPACE_ROOT_FINAL,
+    )?;
+    register_presentation(
+        registration,
+        DEFAULT_TIMEOUT_MS_PRESENTATION,
+        DEFAULT_TIMEOUT_MS_FIELD,
+        DEFAULT_TIMEOUT_MS_DEFAULT,
+        DEFAULT_TIMEOUT_MS_FINAL,
+    )?;
+    register_presentation(
+        registration,
+        MAX_OUTPUT_BYTES_PRESENTATION,
+        MAX_OUTPUT_BYTES_FIELD,
+        MAX_OUTPUT_BYTES_DEFAULT,
+        MAX_OUTPUT_BYTES_FINAL,
+    )?;
+    register_presentation(
+        registration,
+        ALLOWED_COMMANDS_PRESENTATION,
+        ALLOWED_COMMANDS_FIELD,
+        ALLOWED_COMMANDS_DEFAULT,
+        ALLOWED_COMMANDS_FINAL,
+    )?;
+    register_presentation(
+        registration,
+        MAX_PARALLEL_CALLS_PRESENTATION,
+        MAX_PARALLEL_CALLS_FIELD,
+        MAX_PARALLEL_CALLS_DEFAULT,
+        MAX_PARALLEL_CALLS_FINAL,
+    )?;
+    register_presentation(
+        registration,
+        ENABLE_BUILTIN_FS_PRESENTATION,
+        ENABLE_BUILTIN_FS_FIELD,
+        ENABLE_BUILTIN_FS_DEFAULT,
+        ENABLE_BUILTIN_FS_FINAL,
+    )?;
+    register_presentation(
+        registration,
+        ENABLE_BUILTIN_COMMAND_PRESENTATION,
+        ENABLE_BUILTIN_COMMAND_FIELD,
+        ENABLE_BUILTIN_COMMAND_DEFAULT,
+        ENABLE_BUILTIN_COMMAND_FINAL,
+    )?;
+    register_presentation(
+        registration,
+        ENABLE_BUILTIN_SUBAGENT_TOOL_PRESENTATION,
+        ENABLE_BUILTIN_SUBAGENT_TOOL_FIELD,
+        ENABLE_BUILTIN_SUBAGENT_TOOL_DEFAULT,
+        ENABLE_BUILTIN_SUBAGENT_TOOL_FINAL,
+    )?;
+    register_presentation(
+        registration,
+        ENABLE_CUSTOM_SUBAGENT_PRESENTATION,
+        ENABLE_CUSTOM_SUBAGENT_FIELD,
+        ENABLE_CUSTOM_SUBAGENT_DEFAULT,
+        ENABLE_CUSTOM_SUBAGENT_FINAL,
+    )
+}
+
+fn register_presentation<T>(
+    registration: &OwnerRegistration,
+    key: PresentationKey,
+    field: FieldKey,
+    default_fact: FactKey<T>,
+    final_fact: FactKey<T>,
+) -> CoreResult<()> {
+    registration.register_presentation(PresentationDeclaration::new(
+        key,
+        [default_fact.id(), final_fact.id()],
+        [field],
+    ))
+}
+
+fn register_presentation_hook(
+    scope: &Scope,
+    registry: Arc<BindingRegistry>,
+    owner: OwnerRegistration,
+) -> CoreResult<()> {
+    scope.hooks().register(
+        &CONFIG_CONTRACT_PRESENTATION,
+        0,
+        move |_scope, batch: &mut PresentationBatch| {
+            let registry = Arc::clone(&registry);
+            let owner = owner.clone();
+            Box::pin(async move {
+                registry
+                    .verify()
+                    .map_err(|error| CoreError::Config(graph_failure_reason(&error)))?;
+                batch.for_owner(&owner, |payload: &mut ConfigPresentationPayload| {
+                    present(payload, &owner)
+                })?;
+                Ok(HookOutcome::Continue)
+            })
+        },
+    )
+}
+
+fn present(
+    payload: &mut ConfigPresentationPayload,
+    owner: &OwnerRegistration,
+) -> CoreResult<()> {
+    let selected = payload.request().metadata.key();
+    if selected == &WORKSPACE_ROOT_PRESENTATION {
+        return project_field(
+            payload,
+            owner,
+            WORKSPACE_ROOT_PRESENTATION,
+            WORKSPACE_ROOT_FIELD,
+            WORKSPACE_ROOT_DEFAULT,
+            WORKSPACE_ROOT_FINAL,
+            display_path,
+        );
+    }
+    if selected == &DEFAULT_TIMEOUT_MS_PRESENTATION {
+        return project_field(
+            payload,
+            owner,
+            DEFAULT_TIMEOUT_MS_PRESENTATION,
+            DEFAULT_TIMEOUT_MS_FIELD,
+            DEFAULT_TIMEOUT_MS_DEFAULT,
+            DEFAULT_TIMEOUT_MS_FINAL,
+            display_scalar,
+        );
+    }
+    if selected == &MAX_OUTPUT_BYTES_PRESENTATION {
+        return project_field(
+            payload,
+            owner,
+            MAX_OUTPUT_BYTES_PRESENTATION,
+            MAX_OUTPUT_BYTES_FIELD,
+            MAX_OUTPUT_BYTES_DEFAULT,
+            MAX_OUTPUT_BYTES_FINAL,
+            display_scalar,
+        );
+    }
+    if selected == &ALLOWED_COMMANDS_PRESENTATION {
+        return project_field(
+            payload,
+            owner,
+            ALLOWED_COMMANDS_PRESENTATION,
+            ALLOWED_COMMANDS_FIELD,
+            ALLOWED_COMMANDS_DEFAULT,
+            ALLOWED_COMMANDS_FINAL,
+            display_commands,
+        );
+    }
+    if selected == &MAX_PARALLEL_CALLS_PRESENTATION {
+        return project_field(
+            payload,
+            owner,
+            MAX_PARALLEL_CALLS_PRESENTATION,
+            MAX_PARALLEL_CALLS_FIELD,
+            MAX_PARALLEL_CALLS_DEFAULT,
+            MAX_PARALLEL_CALLS_FINAL,
+            display_scalar,
+        );
+    }
+    if selected == &ENABLE_BUILTIN_FS_PRESENTATION {
+        return project_field(
+            payload,
+            owner,
+            ENABLE_BUILTIN_FS_PRESENTATION,
+            ENABLE_BUILTIN_FS_FIELD,
+            ENABLE_BUILTIN_FS_DEFAULT,
+            ENABLE_BUILTIN_FS_FINAL,
+            display_scalar,
+        );
+    }
+    if selected == &ENABLE_BUILTIN_COMMAND_PRESENTATION {
+        return project_field(
+            payload,
+            owner,
+            ENABLE_BUILTIN_COMMAND_PRESENTATION,
+            ENABLE_BUILTIN_COMMAND_FIELD,
+            ENABLE_BUILTIN_COMMAND_DEFAULT,
+            ENABLE_BUILTIN_COMMAND_FINAL,
+            display_scalar,
+        );
+    }
+    if selected == &ENABLE_BUILTIN_SUBAGENT_TOOL_PRESENTATION {
+        return project_field(
+            payload,
+            owner,
+            ENABLE_BUILTIN_SUBAGENT_TOOL_PRESENTATION,
+            ENABLE_BUILTIN_SUBAGENT_TOOL_FIELD,
+            ENABLE_BUILTIN_SUBAGENT_TOOL_DEFAULT,
+            ENABLE_BUILTIN_SUBAGENT_TOOL_FINAL,
+            display_scalar,
+        );
+    }
+    if selected == &ENABLE_CUSTOM_SUBAGENT_PRESENTATION {
+        return project_field(
+            payload,
+            owner,
+            ENABLE_CUSTOM_SUBAGENT_PRESENTATION,
+            ENABLE_CUSTOM_SUBAGENT_FIELD,
+            ENABLE_CUSTOM_SUBAGENT_DEFAULT,
+            ENABLE_CUSTOM_SUBAGENT_FINAL,
+            display_scalar,
+        );
+    }
+    Ok(())
+}
+
+fn project_field<T: Send + Sync + 'static>(
+    payload: &mut ConfigPresentationPayload,
+    owner: &OwnerRegistration,
+    key: PresentationKey,
+    field_key: FieldKey,
+    default_fact: FactKey<T>,
+    final_fact: FactKey<T>,
+    display: fn(&T) -> String,
+) -> CoreResult<()> {
+    let Some(effective) = payload.evaluation(owner, &key, &final_fact)? else {
+        return Ok(());
+    };
+    let Some(default) = payload.evaluation(owner, &key, &default_fact)? else {
+        return Ok(());
+    };
+    let source = payload
+        .request()
+        .metadata
+        .field_closure()
+        .iter()
+        .find(|field| *field.key() == field_key)
+        .map_or(Disclosure::Withheld, |field| payload.evidence().source(field));
+    payload.push(
+        owner,
+        PresentationRow {
+            key,
+            default: Disclosure::Known(Some(SafeDisplayValue::from_owner_projection(
+                display(default.as_ref()),
+            ))),
+            effective: Disclosure::Known(SafeDisplayValue::from_owner_projection(
+                display(effective.as_ref()),
+            )),
+            apply: Disclosure::Known(ApplyTiming::NextUse),
+            pending: payload.evidence().pending(),
+            source,
+        },
+    )?;
+    Ok(())
+}
+
+fn display_path(value: &PathBuf) -> String {
+    format!("{value:?}")
+}
+
+fn display_commands(value: &Vec<String>) -> String {
+    format!("{value:?}")
+}
+
+fn display_scalar<T: std::fmt::Display>(value: &T) -> String {
+    value.to_string()
+}
+
+fn default_workspace_root(_: &Candidate<'_>, _: &DeclaredInputs<'_>) -> CoreResult<PathBuf> {
+    Ok(ToolRuntimeConfig::default().workspace_root)
+}
+
+
+fn compute_default_timeout_ms(_: &Candidate<'_>, _: &DeclaredInputs<'_>) -> CoreResult<u64> {
+    Ok(ToolRuntimeConfig::default().default_timeout_ms)
+}
+
+
+fn default_max_output_bytes(_: &Candidate<'_>, _: &DeclaredInputs<'_>) -> CoreResult<usize> {
+    Ok(ToolRuntimeConfig::default().max_output_bytes)
+}
+
+fn default_allowed_commands(_: &Candidate<'_>, _: &DeclaredInputs<'_>) -> CoreResult<Vec<String>> {
+    Ok(ToolRuntimeConfig::default().allowed_commands)
+}
+
+fn default_max_parallel_calls(_: &Candidate<'_>, _: &DeclaredInputs<'_>) -> CoreResult<usize> {
+    Ok(ToolRuntimeConfig::default().max_parallel_calls)
+}
+
+fn default_enable_builtin_fs(_: &Candidate<'_>, _: &DeclaredInputs<'_>) -> CoreResult<bool> {
+    Ok(ToolRuntimeConfig::default().enable_builtin_fs)
+}
+
+fn default_enable_builtin_command(_: &Candidate<'_>, _: &DeclaredInputs<'_>) -> CoreResult<bool> {
+    Ok(ToolRuntimeConfig::default().enable_builtin_command)
+}
+
+fn default_enable_builtin_subagent_tool(
+    _: &Candidate<'_>,
+    _: &DeclaredInputs<'_>,
+) -> CoreResult<bool> {
+    Ok(ToolRuntimeConfig::default().enable_builtin_subagent_tool)
+}
+
+fn default_enable_custom_subagent(_: &Candidate<'_>, _: &DeclaredInputs<'_>) -> CoreResult<bool> {
+    Ok(ToolRuntimeConfig::default().enable_custom_subagent)
+}
+
+fn workspace_root(
+    candidate: &Candidate<'_>,
+    inputs: &DeclaredInputs<'_>,
+) -> CoreResult<PathBuf> {
+    resolve_field(
+        candidate,
+        inputs,
+        &WORKSPACE_ROOT_FIELD,
+        &WORKSPACE_ROOT_DEFAULT,
+        false,
+        resolve_workspace_root,
+    )
+}
+
+fn default_timeout_ms(
+    candidate: &Candidate<'_>,
+    inputs: &DeclaredInputs<'_>,
+) -> CoreResult<u64> {
+    resolve_field(
+        candidate,
+        inputs,
+        &DEFAULT_TIMEOUT_MS_FIELD,
+        &DEFAULT_TIMEOUT_MS_DEFAULT,
+        false,
+        resolve_default_timeout_ms,
+    )
+}
+
+fn max_output_bytes(
+    candidate: &Candidate<'_>,
+    inputs: &DeclaredInputs<'_>,
+) -> CoreResult<usize> {
+    resolve_field(
+        candidate,
+        inputs,
+        &MAX_OUTPUT_BYTES_FIELD,
+        &MAX_OUTPUT_BYTES_DEFAULT,
+        false,
+        resolve_max_output_bytes,
+    )
+}
+
+fn allowed_commands(
+    candidate: &Candidate<'_>,
+    inputs: &DeclaredInputs<'_>,
+) -> CoreResult<Vec<String>> {
+    resolve_field(
+        candidate,
+        inputs,
+        &ALLOWED_COMMANDS_FIELD,
+        &ALLOWED_COMMANDS_DEFAULT,
+        false,
+        parse_allowed_commands,
+    )
+}
+
+fn max_parallel_calls(
+    candidate: &Candidate<'_>,
+    inputs: &DeclaredInputs<'_>,
+) -> CoreResult<usize> {
+    resolve_field(
+        candidate,
+        inputs,
+        &MAX_PARALLEL_CALLS_FIELD,
+        &MAX_PARALLEL_CALLS_DEFAULT,
+        false,
+        parse_usize,
+    )
+}
+
+fn enable_builtin_fs(
+    candidate: &Candidate<'_>,
+    inputs: &DeclaredInputs<'_>,
+) -> CoreResult<bool> {
+    resolve_field(
+        candidate,
+        inputs,
+        &ENABLE_BUILTIN_FS_FIELD,
+        &ENABLE_BUILTIN_FS_DEFAULT,
+        false,
+        parse_bool,
+    )
+}
+
+fn enable_builtin_command(
+    candidate: &Candidate<'_>,
+    inputs: &DeclaredInputs<'_>,
+) -> CoreResult<bool> {
+    resolve_field(
+        candidate,
+        inputs,
+        &ENABLE_BUILTIN_COMMAND_FIELD,
+        &ENABLE_BUILTIN_COMMAND_DEFAULT,
+        false,
+        parse_bool,
+    )
+}
+
+fn enable_builtin_subagent_tool(
+    candidate: &Candidate<'_>,
+    inputs: &DeclaredInputs<'_>,
+) -> CoreResult<bool> {
+    resolve_field(
+        candidate,
+        inputs,
+        &ENABLE_BUILTIN_SUBAGENT_TOOL_FIELD,
+        &ENABLE_BUILTIN_SUBAGENT_TOOL_DEFAULT,
+        false,
+        parse_bool,
+    )
+}
+
+fn enable_custom_subagent(
+    candidate: &Candidate<'_>,
+    inputs: &DeclaredInputs<'_>,
+) -> CoreResult<bool> {
+    resolve_field(
+        candidate,
+        inputs,
+        &ENABLE_CUSTOM_SUBAGENT_FIELD,
+        &ENABLE_CUSTOM_SUBAGENT_DEFAULT,
+        true,
+        parse_bool,
+    )
+}
+
+enum RawField<'a> {
+    SectionAbsent,
+    Missing,
+    Value(&'a Value),
+}
+
+enum ResolvedField<T> {
+    SectionAbsent,
+    Missing,
+    Value(T),
+}
+
+fn resolve_field<T: Clone + Send + Sync + 'static>(
+    candidate: &Candidate<'_>,
+    inputs: &DeclaredInputs<'_>,
+    field: &FieldKey,
+    default_fact: &FactKey<T>,
+    missing_uses_default: bool,
+    parse: fn(&Value, &ConfigResolutionContext) -> CoreResult<T>,
+) -> CoreResult<T> {
+    let context = candidate.context();
+    let value = candidate.with_raw_field(field, |document, path| {
+        match raw_field(document, path)? {
+            RawField::SectionAbsent => Ok(ResolvedField::SectionAbsent),
+            RawField::Missing => Ok(ResolvedField::Missing),
+            RawField::Value(value) => parse(value, context).map(ResolvedField::Value),
+        }
+    })?;
+    match value {
+        ResolvedField::SectionAbsent => inputs.get(default_fact).map(|value| value.as_ref().clone()),
+        ResolvedField::Missing if missing_uses_default => {
+            inputs.get(default_fact).map(|value| value.as_ref().clone())
+        }
+        ResolvedField::Missing => Err(invalid_section()),
+        ResolvedField::Value(value) => Ok(value),
+    }
+}
+
+fn raw_field<'a>(document: &'a ConfigDocument, path: &FieldPath) -> CoreResult<RawField<'a>> {
+    let mut segments = path.segments().iter();
+    let Some(first) = segments.next() else {
+        return Err(invalid_section());
+    };
+    let Some(mut value) = document.get(*first) else {
+        return Ok(RawField::SectionAbsent);
+    };
+    for segment in segments {
+        let Some(object) = value.as_object() else {
+            return Err(invalid_section());
+        };
+        let Some(next) = object.get(*segment) else {
+            return Ok(RawField::Missing);
+        };
+        value = next;
+    }
+    Ok(RawField::Value(value))
+}
+
+fn resolve_workspace_root(
+    value: &Value,
+    context: &ConfigResolutionContext,
+) -> CoreResult<PathBuf> {
+    config::resolve_workspace_root(value, context)
+        .map_err(|error| CoreError::Config(error.to_string()))
+}
+
+fn resolve_default_timeout_ms(
+    value: &Value,
+    context: &ConfigResolutionContext,
+) -> CoreResult<u64> {
+    let _ = context;
+    config::resolve_default_timeout_ms(value)
+        .map_err(|error| CoreError::Config(error.to_string()))
+}
+
+fn resolve_max_output_bytes(
+    value: &Value,
+    context: &ConfigResolutionContext,
+) -> CoreResult<usize> {
+    let _ = context;
+    config::resolve_max_output_bytes(value)
+        .map_err(|error| CoreError::Config(error.to_string()))
+}
+
+fn parse_allowed_commands(
+    value: &Value,
+    context: &ConfigResolutionContext,
+) -> CoreResult<Vec<String>> {
+    let _ = context;
+    let values = value.as_array().ok_or_else(invalid_section)?;
+    values
+        .iter()
+        .map(|value| {
+            value
+                .as_str()
+                .map(str::to_owned)
+                .ok_or_else(invalid_section)
+        })
+        .collect()
+}
+
+fn parse_usize(value: &Value, context: &ConfigResolutionContext) -> CoreResult<usize> {
+    let _ = context;
+    value
+        .as_u64()
+        .and_then(|value| usize::try_from(value).ok())
+        .ok_or_else(invalid_section)
+}
+
+fn parse_bool(value: &Value, context: &ConfigResolutionContext) -> CoreResult<bool> {
+    let _ = context;
+    value.as_bool().ok_or_else(invalid_section)
+}
+
+fn invalid_section() -> CoreError {
+    CoreError::Config(format!("invalid '{NAMESPACE}' configuration section"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rcode_core::Scope;
+    use serde_json::json;
+
+    fn scope(section: Option<Value>) -> Scope {
+        let mut document = ConfigDocument::new();
+        if let Some(section) = section {
+            document.insert(NAMESPACE.to_string(), section);
+        }
+        Scope::new_root(document)
+    }
+
+    fn owner(scope: &Scope) -> OwnerBindings {
+        register(
+            scope,
+            &ConfigResolutionContext::new(Some(PathBuf::from("/home/user"))),
+        )
+        .expect("owner bindings register")
+    }
+
+    fn complete_section() -> Value {
+        json!({
+            "workspace_root": ".",
+            "default_timeout_ms": 5_000,
+            "max_output_bytes": 4_096,
+            "allowed_commands": [],
+            "max_parallel_calls": 4,
+            "enable_builtin_fs": true,
+            "enable_builtin_command": true,
+            "enable_builtin_subagent_tool": true,
+        })
+    }
+
+    #[test]
+    fn owner_facts_preserve_absent_and_present_partial_defaults() {
+        let absent_scope = scope(None);
+        let owner = owner(&absent_scope);
+        let defaults = owner
+            .evaluate_snapshot(absent_scope.config())
+            .expect("absent section resolves owner defaults");
+        assert_eq!(defaults.workspace_root, PathBuf::from("."));
+        assert_eq!(defaults.default_timeout_ms, 30_000);
+        assert_eq!(defaults.max_output_bytes, 64 * 1024);
+        assert!(defaults.enable_builtin_fs);
+        assert!(!defaults.enable_custom_subagent);
+
+        let partial_scope = scope(Some(complete_section()));
+        let partial = owner
+            .evaluate_snapshot(partial_scope.config())
+            .expect("only the serde-defaulted field may be absent");
+        assert!(!partial.enable_custom_subagent);
+
+        let invalid_scope = scope(Some(json!({ "enable_builtin_fs": false })));
+        assert!(owner.evaluate_snapshot(invalid_scope.config()).is_err());
+
+        let null_scope = scope(Some(Value::Null));
+        assert!(owner.evaluate_snapshot(null_scope.config()).is_err());
+    }
+
+    #[test]
+    fn owner_facts_reject_invalid_field_types_and_keep_existing_bounds() {
+        let root_scope = scope(None);
+        let owner = owner(&root_scope);
+        for (field, invalid) in [
+            ("workspace_root", json!(false)),
+            ("default_timeout_ms", json!(-1)),
+            ("max_output_bytes", json!("not-a-size")),
+            ("allowed_commands", json!([1])),
+            ("max_parallel_calls", json!(1.5)),
+            ("enable_builtin_fs", json!(1)),
+            ("enable_builtin_command", json!(null)),
+            ("enable_builtin_subagent_tool", json!("true")),
+            ("enable_custom_subagent", json!(null)),
+        ] {
+            let mut section = complete_section();
+            section
+                .as_object_mut()
+                .expect("section object")
+                .insert(field.to_string(), invalid);
+            let candidate = scope(Some(section));
+            assert!(
+                owner.evaluate_snapshot(candidate.config()).is_err(),
+                "invalid field type must reject: {field}"
+            );
+        }
+
+        for (field, invalid) in [
+            ("default_timeout_ms", json!("49ms")),
+            ("max_output_bytes", json!("255B")),
+            ("max_parallel_calls", json!(0)),
+            ("workspace_root", json!("")),
+        ] {
+            let mut section = complete_section();
+            section
+                .as_object_mut()
+                .expect("section object")
+                .insert(field.to_string(), invalid);
+            let candidate = scope(Some(section));
+            let configuration = owner
+                .evaluate_snapshot(candidate.config())
+                .expect("typed conversion succeeds before owner bounds");
+            assert!(
+                configuration.validate().is_err(),
+                "existing bounds must reject: {field}"
+            );
+        }
+    }
+
+    #[test]
+    fn all_static_process_fields_are_next_use_and_have_safe_metadata() {
+        let declaration = declaration();
+        assert_eq!(declaration.fields.len(), 9);
+        assert!(declaration.fields.iter().all(|field| {
+            field.apply == ApplyTiming::NextUse
+                && field.restart.is_none()
+                && field.disclosure == DisclosurePolicy::OwnerSafeProjection
+                && field.persistence_sensitivity == PersistenceSensitivity::Ordinary
+        }));
+
+        let scope = scope(None);
+        let owner = owner(&scope);
+        let metadata = owner
+            .registry
+            .presentation_metadata()
+            .expect("verified safe presentation metadata");
+        assert_eq!(metadata.len(), declaration.fields.len());
+        assert!(metadata.iter().all(|item| item.restart_paths().is_empty()));
+    }
+}

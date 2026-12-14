@@ -10,16 +10,25 @@ description = "Layered TOML/environment configuration loading and debounced atom
 entry = "create_extension"
 
 [dependencies]
+rcode-command-contract = { path = "../../contracts/command" }
+rcode-config-contract = { path = "../../contracts/config" }
 rcode-core = { path = "../../core" }
-rcode-protocol = { path = "../../protocol" }
+rcode-protocol = { path = "../../contracts/protocol" }
 async-trait = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 toml = { workspace = true }
+toml_edit = { workspace = true, features = ["parse", "display"] }
 notify = { workspace = true }
 # Runtime feature set approved by CFG-API-01/04 (macros/rt used by select/spawn).
 tokio = { workspace = true, features = ["fs", "process", "sync", "time", "signal", "macros", "rt"] }
 tracing = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["fs"] }
+
+[target.'cfg(windows)'.dependencies]
+winapi-util = { workspace = true }
 
 [dev-dependencies]
 # Test-only runtime/macros/time for `#[tokio::test]`, spawn, and bounded watcher timeouts.

@@ -14,7 +14,62 @@ pub(crate) use subagent::{SpawnCustomSubagentTool, SpawnSubagentTool};
 
 use crate::policy;
 use rcode_core::CoreResult;
-use serde_json::{Map, Value};
+use rcode_protocol::{ParamType, ParameterSpec};
+use serde_json::{json, Map, Value};
+
+pub(crate) fn parameter(
+    name: &str,
+    description: &str,
+    param_type: ParamType,
+    required: bool,
+    default: Option<Value>,
+) -> ParameterSpec {
+    ParameterSpec {
+        name: name.to_string(),
+        description: description.to_string(),
+        param_type,
+        required,
+        default,
+    }
+}
+
+/// Builds the raw schema from built-in parameter metadata; built-in arrays contain strings.
+pub(crate) fn raw_schema_from_parameters(parameters: &[ParameterSpec]) -> Value {
+    let mut properties = Map::with_capacity(parameters.len());
+    let mut required = Vec::new();
+    for parameter in parameters {
+        let mut schema = Map::with_capacity(4);
+        let json_type = match &parameter.param_type {
+            ParamType::String => "string",
+            ParamType::Integer => "integer",
+            ParamType::Number => "number",
+            ParamType::Boolean => "boolean",
+            ParamType::Array => "array",
+            ParamType::Object => "object",
+        };
+        schema.insert("type".to_string(), Value::String(json_type.to_string()));
+        schema.insert(
+            "description".to_string(),
+            Value::String(parameter.description.clone()),
+        );
+        if matches!(&parameter.param_type, ParamType::Array) {
+            schema.insert("items".to_string(), json!({ "type": "string" }));
+        }
+        if let Some(default) = &parameter.default {
+            schema.insert("default".to_string(), default.clone());
+        }
+        properties.insert(parameter.name.clone(), Value::Object(schema));
+        if parameter.required {
+            required.push(Value::String(parameter.name.clone()));
+        }
+    }
+    let mut schema = Map::with_capacity(4);
+    schema.insert("type".to_string(), Value::String("object".to_string()));
+    schema.insert("properties".to_string(), Value::Object(properties));
+    schema.insert("required".to_string(), Value::Array(required));
+    schema.insert("additionalProperties".to_string(), Value::Bool(false));
+    Value::Object(schema)
+}
 
 pub(crate) fn string_argument<'a>(
     arguments: &'a Map<String, Value>,
@@ -47,14 +102,15 @@ pub(crate) fn optional_string_argument<'a>(
 pub(crate) fn bool_argument(
     arguments: &Map<String, Value>,
     name: &str,
-    default: bool,
 ) -> CoreResult<bool> {
     match arguments.get(name) {
         Some(Value::Bool(value)) => Ok(*value),
         Some(_) => Err(policy::tool_error(format!(
             "parameter '{name}' must be a boolean"
         ))),
-        None => Ok(default),
+        None => Err(policy::tool_error(format!(
+            "missing required parameter '{name}'"
+        ))),
     }
 }
 
@@ -73,9 +129,11 @@ pub(crate) fn string_array_argument(
                 })
             })
             .collect(),
-        Some(Value::Null) | None => Ok(Vec::new()),
         Some(_) => Err(policy::tool_error(format!(
             "parameter '{name}' must be an array"
+        ))),
+        None => Err(policy::tool_error(format!(
+            "missing required parameter '{name}'"
         ))),
     }
 }

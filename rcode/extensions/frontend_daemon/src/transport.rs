@@ -1,8 +1,7 @@
 //! Listener preparation and accept loops for every daemon transport.
 //!
-//! Listeners are bound during `init` (so `bound_endpoint()` is immediately usable, including
-//! ephemeral TCP ports) and only converted to tokio handles inside `run`. Only
-//! `127.0.0.1` is ever bound (`DMN-EXC-01`).
+//! Listener binding is deferred to `post_init`, where it is prepared without accepting or
+//! driving application work. Only `127.0.0.1` is ever bound (`DMN-EXC-01`).
 
 use crate::{
     rpc, try_acquire_connection, AdmittedWork, BoundEndpoint, DaemonInner, DaemonTransport,
@@ -32,7 +31,7 @@ impl ConnectionOrigin {
     }
 }
 
-/// A listener bound during `init` but not yet driven.
+/// A listener bound during `post_init` but not yet driven.
 pub(crate) enum PreparedListener {
     Stdio,
     Tcp(std::net::TcpListener),
@@ -156,6 +155,7 @@ impl TransportStream {
         self,
         inner: Arc<DaemonInner>,
         scope: Scope,
+        root_scope: Scope,
         setup_work: AdmittedWork,
         origin: ConnectionOrigin,
     ) {
@@ -163,7 +163,7 @@ impl TransportStream {
             TransportStream::Tcp(stream) => {
                 let (reader, writer) = tokio::io::split(stream);
                 if let Err(error) =
-                    rpc::serve_connection(inner, scope, reader, writer, setup_work, origin).await
+                    rpc::serve_connection_with_root(inner, scope, root_scope, reader, writer, setup_work, origin).await
                 {
                     tracing::debug!(%error, "daemon TCP client ended with an error");
                 }
@@ -172,7 +172,7 @@ impl TransportStream {
             TransportStream::Unix(stream) => {
                 let (reader, writer) = tokio::io::split(stream);
                 if let Err(error) =
-                    rpc::serve_connection(inner, scope, reader, writer, setup_work, origin).await
+                    rpc::serve_connection_with_root(inner, scope, root_scope, reader, writer, setup_work, origin).await
                 {
                     tracing::debug!(%error, "daemon Unix client ended with an error");
                 }
@@ -227,12 +227,13 @@ async fn serve_listener(
                         continue;
                     };
                     let connection_scope = scope.fork();
+                    let root_scope = scope.clone();
                     let connection_inner = Arc::clone(&inner);
                     let (stream, origin) = stream;
                     connections.spawn(async move {
                         let _permit = permit;
                         stream
-                            .serve(connection_inner, connection_scope, setup_work, origin)
+                            .serve(connection_inner, connection_scope, root_scope, setup_work, origin)
                             .await;
                     });
                 }

@@ -81,9 +81,7 @@ async fn generated_session_ids_and_the_root_agent_id_follow_the_uuid_contract() 
         };
         let provider = FakeProvider::new("fake", text_responder());
         let harness = Harness::start(&config, |_root, providers, _tools| {
-            providers
-                .register(as_provider(Arc::clone(&provider)))
-                .unwrap();
+            providers.declare_provider(as_provider(Arc::clone(&provider)));
         })
         .await;
 
@@ -132,9 +130,7 @@ async fn explicitly_supplied_session_and_turn_ids_are_never_rewritten() {
         };
         let provider = FakeProvider::new("fake", text_responder());
         let harness = Harness::start(&config, |_root, providers, _tools| {
-            providers
-                .register(as_provider(Arc::clone(&provider)))
-                .unwrap();
+            providers.declare_provider(as_provider(Arc::clone(&provider)));
         })
         .await;
 
@@ -221,9 +217,7 @@ async fn subagent_agent_and_turn_ids_are_fresh_uuid_v4_values() {
             }
         }));
         let harness = Harness::start(&config, |root, providers, _tools| {
-            providers
-                .register(as_provider(Arc::clone(&provider)))
-                .unwrap();
+            providers.declare_provider(as_provider(Arc::clone(&provider)));
             root.register_service::<dyn rcode_protocol::ToolExecutor>(as_executor(Arc::clone(
                 &executor,
             )))

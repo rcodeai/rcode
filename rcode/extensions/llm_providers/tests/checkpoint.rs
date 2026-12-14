@@ -7,7 +7,7 @@
 
 mod common;
 
-use common::{MapEnv, MockServer, Reply};
+use common::{MapEnv, MockServer, Reply, TestProviderPlugins};
 use futures_util::StreamExt;
 use rcode_core::{
     CheckpointBackend, CheckpointParticipation, ConfigDocument, CoreError, CoreResult, Engine,
@@ -28,8 +28,109 @@ const ENV_SENTINEL: &str = "LLM_CHECKPOINT_TEST_KEY_7f1a";
 const SECRET_SENTINEL: &str = "sk-runtime-secret-sentinel-4d2c";
 const QUIESCE_TIMEOUT: Duration = Duration::from_secs(5);
 
-fn frame(value: Value) -> String {
-    format!("data: {value}\n\n")
+fn frame(event: &str, mut value: Value) -> String {
+    value["type"] = json!(event);
+    format!("event: {event}\ndata: {value}\n\n")
+}
+
+fn response_text_stream_head(response_id: &str, item_id: &str) -> Vec<String> {
+    vec![
+        frame(
+            "response.created",
+            json!({"response": {
+                "id": response_id,
+                "model": "test-model",
+                "status": "in_progress",
+                "output": [],
+            }}),
+        ),
+        frame(
+            "response.output_item.added",
+            json!({
+                "output_index": 0,
+                "item": {
+                    "id": item_id,
+                    "type": "message",
+                    "status": "in_progress",
+                    "role": "assistant",
+                    "content": [],
+                },
+            }),
+        ),
+        frame(
+            "response.content_part.added",
+            json!({
+                "item_id": item_id,
+                "output_index": 0,
+                "content_index": 0,
+                "part": {"type": "output_text", "text": ""},
+            }),
+        ),
+        frame(
+            "response.output_text.delta",
+            json!({
+                "item_id": item_id,
+                "output_index": 0,
+                "content_index": 0,
+                "delta": "first",
+            }),
+        ),
+    ]
+}
+
+fn response_text_stream_tail(response_id: &str, item_id: &str) -> Vec<String> {
+    let output_item = json!({
+        "id": item_id,
+        "type": "message",
+        "status": "completed",
+        "role": "assistant",
+        "content": [{"type": "output_text", "text": "firstsecond"}],
+    });
+    vec![
+        frame(
+            "response.output_text.delta",
+            json!({
+                "item_id": item_id,
+                "output_index": 0,
+                "content_index": 0,
+                "delta": "second",
+            }),
+        ),
+        frame(
+            "response.output_text.done",
+            json!({
+                "item_id": item_id,
+                "output_index": 0,
+                "content_index": 0,
+                "text": "firstsecond",
+            }),
+        ),
+        frame(
+            "response.content_part.done",
+            json!({
+                "item_id": item_id,
+                "output_index": 0,
+                "content_index": 0,
+                "part": {"type": "output_text", "text": "firstsecond"},
+            }),
+        ),
+        frame(
+            "response.output_item.done",
+            json!({"output_index": 0, "item": output_item.clone()}),
+        ),
+        frame(
+            "response.completed",
+            json!({"response": {
+                "id": response_id,
+                "object": "response",
+                "status": "completed",
+                "model": "test-model",
+                "output": [output_item],
+                "usage": {"input_tokens": 11, "output_tokens": 3},
+            }}),
+        ),
+        "data: [DONE]\n\n".to_string(),
+    ]
 }
 
 fn provider_entry(base_url: &str) -> Value {
@@ -182,27 +283,6 @@ impl LlmProvider for FakeProvider {
     }
 }
 
-struct ThirdPartyExtension {
-    provider: Arc<dyn LlmProvider>,
-}
-
-#[async_trait::async_trait]
-impl Extension for ThirdPartyExtension {
-    fn name(&self) -> &str {
-        "third_party"
-    }
-
-    fn checkpoint_participation(&self) -> CheckpointParticipation {
-        CheckpointParticipation::Stateless
-    }
-
-    async fn init(&self, scope: &Scope) -> CoreResult<()> {
-        scope
-            .get_or_init_service(|| Arc::new(ProviderRegistry::new()))
-            .upsert(Arc::clone(&self.provider));
-        Ok(())
-    }
-}
 
 fn third_party_provider() -> Arc<dyn LlmProvider> {
     Arc::new(FakeProvider {
@@ -223,9 +303,10 @@ async fn restart_rebuilds_current_config_and_preserves_third_party_provider() {
     let env = Arc::new(MapEnv::new(&[(ENV_SENTINEL, SECRET_SENTINEL)]));
 
     let third_party = third_party_provider();
-    let third_party_extension: Arc<dyn Extension> = Arc::new(ThirdPartyExtension {
-        provider: Arc::clone(&third_party),
-    });
+    let third_party_extension: Arc<dyn Extension> = Arc::new(TestProviderPlugins::new(vec![(
+        Arc::clone(&third_party),
+        true,
+    )]));
     let first_extension: Arc<dyn Extension> = Arc::new(
         LlmProvidersExtension::with_env(env).expect("build first llm_providers extension"),
     );
@@ -328,19 +409,8 @@ async fn quiesce_after_run_natural_exit_is_noop_and_keeps_registry() {
 #[tokio::test]
 async fn quiesce_does_not_cancel_in_flight_complete_or_stream() {
     let (stream_gate_tx, stream_gate_rx) = tokio::sync::oneshot::channel();
-    let stream_head = vec![frame(json!({
-        "choices": [{ "index": 0, "delta": { "content": "first" } }]
-    }))];
-    let stream_tail = vec![
-        frame(json!({
-            "choices": [{
-                "index": 0,
-                "delta": { "content": "second" },
-                "finish_reason": "stop",
-            }]
-        })),
-        "data: [DONE]\n\n".to_string(),
-    ];
+    let stream_head = response_text_stream_head("resp_quiesce", "msg_quiesce");
+    let stream_tail = response_text_stream_tail("resp_quiesce", "msg_quiesce");
     let stream_server = MockServer::start(vec![Reply::sse_gated(
         stream_head,
         stream_gate_rx,
@@ -350,9 +420,9 @@ async fn quiesce_does_not_cancel_in_flight_complete_or_stream() {
 
     let (complete_gate_tx, complete_gate_rx) = tokio::sync::oneshot::channel();
     let complete_server = MockServer::start(vec![Reply::json_staged(
-        "{\"choices\":[".to_string(),
+        r#"{"id":"resp_checkpoint_complete","object":"response","status":"completed","model":"test-model","output":["#.to_string(),
         complete_gate_rx,
-        "{\"message\":{\"content\":\"complete-ok\"},\"finish_reason\":\"stop\"}]}".to_string(),
+        r#"{"id":"msg_checkpoint_complete","type":"message","status":"completed","role":"assistant","content":[{"type":"output_text","text":"complete-ok"}]}],"usage":{"input_tokens":11,"output_tokens":3}}"#.to_string(),
     )])
     .await;
 
@@ -435,19 +505,8 @@ async fn quiesce_does_not_cancel_in_flight_complete_or_stream() {
 #[tokio::test]
 async fn post_checkpoint_work_cancellation_aborts_stream() {
     let (gate_tx, gate_rx) = tokio::sync::oneshot::channel();
-    let head = vec![frame(json!({
-        "choices": [{ "index": 0, "delta": { "content": "first" } }]
-    }))];
-    let tail = vec![
-        frame(json!({
-            "choices": [{
-                "index": 0,
-                "delta": { "content": "second" },
-                "finish_reason": "stop",
-            }]
-        })),
-        "data: [DONE]\n\n".to_string(),
-    ];
+    let head = response_text_stream_head("resp_cancel", "msg_cancel");
+    let tail = response_text_stream_tail("resp_cancel", "msg_cancel");
     let server = MockServer::start(vec![Reply::sse_gated(head, gate_rx, tail)]).await;
 
     let (extension, erased) = make_extension(&[(ENV_SENTINEL, SECRET_SENTINEL)]);

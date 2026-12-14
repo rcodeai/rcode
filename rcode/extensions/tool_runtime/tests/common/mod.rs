@@ -8,8 +8,8 @@
 use async_trait::async_trait;
 use futures_util::FutureExt;
 use rcode_core::{
-    BoxFuture, ConfigDocument, ConfigReloadOutcome, ConfigReloadStatus, CoreResult, Extension,
-    Scope, ScopeId,
+    BoxFuture, ConfigDocument, ConfigReloadOutcome, ConfigReloadStatus, ConfigValidationPayload,
+    CoreError, CoreResult, Extension, HookOutcome, Scope, ScopeId, HOOK_CONFIG_VALIDATE,
 };
 use rcode_protocol::{
     keys, AgentContextState, AgentId, ContextMode, ParamType, ParameterSpec, SessionId,
@@ -60,10 +60,44 @@ pub fn register_tool(scope: &Scope, tool: Arc<dyn Tool>) -> CoreResult<()> {
     registry(scope).register(tool)
 }
 
-pub async fn init(scope: &Scope) -> Arc<dyn Extension> {
+pub async fn init_only(scope: &Scope) -> Arc<dyn Extension> {
     let extension = rcode_tool_runtime::create_extension().expect("tool runtime factory");
     extension.init(scope).await.expect("tool runtime init");
+    validate_startup(scope)
+        .await
+        .expect("tool runtime startup configuration validation");
     extension
+}
+
+pub async fn init(scope: &Scope) -> Arc<dyn Extension> {
+    let extension = init_only(scope).await;
+    extension
+        .post_init(scope)
+        .await
+        .expect("tool runtime post_init");
+    extension
+}
+
+pub async fn validate_startup(scope: &Scope) -> CoreResult<()> {
+    let snapshot = scope.config();
+    let mut payload = ConfigValidationPayload {
+        current: Arc::clone(&snapshot),
+        candidate: snapshot,
+        changed_sections: Vec::new(),
+        rejection_reason: None,
+    };
+    match scope
+        .hooks()
+        .trigger(&HOOK_CONFIG_VALIDATE, scope, &mut payload)
+        .await?
+    {
+        HookOutcome::Continue => Ok(()),
+        HookOutcome::ShortCircuit => Err(CoreError::ConfigReloadRejected {
+            reason: payload
+                .rejection_reason
+                .unwrap_or_else(|| "startup configuration validation was rejected".to_string()),
+        }),
+    }
 }
 
 pub async fn post_init(extension: &Arc<dyn Extension>, scope: &Scope) {
@@ -154,7 +188,6 @@ impl PinnedRun {
 pub async fn initialized(section: Value) -> (Scope, Arc<dyn Extension>) {
     let root = Scope::new_root(config_document(section));
     let extension = init(&root).await;
-    post_init(&extension, &root).await;
     (root, extension)
 }
 

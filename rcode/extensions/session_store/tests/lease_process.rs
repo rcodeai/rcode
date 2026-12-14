@@ -10,7 +10,10 @@ use rcode_core::{
     Extension, Scope,
 };
 use rcode_protocol::{
-    AgentId, DialogMessage, SessionController, SessionId, SessionMeta, SessionStore, TurnId,
+    AgentId, DialogMessage, ModelFieldPatch, ModelSpec, OperationContext, OperationResult,
+    SessionCloseOutcome, SessionController, SessionDeleteOutcome, SessionId, SessionMeta,
+    SessionModelConfig, SessionModelPatch, SessionStore, StoreDeleteOutcome, StoreModelPatchOutcome,
+    TurnCancelOutcome, TurnCompletedEvent, TurnId, TurnMetricsSummary,
 };
 use rcode_session_store::SessionStoreExtension;
 use serde_json::Value;
@@ -26,6 +29,7 @@ use std::time::Duration;
 
 const CHILD_DIR_ENV: &str = "RCODE_SESSION_STORE_CHILD_DIR";
 const CHILD_SESSION_ENV: &str = "RCODE_SESSION_STORE_CHILD_SESSION";
+const CHILD_PATCH_FIELD_ENV: &str = "RCODE_SESSION_STORE_CHILD_PATCH_FIELD";
 const CHILD_READY: &str = "SESSION_STORE_CHILD_READY";
 const TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -49,6 +53,7 @@ async fn open_extension(
     let extension = Arc::new(SessionStoreExtension::new());
     extension.init(&scope).await.expect("extension init");
     scope.config_store().freeze_startup().expect("freeze config store");
+    extension.post_init(&scope).await.expect("extension post-init");
     let store = scope
         .require_service::<dyn SessionStore>()
         .expect("SessionStore service registered");
@@ -74,10 +79,11 @@ fn controller_error() -> CoreError {
 impl SessionController for SingleSessionController {
     async fn create_session(
         &self,
+        _operation: OperationContext,
         _title: Option<String>,
         _tags: Vec<String>,
         _metadata: BTreeMap<String, String>,
-    ) -> CoreResult<SessionMeta> {
+    ) -> CoreResult<OperationResult<SessionMeta>> {
         Err(controller_error())
     }
 
@@ -85,20 +91,74 @@ impl SessionController for SingleSessionController {
         Ok(vec![self.meta.clone()])
     }
 
-    async fn attach_session(&self, _session_id: &SessionId) -> CoreResult<SessionMeta> {
+    async fn attach_session(
+        &self,
+        _operation: OperationContext,
+        _session_id: &SessionId,
+    ) -> CoreResult<OperationResult<SessionMeta>> {
         Err(controller_error())
     }
 
-    async fn close_session(&self, _session_id: &SessionId, _reason: String) -> CoreResult<()> {
+    async fn close_session(
+        &self,
+        _operation: OperationContext,
+        _session_id: &SessionId,
+        _reason: String,
+    ) -> CoreResult<OperationResult<SessionCloseOutcome>> {
+        Err(controller_error())
+    }
+
+    async fn delete_session_confirmed(
+        &self,
+        _operation: OperationContext,
+        _session_id: &SessionId,
+    ) -> CoreResult<OperationResult<SessionDeleteOutcome>> {
+        Err(controller_error())
+    }
+
+    async fn update_session_metadata(
+        &self,
+        _operation: OperationContext,
+        _session_id: &SessionId,
+        _metadata: BTreeMap<String, String>,
+    ) -> CoreResult<OperationResult<SessionMeta>> {
+        Err(controller_error())
+    }
+
+    async fn patch_session_model(
+        &self,
+        _operation: OperationContext,
+        _session_id: &SessionId,
+        _patch: SessionModelPatch,
+    ) -> CoreResult<OperationResult<StoreModelPatchOutcome>> {
         Err(controller_error())
     }
 
     async fn cancel_turn(
         &self,
+        _operation: OperationContext,
         _session_id: &SessionId,
         _turn_id: Option<&TurnId>,
-    ) -> CoreResult<bool> {
+    ) -> CoreResult<OperationResult<TurnCancelOutcome>> {
         Err(controller_error())
+    }
+
+    async fn submit_turn_and_wait(
+        &self,
+        _operation: OperationContext,
+        _session_id: &SessionId,
+        _turn_id: TurnId,
+        _input: String,
+        _source_frontend: String,
+    ) -> CoreResult<OperationResult<TurnCompletedEvent>> {
+        Err(controller_error())
+    }
+
+    async fn load_turn_metrics_summary(
+        &self,
+        _session_id: &SessionId,
+    ) -> CoreResult<Option<TurnMetricsSummary>> {
+        Ok(None)
     }
 }
 
@@ -160,6 +220,24 @@ impl ChildHolder {
             .expect("spawn lease holder child");
         Self { child }
     }
+    fn spawn_model_patch(data_dir: &Path, session_id: &SessionId, field: &str) -> Self {
+        let executable = std::env::current_exe().expect("current test executable");
+        let child = Command::new(executable)
+            .arg("--exact")
+            .arg("model_patch_child")
+            .arg("--ignored")
+            .arg("--nocapture")
+            .env(CHILD_DIR_ENV, data_dir)
+            .env(CHILD_SESSION_ENV, session_id.0.as_str())
+            .env(CHILD_PATCH_FIELD_ENV, field)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("spawn model-patch child");
+        Self { child }
+    }
+
 
     fn take_stdout(&mut self) -> BufReader<std::process::ChildStdout> {
         BufReader::new(self.child.stdout.take().expect("child stdout pipe"))
@@ -226,6 +304,46 @@ async fn lease_holder_child() {
     assert!(control.starts_with("release"), "unexpected child control message");
     lease.release().await.expect("child release");
 }
+/// Child-process helper body for one model-field patch. The parent holds the session lease until
+/// each cooperating process has polled its patch and confirmed it is waiting on that lease.
+#[tokio::test]
+#[ignore = "spawned as a helper child process by the cross-process model-patch test"]
+async fn model_patch_child() {
+    let Some(data_dir) = std::env::var_os(CHILD_DIR_ENV) else {
+        return;
+    };
+    let session_id =
+        std::env::var(CHILD_SESSION_ENV).expect("child session environment variable");
+    let field = std::env::var(CHILD_PATCH_FIELD_ENV).expect("child patch field environment variable");
+    let (_scope, store) = open_store(Path::new(&data_dir)).await;
+    let session = SessionId::new(session_id);
+    let patch = match field.as_str() {
+        "primary" => SessionModelPatch {
+            primary: ModelFieldPatch::Set(test_model("process/primary")),
+            fallbacks: ModelFieldPatch::Preserve,
+        },
+        "fallbacks" => SessionModelPatch {
+            primary: ModelFieldPatch::Preserve,
+            fallbacks: ModelFieldPatch::Set(vec![test_model("process/fallback")]),
+        },
+        other => panic!("unknown model-patch field {other:?}"),
+    };
+    let mut operation = Box::pin(store.patch_session_model(&session, patch));
+    assert_pending(&mut operation, "parent-held model-patch lease").await;
+
+    println!("{CHILD_READY}");
+    std::io::stdout().flush().expect("flush child readiness");
+    let mut control = String::new();
+    std::io::stdin().read_line(&mut control).expect("read child control");
+    assert!(control.starts_with("release"), "unexpected child control message");
+    assert!(
+        must_complete(operation)
+            .await
+            .expect("cross-process model patch")
+            .changed,
+        "each disjoint model patch must commit"
+    );
+}
 
 /// A cooperating child process serializes with this process on the same session, distinct
 /// sessions proceed in parallel, delete waits for the child's release, and the stable sibling
@@ -289,7 +407,10 @@ async fn jsonl_cross_process_lease_serializes_and_preserves_lock_file() {
 
     child.release();
     child.wait_success();
-    must_complete(delete).await.expect("delete after child release");
+    assert_eq!(
+        must_complete(delete).await.expect("delete after child release"),
+        StoreDeleteOutcome::Deleted
+    );
 
     assert!(!session_root.exists(), "delete removes only the session directory");
     assert!(lock_path.exists(), "delete must not unlink the sibling lock file");
@@ -480,4 +601,46 @@ async fn jsonl_cross_process_checkpoint_capture_waits_for_child_lease() {
     must_complete(probe.release())
         .await
         .expect("release probe after capture");
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn jsonl_cross_process_disjoint_model_patches_preserve_both_fields() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let data_dir = temp.path().join("store");
+    let (_scope, store) = open_store(&data_dir).await;
+    let session = SessionId::new("cross-process-model-patch");
+    let mut initial_meta = meta(&session, 1);
+    SessionModelConfig {
+        primary: Some(test_model("initial/primary")),
+        fallbacks: vec![test_model("initial/fallback")],
+    }
+    .apply_to_metadata(&mut initial_meta.metadata);
+    store.create_session(initial_meta.clone()).await.expect("create model-patch session");
+
+    let held = must_complete(store.lease_session(&session)).await.expect("hold parent lease");
+    let mut primary = ChildHolder::spawn_model_patch(&data_dir, &session, "primary");
+    let mut fallbacks = ChildHolder::spawn_model_patch(&data_dir, &session, "fallbacks");
+    let mut primary_stdout = primary.take_stdout();
+    let mut fallbacks_stdout = fallbacks.take_stdout();
+    primary.wait_until_ready(&mut primary_stdout);
+    fallbacks.wait_until_ready(&mut fallbacks_stdout);
+
+    primary.release();
+    fallbacks.release();
+    must_complete(held.release()).await.expect("release parent lease");
+    primary.wait_success();
+    fallbacks.wait_success();
+
+    let mut expected = initial_meta;
+    SessionModelConfig {
+        primary: Some(test_model("process/primary")),
+        fallbacks: vec![test_model("process/fallback")],
+    }
+    .apply_to_metadata(&mut expected.metadata);
+    assert_eq!(
+        store.load_session(&session).await.expect("load concurrent model patches"),
+        expected
+    );
+}
+fn test_model(raw: &str) -> ModelSpec {
+    ModelSpec::parse(raw).expect("valid test model")
 }

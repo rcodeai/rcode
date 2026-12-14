@@ -4,7 +4,10 @@
 //! This integration test owns its process (one test target), so installing the extension's global
 //! subscriber cannot interfere with the isolated unit tests (`CTR-INV-07`).
 
-use rcode_core::{ConfigDocument, ConfigReloadStatus, Scope};
+use rcode_core::{
+    ConfigDocument, ConfigReloadStatus, ConfigValidationPayload, HookOutcome, Scope,
+    HOOK_CONFIG_VALIDATE,
+};
 use rcode_protocol::MetricsReader;
 use serde_json::json;
 use std::time::Duration;
@@ -41,10 +44,24 @@ async fn reloading_log_filter_changes_live_output_and_never_touches_stdout() {
     let scope = Scope::new_root(document);
     let extension = rcode_observability::create_extension().expect("extension factory");
     extension.init(&scope).await.expect("init");
-    scope
-        .config_store()
-        .freeze_startup()
-        .expect("freeze startup registry");
+    assert!(!log_path.exists(), "init must not create the configured sink");
+
+    let current = scope.config();
+    let mut payload = ConfigValidationPayload {
+        current: current.clone(),
+        candidate: current,
+        changed_sections: Vec::new(),
+        rejection_reason: None,
+    };
+    let outcome = scope
+        .hooks()
+        .trigger(&HOOK_CONFIG_VALIDATE, &scope, &mut payload)
+        .await
+        .expect("startup validation");
+    assert!(matches!(outcome, HookOutcome::Continue));
+    scope.config_store().freeze_startup().expect("freeze startup");
+    extension.post_init(&scope).await.expect("post_init");
+    assert!(log_path.exists(), "post_init must create the validated sink");
     let reader = scope
         .require_service::<dyn MetricsReader>()
         .expect("metrics service");

@@ -5,7 +5,7 @@ description: Official extension crates and the custom extension workflow.
 
 # Extending rcode
 
-`rcode` supports custom tools, hooks, providers, and configuration namespaces without modifying `rcode/core/`, `rcode/protocol/`, or `rcode/extensions/`. Official extensions live under `rcode/extensions/` and export `create_extension` through `[package.metadata.rcode]`.
+`rcode` supports custom tools, hooks, providers, and configuration namespaces without modifying `rcode/core/`, `rcode/contracts/protocol/`, or `rcode/extensions/`. Official extensions live under `rcode/extensions/` and export `create_extension` through `[package.metadata.rcode]`.
 
 `rcode-build` inspects active direct Cargo dependencies that declare `[package.metadata.rcode]` and generates deterministic static registration code at build time. Extensions are linked at compile time; discovery uses neither `dlopen` nor a scripting runtime.
 
@@ -45,5 +45,23 @@ The tools and adapters column lists the named built-ins and provider adapters fr
 ## Status bar providers
 
 In `init`, a custom extension can obtain the shared root `StatusBarRegistry` through `scope.get_or_init_service` and register a `StatusBarItemProvider` under a unique key. The synchronous `value` callback receives the current `Scope` and optional `SessionId`; it must not perform I/O. Publish `topics::STATUS_BAR_UPDATED` when a value changes: set `session_id` and `key` for a session/item update, or leave them `None` for a global/all-item refresh. See [shared frontend templates and daemon projections](/configuration/frontend#tui-providers-daemon-status-apis-and-prompt-distinction) and [daemon status RPC](/presets/daemon#methods).
+
+## Shared slash commands
+
+In `init`, obtain the root registry with `scope.get_or_init_service(CommandRegistry::default)` and register a `SharedCommand`. A command's `spec()` declares its canonical `name`, optional `aliases`, `usage`, `summary`, and `grammar`. The grammar is a list of complete `alternatives`; each alternative contains an `arguments` list. An empty list declares a no-argument form. Each argument descriptor has a `name`, `kind`, `cardinality`, and optional `candidate_source`.
+
+The serializable `CommandSpec` is exposed directly by the daemon's `command.list` method. Argument kinds are `token`, `session_id`, `literal` (with a case-sensitive `value`), `choice` (with case-sensitive `values`), `free_text_remainder`, and `raw_remainder`. Cardinalities are `required`, `optional`, `zero_or_more`, and `one_or_more`. Candidate sources are either `sessions` or a caller-supplied `context` key. There is no legacy `takes_argument`/`arg_kind` descriptor or unparsed-argument execution path.
+
+Implement `SharedCommand::kind` as a pure classification of each complete parsed invocation: `CommandKind::Query` for reads, previews, and confirmation prompts; `CommandKind::Action` for mutations. The registry classifies after strict parsing and before execution. A standalone Query receives no `OperationContext`; a Query nested in an outer operation receives only a nested context, without completion authority. An Action receives the operation context for its one owner to complete. Its owner should delegate with nested contexts rather than create duplicate completion authority.
+
+`SharedCommand::execute` receives the parsed `CommandInvocation`, optional `OperationContext`, command context, and invocation; it does not receive raw unparsed arguments. Its `command_name` is canonical; each argument carries its descriptor `name`, decoded `value` (or exact source text for `raw_remainder`), and `raw_span` in the original line. Span offsets are UTF-8 bytes, start-inclusive and end-exclusive. Return a `CommandOutput` with `content`, `is_error`, and optional non-empty `extra`. These output fields are informational only: they are not event receipts and must not be used to synthesize lifecycle events or other business/UI effects.
+
+The shared parser accepts one command line and requires the entire input to match a declared alternative before invoking a handler. It rejects unknown commands, unmatched forms, surplus arguments, and unfinished quotes or escapes. Command recognition requires the source, after leading Unicode whitespace, to begin with an unquoted and unescaped literal `/` (`PROTO-API-08`). Unicode whitespace outside quotes separates tokens; adjacent unquoted, single-quoted, and double-quoted segments join one token. Single quotes are literal, an unquoted backslash escapes the next character, and inside double quotes only `\"` and `\\` are decoded (other backslashes are retained). Empty quoted segments form empty tokens. This is shell-like quoting only: there is no shell execution, variable or command expansion, operator processing, comment syntax, or wildcard matching.
+
+The daemon's `command.execute` returns raw `CommandOutput` for a Query and `OperationResult<CommandOutput>` for an Action; classification is by the parsed command's `kind`, never a command-name whitelist or output inspection. An action result or output does not subscribe the caller to events. See the [daemon JSON-RPC reference](/presets/daemon#methods).
+
+Completion is generated from the same grammar and optional candidate sources; no command-specific completer is required. `CompletionCandidate::insert_text` is the encoded lexical insertion for its complete token replacement, and `replace_range` uses UTF-8 byte offsets. Completion does not run handlers or infer candidates from hidden state. TUI-local commands are not registered shared commands and do not appear in daemon `command.list`.
+
+The `topics::SESSION_DELETED` event carries `SessionDeletedEvent { session_id }` on a Reliable root topic and is published only after confirmed stored-data deletion succeeds (`CTR-EVT-02`, `PROTO-API-03`, `AGT-API-09`). It is the deletion signal; a successful command's `extra.deleted_session_id` is informational only. A live `session.closed` reports live closure, not stored deletion: if deletion fails after close, no `session.deleted` follows, while deleting a stored-only session emits no `session.closed`. Consumers must use explicit daemon subscriptions where applicable and must not assume an order across event topics or command replies.
 
 See the [architecture guide](/developer/architecture) for extension and protocol boundaries and the [configuration overview](/configuration/) for user-editable settings and reload behavior.

@@ -6,7 +6,7 @@
 
 use crate::{next_turn_id, DaemonConfig, DaemonInner, SOURCE_FRONTEND};
 use rcode_core::Scope;
-use rcode_protocol::{topics, SessionId, TurnSubmittedEvent};
+use rcode_protocol::{topics, OperationIdIssuer, SessionId, TurnSubmittedEvent};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -42,7 +42,7 @@ impl Generation {
 /// startup initialization (`DMN-API-04`); this consumer merely reads the committed list. The
 /// durable ingress latch (`DMN-API-05`) stops every trigger timer and prevents a hot reload
 /// from reopening admission.
-pub(crate) async fn run_scheduler(inner: Arc<DaemonInner>, scope: Scope) {
+pub(crate) async fn run_scheduler(inner: Arc<DaemonInner>, scope: Scope, publish_scope: Scope) {
     let Some(mut reload_rx) = inner.take_reload_receiver() else {
         return;
     };
@@ -114,19 +114,31 @@ pub(crate) async fn run_scheduler(inner: Arc<DaemonInner>, scope: Scope) {
                 if let Some(gate) = inner.schedule_dispatch_gate() {
                     gate.park().await;
                 }
+                let Some(issuer) = publish_scope.service::<OperationIdIssuer>() else {
+                    tracing::warn!("scheduled trigger cannot run without the operation ID issuer");
+                    continue;
+                };
+                let operation_id = match issuer.issue() {
+                    Ok(operation_id) => operation_id,
+                    Err(error) => {
+                        tracing::warn!(%error, "scheduled trigger could not issue an operation ID");
+                        continue;
+                    }
+                };
                 let event = TurnSubmittedEvent {
                     session_id: SessionId::new(trigger.session_id.clone()),
                     turn_id: next_turn_id(),
                     input: trigger.prompt.clone(),
                     source_frontend: SOURCE_FRONTEND.to_string(),
+                    operation_id: Some(operation_id),
                 };
                 let correlation_id = Some(trigger.id.clone());
                 let published = tokio::select! {
                     biased;
                     _ = scope.cancellation().cancelled() => break,
-                    result = scope.event_bus().publish(
+                    result = publish_scope.event_bus().publish(
                         &topics::SESSION_TURN_SUBMITTED,
-                        &scope,
+                        &publish_scope,
                         SOURCE_FRONTEND,
                         correlation_id,
                         event,

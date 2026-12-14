@@ -1,7 +1,7 @@
 //! Store runtime: frozen backend/layout identity plus hot-reloadable retention/fsync settings
 //! (`STR-API-02`, `STR-API-04`).
 
-use crate::home::{self, HomeReader};
+use crate::home;
 use crate::{SessionStoreConfig, StoreBackend};
 use rcode_core::{
     ConfigResolutionContext, CoreError, CoreResult, PathExpansion, PathResolver,
@@ -32,7 +32,7 @@ impl HotSettings {
     }
 }
 
-/// JSONL storage layout frozen at `init` (`STR-API-02`).
+/// JSONL storage layout frozen at `post_init` (`STR-API-02`).
 #[derive(Debug, Clone)]
 pub(crate) enum JsonlLayout {
     /// `<data_dir>/sessions/<session_id>/` for an explicitly configured `data_dir`.
@@ -83,7 +83,7 @@ impl JsonlLayout {
     }
 }
 
-/// Backend identity chosen at `init` plus the watch channel of hot-reloadable settings.
+/// Backend identity chosen at `post_init` plus the watch channel of hot-reloadable settings.
 ///
 /// `backend` / `data_dir` are restart-required: a committed live snapshot never replaces
 /// them, while [`StoreRuntime::apply`] updates only retention/fsync settings (`STR-API-04`).
@@ -97,7 +97,6 @@ pub(crate) struct StoreRuntime {
 impl StoreRuntime {
     pub(crate) fn new(
         config: &SessionStoreConfig,
-        home_reader: &HomeReader,
         context: Arc<ConfigResolutionContext>,
     ) -> CoreResult<Self> {
         validate_config(config, &context)?;
@@ -106,7 +105,7 @@ impl StoreRuntime {
                 Some(data_dir) => JsonlLayout::Explicit {
                     data_dir: resolve_data_dir(data_dir, &context)?,
                 },
-                None => JsonlLayout::Home { home: home::resolve(home_reader)? },
+                None => JsonlLayout::Home { home: home::resolve(&context)? },
             })
         } else {
             None

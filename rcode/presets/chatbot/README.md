@@ -12,6 +12,47 @@ Before initialization, the preset registers one `PresetDefaults` service contain
 
 Checkpoint preparation has a 30,000 ms timeout, separate from the 5,000 ms ordinary run-task drain timeout. Graceful `/exit`, EOF, `SIGTERM`, or an unhandled `SIGINT` completes checkpoint preparation and commit before ordinary shutdown.
 
+## Interactive Configuration
+
+The chatbot's interactive CLI accepts these commands in both Plain and optional TUI mode:
+
+```text
+/config
+/config show [path]
+/config status
+/config set <path> <raw TOML>
+/config unset <path>
+/config save [confirm]
+```
+
+`/config` is shorthand for `/config show`. For example, where the selected composition accepts the setting:
+
+```text
+/config show llm_providers.providers.openai.kind
+/config set llm_providers.providers.openai.kind "openai"
+/config unset llm_providers.providers.openai.kind
+```
+
+Each path is one shell-like argument. The loader parses it as one complete TOML dotted-key expression; quote keys containing dots or spaces using TOML key syntax, and preserve those quotes inside the argument. For example, the outer single quotes keep the inner TOML quotes in this path:
+
+```text
+/config show 'providers."a.b"'
+```
+
+That path has two segments, `providers` and `a.b`. A shown value is returned only when an owner has explicitly approved that exact path for safe presentation; `/config show` is not a raw configuration dump. `/config status` reports value-free source, pending-restart, and save-state information.
+
+For `set`, everything after the path is one raw TOML value expression, passed through unchanged. String literals need TOML quotes, as in the example above; numbers, arrays, and inline tables can also be supplied. The loader parses the expression and rejects newly supplied executable `!command` values. Accepted edits form a process-wide temporary overlay above environment values. It survives reloads until explicitly unset or the process exits. `unset` removes only the selected overlay entry and reveals the current lower-priority source; it does not delete a TOML key.
+
+`/config save` writes the complete accepted overlay batch to the active selected TOML file only. It does not create a missing file, choose a fallback destination, or reload the running configuration. A warning-free plan saves immediately. If the plan needs confirmation, the first command shows a fixed, value-free warning and retains that exact plan; `/config save confirm` consumes the one-shot confirmation for that plan without replanning. Warnings can cover a value masked by a higher-priority source, possible loss of comments/formatting inside a replaced value, target-file metadata changes, a sensitive or credential value that would be written as plaintext, or a value whose setting is unknown. The preview does not reveal values or paths. Confirmation authorizes persistence of the explicitly entered raw values only. A masked saved entry remains in the live overlay and is counted as saved-but-masked in status.
+
+Save conflicts if the active file's bytes have changed since the loader accepted them, even after confirmation. The save uses optimistic checks rather than cross-process compare-and-swap: another writer can still change the file after the final check and before atomic replacement. Saving does not change the effective configuration; use normal reload behavior to apply file edits.
+
+When available, reload notices may include a generic, value-free hint only when status proves an applicable preset-initial override, environment override, or temporary overlay is active. The hint includes no source name, path, or value; no hint is shown when there is no override or provenance is unavailable or unknown.
+
+If a composition omits the configuration loader, `/config show` can display only owner-attested built-in defaults independent of loader provenance. Status, editing, and saving are unavailable; there is no raw-snapshot fallback. `/config` is CLI-local and is not exposed by the daemon.
+
+The CLI keeps submitted `/config` input—including malformed or ambiguous command prefixes—out of its own echo, history, logs, generic output hooks, and events. This boundary does not hide the live draft while it is being typed and does not protect terminal-emulator, shell, or operating-system input/history.
+
 ## Build
 
 From this directory, build the default binary with:

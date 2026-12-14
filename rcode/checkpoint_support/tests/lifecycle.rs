@@ -7,10 +7,10 @@
 use async_trait::async_trait;
 use rcode_checkpoint_support::{CheckpointNamespace, CheckpointSupport, FileCheckpointBackend};
 use rcode_core::{
-    CheckpointBackend, CheckpointData, CheckpointParticipant, CheckpointParticipation,
-    ConfigDocument, ConfigStore, CoreError, CoreResult, EngineBuilder, Extension,
-    InMemoryCheckpointBackend, ParticipantSnapshot, PreparedRestore, Scope,
-    CHECKPOINT_FORMAT_VERSION,
+    BoxFuture, CheckpointBackend, CheckpointData, CheckpointParticipant, CheckpointParticipation,
+    ConfigDocument, ConfigStore, ConfigValidationPayload, CoreError, CoreResult, EngineBuilder,
+    Extension, HookOutcome, InMemoryCheckpointBackend, ParticipantSnapshot, PreparedRestore, Scope,
+    HOOK_CONFIG_VALIDATE, CHECKPOINT_FORMAT_VERSION,
 };
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -95,10 +95,14 @@ impl CheckpointParticipant for ProbeParticipant {
 
     async fn prepare_restore(
         &self,
-        _scope: &Scope,
+        scope: &Scope,
         schema_version: u32,
         payload: &[u8],
     ) -> CoreResult<PreparedRestore> {
+        assert!(
+            scope.require_service::<dyn CheckpointBackend>().is_ok(),
+            "the checkpoint backend must be available before restore"
+        );
         self.log.lock().unwrap().push(format!(
             "prepare_restore:{schema_version}:{}",
             String::from_utf8_lossy(payload)
@@ -160,6 +164,9 @@ impl Extension for ProbeExtension {
     fn name(&self) -> &str {
         self.name
     }
+    fn after(&self) -> &[&str] {
+        &["checkpoint_support"]
+    }
 
     fn checkpoint_participation(&self) -> CheckpointParticipation {
         match &self.participant {
@@ -181,7 +188,7 @@ impl Extension for ProbeExtension {
     }
 }
 
-/// Registers a backend before `CheckpointSupport` so its own registration fails (`CSP-API-01`).
+/// Registers a backend before `CheckpointSupport` so activation fails during `post_init` (`CSP-API-01`).
 struct PreRegisteredBackend {
     registered: Arc<AtomicBool>,
 }
@@ -205,6 +212,64 @@ impl Extension for PreRegisteredBackend {
     }
 }
 
+/// Confirms checkpoint activation waits until after every extension's `init`.
+struct InitActivationProbe;
+
+#[async_trait]
+impl Extension for InitActivationProbe {
+    fn name(&self) -> &str {
+        "init_activation_probe"
+    }
+
+    fn after(&self) -> &[&str] {
+        &["checkpoint_support"]
+    }
+
+    fn checkpoint_participation(&self) -> CheckpointParticipation {
+        CheckpointParticipation::Stateless
+    }
+
+    async fn init(&self, scope: &Scope) -> CoreResult<()> {
+        if scope.require_service::<dyn CheckpointBackend>().is_ok() {
+            return Err(CoreError::Config(
+                "checkpoint backend service registered during init".to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+struct StartupValidationRejector;
+
+fn reject_startup_validation<'a>(
+    _scope: &'a Scope,
+    payload: &'a mut ConfigValidationPayload,
+) -> BoxFuture<'a, CoreResult<HookOutcome>> {
+    Box::pin(async move {
+        payload.rejection_reason = Some("startup rejected".to_string());
+        Ok(HookOutcome::ShortCircuit)
+    })
+}
+
+#[async_trait]
+impl Extension for StartupValidationRejector {
+    fn name(&self) -> &str {
+        "startup_validation_rejector"
+    }
+
+    fn after(&self) -> &[&str] {
+        &["checkpoint_support"]
+    }
+
+    fn checkpoint_participation(&self) -> CheckpointParticipation {
+        CheckpointParticipation::Stateless
+    }
+
+    async fn init(&self, scope: &Scope) -> CoreResult<()> {
+        scope.hooks().register(&HOOK_CONFIG_VALIDATE, 1, reject_startup_validation)
+    }
+}
+
 #[test]
 fn extension_identity_and_participation_follow_the_contract() {
     assert!(CheckpointNamespace::new("bad/name").is_err());
@@ -222,7 +287,7 @@ fn extension_identity_and_participation_follow_the_contract() {
 }
 
 #[tokio::test]
-async fn init_registers_backend_and_restores_the_newest_generation_after_global_post_init() {
+async fn post_init_activates_backend_and_restores_the_newest_generation_after_global_post_init() {
     let temp = tempfile::tempdir().unwrap();
     let document = checkpoint_document(temp.path());
     assert_eq!(
@@ -240,6 +305,8 @@ async fn init_registers_backend_and_restores_the_newest_generation_after_global_
     let engine = builder(document.clone())
         .register(support(NAMESPACE))
         .unwrap()
+        .register(InitActivationProbe)
+        .unwrap()
         .register(probe)
         .unwrap()
         .register(tail)
@@ -249,11 +316,15 @@ async fn init_registers_backend_and_restores_the_newest_generation_after_global_
 
     engine.init().await.unwrap();
     assert!(
+        temp.path().join(NAMESPACE).is_dir(),
+        "post_init must create the checkpoint namespace"
+    );
+    assert!(
         engine
             .root_scope()
             .require_service::<dyn CheckpointBackend>()
             .is_ok(),
-        "init must register the singular backend service"
+        "post_init must register the singular backend service"
     );
     assert_eq!(
         log.lock().unwrap().clone(),
@@ -281,7 +352,7 @@ async fn init_registers_backend_and_restores_the_newest_generation_after_global_
 }
 
 #[tokio::test]
-async fn init_fails_before_service_registration_when_the_namespace_lock_is_held() {
+async fn post_init_fails_before_service_registration_when_the_namespace_lock_is_held() {
     let temp = tempfile::tempdir().unwrap();
     let document = checkpoint_document(temp.path());
     let holder = FileCheckpointBackend::open_default(
@@ -409,4 +480,34 @@ async fn run_exits_on_cancellation_and_shutdown_releases_the_namespace_lock() {
     assert_eq!(latest.generation, 1);
     assert!(latest.participants.is_empty());
     reopened.release_lock().await.unwrap();
+}
+
+#[tokio::test]
+async fn validation_failure_does_not_create_or_register_the_checkpoint_backend() {
+    let temp = tempfile::tempdir().unwrap();
+    let namespace_directory = temp.path().join(NAMESPACE);
+    let engine = builder(checkpoint_document(temp.path()))
+        .register(support(NAMESPACE))
+        .unwrap()
+        .register(StartupValidationRejector)
+        .unwrap()
+        .build()
+        .unwrap();
+
+    let error = match engine.init().await {
+        Ok(()) => panic!("startup validation rejection must fail startup"),
+        Err(error) => error,
+    };
+    assert!(
+        matches!(&error, CoreError::ConfigReloadRejected { .. }),
+        "unexpected error: {error}"
+    );
+    assert!(
+        !namespace_directory.exists(),
+        "validation failure must not create checkpoint files or acquire its lock"
+    );
+    assert!(matches!(
+        engine.root_scope().require_service::<dyn CheckpointBackend>(),
+        Err(CoreError::ServiceMissing(_))
+    ));
 }

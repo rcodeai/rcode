@@ -1,7 +1,10 @@
 //! Backend-agnostic helpers shared by the memory and JSONL stores (`STR-API-03`).
 
 use rcode_core::{CoreError, CoreResult};
-use rcode_protocol::{DialogMessage, Role, SessionId, SessionMeta};
+use rcode_protocol::{
+    session_metadata_keys, DialogMessage, ModelFieldPatch, ModelSpec, Role, SessionId, SessionMeta,
+    SessionModelPatch,
+};
 
 
 /// Stable error for message operations on a session that was never created (or was deleted).
@@ -41,6 +44,46 @@ pub(crate) fn released<T>(result: CoreResult<T>, cleanup: CoreResult<()>) -> Cor
         (Ok(_), Err(error)) => Err(error),
         (Err(error), _) => Err(error),
     }
+}
+
+/// Applies only the requested model-selection fields to authoritative session metadata.
+// Spec: PROTO-API-06, STR-API-05
+pub(crate) fn patch_session_model_meta(meta: &mut SessionMeta, patch: &SessionModelPatch) -> bool {
+    let mut changed = false;
+
+    match &patch.primary {
+        ModelFieldPatch::Preserve => {}
+        ModelFieldPatch::Clear => {
+            changed |= meta.metadata.remove(session_metadata_keys::MODEL).is_some();
+        }
+        ModelFieldPatch::Set(model) => {
+            let value = model.to_string();
+            if meta.metadata.get(session_metadata_keys::MODEL) != Some(&value) {
+                meta.metadata.insert(session_metadata_keys::MODEL.to_string(), value);
+                changed = true;
+            }
+        }
+    }
+
+    match &patch.fallbacks {
+        ModelFieldPatch::Preserve => {}
+        ModelFieldPatch::Clear => {
+            changed |= meta.metadata.remove(session_metadata_keys::MODEL_FALLBACKS).is_some();
+        }
+        ModelFieldPatch::Set(models) if models.is_empty() => {
+            changed |= meta.metadata.remove(session_metadata_keys::MODEL_FALLBACKS).is_some();
+        }
+        ModelFieldPatch::Set(models) => {
+            let value = ModelSpec::format_list(models);
+            if meta.metadata.get(session_metadata_keys::MODEL_FALLBACKS) != Some(&value) {
+                meta.metadata
+                    .insert(session_metadata_keys::MODEL_FALLBACKS.to_string(), value);
+                changed = true;
+            }
+        }
+    }
+
+    changed
 }
 
 /// Prunes the oldest non-system messages until at most `max` messages remain.

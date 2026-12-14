@@ -15,8 +15,9 @@ anthropic = []
 openai-compat = []
 
 [dependencies]
+rcode-config-contract = { path = "../../contracts/config" }
 rcode-core = { path = "../../core" }
-rcode-protocol = { path = "../../protocol" }
+rcode-protocol = { path = "../../contracts/protocol" }
 tokio = { workspace = true, features = ["time", "sync"] }
 # Pure-Rust TLS only: workspace entry pins `default-features = false` with
 # `rustls-tls-webpki-roots`, `json`, and `stream` (`LLM-EXC-04`, `CTR-INV-06`).

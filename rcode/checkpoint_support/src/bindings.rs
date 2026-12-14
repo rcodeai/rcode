@@ -1,0 +1,430 @@
+//! Owner-local CQC declarations and typed checkpoint configuration facts.
+//!
+//! Spec: CSP-API-02, CSP-ACC-18, CQC-API-01..02
+
+use crate::config::{self, CheckpointConfig};
+use rcode_config_contract::{
+    ApplyTiming, BindingGraph, BindingRegistry, Candidate, ConfigPresentationPayload,
+    DeclaredInputs, Disclosure, DisclosurePolicy, FactDeclaration, FactKey, FieldAbsent,
+    FieldDeclaration, FieldKey, FieldNull, FieldPath, OwnerDeclaration, OwnerRegistration,
+    PartialSection, PersistenceSensitivity, PresentationDeclaration, PresentationKey,
+    PresentationRow, SafeDisplayValue, SectionAbsent, SectionNull, SourceFlags, UnknownFields,
+};
+use rcode_core::{
+    ConfigDocument, ConfigResolutionContext, ConfigSnapshot, ConfigValidationPayload, CoreError,
+    CoreResult, HookOutcome,
+};
+use serde_json::{Map, Value};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+// CQC owns each producer context by value; copy only the init-time immutable home snapshot.
+fn context_copy(context: &ConfigResolutionContext) -> ConfigResolutionContext {
+    ConfigResolutionContext::new(context.home_dir().map(Path::to_path_buf))
+}
+
+const OWNER: &str = "checkpoint_support";
+const VALIDATOR: &str = "checkpoint_support.config";
+const CONFIG_INVALID: &str = "invalid 'checkpoint' configuration";
+const BINDINGS_INVALID: &str = "invalid checkpoint configuration bindings";
+
+const DIRECTORY_FIELD: FieldKey = FieldKey::new("directory");
+const RETENTION_FIELD: FieldKey = FieldKey::new("retention");
+const DIRECTORY_PATH: FieldPath = FieldPath::new(&["checkpoint", "directory"]);
+const RETENTION_PATH: FieldPath = FieldPath::new(&["checkpoint", "retention"]);
+
+const DIRECTORY_VALUE: FactKey<PathBuf> = FactKey::new("checkpoint_support.resolved_directory");
+const DIRECTORY_DEFAULT: FactKey<PathBuf> =
+    FactKey::new("checkpoint_support.default_resolved_directory");
+const RETENTION_VALUE: FactKey<usize> = FactKey::new("checkpoint_support.retention");
+const RETENTION_DEFAULT: FactKey<usize> = FactKey::new("checkpoint_support.default_retention");
+
+const DIRECTORY_APPLY: ApplyTiming = ApplyTiming::Restart;
+const RETENTION_APPLY: ApplyTiming = ApplyTiming::NextUse;
+
+const DIRECTORY_PRESENTATION: PresentationKey =
+    PresentationKey::new("checkpoint.directory", DIRECTORY_PATH);
+const RETENTION_PRESENTATION: PresentationKey =
+    PresentationKey::new("checkpoint.retention", RETENTION_PATH);
+
+pub(crate) fn register(
+    registry: &BindingRegistry,
+    context: &ConfigResolutionContext,
+) -> CoreResult<OwnerRegistration> {
+    let owner = registry.register_owner(OwnerDeclaration::new(
+        OWNER,
+        config::CONFIG_NAMESPACE,
+        VALIDATOR,
+        SectionAbsent::Defaults,
+        SectionNull::Reject,
+        PartialSection::FillFieldDefaults,
+        UnknownFields::Ignore,
+        vec![
+            FieldDeclaration::new(
+                DIRECTORY_FIELD,
+                DIRECTORY_PATH,
+                DIRECTORY_VALUE.id(),
+                Some(DIRECTORY_DEFAULT.id()),
+                FieldAbsent::DefaultFact,
+                FieldNull::TreatAsAbsent,
+                DIRECTORY_APPLY,
+                Some(rcode_config_contract::RestartDeclaration {
+                    path: DIRECTORY_PATH,
+                    comparator_id: config::DIRECTORY_COMPARATOR_ID,
+                    comparator: config::compare_directory,
+                }),
+                DisclosurePolicy::OwnerSafeProjection,
+                PersistenceSensitivity::Ordinary,
+            ),
+            FieldDeclaration::new(
+                RETENTION_FIELD,
+                RETENTION_PATH,
+                RETENTION_VALUE.id(),
+                Some(RETENTION_DEFAULT.id()),
+                FieldAbsent::DefaultFact,
+                FieldNull::Reject,
+                RETENTION_APPLY,
+                None,
+                DisclosurePolicy::OwnerSafeProjection,
+                PersistenceSensitivity::Ordinary,
+            ),
+        ],
+    ));
+
+    owner.register_fact(FactDeclaration::new(
+        DIRECTORY_DEFAULT,
+        context_copy(context),
+        [],
+        [],
+        compute_default_directory,
+    ))?;
+    owner.register_fact(FactDeclaration::new(
+        DIRECTORY_VALUE,
+        context_copy(context),
+        [DIRECTORY_FIELD],
+        [],
+        compute_directory,
+    ))?;
+    owner.register_fact(FactDeclaration::new(
+        RETENTION_DEFAULT,
+        context_copy(context),
+        [],
+        [],
+        compute_default_retention,
+    ))?;
+    owner.register_fact(FactDeclaration::new(
+        RETENTION_VALUE,
+        context_copy(context),
+        [RETENTION_FIELD],
+        [],
+        compute_retention,
+    ))?;
+    owner.register_presentation(PresentationDeclaration::new(
+        DIRECTORY_PRESENTATION,
+        [DIRECTORY_VALUE.id(), DIRECTORY_DEFAULT.id()],
+        [DIRECTORY_FIELD],
+    ))?;
+    owner.register_presentation(PresentationDeclaration::new(
+        RETENTION_PRESENTATION,
+        [RETENTION_VALUE.id(), RETENTION_DEFAULT.id()],
+        [RETENTION_FIELD],
+    ))?;
+
+    Ok(owner)
+}
+
+pub(crate) fn verify(registry: &BindingRegistry) -> CoreResult<BindingGraph> {
+    registry
+        .verify()
+        .map_err(|error| CoreError::Config(error.to_string()))
+}
+
+
+pub(crate) fn validate_candidate(
+    registry: &BindingRegistry,
+    owner: &OwnerRegistration,
+    payload: &mut ConfigValidationPayload,
+) -> HookOutcome {
+    let graph = match registry.verify() {
+        Ok(graph) => graph,
+        Err(error) => {
+            payload.rejection_reason = Some(error.to_string());
+            return HookOutcome::ShortCircuit;
+        }
+    };
+
+    let config = match payload.candidate.section::<CheckpointConfig>(config::CONFIG_NAMESPACE) {
+        Ok(Some(config)) => config,
+        Ok(None) => CheckpointConfig::default(),
+        Err(_) => {
+            payload.rejection_reason = Some(CONFIG_INVALID.to_string());
+            return HookOutcome::ShortCircuit;
+        }
+    };
+    let result = (|| -> CoreResult<()> {
+        let evaluation = owner.evaluation(&graph, Arc::clone(&payload.candidate))?;
+        let retention = evaluation.get(&RETENTION_VALUE)?;
+        config::validate_fields(&config, *retention)?;
+        let directory = evaluation.get(&DIRECTORY_VALUE)?;
+        config::validate_resolved_directory(directory.as_path())
+    })();
+    match result {
+        Ok(()) => HookOutcome::Continue,
+        Err(error) => {
+            payload.rejection_reason = Some(error.to_string());
+            HookOutcome::ShortCircuit
+        }
+    }
+}
+
+pub(crate) fn runtime_config(
+    owner: &OwnerRegistration,
+    graph: &BindingGraph,
+    snapshot: Arc<ConfigSnapshot>,
+) -> CoreResult<CheckpointConfig> {
+    let evaluation = owner.evaluation(graph, snapshot)?;
+    let directory = evaluation.get(&DIRECTORY_VALUE)?;
+    let retention = evaluation.get(&RETENTION_VALUE)?;
+    Ok(CheckpointConfig {
+        directory: Some(directory.as_ref().clone()),
+        retention: *retention,
+    })
+}
+
+pub(crate) fn retention_value(
+    owner: &OwnerRegistration,
+    graph: &BindingGraph,
+    snapshot: Arc<ConfigSnapshot>,
+) -> CoreResult<usize> {
+    let evaluation = owner.evaluation(graph, snapshot)?;
+    Ok(*evaluation.get(&RETENTION_VALUE)?)
+}
+
+pub(crate) fn present(
+    owner: &OwnerRegistration,
+    payload: &mut ConfigPresentationPayload,
+) -> CoreResult<()> {
+    let selected = payload.request().metadata.key();
+    if *selected == DIRECTORY_PRESENTATION {
+        let Some(effective) =
+            payload.evaluation(owner, &DIRECTORY_PRESENTATION, &DIRECTORY_VALUE)?
+        else {
+            return Ok(());
+        };
+        let Some(default) =
+            payload.evaluation(owner, &DIRECTORY_PRESENTATION, &DIRECTORY_DEFAULT)?
+        else {
+            return Ok(());
+        };
+        let (pending, source) = presentation_evidence(payload, DIRECTORY_FIELD)?;
+        let (Disclosure::Known(pending), Disclosure::Known(source)) = (pending, source) else {
+            return Ok(());
+        };
+        payload.push(
+            owner,
+            PresentationRow {
+                key: DIRECTORY_PRESENTATION,
+                default: Disclosure::Known(Some(SafeDisplayValue::from_owner_projection(
+                    default.display().to_string(),
+                ))),
+                effective: Disclosure::Known(SafeDisplayValue::from_owner_projection(
+                    effective.display().to_string(),
+                )),
+                apply: Disclosure::Known(DIRECTORY_APPLY),
+                pending: Disclosure::Known(pending),
+                source: Disclosure::Known(source),
+            },
+        )?;
+    } else if *selected == RETENTION_PRESENTATION {
+        let Some(effective) =
+            payload.evaluation(owner, &RETENTION_PRESENTATION, &RETENTION_VALUE)?
+        else {
+            return Ok(());
+        };
+        let Some(default) =
+            payload.evaluation(owner, &RETENTION_PRESENTATION, &RETENTION_DEFAULT)?
+        else {
+            return Ok(());
+        };
+        let (pending, source) = presentation_evidence(payload, RETENTION_FIELD)?;
+        let (Disclosure::Known(pending), Disclosure::Known(source)) = (pending, source) else {
+            return Ok(());
+        };
+        payload.push(
+            owner,
+            PresentationRow {
+                key: RETENTION_PRESENTATION,
+                default: Disclosure::Known(Some(SafeDisplayValue::from_owner_projection(
+                    default.to_string(),
+                ))),
+                effective: Disclosure::Known(SafeDisplayValue::from_owner_projection(
+                    effective.to_string(),
+                )),
+                apply: Disclosure::Known(RETENTION_APPLY),
+                pending: Disclosure::Known(pending),
+                source: Disclosure::Known(source),
+            },
+        )?;
+    }
+    Ok(())
+}
+
+
+fn presentation_evidence(
+    payload: &ConfigPresentationPayload,
+    key: FieldKey,
+) -> CoreResult<(Disclosure<bool>, Disclosure<SourceFlags>)> {
+    let field = payload
+        .request()
+        .metadata
+        .field_closure()
+        .iter()
+        .find(|field| field.key() == &key)
+        .ok_or_else(|| CoreError::Config(BINDINGS_INVALID.to_string()))?;
+    Ok((payload.evidence().pending(), payload.evidence().source(field)))
+}
+
+
+fn raw_directory(config: &CheckpointConfig) -> &Path {
+    config
+        .directory
+        .as_deref()
+        .unwrap_or_else(|| Path::new(config::DEFAULT_DIRECTORY_TEMPLATE))
+}
+
+fn compute_default_directory(
+    candidate: &Candidate<'_>,
+    _inputs: &DeclaredInputs<'_>,
+) -> CoreResult<PathBuf> {
+    let config = CheckpointConfig::default();
+    config::resolve_directory(raw_directory(&config), candidate.context())
+}
+
+fn compute_directory(
+    candidate: &Candidate<'_>,
+    _inputs: &DeclaredInputs<'_>,
+) -> CoreResult<PathBuf> {
+    let config = candidate.with_raw_field(&DIRECTORY_FIELD, |document, path| {
+        parse_field_config(document, path, DIRECTORY_FIELD.name())
+    })?;
+    config::resolve_directory(raw_directory(&config), candidate.context())
+}
+
+fn compute_default_retention(
+    _candidate: &Candidate<'_>,
+    _inputs: &DeclaredInputs<'_>,
+) -> CoreResult<usize> {
+    Ok(CheckpointConfig::default().retention)
+}
+
+fn compute_retention(
+    candidate: &Candidate<'_>,
+    _inputs: &DeclaredInputs<'_>,
+) -> CoreResult<usize> {
+    let config = candidate.with_raw_field(&RETENTION_FIELD, |document, path| {
+        parse_field_config(document, path, RETENTION_FIELD.name())
+    })?;
+    Ok(config.retention)
+}
+
+fn parse_field_config(
+    document: &ConfigDocument,
+    path: &FieldPath,
+    field: &str,
+) -> CoreResult<CheckpointConfig> {
+    let mut object = Map::new();
+    if let Some(value) = value_at(document, path.segments()) {
+        object.insert(field.to_string(), value.clone());
+    }
+    serde_json::from_value(Value::Object(object))
+        .map_err(|_| CoreError::Config(CONFIG_INVALID.to_string()))
+}
+
+fn value_at<'a>(document: &'a ConfigDocument, segments: &[&str]) -> Option<&'a Value> {
+    let (first, rest) = segments.split_first()?;
+    let mut value = document.get(*first)?;
+    for segment in rest {
+        value = value.get(*segment)?;
+    }
+    Some(value)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rcode_core::ConfigStore;
+    use serde_json::json;
+
+    fn snapshot(directory: Option<&Path>, retention: Option<usize>) -> Arc<ConfigSnapshot> {
+        let mut section = serde_json::Map::new();
+        if let Some(directory) = directory {
+            section.insert(
+                "directory".to_string(),
+                json!(directory.to_string_lossy().into_owned()),
+            );
+        }
+        if let Some(retention) = retention {
+            section.insert("retention".to_string(), json!(retention));
+        }
+        let mut document = ConfigDocument::new();
+        if !section.is_empty() {
+            document.insert("checkpoint".to_string(), serde_json::Value::Object(section));
+        }
+        ConfigStore::new(document).current()
+    }
+
+
+    #[test]
+    fn owner_facts_use_exact_candidates_and_existing_defaults() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("captured-home");
+        let context = ConfigResolutionContext::new(Some(home.clone()));
+        let registry = BindingRegistry::new();
+        let owner = register(&registry, &context).unwrap();
+        let graph = verify(&registry).unwrap();
+
+        let first_directory = temp.path().join("first");
+        let first_snapshot = snapshot(Some(&first_directory), Some(2));
+        let first = owner
+            .evaluation(&graph, Arc::clone(&first_snapshot))
+            .unwrap();
+        assert_eq!(
+            first.get(&DIRECTORY_VALUE).unwrap().as_path(),
+            first_directory.as_path()
+        );
+        assert_eq!(*first.get(&RETENTION_VALUE).unwrap(), 2);
+
+        let second_directory = temp.path().join("second");
+        let second = owner
+            .evaluation(&graph, snapshot(Some(&second_directory), Some(5)))
+            .unwrap();
+        assert_eq!(
+            second.get(&DIRECTORY_VALUE).unwrap().as_path(),
+            second_directory.as_path()
+        );
+        assert_eq!(*second.get(&RETENTION_VALUE).unwrap(), 5);
+        assert_eq!(
+            first.get(&DIRECTORY_VALUE).unwrap().as_path(),
+            first_directory.as_path(),
+            "a later candidate evaluation must not replace the earlier candidate's facts"
+        );
+        assert_eq!(*first.get(&RETENTION_VALUE).unwrap(), 2);
+
+        let absent = owner
+            .evaluation(&graph, snapshot(None, None))
+            .unwrap();
+        assert_eq!(
+            absent.get(&DIRECTORY_VALUE).unwrap().as_path(),
+            home.join(".rcode/local/checkpoints").as_path()
+        );
+        assert_eq!(
+            absent.get(&DIRECTORY_DEFAULT).unwrap().as_path(),
+            home.join(".rcode/local/checkpoints").as_path()
+        );
+        assert_eq!(*absent.get(&RETENTION_VALUE).unwrap(), crate::default_retention());
+        assert_eq!(
+            *absent.get(&RETENTION_DEFAULT).unwrap(),
+            crate::default_retention()
+        );
+    }
+
+}

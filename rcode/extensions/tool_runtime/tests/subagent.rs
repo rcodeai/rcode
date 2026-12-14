@@ -75,6 +75,17 @@ async fn setup_with_custom(
 #[tokio::test]
 async fn spawn_subagent_defines_roles_and_rejects_missing_or_custom_arguments() {
     let (_temp, root, spawner, _extension) = setup(4_096).await;
+    let registry = common::registry(&root);
+    let no_role_definition = registry
+        .get("spawn_subagent")
+        .expect("visible spawn_subagent")
+        .definition();
+    let no_role_schema = no_role_definition
+        .raw_json_schema
+        .expect("role JSON Schema");
+    assert_eq!(no_role_schema["properties"]["role"]["type"], "string");
+    assert!(no_role_schema["properties"]["role"].get("enum").is_none());
+
     *spawner.roles.lock().expect("spawner roles lock") = vec![
         SubagentRoleInfo {
             name: "researcher".to_string(),
@@ -86,7 +97,6 @@ async fn spawn_subagent_defines_roles_and_rejects_missing_or_custom_arguments() 
         },
     ];
 
-    let registry = common::registry(&root);
     let definition = registry
         .get("spawn_subagent")
         .expect("visible spawn_subagent")
@@ -108,6 +118,13 @@ async fn spawn_subagent_defines_roles_and_rejects_missing_or_custom_arguments() 
         .expect("resume_agent_id parameter");
     assert!(!resume_parameter.required);
     assert_eq!(resume_parameter.param_type, ParamType::String);
+    let context_mode = definition
+        .parameters
+        .iter()
+        .find(|parameter| parameter.name == "context_mode")
+        .expect("context_mode parameter");
+    assert!(!context_mode.required);
+    assert_eq!(context_mode.default, Some(json!("isolated")));
 
     let schema = definition.raw_json_schema.expect("role JSON Schema");
     assert_eq!(
@@ -129,6 +146,7 @@ async fn spawn_subagent_defines_roles_and_rejects_missing_or_custom_arguments() 
     ] {
         assert!(schema["properties"].get(parameter).is_some(), "{parameter}");
     }
+    assert_eq!(schema["properties"]["context_mode"]["default"], json!("isolated"));
 
     let caller = caller(&root);
     let missing_role = execute(
@@ -137,7 +155,7 @@ async fn spawn_subagent_defines_roles_and_rejects_missing_or_custom_arguments() 
     )
     .await;
     assert!(missing_role[0].is_error);
-    assert!(missing_role[0].output.contains("role"));
+    assert!(missing_role[0].output.contains("invalid tool arguments"));
 
     let unknown_argument = execute(
         &caller,
@@ -151,7 +169,7 @@ async fn spawn_subagent_defines_roles_and_rejects_missing_or_custom_arguments() 
     assert!(unknown_argument[0].is_error);
     assert!(unknown_argument[0]
         .output
-        .contains("unknown parameter 'unexpected'"));
+        .contains("invalid tool arguments"));
 
     let invalid_resume_id = execute(
         &caller,
@@ -167,7 +185,7 @@ async fn spawn_subagent_defines_roles_and_rejects_missing_or_custom_arguments() 
     )
     .await;
     assert!(invalid_resume_id[0].is_error);
-    assert!(invalid_resume_id[0].output.contains("resume_agent_id"));
+    assert!(invalid_resume_id[0].output.contains("invalid tool arguments"));
     let model_override = execute(
         &caller,
         vec![call(
@@ -180,7 +198,7 @@ async fn spawn_subagent_defines_roles_and_rejects_missing_or_custom_arguments() 
     assert!(model_override[0].is_error);
     assert!(model_override[0]
         .output
-        .contains("unknown parameter 'model'"));
+        .contains("invalid tool arguments"));
 
     let result = execute(
         &caller,
@@ -239,6 +257,22 @@ async fn spawn_custom_subagent_parses_model_and_forwards_overrides() {
         .expect("resume_agent_id parameter");
     assert!(!resume_parameter.required);
     assert_eq!(resume_parameter.param_type, ParamType::String);
+    let context_mode = definition
+        .parameters
+        .iter()
+        .find(|parameter| parameter.name == "context_mode")
+        .expect("context_mode parameter");
+    assert!(!context_mode.required);
+    assert_eq!(context_mode.default, Some(json!("isolated")));
+    let schema = definition
+        .raw_json_schema
+        .as_ref()
+        .expect("custom subagent JSON Schema");
+    assert_eq!(
+        schema["properties"]["allowed_tools"]["items"]["type"],
+        "string"
+    );
+    assert_eq!(schema["properties"]["context_mode"]["default"], json!("isolated"));
     let result = execute(
         &caller,
         vec![call(
@@ -285,6 +319,23 @@ async fn spawn_custom_subagent_parses_model_and_forwards_overrides() {
         Some(vec!["read_file".to_string(), "write_file".to_string()])
     );
     assert_eq!(spec.max_iterations, Some(3));
+    let defaulted = execute(
+        &caller,
+        vec![call(
+            "custom-subagent-default-context",
+            "spawn_custom_subagent",
+            json!({ "task": "delegate with the default context mode" }),
+        )],
+    )
+    .await;
+    assert!(!defaulted[0].is_error, "{}", defaulted[0].output);
+    let defaulted_spec = spawner
+        .last_spec
+        .lock()
+        .expect("last spec lock")
+        .clone()
+        .expect("spawner invoked");
+    assert_eq!(defaulted_spec.context_mode, ContextMode::Isolated);
 
     let invalid_model = execute(
         &caller,
@@ -323,7 +374,7 @@ async fn spawn_custom_subagent_parses_model_and_forwards_overrides() {
     )
     .await;
     assert!(invalid_resume_id[0].is_error);
-    assert!(invalid_resume_id[0].output.contains("resume_agent_id"));
+    assert!(invalid_resume_id[0].output.contains("invalid tool arguments"));
 }
 
 #[tokio::test]
@@ -337,7 +388,7 @@ async fn spawn_subagent_forwards_the_captured_policy_snapshot() {
         vec![call(
             "1",
             "spawn_subagent",
-            json!({ "role": "general", "task": "delegate" }),
+            json!({ "role": "task", "task": "delegate" }),
         )],
     )
     .await;
@@ -351,6 +402,13 @@ async fn spawn_subagent_forwards_the_captured_policy_snapshot() {
         .expect("spawner invoked");
     let captured = captured.expect("Some captured policy forwarded");
     assert_eq!(captured, common::workspace_policy(&root));
+    let spec = spawner
+        .last_spec
+        .lock()
+        .expect("last spec lock")
+        .clone()
+        .expect("spawner invoked");
+    assert_eq!(spec.context_mode, ContextMode::Isolated);
 }
 
 #[tokio::test]
@@ -378,7 +436,7 @@ async fn default_dot_root_config_forwards_the_captured_policy_snapshot() {
             "1",
             "spawn_subagent",
             json!({
-                "role": "general",
+                "role": "task",
                 "task": "delegate default dot root"
             }),
         )],

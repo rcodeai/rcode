@@ -2,7 +2,6 @@
 //!
 //! Spec: OBS-API-03, OBS-ACC-01, PROTO-API-07, CTR-API-02
 
-use crate::config::ObservabilityConfig;
 use rcode_protocol::{
     AgentId, AgentMetrics, MetricsReader, SessionId, TokenUsage, TurnCompletionStatus, TurnId,
 };
@@ -27,15 +26,6 @@ impl Default for TrackingConfig {
     }
 }
 
-impl TrackingConfig {
-    pub(crate) fn from_config(config: &ObservabilityConfig) -> Self {
-        Self {
-            token_usage: config.track_token_usage,
-            tool_latency: config.track_tool_latency,
-            subagent_tree: config.track_subagent_tree,
-        }
-    }
-}
 
 const BUCKET_LIMITS_MS: [u64; 7] = [10, 50, 100, 500, 1_000, 5_000, 30_000];
 const BUCKET_COUNT: usize = BUCKET_LIMITS_MS.len() + 1;

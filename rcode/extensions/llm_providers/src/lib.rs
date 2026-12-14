@@ -12,6 +12,7 @@
 #[cfg(feature = "anthropic")]
 mod anthropic;
 mod config;
+mod config_bindings;
 #[cfg(feature = "openai-compat")]
 mod openai;
 #[cfg(any(feature = "openai", feature = "openai-compat"))]
@@ -36,17 +37,15 @@ pub use openai::OpenAiCompatProvider;
 #[cfg(any(feature = "openai", feature = "openai-compat"))]
 pub use responses::{ResponsesDialect, ResponsesProvider};
 
-use config::{
-    default_api_key_env, default_base_url, kind_enabled, load_config, resolve_section,
-    validate_config,
-};
+use config::validate_config;
+use rcode_config_contract::{BindingRegistry, OwnerRegistration};
 use rcode_core::{
-    BoxFuture, CheckpointParticipation, ConfigValidationPayload, CoreError, CoreResult, Extension,
-    HookOutcome, QuiescePhase, Scope, ScopeFilter, HOOK_CONFIG_VALIDATE, TOPIC_CONFIG_RELOADED,
+    BoxFuture, CheckpointParticipation, ConfigSnapshot, ConfigValidationPayload, CoreError,
+    CoreResult, Extension, HookOutcome, QuiescePhase, Scope, ScopeFilter, HOOK_CONFIG_VALIDATE,
+    TOPIC_CONFIG_RELOADED,
 };
-use rcode_protocol::{LlmProvider, ProviderRegistry};
+use rcode_protocol::{ConfiguredProviderOwner, LlmProvider, ProviderRegistry};
 use secrecy::SecretString;
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -54,6 +53,168 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub const CONFIG_NAMESPACE: &str = "llm_providers";
 
 const EXTENSION_NAME: &str = "rcode-llm-providers";
+
+#[cfg(any(feature = "openai", feature = "anthropic", feature = "openai-compat"))]
+type ProviderHttpClient = ObservedHttpClient;
+#[cfg(not(any(feature = "openai", feature = "anthropic", feature = "openai-compat")))]
+type ProviderHttpClient = reqwest::Client;
+
+type ProviderFactory = fn(
+    ProviderHttpClient,
+    &str,
+    ProviderSettings,
+    Arc<dyn EnvSource>,
+    Option<PromptCacheConfig>,
+) -> CoreResult<Arc<dyn LlmProvider>>;
+
+#[derive(Clone, Copy)]
+enum EndpointRequirement {
+    BuiltInDefault(&'static str),
+    Explicit,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ProviderKindDescriptor {
+    kind: &'static str,
+    endpoint: EndpointRequirement,
+    default_api_key_env: Option<&'static str>,
+    feature: &'static str,
+    enabled: bool,
+    chat_protocols: &'static [&'static str],
+    factory: Option<ProviderFactory>,
+}
+
+impl ProviderKindDescriptor {
+    pub(crate) const fn kind(&self) -> &'static str {
+        self.kind
+    }
+
+    pub(crate) const fn enabled(&self) -> bool {
+        self.enabled
+    }
+
+    pub(crate) const fn feature(&self) -> &'static str {
+        self.feature
+    }
+
+    pub(crate) const fn default_api_key_env(&self) -> Option<&'static str> {
+        self.default_api_key_env
+    }
+
+    pub(crate) const fn default_base_url(&self) -> Option<&'static str> {
+        match self.endpoint {
+            EndpointRequirement::BuiltInDefault(url) => Some(url),
+            EndpointRequirement::Explicit => None,
+        }
+    }
+
+    pub(crate) const fn requires_explicit_base_url(&self) -> bool {
+        matches!(self.endpoint, EndpointRequirement::Explicit)
+    }
+
+    pub(crate) const fn chat_protocols(&self) -> &'static [&'static str] {
+        self.chat_protocols
+    }
+
+    pub(crate) fn supports_chat_protocol(&self) -> bool {
+        !self.chat_protocols.is_empty()
+    }
+
+    pub(crate) fn supports_chat_protocol_value(&self, value: &str) -> bool {
+        self.chat_protocols.contains(&value)
+    }
+
+    fn factory(&self) -> Option<ProviderFactory> {
+        self.factory
+    }
+}
+
+const NO_CHAT_PROTOCOLS: &[&str] = &[];
+const OPENAI_COMPAT_PROTOCOLS: &[&str] = &["generic", "deepseek", "kimi"];
+
+static PROVIDER_KIND_DESCRIPTORS: &[ProviderKindDescriptor] = &[
+    ProviderKindDescriptor {
+        kind: "openai",
+        endpoint: EndpointRequirement::BuiltInDefault("https://api.openai.com/v1"),
+        default_api_key_env: Some("OPENAI_API_KEY"),
+        feature: "openai",
+        enabled: cfg!(feature = "openai"),
+        chat_protocols: NO_CHAT_PROTOCOLS,
+        factory: openai_factory(),
+    },
+    ProviderKindDescriptor {
+        kind: "anthropic",
+        endpoint: EndpointRequirement::BuiltInDefault("https://api.anthropic.com/v1"),
+        default_api_key_env: Some("ANTHROPIC_API_KEY"),
+        feature: "anthropic",
+        enabled: cfg!(feature = "anthropic"),
+        chat_protocols: NO_CHAT_PROTOCOLS,
+        factory: anthropic_factory(),
+    },
+    ProviderKindDescriptor {
+        kind: "openai_compat",
+        endpoint: EndpointRequirement::Explicit,
+        default_api_key_env: None,
+        feature: "openai-compat",
+        enabled: cfg!(feature = "openai-compat"),
+        chat_protocols: OPENAI_COMPAT_PROTOCOLS,
+        factory: openai_compat_factory(),
+    },
+    ProviderKindDescriptor {
+        kind: "deepseek_responses",
+        endpoint: EndpointRequirement::BuiltInDefault("https://api.deepseek.com"),
+        default_api_key_env: Some("DEEPSEEK_API_KEY"),
+        feature: "openai-compat",
+        enabled: cfg!(feature = "openai-compat"),
+        chat_protocols: NO_CHAT_PROTOCOLS,
+        factory: deepseek_responses_factory(),
+    },
+];
+
+pub(crate) fn provider_kind_descriptor(kind: &str) -> Option<&'static ProviderKindDescriptor> {
+    PROVIDER_KIND_DESCRIPTORS.iter().find(|descriptor| descriptor.kind == kind)
+}
+
+pub(crate) fn provider_kind_names() -> impl Iterator<Item = &'static str> {
+    PROVIDER_KIND_DESCRIPTORS.iter().map(|descriptor| descriptor.kind)
+}
+
+#[cfg(feature = "openai")]
+const fn openai_factory() -> Option<ProviderFactory> {
+    Some(build_openai_provider)
+}
+#[cfg(not(feature = "openai"))]
+const fn openai_factory() -> Option<ProviderFactory> {
+    None
+}
+
+#[cfg(feature = "anthropic")]
+const fn anthropic_factory() -> Option<ProviderFactory> {
+    Some(build_anthropic_provider)
+}
+#[cfg(not(feature = "anthropic"))]
+const fn anthropic_factory() -> Option<ProviderFactory> {
+    None
+}
+
+#[cfg(feature = "openai-compat")]
+const fn openai_compat_factory() -> Option<ProviderFactory> {
+    Some(build_openai_compat_provider)
+}
+#[cfg(not(feature = "openai-compat"))]
+const fn openai_compat_factory() -> Option<ProviderFactory> {
+    None
+}
+
+#[cfg(feature = "openai-compat")]
+const fn deepseek_responses_factory() -> Option<ProviderFactory> {
+    Some(build_deepseek_responses_provider)
+}
+#[cfg(not(feature = "openai-compat"))]
+const fn deepseek_responses_factory() -> Option<ProviderFactory> {
+    None
+}
+
 
 
 /// Static extension factory discovered by `rcode-build` (`LLM-API-01`, `BLD-API-01`).
@@ -63,13 +224,15 @@ pub fn create_extension() -> CoreResult<Arc<dyn Extension>> {
 
 /// `ProviderRegistry` contributor for the `"llm_providers"` namespace (`LLM-API-01`).
 pub struct LlmProvidersExtension {
-    #[cfg(any(feature = "openai", feature = "anthropic", feature = "openai-compat"))]
-    client: ObservedHttpClient,
-    #[cfg(not(any(feature = "openai", feature = "anthropic", feature = "openai-compat")))]
-    client: reqwest::Client,
     env: Arc<dyn EnvSource>,
-    /// Providers this extension currently owns, used to remove only its own registrations.
-    owned: Mutex<HashMap<String, Arc<dyn LlmProvider>>>,
+}
+
+#[derive(Default)]
+struct ProviderRuntime {
+    client: Mutex<Option<ProviderHttpClient>>,
+    bindings: Mutex<Option<(Arc<BindingRegistry>, OwnerRegistration)>>,
+    configured_owner: Mutex<Option<ConfiguredProviderOwner>>,
+    applied_config_version: Mutex<Option<u64>>,
 }
 
 impl LlmProvidersExtension {
@@ -80,15 +243,200 @@ impl LlmProvidersExtension {
 
     /// Testable constructor with an injectable environment source (`CTR-INV-07`).
     pub fn with_env(env: Arc<dyn EnvSource>) -> CoreResult<Self> {
-        #[cfg(any(feature = "openai", feature = "anthropic", feature = "openai-compat"))]
-        let client = ObservedHttpClient::build(USER_AGENT).map_err(|error| {
+        Ok(Self { env })
+    }
+
+    fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+        mutex
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn runtime(scope: &Scope) -> CoreResult<Arc<ProviderRuntime>> {
+        scope.service::<ProviderRuntime>().ok_or_else(|| {
+            CoreError::Config("llm_providers: provider owner is not initialized".to_string())
+        })
+    }
+
+    fn provider_config(
+        &self,
+        runtime: &ProviderRuntime,
+        snapshot: Arc<ConfigSnapshot>,
+    ) -> CoreResult<Arc<LlmProvidersConfig>> {
+        let (registry, owner) = {
+            let bindings = Self::lock(&runtime.bindings);
+            let Some((registry, owner)) = bindings.as_ref() else {
+                return Err(CoreError::Config(
+                    "llm_providers: configuration owner is not initialized".to_string(),
+                ));
+            };
+            (Arc::clone(registry), owner.clone())
+        };
+        config_bindings::evaluate(&registry, &owner, snapshot)
+    }
+
+    fn client(&self, runtime: &ProviderRuntime) -> CoreResult<ProviderHttpClient> {
+        let mut client = Self::lock(&runtime.client);
+        if let Some(client) = client.as_ref() {
+            return Ok(client.clone());
+        }
+        let created = build_http_client()?;
+        *client = Some(created.clone());
+        Ok(created)
+    }
+
+    fn build_plan(
+        &self,
+        runtime: &ProviderRuntime,
+        config: &LlmProvidersConfig,
+    ) -> CoreResult<Vec<Arc<dyn LlmProvider>>> {
+        if config.providers.is_empty() {
+            return Ok(Vec::new());
+        }
+        let client = self.client(runtime)?;
+        let mut entries: Vec<(&String, &ProviderEntryConfig)> = config.providers.iter().collect();
+        entries.sort_by(|left, right| left.0.cmp(right.0));
+        let mut planned = Vec::with_capacity(entries.len());
+        for (provider_id, entry) in entries {
+            planned.push(self.build_provider(&client, provider_id, entry)?);
+        }
+        Ok(planned)
+    }
+
+    fn build_provider(
+        &self,
+        client: &ProviderHttpClient,
+        provider_id: &str,
+        entry: &ProviderEntryConfig,
+    ) -> CoreResult<Arc<dyn LlmProvider>> {
+        let descriptor = provider_kind_descriptor(&entry.kind).ok_or_else(|| {
+            CoreError::Config(format!(
+                "provider '{provider_id}': unsupported kind '{}'",
+                entry.kind
+            ))
+        })?;
+        let settings = provider_settings(provider_id, entry)?;
+        let factory = descriptor.factory().ok_or_else(|| {
+            CoreError::Config(format!(
+                "provider '{provider_id}': kind '{}' is not enabled in this build",
+                entry.kind
+            ))
+        })?;
+        factory(
+            client.clone(),
+            provider_id,
+            settings,
+            Arc::clone(&self.env),
+            entry.prompt_cache.clone(),
+        )
+    }
+
+    fn apply_config(
+        &self,
+        runtime: &ProviderRuntime,
+        config: &LlmProvidersConfig,
+    ) -> CoreResult<()> {
+        let mut ids: Vec<String> = config.providers.keys().cloned().collect();
+        ids.sort();
+        {
+            let owner = Self::lock(&runtime.configured_owner);
+            let owner = owner.as_ref().ok_or_else(configured_owner_missing)?;
+            owner.validate_ids(&ids).map_err(|_| {
+                CoreError::Config(
+                    "llm_providers: configured provider ID conflicts with a reserved plugin ID"
+                        .to_string(),
+                )
+            })?;
+        }
+        let providers = self.build_plan(runtime, config)?;
+        let owner = Self::lock(&runtime.configured_owner);
+        let owner = owner.as_ref().ok_or_else(configured_owner_missing)?;
+        owner.replace_all(providers)
+    }
+
+    fn refresh(&self, scope: &Scope) -> CoreResult<()> {
+        let runtime = Self::runtime(scope)?;
+        let snapshot = scope.config();
+        let version = snapshot.version();
+        if *Self::lock(&runtime.applied_config_version) == Some(version) {
+            return Ok(());
+        }
+        let config = self.provider_config(&runtime, snapshot)?;
+        self.apply_config(&runtime, &config)?;
+        *Self::lock(&runtime.applied_config_version) = Some(version);
+        Ok(())
+    }
+}
+
+fn configured_owner_missing() -> CoreError {
+    CoreError::Config("llm_providers: configured provider ownership is unavailable".to_string())
+}
+
+fn provider_settings(
+    provider_id: &str,
+    entry: &ProviderEntryConfig,
+) -> CoreResult<ProviderSettings> {
+    let descriptor = provider_kind_descriptor(&entry.kind).ok_or_else(|| {
+        CoreError::Config(format!(
+            "provider '{provider_id}': unsupported kind '{}'",
+            entry.kind
+        ))
+    })?;
+    if !descriptor.enabled() {
+        return Err(CoreError::Config(format!(
+            "provider '{provider_id}': kind '{}' is not enabled in this build",
+            entry.kind
+        )));
+    }
+    let base_url = entry
+        .base_url
+        .clone()
+        .or_else(|| descriptor.default_base_url().map(str::to_string))
+        .ok_or_else(|| {
+            CoreError::Config(format!(
+                "provider '{provider_id}': kind \"{}\" requires an explicit base_url",
+                entry.kind
+            ))
+        })?;
+    let env_name = entry
+        .api_key_env
+        .clone()
+        .or_else(|| descriptor.default_api_key_env().map(str::to_string));
+    let api_key = match (env_name, &entry.api_key) {
+        (Some(env), Some(inline)) => Some(config::ApiKeySource::EnvThenSecret {
+            env,
+            secret: SecretString::from(inline.clone()),
+        }),
+        (Some(env), None) => Some(config::ApiKeySource::Env(env)),
+        (None, Some(inline)) => Some(config::ApiKeySource::Secret(SecretString::from(
+            inline.clone(),
+        ))),
+        (None, None) => None,
+    };
+    Ok(ProviderSettings {
+        base_url,
+        chat_protocol: entry.chat_protocol.clone(),
+        native_context_scope: entry.native_context_scope.clone(),
+        api_key,
+        default_timeout_ms: entry.default_timeout_ms,
+        default_max_retries: entry.default_max_retries,
+        extra_headers: entry.extra_headers.clone(),
+    })
+}
+
+fn build_http_client() -> CoreResult<ProviderHttpClient> {
+    #[cfg(any(feature = "openai", feature = "anthropic", feature = "openai-compat"))]
+    {
+        ObservedHttpClient::build(USER_AGENT).map_err(|error| {
             external(format!(
                 "failed to build shared HTTP client: {}",
                 error.without_url()
             ))
-        })?;
-        #[cfg(not(any(feature = "openai", feature = "anthropic", feature = "openai-compat")))]
-        let client = reqwest::Client::builder()
+        })
+    }
+    #[cfg(not(any(feature = "openai", feature = "anthropic", feature = "openai-compat")))]
+    {
+        reqwest::Client::builder()
             .user_agent(USER_AGENT)
             .build()
             .map_err(|error| {
@@ -96,153 +444,79 @@ impl LlmProvidersExtension {
                     "failed to build shared HTTP client: {}",
                     error.without_url()
                 ))
-            })?;
-        Ok(Self {
-            client,
-            env,
-            owned: Mutex::new(HashMap::new()),
-        })
-    }
-
-    fn owned(&self) -> MutexGuard<'_, HashMap<String, Arc<dyn LlmProvider>>> {
-        self.owned
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
-    fn build_plan(
-        &self,
-        config: &LlmProvidersConfig,
-    ) -> CoreResult<Vec<(String, Arc<dyn LlmProvider>)>> {
-        let mut entries: Vec<(&String, &ProviderEntryConfig)> = config.providers.iter().collect();
-        entries.sort_by(|left, right| left.0.cmp(right.0));
-        let mut planned = Vec::with_capacity(entries.len());
-        for (provider_id, entry) in entries {
-            planned.push((provider_id.clone(), self.build_provider(provider_id, entry)?));
-        }
-        Ok(planned)
-    }
-
-    fn build_provider(
-        &self,
-        provider_id: &str,
-        entry: &ProviderEntryConfig,
-    ) -> CoreResult<Arc<dyn LlmProvider>> {
-        if !kind_enabled(&entry.kind) {
-            return Err(CoreError::Config(format!(
-                "provider '{provider_id}': kind '{}' is not enabled in this build",
-                entry.kind
-            )));
-        }
-        let base_url = entry
-            .base_url
-            .clone()
-            .or_else(|| default_base_url(&entry.kind).map(str::to_string))
-            .ok_or_else(|| {
-                CoreError::Config(format!(
-                    "provider '{provider_id}': kind \"{}\" requires an explicit base_url",
-                    entry.kind
-                ))
-            })?;
-        let env_name = entry
-            .api_key_env
-            .clone()
-            .or_else(|| default_api_key_env(&entry.kind).map(str::to_string));
-        let api_key = match (env_name, &entry.api_key) {
-            (Some(env), Some(inline)) => Some(ApiKeySource::EnvThenSecret {
-                env,
-                secret: SecretString::from(inline.clone()),
-            }),
-            (Some(env), None) => Some(ApiKeySource::Env(env)),
-            (None, Some(inline)) => Some(ApiKeySource::Secret(SecretString::from(inline.clone()))),
-            (None, None) => None,
-        };
-        let settings = ProviderSettings {
-            base_url,
-            chat_protocol: entry.chat_protocol.clone(),
-            native_context_scope: entry.native_context_scope.clone(),
-            api_key,
-            default_timeout_ms: entry.default_timeout_ms,
-            default_max_retries: entry.default_max_retries,
-            extra_headers: entry.extra_headers.clone(),
-        };
-        let env = Arc::clone(&self.env);
-        let prompt_cache = entry.prompt_cache.clone();
-        match entry.kind.as_str() {
-            #[cfg(feature = "openai")]
-            "openai" => Ok(Arc::new(ResponsesProvider::with_client(
-                self.client.clone(),
-                provider_id,
-                settings,
-                ResponsesDialect::Openai,
-                env,
-                prompt_cache,
-            )?)),
-            #[cfg(feature = "openai-compat")]
-            "openai_compat" => Ok(Arc::new(OpenAiCompatProvider::with_client(
-                self.client.clone(),
-                provider_id,
-                settings,
-                env,
-                prompt_cache,
-            )?)),
-            #[cfg(feature = "openai-compat")]
-            "deepseek_responses" => Ok(Arc::new(ResponsesProvider::with_client(
-                self.client.clone(),
-                provider_id,
-                settings,
-                ResponsesDialect::Deepseek,
-                env,
-                prompt_cache,
-            )?)),
-            #[cfg(feature = "anthropic")]
-            "anthropic" => Ok(Arc::new(AnthropicProvider::with_client(
-                self.client.clone(),
-                provider_id,
-                settings,
-                env,
-                prompt_cache,
-            )?)),
-            other => Err(CoreError::Config(format!(
-                "provider '{provider_id}': unsupported kind '{other}'"
-            ))),
-        }
-    }
-
-    /// Rebuilds the configured provider set and applies it without dropping in-flight handles.
-    fn refresh(&self, scope: &Scope) -> CoreResult<()> {
-        let config = load_config(&scope.config())?;
-        let mut planned: HashMap<String, Arc<dyn LlmProvider>> = self
-            .build_plan(&config)?
-            .into_iter()
-            .collect();
-        let registry = scope.get_or_init_service(|| Arc::new(ProviderRegistry::new()));
-        let mut owned = self.owned();
-
-        let retired: Vec<String> = owned
-            .keys()
-            .filter(|provider_id| !planned.contains_key(*provider_id))
-            .cloned()
-            .collect();
-        for provider_id in retired {
-            let Some(ours) = owned.remove(&provider_id) else {
-                continue;
-            };
-            let still_ours = registry
-                .get(&provider_id)
-                .is_some_and(|current| Arc::ptr_eq(&current, &ours));
-            if still_ours {
-                registry.remove(&provider_id);
-            }
-        }
-        for (provider_id, provider) in planned.drain() {
-            registry.upsert(Arc::clone(&provider));
-            owned.insert(provider_id, provider);
-        }
-        Ok(())
+            })
     }
 }
 
+#[cfg(feature = "openai")]
+fn build_openai_provider(
+    client: ProviderHttpClient,
+    provider_id: &str,
+    settings: ProviderSettings,
+    env: Arc<dyn EnvSource>,
+    prompt_cache: Option<PromptCacheConfig>,
+) -> CoreResult<Arc<dyn LlmProvider>> {
+    Ok(Arc::new(ResponsesProvider::with_client(
+        client,
+        provider_id,
+        settings,
+        ResponsesDialect::Openai,
+        env,
+        prompt_cache,
+    )?))
+}
+
+#[cfg(feature = "anthropic")]
+fn build_anthropic_provider(
+    client: ProviderHttpClient,
+    provider_id: &str,
+    settings: ProviderSettings,
+    env: Arc<dyn EnvSource>,
+    prompt_cache: Option<PromptCacheConfig>,
+) -> CoreResult<Arc<dyn LlmProvider>> {
+    Ok(Arc::new(AnthropicProvider::with_client(
+        client,
+        provider_id,
+        settings,
+        env,
+        prompt_cache,
+    )?))
+}
+
+#[cfg(feature = "openai-compat")]
+fn build_openai_compat_provider(
+    client: ProviderHttpClient,
+    provider_id: &str,
+    settings: ProviderSettings,
+    env: Arc<dyn EnvSource>,
+    prompt_cache: Option<PromptCacheConfig>,
+) -> CoreResult<Arc<dyn LlmProvider>> {
+    Ok(Arc::new(OpenAiCompatProvider::with_client(
+        client,
+        provider_id,
+        settings,
+        env,
+        prompt_cache,
+    )?))
+}
+
+#[cfg(feature = "openai-compat")]
+fn build_deepseek_responses_provider(
+    client: ProviderHttpClient,
+    provider_id: &str,
+    settings: ProviderSettings,
+    env: Arc<dyn EnvSource>,
+    prompt_cache: Option<PromptCacheConfig>,
+) -> CoreResult<Arc<dyn LlmProvider>> {
+    Ok(Arc::new(ResponsesProvider::with_client(
+        client,
+        provider_id,
+        settings,
+        ResponsesDialect::Deepseek,
+        env,
+        prompt_cache,
+    )?))
+}
 #[async_trait::async_trait]
 impl Extension for LlmProvidersExtension {
     fn name(&self) -> &str {
@@ -257,51 +531,58 @@ impl Extension for LlmProvidersExtension {
         &["config_loader"]
     }
 
-    /// Providers, endpoints, clients, and credentials are rebuilt from the current
-    /// configuration/environment at startup; nothing is captured or restored (`LLM-API-04`).
     fn checkpoint_participation(&self) -> CheckpointParticipation {
         CheckpointParticipation::Stateless
     }
 
-    /// No external ingress, independent producer loop, or read-only observer is owned here, so
-    /// every phase is a no-op that never aborts caller-owned `complete`/`stream` work
-    /// (`LLM-API-04`, `CORE-API-09`).
     async fn quiesce(&self, _scope: &Scope, _phase: QuiescePhase) -> CoreResult<()> {
         Ok(())
     }
 
     async fn init(&self, scope: &Scope) -> CoreResult<()> {
-        scope
-            .hooks()
-            .register(&HOOK_CONFIG_VALIDATE, 0, validate_hook)?;
-        let config = load_config(&scope.config())?;
-        let planned = self.build_plan(&config)?;
-        let registry = scope.get_or_init_service(|| Arc::new(ProviderRegistry::new()));
-        let mut owned = self.owned();
-        owned.clear();
-        for (provider_id, provider) in planned {
-            registry.upsert(Arc::clone(&provider));
-            owned.insert(provider_id, provider);
-        }
+        let runtime = scope.get_or_init_service(|| Arc::new(ProviderRuntime::default()));
+        let (bindings, binding_owner) = config_bindings::register(scope)?;
+        let registry = scope.get_or_init_service(|| Arc::new(ProviderRegistry::new(scope)));
+        let configured_owner = registry.claim_configured_owner()?;
+        *Self::lock(&runtime.configured_owner) = Some(configured_owner);
+        *Self::lock(&runtime.bindings) =
+            Some((Arc::clone(&bindings), binding_owner.clone()));
+
+        let validation_runtime = Arc::clone(&runtime);
+        scope.hooks().register(&HOOK_CONFIG_VALIDATE, 0, move |_scope, payload| {
+            validate_hook(
+                payload,
+                Arc::clone(&bindings),
+                binding_owner.clone(),
+                Arc::clone(&validation_runtime),
+            )
+        })?;
         Ok(())
+    }
+
+    async fn post_init(&self, scope: &Scope) -> CoreResult<()> {
+        self.refresh(scope)
     }
 
     async fn run(&self, scope: Scope) -> CoreResult<()> {
         let mut receiver = scope
             .event_bus()
             .subscribe(&TOPIC_CONFIG_RELOADED, ScopeFilter::All)?;
+        if let Err(error) = self.refresh(&scope) {
+            tracing::warn!(
+                %error,
+                "llm_providers: failed to reconcile providers after run started"
+            );
+        }
         loop {
             match scope
                 .cancellation()
                 .run_until_cancelled(receiver.recv())
                 .await
             {
-                // Root cancellation ends the extension cleanly (`CTR-INV-01`).
                 None | Some(None) => return Ok(()),
                 Some(Some(_event)) => {
                     if let Err(error) = self.refresh(&scope) {
-                        // A committed snapshot was already validated; keep the active provider
-                        // set unchanged if an unexpected refresh failure occurs.
                         tracing::warn!(
                             %error,
                             "llm_providers: failed to refresh providers after config reload"
@@ -313,46 +594,67 @@ impl Extension for LlmProvidersExtension {
     }
 
     async fn shutdown(&self, scope: &Scope) -> CoreResult<()> {
-        let registry = match scope.service::<ProviderRegistry>() {
-            Some(registry) => registry,
-            None => return Ok(()),
+        let Some(runtime) = scope.service::<ProviderRuntime>() else {
+            return Ok(());
         };
-        let mut owned = self.owned();
-        for (provider_id, ours) in owned.drain() {
-            let still_ours = registry
-                .get(&provider_id)
-                .is_some_and(|current| Arc::ptr_eq(&current, &ours));
-            if still_ours {
-                registry.remove(&provider_id);
-            }
+        let owner = Self::lock(&runtime.configured_owner);
+        match owner.as_ref() {
+            Some(owner) => owner.replace_all(Vec::new()),
+            None => Ok(()),
         }
-        Ok(())
     }
 }
 
-/// `config.validate` gatekeeper for startup and hot reloads (`LLM-API-01`, `LLM-ACC-04`).
+/// Validates the exact candidate without activating or mutating provider registrations.
 fn validate_hook<'a>(
-    _scope: &'a Scope,
     payload: &'a mut ConfigValidationPayload,
+    registry: Arc<BindingRegistry>,
+    owner: OwnerRegistration,
+    runtime: Arc<ProviderRuntime>,
 ) -> BoxFuture<'a, CoreResult<HookOutcome>> {
     Box::pin(async move {
-        match resolve_section(&payload.candidate) {
-            Ok(config) => match validate_config(&config) {
-                Ok(()) => Ok(HookOutcome::Continue),
-                Err(reason) => {
-                    payload.rejection_reason =
-                        Some(format!("{CONFIG_NAMESPACE}: {reason}"));
-                    Ok(HookOutcome::ShortCircuit)
-                }
-            },
+        let graph = match registry.verify() {
+            Ok(graph) => graph,
             Err(error) => {
-                payload.rejection_reason =
-                    Some(format!("{CONFIG_NAMESPACE}: {error}"));
-                Ok(HookOutcome::ShortCircuit)
+                payload.rejection_reason = Some(error.to_string());
+                return Ok(HookOutcome::ShortCircuit);
             }
+        };
+        let config = match config_bindings::evaluate_verified(
+            &owner,
+            &graph,
+            Arc::clone(&payload.candidate),
+        ) {
+            Ok(config) => config,
+            Err(_) => {
+                payload.rejection_reason =
+                    Some("llm_providers: invalid configuration".to_string());
+                return Ok(HookOutcome::ShortCircuit);
+            }
+        };
+        if let Err(reason) = validate_config(&config) {
+            payload.rejection_reason = Some(format!("{CONFIG_NAMESPACE}: {reason}"));
+            return Ok(HookOutcome::ShortCircuit);
         }
+        let mut ids: Vec<String> = config.providers.keys().cloned().collect();
+        ids.sort();
+        let configured_owner = LlmProvidersExtension::lock(&runtime.configured_owner);
+        let Some(configured_owner) = configured_owner.as_ref() else {
+            payload.rejection_reason =
+                Some("llm_providers: configured provider ownership is unavailable".to_string());
+            return Ok(HookOutcome::ShortCircuit);
+        };
+        if configured_owner.validate_ids(&ids).is_err() {
+            payload.rejection_reason = Some(
+                "llm_providers: configured provider ID conflicts with a reserved plugin ID"
+                    .to_string(),
+            );
+            return Ok(HookOutcome::ShortCircuit);
+        }
+        Ok(HookOutcome::Continue)
     })
 }
+
 
 /// `User-Agent` for provider HTTP requests.
 #[allow(dead_code)]
@@ -374,4 +676,116 @@ pub(crate) fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| elapsed.as_millis() as u64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{provider_kind_descriptor, provider_settings, LlmProvidersExtension};
+    use crate::config::{ApiKeySource, EnvSource, ProviderEntryConfig};
+    use rcode_core::{
+        ConfigDocument, ConfigValidationPayload, Extension, HookOutcome, Scope,
+        HOOK_CONFIG_VALIDATE,
+    };
+    use rcode_protocol::ProviderRegistry;
+    use std::sync::Arc;
+
+    struct EmptyEnv;
+
+    impl EnvSource for EmptyEnv {
+        fn get(&self, _name: &str) -> Option<String> {
+            panic!("provider environment is only read at request time")
+        }
+    }
+
+    fn openai_entry() -> ProviderEntryConfig {
+        ProviderEntryConfig {
+            kind: "openai".to_string(),
+            chat_protocol: None,
+            native_context_scope: None,
+            prompt_cache: None,
+            base_url: None,
+            api_key_env: None,
+            api_key: None,
+            default_timeout_ms: None,
+            default_max_retries: None,
+            extra_headers: Default::default(),
+        }
+    }
+
+    #[cfg(feature = "openai")]
+    #[test]
+    fn same_kind_entries_share_static_endpoint_and_environment_defaults() {
+        assert_eq!(
+            provider_kind_descriptor("openai")
+                .expect("static OpenAI descriptor")
+                .feature(),
+            "openai"
+        );
+        let first = provider_settings("first", &openai_entry()).expect("first settings");
+        let second = provider_settings("second", &openai_entry()).expect("second settings");
+        assert_eq!(first.base_url, "https://api.openai.com/v1");
+        assert_eq!(first.base_url, second.base_url);
+        assert_eq!(
+            first.api_key.as_ref().and_then(ApiKeySource::env_name),
+            Some("OPENAI_API_KEY")
+        );
+        assert_eq!(
+            first.api_key.as_ref().and_then(ApiKeySource::env_name),
+            second.api_key.as_ref().and_then(ApiKeySource::env_name)
+        );
+    }
+
+    #[cfg(feature = "openai")]
+    #[tokio::test]
+    async fn invalid_startup_configuration_never_constructs_http_client() {
+        let mut document = ConfigDocument::new();
+        document.insert(
+            super::CONFIG_NAMESPACE.to_string(),
+            serde_json::json!({
+                "providers": {
+                    "broken": { "kind": "openai", "base_url": "not a url" }
+                }
+            }),
+        );
+        let scope = Scope::new_root(document);
+        let extension = LlmProvidersExtension::with_env(Arc::new(EmptyEnv))
+            .expect("construct extension");
+        extension.init(&scope).await.expect("initialize extension");
+
+        let snapshot = scope.config();
+        let mut payload = ConfigValidationPayload {
+            current: Arc::clone(&snapshot),
+            candidate: snapshot,
+            changed_sections: vec![super::CONFIG_NAMESPACE.to_string()],
+            rejection_reason: None,
+        };
+        assert_eq!(
+            scope
+                .hooks()
+                .trigger(&HOOK_CONFIG_VALIDATE, &scope, &mut payload)
+                .await
+                .expect("validation returns a fixed rejection"),
+            HookOutcome::ShortCircuit
+        );
+        assert!(
+            payload
+                .rejection_reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("base_url"))
+        );
+        assert!(LlmProvidersExtension::lock(
+            &scope
+                .service::<super::ProviderRuntime>()
+                .expect("provider runtime")
+                .client
+        )
+        .is_none());
+        assert!(
+            scope
+                .service::<ProviderRegistry>()
+                .expect("provider registry")
+                .list()
+                .is_empty()
+        );
+    }
 }

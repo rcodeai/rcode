@@ -11,6 +11,11 @@
 //! Spec: STR-ACC-01..22
 
 use super::*;
+use rcode_config_contract::{
+    ApplyTiming, BindingGraph, BindingRegistry, Disclosure, EvidenceSet, FieldSourceEvidence,
+    PendingObservation, PersistenceSensitivity, PresentationBatch, PresentationEvidence,
+    PresentationInput, PresentationMetadata, PresentationRequest, PresentationView, SourceFlags,
+};
 use crate::checkpoint::SessionStoreCheckpointParticipant;
 use crate::home::HomeReader;
 use crate::jsonl::{JsonlSessionStore, ListingGate, TransactionGate};
@@ -19,22 +24,26 @@ use crate::locks::shared_session_gate;
 use crate::runtime::{HotSettings, StoreRuntime};
 use rcode_core::{
     CheckpointParticipant, ConfigDocument, ConfigPath, ConfigReloadStatus, ConfigResolutionContext,
-    CoreError, CoreResult, EventEnvelope, EventReceiver, Extension, Scope, ScopeFilter,
-    TOPIC_CONFIG_RELOADED, TOPIC_CONFIG_RESTART_REQUIRED,
+    ConfigValidationPayload, CoreError, CoreResult, EventEnvelope, EventReceiver, Extension,
+    HookOutcome, Scope, ScopeFilter, HOOK_CONFIG_VALIDATE, TOPIC_CONFIG_RELOADED,
+    TOPIC_CONFIG_RESTART_REQUIRED,
 };
 use rcode_protocol::{
     project_turn_status_value, AgentId, ChildConversation, ContextMode, DialogMessage,
-    NativeContinuationDialect, ProviderContinuation, Role, SessionController, SessionId,
-    SessionMeta, SessionStore, ThinkingDisplay, TokenMeasurements, ToolCallRequest, ToolCallResult,
-    TurnCompletionStatus, TurnId, TurnMetricsRecord, TurnMetricsSummary, TurnMetricsTotals,
-    TurnStreamOutputMetrics, PROVIDER_CONTINUATION_KEY, THINKING_DISPLAY_KEY,
-    TOOL_RESULT_IS_ERROR_KEY, TOOL_RESULT_OUTCOME_KEY, TOOL_RESULT_OUTCOME_UNKNOWN,
+    ModelFieldPatch, ModelSpec, NativeContinuationDialect, OperationContext, OperationResult,
+    ProviderContinuation, Role, SessionCloseOutcome, SessionController, SessionDeleteOutcome,
+    SessionId, SessionMeta, SessionModelConfig, SessionModelPatch, SessionStore,
+    StoreDeleteOutcome, StoreModelPatchOutcome, ThinkingDisplay, TokenMeasurements, ToolCallRequest,
+    ToolCallResult, TurnCancelOutcome, TurnCompletionStatus, TurnCompletedEvent, TurnId,
+    TurnMetricsRecord, TurnMetricsSummary, TurnMetricsTotals, TurnStreamOutputMetrics,
+    PROVIDER_CONTINUATION_KEY, THINKING_DISPLAY_KEY, TOOL_RESULT_IS_ERROR_KEY,
+    TOOL_RESULT_OUTCOME_KEY, TOOL_RESULT_OUTCOME_UNKNOWN,
 };
 use rcode_protocol::prompt_cache::{
     PromptCacheBinding, PromptCacheStrategy, SessionPromptCache, MAX_PROMPT_CACHE_BYTES,
 };
 use serde_json::{json, Map, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
@@ -116,11 +125,46 @@ async fn setup(config: SessionStoreConfig) -> Harness {
     setup_document(document(&config)).await
 }
 
+async fn validate_startup(scope: &Scope) -> CoreResult<()> {
+    let snapshot = scope.config();
+    let mut payload = ConfigValidationPayload {
+        current: Arc::clone(&snapshot),
+        candidate: snapshot,
+        changed_sections: Vec::new(),
+        rejection_reason: None,
+    };
+    match scope
+        .hooks()
+        .trigger(&HOOK_CONFIG_VALIDATE, scope, &mut payload)
+        .await?
+    {
+        HookOutcome::Continue => Ok(()),
+        HookOutcome::ShortCircuit => Err(CoreError::ConfigReloadRejected {
+            reason: payload
+                .rejection_reason
+                .unwrap_or_else(|| "startup configuration validation was rejected".to_string()),
+        }),
+    }
+}
+
+async fn start_extension(extension: &SessionStoreExtension, scope: &Scope) -> CoreResult<()> {
+    extension.init(scope).await?;
+    let result = async {
+        validate_startup(scope).await?;
+        scope.config_store().freeze_startup()?;
+        extension.post_init(scope).await
+    }
+    .await;
+    if result.is_err() {
+        let _ = extension.shutdown(scope).await;
+    }
+    result
+}
+
 async fn setup_document(initial: ConfigDocument) -> Harness {
     let scope = Scope::new_root(initial);
     let extension = Arc::new(SessionStoreExtension::new());
-    extension.init(&scope).await.expect("extension init");
-    scope.config_store().freeze_startup().expect("freeze config store");
+    start_extension(&extension, &scope).await.expect("extension startup");
     let store = scope
         .require_service::<dyn SessionStore>()
         .expect("SessionStore service registered");
@@ -130,12 +174,53 @@ async fn setup_document(initial: ConfigDocument) -> Harness {
 async fn setup_with_home(config: SessionStoreConfig, home: HomeReader) -> Harness {
     let scope = Scope::new_root(document(&config));
     let extension = Arc::new(SessionStoreExtension::with_home_reader(home));
-    extension.init(&scope).await.expect("extension init");
-    scope.config_store().freeze_startup().expect("freeze config store");
+    start_extension(&extension, &scope).await.expect("extension startup");
     let store = scope
         .require_service::<dyn SessionStore>()
         .expect("SessionStore service registered");
     Harness { scope, extension, store }
+}
+
+fn make_presentation_batch(
+    scope: &Scope,
+    graph: &BindingGraph,
+    metadata: PresentationMetadata,
+    include_source: bool,
+) -> PresentationBatch {
+    let snapshot = scope.config();
+    let field_sources = if include_source {
+        metadata
+            .field_closure()
+            .iter()
+            .map(|field| FieldSourceEvidence {
+                path: *field.path(),
+                source: SourceFlags {
+                    file: true,
+                    ..SourceFlags::default()
+                },
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let evidence = EvidenceSet::new(
+        field_sources,
+        Some(PendingObservation::from_core_admission(
+            Arc::clone(&snapshot),
+            scope.config_store().pending_restart_paths(),
+        )),
+    );
+    let input = PresentationInput::from_selected_view(
+        PresentationView::Effective,
+        Arc::clone(&snapshot),
+        PresentationEvidence::from_exact_view(Arc::clone(&snapshot), evidence),
+    );
+    let request = PresentationRequest {
+        view: PresentationView::Effective,
+        metadata,
+    };
+    PresentationBatch::new(vec![(request, input)], graph.clone())
+        .expect("valid presentation batch")
 }
 
 fn spawn_run(
@@ -216,6 +301,13 @@ fn prompt_cache_record_with_usage(
     }
 }
 
+fn snapshot_controller_error() -> CoreError {
+    CoreError::External {
+        extension: "session_store_tests".to_string(),
+        message: "the snapshot controller does not execute session actions".to_string(),
+    }
+}
+
 #[derive(Clone)]
 struct SnapshotSessionController {
     active: Vec<SessionMeta>,
@@ -225,41 +317,95 @@ struct SnapshotSessionController {
 impl SessionController for SnapshotSessionController {
     async fn create_session(
         &self,
+        _operation: OperationContext,
         _title: Option<String>,
         _tags: Vec<String>,
         _metadata: BTreeMap<String, String>,
-    ) -> CoreResult<SessionMeta> {
-        Err(CoreError::External {
-            extension: "session_store_tests".to_string(),
-            message: "session creation is unsupported by the snapshot controller".to_string(),
-        })
+    ) -> CoreResult<OperationResult<SessionMeta>> {
+        Err(snapshot_controller_error())
     }
 
     async fn list_active_sessions(&self) -> CoreResult<Vec<SessionMeta>> {
         Ok(self.active.clone())
     }
 
-    async fn attach_session(&self, session_id: &SessionId) -> CoreResult<SessionMeta> {
-        self.active
+    async fn attach_session(
+        &self,
+        operation: OperationContext,
+        session_id: &SessionId,
+    ) -> CoreResult<OperationResult<SessionMeta>> {
+        let meta = self
+            .active
             .iter()
             .find(|meta| &meta.session_id == session_id)
             .cloned()
-            .ok_or_else(|| CoreError::External {
-                extension: "session_store_tests".to_string(),
-                message: "session is not in the snapshot".to_string(),
-            })
+            .ok_or_else(snapshot_controller_error)?;
+        Ok(OperationResult {
+            operation_id: operation.operation_id().clone(),
+            outcome: meta,
+        })
     }
 
-    async fn close_session(&self, _session_id: &SessionId, _reason: String) -> CoreResult<()> {
-        Ok(())
+    async fn close_session(
+        &self,
+        _operation: OperationContext,
+        _session_id: &SessionId,
+        _reason: String,
+    ) -> CoreResult<OperationResult<SessionCloseOutcome>> {
+        Err(snapshot_controller_error())
+    }
+
+    async fn delete_session_confirmed(
+        &self,
+        _operation: OperationContext,
+        _session_id: &SessionId,
+    ) -> CoreResult<OperationResult<SessionDeleteOutcome>> {
+        Err(snapshot_controller_error())
+    }
+
+    async fn update_session_metadata(
+        &self,
+        _operation: OperationContext,
+        _session_id: &SessionId,
+        _metadata: BTreeMap<String, String>,
+    ) -> CoreResult<OperationResult<SessionMeta>> {
+        Err(snapshot_controller_error())
+    }
+
+    async fn patch_session_model(
+        &self,
+        _operation: OperationContext,
+        _session_id: &SessionId,
+        _patch: SessionModelPatch,
+    ) -> CoreResult<OperationResult<StoreModelPatchOutcome>> {
+        Err(snapshot_controller_error())
     }
 
     async fn cancel_turn(
         &self,
+        _operation: OperationContext,
         _session_id: &SessionId,
         _turn_id: Option<&TurnId>,
-    ) -> CoreResult<bool> {
-        Ok(false)
+    ) -> CoreResult<OperationResult<TurnCancelOutcome>> {
+        Err(snapshot_controller_error())
+    }
+
+    async fn submit_turn_and_wait(
+        &self,
+        _operation: OperationContext,
+        _session_id: &SessionId,
+        _turn_id: TurnId,
+        _input: String,
+        _source_frontend: String,
+    ) -> CoreResult<OperationResult<TurnCompletedEvent>> {
+        Err(snapshot_controller_error())
+    }
+
+    async fn load_turn_metrics_summary(
+        &self,
+        _session_id: &SessionId,
+    ) -> CoreResult<Option<TurnMetricsSummary>> {
+        Ok(None)
     }
 }
 
@@ -652,7 +798,10 @@ async fn exercise_contract(store: &dyn SessionStore) -> Snapshot {
         store.fork_messages(&ghost, &main_agent, &child_agent).await,
         "fork from missing session",
     );
-    store.delete_session(&ghost).await.expect("delete missing session is a no-op");
+    assert_eq!(
+        store.delete_session(&ghost).await.expect("delete missing session"),
+        StoreDeleteOutcome::NotFound
+    );
 
     // Missing agents inside an existing session are empty, never errors (`STR-ACC-01`).
     assert!(store
@@ -927,7 +1076,10 @@ async fn exercise_contract(store: &dyn SessionStore) -> Snapshot {
         .is_empty());
 
     // Delete removes metadata plus histories and is idempotent.
-    store.delete_session(&unrelated).await.expect("delete session");
+    assert_eq!(
+        store.delete_session(&unrelated).await.expect("delete session"),
+        StoreDeleteOutcome::Deleted
+    );
     assert_eq!(store.list_sessions().await.expect("list after delete"), vec![main_meta.clone()]);
     assert_external_identity(
         must_complete(store.load_session(&unrelated)).await,
@@ -937,7 +1089,10 @@ async fn exercise_contract(store: &dyn SessionStore) -> Snapshot {
         Err(CoreError::External { extension, .. }) => assert_eq!(extension, "session_store"),
         other => panic!("load deleted session: expected External, got {other:?}"),
     }
-    store.delete_session(&unrelated).await.expect("delete missing session");
+    assert_eq!(
+        store.delete_session(&unrelated).await.expect("delete missing session"),
+        StoreDeleteOutcome::NotFound
+    );
     let recreated = rich_meta(&unrelated, 900);
     store.create_session(recreated.clone()).await.expect("recreate session");
     assert!(store
@@ -966,53 +1121,52 @@ async fn extension_identity_and_required_section() {
     assert!(extension.depends_on().is_empty());
     assert_eq!(extension.after(), &["config_loader"][..]);
 
-    // The section is required: absence is a Config error and registers no service.
+    // The facade is registered during init but stays safe and inactive until validated startup.
     let scope = Scope::new_root(ConfigDocument::new());
-    let error = SessionStoreExtension::new()
-        .init(&scope)
-        .await
-        .expect_err("missing section must fail");
-    assert!(matches!(error, CoreError::Config(_)));
-    assert!(scope.service::<dyn SessionStore>().is_none());
+    let extension = Arc::new(SessionStoreExtension::new());
+    extension.init(&scope).await.expect("extension init");
+    let store = scope.require_service::<dyn SessionStore>().expect("SessionStore facade");
+    assert!(extension.runtime_handle().is_none());
+    assert!(matches!(
+        store.list_sessions().await,
+        Err(CoreError::InvalidLifecycleState { .. })
+    ));
+    let error = validate_startup(&scope).await.expect_err("missing section is rejected");
+    assert!(matches!(error, CoreError::ConfigReloadRejected { .. }));
+    assert!(extension.runtime_handle().is_none());
+    extension.shutdown(&scope).await.expect("rollback shutdown");
+    let same_store = scope.require_service::<dyn SessionStore>().expect("facade remains visible");
+    assert!(Arc::ptr_eq(&store, &same_store));
 
-    // A required section selecting Memory initializes without touching the home directory.
+    // A required section selecting Memory activates without touching a storage directory.
     let harness = setup(memory_config()).await;
     assert!(harness.scope.service::<dyn SessionStore>().is_some());
 }
 
 #[tokio::test]
 async fn required_fields_and_optional_defaults() {
-    // `backend` is required (no serde default).
-    let scope = Scope::new_root(raw_document(json!({"fsync_on_append": false})));
-    let error = SessionStoreExtension::new()
-        .init(&scope)
-        .await
-        .expect_err("missing backend must fail");
-    assert!(matches!(error, CoreError::Config(_)));
-
-    // `fsync_on_append` is required (no serde default).
-    let scope = Scope::new_root(raw_document(json!({"backend": "memory"})));
-    let error = SessionStoreExtension::new()
-        .init(&scope)
-        .await
-        .expect_err("missing fsync_on_append must fail");
-    assert!(matches!(error, CoreError::Config(_)));
-
-    let scope = Scope::new_root(raw_document(
+    // `backend`, `fsync_on_append`, and a recognized backend tag are checked during startup
+    // validation, before post-init can create or open the backend.
+    for section in [
+        json!({"fsync_on_append": false}),
+        json!({"backend": "memory"}),
         json!({"backend": "sqlite", "fsync_on_append": false}),
-    ));
-    let error = SessionStoreExtension::new()
-        .init(&scope)
-        .await
-        .expect_err("unknown backend must fail");
-    assert!(matches!(error, CoreError::Config(_)));
+    ] {
+        let scope = Scope::new_root(raw_document(section));
+        let extension = SessionStoreExtension::new();
+        let error = start_extension(&extension, &scope)
+            .await
+            .expect_err("invalid required fields must fail startup validation");
+        assert!(matches!(error, CoreError::ConfigReloadRejected { .. }));
+        assert!(extension.runtime_handle().is_none());
+    }
 
     // `data_dir` / `max_messages_per_context` may be omitted for Memory.
     let scope = Scope::new_root(raw_document(
         json!({"backend": "memory", "fsync_on_append": false}),
     ));
     let extension = SessionStoreExtension::new();
-    extension.init(&scope).await.expect("memory with optional fields omitted");
+    start_extension(&extension, &scope).await.expect("memory with optional fields omitted");
     let store = scope.require_service::<dyn SessionStore>().expect("service");
     let session = SessionId::new("optional-fields");
     let agent = AgentId::new("main");
@@ -1029,9 +1183,10 @@ async fn required_fields_and_optional_defaults() {
         json!({"backend": "jsonl", "fsync_on_append": false}),
     ));
     let extension = SessionStoreExtension::with_home_reader(home_reader(home.path()));
-    extension.init(&scope).await.expect("jsonl home default");
+    start_extension(&extension, &scope).await.expect("jsonl home default");
     let store = scope.require_service::<dyn SessionStore>().expect("service");
     let session = SessionId::new("home-required-fields");
+    let agent = AgentId::new("main");
     store.create_session(rich_meta(&session, 1)).await.expect("create");
     store
         .append_message(&session, &agent, DialogMessage::user("hi", 2))
@@ -1050,19 +1205,250 @@ async fn required_fields_and_optional_defaults() {
 }
 
 #[tokio::test]
+async fn config_contract_preserves_required_defaults_safe_evidence_and_restart_comparators() {
+    let harness = setup_document(raw_document(json!({
+        "backend": "memory",
+        "fsync_on_append": false
+    })))
+    .await;
+    let scope = &harness.scope;
+    let registry = scope
+        .require_service::<BindingRegistry>()
+        .expect("shared binding registry");
+    let graph = registry.verify().expect("verified owner graph");
+    let metadata = registry.presentation_metadata().expect("safe presentation metadata");
+    let names = metadata.iter().map(|item| item.key().name()).collect::<BTreeSet<_>>();
+    assert_eq!(
+        names,
+        [
+            "session_store.backend",
+            "session_store.fsync_on_append",
+            "session_store.max_messages_per_context",
+        ]
+        .into_iter()
+        .collect()
+    );
+
+    let backend_path = ConfigPath::new([CONFIG_NAMESPACE, "backend"]).expect("backend path");
+    let data_dir_path = ConfigPath::new([CONFIG_NAMESPACE, "data_dir"]).expect("data_dir path");
+    let backend_restart = graph
+        .restart_declaration_for_path(&backend_path)
+        .expect("backend restart comparator");
+    let data_dir_restart = graph
+        .restart_declaration_for_path(&data_dir_path)
+        .expect("data_dir restart comparator");
+    assert_eq!(backend_restart.comparator_id, BACKEND_COMPARATOR_ID);
+    assert_eq!(data_dir_restart.comparator_id, DATA_DIR_COMPARATOR_ID);
+
+    let active = raw_document(json!({
+        "backend": "memory",
+        "fsync_on_append": false
+    }));
+    let same_backend = raw_document(json!({
+        "backend": "memory",
+        "fsync_on_append": false
+    }));
+    let switched_backend = raw_document(json!({
+        "backend": "jsonl",
+        "fsync_on_append": false
+    }));
+    assert!(
+        (backend_restart.comparator)(&active, &same_backend, &backend_path)
+            .expect("same backend equivalence")
+    );
+    assert!(
+        !(backend_restart.comparator)(&active, &switched_backend, &backend_path)
+            .expect("backend change comparison")
+    );
+
+    let omitted_data_dir = raw_document(json!({
+        "backend": "memory",
+        "fsync_on_append": false
+    }));
+    let null_data_dir = raw_document(json!({
+        "backend": "memory",
+        "fsync_on_append": false,
+        "data_dir": null
+    }));
+    let trailing_data_dir = raw_document(json!({
+        "backend": "jsonl",
+        "fsync_on_append": false,
+        "data_dir": "/tmp/session-store/"
+    }));
+    let plain_data_dir = raw_document(json!({
+        "backend": "jsonl",
+        "fsync_on_append": false,
+        "data_dir": "/tmp/session-store"
+    }));
+    let different_data_dir = raw_document(json!({
+        "backend": "jsonl",
+        "fsync_on_append": false,
+        "data_dir": "/tmp/other-session-store"
+    }));
+    assert!(
+        (data_dir_restart.comparator)(&omitted_data_dir, &null_data_dir, &data_dir_path)
+            .expect("omitted and null data_dir equivalence")
+    );
+    assert!(
+        (data_dir_restart.comparator)(&trailing_data_dir, &plain_data_dir, &data_dir_path)
+            .expect("lexically equivalent path comparison")
+    );
+    assert!(
+        !(data_dir_restart.comparator)(&plain_data_dir, &different_data_dir, &data_dir_path)
+            .expect("different path comparison")
+    );
+
+    assert_eq!(
+        registry
+            .persistence_sensitivity(&data_dir_path)
+            .expect("data_dir sensitivity"),
+        Some(PersistenceSensitivity::Sensitive)
+    );
+    let unknown_path = ConfigPath::new([CONFIG_NAMESPACE, "not_declared"]).expect("unknown path");
+    assert_eq!(
+        registry
+            .persistence_sensitivity(&unknown_path)
+            .expect("unknown sensitivity"),
+        None
+    );
+
+    let max_metadata = metadata
+        .iter()
+        .find(|item| item.key().name() == "session_store.max_messages_per_context")
+        .expect("safe message-limit presentation")
+        .clone();
+    assert_eq!(max_metadata.field_closure().len(), 1);
+    assert_eq!(
+        max_metadata.field_closure()[0].path().segments(),
+        &[CONFIG_NAMESPACE, "max_messages_per_context"]
+    );
+    let max_rows = make_presentation_batch(scope, &graph, max_metadata, true)
+        .dispatch(scope)
+        .await
+        .expect("message-limit presentation");
+    let max_row = max_rows.first().expect("message-limit row");
+    assert!(matches!(
+        &max_row.default,
+        Disclosure::Known(Some(value)) if value.as_str() == "unlimited"
+    ));
+    assert!(matches!(
+        &max_row.effective,
+        Disclosure::Known(value) if value.as_str() == "unlimited"
+    ));
+    assert_eq!(max_row.apply, Disclosure::Known(ApplyTiming::NextUse));
+    assert_eq!(max_row.pending, Disclosure::Known(false));
+    assert_eq!(
+        max_row.source,
+        Disclosure::Known(SourceFlags {
+            file: true,
+            ..SourceFlags::default()
+        })
+    );
+
+    let fsync_metadata = metadata
+        .iter()
+        .find(|item| item.key().name() == "session_store.fsync_on_append")
+        .expect("safe fsync presentation")
+        .clone();
+    assert_eq!(fsync_metadata.field_closure().len(), 1);
+    assert_eq!(
+        fsync_metadata.field_closure()[0].path().segments(),
+        &[CONFIG_NAMESPACE, "fsync_on_append"]
+    );
+    let fsync_rows = make_presentation_batch(scope, &graph, fsync_metadata, true)
+        .dispatch(scope)
+        .await
+        .expect("fsync presentation");
+    let fsync_row = fsync_rows.first().expect("fsync row");
+    assert!(matches!(&fsync_row.default, Disclosure::Known(None)));
+    assert!(matches!(
+        &fsync_row.effective,
+        Disclosure::Known(value) if value.as_str() == "false"
+    ));
+    assert_eq!(fsync_row.apply, Disclosure::Known(ApplyTiming::NextUse));
+    assert_eq!(fsync_row.pending, Disclosure::Known(false));
+    assert_eq!(
+        fsync_row.source,
+        Disclosure::Known(SourceFlags {
+            file: true,
+            ..SourceFlags::default()
+        })
+    );
+    let backend_metadata = metadata
+        .iter()
+        .find(|item| item.key().name() == "session_store.backend")
+        .expect("safe backend presentation")
+        .clone();
+    let backend_rows = make_presentation_batch(scope, &graph, backend_metadata.clone(), true)
+        .dispatch(scope)
+        .await
+        .expect("backend presentation");
+    let backend_row = backend_rows.first().expect("backend row");
+    assert!(matches!(&backend_row.default, Disclosure::Known(None)));
+    assert!(matches!(
+        &backend_row.effective,
+        Disclosure::Known(value) if value.as_str() == "memory"
+    ));
+    assert_eq!(backend_row.apply, Disclosure::Known(ApplyTiming::Restart));
+    assert_eq!(backend_metadata.field_closure().len(), 1);
+    assert_eq!(
+        backend_metadata.field_closure()[0].path().segments(),
+        &[CONFIG_NAMESPACE, "backend"]
+    );
+    assert_eq!(backend_row.pending, Disclosure::Known(false));
+    assert_eq!(
+        backend_row.source,
+        Disclosure::Known(SourceFlags {
+            file: true,
+            ..SourceFlags::default()
+        })
+    );
+
+    let incomplete_rows = make_presentation_batch(scope, &graph, backend_metadata, false)
+        .dispatch(scope)
+        .await
+        .expect("incomplete evidence dispatch");
+    assert!(
+        incomplete_rows.is_empty(),
+        "config-derived values require complete exact-view evidence"
+    );
+}
+
+#[tokio::test]
+async fn invalid_session_store_section_rejection_is_value_free() {
+    let scope = Scope::new_root(raw_document(json!({
+        "backend": "sensitive-invalid-backend",
+        "fsync_on_append": false
+    })));
+    let extension = SessionStoreExtension::new();
+    let error = start_extension(&extension, &scope)
+        .await
+        .expect_err("invalid section is rejected");
+    let CoreError::ConfigReloadRejected { reason } = error else {
+        panic!("invalid section must be rejected by startup validation");
+    };
+    assert_eq!(reason, invalid_section_message());
+    assert!(!reason.contains("sensitive-invalid-backend"));
+    assert!(extension.runtime_handle().is_none());
+}
+
+#[tokio::test]
 async fn jsonl_missing_home_is_config_error() {
     let config = home_jsonl_config(None);
     let scope = Scope::new_root(document(&config));
     let extension = SessionStoreExtension::with_home_reader(missing_home_reader());
-    let error = extension.init(&scope).await.expect_err("missing home must fail");
+    let error = start_extension(&extension, &scope)
+        .await
+        .expect_err("missing home must fail activation");
     assert!(matches!(error, CoreError::Config(_)));
-    assert!(scope.service::<dyn SessionStore>().is_none());
+    assert!(scope.service::<dyn SessionStore>().is_some());
+    assert!(extension.runtime_handle().is_none());
 
     // An explicit data_dir never consults the home reader.
     let temp = tempfile::tempdir().expect("temp dir");
     let scope = Scope::new_root(document(&jsonl_config(temp.path())));
     let extension = SessionStoreExtension::with_home_reader(missing_home_reader());
-    extension.init(&scope).await.expect("explicit data_dir does not require home");
+    start_extension(&extension, &scope).await.expect("explicit data_dir does not require home");
     assert!(scope.service::<dyn SessionStore>().is_some());
 }
 
@@ -1104,20 +1490,17 @@ async fn explicit_tilde_data_dir_requires_home_but_memory_ignores_it() {
     config.data_dir = Some(PathBuf::from("~/store"));
     let scope = Scope::new_root(document(&config));
     let extension = SessionStoreExtension::with_home_reader(missing_home_reader());
-    let error = extension
-        .init(&scope)
+    let error = start_extension(&extension, &scope)
         .await
         .expect_err("explicit tilde data_dir requires home for jsonl");
-    assert!(matches!(error, CoreError::Config(_)));
-    assert!(scope.service::<dyn SessionStore>().is_none());
+    assert!(matches!(error, CoreError::ConfigReloadRejected { .. }));
+    assert!(extension.runtime_handle().is_none());
 
     let mut memory = memory_config();
     memory.data_dir = Some(PathBuf::from("~/ignored"));
     let scope = Scope::new_root(document(&memory));
-    SessionStoreExtension::with_home_reader(missing_home_reader())
-        .init(&scope)
-        .await
-        .expect("memory keeps ignoring data_dir without home");
+    let extension = SessionStoreExtension::with_home_reader(missing_home_reader());
+    start_extension(&extension, &scope).await.expect("memory ignores data_dir without home");
     assert!(scope.service::<dyn SessionStore>().is_some());
 }
 
@@ -1164,7 +1547,7 @@ async fn memory_prompt_cache_is_process_local_and_excluded_from_checkpoint() {
     let home = missing_home_reader();
     let context = Arc::new(ConfigResolutionContext::new(home()));
     let runtime = Arc::new(
-        StoreRuntime::new(&config, &home, context).expect("memory store runtime"),
+        StoreRuntime::new(&config, context).expect("memory store runtime"),
     );
     let memory = Arc::new(MemorySessionStore::new(runtime));
     let session = SessionId::new("memory-prompt-cache");
@@ -1199,7 +1582,10 @@ async fn memory_prompt_cache_is_process_local_and_excluded_from_checkpoint() {
         .is_empty());
     restored.release().await.expect("release restored lease");
 
-    memory.delete_session(&session).await.expect("delete cache session");
+    assert_eq!(
+        memory.delete_session(&session).await.expect("delete cache session"),
+        StoreDeleteOutcome::Deleted
+    );
     memory.create_session(rich_meta(&session, 2)).await.expect("recreate cache session");
     let recreated = memory.existing_lease(&session).await.expect("lease recreated session");
     assert!(recreated
@@ -1279,7 +1665,10 @@ async fn jsonl_prompt_cache_reopens_and_isolation_survives_fork_and_delete() {
     assert_eq!(lease.load_prompt_cache(&source).await.expect("reopened cache"), expected);
     assert!(lease.load_prompt_cache(&target).await.expect("reopened fork cache").is_empty());
     lease.release().await.expect("release reopened lease");
-    reopened.store.delete_session(&session).await.expect("delete cache session");
+    assert_eq!(
+        reopened.store.delete_session(&session).await.expect("delete cache session"),
+        StoreDeleteOutcome::Deleted
+    );
     assert!(!cache_path.exists(), "session deletion removes the cache sidecar");
 }
 
@@ -2183,7 +2572,10 @@ async fn memory_turn_journal_survives_message_retention_and_is_deleted_with_sess
         Some(expected)
     );
     lease.release().await.expect("release metrics lease");
-    harness.store.delete_session(&session).await.expect("delete metrics session");
+    assert_eq!(
+        harness.store.delete_session(&session).await.expect("delete metrics session"),
+        StoreDeleteOutcome::Deleted
+    );
     harness
         .store
         .create_session(rich_meta(&session, 200))
@@ -2320,7 +2712,10 @@ async fn jsonl_turn_journal_round_trips_and_is_deleted_with_session() {
         "invalid journal operations do not repair or truncate bytes"
     );
     std::fs::write(&journal_path, journal.as_bytes()).expect("restore valid journal bytes");
-    reopened.store.delete_session(&session).await.expect("delete metrics session");
+    assert_eq!(
+        reopened.store.delete_session(&session).await.expect("delete metrics session"),
+        StoreDeleteOutcome::Deleted
+    );
     assert!(!journal_path.exists(), "session deletion removes its turn journal");
     reopened
         .store
@@ -2346,7 +2741,10 @@ async fn memory_child_conversation_registry_is_session_scoped_and_deleted() {
     let (conversation, other_conversation) =
         exercise_child_registry(&*harness.store, &session, &other_session).await;
 
-    harness.store.delete_session(&session).await.expect("delete child registry session");
+    assert_eq!(
+        harness.store.delete_session(&session).await.expect("delete child registry session"),
+        StoreDeleteOutcome::Deleted
+    );
     harness
         .store
         .create_session(rich_meta(&session, 300))
@@ -2486,11 +2884,14 @@ async fn jsonl_child_conversation_registry_is_durable_and_fail_closed() {
     }
 
     std::fs::write(&registry_path, &original).expect("restore valid child registry");
-    reopened
-        .store
-        .delete_session(&session)
-        .await
-        .expect("delete child registry session");
+    assert_eq!(
+        reopened
+            .store
+            .delete_session(&session)
+            .await
+            .expect("delete child registry session"),
+        StoreDeleteOutcome::Deleted
+    );
     assert!(!registry_path.exists(), "session deletion removes child registrations");
     reopened
         .store
@@ -4040,8 +4441,8 @@ async fn jsonl_two_instances_serialize_same_session_and_parallelize_distinct() {
     );
 }
 
-/// `delete_session` waits for a held lease, removes only the session directory, and leaves the
-/// sibling lock file at the same path and inode for a re-created session (`STR-ACC-08`,
+/// Concurrent `delete_session` calls wait for the held lease, then report one deletion and one
+/// absence while leaving the stable sibling lock file at the same path and inode (`STR-ACC-08`,
 /// `STR-EXC-05`).
 #[tokio::test]
 async fn jsonl_delete_waits_for_lease_and_preserves_lock_file_identity() {
@@ -4066,10 +4467,23 @@ async fn jsonl_delete_waits_for_lease_and_preserves_lock_file_identity() {
         .append_message(&agent, DialogMessage::user("before-delete", 2))
         .await
         .expect("append under lease");
-    let mut delete = Box::pin(second.store.delete_session(&session));
-    assert_pending(&mut delete, "delete while lease held").await;
+    let mut first_delete = Box::pin(first.store.delete_session(&session));
+    assert_pending(&mut first_delete, "first delete while lease held").await;
+    let mut second_delete = Box::pin(second.store.delete_session(&session));
+    assert_pending(&mut second_delete, "second delete while lease held").await;
     must_complete(lease.release()).await.expect("release lease");
-    must_complete(delete).await.expect("delete after lease release");
+    let (first_outcome, second_outcome) =
+        tokio::join!(must_complete(first_delete), must_complete(second_delete));
+    let outcomes = [
+        first_outcome.expect("first delete outcome"),
+        second_outcome.expect("second delete outcome"),
+    ];
+    assert!(outcomes.contains(&StoreDeleteOutcome::Deleted));
+    assert!(outcomes.contains(&StoreDeleteOutcome::NotFound));
+    assert_eq!(
+        second.store.delete_session(&session).await.expect("repeated delete"),
+        StoreDeleteOutcome::NotFound
+    );
 
     assert!(!session_root.exists(), "delete must remove the session directory");
     assert!(lock_path.exists(), "delete must never unlink the sibling lock file");
@@ -4370,7 +4784,10 @@ async fn jsonl_list_skips_session_deleted_after_enumeration() {
 
     // The vanished entry was already enumerated; delete it through an independent store
     // while the gated listing is suspended before its file type/metadata read.
-    second.delete_session(&vanished).await.expect("delete enumerated session");
+    assert_eq!(
+        second.delete_session(&vanished).await.expect("delete enumerated session"),
+        StoreDeleteOutcome::Deleted
+    );
     gate.release();
     let listed = must_complete(list).await.expect("list task").expect("list sessions");
     assert_eq!(listed, vec![survivor_meta, later_meta]);
@@ -4506,7 +4923,7 @@ async fn direct_jsonl_store(data_dir: &Path) -> JsonlSessionStore {
     let home = missing_home_reader();
     let context = Arc::new(ConfigResolutionContext::new(home()));
     let runtime = Arc::new(
-        StoreRuntime::new(&config, &home, context).expect("jsonl store runtime"),
+        StoreRuntime::new(&config, context).expect("jsonl store runtime"),
     );
     JsonlSessionStore::open(runtime).await.expect("open direct jsonl store")
 }
@@ -4518,7 +4935,7 @@ async fn direct_jsonl_store_with_fsync(data_dir: &Path) -> JsonlSessionStore {
     let home = missing_home_reader();
     let context = Arc::new(ConfigResolutionContext::new(home()));
     let runtime = Arc::new(
-        StoreRuntime::new(&config, &home, context).expect("jsonl store runtime"),
+        StoreRuntime::new(&config, context).expect("jsonl store runtime"),
     );
     JsonlSessionStore::open(runtime).await.expect("open direct fsync jsonl store")
 }
@@ -5985,7 +6402,10 @@ async fn jsonl_session_identity_fences_all_lease_entry_paths() {
                 .session_id,
             case_variant
         );
-        store.delete_session(&case_variant).await.expect("delete distinct case session");
+        assert_eq!(
+            store.delete_session(&case_variant).await.expect("delete distinct case session"),
+            StoreDeleteOutcome::Deleted
+        );
         for (path, bytes) in &durable_bytes {
             assert_eq!(
                 std::fs::read(path).expect("verify original data after distinct-case session"),
@@ -5999,4 +6419,191 @@ async fn jsonl_session_identity_fences_all_lease_entry_paths() {
             original_meta
         );
     }
+}
+fn test_model(raw: &str) -> ModelSpec {
+    ModelSpec::parse(raw).expect("valid test model")
+}
+
+async fn exercise_session_model_patch_contract(
+    store: &dyn SessionStore,
+    session: SessionId,
+) -> SessionMeta {
+    let initial_primary = test_model("initial/primary");
+    let initial_fallbacks = vec![test_model("initial/fallback")];
+    let mut initial_meta = rich_meta(&session, 700);
+    SessionModelConfig {
+        primary: Some(initial_primary),
+        fallbacks: initial_fallbacks,
+    }
+    .apply_to_metadata(&mut initial_meta.metadata);
+    store.create_session(initial_meta.clone()).await.expect("create model-patch session");
+
+    let updated_primary = test_model("updated/primary");
+    let first = store
+        .patch_session_model(
+            &session,
+            SessionModelPatch {
+                primary: ModelFieldPatch::Set(updated_primary.clone()),
+                fallbacks: ModelFieldPatch::Preserve,
+            },
+        )
+        .await
+        .expect("patch primary model");
+    assert!(first.changed);
+    let mut expected_meta = initial_meta.clone();
+    let mut expected_models =
+        SessionModelConfig::from_metadata(&expected_meta.metadata).expect("read initial models");
+    expected_models.primary = Some(updated_primary.clone());
+    expected_models.apply_to_metadata(&mut expected_meta.metadata);
+    assert_eq!(first.meta, expected_meta, "primary patch preserves all omitted data");
+
+    let updated_fallbacks = vec![test_model("updated/fallback"), test_model("backup/fallback")];
+    let second = store
+        .patch_session_model(
+            &session,
+            SessionModelPatch {
+                primary: ModelFieldPatch::Preserve,
+                fallbacks: ModelFieldPatch::Set(updated_fallbacks.clone()),
+            },
+        )
+        .await
+        .expect("patch fallback models");
+    assert!(second.changed);
+    expected_models =
+        SessionModelConfig::from_metadata(&expected_meta.metadata).expect("read updated primary");
+    expected_models.fallbacks = updated_fallbacks.clone();
+    expected_models.apply_to_metadata(&mut expected_meta.metadata);
+    assert_eq!(second.meta, expected_meta, "fallback patch preserves primary and other data");
+
+    let identical = store
+        .patch_session_model(
+            &session,
+            SessionModelPatch {
+                primary: ModelFieldPatch::Set(updated_primary.clone()),
+                fallbacks: ModelFieldPatch::Set(updated_fallbacks.clone()),
+            },
+        )
+        .await
+        .expect("repeat identical model patch");
+    assert!(!identical.changed, "identical values are a no-op");
+    assert_eq!(identical.meta, expected_meta);
+    let preserved = store
+        .patch_session_model(
+            &session,
+            SessionModelPatch {
+                primary: ModelFieldPatch::Preserve,
+                fallbacks: ModelFieldPatch::Preserve,
+            },
+        )
+        .await
+        .expect("preserve both model fields");
+    assert!(!preserved.changed, "preserving both fields is a no-op");
+    assert_eq!(preserved.meta, expected_meta);
+
+    let missing = SessionId::new(format!("{}-missing-target", session.0));
+    assert_external_identity(
+        store
+            .patch_session_model(
+                &missing,
+                SessionModelPatch {
+                    primary: ModelFieldPatch::Set(test_model("missing/target")),
+                    fallbacks: ModelFieldPatch::Preserve,
+                },
+            )
+            .await,
+        "patch model for missing session",
+    );
+    assert_eq!(
+        store.list_sessions().await.expect("list after missing-target patch"),
+        vec![expected_meta.clone()],
+        "patching a missing target never creates it"
+    );
+    expected_meta
+}
+
+#[tokio::test]
+async fn memory_session_model_patches_preserve_disjoint_fields_and_noops() {
+    let harness = setup(memory_config()).await;
+    let session = SessionId::new("memory-model-patch");
+    let expected = exercise_session_model_patch_contract(&*harness.store, session.clone()).await;
+    assert_eq!(
+        harness.store.load_session(&session).await.expect("load patched metadata"),
+        expected
+    );
+}
+
+#[tokio::test]
+async fn jsonl_session_model_patches_preserve_disjoint_fields_and_noops() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let session = SessionId::new("jsonl-model-patch");
+    let harness = setup(jsonl_config(temp.path())).await;
+    let expected = exercise_session_model_patch_contract(&*harness.store, session.clone()).await;
+
+    let metadata_path = temp
+        .path()
+        .join("sessions")
+        .join(session.0.as_str())
+        .join("meta.json");
+    let before_noop = std::fs::read(&metadata_path).expect("read metadata before no-op");
+    let noop = harness
+        .store
+        .patch_session_model(
+            &session,
+            SessionModelPatch {
+                primary: ModelFieldPatch::Preserve,
+                fallbacks: ModelFieldPatch::Preserve,
+            },
+        )
+        .await
+        .expect("no-op patch");
+    assert!(!noop.changed);
+    assert_eq!(noop.meta, expected);
+    assert_eq!(
+        std::fs::read(&metadata_path).expect("read metadata after no-op"),
+        before_noop,
+        "a no-op patch leaves committed metadata bytes unchanged"
+    );
+
+    drop(harness);
+    let reopened = setup(jsonl_config(temp.path())).await;
+    assert_eq!(
+        reopened.store.load_session(&session).await.expect("load reopened metadata"),
+        expected
+    );
+}
+#[tokio::test]
+async fn jsonl_backend_opens_only_after_validation_and_post_init() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let scope = Scope::new_root(document(&jsonl_config(temp.path())));
+    let extension = SessionStoreExtension::new();
+    extension.init(&scope).await.expect("extension init");
+    let service = scope.require_service::<dyn SessionStore>().expect("early service facade");
+    let sessions_dir = temp.path().join("sessions");
+    assert!(!sessions_dir.exists(), "init must not create the JSONL store");
+    assert!(extension.runtime_handle().is_none());
+    assert!(matches!(
+        service.list_sessions().await,
+        Err(CoreError::InvalidLifecycleState { .. })
+    ));
+
+    validate_startup(&scope).await.expect("startup validation");
+    assert!(!sessions_dir.exists(), "validation must not create the JSONL store");
+    scope.config_store().freeze_startup().expect("freeze config store");
+    extension.post_init(&scope).await.expect("activate effective backend");
+    assert!(sessions_dir.is_dir(), "post_init opens the JSONL backend");
+    assert!(extension.runtime_handle().is_some());
+
+    let same_service = scope.require_service::<dyn SessionStore>().expect("same service facade");
+    assert!(Arc::ptr_eq(&service, &same_service));
+    assert!(service.list_sessions().await.expect("active store").is_empty());
+    extension.shutdown(&scope).await.expect("shutdown");
+    assert!(extension.runtime_handle().is_none());
+    assert!(matches!(
+        service.list_sessions().await,
+        Err(CoreError::InvalidLifecycleState { .. })
+    ));
+    assert!(matches!(
+        extension.post_init(&scope).await,
+        Err(CoreError::InvalidLifecycleState { .. })
+    ));
 }

@@ -4,10 +4,15 @@
 
 mod common;
 
-use common::MapEnv;
+use common::{initialize_llm_providers, validate_startup, MapEnv, TestProviderPlugins};
+use rcode_config_contract::{
+    BindingRegistry, PersistenceSensitivity, PresentationBatch,
+    PresentationEvidence, PresentationInput, PresentationRequest, PresentationView,
+};
 use rcode_core::{
-    ConfigDocument, ConfigPath, ConfigReloadOutcome, ConfigReloadStatus, CoreError, CoreResult,
-    Extension, Scope,
+    CheckpointBackend, CheckpointParticipation, ConfigDocument, ConfigPath, ConfigReloadOutcome,
+    ConfigReloadStatus, CoreError, CoreResult, Engine, EngineBuilder, Extension,
+    InMemoryCheckpointBackend, Scope,
 };
 use rcode_llm_providers::{
     create_extension, LlmProvidersConfig, LlmProvidersExtension, PromptCacheConfig,
@@ -84,6 +89,28 @@ fn environment() -> Arc<MapEnv> {
     Arc::new(MapEnv::new(&[("MOCK_CONFIG_KEY", "unused-shape-only")]))
 }
 
+fn build_test_engine(
+    config: ConfigDocument,
+    extensions: Vec<Arc<dyn Extension>>,
+    backend: &Arc<InMemoryCheckpointBackend>,
+) -> Engine {
+    let mut builder = EngineBuilder::new()
+        .with_root_checkpoint_participation(CheckpointParticipation::Stateless)
+        .with_initial_config(config);
+    for extension in extensions {
+        builder = builder
+            .register_arc(extension)
+            .expect("register test extension");
+    }
+    let engine = builder.build().expect("build isolated engine");
+    let backend_service: Arc<dyn CheckpointBackend> = backend.clone();
+    engine
+        .root_scope()
+        .register_service::<dyn CheckpointBackend>(backend_service)
+        .expect("register in-memory checkpoint backend");
+    engine
+}
+
 #[tokio::test]
 async fn factory_exposes_extension_identity_and_ordering() {
     let extension = create_extension().expect("create extension");
@@ -95,22 +122,23 @@ async fn factory_exposes_extension_identity_and_ordering() {
 #[tokio::test]
 async fn init_preserves_third_party_providers_and_reload_upserts_and_removes() {
     let extension = Arc::new(LlmProvidersExtension::with_env(environment()).expect("extension"));
+    let custom: Arc<dyn LlmProvider> = Arc::new(MockProvider::new("custom"));
+    let late: Arc<dyn LlmProvider> = Arc::new(MockProvider::new("late"));
+    let plugins = TestProviderPlugins::new(vec![
+        (Arc::clone(&custom), true),
+        (Arc::clone(&late), false),
+    ]);
     let scope = Scope::new_root(config(&[
         ("alpha", entry("openai", "http://127.0.0.1:9/v1")),
         ("beta", entry("anthropic", "http://127.0.0.1:9/v1")),
     ]));
-    let registry: Arc<ProviderRegistry> =
-        scope.get_or_init_service(|| Arc::new(ProviderRegistry::new()));
-    let custom: Arc<dyn LlmProvider> = Arc::new(MockProvider::new("custom"));
-    registry
-        .register(Arc::clone(&custom))
-        .expect("register third-party provider before init");
-
-    extension.init(&scope).await.expect("initialize extension");
-    scope
-        .config_store()
-        .freeze_startup()
-        .expect("freeze startup configuration");
+    plugins.init(&scope).await.expect("declare plugin providers");
+    initialize_llm_providers(&extension, &scope)
+        .await
+        .expect("initialize configured providers");
+    let registry = scope
+        .service::<ProviderRegistry>()
+        .expect("provider registry service");
     assert_eq!(
         registry.list(),
         vec!["alpha".to_string(), "beta".to_string(), "custom".to_string()]
@@ -126,10 +154,8 @@ async fn init_preserves_third_party_providers_and_reload_upserts_and_removes() {
     let handle = tokio::spawn(async move { runner.run(run_scope).await });
     tokio::task::yield_now().await;
 
-    let late: Arc<dyn LlmProvider> = Arc::new(MockProvider::new("late"));
-    registry
-        .register(Arc::clone(&late))
-        .expect("register third-party provider after init");
+    plugins.enable("late").expect("enable declared late plugin");
+
 
     #[cfg(feature = "openai-compat")]
     let gamma = entry("openai_compat", "http://127.0.0.1:9/v1");
@@ -228,16 +254,50 @@ async fn init_preserves_third_party_providers_and_reload_upserts_and_removes() {
 }
 
 #[tokio::test]
+async fn disabled_plugin_reservation_rejects_configured_provider_hot_reload() {
+    let extension = LlmProvidersExtension::with_env(environment()).expect("extension");
+    let disabled: Arc<dyn LlmProvider> = Arc::new(MockProvider::new("disabled-owner"));
+    let plugins = TestProviderPlugins::new(vec![(disabled, false)]);
+    let scope = Scope::new_root(config(&[]));
+    plugins.init(&scope).await.expect("declare disabled plugin owner");
+    initialize_llm_providers(&extension, &scope)
+        .await
+        .expect("initialize configured provider owner");
+
+    let registry = scope
+        .service::<ProviderRegistry>()
+        .expect("provider registry service");
+    assert!(registry.get("disabled-owner").is_none());
+    let candidate = config(&[(
+        "disabled-owner",
+        entry("openai", "http://127.0.0.1:9/v1"),
+    )]);
+    let error = scope
+        .config_store()
+        .propose_reload(&scope, candidate)
+        .await
+        .expect_err("disabled plugin IDs remain reserved during hot reload");
+    match error {
+        CoreError::ConfigReloadRejected { reason } => {
+            assert!(reason.contains("reserved plugin ID"));
+        }
+        other => panic!("expected ConfigReloadRejected, got {other:?}"),
+    }
+    assert!(registry.get("disabled-owner").is_none());
+    assert!(registry.list().is_empty());
+}
+
+#[tokio::test]
 async fn reload_validation_handles_unrelated_pending_paths() {
     let extension =
         Arc::new(LlmProvidersExtension::with_env(environment()).expect("extension"));
     let mut initial = config(&[("alpha", entry("openai", "http://127.0.0.1:9/v1"))]);
     initial.insert("unrelated".to_string(), json!({"mode": "a"}));
     let scope = Scope::new_root(initial);
-    let registry: Arc<ProviderRegistry> =
-        scope.get_or_init_service(|| Arc::new(ProviderRegistry::new()));
-
     extension.init(&scope).await.expect("initialize extension");
+    validate_startup(&scope)
+        .await
+        .expect("validate startup configuration");
     let pending_path = ConfigPath::new(["unrelated", "mode"]).expect("valid pending path");
     scope
         .config_store()
@@ -247,6 +307,11 @@ async fn reload_validation_handles_unrelated_pending_paths() {
         .config_store()
         .freeze_startup()
         .expect("freeze startup configuration");
+
+    extension.post_init(&scope).await.expect("activate providers");
+    let registry = scope
+        .service::<ProviderRegistry>()
+        .expect("provider registry service");
 
     let runner = Arc::clone(&extension);
     let run_scope = scope.clone();
@@ -317,7 +382,7 @@ async fn reload_validation_handles_unrelated_pending_paths() {
 }
 
 #[tokio::test]
-async fn init_rejects_invalid_startup_configuration() {
+async fn startup_validation_rejects_invalid_configuration_before_activation() {
     let extension = LlmProvidersExtension::with_env(environment()).expect("extension");
     let scope = Scope::new_root(config(&[(
         "broken",
@@ -335,19 +400,23 @@ async fn init_rejects_invalid_startup_configuration() {
         },
     )]));
 
-    let error = extension
-        .init(&scope)
+    extension.init(&scope).await.expect("register validation hook");
+    let error = validate_startup(&scope)
         .await
-        .expect_err("invalid startup config fails init");
+        .expect_err("invalid startup config fails validation before activation");
     match error {
-        CoreError::Config(message) => assert!(message.contains("base_url")),
-        other => panic!("expected CoreError::Config, got {other:?}"),
+        CoreError::ConfigReloadRejected { reason } => {
+            assert!(reason.contains("base_url"));
+        }
+        other => panic!("expected ConfigReloadRejected, got {other:?}"),
     }
     assert!(
         scope
             .service::<ProviderRegistry>()
-            .map_or(true, |registry| registry.list().is_empty()),
-        "failed init registers no providers"
+            .expect("provider registry")
+            .list()
+            .is_empty(),
+        "failed startup validation registers no providers"
     );
 }
 
@@ -355,11 +424,9 @@ async fn init_rejects_invalid_startup_configuration() {
 async fn config_validate_rejects_unsupported_kinds_and_bad_timeouts() {
     let extension = LlmProvidersExtension::with_env(environment()).expect("extension");
     let scope = Scope::new_root(config(&[]));
-    extension.init(&scope).await.expect("initialize extension");
-    scope
-        .config_store()
-        .freeze_startup()
-        .expect("freeze startup configuration");
+    initialize_llm_providers(&extension, &scope)
+        .await
+        .expect("initialize extension");
 
     let bad_kind = config(&[(
         "mystery",
@@ -584,11 +651,9 @@ async fn reload_rejects_positional_prompt_cache_without_replacing_provider() {
         "openai",
         entry("openai", "https://api.openai.com/v1"),
     )]));
-    extension.init(&scope).await.expect("initialize extension");
-    scope
-        .config_store()
-        .freeze_startup()
-        .expect("freeze startup configuration");
+    initialize_llm_providers(&extension, &scope)
+        .await
+        .expect("initialize extension");
 
     let registry = scope
         .service::<ProviderRegistry>()
@@ -618,4 +683,132 @@ async fn reload_rejects_positional_prompt_cache_without_replacing_provider() {
         .get("openai")
         .expect("invalid reload keeps the current provider");
     assert!(Arc::ptr_eq(&current, &original));
+}
+
+#[tokio::test]
+async fn provider_presentation_withholds_dynamic_settings_with_unknown_evidence() {
+    let extension = LlmProvidersExtension::with_env(environment()).expect("extension");
+    let mut configured = entry("openai", "https://endpoint-secret.invalid/private-path");
+    configured.api_key = Some("provider-secret-sentinel".to_string());
+    configured
+        .extra_headers
+        .insert("X-Secret-Sentinel".to_string(), "header-secret-sentinel".to_string());
+    let scope = Scope::new_root(config(&[("configured", configured)]));
+    extension.init(&scope).await.expect("initialize extension");
+
+    let bindings = scope
+        .service::<BindingRegistry>()
+        .expect("owner binding registry");
+    let graph = bindings.verify().expect("verified owner graph");
+    let metadata = graph
+        .presentation_metadata_iter()
+        .find(|metadata| metadata.key().name() == "llm_providers")
+        .expect("provider presentation metadata")
+        .clone();
+    let snapshot = scope.config();
+    let batch = PresentationBatch::new(
+        vec![(
+            PresentationRequest {
+                view: PresentationView::Effective,
+                metadata,
+            },
+            PresentationInput::from_selected_view(
+                PresentationView::Effective,
+                Arc::clone(&snapshot),
+                PresentationEvidence::unknown(),
+            ),
+        )],
+        graph,
+    )
+    .expect("build unknown-evidence batch");
+    assert!(
+        batch
+            .dispatch(&scope)
+            .await
+            .expect("unknown evidence is withheld")
+            .is_empty()
+    );
+    assert_eq!(
+        bindings
+            .persistence_sensitivity(
+                &ConfigPath::new(["llm_providers"]).expect("exact provider section path"),
+            )
+            .expect("provider field sensitivity"),
+        Some(PersistenceSensitivity::Credential),
+    );
+}
+
+#[tokio::test]
+async fn shared_provider_extension_keeps_two_engine_owners_root_local() {
+    let shared = Arc::new(
+        LlmProvidersExtension::with_env(environment()).expect("construct shared extension"),
+    );
+    let extension_a: Arc<dyn Extension> = shared.clone();
+    let extension_b: Arc<dyn Extension> = shared.clone();
+    let reserved_a: Arc<dyn LlmProvider> = Arc::new(MockProvider::new("reserved-a"));
+    let reserved_b: Arc<dyn LlmProvider> = Arc::new(MockProvider::new("reserved-b"));
+    let plugin_a: Arc<dyn Extension> = Arc::new(TestProviderPlugins::new(vec![(
+        reserved_a,
+        false,
+    )]));
+    let plugin_b: Arc<dyn Extension> = Arc::new(TestProviderPlugins::new(vec![(
+        reserved_b,
+        false,
+    )]));
+    let backend_a = Arc::new(InMemoryCheckpointBackend::new());
+    let backend_b = Arc::new(InMemoryCheckpointBackend::new());
+    let engine_a = build_test_engine(
+        config(&[(
+            "provider-a",
+            entry("openai", "http://127.0.0.1:9/v1"),
+        )]),
+        vec![extension_a, plugin_a],
+        &backend_a,
+    );
+    let engine_b = build_test_engine(
+        config(&[(
+            "provider-b",
+            entry("openai", "http://127.0.0.1:9/v1"),
+        )]),
+        vec![extension_b, plugin_b],
+        &backend_b,
+    );
+
+    engine_a.init().await.expect("initialize first engine");
+    engine_b.init().await.expect("initialize second engine");
+    let scope_a = engine_a.root_scope();
+    let registry_a = scope_a
+        .service::<ProviderRegistry>()
+        .expect("first provider registry");
+    let registry_b = engine_b
+        .root_scope()
+        .service::<ProviderRegistry>()
+        .expect("second provider registry");
+    assert!(registry_a.get("provider-a").is_some());
+    assert!(registry_b.get("provider-b").is_some());
+
+    let candidate = config(&[(
+        "reserved-a",
+        entry("openai", "http://127.0.0.1:9/v1"),
+    )]);
+    let error = scope_a
+        .config_store()
+        .propose_reload(&scope_a, candidate)
+        .await
+        .expect_err("the first root's disabled plugin ID remains reserved");
+    match error {
+        CoreError::ConfigReloadRejected { reason } => {
+            assert!(reason.contains("reserved plugin ID"));
+        }
+        other => panic!("expected ConfigReloadRejected, got {other:?}"),
+    }
+
+    engine_a.shutdown().await.expect("shut down first engine");
+    assert!(registry_a.get("provider-a").is_none());
+    assert!(
+        registry_b.get("provider-b").is_some(),
+        "shutting down the first root leaves the second root's providers installed"
+    );
+    engine_b.shutdown().await.expect("shut down second engine");
+    assert!(registry_b.get("provider-b").is_none());
 }

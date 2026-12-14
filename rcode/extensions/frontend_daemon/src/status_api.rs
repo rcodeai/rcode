@@ -5,17 +5,16 @@
 use rcode_core::{CoreError, CoreResult, ConfigSnapshot, Scope, ScopeId};
 use rcode_protocol::{
     project_status_value, project_turn_status_value, safe_status_title, scan_status_template,
-    status_template_from_raw, status_value_needs_summary, turn_status_value_needs_metrics,
+    status_template_from_raw, status_value_demand, turn_status_value_needs_metrics,
     LiveSessionStatus, SessionController, SessionId, SessionMeta, StatusDisplayInput,
-    StatusTemplateError, StatusTemplateToken, TurnMetricsSummary, DEFAULT_BOTTOM_STATUS_TEMPLATE,
-    DEFAULT_TOP_STATUS_TEMPLATE, DEFAULT_TURN_FOOTER_TEMPLATE,
+    StatusTemplateError, StatusTemplateToken, StatusValueDemand, TurnMetricsSummary,
+    DEFAULT_BOTTOM_STATUS_TEMPLATE, DEFAULT_TOP_STATUS_TEMPLATE, DEFAULT_TURN_FOOTER_TEMPLATE,
 };
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
 const SESSION_CONTROLLER_UNAVAILABLE: &str = "session controller unavailable";
 const STORED_SESSIONS_UNAVAILABLE: &str = "stored sessions unavailable";
-const SESSION_ATTACH_FAILED: &str = "session attachment failed";
 const STATUS_TEMPLATE_UNAVAILABLE: &str = "status template unavailable";
 const STATUS_TARGET_NOT_LIVE: &str = "status target is not live";
 const LIVE_STATUS_UNAVAILABLE: &str = "live status unavailable";
@@ -58,23 +57,18 @@ pub(crate) async fn read(
 ) -> CoreResult<Value> {
     let config = scope.config();
     let template = selected_template(&config, bar).map_err(|_| fixed_error(STATUS_TEMPLATE_UNAVAILABLE))?;
-    let selected_keys = selected_placeholders(&template);
-    let include_background_busy = selected_keys.contains("background_busy");
-    let include_summary = selected_keys
-        .iter()
-        .any(|key| status_value_needs_summary(key));
-    let include_live_session_count = selected_keys.contains("live_session_count");
+    let (selected_keys, demand) = selected_status_values(&template);
 
     let controller = scope
         .service::<dyn SessionController>()
         .ok_or_else(|| fixed_error(SESSION_CONTROLLER_UNAVAILABLE))?;
     let status = controller
-        .read_live_session_status(session_id, include_background_busy)
+        .read_live_session_status(session_id, demand.background_busy_count)
         .await
         .map_err(|_| fixed_error(LIVE_STATUS_UNAVAILABLE))?
         .ok_or_else(|| fixed_error(STATUS_TARGET_NOT_LIVE))?;
 
-    let summary = if include_summary {
+    let summary = if demand.turn_metrics_summary {
         controller
             .load_turn_metrics_summary(session_id)
             .await
@@ -83,12 +77,12 @@ pub(crate) async fn read(
     } else {
         None
     };
-    let active_sessions = if include_live_session_count {
+    let active_sessions = if demand.live_session_count {
         controller.list_active_sessions().await.ok()
     } else {
         None
     };
-    if include_summary || include_live_session_count {
+    if demand.turn_metrics_summary || demand.live_session_count {
         ensure_same_scope(&*controller, session_id, status.scope_id).await?;
     }
     let live_session_count = active_sessions.as_ref().map(|sessions| sessions.len());
@@ -99,6 +93,7 @@ pub(crate) async fn read(
         config.version(),
         summary.as_ref(),
         live_session_count,
+        demand,
     );
     let mut values = BTreeMap::new();
     for key in selected_keys {
@@ -190,15 +185,9 @@ pub(crate) async fn list_stored(scope: &Scope) -> CoreResult<Value> {
     Ok(Value::Array(result))
 }
 
-pub(crate) async fn attach(scope: &Scope, session_id: &SessionId) -> CoreResult<Value> {
-    let controller = scope
-        .service::<dyn SessionController>()
-        .ok_or_else(|| fixed_error(SESSION_CONTROLLER_UNAVAILABLE))?;
-    let session = controller
-        .attach_session(session_id)
-        .await
-        .map_err(|_| fixed_error(SESSION_ATTACH_FAILED))?;
-    Ok(session_projection(&session, std::iter::once(&session.session_id)))
+
+pub(crate) fn project_attached_session(session: &SessionMeta) -> Value {
+    session_projection(session, std::iter::once(&session.session_id))
 }
 
 pub(crate) async fn live_scope(
@@ -279,9 +268,27 @@ fn selected_placeholders(template: &[String]) -> BTreeSet<&str> {
     selected
 }
 
+fn selected_status_values(
+    template: &[String],
+) -> (BTreeSet<&str>, StatusValueDemand) {
+    let mut selected = selected_placeholders(template);
+    let mut demand = StatusValueDemand::default();
+    selected.retain(|key| {
+        let Some(key_demand) = status_value_demand(key) else {
+            return false;
+        };
+        demand = demand.union(key_demand);
+        true
+    });
+    (selected, demand)
+}
+
 fn template_mentions_background_busy(template: &str) -> bool {
     scan_status_template(template).any(|token| {
-        matches!(token, StatusTemplateToken::Placeholder("background_busy"))
+        let StatusTemplateToken::Placeholder(key) = token else {
+            return false;
+        };
+        status_value_demand(key).is_some_and(|demand| demand.background_busy_count)
     })
 }
 
@@ -291,18 +298,39 @@ fn display_input<'a>(
     config_version: u64,
     summary: Option<&'a TurnMetricsSummary>,
     live_session_count: Option<usize>,
+    demand: StatusValueDemand,
 ) -> StatusDisplayInput<'a> {
     StatusDisplayInput {
         session_id: Some(session_id),
-        title: status.title.as_deref(),
-        created_at_ms: Some(status.created_at_ms),
-        busy: Some(status.busy),
-        turn_active: Some(status.turn_active),
-        primary_model: status.primary_model.as_ref(),
-        config_version: Some(config_version),
-        background_busy_count: status.background_busy_count,
-        summary,
-        live_session_count,
+        title: if demand.session_metadata {
+            status.title.as_deref()
+        } else {
+            None
+        },
+        created_at_ms: demand.session_metadata.then_some(status.created_at_ms),
+        busy: demand.session_activity.then_some(status.busy),
+        turn_active: demand.session_activity.then_some(status.turn_active),
+        primary_model: if demand.primary_model {
+            status.primary_model.as_ref()
+        } else {
+            None
+        },
+        config_version: demand.config_version.then_some(config_version),
+        background_busy_count: if demand.background_busy_count {
+            status.background_busy_count
+        } else {
+            None
+        },
+        summary: if demand.turn_metrics_summary {
+            summary
+        } else {
+            None
+        },
+        live_session_count: if demand.live_session_count {
+            live_session_count
+        } else {
+            None
+        },
     }
 }
 

@@ -2,6 +2,7 @@
 //!
 //! Spec: AGT-API-02, AGT-ACC-05, AGT-ACC-15, CTR-INV-04
 
+use crate::config_bindings::{defaults, AgentRuntimeBindings};
 use rcode_core::{
     BoxFuture, ConfigSnapshot, ConfigValidationPayload, CoreError, CoreResult, DurationResolver,
     DurationUnit, HookOutcome, Scope, HOOK_CONFIG_VALIDATE,
@@ -10,6 +11,7 @@ use rcode_protocol::ModelSpec;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 /// Configuration namespace owned by this extension.
 pub const SECTION: &str = "agent_runtime";
@@ -71,23 +73,23 @@ pub struct AgentRuntimeConfig {
 impl Default for AgentRuntimeConfig {
     fn default() -> Self {
         Self {
-            default_provider: "openai".to_string(),
-            default_model: "gpt-4o-mini".to_string(),
+            default_provider: defaults::DEFAULT_PROVIDER.to_string(),
+            default_model: defaults::DEFAULT_MODEL.to_string(),
             fallback_models: Vec::new(),
             subagent_roles: BTreeMap::new(),
             system_prompt: None,
             temperature: None,
             max_tokens: None,
-            request_timeout_ms: 120_000,
-            max_retries: 2,
-            stream_responses: true,
-            max_tool_iterations: 8,
-            max_concurrent_sessions: 8,
-            max_subagent_depth: 3,
-            max_concurrent_subagents: 4,
-            tool_batch_timeout_ms: 120_000,
-            auto_create_session: false,
-            mailbox_capacity: 32,
+            request_timeout_ms: defaults::REQUEST_TIMEOUT_MS,
+            max_retries: defaults::MAX_RETRIES,
+            stream_responses: defaults::STREAM_RESPONSES,
+            max_tool_iterations: defaults::MAX_TOOL_ITERATIONS,
+            max_concurrent_sessions: defaults::MAX_CONCURRENT_SESSIONS,
+            max_subagent_depth: defaults::MAX_SUBAGENT_DEPTH,
+            max_concurrent_subagents: defaults::MAX_CONCURRENT_SUBAGENTS,
+            tool_batch_timeout_ms: defaults::TOOL_BATCH_TIMEOUT_MS,
+            auto_create_session: defaults::AUTO_CREATE_SESSION,
+            mailbox_capacity: defaults::MAILBOX_CAPACITY,
         }
     }
 }
@@ -172,17 +174,6 @@ impl AgentRuntimeConfig {
     }
 }
 
-/// Reads the `"agent_runtime"` section from the latest active snapshot.
-pub(crate) fn read_config(scope: &Scope) -> CoreResult<AgentRuntimeConfig> {
-    read_config_snapshot(&scope.config())
-}
-
-/// Reads the `"agent_runtime"` section from one (possibly pinned) snapshot and applies the
-/// owner-static duration conversion to the raw spellings without mutating the snapshot.
-pub(crate) fn read_config_snapshot(snapshot: &ConfigSnapshot) -> CoreResult<AgentRuntimeConfig> {
-    resolve_section(snapshot)
-}
-
 /// Resolves the owner-static duration fields over a raw section, then deserializes the section
 /// through the ordinary numeric schema. Absent sections use `AgentRuntimeConfig::default()`.
 fn resolve_section(snapshot: &ConfigSnapshot) -> CoreResult<AgentRuntimeConfig> {
@@ -207,28 +198,38 @@ fn resolve_section(snapshot: &ConfigSnapshot) -> CoreResult<AgentRuntimeConfig> 
 /// Registers the `"agent_runtime"` validator for startup validation and atomic hot reload.
 ///
 /// Spec: AGT-API-02, CTR-INV-04
-pub(crate) fn register_validator(scope: &Scope) -> CoreResult<()> {
-    scope
-        .hooks()
-        .register(&HOOK_CONFIG_VALIDATE, 0, validate_section)
+pub(crate) fn register_validator(
+    scope: &Scope,
+    bindings: Arc<AgentRuntimeBindings>,
+) -> CoreResult<()> {
+    scope.hooks().register(&HOOK_CONFIG_VALIDATE, 0, move |_scope, payload| {
+        validate_section(payload, Arc::clone(&bindings))
+    })
 }
 
 fn validate_section<'a>(
-    _scope: &'a Scope,
     payload: &'a mut ConfigValidationPayload,
+    bindings: Arc<AgentRuntimeBindings>,
 ) -> BoxFuture<'a, CoreResult<HookOutcome>> {
     Box::pin(async move {
-        match resolve_section(&payload.candidate) {
-            Ok(config) => {
-                if let Err(error) = config.validate() {
-                    payload.rejection_reason = Some(error.to_string());
-                    return Ok(HookOutcome::ShortCircuit);
-                }
-            }
+        let graph = match bindings.verify() {
+            Ok(graph) => graph,
             Err(error) => {
                 payload.rejection_reason = Some(error.to_string());
                 return Ok(HookOutcome::ShortCircuit);
             }
+        };
+        let config = match bindings.evaluate_with_graph(payload.candidate.clone(), &graph) {
+            Ok(config) => config,
+            Err(error) => {
+                payload.rejection_reason = Some(error.to_string());
+                return Ok(HookOutcome::ShortCircuit);
+            }
+        };
+        if resolve_section(&payload.candidate).is_err() || config.validate().is_err() {
+            payload.rejection_reason =
+                Some("agent_runtime configuration is invalid".to_string());
+            return Ok(HookOutcome::ShortCircuit);
         }
         Ok(HookOutcome::Continue)
     })
@@ -236,7 +237,7 @@ fn validate_section<'a>(
 
 #[cfg(test)]
 mod tests {
-    use super::{read_config_snapshot, resolve_section, validate_section, SECTION};
+    use super::{resolve_section, validate_section, SECTION};
     use rcode_core::{
         ConfigDocument, ConfigValidationPayload, HookOutcome, Scope,
     };
@@ -254,7 +255,7 @@ mod tests {
             "request_timeout_ms": "2m",
             "tool_batch_timeout_ms": "100ms",
         })));
-        let config = read_config_snapshot(&scope.config()).expect("valid duration strings");
+        let config = resolve_section(&scope.config()).expect("valid duration strings");
         assert_eq!(config.request_timeout_ms, 120_000);
         assert_eq!(config.tool_batch_timeout_ms, 100);
 
@@ -274,7 +275,7 @@ mod tests {
         let scope = Scope::new_root(document(json!({
             "request_timeout_ms": 250,
         })));
-        let config = read_config_snapshot(&scope.config()).expect("integer duration");
+        let config = resolve_section(&scope.config()).expect("integer duration");
         assert_eq!(config.request_timeout_ms, 250);
         assert_eq!(
             config.tool_batch_timeout_ms,
@@ -298,7 +299,7 @@ mod tests {
         ] {
             let rendered = value.clone();
             let scope = Scope::new_root(document(json!({ "request_timeout_ms": value })));
-            let error = read_config_snapshot(&scope.config());
+            let error = resolve_section(&scope.config());
             let rejected = match error {
                 Ok(config) => config.validate().is_err(),
                 Err(_) => true,
@@ -321,7 +322,9 @@ mod tests {
             rejection_reason: None,
         };
         let hook_scope = Scope::new_root(ConfigDocument::new());
-        let outcome = validate_section(&hook_scope, &mut payload)
+        let bindings = crate::config_bindings::register(&hook_scope)
+            .expect("register agent runtime config bindings");
+        let outcome = validate_section(&mut payload, bindings)
             .await
             .expect("hook must not return an arbitrary error");
         assert_eq!(outcome, HookOutcome::ShortCircuit);

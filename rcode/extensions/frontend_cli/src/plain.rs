@@ -52,6 +52,14 @@ impl Surface for PlainSurface {
         Ok(())
     }
 
+    async fn write_private(&mut self, text: &str) -> CoreResult<()> {
+        self.write_text(text).await?;
+        if !text.ends_with('\n') {
+            self.write_text("\n").await?;
+        }
+        Ok(())
+    }
+
     async fn finish_stream(&mut self) -> CoreResult<()> {
         self.write_text("\n").await
     }

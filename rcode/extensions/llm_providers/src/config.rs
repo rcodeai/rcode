@@ -268,40 +268,6 @@ impl fmt::Debug for ProviderSettings {
     }
 }
 
-/// Default environment-variable fallback for a built-in provider kind (`LLM-API-02`).
-pub(crate) fn default_api_key_env(kind: &str) -> Option<&'static str> {
-    match kind {
-        "openai" => Some("OPENAI_API_KEY"),
-        "anthropic" => Some("ANTHROPIC_API_KEY"),
-        "deepseek_responses" => Some("DEEPSEEK_API_KEY"),
-        _ => None,
-    }
-}
-
-/// Built-in base URL fallback; `"openai_compat"` intentionally has none.
-pub(crate) fn default_base_url(kind: &str) -> Option<&'static str> {
-    match kind {
-        "openai" => Some("https://api.openai.com/v1"),
-        "anthropic" => Some("https://api.anthropic.com/v1"),
-        "deepseek_responses" => Some("https://api.deepseek.com"),
-        _ => None,
-    }
-}
-
-/// Whether the compiled feature set can serve `kind` (`LLM-API-01`).
-pub(crate) fn kind_enabled(kind: &str) -> bool {
-    match kind {
-        "openai" => cfg!(feature = "openai"),
-        "anthropic" => cfg!(feature = "anthropic"),
-        "openai_compat" => cfg!(feature = "openai-compat"),
-        "deepseek_responses" => cfg!(feature = "openai-compat"),
-        _ => false,
-    }
-}
-
-fn known_kind(kind: &str) -> bool {
-    matches!(kind, "openai" | "anthropic" | "openai_compat" | "deepseek_responses")
-}
 
 /// Validates the whole `"llm_providers"` section, returning a human-readable rejection reason.
 ///
@@ -315,25 +281,34 @@ pub(crate) fn validate_config(config: &LlmProvidersConfig) -> Result<(), String>
             return Err("provider ids must not be empty".to_string());
         }
         let kind = entry.kind.as_str();
-        if !known_kind(kind) {
+        let Some(descriptor) = crate::provider_kind_descriptor(kind) else {
+            let expected = crate::provider_kind_names().collect::<Vec<_>>().join(", ");
             return Err(format!(
-                "provider '{provider_id}': unsupported kind '{kind}'; expected openai, anthropic, openai_compat, or deepseek_responses"
+                "provider '{provider_id}': unsupported kind '{kind}'; expected {expected}"
+            ));
+        };
+        if !descriptor.enabled() {
+            return Err(format!(
+                "provider '{provider_id}': kind '{kind}' requires feature '{}' which is not enabled in this build",
+                descriptor.feature()
             ));
         }
-        if !kind_enabled(kind) {
+        if entry.chat_protocol.is_some() && !descriptor.supports_chat_protocol() {
             return Err(format!(
-                "provider '{provider_id}': kind '{kind}' is not enabled in this build"
-            ));
-        }
-        if entry.chat_protocol.is_some() && kind != "openai_compat" {
-            return Err(format!(
-                "provider '{provider_id}': chat_protocol is only valid for kind \"openai_compat\""
+                "provider '{provider_id}': chat_protocol is only valid for kind \"{}\"",
+                descriptor.kind()
             ));
         }
         if let Some(chat_protocol) = entry.chat_protocol.as_deref() {
-            if !matches!(chat_protocol, "generic" | "deepseek" | "kimi") {
+            if !descriptor.supports_chat_protocol_value(chat_protocol) {
+                let expected = descriptor
+                    .chat_protocols()
+                    .iter()
+                    .map(|value| format!("\"{value}\""))
+                    .collect::<Vec<_>>()
+                    .join(", ");
                 return Err(format!(
-                    "provider '{provider_id}': unsupported chat_protocol '{chat_protocol}'; expected \"generic\", \"deepseek\", or \"kimi\""
+                    "provider '{provider_id}': unsupported chat_protocol '{chat_protocol}'; expected {expected}"
                 ));
             }
         }
@@ -358,9 +333,9 @@ pub(crate) fn validate_config(config: &LlmProvidersConfig) -> Result<(), String>
 
         match &entry.base_url {
             Some(base_url) => validate_base_url(provider_id, base_url)?,
-            None if kind == "openai_compat" => {
+            None if descriptor.requires_explicit_base_url() => {
                 return Err(format!(
-                    "provider '{provider_id}': kind \"openai_compat\" requires an explicit base_url"
+                    "provider '{provider_id}': kind \"{kind}\" requires an explicit base_url"
                 ));
             }
             None => {}
@@ -412,12 +387,9 @@ pub(crate) fn validate_base_url(provider_id: &str, base_url: &str) -> Result<(),
     Ok(())
 }
 
-/// Resolves every configured entry's owner-static duration field over the raw section before
-/// ordinary numeric deserialization. The snapshot itself is never mutated.
-pub(crate) fn resolve_section(
-    snapshot: &rcode_core::ConfigSnapshot,
-) -> CoreResult<LlmProvidersConfig> {
-    let Some(section) = snapshot.raw_section(CONFIG_NAMESPACE) else {
+/// Resolves owner-static durations over one raw provider section without mutating it.
+pub(crate) fn resolve_section_value(section: Option<&Value>) -> CoreResult<LlmProvidersConfig> {
+    let Some(section) = section else {
         return Ok(LlmProvidersConfig::default());
     };
     let mut resolved = section.clone();
@@ -450,22 +422,10 @@ pub(crate) fn resolve_section(
     })
 }
 
-/// Loads and validates the current namespace section from a configuration snapshot.
-pub(crate) fn load_config(
-    snapshot: &rcode_core::ConfigSnapshot,
-) -> CoreResult<LlmProvidersConfig> {
-    let config = resolve_section(snapshot)?;
-    validate_config(&config).map_err(CoreError::Config)?;
-    Ok(config)
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{
-        default_api_key_env, default_base_url, kind_enabled, resolve_section, ApiKeySource,
-        EnvSource,
-    };
-    use rcode_core::{ConfigDocument, ConfigValidationPayload, HookOutcome, Scope};
+    use super::{resolve_section_value, ApiKeySource, EnvSource};
+    use rcode_core::{ConfigDocument, Scope};
     use secrecy::SecretString;
     use serde_json::{json, Value};
     use std::collections::HashMap;
@@ -499,7 +459,8 @@ mod tests {
                 "nullable": { "kind": "openai", "default_timeout_ms": null },
             }
         }));
-        let config = resolve_section(&snapshot).expect("valid duration string");
+        let config = resolve_section_value(snapshot.raw_section(crate::CONFIG_NAMESPACE))
+            .expect("valid duration string");
         assert_eq!(
             config.providers["openai"].default_timeout_ms,
             Some(120_000)
@@ -518,7 +479,8 @@ mod tests {
         let snapshot = snapshot(json!({
             "providers": { "openai": { "kind": "openai", "default_timeout_ms": 250 } }
         }));
-        let config = resolve_section(&snapshot).expect("integer duration");
+        let config = resolve_section_value(snapshot.raw_section(crate::CONFIG_NAMESPACE))
+            .expect("integer duration");
         assert_eq!(config.providers["openai"].default_timeout_ms, Some(250));
     }
 
@@ -539,30 +501,20 @@ mod tests {
                 "providers": { "openai": { "kind": "openai", "default_timeout_ms": value } }
             }));
             assert!(
-                resolve_section(&snapshot).is_err(),
+                resolve_section_value(snapshot.raw_section(crate::CONFIG_NAMESPACE)).is_err(),
                 "value must be rejected: {rendered}"
             );
         }
     }
 
-    #[tokio::test]
-    async fn validate_hook_rejects_invalid_timeout_with_a_value_free_reason() {
-        let current = Scope::new_root(ConfigDocument::new()).config();
+    #[test]
+    fn invalid_timeout_resolution_rejects_with_a_value_free_error() {
         let candidate = snapshot(json!({
             "providers": { "openai": { "kind": "openai", "default_timeout_ms": "1.5s" } }
         }));
-        let mut payload = ConfigValidationPayload {
-            current,
-            candidate: std::sync::Arc::new(candidate),
-            changed_sections: vec![crate::CONFIG_NAMESPACE.to_string()],
-            rejection_reason: None,
-        };
-        let hook_scope = Scope::new_root(ConfigDocument::new());
-        let outcome = crate::validate_hook(&hook_scope, &mut payload)
-            .await
-            .expect("hook must not return an arbitrary error");
-        assert_eq!(outcome, HookOutcome::ShortCircuit);
-        let reason = payload.rejection_reason.expect("rejection reason");
+        let error = resolve_section_value(candidate.raw_section(crate::CONFIG_NAMESPACE))
+            .expect_err("invalid duration is rejected");
+        let reason = error.to_string();
         assert!(reason.contains("default_timeout_ms"));
         assert!(reason.contains("invalid_syntax"));
         assert!(!reason.contains("1.5s"));
@@ -571,7 +523,8 @@ mod tests {
     #[test]
     fn absent_section_resolves_to_no_providers() {
         let snapshot = Scope::new_root(ConfigDocument::new()).config();
-        let config = resolve_section(&snapshot).expect("absent section");
+        let config = resolve_section_value(snapshot.raw_section(crate::CONFIG_NAMESPACE))
+            .expect("absent section");
         assert!(config.providers.is_empty());
         assert_eq!(serde_json::to_value(&config).unwrap(), json!({ "providers": {} }));
     }
@@ -602,29 +555,38 @@ mod tests {
 
     #[test]
     fn built_in_kind_defaults_are_explicit() {
-        assert_eq!(default_api_key_env("openai"), Some("OPENAI_API_KEY"));
-        assert_eq!(default_api_key_env("anthropic"), Some("ANTHROPIC_API_KEY"));
-        assert_eq!(default_api_key_env("openai_compat"), None);
-        assert_eq!(
-            default_api_key_env("deepseek_responses"),
-            Some("DEEPSEEK_API_KEY")
-        );
+        let openai = crate::provider_kind_descriptor("openai").expect("OpenAI descriptor");
+        let anthropic =
+            crate::provider_kind_descriptor("anthropic").expect("Anthropic descriptor");
+        let compat =
+            crate::provider_kind_descriptor("openai_compat").expect("compat descriptor");
+        let deepseek = crate::provider_kind_descriptor("deepseek_responses")
+            .expect("DeepSeek descriptor");
 
-        assert_eq!(default_base_url("openai"), Some("https://api.openai.com/v1"));
-        assert_eq!(default_base_url("anthropic"), Some("https://api.anthropic.com/v1"));
-        assert_eq!(default_base_url("openai_compat"), None);
+        assert_eq!(openai.default_api_key_env(), Some("OPENAI_API_KEY"));
+        assert_eq!(anthropic.default_api_key_env(), Some("ANTHROPIC_API_KEY"));
+        assert_eq!(compat.default_api_key_env(), None);
+        assert_eq!(deepseek.default_api_key_env(), Some("DEEPSEEK_API_KEY"));
+
+        assert_eq!(openai.default_base_url(), Some("https://api.openai.com/v1"));
         assert_eq!(
-            default_base_url("deepseek_responses"),
+            anthropic.default_base_url(),
+            Some("https://api.anthropic.com/v1")
+        );
+        assert_eq!(compat.default_base_url(), None);
+        assert_eq!(
+            deepseek.default_base_url(),
             Some("https://api.deepseek.com")
         );
 
-        assert_eq!(kind_enabled("openai"), cfg!(feature = "openai"));
-        assert_eq!(kind_enabled("anthropic"), cfg!(feature = "anthropic"));
-        assert_eq!(kind_enabled("openai_compat"), cfg!(feature = "openai-compat"));
-        assert_eq!(
-            kind_enabled("deepseek_responses"),
-            cfg!(feature = "openai-compat")
-        );
-        assert!(!kind_enabled("unknown"));
+        assert_eq!(openai.feature(), "openai");
+        assert_eq!(anthropic.feature(), "anthropic");
+        assert_eq!(compat.feature(), "openai-compat");
+        assert_eq!(deepseek.feature(), "openai-compat");
+        assert_eq!(openai.enabled(), cfg!(feature = "openai"));
+        assert_eq!(anthropic.enabled(), cfg!(feature = "anthropic"));
+        assert_eq!(compat.enabled(), cfg!(feature = "openai-compat"));
+        assert_eq!(deepseek.enabled(), cfg!(feature = "openai-compat"));
+        assert!(crate::provider_kind_descriptor("unknown").is_none());
     }
 }

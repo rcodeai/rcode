@@ -47,6 +47,7 @@ All three standard presets explicitly register exactly one `CheckpointSupport` e
 ### User Presets
 
 Users MAY create custom presets under `presets/<name>/` (or anywhere outside this repository) following the exact same standalone Cargo project layout — achieving 100% zero edits to upstream files when composing custom extensions (`DIR-INV-04`). User presets follow the same checkpoint composition rules: exactly one explicitly registered durable backend (the shared component or a composition-provided implementation), mandatory root participation, the 30,000ms/5,000ms timeout separation, and the `PRE-INV-03` quiescence/publisher-ownership discipline (external-first ingress stop, trusted internal drain window, final internal seal, and root-owned publisher stop/join or encapsulation). Multiple frontends (e.g., `frontend_cli` + `frontend_daemon`) MAY coexist in a single preset (when combined, `frontend_daemon` MUST use a non-stdio transport such as `TcpLoopback` or `UnixSocket` so it does not compete with `frontend_cli` for `stdin`/`stdout`).
+When a preset composes `frontend_daemon`, its event-delivery and notification-subscription behavior is governed by `DMN-API-03`; composition or action initiation alone grants no event entitlement.
 
 ## Child Entry Requirements
 

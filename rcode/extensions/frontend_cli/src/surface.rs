@@ -57,6 +57,8 @@ pub(crate) enum InputEvent {
 pub(crate) struct UiView<'a> {
     pub(crate) config: &'a ResolvedFrontendConfig,
     pub(crate) command_specs: &'a [CommandSpec],
+    #[cfg(feature = "tui")]
+    pub(crate) config_paths: &'a [String],
     pub(crate) sessions: &'a [SessionMeta],
     pub(crate) history: &'a [String],
     pub(crate) focused: Option<&'a SessionId>,
@@ -87,6 +89,11 @@ pub(crate) trait Surface: Send {
 
     /// Writes user-visible content for the focused session; `stream_chunk` content is appended without a newline.
     async fn write(&mut self, kind: OutputKind, content: &str, stream_chunk: bool) -> CoreResult<()>;
+
+    /// Writes local feedback; surfaces without a private display route fall back to a notice.
+    async fn write_private(&mut self, text: &str) -> CoreResult<()> {
+        self.write(OutputKind::Notice, text, false).await
+    }
 
     /// Writes output scoped to a specific session (isolating into that session's transcript on TUI).
     async fn write_session(
@@ -260,6 +267,12 @@ pub(crate) trait Surface: Send {
     /// Awaits the next user intent; `None` means end of input (EOF).
     async fn next_input(&mut self) -> CoreResult<Option<InputEvent>>;
 
+    /// Prepares prompt rendering before history seeding without displaying an incomplete view.
+    ///
+    /// Surfaces whose normal synchronization renders immediately should override this method.
+    fn prepare_prompt(&mut self, view: &UiView<'_>) -> CoreResult<()> {
+        self.sync(view)
+    }
     /// Synchronizes session tabs, focus, and live configuration (TUI only; plain is a no-op).
     fn sync(&mut self, view: &UiView<'_>) -> CoreResult<()>;
 }

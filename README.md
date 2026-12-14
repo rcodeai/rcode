@@ -42,6 +42,10 @@ export OPENAI_API_KEY="sk-..."
 cargo run --release --manifest-path presets/chatbot/Cargo.toml
 ```
 
+## Local Configuration Editor
+
+The interactive `rcode-chatbot` CLI accepts `/config` in both Plain and optional TUI mode. `/config` is shorthand for `/config show`; the local commands also include `/config show [path]`, `/config status`, `/config set <path> <raw TOML>`, `/config unset <path>`, and `/config save [confirm]`. This is a local CLI feature, not a daemon RPC editor. See the [chatbot guide](rcode/presets/chatbot/README.md#interactive-configuration) for path quoting, temporary edits, save confirmation, and privacy limits.
+
 ## Presets
 
 - [`rcode-chatbot`](rcode/presets/chatbot/README.md) — Interactive CLI with an optional TUI.

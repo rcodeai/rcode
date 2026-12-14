@@ -9,8 +9,8 @@ mod common;
 
 use async_trait::async_trait;
 use common::{
-    call, caller, config_document, execute, init, post_init, register_tool, section, section_with,
-    workspace_policy, EchoTool, LongOutputTool, PinnedRun, SpawnerMock,
+    call, caller, config_document, execute, init, init_only, post_init, register_tool, section,
+    section_with, workspace_policy, EchoTool, LongOutputTool, PinnedRun, SpawnerMock,
 };
 use futures_util::FutureExt;
 use rcode_core::{
@@ -19,7 +19,7 @@ use rcode_core::{
 };
 use rcode_protocol::{
     hooks, topics, AgentId, ParamType, SubagentResult, SubagentSpawner, TokenUsage, Tool,
-    ToolDefinition, ToolErrorHookPayload, ToolExecuteHookPayload, ToolRegistry,
+    ToolDefinition, ToolErrorHookPayload, ToolExecuteHookPayload, ToolExecutor, ToolRegistry,
     ToolResultHookPayload, TurnCompletionStatus, WorkspacePolicy,
 };
 use serde_json::{json, Map, Value};
@@ -94,34 +94,24 @@ async fn init_reserves_names_and_post_init_binds_a_spawner_registered_after_init
     let workspace_root = workspace(&temp, "workspace");
 
     let root = Scope::new_root(config_document(section(&workspace_root)));
-    // No spawner exists during `init`; only the name reservation may be claimed.
-    let extension = init(&root).await;
+    // No spawner exists during `init`; every built-in name remains reservation-only.
+    let extension = init_only(&root).await;
     let registry = root
         .require_service::<ToolRegistry>()
         .expect("tool registry service");
 
-    assert_eq!(
-        registered_builtins(&registry),
-        vec![
-            "execute_command".to_string(),
-            "read_file".to_string(),
-            "write_file".to_string()
-        ]
-    );
-    assert_eq!(
-        visible_builtin_definitions(&registry),
-        vec![
-            "execute_command".to_string(),
-            "read_file".to_string(),
-            "write_file".to_string()
-        ]
-    );
-    assert!(registry.is_reserved("spawn_subagent"));
-    assert!(!registry.is_registered("spawn_subagent"));
-    assert!(registry.get("spawn_subagent").is_none());
-    assert!(registry.is_reserved("spawn_custom_subagent"));
-    assert!(!registry.is_registered("spawn_custom_subagent"));
-    assert!(registry.get("spawn_custom_subagent").is_none());
+    assert!(registered_builtins(&registry).is_empty());
+    assert!(visible_builtin_definitions(&registry).is_empty());
+    for name in BUILTIN_NAMES {
+        assert!(registry.is_reserved(name));
+        assert!(!registry.is_registered(name));
+        assert!(registry.get(name).is_none());
+    }
+    assert!(root
+        .get_inherited(&rcode_protocol::keys::WORKSPACE_POLICY)
+        .expect("policy state")
+        .is_none());
+    assert!(root.require_service::<dyn ToolExecutor>().is_ok());
 
     let caller = caller(&root);
     let results = execute(
@@ -136,16 +126,39 @@ async fn init_reserves_names_and_post_init_binds_a_spawner_registered_after_init
     assert!(results[0].is_error);
     assert!(results[0].output.contains("unknown tool 'spawn_subagent'"));
 
-    // Simulate another extension registering its spawner during its own `init`: it is visible
-    // by the time the engine's post-init barrier runs, but `init` itself never re-binds.
-    register_spawner(&root, Arc::new(SpawnerMock::default()));
+    let spawner = Arc::new(SpawnerMock::default());
+    *spawner.roles.lock().unwrap() = vec![rcode_protocol::SubagentRoleInfo {
+        name: "research".to_string(),
+        description: "Research a topic".to_string(),
+    }];
+    // Simulate Agent registering the spawner during its `init`; it is visible at the later
+    // topological `post_init` barrier without activating Agent settings.
+    register_spawner(&root, spawner);
     assert!(registry.get("spawn_subagent").is_none());
 
     post_init(&extension, &root).await;
+    assert!(registry.is_registered("read_file"));
+    assert!(registry.is_registered("write_file"));
+    assert!(registry.is_registered("execute_command"));
     assert!(registry.is_registered("spawn_subagent"));
     assert!(registry.get("spawn_subagent").is_some());
     assert!(registry.is_registered("spawn_custom_subagent"));
     assert!(registry.get("spawn_custom_subagent").is_none());
+    let role_schema = registry
+        .get("spawn_subagent")
+        .expect("subagent tool")
+        .definition()
+        .raw_json_schema
+        .expect("role schema");
+    assert_eq!(
+        role_schema["properties"]["role"]["enum"][0],
+        json!("research")
+    );
+    assert!(root
+        .get_inherited(&rcode_protocol::keys::WORKSPACE_POLICY)
+        .expect("policy state")
+        .is_some());
+
     // A repeated barrier lookup never creates a second callable registration.
     post_init(&extension, &root).await;
     assert_eq!(
@@ -163,7 +176,7 @@ async fn init_reserves_names_and_post_init_binds_a_spawner_registered_after_init
         vec![call(
             "after-post-init",
             "spawn_subagent",
-            json!({ "role": "general", "task": "run" }),
+            json!({ "role": "research", "task": "run" }),
         )],
     )
     .await;
