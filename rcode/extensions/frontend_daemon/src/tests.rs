@@ -2423,6 +2423,7 @@ async fn command_rpc_classifies_queries_and_actions_from_parsed_arguments() {
                                     candidate_source: None,
                                 },
                             ],
+                            input_policy: None,
                         },
                         CommandAlternative {
                             arguments: vec![CommandArgSpec {
@@ -2433,9 +2434,11 @@ async fn command_rpc_classifies_queries_and_actions_from_parsed_arguments() {
                                 cardinality: CommandArgCardinality::Required,
                                 candidate_source: None,
                             }],
+                            input_policy: None,
                         },
                     ],
                 },
+                input_policy: Default::default(),
             },
             calls: Arc::clone(&command_calls),
             contexts: Arc::clone(&command_contexts),
@@ -2462,6 +2465,12 @@ async fn command_rpc_classifies_queries_and_actions_from_parsed_arguments() {
         .iter()
         .find(|spec| spec["name"] == json!("/drop"))
         .expect("shared drop command");
+    assert!(drop_spec.get("input_policy").is_none());
+    assert!(drop_spec["grammar"]["alternatives"]
+        .as_array()
+        .expect("command alternatives")
+        .iter()
+        .all(|alternative| alternative.get("input_policy").is_none()));
     assert_eq!(
         drop_spec["usage"],
         json!("/drop [<target> confirm | confirm]")

@@ -9,12 +9,16 @@
 
 use crate::config::{read_section, CONFIG_NAMESPACE};
 use crate::history::{for_each_encoded_part, History};
+use crate::io::CliIo;
+use crate::SurfacePlan;
 use crate::state::{lock, CliState};
 use async_trait::async_trait;
 use rcode_core::{
     CheckpointParticipant, ConfigResolutionContext, CoreError, CoreResult, PreparedRestore, Scope,
 };
-use serde::{Deserialize, Serialize};
+use rcode_protocol::CommandRegistry;
+use serde::ser::SerializeSeq;
+use serde::{Deserialize, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 use std::fmt::Write as _;
 use std::fs::File;
@@ -38,14 +42,30 @@ const RESTORE_STATE_MISMATCH: &str = "frontend_cli checkpoint restore state mism
 pub(crate) struct HistoryCheckpointParticipant {
     state: Arc<Mutex<CliState>>,
     resolution: Arc<ConfigResolutionContext>,
+    io: Arc<Mutex<Option<CliIo>>>,
+    surface_plan: Mutex<Option<SurfacePlan>>,
 }
 
 impl HistoryCheckpointParticipant {
     pub(crate) fn new(
         state: Arc<Mutex<CliState>>,
         resolution: Arc<ConfigResolutionContext>,
+        io: Arc<Mutex<Option<CliIo>>>,
     ) -> Self {
-        Self { state, resolution }
+        Self {
+            state,
+            resolution,
+            io,
+            surface_plan: Mutex::new(None),
+        }
+    }
+
+    pub(crate) fn selected_surface_plan(&self) -> SurfacePlan {
+        crate::cached_surface_plan(
+            &self.surface_plan,
+            lock(&self.io).is_some(),
+            crate::stdio_terminal_available,
+        )
     }
 
     fn capture_sync(&self) -> CoreResult<Vec<u8>> {
@@ -54,10 +74,11 @@ impl HistoryCheckpointParticipant {
             return encode_history_payload(None);
         };
         let capture = read_file_fingerprint(path)?;
-        let canonical = canonical_fingerprint(state.history.entries());
+        let entries = state.history.persistent_entries();
+        let canonical = canonical_fingerprint(entries.iter().map(|entry| entry.as_ref()));
         encode_history_payload(Some(CapturedHistoryRef {
             path,
-            entries: state.history.entries(),
+            entries: HistoryEntriesRef(entries),
             capture,
             canonical,
         }))
@@ -67,14 +88,14 @@ impl HistoryCheckpointParticipant {
         let prepared = prepared
             .downcast::<PreparedHistoryRestore>()
             .map_err(|_| checkpoint_error(RESTORE_STATE_MISMATCH))?;
-        let PreparedHistoryRestore::Memory(captured) = *prepared else {
+        let PreparedHistoryRestore::Memory { path, history } = *prepared else {
             return Ok(());
         };
         let mut state = lock(&self.state);
-        state.history = History::from_entries(captured.entries);
-        state.history_path = Some(captured.path.clone());
+        state.history = history;
+        state.history_path = Some(path.clone());
         state.history_initialized = true;
-        state.history_last_configured = Some(captured.path);
+        state.history_last_configured = Some(path);
         Ok(())
     }
 }
@@ -116,7 +137,13 @@ impl CheckpointParticipant for HistoryCheckpointParticipant {
         if !baseline_ok && !canonical_ok {
             return Err(checkpoint_error(DRIFTED_HISTORY));
         }
-        Ok(Box::new(PreparedHistoryRestore::Memory(captured)))
+        let surface_plan = self.selected_surface_plan();
+        let registry = scope.service::<CommandRegistry>();
+        let history = restore_history(captured.entries, registry.as_deref(), surface_plan);
+        Ok(Box::new(PreparedHistoryRestore::Memory {
+            path: captured.path,
+            history,
+        }))
     }
 
     async fn apply_restore(
@@ -130,7 +157,7 @@ impl CheckpointParticipant for HistoryCheckpointParticipant {
 
 enum PreparedHistoryRestore {
     FollowCurrent,
-    Memory(CapturedHistory),
+    Memory { path: PathBuf, history: History },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -148,9 +175,24 @@ struct HistoryPayloadRef<'a> {
 #[derive(Serialize)]
 struct CapturedHistoryRef<'a> {
     path: &'a Path,
-    entries: &'a [String],
+    entries: HistoryEntriesRef<'a>,
     capture: Option<FileFingerprint>,
     canonical: Option<FileFingerprint>,
+}
+
+struct HistoryEntriesRef<'a>(&'a [Arc<str>]);
+
+impl Serialize for HistoryEntriesRef<'_> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut sequence = serializer.serialize_seq(Some(self.0.len()))?;
+        for entry in self.0 {
+            sequence.serialize_element(entry.as_ref())?;
+        }
+        sequence.end()
+    }
 }
 
 #[derive(Deserialize)]
@@ -208,6 +250,11 @@ fn decode_history(payload: &[u8], schema_version: u32) -> CoreResult<Option<Capt
     {
         return Err(checkpoint_error(MALFORMED_PAYLOAD));
     }
+    let expected_canonical =
+        canonical_fingerprint(captured.entries.iter().map(String::as_str));
+    if expected_canonical.as_ref() != captured.canonical.as_ref() {
+        return Err(checkpoint_error(MALFORMED_PAYLOAD));
+    }
     Ok(Some(captured))
 }
 
@@ -220,6 +267,27 @@ fn configured_history_path(
         .map_err(|_| CoreError::Config(
             "invalid 'frontend.cli' checkpoint configuration".to_string(),
         ))
+}
+
+fn restore_history(
+    entries: Vec<String>,
+    registry: Option<&CommandRegistry>,
+    surface_plan: SurfacePlan,
+) -> History {
+    let commands = crate::commands::completion_specs(registry, surface_is_tui(surface_plan));
+    History::from_entries(entries, &commands)
+}
+
+fn surface_is_tui(surface_plan: SurfacePlan) -> bool {
+    #[cfg(feature = "tui")]
+    {
+        matches!(surface_plan, SurfacePlan::Tui)
+    }
+    #[cfg(not(feature = "tui"))]
+    {
+        let _ = surface_plan;
+        false
+    }
 }
 
 fn read_file_fingerprint(path: &Path) -> CoreResult<Option<FileFingerprint>> {
@@ -250,18 +318,22 @@ fn read_file_fingerprint(path: &Path) -> CoreResult<Option<FileFingerprint>> {
 
 /// Exact bytes written by `History::save`, using its shared escaped-entry helper
 /// (`CLI-API-05`, `CLI-API-06`). Empty history writes nothing, so no canonical form exists.
-fn canonical_fingerprint(entries: &[String]) -> Option<FileFingerprint> {
-    if entries.is_empty() {
-        return None;
-    }
+fn canonical_fingerprint<'a>(
+    entries: impl IntoIterator<Item = &'a str>,
+) -> Option<FileFingerprint> {
     let mut hasher = Sha256::new();
     let mut length = 0u64;
+    let mut has_entries = false;
     for entry in entries {
+        has_entries = true;
         let encoded_length = for_each_encoded_part(entry, |part| hasher.update(part.as_bytes()));
         length = length
             .saturating_add(encoded_length as u64)
             .saturating_add(1);
         hasher.update([b'\n']);
+    }
+    if !has_entries {
+        return None;
     }
     Some(FileFingerprint {
         length,
@@ -420,5 +492,113 @@ impl Drop for AdmittedProducer {
         if drained {
             self.control.drained.notify_waiters();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_canonical_fingerprint_inconsistent_with_original_entries() {
+        let entries = vec!["alpha".to_string()];
+        let capture = canonical_fingerprint(entries.iter().map(String::as_str))
+            .expect("non-empty captured history has canonical bytes");
+        let incorrect = canonical_fingerprint(std::iter::once("drift"))
+            .expect("non-empty drift has canonical bytes");
+        let payload = serde_json::to_vec(&serde_json::json!({
+            "version": HISTORY_CHECKPOINT_SCHEMA_VERSION,
+            "history": {
+                "path": "/history",
+                "entries": entries,
+                "capture": capture,
+                "canonical": incorrect,
+            }
+        }))
+        .expect("checkpoint payload");
+
+        assert!(decode_history(&payload, HISTORY_CHECKPOINT_SCHEMA_VERSION).is_err());
+    }
+
+    #[cfg(feature = "tui")]
+    #[test]
+    fn tui_local_thinking_uses_the_selected_surface_over_a_restrictive_shared_alias() {
+        use rcode_protocol::{
+            CommandAlternative, CommandArgCardinality, CommandArgKind, CommandArgSpec,
+            CommandContext, CommandGrammar, CommandHistory, CommandInputPolicy, CommandInvocation,
+            CommandKind, CommandOutput, CommandSpec, SharedCommand,
+        };
+
+        struct RestrictedThinkingAlias {
+            spec: CommandSpec,
+        }
+
+        #[async_trait::async_trait]
+        impl SharedCommand for RestrictedThinkingAlias {
+            fn spec(&self) -> &CommandSpec {
+                &self.spec
+            }
+
+            fn kind(&self, _invocation: &CommandInvocation) -> CommandKind {
+                CommandKind::Query
+            }
+
+            async fn execute(
+                &self,
+                _scope: &rcode_core::Scope,
+                _operation: Option<rcode_protocol::OperationContext>,
+                _context: &CommandContext,
+                _invocation: &CommandInvocation,
+            ) -> rcode_core::CoreResult<CommandOutput> {
+                Ok(CommandOutput {
+                    content: String::new(),
+                    is_error: false,
+                    extra: Default::default(),
+                })
+            }
+        }
+
+        let registry = CommandRegistry::new();
+        registry
+            .register(std::sync::Arc::new(RestrictedThinkingAlias {
+                spec: CommandSpec {
+                    name: "/review".to_string(),
+                    aliases: vec!["/thinking".to_string()],
+                    usage: "/review <mode>".to_string(),
+                    summary: "review".to_string(),
+                    grammar: CommandGrammar {
+                        alternatives: vec![CommandAlternative {
+                            arguments: vec![CommandArgSpec {
+                                name: "mode".to_string(),
+                                kind: CommandArgKind::Choice {
+                                    values: vec!["off".to_string()],
+                                },
+                                cardinality: CommandArgCardinality::Required,
+                                candidate_source: None,
+                            }],
+                            input_policy: None,
+                        }],
+                    },
+                    input_policy: CommandInputPolicy {
+                        history: CommandHistory::Process,
+                        echo: false,
+                    },
+                },
+            }))
+            .expect("restricted shared command registers");
+
+        let input = "/thinking off".to_string();
+        let tui = restore_history(vec![input.clone()], Some(&registry), SurfacePlan::Tui);
+        assert_eq!(
+            tui.persistent_entries()
+                .iter()
+                .map(|entry| entry.as_ref())
+                .collect::<Vec<_>>(),
+            vec![input.as_str()]
+        );
+
+        let injected_plain =
+            restore_history(vec![input], Some(&registry), SurfacePlan::InjectedPlain);
+        assert!(injected_plain.persistent_entries().is_empty());
     }
 }

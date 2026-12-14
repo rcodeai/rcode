@@ -5,11 +5,13 @@
 use async_trait::async_trait;
 use rcode_core::{CoreError, CoreResult, Scope};
 use rcode_protocol::{
-    classify_command_name, complete_input, parse_command, CommandArgCardinality, CommandArgKind,
-    CommandArgSpec, CommandArgument, CommandByteSpan, CommandCandidateSource, CommandCandidateValue,
-    CommandCompletionContext, CommandContext, CommandGrammar, CommandInvocation, CommandKind,
-    CommandOutput, CommandRegistry, CommandSpec, CompletionCandidate, CompletionResult,
-    CompletionSession, OperationContext, OperationId, OperationIdIssuer, SessionId, SharedCommand,
+    classify_command_name, command_input_policy, complete_input, complete_input_with_segments,
+    parse_command, CommandArgCardinality, CommandArgKind, CommandArgSpec, CommandArgument,
+    CommandByteSpan, CommandCandidateSource, CommandCandidateValue, CommandCompletionContext,
+    CommandContext, CommandGrammar, CommandHistory, CommandInputPolicy, CommandInvocation,
+    CommandKind, CommandOutput, CommandRegistry, CommandSpec, CompletionCandidate, CompletionResult,
+    CompletionSession, OperationContext, OperationId, OperationIdIssuer, SegmentedCandidate,
+    SessionId, SharedCommand,
 };
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -80,9 +82,13 @@ fn command_spec_with_alternatives(
         grammar: CommandGrammar {
             alternatives: alternatives
                 .into_iter()
-                .map(|arguments| rcode_protocol::CommandAlternative { arguments })
+                .map(|arguments| rcode_protocol::CommandAlternative {
+                    arguments,
+                    input_policy: None,
+                })
                 .collect(),
         },
+        input_policy: CommandInputPolicy::default(),
     }
 }
 
@@ -1619,6 +1625,476 @@ fn contextual_candidates_replace_full_quoted_tokens_and_strictly_reparse() {
 }
 
 #[test]
+fn segmented_context_completion_advances_boundaries_and_keeps_flat_sources() {
+    let choose = command_spec(
+        "/choose",
+        &[],
+        "/choose <target> <payload>",
+        "choose a target",
+        vec![
+            arg_with_source(
+                "target",
+                CommandArgKind::Token,
+                CommandArgCardinality::Required,
+                Some(CommandCandidateSource::Context {
+                    key: "targets".to_string(),
+                }),
+            ),
+            arg_with_source(
+                "payload",
+                CommandArgKind::Token,
+                CommandArgCardinality::Required,
+                Some(CommandCandidateSource::Context {
+                    key: "profiles".to_string(),
+                }),
+            ),
+        ],
+    );
+    let context = CommandCompletionContext {
+        contextual_candidates: BTreeMap::from([
+            (
+                "targets".to_string(),
+                vec![CommandCandidateValue {
+                    value: "alpha.flat".to_string(),
+                    label: "Flat target".to_string(),
+                    description: "flat target".to_string(),
+                }],
+            ),
+            (
+                "profiles".to_string(),
+                vec![CommandCandidateValue {
+                    value: "profile-one".to_string(),
+                    label: "Profile One".to_string(),
+                    description: "flat profile".to_string(),
+                }],
+            ),
+        ]),
+        ..CommandCompletionContext::default()
+    };
+    let segmented = vec![
+        SegmentedCandidate {
+            value: "alpha".to_string(),
+            boundaries: vec![],
+        },
+        SegmentedCandidate {
+            value: "alpha.beta".to_string(),
+            boundaries: vec![6],
+        },
+        SegmentedCandidate {
+            value: "alpha.gamma".to_string(),
+            boundaries: vec![6],
+        },
+        SegmentedCandidate {
+            value: "alpha.beta.gamma".to_string(),
+            boundaries: vec![6, 11],
+        },
+        SegmentedCandidate {
+            value: "alpine.delta".to_string(),
+            boundaries: vec![7],
+        },
+    ];
+
+    let input = "/choose al";
+    let flat = complete_input(input, input.len(), &[choose.clone()], &context)
+        .expect("flat target context remains completable");
+    assert!(flat
+        .candidates
+        .iter()
+        .any(|candidate| candidate.label == "Flat target"));
+    assert!(!flat
+        .candidates
+        .iter()
+        .any(|candidate| candidate.insert_text == "alpha."));
+    let unmatched_source = complete_input_with_segments(
+        input,
+        input.len(),
+        &[choose.clone()],
+        &context,
+        "other-source",
+        &segmented,
+    )
+    .expect("an unrelated segmented source leaves the flat context unchanged");
+    assert_eq!(unmatched_source, flat);
+
+    let first = complete_input_with_segments(
+        input,
+        input.len(),
+        &[choose.clone()],
+        &context,
+        "targets",
+        &segmented,
+    )
+    .expect("segmented target context remains completable");
+    let leaf = first
+        .candidates
+        .iter()
+        .find(|candidate| candidate.insert_text == "alpha")
+        .expect("the complete leaf remains available");
+    assert!(leaf.trailing_space, "a leaf keeps grammar-derived spacing");
+    let first_stop = first
+        .candidates
+        .iter()
+        .find(|candidate| candidate.insert_text == "alpha.")
+        .expect("the next segment stop includes its separator");
+    assert_eq!(first_stop.label, "alpha.");
+    assert_eq!(first_stop.description, "");
+    assert!(!first_stop.trailing_space);
+    assert_eq!(
+        first
+            .candidates
+            .iter()
+            .filter(|candidate| candidate.insert_text == "alpha.")
+            .count(),
+        1,
+        "identical intermediate stops are emitted once in source order"
+    );
+    assert_eq!(
+        first
+            .candidates
+            .iter()
+            .map(|candidate| candidate.label.as_str())
+            .collect::<Vec<_>>(),
+        vec!["alpha", "alpha.", "alpine."]
+    );
+
+    let input = "/choose alpha.";
+    let second = complete_input_with_segments(
+        input,
+        input.len(),
+        &[choose.clone()],
+        &context,
+        "targets",
+        &segmented,
+    )
+    .expect("the next segment remains completable");
+    assert!(second.candidates.iter().any(|candidate| {
+        candidate.insert_text == "alpha.beta" && candidate.trailing_space
+    }));
+    assert!(second.candidates.iter().any(|candidate| {
+        candidate.insert_text == "alpha.beta." && !candidate.trailing_space
+    }));
+
+    let input = "/choose alpha.beta.";
+    let third = complete_input_with_segments(
+        input,
+        input.len(),
+        &[choose.clone()],
+        &context,
+        "targets",
+        &segmented,
+    )
+    .expect("the complete path leaf remains completable");
+    assert!(third.candidates.iter().any(|candidate| {
+        candidate.insert_text == "alpha.beta.gamma" && candidate.trailing_space
+    }));
+
+    let input = "/choose \"al\"pha.beta payload";
+    let cursor = input.find("\"al\"").expect("quoted prefix exists") + "\"al\"".len();
+    let quoted = complete_input_with_segments(
+        input,
+        cursor,
+        &[choose.clone()],
+        &context,
+        "targets",
+        &segmented,
+    )
+    .expect("a quoted decoded prefix matches segmented leaves");
+    let stop = quoted
+        .candidates
+        .iter()
+        .find(|candidate| candidate.label == "alpha.")
+        .expect("the encoded intermediate stop is offered");
+    assert!(!stop.trailing_space);
+    let range = quoted
+        .replace_range
+        .expect("the active quoted token has a replacement range");
+    let token_start = input.find('"').expect("input contains a quote");
+    let token_end = input.find(" payload").expect("input contains a raw suffix");
+    assert_eq!(range, (token_start, token_end));
+    let replaced = format!(
+        "{}{}{}",
+        &input[..range.0],
+        stop.insert_text,
+        &input[range.1..]
+    );
+    assert_eq!(replaced, "/choose alpha. payload");
+    let invocation =
+        parse_command(&replaced, &[choose.clone()]).expect("the completed input strictly parses");
+    assert_eq!(invocation.arguments[0].value, "alpha.");
+    assert_eq!(invocation.arguments[1].value, "payload");
+
+    let input = "/choose alpha ";
+    let other_source = complete_input_with_segments(
+        input,
+        input.len(),
+        &[choose],
+        &context,
+        "targets",
+        &segmented,
+    )
+    .expect("a distinct context source retains ordinary completion");
+    assert!(other_source
+        .candidates
+        .iter()
+        .any(|candidate| candidate.label == "Profile One"));
+}
+
+#[test]
+fn segmented_completion_rejects_malformed_utf8_boundaries() {
+    let choose = command_spec(
+        "/choose",
+        &[],
+        "/choose <target>",
+        "choose a target",
+        vec![arg_with_source(
+            "target",
+            CommandArgKind::Token,
+            CommandArgCardinality::Required,
+            Some(CommandCandidateSource::Context {
+                key: "targets".to_string(),
+            }),
+        )],
+    );
+    let candidates = vec![
+        SegmentedCandidate {
+            value: "élan.星".to_string(),
+            boundaries: vec![6],
+        },
+        SegmentedCandidate {
+            value: "éclair".to_string(),
+            boundaries: vec![1],
+        },
+        SegmentedCandidate {
+            value: "étage.foo".to_string(),
+            boundaries: vec![4, 3],
+        },
+        SegmentedCandidate {
+            value: "élanbad".to_string(),
+            boundaries: vec![usize::MAX],
+        },
+        SegmentedCandidate {
+            value: "éclair".to_string(),
+            boundaries: vec!["éclair".len()],
+        },
+    ];
+    let context = CommandCompletionContext::default();
+    let input = "/choose é";
+    let result = complete_input_with_segments(
+        input,
+        input.len(),
+        &[choose.clone()],
+        &context,
+        "targets",
+        &candidates,
+    )
+    .expect("the Unicode token prefix remains completable");
+
+    assert_eq!(result.candidates.len(), 1);
+    assert_eq!(result.candidates[0].label, "élan.");
+    assert!(!result.candidates[0].trailing_space);
+    let completed = format!("/choose {}", result.candidates[0].insert_text);
+    let invocation =
+        parse_command(&completed, &[choose]).expect("a boundary-aligned Unicode stop strictly parses");
+    assert_eq!(invocation.arguments[0].value, "élan.");
+}
+
+#[test]
+fn command_input_policy_uses_matching_alternatives_and_conservative_fallbacks() {
+    let mut operate = command_spec_with_alternatives(
+        "/operate",
+        &["/o"],
+        "/operate <operation>",
+        "operate",
+        vec![
+            vec![arg(
+                "operation",
+                CommandArgKind::Literal {
+                    value: "inspect".to_string(),
+                },
+                CommandArgCardinality::Required,
+            )],
+            vec![arg(
+                "operation",
+                CommandArgKind::Literal {
+                    value: "change".to_string(),
+                },
+                CommandArgCardinality::Required,
+            )],
+        ],
+    );
+    operate.input_policy = CommandInputPolicy {
+        history: CommandHistory::Process,
+        echo: true,
+    };
+    operate.grammar.alternatives[0].input_policy = Some(CommandInputPolicy {
+        history: CommandHistory::None,
+        echo: false,
+    });
+    operate.grammar.alternatives[1].input_policy = Some(CommandInputPolicy {
+        history: CommandHistory::Persistent,
+        echo: true,
+    });
+
+    assert_eq!(
+        command_input_policy("/operate inspect", &[operate.clone()]),
+        CommandInputPolicy {
+            history: CommandHistory::None,
+            echo: false,
+        }
+    );
+    assert_eq!(
+        command_input_policy("/o change", &[operate.clone()]),
+        CommandInputPolicy {
+            history: CommandHistory::Persistent,
+            echo: true,
+        }
+    );
+    let conservative = CommandInputPolicy {
+        history: CommandHistory::None,
+        echo: false,
+    };
+    assert_eq!(
+        command_input_policy("/operate unknown", &[operate.clone()]),
+        conservative
+    );
+    assert_eq!(command_input_policy("/o unknown", &[operate.clone()]), conservative);
+    assert_eq!(
+        command_input_policy("/operate \"unfinished", &[operate.clone()]),
+        conservative
+    );
+    assert_eq!(
+        command_input_policy("/operate", &[operate.clone()]),
+        conservative
+    );
+    assert_eq!(
+        command_input_policy("ordinary prompt", &[operate.clone()]),
+        CommandInputPolicy::default()
+    );
+    assert_eq!(
+        command_input_policy("/unknown", &[operate]),
+        CommandInputPolicy::default()
+    );
+
+    let mut alpha = command_spec(
+        "/alpha",
+        &["/al"],
+        "/alpha <value>",
+        "alpha",
+        vec![arg(
+            "value",
+            CommandArgKind::Token,
+            CommandArgCardinality::Required,
+        )],
+    );
+    alpha.input_policy = CommandInputPolicy {
+        history: CommandHistory::Process,
+        echo: true,
+    };
+    alpha.grammar.alternatives[0].input_policy = Some(CommandInputPolicy {
+        history: CommandHistory::Persistent,
+        echo: true,
+    });
+    let mut beta = command_spec(
+        "/beta",
+        &["/alpine"],
+        "/beta <operation>",
+        "beta",
+        vec![arg(
+            "operation",
+            CommandArgKind::Literal {
+                value: "run".to_string(),
+            },
+            CommandArgCardinality::Required,
+        )],
+    );
+    beta.input_policy = CommandInputPolicy::default();
+    beta.grammar.alternatives[0].input_policy = Some(CommandInputPolicy {
+        history: CommandHistory::Process,
+        echo: false,
+    });
+    let mut alpine = command_spec(
+        "/alpine",
+        &[],
+        "/alpine <operation>",
+        "alpine",
+        vec![arg(
+            "operation",
+            CommandArgKind::Literal {
+                value: "run".to_string(),
+            },
+            CommandArgCardinality::Required,
+        )],
+    );
+    alpine.grammar.alternatives[0].input_policy = Some(CommandInputPolicy {
+        history: CommandHistory::None,
+        echo: true,
+    });
+    let ambiguous_commands = vec![alpha, beta, alpine];
+    assert_eq!(
+        command_input_policy("/al'unfinished", &ambiguous_commands),
+        conservative
+    );
+}
+
+#[test]
+fn command_input_policy_dtos_default_and_omit_default_wire_metadata() {
+    let default_policy = CommandInputPolicy::default();
+    assert_eq!(
+        default_policy,
+        CommandInputPolicy {
+            history: CommandHistory::Persistent,
+            echo: true,
+        }
+    );
+    assert_eq!(
+        serde_json::to_value(default_policy).expect("policy must serialize"),
+        json!({"history": "persistent", "echo": true})
+    );
+    assert_eq!(
+        serde_json::to_value(CommandHistory::None).expect("history must serialize"),
+        json!("none")
+    );
+    assert_eq!(
+        serde_json::to_value(CommandHistory::Process).expect("history must serialize"),
+        json!("process")
+    );
+
+    let spec = command_spec("/policy", &[], "/policy", "policy", Vec::new());
+    let encoded = serde_json::to_value(&spec).expect("default spec must serialize");
+    assert!(encoded.get("input_policy").is_none());
+    assert!(encoded["grammar"]["alternatives"][0]
+        .get("input_policy")
+        .is_none());
+    assert_eq!(
+        serde_json::from_value::<CommandSpec>(encoded).expect("legacy spec must default"),
+        spec
+    );
+
+    let mut explicit = spec;
+    explicit.input_policy = CommandInputPolicy {
+        history: CommandHistory::Process,
+        echo: false,
+    };
+    explicit.grammar.alternatives[0].input_policy = Some(CommandInputPolicy {
+        history: CommandHistory::None,
+        echo: false,
+    });
+    let encoded = serde_json::to_value(&explicit).expect("explicit spec must serialize");
+    assert_eq!(
+        encoded["input_policy"],
+        json!({"history": "process", "echo": false})
+    );
+    assert_eq!(
+        encoded["grammar"]["alternatives"][0]["input_policy"],
+        json!({"history": "none", "echo": false})
+    );
+    assert_eq!(
+        serde_json::from_value::<CommandSpec>(encoded).expect("explicit spec must deserialize"),
+        explicit
+    );
+}
+
+#[test]
 fn command_dtos_roundtrip_and_serialize_the_grammar_descriptor_shape() {
     let grammar = CommandGrammar {
         alternatives: vec![rcode_protocol::CommandAlternative {
@@ -1644,6 +2120,7 @@ fn command_dtos_roundtrip_and_serialize_the_grammar_descriptor_shape() {
                     CommandArgCardinality::ZeroOrMore,
                 ),
             ],
+            input_policy: None,
         }],
     };
     let spec = CommandSpec {
@@ -1652,6 +2129,7 @@ fn command_dtos_roundtrip_and_serialize_the_grammar_descriptor_shape() {
         usage: "/dispatch apply [target] [items...]".to_string(),
         summary: "dispatch a request".to_string(),
         grammar: grammar.clone(),
+        input_policy: CommandInputPolicy::default(),
     };
     assert_roundtrip(grammar);
     assert_roundtrip(spec.clone());

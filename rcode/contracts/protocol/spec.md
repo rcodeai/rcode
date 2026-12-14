@@ -1765,6 +1765,23 @@ pub trait MetricsReader: Send + Sync {
 // Spec: PROTO-API-08
 use std::collections::BTreeMap;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommandHistory {
+    None,
+    Process,
+    #[default]
+    Persistent,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandInputPolicy {
+    pub history: CommandHistory,
+    pub echo: bool,
+}
+
+pub fn command_input_policy(input: &str, commands: &[CommandSpec]) -> CommandInputPolicy;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommandSpec {
     pub name: String,
@@ -1773,6 +1790,8 @@ pub struct CommandSpec {
     pub usage: String,
     pub summary: String,
     pub grammar: CommandGrammar,
+    /// Defaults to persistent history and echo; omitted on the wire when default.
+    pub input_policy: CommandInputPolicy,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1785,6 +1804,8 @@ pub struct CommandGrammar {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommandAlternative {
     pub arguments: Vec<CommandArgSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_policy: Option<CommandInputPolicy>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1982,7 +2003,26 @@ pub fn complete_input(
     commands: &[CommandSpec],
     context: &CommandCompletionContext,
 ) -> Option<CompletionResult>;
+
+/// A display-safe logical leaf with optional intermediate completion stops.
+pub struct SegmentedCandidate {
+    pub value: String,
+    pub boundaries: Vec<usize>,
+}
+
+pub fn complete_input_with_segments(
+    input: &str,
+    cursor: usize,
+    commands: &[CommandSpec],
+    context: &CommandCompletionContext,
+    source: &str,
+    candidates: &[SegmentedCandidate],
+) -> Option<CompletionResult>;
 ```
+
+Input policy (`PROTO-API-08`): command descriptors declare submission echo and history eligibility independently. `None` omits the submission from both histories, `Process` permits only volatile recall, and `Persistent` permits both recall and durable history when available. `CommandInputPolicy::default()` is `Persistent` with `echo = true`; absent command metadata decodes to that default. An alternative inherits its command policy unless it supplies an override. Unannotated descriptors retain their existing JSON shape.
+
+`command_input_policy` is pure and nonexecuting. Use the same raw slash recognition, verb decoding and aliases as `PROTO-API-10`, and the same first successful alternative as strict parsing. Apply its effective policy even if subsequent domain validation or execution fails. For a recognized command with invalid arguments, use the most restrictive history and echo settings across the command and its alternatives; for an ambiguous verb include every matching canonical name or alias. `None` is more restrictive than `Process`, which is more restrictive than `Persistent`; any suppressed echo wins. Ordinary prompts and inputs without a matching descriptor use the default. Resolving policy neither admits an action nor invokes a handler, authorizes input, changes parser diagnostics or returns user text. It does not change the policy-free lexical classifier.
 
 Command descriptor and registration semantics (`PROTO-API-08`): `CommandSpec` is a required, serializable grammar-bearing descriptor; there is no coarse `takes_argument`/`arg_kind` mode and no legacy unparsed-argument execution path. A grammar contains one or more complete alternatives; an empty argument list explicitly describes a no-argument form. Alternatives are considered in declaration order: strict parsing selects the first complete match subject to the reserved-keyword rule below, and tolerant completion uses the first alternative whose input prefix can still become a complete match under the same rule. Within an alternative, optional and repeated arguments consume the longest match that still permits the remaining arguments to match. At a grammar position, an exact `Literal` or `Choice` value is reserved against a generic `Token` in sibling alternatives; selecting that keyword branch and then finding an invalid suffix does not fall back to the generic `Token` branch. `SessionId` is a distinct typed branch and may accept the same text when its complete alternative matches. Each argument has a stable non-empty name, kind, cardinality, and optional completion source. Repeated values appear as repeated `CommandArgument` entries. A free-text remainder decodes shell-like segments into one value while retaining whitespace between words; a raw remainder is the exact embedded-syntax source slice. Either remainder is final in its alternative and appears at most once. Literal and choice values are non-empty and unique; argument names within an alternative are unique. Completion sources are valid only for token-valued arguments. Registration rejects malformed command/alias names, malformed descriptors, duplicate names/aliases, and any alias colliding with a canonical name. Command and literal matching is case-sensitive. Names and aliases are one ASCII command token: `/` followed by one or more ASCII letters, digits, `_`, or `-`. `specs()` returns canonical descriptors in deterministic name order.
 
@@ -1992,6 +2032,8 @@ Slash-command recognition (`PROTO-API-08`): `parse_command`, `CommandRegistry::p
 The shared lexer treats Unicode whitespace outside quotes as separators; concatenated unquoted, single-quoted, and double-quoted segments form one token. Single-quoted contents are literal. An unquoted backslash escapes the next character. Within double quotes, `\"` and `\\` decode to the escaped character; a backslash before any other character is retained literally with that character. Empty quoted segments form an empty token. Strict parsing rejects an unfinished quote or trailing escape. The parser accepts one command line only. It does not perform shell execution, interpolation, expansion, operators, comments, or wildcard matching. `RawRemainder` is opaque to this lexer after its separator; its owning command validates its embedded syntax. Domain validation and authorization remain with the command owner: completion candidates are suggestions, not an allowlist or permission to execute.
 
 `complete_input` is pure and zero-I/O. It uses the same command resolution, lexer, grammar alternatives, cardinalities, and literal matching as strict parsing, but tolerates an unfinished token/quote/escape solely to identify the argument slot and offer candidates. Tolerant completion never makes an input executable that strict parsing rejects. It matches `Literal`/`Choice` values and explicit `candidate_source` values; `Sessions` reads `CommandCompletionContext::sessions`, while `Context { key }` reads only the corresponding `contextual_candidates` entry. It does not infer candidates from `CommandContext::extra` or hidden application state. Candidate providers supply only display-safe values, labels, and descriptions.
+
+`complete_input_with_segments` is a pure, opt-in variant of `complete_input`. Only for the specified `Context` source, use the supplied safe leaves instead of the flat context entry. Boundaries are strictly increasing UTF-8 byte offsets inside the decoded leaf, immediately after each caller-defined separator; ignore invalid leaves rather than cutting a character or guessing separators. For each leaf matching the decoded prefix, offer only the prefix ending at its first boundary strictly past the cursor's decoded prefix, or the complete leaf if none remains. Deduplicate identical intermediate stops in source order. Each intermediate stop is a complete logical token for encoding and replacement purposes, but never appends a space or exposes a deeper label. A leaf uses ordinary grammar-derived spacing. A leaf and a continuation sharing its stem are distinct choices. No other completion sources, wire DTOs, or execution rules change.
 
 Cursor and `replace_range` values are UTF-8 byte offsets. An out-of-range cursor clamps to input length; an offset within a code point moves backward to its start. The replacement range covers the complete current command/argument token, including quote and escape syntax and any suffix after the cursor; outside bytes remain unchanged. `CompletionCandidate::insert_text` is a full lexical encoding of the candidate's logical value for that slot, not raw candidate text. Replacing the range and strictly reparsing must yield that same decoded logical value and argument slot; for incomplete commands, the same strict parser must recover the inserted slot value once any other required arguments are supplied. Any `trailing_space` is appended outside the encoded token. Completion labels, descriptions, hints, and parser errors MUST NOT echo input text.
 
@@ -2431,6 +2473,8 @@ The special local CLI `/config` editor (`CQC-API-03`) is separate from shared-co
 - **`PROTO-ACC-08`**: Deterministic mock-based tests verify passive-listing semantics under concurrent deletion (`PROTO-API-06`, `PROTO-INV-04`): `list_sessions` acquires no lease, so a call completes while another caller holds a session lease, and the listing is non-atomic by contract. When the store reports `NotFound` for an entry enumerated before its metadata is read (simulating another cooperating process deleting that session mid-listing), the listing skips that entry and returns the remaining metadata in ascending `SessionId` order; when the store reports any non-`NotFound` failure for an entry — permission, malformed metadata, corruption, or another I/O error — the `list_sessions` call fails with that propagated error instead of silently dropping the entry; and a store whose namespace root is absent (enumeration reports `NotFound` for the root itself) still returns `Ok` with an empty list, preserving the initial empty-root semantics rather than treating the root as a vanished entry.
 - **`PROTO-ACC-09`**: Deterministic tests verify the grammar-bearing `CommandSpec` and argument/completion DTO JSON round-trips; registration rejects malformed command/alias syntax, duplicate/colliding names and aliases, and malformed descriptors; canonical-name and alias resolution produce a one-shot `PreparedCommand`. `prepare` and `execute` preserve the same parsed invocation, classification, ordered alternatives, reserved-literal precedence, and handler dispatch. Tests cover required/optional/alternative/repeated arguments, exact case-sensitive literals/choices, free-text whitespace and quote decoding, raw-remainder byte preservation, UTF-8 spans, and rejection of unknown/excess/missing/incomplete/malformed input before operation admission. The shared lexer still treats concatenated segments, single-quoted content, unquoted escapes, double-quote escapes (`\"`, `\\`, preserving unknown backslashes), and empty quoted tokens exactly as specified without shell expansion/operators/comments. Tolerant completion uses the same grammar but never authorizes a value rejected by strict preparation. Candidate sources, cursor clamping/UTF-8 boundaries, full-token replacement ranges, safe insertion escaping, and value-free diagnostics/hints retain their existing behavior.
   - Slash-dispatch tests verify that leading Unicode whitespace followed by a raw `/` enables strict parsing and tolerant completion, while a quoted or escaped initial slash does not: strict parsing rejects those inputs before handler invocation and `complete_input` returns `None`. This source-based recognition rule does not change shell-like argument decoding, UTF-8 byte spans or cursor behavior, or the existing no-expansion, no-operator, and no-comment rules.
+  - Verify that opt-in segmented sources advance one boundary at a time, including a unique leaf, shared prefixes, a leaf alongside a branch, embedded separators, Unicode, quotes, existing suffixes and malformed offsets. Verify intermediate versus final spacing and unchanged ordinary completion for all other sources.
+  - Verify default DTO omission and round trips, command/alternative inheritance and overrides, aliases, strict alternative order, malformed input, ambiguous prefixes, quoted or escaped leading slashes, opaque raw remainders and independent history/echo decisions.
 
 - **`PROTO-ACC-10`**: Native-continuation tests verify `native_continuation()` is dyn-compatible and defaults to `None`, capability and envelope provider/model/dialect/scope matching, the exact closed v1 envelope schema, redacted `Debug`, and lossless opaque payload serialization. Canonical-helper tests verify the exact effective-request fields and exclusions, map-order independence, message/tool/parameter and nested-array order preservation, timestamp/display/native-key/timeout/retry independence, range and serialization errors without partial bytes, and that runtime/adapters hash the returned bytes unchanged; changed, missing, truncated, or reordered authoritative prefixes and incomplete, duplicate, orphan, or malformed tool pairs fail closed before provider I/O without dropping messages or rerunning tools. Registry integration preserves an already-captured provider `Arc` for its in-flight request; before a subsequent native-continuation dispatch it rechecks that the provider ID remains enabled. Disable or unavailability aborts without fallback; replacement alone does not abort or retarget, and dispatch continues through the exact previously captured `Arc`.
 - **`PROTO-ACC-11`**: Hook/event integration tests verify `LLM_BEFORE_REQUEST` removes only the reserved native/display keys while preserving unrelated message fields (including `TOOL_RESULT_IS_ERROR_KEY`), `LLM_AFTER_RESPONSE` does not receive native metadata, and the committed response event plus history/checkpoint reads retain the full appended message metadata.

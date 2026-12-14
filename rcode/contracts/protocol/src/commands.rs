@@ -14,7 +14,7 @@ mod completion;
 mod lexer;
 mod parser;
 
-pub use completion::complete_input;
+pub use completion::{complete_input, complete_input_with_segments};
 pub use parser::{classify_command_name, parse_command};
 
 /// One argument accepted by a shared slash-command grammar.
@@ -74,12 +74,44 @@ pub struct CommandArgSpec {
     pub candidate_source: Option<CommandCandidateSource>,
 }
 
+/// Eligibility of a submitted command line for history.
+///
+/// Spec: PROTO-API-08
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommandHistory {
+    None,
+    Process,
+    #[default]
+    Persistent,
+}
+
+/// History and echo behavior for one submitted command line.
+///
+/// Spec: PROTO-API-08
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandInputPolicy {
+    pub history: CommandHistory,
+    pub echo: bool,
+}
+
+impl Default for CommandInputPolicy {
+    fn default() -> Self {
+        Self {
+            history: CommandHistory::Persistent,
+            echo: true,
+        }
+    }
+}
+
 /// One complete accepted argument sequence.
 ///
 /// Spec: PROTO-API-08
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommandAlternative {
     pub arguments: Vec<CommandArgSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_policy: Option<CommandInputPolicy>,
 }
 
 /// Complete shared argument grammar for a command.
@@ -103,6 +135,96 @@ pub struct CommandSpec {
     pub usage: String,
     pub summary: String,
     pub grammar: CommandGrammar,
+    /// Defaults to persistent history and echo; omitted on the wire when default.
+    #[serde(default, skip_serializing_if = "is_default_command_input_policy")]
+    pub input_policy: CommandInputPolicy,
+}
+
+fn is_default_command_input_policy(policy: &CommandInputPolicy) -> bool {
+    *policy == CommandInputPolicy::default()
+}
+
+fn restrictive_input_policy(
+    left: CommandInputPolicy,
+    right: CommandInputPolicy,
+) -> CommandInputPolicy {
+    let history = match (left.history, right.history) {
+        (CommandHistory::None, _) | (_, CommandHistory::None) => CommandHistory::None,
+        (CommandHistory::Process, _) | (_, CommandHistory::Process) => CommandHistory::Process,
+        _ => CommandHistory::Persistent,
+    };
+    CommandInputPolicy {
+        history,
+        echo: left.echo && right.echo,
+    }
+}
+
+fn conservative_spec_input_policy(spec: &CommandSpec) -> CommandInputPolicy {
+    spec.grammar.alternatives.iter().fold(
+        spec.input_policy,
+        |policy, alternative| {
+            restrictive_input_policy(
+                policy,
+                alternative.input_policy.unwrap_or(spec.input_policy),
+            )
+        },
+    )
+}
+
+fn uniform_spec_input_policy(spec: &CommandSpec) -> Option<CommandInputPolicy> {
+    let mut alternative_policy = None;
+    let mut alternatives_are_uniform = true;
+    let mut conservative = spec.input_policy;
+
+    for alternative in &spec.grammar.alternatives {
+        let effective = alternative.input_policy.unwrap_or(spec.input_policy);
+        conservative = restrictive_input_policy(conservative, effective);
+        match alternative_policy {
+            Some(previous) if previous != effective => alternatives_are_uniform = false,
+            None => alternative_policy = Some(effective),
+            _ => {}
+        }
+    }
+
+    (alternatives_are_uniform
+        && alternative_policy.map_or(true, |effective| effective == conservative))
+    .then_some(conservative)
+}
+
+/// Resolves history and echo policy without executing or admitting a command.
+///
+/// Spec: PROTO-API-08
+pub fn command_input_policy(input: &str, commands: &[CommandSpec]) -> CommandInputPolicy {
+    let Some(classification) = parser::classify_command_name_word(input) else {
+        return CommandInputPolicy::default();
+    };
+    let name = classification.decoded_name.as_ref();
+    let mut matching = commands.iter().filter(|spec| {
+        if classification.ambiguous {
+            spec.name.starts_with(name)
+                || spec.aliases.iter().any(|alias| alias.starts_with(name))
+        } else {
+            spec.name == name || spec.aliases.iter().any(|alias| alias == name)
+        }
+    });
+    let Some(spec) = matching.next() else {
+        return CommandInputPolicy::default();
+    };
+
+    if classification.ambiguous {
+        return matching.fold(conservative_spec_input_policy(spec), |policy, spec| {
+            restrictive_input_policy(policy, conservative_spec_input_policy(spec))
+        });
+    }
+
+    if let Some(policy) = uniform_spec_input_policy(spec) {
+        return policy;
+    }
+
+    parser::matching_alternative_index(input, classification.raw_span.end, spec)
+        .and_then(|index| spec.grammar.alternatives.get(index))
+        .map(|alternative| alternative.input_policy.unwrap_or(spec.input_policy))
+        .unwrap_or_else(|| conservative_spec_input_policy(spec))
 }
 
 /// Invocation context passed to a shared command.
@@ -272,8 +394,10 @@ impl Default for CommandRegistry {
             grammar: CommandGrammar {
                 alternatives: vec![CommandAlternative {
                     arguments: Vec::new(),
+                    input_policy: None,
                 }],
             },
+            input_policy: CommandInputPolicy::default(),
         };
         let name = spec.name.clone();
         let command = Arc::new(HelpCommand {
@@ -485,6 +609,16 @@ pub struct CommandCandidateValue {
     #[serde(default)]
     pub description: String,
 }
+/// A display-safe logical leaf with optional intermediate completion stops.
+///
+/// Boundaries are UTF-8 byte offsets immediately after caller-defined separators.
+/// Spec: PROTO-API-08
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SegmentedCandidate {
+    pub value: String,
+    pub boundaries: Vec<usize>,
+}
+
 
 /// Explicit data available to the pure command completion engine.
 ///

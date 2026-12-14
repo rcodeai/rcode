@@ -33,13 +33,13 @@ use rcode_protocol::TurnMetricsView;
 use rcode_protocol::StatusBarRegistry;
 use rcode_protocol::topics;
 use rcode_protocol::{
-    classify_command_name, session_metadata_keys, ActivityCompletedEvent, ActivityStatus, AgentId,
-    CommandContext, CommandInvocation, CommandKind, CommandRegistry, CommandSpec,
-    FrontendOutputDisplayEvent, FrontendOutputHookPayload, ModelFieldPatch, ModelSpec,
-    OperationContext, OperationId, OperationIdIssuer, OperationReloader, PreparedCommand,
-    ReloadTerminalEvent, ReloadTerminalObserver, ReloadTerminalStatus, SafeReloadFailure,
-    SessionController, SessionId, SessionModelPatch, SessionStore, TurnCompletionStatus, TurnId,
-    TurnSubmittedEvent,
+    command_input_policy, classify_command_name, session_metadata_keys, ActivityCompletedEvent,
+    ActivityStatus, AgentId, CommandContext, CommandHistory, CommandInvocation, CommandKind,
+    CommandRegistry, FrontendOutputDisplayEvent, FrontendOutputHookPayload,
+    ModelFieldPatch, ModelSpec, OperationContext, OperationId, OperationIdIssuer,
+    OperationReloader, PreparedCommand, ReloadTerminalEvent, ReloadTerminalObserver,
+    ReloadTerminalStatus, SafeReloadFailure, SessionController, SessionId, SessionModelPatch,
+    SessionStore, TurnCompletionStatus, TurnId, TurnSubmittedEvent,
 };
 #[cfg(feature = "tui")]
 use rcode_protocol::TurnMetricsSummary;
@@ -403,6 +403,20 @@ enum HistoryFailure {
     Load,
 }
 
+enum LocalMessage<'a> {
+    ObservableNotice {
+        kind: OutputKind,
+        session_id: Option<SessionId>,
+        text: &'a str,
+    },
+    Config(crate::config_editor::PrivateOutput),
+    PrivateNotice {
+        kind: PrivateNoticeKind,
+        text: &'a str,
+        include_config_override_hint: bool,
+    },
+}
+
 /// Drives one interactive frontend instance over an injected or process terminal.
 struct ReloadTerminalSlot(Mutex<Option<oneshot::Sender<ReloadTerminalEvent>>>);
 
@@ -428,8 +442,9 @@ pub(crate) struct Ui {
     #[cfg(feature = "tui")]
     parsed_config_snapshot: Arc<ConfigSnapshot>,
     #[cfg(feature = "tui")]
-    config_paths: Vec<String>,
-    command_specs: Vec<CommandSpec>,
+    config_paths: Vec<rcode_protocol::SegmentedCandidate>,
+
+    command_view: crate::commands::CommandView,
     open_streams: HashSet<Option<SessionId>>,
     stored_only_sessions: HashSet<SessionId>,
     seeded_history: HashSet<SessionId>,
@@ -542,8 +557,8 @@ impl Ui {
         let config_snapshot = scope.config();
         let config_version = config_snapshot.version();
         let tui = Self::active_surface_is_tui(surface.as_ref());
-        let command_specs =
-            crate::commands::completion_specs(scope.service::<CommandRegistry>().as_deref(), tui);
+        let command_view =
+            crate::commands::command_view(scope.service::<CommandRegistry>().as_deref(), tui);
         #[cfg(feature = "tui")]
         let (summary_hydration_request, summary_hydration_request_rx) =
             watch::channel(SummaryHydrationCommand::Idle);
@@ -565,7 +580,7 @@ impl Ui {
             parsed_config_snapshot: config_snapshot,
             #[cfg(feature = "tui")]
             config_paths: Vec::new(),
-            command_specs,
+            command_view,
             open_streams: HashSet::new(),
             stored_only_sessions: HashSet::new(),
             active_operations: HashSet::new(),
@@ -677,6 +692,7 @@ impl Ui {
 
     async fn run_loop(&mut self) -> CoreResult<()> {
         self.apply_config()?;
+        self.refresh_command_view();
         self.initialize_history().await?;
         #[cfg(feature = "tui")]
         let saved_focus = self.configure_local_state().await?;
@@ -1169,7 +1185,14 @@ impl Ui {
         Ok(())
     }
 
-    /// Loads the startup history sink before the loop (`CLI-API-04`, `CLI-ACC-11`).
+    fn refresh_command_view(&mut self) {
+        let tui = Self::active_surface_is_tui(self.surface.as_ref());
+        self.command_view = crate::commands::command_view(
+            self.scope.service::<CommandRegistry>().as_deref(),
+            tui,
+        );
+    }
+
     async fn initialize_history(&mut self) -> CoreResult<()> {
         let (configured, already_initialized) = {
             let state = lock(&self.state);
@@ -1186,7 +1209,7 @@ impl Ui {
             state.history_last_configured = configured.clone();
         }
         match configured {
-            Some(path) => match History::load(&path) {
+            Some(path) => match History::load(&path, self.command_view.specs()) {
                 Ok(history) => {
                     let mut state = lock(&self.state);
                     state.history = history;
@@ -1242,6 +1265,8 @@ impl Ui {
             return None;
         }
 
+        self.refresh_command_view();
+
         // Record the observed change before any I/O so duplicate watch/reload notifications
         // cannot repeat the switch.
         lock(&self.state).history_last_configured = configured.clone();
@@ -1263,7 +1288,7 @@ impl Ui {
 
         if failure.is_none() {
             match configured {
-                Some(new_path) => match History::load(&new_path) {
+                Some(new_path) => match History::load(&new_path, self.command_view.specs()) {
                     Ok(history) => {
                         let mut state = lock(&self.state);
                         state.history = history;
@@ -1286,12 +1311,13 @@ impl Ui {
 
     /// Retries the active configured sink as part of an admitted explicit `/reload`.
     fn retry_history_after_reload_admitted(&mut self) -> Option<HistoryFailure> {
+        self.refresh_command_view();
         let configured = lock(&self.state).config.cli.history_file.clone();
         let path = configured?;
         if lock(&self.state).history_path.is_some() {
             return None;
         }
-        match History::load(&path) {
+        match History::load(&path, self.command_view.specs()) {
             Ok(history) => {
                 let mut state = lock(&self.state);
                 state.history = history;
@@ -1315,18 +1341,20 @@ impl Ui {
     }
 
     async fn history_load_failure(&mut self) -> CoreResult<()> {
-        self.write_private_notice(
-            PrivateNoticeKind::HistoryFailure,
-            "history file could not be loaded; history persistence disabled",
-        )
+        self.write_local_message(LocalMessage::PrivateNotice {
+            kind: PrivateNoticeKind::HistoryFailure,
+            text: "history file could not be loaded; history persistence disabled",
+            include_config_override_hint: false,
+        })
         .await
     }
 
     async fn history_save_failure(&mut self) -> CoreResult<()> {
-        self.write_private_notice(
-            PrivateNoticeKind::HistoryFailure,
-            "history file could not be saved; history persistence disabled",
-        )
+        self.write_local_message(LocalMessage::PrivateNotice {
+            kind: PrivateNoticeKind::HistoryFailure,
+            text: "history file could not be saved; history persistence disabled",
+            include_config_override_hint: false,
+        })
         .await
     }
 
@@ -1548,7 +1576,7 @@ impl Ui {
         let empty_status_items = BTreeMap::new();
         let view = UiView {
             config: &state.config,
-            command_specs: &self.command_specs,
+            command_specs: self.command_view.specs(),
             sessions: &[],
             history: &[],
             focused: None,
@@ -1606,7 +1634,7 @@ impl Ui {
         }
         let view = UiView {
             config: &state.config,
-            command_specs: &self.command_specs,
+            command_specs: self.command_view.specs(),
             sessions: &state.sessions,
             history: state.history.entries(),
             focused: state.focused.as_ref(),
@@ -2907,56 +2935,61 @@ impl Ui {
         Some(stream_id)
     }
 
-    async fn write_line(&mut self, kind: OutputKind, text: &str) -> CoreResult<()> {
-        self.render_event_content(kind, None, text.to_string(), false)
-            .await?;
+    async fn write_local_message(&mut self, message: LocalMessage<'_>) -> CoreResult<()> {
+        match message {
+            LocalMessage::ObservableNotice {
+                kind,
+                session_id,
+                text,
+            } => {
+                self.render_event_content(kind, session_id, text.to_string(), false)
+                    .await?;
+            }
+            LocalMessage::Config(output) => {
+                if output.text.is_empty() {
+                    return Ok(());
+                }
+                self.finish_stream().await?;
+                self.surface.write_config(output).await?;
+            }
+            LocalMessage::PrivateNotice {
+                kind,
+                text,
+                include_config_override_hint,
+            } => {
+                if text.is_empty() {
+                    return Ok(());
+                }
+                self.finish_stream().await?;
+                let hinted_text = if include_config_override_hint {
+                    if let Some(editor) = self.scope.service::<dyn ConfigEditor>() {
+                        match editor.status().await {
+                            Ok(status) if status.override_hint == OverrideHint::Present => {
+                                Some(format!("{text}; Configuration overrides are present."))
+                            }
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                self.surface
+                    .write_private_notice(kind, hinted_text.as_deref().unwrap_or(text))
+                    .await?;
+            }
+        }
         Ok(())
     }
 
-    /// Routes typed local feedback through the private surface path.
-    async fn write_private_notice(
-        &mut self,
-        kind: PrivateNoticeKind,
-        text: &str,
-    ) -> CoreResult<()> {
-        if text.is_empty() {
-            return Ok(());
-        }
-        self.finish_stream().await?;
-        self.surface.write_private_notice(kind, text).await
-    }
-
-    /// Writes typed local configuration output on the private route.
-    async fn write_config(
-        &mut self,
-        output: crate::config_editor::PrivateOutput,
-    ) -> CoreResult<()> {
-        if output.text.is_empty() {
-            return Ok(());
-        }
-        self.finish_stream().await?;
-        self.surface.write_config(output).await
-    }
-
-    /// Writes reload feedback with one fresh, value-free editor-status observation.
-    async fn write_reload_notice(
-        &mut self,
-        kind: PrivateNoticeKind,
-        mut text: String,
-    ) -> CoreResult<()> {
-        self.finish_stream().await?;
-        if let Some(editor) = self.scope.service::<dyn ConfigEditor>() {
-            if let Ok(status) = editor.status().await {
-                if status.override_hint == OverrideHint::Present {
-                    text.push_str("; Configuration overrides are present.");
-                }
-            }
-        }
-        self.surface.write_private_notice(kind, &text).await
-    }
-
     async fn notice(&mut self, text: &str) -> CoreResult<bool> {
-        self.write_line(OutputKind::Notice, text).await?;
+        self.write_local_message(LocalMessage::ObservableNotice {
+            kind: OutputKind::Notice,
+            session_id: None,
+            text,
+        })
+        .await?;
         Ok(true)
     }
 
@@ -4310,13 +4343,15 @@ impl Ui {
             BusEvent::ConfigReloaded(payload) => {
                 self.apply_config()?;
                 self.apply_history_change().await?;
-                self.write_reload_notice(
-                    PrivateNoticeKind::ReloadSuccess,
-                    format!(
-                        "config reloaded: v{} -> v{}",
-                        payload.previous_version, payload.new_version
-                    ),
-                )
+                let text = format!(
+                    "config reloaded: v{} -> v{}",
+                    payload.previous_version, payload.new_version
+                );
+                self.write_local_message(LocalMessage::PrivateNotice {
+                    kind: PrivateNoticeKind::ReloadSuccess,
+                    text: &text,
+                    include_config_override_hint: true,
+                })
                 .await?;
                 Ok(true)
             }
@@ -4324,10 +4359,11 @@ impl Ui {
                 // A rejected candidate leaves the effective snapshot unchanged; never retry
                 // history persistence from an automatic event.
                 self.apply_config()?;
-                self.write_reload_notice(
-                    PrivateNoticeKind::ReloadFailure,
-                    "config reload failed".to_string(),
-                )
+                self.write_local_message(LocalMessage::PrivateNotice {
+                    kind: PrivateNoticeKind::ReloadFailure,
+                    text: "config reload failed",
+                    include_config_override_hint: true,
+                })
                 .await?;
                 Ok(true)
             }
@@ -4477,15 +4513,33 @@ impl Ui {
             }
             return Ok(LineOutcome::Continue);
         }
-        let private_config = crate::commands::is_private_config_input(line);
         let command_name = classify_command_name(line);
-        if !private_config {
-            // Input history is an external producer and remains gated by StopIngress.
+        if command_name.is_some() {
+            self.refresh_command_view();
+        }
+        let private_config = command_name.as_ref().is_some_and(|classification| {
+            classification.decoded_name == "/config"
+                || (classification.ambiguous
+                    && "/config".starts_with(&classification.decoded_name))
+        });
+        let input_policy = command_input_policy(line, self.command_view.specs());
+        if input_policy.echo {
+            self.surface.echo_submitted(line)?;
+        }
+        if input_policy.history != CommandHistory::None {
             if let Some(_permit) = self.control.try_admit() {
-                lock(&self.state).history.push(trimmed);
+                // Durable eligibility is meaningful only while a loaded sink is active. Process
+                // recall remains available after a disabled or failed sink (`CLI-API-04`).
+                let mut state = lock(&self.state);
+                let eligibility = match input_policy.history {
+                    CommandHistory::Persistent if state.history_path.is_none() => {
+                        CommandHistory::Process
+                    }
+                    eligibility => eligibility,
+                };
+                state.history.push(line, eligibility);
             }
         }
-        self.apply_config()?;
 
         let registry = self.scope.service::<CommandRegistry>();
         let tui = Self::active_surface_is_tui(self.surface.as_ref());
@@ -4494,9 +4548,14 @@ impl Ui {
         {
             let is_cli_local = matches!(
                 classification.decoded_name.as_str(),
-                "/config" | "/switch" | "/exit"
+                "/switch" | "/exit" | "/q"
             ) || (tui && classification.decoded_name == "/thinking");
-            if !classification.ambiguous && !is_cli_local {
+            if !classification.ambiguous
+                && !is_cli_local
+                && self
+                    .command_view
+                    .is_registered_spelling(&classification.decoded_name)
+            {
                 if let Some(command) = registry.get(&classification.decoded_name) {
                     let canonical_name = command.spec().name.clone();
                     let prepared = match registry.prepare(line) {
@@ -4504,7 +4563,7 @@ impl Ui {
                         Err(error) => {
                             let message = crate::commands::usage_for_input(
                                 line,
-                                &self.command_specs,
+                                self.command_view.specs(),
                             )
                             .unwrap_or_else(|| error.to_string());
                             self.notice(&message).await?;
@@ -4512,25 +4571,38 @@ impl Ui {
                             return Ok(LineOutcome::Continue);
                         }
                     };
+                    let help_text = (canonical_name == "/help").then(|| {
+                        crate::commands::surface_help_specs(self.command_view.specs())
+                    });
                     return self
-                        .dispatch_prepared_command(prepared, canonical_name, Arc::clone(registry))
+                        .dispatch_prepared_command(
+                            prepared,
+                            canonical_name,
+                            Arc::clone(registry),
+                            help_text,
+                        )
                         .await;
                 }
             }
         }
 
-        let command = match parse(line, &self.command_specs) {
+        let command = match parse(line, self.command_view.specs()) {
             Ok(command) => command,
             Err(error) => {
                 if private_config {
-                    self.write_config(crate::config_editor::PrivateOutput::with_role(
-                        CONFIG_SYNTAX_ERROR,
-                        crate::config_editor::PrivateRole::Error,
+                    self.write_local_message(LocalMessage::Config(
+                        crate::config_editor::PrivateOutput::receipt(
+                            CONFIG_SYNTAX_ERROR,
+                            crate::config_editor::PrivateRole::Error,
+                        ),
                     ))
                     .await?;
                 } else {
-                    let message = crate::commands::usage_for_input(line, &self.command_specs)
-                        .unwrap_or_else(|| error.to_string());
+                    let message = crate::commands::usage_for_input(
+                        line,
+                        self.command_view.specs(),
+                    )
+                    .unwrap_or_else(|| error.to_string());
                     self.notice(&message).await?;
                 }
                 self.finish_command().await?;
@@ -4543,9 +4615,11 @@ impl Ui {
                 Command::Invocation(invocation) if invocation.command_name == "/config"
             )
         {
-            self.write_config(crate::config_editor::PrivateOutput::with_role(
-                CONFIG_SYNTAX_ERROR,
-                crate::config_editor::PrivateRole::Error,
+            self.write_local_message(LocalMessage::Config(
+                crate::config_editor::PrivateOutput::receipt(
+                    CONFIG_SYNTAX_ERROR,
+                    crate::config_editor::PrivateRole::Error,
+                ),
             ))
             .await?;
             self.finish_command().await?;
@@ -4798,7 +4872,7 @@ impl Ui {
             return Ok(LineOutcome::Continue);
         };
         let (text, service_error) = self.await_private_editor(invocation).await;
-        self.write_config(text).await?;
+        self.write_local_message(LocalMessage::Config(text)).await?;
         self.finish_command().await?;
         drop(permit);
         if let Some(error) = service_error {
@@ -4812,6 +4886,7 @@ impl Ui {
         prepared: PreparedCommand,
         name: String,
         registry: Arc<CommandRegistry>,
+        help_text: Option<String>,
     ) -> CoreResult<LineOutcome> {
         let kind = prepared.kind();
         let reload_action = name == "/reload" && kind == CommandKind::Action;
@@ -4892,10 +4967,12 @@ impl Ui {
         if reload_action {
             let _result = result;
             let terminal = reload_terminal.expect("reload action reserved its terminal route");
-            self.write_reload_notice(
-                reload_notice_kind(terminal.status),
-                format_reload_terminal(&terminal),
-            )
+            let text = format_reload_terminal(&terminal);
+            self.write_local_message(LocalMessage::PrivateNotice {
+                kind: reload_notice_kind(terminal.status),
+                text: &text,
+                include_config_override_hint: true,
+            })
             .await?;
             self.finish_command().await?;
             return Ok(LineOutcome::Continue);
@@ -4904,16 +4981,19 @@ impl Ui {
             Ok(output) => {
                 let output = if name == "/help" && !output.is_error {
                     let mut output = output;
-                    output.content = crate::commands::surface_help(
-                        Some(registry.as_ref()),
-                        Self::active_surface_is_tui(self.surface.as_ref()),
-                    );
+                    output.content =
+                        help_text.expect("help output uses the ingress descriptor snapshot");
                     output
                 } else {
                     output
                 };
                 if output.is_error {
-                    self.write_line(OutputKind::Error, &output.content).await?;
+                    self.write_local_message(LocalMessage::ObservableNotice {
+                        kind: OutputKind::Error,
+                        session_id: None,
+                        text: &output.content,
+                    })
+                    .await?;
                 } else {
                     self.notice(&output.content).await?;
                 }
@@ -5002,10 +5082,7 @@ impl Ui {
                 Ok(())
             }
             "/help" => {
-                let help = crate::commands::surface_help(
-                    None,
-                    Self::active_surface_is_tui(self.surface.as_ref()),
-                );
+                let help = crate::commands::surface_help_specs(self.command_view.specs());
                 self.notice(&help).await?;
                 self.finish_command().await
             }
@@ -5055,6 +5132,9 @@ impl Ui {
         }
         drop(permit);
         result?;
+        if matches!(name, "/switch" | "/reload") {
+            self.refresh_command_view();
+        }
         Ok(LineOutcome::Continue)
     }
 
@@ -5363,10 +5443,12 @@ impl Ui {
                 .await?;
             self.apply_reload_terminal_history().await?;
             self.active_operations.remove(&operation_id);
-            self.write_reload_notice(
-                reload_notice_kind(terminal.status),
-                format_reload_terminal(&terminal),
-            )
+            let text = format_reload_terminal(&terminal);
+            self.write_local_message(LocalMessage::PrivateNotice {
+                kind: reload_notice_kind(terminal.status),
+                text: &text,
+                include_config_override_hint: true,
+            })
             .await?;
             return self.finish_command().await;
         };
@@ -5376,10 +5458,12 @@ impl Ui {
             .await?;
         self.apply_reload_terminal_history().await?;
         self.active_operations.remove(&operation_id);
-        self.write_reload_notice(
-            reload_notice_kind(terminal.status),
-            format_reload_terminal(&terminal),
-        )
+        let text = format_reload_terminal(&terminal);
+        self.write_local_message(LocalMessage::PrivateNotice {
+            kind: reload_notice_kind(terminal.status),
+            text: &text,
+            include_config_override_hint: true,
+        })
         .await?;
         self.finish_command().await
     }

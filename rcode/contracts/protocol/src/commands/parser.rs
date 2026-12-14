@@ -1,4 +1,5 @@
 use super::lexer::{next_word, raw_initial_slash_start, Word, WordMode};
+use std::borrow::Cow;
 use super::{
     command_registry_error, CommandArgCardinality, CommandArgKind, CommandAlternative,
     CommandArgument, CommandByteSpan, CommandInvocation, CommandSpec, CoreResult, RegistryInner,
@@ -67,7 +68,13 @@ pub fn parse_command(input: &str, commands: &[CommandSpec]) -> CoreResult<Comman
 ///
 /// Uses the shared tolerant command lexer. An unfinished quote or trailing escape returns only
 /// the decoded prefix before that construct and marks the result ambiguous.
-pub fn classify_command_name(input: &str) -> Option<CommandNameClassification> {
+pub(super) struct ClassifiedCommandName<'a> {
+    pub(super) decoded_name: Cow<'a, str>,
+    pub(super) raw_span: CommandByteSpan,
+    pub(super) ambiguous: bool,
+}
+
+pub(super) fn classify_command_name_word(input: &str) -> Option<ClassifiedCommandName<'_>> {
     let command_start = raw_initial_slash_start(input)?;
     let word = next_word(input, command_start, WordMode::Tolerant)
         .ok()
@@ -76,31 +83,41 @@ pub fn classify_command_name(input: &str) -> Option<CommandNameClassification> {
         return None;
     }
 
-    if let Some(ambiguity_start) = word.ambiguity_start {
-        let prefix_word = next_word(
-            &input[..ambiguity_start],
-            command_start,
-            WordMode::Strict,
+    let (word, ambiguous) = if let Some(ambiguity_start) = word.ambiguity_start {
+        (
+            next_word(
+                &input[..ambiguity_start],
+                command_start,
+                WordMode::Strict,
+            )
+            .ok()
+            .flatten()?,
+            true,
         )
-        .ok()
-        .flatten()?;
-        return Some(CommandNameClassification {
-            decoded_name: prefix_word.decoded.into_owned(),
-            raw_span: CommandByteSpan {
-                start: prefix_word.span.start,
-                end: prefix_word.span.end,
-            },
-            ambiguous: true,
-        });
-    }
+    } else {
+        (word, false)
+    };
 
-    Some(CommandNameClassification {
-        decoded_name: word.decoded.into_owned(),
+    Some(ClassifiedCommandName {
+        decoded_name: word.decoded,
         raw_span: CommandByteSpan {
             start: word.span.start,
             end: word.span.end,
         },
-        ambiguous: false,
+        ambiguous,
+    })
+}
+
+/// Classifies the first raw slash-command token without parsing its arguments.
+///
+/// Uses the shared tolerant command lexer. An unfinished quote or trailing escape returns only
+/// the decoded prefix before that construct and marks the result ambiguous.
+pub fn classify_command_name(input: &str) -> Option<CommandNameClassification> {
+    let classified = classify_command_name_word(input)?;
+    Some(CommandNameClassification {
+        decoded_name: classified.decoded_name.into_owned(),
+        raw_span: classified.raw_span,
+        ambiguous: classified.ambiguous,
     })
 }
 
@@ -150,13 +167,25 @@ fn parse_resolved(
     if validate_spec(spec).is_err() {
         return Err(command_registry_error("malformed command descriptor"));
     }
-    let Some(parsed) = parse_alternatives(input, command_word.span.end, spec, false) else {
+    let Some(parsed) = parse_alternatives(input, command_word.span.end, spec, false, true) else {
         return Err(command_registry_error("command arguments do not match grammar"));
     };
     Ok(CommandInvocation {
         command_name: spec.name.clone(),
         arguments: parsed.arguments,
     })
+}
+
+pub(super) fn matching_alternative_index(
+    input: &str,
+    arguments_start: usize,
+    spec: &CommandSpec,
+) -> Option<usize> {
+    if validate_spec(spec).is_err() || input.chars().any(is_line_terminator) {
+        return None;
+    }
+    parse_alternatives(input, arguments_start, spec, false, false)
+        .map(|parsed| parsed.alternative_index)
 }
 
 pub(super) struct ParsedCommand {
@@ -191,7 +220,7 @@ fn parse_for_completion(
     if spec.name != command_name && !spec.aliases.iter().any(|alias| alias == command_name) {
         return None;
     }
-    parse_alternatives(input, word.span.end, spec, allow_incomplete)
+    parse_alternatives(input, word.span.end, spec, allow_incomplete, true)
 }
 
 fn parse_alternatives(
@@ -199,9 +228,10 @@ fn parse_alternatives(
     arguments_start: usize,
     spec: &CommandSpec,
     allow_incomplete: bool,
+    capture_arguments: bool,
 ) -> Option<ParsedCommand> {
     for (alternative_index, alternative) in spec.grammar.alternatives.iter().enumerate() {
-        let mut arguments = Vec::new();
+        let mut arguments = capture_arguments.then(Vec::new);
         if match_sequence(
             input,
             arguments_start,
@@ -215,7 +245,7 @@ fn parse_alternatives(
         ) {
             return Some(ParsedCommand {
                 alternative_index,
-                arguments,
+                arguments: arguments.unwrap_or_default(),
             });
         }
     }
@@ -420,7 +450,7 @@ fn match_sequence(
     alternative: &CommandAlternative,
     argument_index: usize,
     allow_incomplete: bool,
-    output: &mut Vec<CommandArgument>,
+    output: &mut Option<Vec<CommandArgument>>,
 ) -> bool {
     if argument_index == alternative.arguments.len() {
         return matches!(next_word(input, from, WordMode::Strict), Ok(None));
@@ -428,25 +458,33 @@ fn match_sequence(
 
     let argument = &alternative.arguments[argument_index];
     match &argument.kind {
-        CommandArgKind::FreeTextRemainder => match free_text_argument(input, from, argument) {
-            Some(Some(value)) => {
-                output.push(value);
-                true
+        CommandArgKind::FreeTextRemainder => {
+            match free_text_argument(input, from, argument, output.is_some()) {
+                Some((true, value)) => {
+                    if let (Some(output), Some(value)) = (output.as_mut(), value) {
+                        output.push(value);
+                    }
+                    true
+                }
+                Some((false, _)) => {
+                    cardinality_allows_absent(argument.cardinality) || allow_incomplete
+                }
+                None => false,
             }
-            Some(None) => cardinality_allows_absent(argument.cardinality) || allow_incomplete,
-            None => false,
-        },
+        }
         CommandArgKind::RawRemainder => {
             let separator_end = skip_separator(input, from);
             if separator_end > from && separator_end < input.len() {
-                output.push(CommandArgument {
-                    name: argument.name.clone(),
-                    value: input[separator_end..].to_string(),
-                    raw_span: CommandByteSpan {
-                        start: separator_end,
-                        end: input.len(),
-                    },
-                });
+                if let Some(output) = output.as_mut() {
+                    output.push(CommandArgument {
+                        name: argument.name.clone(),
+                        value: input[separator_end..].to_string(),
+                        raw_span: CommandByteSpan {
+                            start: separator_end,
+                            end: input.len(),
+                        },
+                    });
+                }
                 true
             } else {
                 cardinality_allows_absent(argument.cardinality) || allow_incomplete
@@ -461,8 +499,11 @@ fn match_sequence(
                     spec,
                     alternative_index,
                     argument,
+                    output.is_some(),
                 ) {
-                    output.push(value);
+                    if let (Some(output), Some(value)) = (output.as_mut(), value) {
+                        output.push(value);
+                    }
                     if match_sequence(
                         input,
                         arguments_start,
@@ -476,7 +517,9 @@ fn match_sequence(
                     ) {
                         return true;
                     }
-                    output.pop();
+                    if let Some(output) = output.as_mut() {
+                        output.pop();
+                    }
                     false
                 } else {
                     allow_incomplete && input_exhausted(input, from)
@@ -490,8 +533,11 @@ fn match_sequence(
                     spec,
                     alternative_index,
                     argument,
+                    output.is_some(),
                 ) {
-                    output.push(value);
+                    if let (Some(output), Some(value)) = (output.as_mut(), value) {
+                        output.push(value);
+                    }
                     if match_sequence(
                         input,
                         arguments_start,
@@ -505,7 +551,9 @@ fn match_sequence(
                     ) {
                         return true;
                     }
-                    output.pop();
+                    if let Some(output) = output.as_mut() {
+                        output.pop();
+                    }
                 }
                 match_sequence(
                     input,
@@ -544,7 +592,7 @@ fn match_repeated(
     alternative: &CommandAlternative,
     argument_index: usize,
     allow_incomplete: bool,
-    output: &mut Vec<CommandArgument>,
+    output: &mut Option<Vec<CommandArgument>>,
 ) -> bool {
     let argument = &alternative.arguments[argument_index];
     let minimum = if argument.cardinality == CommandArgCardinality::OneOrMore {
@@ -554,6 +602,7 @@ fn match_repeated(
     };
     let mut values = Vec::new();
     let mut end_offsets = vec![from];
+    let mut matched_count = 0;
     let mut cursor = from;
 
     while let Some((value, end)) = match_one(
@@ -563,22 +612,28 @@ fn match_repeated(
         spec,
         alternative_index,
         argument,
+        output.is_some(),
     ) {
         if end <= cursor {
             break;
         }
-        values.push(value);
+        if let Some(value) = value {
+            values.push(value);
+        }
         end_offsets.push(end);
+        matched_count += 1;
         cursor = end;
     }
 
-    if values.len() < minimum {
+    if matched_count < minimum {
         return allow_incomplete && input_exhausted(input, cursor);
     }
 
-    for count in (minimum..=values.len()).rev() {
-        let original_len = output.len();
-        output.extend(values[..count].iter().cloned());
+    for count in (minimum..=matched_count).rev() {
+        let original_len = output.as_ref().map_or(0, Vec::len);
+        if let Some(output) = output.as_mut() {
+            output.extend(values[..count].iter().cloned());
+        }
         if match_sequence(
             input,
             arguments_start,
@@ -592,7 +647,9 @@ fn match_repeated(
         ) {
             return true;
         }
-        output.truncate(original_len);
+        if let Some(output) = output.as_mut() {
+            output.truncate(original_len);
+        }
     }
     false
 }
@@ -603,7 +660,8 @@ fn match_one(
     spec: &CommandSpec,
     alternative_index: usize,
     argument: &super::CommandArgSpec,
-) -> Option<(CommandArgument, usize)> {
+    capture_argument: bool,
+) -> Option<(Option<CommandArgument>, usize)> {
     let word = next_word(input, from, WordMode::Strict).ok().flatten()?;
     if !word_matches(
         spec,
@@ -616,7 +674,8 @@ fn match_one(
         return None;
     }
     let end = word.span.end;
-    Some((argument_from_word(argument, word), end))
+    let argument = capture_argument.then(|| argument_from_word(argument, word));
+    Some((argument, end))
 }
 
 
@@ -636,34 +695,44 @@ fn free_text_argument(
     input: &str,
     from: usize,
     argument: &super::CommandArgSpec,
-) -> Option<Option<CommandArgument>> {
+    capture_argument: bool,
+) -> Option<(bool, Option<CommandArgument>)> {
     let mut cursor = from;
     let mut first_start = None;
     let mut last_end = from;
-    let mut value = String::new();
+    let mut value = capture_argument.then(String::new);
     loop {
         let word = match next_word(input, cursor, WordMode::Strict) {
             Ok(Some(word)) => word,
             Ok(None) => break,
             Err(_) => return None,
         };
-        if let Some(previous_end) = first_start.map(|_| last_end) {
-            value.push_str(&input[previous_end..word.span.start]);
+        if first_start.is_some() {
+            if let Some(value) = value.as_mut() {
+                value.push_str(&input[last_end..word.span.start]);
+            }
         } else {
             first_start = Some(word.span.start);
         }
-        value.push_str(word.decoded.as_ref());
+        if let Some(value) = value.as_mut() {
+            value.push_str(word.decoded.as_ref());
+        }
         last_end = word.span.end;
         cursor = last_end;
     }
-    Some(first_start.map(|start| CommandArgument {
+
+    let Some(start) = first_start else {
+        return Some((false, None));
+    };
+    let argument = value.map(|value| CommandArgument {
         name: argument.name.clone(),
         value,
         raw_span: CommandByteSpan {
             start,
             end: last_end,
         },
-    }))
+    });
+    Some((true, argument))
 }
 
 fn cardinality_allows_absent(cardinality: CommandArgCardinality) -> bool {

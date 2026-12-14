@@ -148,9 +148,13 @@ fn command_spec(
         grammar: CommandGrammar {
             alternatives: alternatives
                 .into_iter()
-                .map(|arguments| CommandAlternative { arguments })
+                .map(|arguments| CommandAlternative {
+                    arguments,
+                    input_policy: None,
+                })
                 .collect(),
         },
+        input_policy: Default::default(),
     }
 }
 
@@ -201,9 +205,13 @@ mod tests {
             grammar: CommandGrammar {
                 alternatives: alternatives
                     .into_iter()
-                    .map(|arguments| CommandAlternative { arguments })
+                    .map(|arguments| CommandAlternative {
+                        arguments,
+                        input_policy: None,
+                    })
                     .collect(),
             },
+            input_policy: Default::default(),
         }
     }
 

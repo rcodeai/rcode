@@ -28,7 +28,7 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use ratatui::{Frame, Terminal};
 use rcode_core::{CoreError, CoreResult, ScopeId};
 use rcode_protocol::{
-    AgentId, CommandCandidateValue, CommandCompletionContext, CompletionSession,
+    AgentId, CommandCompletionContext, CompletionSession,
     LlmThinkingChunkEvent, SessionId, SessionReplay, SessionReplayChildReply, ThinkingDisplay,
     TurnDisplayAnchor, TurnDisplayAnchorKind, TurnId, TurnMetricsView, THINKING_DISPLAY_KEY,
 };
@@ -48,6 +48,7 @@ mod transcript_reading;
 
 const MAX_TRANSCRIPT_LINES: usize = 2_000;
 const TRIM_BATCH_LINES: usize = 512;
+const MAX_LOCAL_PRIVATE_ROW_BYTES: usize = 160;
 const MAX_INPUT_LINES: usize = 6;
 
 static NEXT_TRANSCRIPT_GENERATION: AtomicU64 = AtomicU64::new(1);
@@ -698,6 +699,7 @@ struct TuiLine {
     rows: Option<Vec<markdown::Item>>,
     carry: markdown::Carry,
     hidden: bool,
+    private_role: Option<crate::config_editor::PrivateRole>,
 }
 
 impl TuiLine {
@@ -723,6 +725,7 @@ impl TuiLine {
             rows: None,
             carry: markdown::Carry::default(),
             hidden: false,
+            private_role: None,
         }
     }
 
@@ -740,6 +743,7 @@ impl TuiLine {
             rows: None,
             carry: markdown::Carry::default(),
             hidden: false,
+            private_role: None,
         }
     }
 }
@@ -1289,6 +1293,17 @@ fn private_notice_output(
     output
 }
 
+fn is_short_private_row(text: &str) -> bool {
+    text.len() <= MAX_LOCAL_PRIVATE_ROW_BYTES
+        && !text.is_empty()
+        && !text.chars().any(|character| {
+            matches!(
+                character,
+                '\n' | '\r' | '\u{0085}' | '\u{2028}' | '\u{2029}'
+            )
+        })
+}
+
 fn wrap_private_text(text: &str, max_width: usize) -> Vec<Range<usize>> {
     let max_width = max_width.max(1);
     let mut rows = Vec::new();
@@ -1376,7 +1391,9 @@ fn refresh_markdown_block(lines: &mut [TuiLine], block: u64, highlight: bool) {
     let indices = lines
         .iter()
         .enumerate()
-        .filter(|(_, line)| line.block == Some(block))
+        .filter(|(_, line)| {
+            line.block == Some(block) && line.private_role.is_none()
+        })
         .map(|(index, _)| index)
         .collect::<Vec<_>>();
     let Some(&first_index) = indices.first() else {
@@ -1742,6 +1759,9 @@ fn trim_transcript_lines(
         let mut starts = HashMap::new();
         let mut groups: HashMap<u64, Vec<&str>> = HashMap::new();
         for line in lines.iter().take(excess) {
+            if line.private_role.is_some() {
+                continue;
+            }
             let Some(block) = line.block else {
                 continue;
             };
@@ -2773,9 +2793,10 @@ struct TuiModel {
     highlight: bool,
     bindings: ParsedKeybindings,
     bindings_source: Option<TuiKeybindings>,
+    config_paths: Vec<rcode_protocol::SegmentedCandidate>,
     completion_context: CommandCompletionContext,
     completion_specs: Vec<rcode_protocol::CommandSpec>,
-    history: Vec<String>,
+    history: Vec<Arc<str>>,
     history_index: Option<usize>,
     history_draft: Option<String>,
     history_file: Option<PathBuf>,
@@ -2825,8 +2846,9 @@ impl TuiModel {
             highlight: false,
             bindings: ParsedKeybindings::default(),
             bindings_source: None,
+            config_paths: Vec::new(),
             completion_context: CommandCompletionContext::default(),
-            completion_specs: Vec::new(),
+            completion_specs: crate::commands::completion_specs(None, true),
             history: Vec::new(),
             history_index: None,
             history_draft: None,
@@ -2926,25 +2948,16 @@ impl TuiModel {
 
     fn apply_view(&mut self, view: &UiView<'_>) {
         let history_file_changed = self.history_file != view.config.cli.history_file;
-        let mut history = view
-            .history
-            .iter()
-            .filter(|input| !crate::commands::is_private_config_input(input));
+        let mut history = view.history.iter();
         let history_prefix_matches = history
             .by_ref()
             .take(self.history.len())
-            .map(String::as_str)
-            .eq(self.history.iter().map(String::as_str));
+            .eq(self.history.iter());
         let history_replaced = !history_prefix_matches;
         let history_changed = history_replaced || history.next().is_some();
         if history_changed {
             self.history.clear();
-            self.history.extend(
-                view.history
-                    .iter()
-                    .filter(|input| !crate::commands::is_private_config_input(input))
-                    .cloned(),
-            );
+            self.history.extend(view.history.iter().cloned());
         }
         self.history_file.clone_from(&view.config.cli.history_file);
         if history_file_changed
@@ -2960,40 +2973,9 @@ impl TuiModel {
             self.completion_specs.clear();
             self.completion_specs.extend_from_slice(view.command_specs);
         }
-        let path_candidate_key = crate::commands::CONFIG_PATH_CANDIDATES;
-        let path_candidates_changed = self
-            .completion_context
-            .contextual_candidates
-            .get(path_candidate_key)
-            .map_or(!view.config_paths.is_empty(), |candidates| {
-                candidates.len() != view.config_paths.len()
-                    || candidates
-                        .iter()
-                        .zip(view.config_paths)
-                        .any(|(candidate, path)| {
-                            candidate.value.as_str() != path.as_str()
-                                || candidate.label.as_str() != path.as_str()
-                                || !candidate.description.is_empty()
-                        })
-            });
-        if path_candidates_changed {
-            if view.config_paths.is_empty() {
-                self.completion_context
-                    .contextual_candidates
-                    .remove(path_candidate_key);
-            } else {
-                self.completion_context.contextual_candidates.insert(
-                    path_candidate_key.to_string(),
-                    view.config_paths
-                        .iter()
-                        .map(|path| CommandCandidateValue {
-                            value: path.clone(),
-                            label: path.clone(),
-                            description: String::new(),
-                        })
-                        .collect(),
-                );
-            }
+        if self.config_paths.as_slice() != view.config_paths {
+            self.config_paths.clear();
+            self.config_paths.extend_from_slice(view.config_paths);
         }
         self.completion_context.session_id = view.focused.cloned();
         self.completion_context.sessions.clear();
@@ -3712,7 +3694,8 @@ impl TuiModel {
                 self.history_draft = Some(self.input.clone());
                 let index = self.history.len() - 1;
                 self.history_index = Some(index);
-                self.input.clone_from(&self.history[index]);
+                self.input.clear();
+                self.input.push_str(&self.history[index]);
                 self.cursor = self.input.chars().count();
                 true
             }
@@ -3723,7 +3706,8 @@ impl TuiModel {
             Some(index) if index > 0 => {
                 let index = index - 1;
                 self.history_index = Some(index);
-                self.input.clone_from(&self.history[index]);
+                self.input.clear();
+                self.input.push_str(&self.history[index]);
                 self.cursor = self.input.chars().count();
                 true
             }
@@ -3745,7 +3729,8 @@ impl TuiModel {
         if index + 1 < self.history.len() {
             let index = index + 1;
             self.history_index = Some(index);
-            self.input.clone_from(&self.history[index]);
+            self.input.clear();
+            self.input.push_str(&self.history[index]);
             self.cursor = self.input.chars().count();
             true
         } else {
@@ -3833,11 +3818,13 @@ impl TuiModel {
         }
 
         let cursor = self.byte_index(self.cursor);
-        let result = rcode_protocol::complete_input(
+        let result = rcode_protocol::complete_input_with_segments(
             &self.input,
             cursor,
             &self.completion_specs,
             &self.completion_context,
+            crate::commands::CONFIG_PATH_CANDIDATES,
+            &self.config_paths,
         )?;
         let hint = if result.hint == "Command completion" {
             self.completion_navigation_hint()
@@ -4057,7 +4044,6 @@ impl TuiModel {
                             (true, None)
                         } else {
                             let line = self.take_input();
-                            self.echo_submitted(&line);
                             (true, Some(InputEvent::Line(line)))
                         }
                     }
@@ -4231,9 +4217,6 @@ impl TuiModel {
     }
 
     fn echo_submitted(&mut self, line: &str) {
-        if crate::commands::is_private_config_input(line) {
-            return;
-        }
         let trimmed = line.trim();
         if trimmed.is_empty() {
             return;
@@ -4250,10 +4233,61 @@ impl TuiModel {
         self.projection.invalidate();
     }
 
+    fn append_private_row(
+        &mut self,
+        text: &str,
+        role: crate::config_editor::PrivateRole,
+    ) -> bool {
+        if !is_short_private_row(text) {
+            return false;
+        }
+
+        self.finish_stream();
+        finish_transcript_block(&mut self.lines, &mut self.streams, self.highlight);
+        let cursor = self.streams.new_cursor(LineKind::Text, None);
+        let mut line = TuiLine::source(
+            escape_private_block(text),
+            LineKind::Text,
+            None,
+            cursor.block,
+            cursor.next_source_line,
+            cursor.display_order,
+            false,
+        );
+        line.private_role = Some(role);
+        self.lines.push(line);
+        self.streams.display_order.take();
+        finish_transcript_block(&mut self.lines, &mut self.streams, self.highlight);
+        self.projection.invalidate();
+        true
+    }
+
+    fn append_private_receipt(
+        &mut self,
+        output: &crate::config_editor::PrivateOutput,
+    ) -> bool {
+        if !output.is_receipt() {
+            return false;
+        }
+        let Some((range, role)) = output.styles.first() else {
+            return false;
+        };
+        if range.is_empty()
+            || !matches!(
+                *role,
+                crate::config_editor::PrivateRole::Notice
+                    | crate::config_editor::PrivateRole::Error
+            )
+        {
+            return false;
+        }
+        self.append_private_row(&output.text, *role)
+    }
+
     fn set_private_feedback(&mut self, text: &str) {
         self.set_config_feedback(crate::config_editor::PrivateOutput {
             text: escape_private_block(text),
-            styles: Vec::new(),
+            ..crate::config_editor::PrivateOutput::default()
         });
     }
 
@@ -4601,7 +4635,11 @@ impl TuiModel {
                         }
                     }
                     visual_lines.push_source(block, line.source_line, || {
-                        Line::from(vec![Span::styled(text, line.kind.style())])
+                        Line::from(vec![Span::styled(
+                            text,
+                            line.private_role
+                                .map_or_else(|| line.kind.style(), private_role_style),
+                        )])
                     });
                     *emitted += 1;
                     last_is_layout = false;
@@ -5097,12 +5135,17 @@ impl TuiSurface<CrosstermBackend<std::io::Stdout>> {
 
 impl<B: Backend + Send> TuiSurface<B> {
     fn draw(&mut self) -> CoreResult<()> {
-        let terminal = &mut self.terminal;
-        let model = &mut self.model;
-        terminal.draw(|frame| model.render(frame))?;
+        self.draw_io()?;
         Ok(())
     }
+
+    fn draw_io(&mut self) -> std::io::Result<()> {
+        let terminal = &mut self.terminal;
+        let model = &mut self.model;
+        terminal.draw(|frame| model.render(frame)).map(|_| ())
+    }
 }
+
 
 impl<B: Backend + Send> Drop for TuiSurface<B> {
     fn drop(&mut self) {
@@ -5117,6 +5160,11 @@ impl<B: Backend + Send> Surface for TuiSurface<B> {
     fn accepts_input_while_busy(&self) -> bool {
         true
     }
+    fn echo_submitted(&mut self, input: &str) -> std::io::Result<()> {
+        self.model.echo_submitted(input);
+        self.draw_io()
+    }
+
 
     fn supports_status_bar(&self) -> bool {
         true
@@ -5146,6 +5194,24 @@ impl<B: Backend + Send> Surface for TuiSurface<B> {
         kind: crate::surface::PrivateNoticeKind,
         text: &str,
     ) -> CoreResult<()> {
+        let role = match kind {
+            crate::surface::PrivateNoticeKind::ReloadSuccess => {
+                crate::config_editor::PrivateRole::Notice
+            }
+            crate::surface::PrivateNoticeKind::ReloadFailure
+            | crate::surface::PrivateNoticeKind::HistoryFailure => {
+                crate::config_editor::PrivateRole::Error
+            }
+        };
+        if matches!(
+            kind,
+            crate::surface::PrivateNoticeKind::ReloadSuccess
+                | crate::surface::PrivateNoticeKind::ReloadFailure
+        ) && self.model.private_feedback.is_none()
+            && self.model.append_private_row(text, role)
+        {
+            return self.draw();
+        }
         self.model.show_overlay_notice(kind, text);
         self.draw()
     }
@@ -5153,7 +5219,9 @@ impl<B: Backend + Send> Surface for TuiSurface<B> {
         &mut self,
         output: crate::config_editor::PrivateOutput,
     ) -> CoreResult<()> {
-        self.model.set_config_feedback(output);
+        if !self.model.append_private_receipt(&output) {
+            self.model.set_config_feedback(output);
+        }
         self.draw()
     }
 
@@ -5752,7 +5820,7 @@ mod tests {
         model: &mut TuiModel,
         config: &CliConfig,
         sessions: &[SessionMeta],
-        history: &[String],
+        history: &[Arc<str>],
     ) {
         let status_items = BTreeMap::new();
         apply_test_view_with_status(
@@ -5768,7 +5836,7 @@ mod tests {
     fn apply_test_view_with_config_paths(
         model: &mut TuiModel,
         config: &CliConfig,
-        config_paths: &[String],
+        config_paths: &[rcode_protocol::SegmentedCandidate],
     ) {
         let resolved = ResolvedFrontendConfig {
             cli: config.clone(),
@@ -5798,7 +5866,7 @@ mod tests {
         model: &mut TuiModel,
         config: &CliConfig,
         sessions: &[SessionMeta],
-        history: &[String],
+        history: &[Arc<str>],
         prompt_explicit: bool,
         status_items: &BTreeMap<String, String>,
     ) {
@@ -5818,7 +5886,7 @@ mod tests {
         config: &CliConfig,
         shared: &SharedFrontendTemplates,
         sessions: &[SessionMeta],
-        history: &[String],
+        history: &[Arc<str>],
         prompt_explicit: bool,
         status_items: &BTreeMap<String, String>,
     ) {
@@ -8512,6 +8580,8 @@ mod tests {
             live.handle_key(&KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
             ModelKeyOutcome::Input(InputEvent::Line(raw.to_string()))
         );
+        assert!(live.lines.is_empty(), "keypress handling does not echo before policy");
+        live.echo_submitted(raw);
         assert_eq!(transcript_text(&live, 80), vec!["rcode> 界", "       _原文_", ""]);
 
         let message = rcode_protocol::DialogMessage::user(raw, 1);
@@ -10001,7 +10071,7 @@ mod tests {
     #[test]
     fn wrapped_input_navigation_precedes_history_and_preserves_display_columns() {
         let config = CliConfig::default();
-        let history = vec!["history-entry".to_string()];
+        let history = vec![Arc::<str>::from("history-entry")];
         let mut model = TuiModel::new(&config);
         apply_test_view(&mut model, &config, &[], &history);
         model.input = "abcdefghijklmnop".to_string();
@@ -10267,7 +10337,7 @@ mod tests {
     }
 
     #[test]
-    fn edits_input_and_echoes_submissions() {
+    fn edits_input_without_eagerly_echoing_submissions() {
         let config = CliConfig::default();
         let mut model = TuiModel::new(&config);
         for character in "hi".chars() {
@@ -10279,9 +10349,12 @@ mod tests {
         assert_eq!(model.take_input(), "hi");
         assert_eq!(model.take_input(), "");
 
-        model.echo_submitted("/help");
-        let rendered = render_text(&mut model);
-        assert!(rendered.contains("/help"), "submitted input is echoed");
+        model.input.push_str("/help");
+        assert_eq!(
+            model.handle_key(&KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            ModelKeyOutcome::Input(InputEvent::Line("/help".to_string()))
+        );
+        assert!(model.lines.is_empty(), "submission echo waits for runtime policy");
     }
 
     #[test]
@@ -10311,7 +10384,7 @@ mod tests {
     #[tokio::test]
     async fn pasted_private_draft_submits_once_without_echo_or_history() {
         let config = CliConfig::default();
-        let existing_history = vec!["previous prompt".to_string()];
+        let existing_history = vec![Arc::<str>::from("previous prompt")];
         let mut model = TuiModel::new(&config);
         apply_test_view(&mut model, &config, &[], &existing_history);
         let terminal = Terminal::new(TestBackend::new(80, 16)).expect("test terminal");
@@ -10349,7 +10422,7 @@ mod tests {
     #[tokio::test]
     async fn private_output_is_literal_and_keeps_notice_history_separate() {
         let config = CliConfig::default();
-        let existing_history = vec!["previous prompt".to_string()];
+        let existing_history = vec![Arc::<str>::from("previous prompt")];
         let mut model = TuiModel::new(&config);
         apply_test_view(&mut model, &config, &[], &existing_history);
         let terminal = Terminal::new(TestBackend::new(80, 16)).expect("test terminal");
@@ -10376,6 +10449,7 @@ mod tests {
         assert!(rendered.contains("second line"));
         assert!(!rendered.contains('\u{001b}'));
         assert!(surface.model.lines.is_empty());
+        assert!(surface.model.private_feedback.is_some());
         assert_eq!(surface.model.history, existing_history);
 
         surface
@@ -10400,7 +10474,6 @@ mod tests {
             "/config\"ambiguous-secret",
         ] {
             let mut model = TuiModel::new(&config);
-            // Populate the draft in one step to cover input pasted as a complete string.
             model.input.push_str(line);
             model.cursor = line.chars().count();
 
@@ -10424,11 +10497,11 @@ mod tests {
     }
 
     #[test]
-    fn quoted_and_escaped_config_slashes_remain_normal_input() {
+    fn quoted_and_escaped_submissions_wait_for_ingress_echo_policy() {
         let config = CliConfig::default();
-        for (line, visible_text) in [
-            ("\"/config set service.token quoted-secret\"", "quoted-secret"),
-            (r"\/config set service.token escaped-secret", "escaped-secret"),
+        for line in [
+            "\"/config set service.token quoted-secret\"",
+            r"\/config set service.token escaped-secret",
         ] {
             let mut model = TuiModel::new(&config);
             model.input.push_str(line);
@@ -10439,30 +10512,86 @@ mod tests {
                 ModelKeyOutcome::Input(InputEvent::Line(line.to_string()))
             );
             assert!(
-                model.lines.iter().any(|row| row.text.contains(visible_text)),
-                "quoted or escaped leading slashes are echoed as ordinary input"
+                model.lines.is_empty(),
+                "the runtime decides whether a submission is echoed"
             );
         }
     }
 
     #[test]
-    fn private_config_history_is_filtered_without_breaking_draft_recall() {
+    fn surface_echoes_submissions_only_after_runtime_approval() {
         let config = CliConfig::default();
-        let history = vec![
-            "older prompt".to_string(),
-            "/config set service.token \"history-secret\"".to_string(),
-            "/config\"unfinished-history-secret".to_string(),
-            "\"/config quoted prompt\"".to_string(),
-            "\\/config escaped prompt".to_string(),
-            "newer prompt".to_string(),
+        let mut model = TuiModel::new(&config);
+        model.push(OutputKind::Notice, "prior notice", false);
+        model.input.push_str("allowed prompt");
+        model.cursor = model.input.chars().count();
+        assert_eq!(
+            model.handle_key(&KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            ModelKeyOutcome::Input(InputEvent::Line("allowed prompt".to_string()))
+        );
+        assert!(
+            model.lines.iter().all(|line| !line.text.contains("allowed prompt")),
+            "keypress handling leaves echo ownership to the runtime"
+        );
+
+        let terminal = Terminal::new(TestBackend::new(80, 16)).expect("test terminal");
+        let (_sender, keys) = mpsc::unbounded_channel();
+        let mut surface = TuiSurface {
+            terminal,
+            model,
+            keys,
+            stop: Arc::new(AtomicBool::new(false)),
+            mouse_capture_enabled: false,
+            _guard: None,
+        };
+        surface
+            .echo_submitted("allowed prompt")
+            .expect("runtime-approved submission draws");
+
+        let transcript = transcript_text(&surface.model, 80);
+        let notice = transcript
+            .iter()
+            .position(|line| line == "prior notice")
+            .expect("prior output remains visible");
+        let submission = transcript
+            .iter()
+            .position(|line| line == "rcode> allowed prompt")
+            .expect("approved submission is echoed");
+        assert!(notice < submission, "submission follows earlier transcript output");
+        let buffer = surface.terminal.backend().buffer();
+        assert!(
+            (0..buffer.area.height)
+                .any(|row| buffer_row_text(buffer, row).contains("allowed prompt")),
+            "approved submission is drawn to the terminal"
+        );
+
+        let before_blank = surface.model.lines.len();
+        surface
+            .echo_submitted(" \n\t")
+            .expect("blank submission is a no-op");
+        assert_eq!(surface.model.lines.len(), before_blank);
+    }
+
+    #[test]
+    fn config_inputs_remain_recallable_and_editable() {
+        let config = CliConfig::default();
+        let history: Vec<Arc<str>> = vec![
+            Arc::from("older prompt"),
+            Arc::from("/config set service.token \"history-secret\""),
+            Arc::from("/config\"unfinished-history-secret"),
+            Arc::from("\"/config quoted prompt\""),
+            Arc::from("\\/config escaped prompt"),
+            Arc::from("newer prompt"),
         ];
         let mut model = TuiModel::new(&config);
         apply_test_view(&mut model, &config, &[], &history);
 
         assert_eq!(
-            model.history.iter().map(String::as_str).collect::<Vec<_>>(),
+            model.history.iter().map(|entry| entry.as_ref()).collect::<Vec<_>>(),
             vec![
                 "older prompt",
+                "/config set service.token \"history-secret\"",
+                "/config\"unfinished-history-secret",
                 "\"/config quoted prompt\"",
                 "\\/config escaped prompt",
                 "newer prompt",
@@ -10470,32 +10599,129 @@ mod tests {
         );
 
         type_input(&mut model, "unsent draft");
+        for _ in 0..5 {
+            assert!(model.history_up());
+        }
+        assert_eq!(
+            model.input,
+            "/config set service.token \"history-secret\""
+        );
+        type_input(&mut model, "!");
+        assert_eq!(
+            model.input,
+            "/config set service.token \"history-secret\"!"
+        );
+        assert_eq!(model.history_index, None);
+    }
+
+    #[test]
+    fn malformed_config_history_preserves_trailing_newline_when_recalled_and_edited() {
+        let config = CliConfig::default();
+        let malformed = "/config\"unfinished-history-secret\n";
+        let history = vec![Arc::<str>::from(malformed)];
+        let mut model = TuiModel::new(&config);
+        apply_test_view(&mut model, &config, &[], &history);
+        type_input(&mut model, "unsent draft");
+
+        assert!(model.history_up());
+        assert_eq!(model.input, malformed);
+        type_input(&mut model, "!");
+        assert_eq!(model.input, "/config\"unfinished-history-secret\n!");
+        assert_eq!(model.history_index, None);
+    }
+
+    #[test]
+    fn replacing_history_restores_the_unsent_draft() {
+        let config = CliConfig::default();
+        let initial_history = vec![Arc::<str>::from("old entry")];
+        let replacement_history = vec![Arc::<str>::from("new entry")];
+        let mut model = TuiModel::new(&config);
+        apply_test_view(&mut model, &config, &[], &initial_history);
+        type_input(&mut model, "unsent draft");
         assert_eq!(
             model.handle_key(&KeyEvent::new(KeyCode::Up, KeyModifiers::NONE)),
             ModelKeyOutcome::Consumed
         );
-        assert_eq!(model.input, "newer prompt");
-        model.handle_key(&KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
-        assert_eq!(model.input, "\\/config escaped prompt");
-        model.handle_key(&KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
-        model.handle_key(&KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(model.input, "old entry");
+
+        apply_test_view(&mut model, &config, &[], &replacement_history);
+        assert_eq!(model.history_index, None);
+        assert_eq!(model.input, "unsent draft");
+        assert_eq!(model.history, replacement_history);
+        assert_eq!(
+            model.handle_key(&KeyEvent::new(KeyCode::Up, KeyModifiers::NONE)),
+            ModelKeyOutcome::Consumed
+        );
+        assert_eq!(model.input, "new entry");
+        assert_eq!(
+            model.handle_key(&KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)),
+            ModelKeyOutcome::Consumed
+        );
         assert_eq!(model.input, "unsent draft");
     }
 
     #[test]
-    fn config_path_completion_uses_only_safe_context_candidates() {
+    fn config_path_completion_uses_only_safe_segmented_candidates() {
         let config = CliConfig::default();
         let paths = vec![
-            "agent.model".to_string(),
-            "providers.\"a.b\".api_key".to_string(),
+            rcode_protocol::SegmentedCandidate {
+                value: "agent.model".to_string(),
+                boundaries: vec![6],
+            },
+            rcode_protocol::SegmentedCandidate {
+                value: "providers.\"a.b\".api_key".to_string(),
+                boundaries: vec![10, 16],
+            },
         ];
         let mut model = TuiModel::new(&config);
         apply_test_view_with_config_paths(&mut model, &config, &paths);
 
-        type_input(&mut model, "/config unset providers.");
+        type_input(&mut model, "/config unset providers");
         let popup = model.completion_popup().expect("path completion popup");
-        assert_eq!(popup.candidates.len(), 1);
-        assert_eq!(popup.candidates[0].label, "providers.\"a.b\".api_key");
+        assert_eq!(
+            popup
+                .candidates
+                .iter()
+                .map(|candidate| candidate.label.as_str())
+                .collect::<Vec<_>>(),
+            vec!["providers."]
+        );
+        assert_eq!(
+            model.handle_key(&KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)),
+            ModelKeyOutcome::Consumed
+        );
+        assert_eq!(model.input, "/config unset providers.");
+
+        let popup = model.completion_popup().expect("next path segment popup");
+        assert_eq!(
+            popup
+                .candidates
+                .iter()
+                .map(|candidate| candidate.label.as_str())
+                .collect::<Vec<_>>(),
+            vec![r#"providers."a.b"."#]
+        );
+        assert_eq!(
+            model.handle_key(&KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)),
+            ModelKeyOutcome::Consumed
+        );
+        let invocation = rcode_protocol::parse_command(&model.input, &model.completion_specs)
+            .expect("intermediate path remains one decoded argument");
+        assert!(invocation
+            .arguments
+            .iter()
+            .any(|argument| argument.name == "path"
+                && argument.value == r#"providers."a.b"."#));
+
+        let popup = model.completion_popup().expect("leaf path popup");
+        assert_eq!(
+            popup
+                .candidates
+                .iter()
+                .map(|candidate| candidate.label.as_str())
+                .collect::<Vec<_>>(),
+            vec![r#"providers."a.b".api_key"#]
+        );
         assert_eq!(
             model.handle_key(&KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)),
             ModelKeyOutcome::Consumed
@@ -10505,36 +10731,74 @@ mod tests {
         assert!(invocation
             .arguments
             .iter()
-            .any(|argument| argument.name == "path" && argument.value == paths[1]));
+            .any(|argument| argument.name == "path"
+                && argument.value == r#"providers."a.b".api_key"#));
+
+        model.input.clear();
+        model.cursor = 0;
+        type_input(&mut model, "/config unset ");
+        let popup = model.completion_popup().expect("sibling path popup");
         assert_eq!(
-            model.completion_context
-                .contextual_candidates
-                .get(crate::commands::CONFIG_PATH_CANDIDATES)
-                .unwrap()
+            popup
+                .candidates
                 .iter()
-                .map(|candidate| candidate.value.as_str())
+                .map(|candidate| candidate.label.as_str())
                 .collect::<Vec<_>>(),
-            vec!["agent.model", "providers.\"a.b\".api_key"]
+            vec!["agent.", "providers."]
+        );
+        assert_eq!(
+            model.handle_key(&KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)),
+            ModelKeyOutcome::Consumed
+        );
+        assert_eq!(
+            model.handle_key(&KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)),
+            ModelKeyOutcome::Consumed
+        );
+        assert_eq!(model.input, "/config unset providers.");
+
+        model.input = "/config set pro \"private-raw-value\"".to_string();
+        model.cursor = "/config set pro".chars().count();
+        let popup = model.completion_popup().expect("path with value suffix");
+        assert_eq!(popup.candidates[0].label, "providers.");
+        assert_eq!(
+            model.handle_key(&KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)),
+            ModelKeyOutcome::Consumed
+        );
+        assert_eq!(
+            model.input,
+            "/config set providers. \"private-raw-value\""
+        );
+        assert_eq!(
+            model.cursor,
+            "/config set providers.".chars().count(),
+            "an intermediate segment does not add a space"
         );
 
-        model.input = "/config set providers.\"a.b\".api_key \"private-raw-value\"".to_string();
+        model.input = r#"/config set "providers.\"a.b\".api_key""#.to_string();
         model.cursor = model.input.chars().count();
+        let popup = model.completion_popup().expect("leaf with following value");
+        assert_eq!(popup.candidates[0].label, r#"providers."a.b".api_key"#);
+        assert!(popup.candidates[0].trailing_space);
+        assert_eq!(
+            model.handle_key(&KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)),
+            ModelKeyOutcome::Consumed
+        );
+        assert!(model.input.ends_with(' '), "leaf completion adds its separator");
+
+        model.input.clear();
+        model.cursor = 0;
+        type_input(
+            &mut model,
+            r#"/config set "providers.\"a.b\".api_key" "private-raw-value""#,
+        );
         let popup = model.completion_popup();
         assert!(
             popup.map_or(true, |popup| popup.candidates.is_empty()),
             "RawRemainder values never receive path candidates"
         );
-        assert!(
-            model
-                .completion_context
-                .contextual_candidates
-                .values()
-                .flatten()
-                .all(|candidate| !candidate.value.contains("private-raw-value")
-                    && !candidate.label.contains("private-raw-value")),
-            "raw input is never forwarded through completion context"
-        );
+        assert!(model.completion_context.contextual_candidates.is_empty());
     }
+
     #[test]
     fn shift_enter_inserts_and_renders_multiline_input_with_anchored_hint() {
         let config = CliConfig::default();
@@ -10599,7 +10863,10 @@ mod tests {
     #[test]
     fn multiline_vertical_navigation_enters_history_only_at_line_boundaries() {
         let config = CliConfig::default();
-        let history = vec!["older\nentry".to_string(), "newer\nentry".to_string()];
+        let history = vec![
+            Arc::<str>::from("older\nentry"),
+            Arc::from("newer\nentry"),
+        ];
         let mut model = TuiModel::new(&config);
         apply_test_view(&mut model, &config, &[], &history);
         model.input = "ab\nwxyz".to_string();
@@ -10660,7 +10927,7 @@ mod tests {
     }
 
     #[test]
-    fn newline_binding_tracks_submit_default_and_echoes_multiline_submission() {
+    fn newline_binding_tracks_submit_default_and_defers_multiline_echo() {
         let config: CliConfig = serde_json::from_value(serde_json::json!({
             "keybindings": { "submit": "ctrl+s" }
         }))
@@ -10681,6 +10948,8 @@ mod tests {
             model.handle_key(&ctrl_s),
             ModelKeyOutcome::Input(InputEvent::Line("first\nsecond".to_string()))
         );
+        assert!(model.lines.is_empty(), "keypress handling does not echo the submission");
+        model.echo_submitted("first\nsecond");
         assert_eq!(model.lines.len(), 3);
         assert!(model.lines[2].text.is_empty(), "echo ends with one blank line");
         assert_eq!(model.lines[0].text, format!("{}first", model.prompt));
@@ -11554,7 +11823,7 @@ mod tests {
     fn escape_dismisses_completion_and_history_restores_the_draft() {
         let config = CliConfig::default();
         let mut model = TuiModel::new(&config);
-        let history = vec!["oldest".to_string(), "newest".to_string()];
+        let history = vec![Arc::<str>::from("oldest"), Arc::from("newest")];
         apply_test_view(&mut model, &config, &[], &history);
         model.input = "/he".to_string();
         model.cursor = model.input.chars().count();
@@ -11598,7 +11867,7 @@ mod tests {
         config.keybindings.scroll_down = "down".to_string();
         config.keybindings.submit = "tab".to_string();
         let mut model = TuiModel::new(&config);
-        let history = vec!["previous".to_string()];
+        let history = vec![Arc::<str>::from("previous")];
         apply_test_view(&mut model, &config, &[], &history);
         let transcript = (0..40)
             .map(|index| format!("line-{index}"))
@@ -11683,7 +11952,7 @@ mod tests {
     fn replacing_or_clearing_synced_history_restores_the_draft() {
         let config = CliConfig::default();
         let mut model = TuiModel::new(&config);
-        let original = vec!["oldest".to_string(), "newest".to_string()];
+        let original = vec![Arc::<str>::from("oldest"), Arc::from("newest")];
         apply_test_view(&mut model, &config, &[], &original);
         model.input = "draft".to_string();
         model.cursor = model.input.chars().count();
@@ -11691,7 +11960,7 @@ mod tests {
 
         let mut switched_config = CliConfig::default();
         switched_config.history_file = Some(std::path::PathBuf::from("alternate-history"));
-        let replacement = vec!["fresh".to_string()];
+        let replacement = vec![Arc::<str>::from("fresh")];
         apply_test_view(&mut model, &switched_config, &[], &replacement);
         assert_eq!(model.history, replacement);
         assert_eq!(model.history_index, None);

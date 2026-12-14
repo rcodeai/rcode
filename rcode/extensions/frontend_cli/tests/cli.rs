@@ -18,8 +18,8 @@ use rcode_protocol::hooks;
 use rcode_protocol::topics;
 use rcode_protocol::{
     session_metadata_keys, ActivityStatus, AgentId, CommandArgCardinality, CommandArgKind,
-    CommandArgSpec, CommandAlternative, CommandContext, CommandGrammar, CommandInvocation,
-    CommandOutput, CommandRegistry, CommandSpec, ContextMode, FrontendOutputDisplayEvent,
+    CommandArgSpec, CommandAlternative, CommandContext, CommandGrammar, CommandInputPolicy,
+    CommandInvocation, CommandOutput, CommandRegistry, CommandSpec, ContextMode, FrontendOutputDisplayEvent,
     FrontendOutputHookPayload, ModelFieldPatch, ModelSpec, OperationContext, OperationId,
     OperationIdIssuer, OperationResult, OperationReloader, ReloadTerminalStatus,
     SafeReloadFailure, SessionCloseOutcome, SessionClosedEvent, SessionController,
@@ -35,6 +35,7 @@ use rcode_config_contract::{
     FieldPath, Inspection, OverrideHint, PresentationKey, PresentationRow, SafeDisplayValue,
     SaveConfirmation, SaveConfirmationKey, SaveOutcome, SaveStatus, SaveWarning, SourceFlags,
 };
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
 use std::io;
@@ -1070,8 +1071,12 @@ fn command_spec(
         aliases: Vec::new(),
         usage: usage.to_string(),
         summary: summary.to_string(),
+        input_policy: CommandInputPolicy::default(),
         grammar: CommandGrammar {
-            alternatives: vec![CommandAlternative { arguments }],
+            alternatives: vec![CommandAlternative {
+                arguments,
+                input_policy: None,
+            }],
         },
     }
 }
@@ -1970,7 +1975,7 @@ async fn config_commands_without_loader_use_fixed_feedback_and_never_dump_the_sn
 }
 
 #[tokio::test]
-async fn private_config_input_never_reaches_plain_hooks_events_or_history() {
+async fn private_config_input_stays_out_of_plain_hooks_events_and_persisted_history() {
     let directory = tempfile::tempdir().expect("temporary directory");
     let history_path = directory.path().join("history");
     let config = CliConfig {
@@ -2019,6 +2024,19 @@ async fn private_config_input_never_reaches_plain_hooks_events_or_history() {
     let (extension, handle) = start(&scope, io).await;
     terminal.wait_for(PROMPT).await;
 
+    let escaped_space_input = "/config show path\\ ";
+    for input in [
+        "/config",
+        "/config show",
+        escaped_space_input,
+        "/config status",
+        "/config unset safe.path",
+        "/config save",
+        "/config save confirm",
+    ] {
+        send_line_with_prompt(&mut terminal, input).await;
+    }
+
     let raw_value = "\"RAW_PRIVATE_TOKEN\"";
     send_line_with_prompt(
         &mut terminal,
@@ -2030,8 +2048,9 @@ async fn private_config_input_never_reaches_plain_hooks_events_or_history() {
     send_line_with_prompt(&mut terminal, "/conf\"PREFIX_PRIVATE_TOKEN").await;
 
     let escaped_input = "\\/config ordinary shell-escaped prompt";
+    let padded_escaped_input = format!("  {escaped_input}  ");
     let next_prompt = terminal.occurrences(PROMPT) + 1;
-    terminal.send_line(escaped_input).await;
+    terminal.send_line(&padded_escaped_input).await;
     let submitted = tokio::time::timeout(WAIT, submitted.recv())
         .await
         .expect("escaped leading slash is submitted as a prompt")
@@ -2063,14 +2082,32 @@ async fn private_config_input_never_reaches_plain_hooks_events_or_history() {
         *editor.set_calls.lock().expect("set calls lock"),
         vec![("submitted.path".to_string(), raw_value.to_string())]
     );
+
+    assert!(editor
+        .inspection_paths
+        .lock()
+        .expect("inspection paths lock")
+        .contains(&Some("path ".to_string())));
+
     let decoded_history = history
         .lines()
         .map(|encoded| encoded.replace("\\\\", "\\"))
         .collect::<Vec<_>>();
     assert_eq!(
         decoded_history,
-        vec![escaped_input.to_string(), "/exit".to_string()]
+        vec![
+            "/config".to_string(),
+            "/config show".to_string(),
+            escaped_space_input.to_string(),
+            "/config status".to_string(),
+            "/config unset safe.path".to_string(),
+            "/config save".to_string(),
+            "/config save confirm".to_string(),
+            escaped_input.to_string(),
+            "/exit".to_string(),
+        ]
     );
+    assert!(output.contains("Configuration change submitted."), "{output}");
     assert!(hook_outputs.lock().expect("hook observations lock").is_empty());
     assert!(display_events.is_empty());
     for marker in [
@@ -4186,13 +4223,9 @@ async fn hot_reload_updates_config_live_and_persists_history_on_shutdown() {
     );
 
     let history = std::fs::read_to_string(&history_path).expect("history file is persisted");
-    for expected in ["/help", "/exit"] {
+    for expected in ["/config", "/help", "/exit"] {
         assert!(history.contains(expected), "history missing {expected:?}: {history}");
     }
-    assert!(
-        !history.contains("/config"),
-        "private config commands must not be persisted: {history}"
-    );
     assert!(
         !history.contains("fixture-only-sensitive-token"),
         "raw config input must not be persisted: {history}"
@@ -4204,6 +4237,224 @@ async fn hot_reload_updates_config_live_and_persists_history_on_shutdown() {
     assert_no_temporary_history_files(
         history_path.parent().expect("history file parent"),
     );
+}
+
+#[tokio::test]
+async fn config_history_policy_filters_loaded_entries_across_switch_and_shutdown() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let path_a = directory.path().join("history-a");
+    let path_b = directory.path().join("history-b");
+    write_history(
+        &path_a,
+        "alpha\n/config\n/config set loaded.path \"A_LOADED_PRIVATE_TOKEN\"\n/config show \"A_LOADED_MALFORMED_TOKEN\n/config\"A_LOADED_AMBIGUOUS_TOKEN\n",
+    );
+    write_history(
+        &path_b,
+        "beta\n/config status\n/config set loaded.path \"B_LOADED_PRIVATE_TOKEN\"\n/config show \"B_LOADED_MALFORMED_TOKEN\n/config\"B_LOADED_AMBIGUOUS_TOKEN\n",
+    );
+
+    let config = CliConfig {
+        history_file: Some(path_a.clone()),
+        ..CliConfig::default()
+    };
+    let scope = scope_with(&config);
+    let controller = install_controller(&scope);
+    let session = controller
+        .create_session(
+            test_operation(&scope),
+            Some("history policy".to_string()),
+            Vec::new(),
+            BTreeMap::new(),
+        )
+        .await
+        .expect("session exists")
+        .outcome;
+    let editor = Arc::new(MockConfigEditor::new([], []));
+    install_config_editor(&scope, Arc::clone(&editor));
+    let mut displayed = scope
+        .event_bus()
+        .subscribe(&topics::FRONTEND_OUTPUT_DISPLAY, ScopeFilter::All)
+        .expect("display topic subscribes");
+    let mut submitted_events = scope
+        .event_bus()
+        .subscribe(&topics::SESSION_TURN_SUBMITTED, ScopeFilter::All)
+        .expect("submitted topic subscribes");
+    let hook_outputs = Arc::new(Mutex::new(Vec::<String>::new()));
+    let hook_outputs_for_handler = Arc::clone(&hook_outputs);
+    scope
+        .hooks()
+        .register(&hooks::FRONTEND_ON_OUTPUT_DISPLAY, 0, move |_scope, payload| {
+            let hook_outputs = Arc::clone(&hook_outputs_for_handler);
+            Box::pin(async move {
+                hook_outputs
+                    .lock()
+                    .expect("output hook observations lock")
+                    .push(payload.content.clone());
+                Ok(HookOutcome::Continue)
+            })
+        })
+        .expect("output hook registers");
+
+    let (io, mut terminal) = TerminalHarness::new();
+    let (extension, handle) = start(&scope, io).await;
+    terminal.wait_for(PROMPT).await;
+    freeze_reload(&scope);
+
+    let inputs_a = [
+        "/config status",
+        "/config set LIVE_SET_PATH_SENTINEL \"A_LIVE_PRIVATE_TOKEN\"",
+        "/config show \"A_LIVE_MALFORMED_TOKEN",
+        "/config\"A_LIVE_AMBIGUOUS_TOKEN",
+        "/config unset LIVE_UNSET_PATH_SENTINEL",
+        "/config save",
+    ];
+    for input in inputs_a {
+        send_line_with_prompt(&mut terminal, input).await;
+    }
+    let ordinary_input = "history policy ordinary prompt";
+    let next_prompt = terminal.occurrences(PROMPT) + 1;
+    terminal.send_line(ordinary_input).await;
+    let submitted = tokio::time::timeout(WAIT, submitted_events.recv())
+        .await
+        .expect("ordinary input is submitted")
+        .expect("submitted channel remains open");
+    assert_eq!(submitted.payload.session_id, session.session_id);
+    assert_eq!(submitted.payload.input, ordinary_input);
+    publish(
+        &scope,
+        &topics::SESSION_TURN_COMPLETED,
+        completion(
+            &session.session_id,
+            &submitted.payload.turn_id,
+            TurnCompletionStatus::Completed,
+            None,
+            None,
+        ),
+    )
+    .await;
+    terminal.wait_for_occurrences(PROMPT, next_prompt).await;
+
+    let mut with_b = config.clone();
+    with_b.history_file = Some(path_b.clone());
+    commit_history_change(
+        &scope,
+        &mut terminal,
+        &with_b,
+        "config reloaded: v1 -> v2",
+    )
+    .await;
+
+    let inputs_b = [
+        "/config show",
+        "/config set LIVE_SET_PATH_SENTINEL \"B_LIVE_PRIVATE_TOKEN\"",
+        "/config show \"B_LIVE_MALFORMED_TOKEN",
+        "/config\"B_LIVE_AMBIGUOUS_TOKEN",
+        "/config unset LIVE_UNSET_PATH_SENTINEL",
+        "/config save confirm",
+    ];
+    for input in inputs_b {
+        send_line_with_prompt(&mut terminal, input).await;
+    }
+    terminal.send_line("/exit").await;
+    finish_run(handle).await;
+    let output = terminal.drain().await;
+    extension.shutdown(&scope).await.expect("shutdown");
+    let hook_outputs = hook_outputs.lock().expect("hook observations lock").clone();
+    let display_events = drain_display_events(&mut displayed).await;
+    let history_a = read_history(&path_a);
+    let history_b = read_history(&path_b);
+
+    assert_eq!(
+        *editor.set_calls.lock().expect("set calls lock"),
+        vec![
+            (
+                "LIVE_SET_PATH_SENTINEL".to_string(),
+                "\"A_LIVE_PRIVATE_TOKEN\"".to_string(),
+            ),
+            (
+                "LIVE_SET_PATH_SENTINEL".to_string(),
+                "\"B_LIVE_PRIVATE_TOKEN\"".to_string(),
+            ),
+        ]
+    );
+    assert!(
+        output.contains("Configuration change submitted."),
+        "private set receipt is rendered locally: {output}"
+    );
+    let config_inputs = [
+        "/config status",
+        "/config set LIVE_SET_PATH_SENTINEL \"A_LIVE_PRIVATE_TOKEN\"",
+        "/config show \"A_LIVE_MALFORMED_TOKEN",
+        "/config\"A_LIVE_AMBIGUOUS_TOKEN",
+        "/config unset LIVE_UNSET_PATH_SENTINEL",
+        "/config save",
+        "/config show",
+        "/config set LIVE_SET_PATH_SENTINEL \"B_LIVE_PRIVATE_TOKEN\"",
+        "/config show \"B_LIVE_MALFORMED_TOKEN",
+        "/config\"B_LIVE_AMBIGUOUS_TOKEN",
+        "/config save confirm",
+    ];
+    for input in config_inputs {
+        assert!(
+            hook_outputs.iter().all(|content| !content.contains(input)),
+            "private config input reached output hook: {hook_outputs:?}"
+        );
+        assert!(
+            display_events
+                .iter()
+                .all(|event| !event.content.contains(input)),
+            "private config input reached display events: {display_events:?}"
+        );
+    }
+    assert!(
+        hook_outputs
+            .iter()
+            .all(|content| !content.contains("Configuration change submitted.")),
+        "private receipt reached output hook: {hook_outputs:?}"
+    );
+    assert!(
+        display_events
+            .iter()
+            .all(|event| !event.content.contains("Configuration change submitted.")),
+        "private receipt reached display events: {display_events:?}"
+    );
+    for marker in [
+        "A_LOADED_PRIVATE_TOKEN",
+        "A_LOADED_MALFORMED_TOKEN",
+        "A_LOADED_AMBIGUOUS_TOKEN",
+        "B_LOADED_PRIVATE_TOKEN",
+        "B_LOADED_MALFORMED_TOKEN",
+        "B_LOADED_AMBIGUOUS_TOKEN",
+        "A_LIVE_PRIVATE_TOKEN",
+        "A_LIVE_MALFORMED_TOKEN",
+        "A_LIVE_AMBIGUOUS_TOKEN",
+        "B_LIVE_PRIVATE_TOKEN",
+        "B_LIVE_MALFORMED_TOKEN",
+        "B_LIVE_AMBIGUOUS_TOKEN",
+    ] {
+        assert!(!output.contains(marker), "{output}");
+        assert!(!history_a.contains(marker), "{history_a}");
+        assert!(!history_b.contains(marker), "{history_b}");
+        assert!(
+            hook_outputs.iter().all(|content| !content.contains(marker)),
+            "private config data reached output hook: {hook_outputs:?}"
+        );
+        assert!(
+            display_events
+                .iter()
+                .all(|event| !event.content.contains(marker)),
+            "private config data reached display events: {display_events:?}"
+        );
+    }
+    assert_eq!(
+        history_a,
+        "alpha\n/config\n/config status\n/config unset LIVE_UNSET_PATH_SENTINEL\n/config save\nhistory policy ordinary prompt\n"
+    );
+    assert_eq!(
+        history_b,
+        "beta\n/config status\n/config show\n/config unset LIVE_UNSET_PATH_SENTINEL\n/config save confirm\n/exit\n"
+    );
+    assert_no_temporary_history_files(directory.path());
 }
 
 #[tokio::test]
@@ -4952,6 +5203,20 @@ async fn stage_checkpoint(backend: &Arc<InMemoryCheckpointBackend>, payload: Vec
     staging.commit().await.expect("committed CLI checkpoint");
 }
 
+fn checkpoint_fingerprint(bytes: &[u8]) -> serde_json::Value {
+    use std::fmt::Write as _;
+
+    let digest = Sha256::digest(bytes);
+    let mut sha256 = String::with_capacity(64);
+    for byte in digest {
+        let _ = write!(&mut sha256, "{byte:02x}");
+    }
+    serde_json::json!({
+        "length": bytes.len() as u64,
+        "sha256": sha256,
+    })
+}
+
 fn restore_engine(
     config: &CliConfig,
     backend: &Arc<InMemoryCheckpointBackend>,
@@ -5197,6 +5462,8 @@ async fn checkpoint_capture_preserves_user_history_but_not_config_material() {
     terminal.wait_for("CONFIG-SECRET> ").await;
     terminal.send_line("user-secret=keep-me").await;
     terminal.wait_for("no active session; use /new").await;
+    terminal.send_line("/config set").await;
+    terminal.wait_for("invalid /config syntax").await;
 
     quiesce_checkpoint(&extension, &scope).await;
     let payload = checkpoint_participant(&extension)
@@ -5211,6 +5478,10 @@ async fn checkpoint_capture_preserves_user_history_but_not_config_material() {
     assert!(
         !text.contains("CONFIG-SECRET"),
         "application configuration must never be captured: {text}"
+    );
+    assert!(
+        !text.contains("/config set"),
+        "process-only editor input must not enter the checkpoint: {text}"
     );
     let value: serde_json::Value = serde_json::from_slice(&payload).expect("payload JSON");
     let entries: Vec<&str> = value["history"]["entries"]
@@ -5228,6 +5499,82 @@ async fn checkpoint_capture_preserves_user_history_but_not_config_material() {
 
     handle.abort();
     let _ = handle.await;
+}
+
+#[tokio::test]
+async fn checkpoint_restore_filters_legacy_process_only_entries_after_fingerprint_validation() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let path = directory.path().join("cli-history");
+    let process_only = "/config set frontend.cli.history_file never-applied";
+    let legacy_bytes = format!("alpha\n{process_only}\n");
+    write_history(&path, &legacy_bytes);
+    let fingerprint = checkpoint_fingerprint(legacy_bytes.as_bytes());
+    let legacy_payload = serde_json::to_vec(&serde_json::json!({
+        "version": 1,
+        "history": {
+            "path": path.to_str().expect("UTF-8 temporary path"),
+            "entries": ["alpha", process_only],
+            "capture": fingerprint.clone(),
+            "canonical": fingerprint,
+        }
+    }))
+    .expect("legacy checkpoint payload");
+    let config = CliConfig {
+        history_file: Some(path.clone()),
+        ..Default::default()
+    };
+
+    // A filtered file would match a post-filter canonical fingerprint, but not the original
+    // version-1 payload's baseline or canonical bytes.
+    write_history(&path, "alpha\n");
+    let restore_scope = scope_with(&config);
+    let restore_extension: Arc<dyn Extension> = Arc::new(FrontendCliExtension::new());
+    restore_extension
+        .init(&restore_scope)
+        .await
+        .expect("tamper-guard extension init");
+    let participant = checkpoint_participant(&restore_extension);
+    assert!(
+        participant
+            .prepare_restore(&restore_scope, 1, &legacy_payload)
+            .await
+            .is_err(),
+        "restore must compare the original payload fingerprints before filtering entries"
+    );
+    assert_eq!(read_history(&path), "alpha\n");
+    restore_extension
+        .shutdown(&restore_scope)
+        .await
+        .expect("tamper-guard extension shutdown");
+
+    // The unchanged legacy baseline is accepted, then process-only entries are removed from
+    // the in-memory history before the ordinary shutdown save.
+    write_history(&path, &legacy_bytes);
+    let restore_scope = scope_with(&config);
+    let restore_extension: Arc<dyn Extension> = Arc::new(FrontendCliExtension::new());
+    restore_extension
+        .init(&restore_scope)
+        .await
+        .expect("legacy extension init");
+    let participant = checkpoint_participant(&restore_extension);
+    let prepared = participant
+        .prepare_restore(&restore_scope, 1, &legacy_payload)
+        .await
+        .expect("unchanged legacy baseline accepted");
+    participant
+        .apply_restore(&restore_scope, prepared)
+        .await
+        .expect("legacy history restored in memory");
+    assert_eq!(
+        read_history(&path),
+        legacy_bytes,
+        "apply_restore does not write the backing file"
+    );
+    restore_extension
+        .shutdown(&restore_scope)
+        .await
+        .expect("legacy extension shutdown");
+    assert_eq!(read_history(&path), "alpha\n");
 }
 
 #[tokio::test]

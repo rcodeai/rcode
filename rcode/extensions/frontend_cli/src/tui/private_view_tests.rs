@@ -38,10 +38,9 @@ fn test_surface(
 fn output(text: impl Into<String>) -> PrivateOutput {
     PrivateOutput {
         text: text.into(),
-        styles: Vec::new(),
+        ..PrivateOutput::default()
     }
 }
-
 fn long_unicode_output(prefix: &str, rows: usize) -> PrivateOutput {
     let mut text = String::new();
     for row in 0..rows {
@@ -175,7 +174,7 @@ async fn process_inputs_again(
 async fn config_overlay_arrows_scroll_without_touching_history() {
     let config = CliConfig::default();
     let (mut surface, sender) = test_surface(&config, 80, 16);
-    surface.model.history = vec!["older".to_string(), "recent".to_string()];
+    surface.model.history = vec![Arc::<str>::from("older"), Arc::from("recent")];
     surface.model.input = "draft".to_string();
     surface.model.cursor = surface.model.input.chars().count();
     surface
@@ -433,7 +432,7 @@ async fn configured_scroll_binding_precedes_plain_arrow_navigation() {
     let mut config = CliConfig::default();
     config.keybindings.scroll_down = "up".to_string();
     let (mut surface, sender) = test_surface(&config, 80, 16);
-    surface.model.history = vec!["recent".to_string()];
+    surface.model.history = vec![Arc::<str>::from("recent")];
     surface.model.input = "draft".to_string();
     surface.model.cursor = surface.model.input.chars().count();
     surface
@@ -588,11 +587,228 @@ async fn inline_notices_coalesce_by_kind_and_preserve_private_reading_position()
     let notice = end_screen.find("RELOAD-FAILURE").expect("notice is inline below result");
     assert!(result_end < notice);
 
-    surface.model.private_feedback = None;
+    assert_eq!(
+        process_inputs_again(&mut surface, vec![key(KeyCode::Esc, KeyModifiers::NONE)]).await,
+        None
+    );
     let after_close = draw_rows(&mut surface);
     assert_eq!(baseline, after_close);
     assert!(!rendered(&after_close).contains("RELOAD-FAILURE"));
+
+    surface
+        .write_private_notice(PrivateNoticeKind::HistoryFailure, "HISTORY-FAILURE")
+        .await
+        .expect("history failure keeps the private result viewer");
+    assert!(surface.model.private_feedback.is_some());
+    assert!(rendered(&draw_rows(&mut surface)).contains("HISTORY-FAILURE"));
+    assert!(!surface
+        .model
+        .lines
+        .iter()
+        .any(|line| line.text.contains("HISTORY-FAILURE")));
+
 }
+
+#[tokio::test]
+async fn classified_receipts_are_literal_chat_rows_but_inspection_and_previews_keep_the_overlay() {
+    let config = CliConfig::default();
+    let history = vec![Arc::<str>::from("existing prompt")];
+    let (mut surface, _sender) = test_surface(&config, 88, 14);
+    surface.model.history = history.clone();
+
+    surface
+        .write_config(PrivateOutput::receipt(
+            "SAFE-SET-RECEIPT",
+            PrivateRole::Notice,
+        ))
+        .await
+        .expect("writes the classified receipt");
+    let receipt_screen = rendered(&draw_rows(&mut surface));
+    assert!(receipt_screen.contains("SAFE-SET-RECEIPT"));
+    assert!(!receipt_screen.contains("Any other input closes"));
+    assert!(surface.model.private_feedback.is_none());
+    assert_eq!(surface.model.history, history);
+    let receipt = surface
+        .model
+        .lines
+        .iter()
+        .find(|line| line.text.contains("SAFE-SET-RECEIPT"))
+        .expect("receipt is retained in the transcript");
+    assert!(matches!(receipt.private_role, Some(PrivateRole::Notice)));
+    assert!(receipt.rows.is_none(), "private text bypasses Markdown");
+    assert_eq!(
+        cell_with_symbol(surface.terminal.backend().buffer(), "S").fg,
+        Color::Cyan
+    );
+
+    surface
+        .write_config(PrivateOutput::receipt(
+            "! SAFE-ERROR-RECEIPT",
+            PrivateRole::Error,
+        ))
+        .await
+        .expect("writes the classified error receipt");
+    assert!(surface.model.private_feedback.is_none());
+    assert_eq!(
+        cell_with_symbol(surface.terminal.backend().buffer(), "!").fg,
+        Color::Red
+    );
+
+    surface
+        .write_config(PrivateOutput::with_role(
+            "INSPECTION-DETAIL",
+            PrivateRole::Value,
+        ))
+        .await
+        .expect("opens the inspection result view");
+    let inspection_screen = rendered(&draw_rows(&mut surface));
+    assert!(inspection_screen.contains("INSPECTION-DETAIL"));
+    assert!(inspection_screen.contains("Any other input closes"));
+    assert!(surface.model.private_feedback.is_some());
+    assert!(!surface
+        .model
+        .lines
+        .iter()
+        .any(|line| line.text.contains("INSPECTION-DETAIL")));
+
+    assert_eq!(
+        process_inputs_again(&mut surface, vec![key(KeyCode::Esc, KeyModifiers::NONE)]).await,
+        None
+    );
+    surface
+        .write_config(PrivateOutput::with_role(
+            "SAVE-CONFIRMATION-PREVIEW",
+            PrivateRole::Warning,
+        ))
+        .await
+        .expect("keeps the confirmation preview in the result view");
+    let preview_screen = rendered(&draw_rows(&mut surface));
+    assert!(preview_screen.contains("SAVE-CONFIRMATION-PREVIEW"));
+    assert!(preview_screen.contains("Any other input closes"));
+    assert!(surface.model.private_feedback.is_some());
+    assert!(!surface
+        .model
+        .lines
+        .iter()
+        .any(|line| line.text.contains("SAVE-CONFIRMATION-PREVIEW")));
+
+    surface
+        .write_config(PrivateOutput::receipt(
+            "MULTI-LINE-RECEIPT\nPRIVATE-DETAIL",
+            PrivateRole::Notice,
+        ))
+        .await
+        .expect("keeps multi-line private material in the result view");
+    let multiline_screen = rendered(&draw_rows(&mut surface));
+    assert!(multiline_screen.contains("MULTI-LINE-RECEIPT"));
+    assert!(multiline_screen.contains("PRIVATE-DETAIL"));
+    assert!(surface.model.private_feedback.is_some());
+    assert!(!surface
+        .model
+        .lines
+        .iter()
+        .any(|line| line.text.contains("MULTI-LINE-RECEIPT")));
+}
+
+#[tokio::test]
+async fn independent_reload_rows_preserve_manual_reading_and_session_isolation() {
+    let config = CliConfig::default();
+    let (mut surface, _sender) = test_surface(&config, 44, 16);
+    let focused = SessionId::new("private-row-focused");
+    let parked = SessionId::new("private-row-parked");
+    surface.model.focus_session(Some(&focused));
+
+    let transcript = (0..36)
+        .map(|line| format!("SESSION-ROW-{line:02}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    surface
+        .write(OutputKind::Content, &transcript, false)
+        .await
+        .expect("writes the focused transcript");
+    let _ = draw_rows(&mut surface);
+    assert_eq!(
+        process_inputs_again(
+            &mut surface,
+            vec![key(KeyCode::PageUp, KeyModifiers::NONE)],
+        )
+        .await,
+        None
+    );
+    let manually_read = draw_rows(&mut surface);
+    let reading = surface.model.reading;
+    assert!(matches!(
+        reading,
+        transcript_reading::TranscriptReading::Manual(_)
+    ));
+
+    for (kind, text) in [
+        (
+            PrivateNoticeKind::ReloadSuccess,
+            "config reloaded: v1 -> v2; Configuration overrides are present.",
+        ),
+        (
+            PrivateNoticeKind::ReloadSuccess,
+            "config reloaded: v2 -> v3",
+        ),
+        (
+            PrivateNoticeKind::ReloadFailure,
+            "config reload failed; Configuration overrides are present.",
+        ),
+    ] {
+        surface
+            .write_private_notice(kind, text)
+            .await
+            .expect("writes an independent reload row");
+        assert!(surface.model.private_feedback.is_none());
+    }
+    assert_eq!(surface.model.reading, reading);
+    assert_eq!(draw_rows(&mut surface), manually_read);
+
+    surface.model.focus_session(Some(&parked));
+    let parked_screen = rendered(&draw_rows(&mut surface));
+    assert!(!parked_screen.contains("config reloaded: v1 -> v2"));
+    assert!(!parked_screen.contains("config reloaded: v2 -> v3"));
+    assert!(!parked_screen.contains("config reload failed"));
+    assert!(!parked_screen.contains("Configuration overrides are present."));
+    surface.model.focus_session(Some(&focused));
+    assert_eq!(surface.model.reading, reading);
+    assert_eq!(draw_rows(&mut surface), manually_read);
+
+    assert_eq!(
+        process_inputs_again(
+            &mut surface,
+            key_events(KeyCode::PageDown, KeyModifiers::NONE, 32),
+        )
+        .await,
+        None
+    );
+    let tail = rendered(&draw_rows(&mut surface));
+    for notice in [
+        "config reloaded: v1 -> v2",
+        "config reloaded: v2 -> v3",
+        "config reload failed",
+    ] {
+        assert_eq!(tail.matches(notice).count(), 1);
+    }
+    let normalized_tail = tail.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert_eq!(
+        normalized_tail
+            .matches("Configuration overrides are present.")
+            .count(),
+        2
+    );
+    assert!(!tail.contains("Any other input closes"));
+    assert!(surface.model.lines.iter().any(|line| {
+        line.text.contains("Configuration overrides are present.")
+            && line.private_role == Some(PrivateRole::Notice)
+    }));
+    assert!(surface.model.lines.iter().any(|line| {
+        line.text.contains("config reload failed")
+            && line.private_role == Some(PrivateRole::Error)
+    }));
+}
+
 fn click_event() -> Event {
     Event::Mouse(MouseEvent {
         kind: MouseEventKind::Down(MouseButton::Left),
@@ -742,7 +958,11 @@ fn styled_output(parts: &[(PrivateRole, &str)]) -> PrivateOutput {
         text.push_str(fragment);
         styles.push((start..text.len(), *role));
     }
-    PrivateOutput { text, styles }
+    PrivateOutput {
+        text,
+        styles,
+        ..PrivateOutput::default()
+    }
 }
 
 fn cell_with_symbol<'a>(buffer: &'a Buffer, symbol: &str) -> &'a Cell {

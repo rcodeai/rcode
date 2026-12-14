@@ -2,10 +2,11 @@ use super::lexer::{encode_word, next_word, raw_initial_slash_start, Word, WordMo
 use super::parser::{self, validate_spec};
 use super::{
     CommandArgCardinality, CommandArgKind, CommandAlternative, CommandCandidateSource,
-    CommandCompletionContext, CommandSpec, CompletionCandidate,
-    CompletionResult,
+    CommandCompletionContext, CommandSpec, CompletionCandidate, CompletionResult,
+    SegmentedCandidate,
 };
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::ops::Range;
 
 struct ActiveToken<'a> {
@@ -41,6 +42,30 @@ pub fn complete_input(
     cursor: usize,
     commands: &[CommandSpec],
     context: &CommandCompletionContext,
+) -> Option<CompletionResult> {
+    complete_input_inner(input, cursor, commands, context, None)
+}
+
+/// Returns grammar-aware completion using segmented leaves for one context source.
+///
+/// Spec: PROTO-API-08
+pub fn complete_input_with_segments(
+    input: &str,
+    cursor: usize,
+    commands: &[CommandSpec],
+    context: &CommandCompletionContext,
+    source: &str,
+    candidates: &[SegmentedCandidate],
+) -> Option<CompletionResult> {
+    complete_input_inner(input, cursor, commands, context, Some((source, candidates)))
+}
+
+fn complete_input_inner(
+    input: &str,
+    cursor: usize,
+    commands: &[CommandSpec],
+    context: &CommandCompletionContext,
+    segmented_source: Option<(&str, &[SegmentedCandidate])>,
 ) -> Option<CompletionResult> {
     let cursor = clamp_cursor(input, cursor);
     if input.chars().any(is_line_terminator) {
@@ -123,7 +148,8 @@ pub fn complete_input(
     let input_before_slot = &input[..slot_start];
     let prefix_value = active.as_ref().map_or("", |token| token.prefix.as_ref());
 
-    let mut candidates = Vec::new();
+    let mut candidates: Vec<CompletionCandidate> = Vec::new();
+    let mut intermediate_candidates = Vec::new();
     let mut replacement_range: Option<Range<usize>> = None;
     let mut slot_range: Option<Range<usize>> = None;
     let mut has_viable_match = false;
@@ -169,9 +195,10 @@ pub fn complete_input(
                 slot_range = Some(range.clone());
             }
 
-            for logical in argument_candidates(argument, context, prefix_value) {
+            for logical in argument_candidates(argument, context, prefix_value, segmented_source) {
                 let insert_text = encode_word(&logical.value).into_owned();
-                let trailing_space = needs_trailing_space(argument, argument_index, alternative)
+                let trailing_space = !logical.intermediate
+                    && needs_trailing_space(argument, argument_index, alternative)
                     && !has_following_whitespace(input, range.end);
                 if !argument_candidate_reparses(
                     input,
@@ -181,7 +208,7 @@ pub fn complete_input(
                     spec,
                     alternative_index,
                     &argument.name,
-                    &logical.value,
+                    logical.value.as_ref(),
                     &mut probe,
                 ) {
                     continue;
@@ -189,18 +216,24 @@ pub fn complete_input(
                 if replacement_range.is_none() {
                     replacement_range = Some(range.clone());
                 }
-                if candidates.iter().any(|existing: &CompletionCandidate| {
-                    existing.insert_text == insert_text
-                        && existing.trailing_space == trailing_space
-                }) {
+                if candidates
+                    .iter()
+                    .zip(&intermediate_candidates)
+                    .any(|(existing, existing_intermediate)| {
+                        existing.insert_text == insert_text
+                            && existing.trailing_space == trailing_space
+                            && *existing_intermediate == logical.intermediate
+                    })
+                {
                     continue;
                 }
                 candidates.push(CompletionCandidate {
                     insert_text,
-                    label: logical.label,
-                    description: logical.description,
+                    label: logical.label.into_owned(),
+                    description: logical.description.into_owned(),
                     trailing_space,
                 });
+                intermediate_candidates.push(logical.intermediate);
             }
         }
     }
@@ -601,17 +634,19 @@ fn command_candidate_reparses(
 
 
 
-struct LogicalCandidate {
-    value: String,
-    label: String,
-    description: String,
+struct LogicalCandidate<'a> {
+    value: Cow<'a, str>,
+    label: Cow<'a, str>,
+    description: Cow<'a, str>,
+    intermediate: bool,
 }
 
-fn argument_candidates(
-    argument: &super::CommandArgSpec,
-    context: &CommandCompletionContext,
+fn argument_candidates<'a>(
+    argument: &'a super::CommandArgSpec,
+    context: &'a CommandCompletionContext,
     prefix: &str,
-) -> Vec<LogicalCandidate> {
+    segmented_source: Option<(&str, &'a [SegmentedCandidate])>,
+) -> Vec<LogicalCandidate<'a>> {
     let mut candidates = Vec::new();
     match &argument.kind {
         CommandArgKind::Literal { value } => {
@@ -652,12 +687,13 @@ fn argument_candidates(
                     push_provider_candidate(
                         &mut candidates,
                         LogicalCandidate {
-                            value: session.id.0.clone(),
-                            label,
+                            value: Cow::Borrowed(&session.id.0),
+                            label: Cow::Owned(label),
                             description: session
                                 .title
-                                .clone()
-                                .unwrap_or_else(|| "session".to_string()),
+                                .as_deref()
+                                .map_or_else(|| Cow::Borrowed("session"), Cow::Borrowed),
+                            intermediate: false,
                         },
                         &argument.kind,
                     );
@@ -665,15 +701,21 @@ fn argument_candidates(
             }
         }
         Some(CommandCandidateSource::Context { key }) => {
-            if let Some(values) = context.contextual_candidates.get(key) {
+            let segmented_values = segmented_source
+                .filter(|(source, _)| *source == key.as_str())
+                .map(|(_, values)| values);
+            if let Some(values) = segmented_values {
+                append_segmented_candidates(&mut candidates, values, &argument.kind, prefix);
+            } else if let Some(values) = context.contextual_candidates.get(key) {
                 for candidate in values {
                     if candidate.value.starts_with(prefix) {
                         push_provider_candidate(
                             &mut candidates,
                             LogicalCandidate {
-                                value: candidate.value.clone(),
-                                label: candidate.label.clone(),
-                                description: candidate.description.clone(),
+                                value: Cow::Borrowed(&candidate.value),
+                                label: Cow::Borrowed(&candidate.label),
+                                description: Cow::Borrowed(&candidate.description),
+                                intermediate: false,
                             },
                             &argument.kind,
                         );
@@ -686,30 +728,81 @@ fn argument_candidates(
     candidates
 }
 
-fn push_provider_candidate(
-    candidates: &mut Vec<LogicalCandidate>,
-    candidate: LogicalCandidate,
+fn append_segmented_candidates<'a>(
+    candidates: &mut Vec<LogicalCandidate<'a>>,
+    leaves: &'a [SegmentedCandidate],
+    kind: &CommandArgKind,
+    prefix: &str,
+) {
+    let mut intermediate_stops = HashSet::new();
+    for leaf in leaves {
+        if !leaf.value.starts_with(prefix)
+            || !parser::matches_kind(kind, &leaf.value)
+            || leaf.value.chars().any(is_line_terminator)
+            || !valid_segment_boundaries(leaf)
+        {
+            continue;
+        }
+
+        let boundary = leaf
+            .boundaries
+            .iter()
+            .copied()
+            .find(|boundary| *boundary > prefix.len());
+        let (end, intermediate) = boundary.map_or((leaf.value.len(), false), |end| (end, true));
+        let value = &leaf.value[..end];
+        if intermediate && !intermediate_stops.insert(value) {
+            continue;
+        }
+        push_provider_candidate(
+            candidates,
+            LogicalCandidate {
+                value: Cow::Borrowed(value),
+                label: Cow::Borrowed(value),
+                description: Cow::Borrowed(""),
+                intermediate,
+            },
+            kind,
+        );
+    }
+}
+
+fn valid_segment_boundaries(candidate: &SegmentedCandidate) -> bool {
+    let mut previous = 0;
+    candidate.boundaries.iter().all(|&boundary| {
+        let valid = boundary > previous
+            && boundary < candidate.value.len()
+            && candidate.value.is_char_boundary(boundary);
+        previous = boundary;
+        valid
+    })
+}
+
+fn push_provider_candidate<'a>(
+    candidates: &mut Vec<LogicalCandidate<'a>>,
+    candidate: LogicalCandidate<'a>,
     kind: &CommandArgKind,
 ) {
-    if !parser::matches_kind(kind, &candidate.value)
+    if !parser::matches_kind(kind, candidate.value.as_ref())
         || candidate.value.chars().any(is_line_terminator)
-        || candidates
-            .iter()
-            .any(|existing| existing.value == candidate.value)
+        || candidates.iter().any(|existing| {
+            existing.value == candidate.value && existing.intermediate == candidate.intermediate
+        })
     {
         return;
     }
     candidates.push(candidate);
 }
 
-
-fn fixed_candidate(value: &str) -> LogicalCandidate {
+fn fixed_candidate(value: &str) -> LogicalCandidate<'_> {
     LogicalCandidate {
-        value: value.to_string(),
-        label: value.to_string(),
-        description: String::new(),
+        value: Cow::Borrowed(value),
+        label: Cow::Borrowed(value),
+        description: Cow::Borrowed(""),
+        intermediate: false,
     }
 }
+
 
 fn argument_range(
     input: &str,

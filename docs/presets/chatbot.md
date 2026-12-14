@@ -53,7 +53,7 @@ The chatbot preset already supplies the JSONL session-store defaults (`backend =
 | Command | Action |
 | --- | --- |
 | `/help` | Show the command list. |
-| `/config` | Show the flat resolved CLI settings and shared frontend templates. This command is local, read-only, and takes no arguments. |
+| `/config`<br>`/config show [path]`<br>`/config status`<br>`/config set <path> <raw TOML>`<br>`/config unset <path>`<br>`/config save [confirm]` | Local CLI command to inspect safe settings and status, manage temporary overrides, or save the override batch to the selected TOML file; saving may require confirmation. Bare `/config` is shorthand for `/config show`. See [CLI frontend configuration](/configuration/frontend-cli#tui-prompt-completion-and-history) for TUI feedback and path completion. |
 | `/new [title]` | Create a session with an optional title and focus it. |
 | `/sessions` | List known sessions and show which one is focused. |
 | `/switch <id>` | Focus a known session by its ID. |
@@ -127,6 +127,8 @@ The TUI keybindings are available only when the binary is built with `--features
 ### Prompt completion and history
 
 The TUI provides floating slash-command completions and usage hints above the prompt. Type `/` to browse commands, then press `Tab` to complete the selected candidate; after `/switch ` or `/close `, `Tab` can complete a known session ID. `/close ` also offers `confirm` for the focused-session form, and after an explicit ID it can complete the required `confirm` literal. While the popup is open, `Up` / `Down` selects candidates and `Esc` dismisses it. Use `Shift+Enter` (`newline`) to enter multi-line prompts. With the popup closed, `Up` / `Down` first move between input lines, then navigate input history and restore an unsent draft when moving past the newest entry. Each session has its own transcript, and focusing or switching sessions loads its persisted history; `PageUp` / `PageDown` browse the focused session's transcript.
+
+Input history is separate from each session's stored conversation transcript. In both CLI modes, ordinary prompts and commands default to persistent history and submitted-input echo; `history_file` stores only inputs eligible for persistent history. `/config` inputs are never echoed: valid `/config`, `/config show`, `/config status`, `/config unset`, and `/config save` or `/config save confirm` forms may enter both histories, while `/config set` and malformed or ambiguous editor input are process-only. Process-only inputs remain recallable during the process but are excluded from history files and checkpoints, so a sensitive live or recalled draft may still be visible to someone viewing the terminal. Terminal and operating-system echo, scrollback, and history are outside rcode's control. See [CLI input history and privacy](/configuration/frontend-cli#cli-input-history-and-privacy) for import, recovery, and `/config save` details.
 
 On TUI startup, `rcode` enables Kitty keyboard disambiguation (`DISAMBIGUATE_ESCAPE_CODES`), so terminals supporting the Kitty keyboard protocol—such as Kitty, Ghostty, WezTerm, Alacritty, iTerm2 with CSI-u, and Windows Terminal—can distinguish `Shift+Enter` from `Enter`. If your terminal or multiplexer does not forward modified `Enter` chords (for example, macOS Terminal.app or `tmux` without `extended-keys`), rebind `submit` (for example, `submit = "ctrl+s"`), which automatically defaults `newline` to `"enter"`, or set an explicit chord for `newline`.
 

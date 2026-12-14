@@ -1,28 +1,32 @@
 //! Bounded, file-backed interactive input history (`CLI-API-04`, `CLI-API-06`, `CLI-ACC-03`).
 
+use rcode_protocol::{command_input_policy, CommandHistory, CommandSpec};
 use std::borrow::Cow;
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-
+use std::sync::Arc;
 /// Maximum number of remembered lines; older entries are dropped first.
 const MAX_ENTRIES: usize = 2_000;
 
 /// Process-local sequence making temporary save names unique even within one directory.
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
-/// Input history persisted through the active configured history sink (`CLI-API-04`).
-#[derive(Debug, Default)]
+/// Input history split into volatile recall and the active durable history projection.
+#[derive(Default)]
 pub(crate) struct History {
-    entries: Vec<String>,
+    entries: Vec<Arc<str>>,
+    persistent_entries: Vec<Arc<str>>,
 }
 
 impl History {
-    /// Loads a history file; a missing file is empty, while any other I/O failure is reported
-    /// to the caller so it can disable persistence without overwriting the destination.
-    pub(crate) fn load(path: &Path) -> io::Result<Self> {
+    /// Loads only entries that remain eligible for the active durable history sink.
+    ///
+    /// A missing file is empty, while any other I/O failure is reported to the caller so it can
+    /// disable persistence without overwriting the destination.
+    pub(crate) fn load(path: &Path, commands: &[CommandSpec]) -> io::Result<Self> {
         let contents = match fs::read_to_string(path) {
             Ok(contents) => contents,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -33,44 +37,99 @@ impl History {
         let mut history = Self::default();
         for line in contents.lines() {
             let decoded = decode_entry(line);
-            history.push(decoded.as_ref());
+            if command_input_policy(decoded.as_ref(), commands).history == CommandHistory::Persistent
+            {
+                history.push(decoded.as_ref(), CommandHistory::Persistent);
+            }
         }
         Ok(history)
     }
 
-    /// Read-only view used by checkpoint capture without copying the entries (`CLI-API-05`).
-    pub(crate) fn entries(&self) -> &[String] {
+    /// Read-only view of all eligible entries used for interactive recall.
+    pub(crate) fn entries(&self) -> &[Arc<str>] {
         &self.entries
     }
 
-    /// Installs already-authenticated checkpoint entries verbatim (`CLI-API-05`).
-    ///
-    /// Entries were normalized when originally accepted, so restore must not trim, deduplicate,
-    /// or otherwise rescan user text.
-    pub(crate) fn from_entries(entries: Vec<String>) -> Self {
-        Self { entries }
+    /// Read-only view used by checkpoint capture and durable persistence.
+    pub(crate) fn persistent_entries(&self) -> &[Arc<str>] {
+        &self.persistent_entries
     }
 
-    /// Records one trimmed, non-empty entry, skipping consecutive duplicates.
-    pub(crate) fn push(&mut self, entry: &str) {
-        let entry = entry.trim();
-        if entry.is_empty() || self.entries.last().is_some_and(|last| last == entry) {
+    /// Installs checkpoint entries that remain eligible for the current durable sink.
+    pub(crate) fn from_entries(entries: Vec<String>, commands: &[CommandSpec]) -> Self {
+        let mut history = Self::default();
+        for entry in entries {
+            if command_input_policy(&entry, commands).history == CommandHistory::Persistent {
+                history.push(&entry, CommandHistory::Persistent);
+            }
+        }
+        history
+    }
+
+    /// Records one eligible entry, trimming ordinary prompts while preserving raw slash commands.
+    pub(crate) fn push(&mut self, entry: &str, eligibility: CommandHistory) {
+        if eligibility == CommandHistory::None {
             return;
         }
-        if self.entries.len() >= MAX_ENTRIES {
-            self.entries.remove(0);
+        // Match Protocol's raw leading-slash rule without allocating a decoded command name.
+        let is_raw_slash_command = entry
+            .chars()
+            .find(|character| !character.is_whitespace())
+            .is_some_and(|character| character == '/');
+        let entry = if is_raw_slash_command {
+            entry
+        } else {
+            entry.trim()
+        };
+        if !entry.is_empty() {
+            self.insert(entry, eligibility);
         }
-        self.entries.push(entry.to_string());
     }
 
-    /// Atomically replaces `path` with the current history using a unique same-directory
+    fn insert(&mut self, entry: &str, eligibility: CommandHistory) {
+        if eligibility == CommandHistory::None {
+            return;
+        }
+        let add_to_recall = self
+            .entries
+            .last()
+            .map_or(true, |last| last.as_ref() != entry);
+        let add_to_persistent = eligibility == CommandHistory::Persistent
+            && self
+                .persistent_entries
+                .last()
+                .map_or(true, |last| last.as_ref() != entry);
+        if !add_to_recall && !add_to_persistent {
+            return;
+        }
+
+        let entry = self
+            .entries
+            .last()
+            .filter(|last| last.as_ref() == entry)
+            .or_else(|| {
+                self.persistent_entries
+                    .last()
+                    .filter(|last| last.as_ref() == entry)
+            })
+            .map(Arc::clone)
+            .unwrap_or_else(|| Arc::<str>::from(entry));
+        if add_to_recall {
+            append_bounded(&mut self.entries, Arc::clone(&entry));
+        }
+        if add_to_persistent {
+            append_bounded(&mut self.persistent_entries, entry);
+        }
+    }
+
+    /// Atomically replaces `path` with the eligible history using a unique same-directory
     /// temporary file (`CLI-API-04`).
     ///
-    /// An empty history writes nothing, so a frontend that never received input neither
-    /// creates a stray file nor truncates an existing one. Any failure leaves the destination
-    /// untouched and removes the temporary file before returning.
+    /// An empty durable history writes nothing, so a frontend that never received eligible
+    /// input neither creates a stray file nor truncates an existing one. Any failure leaves the
+    /// destination untouched and removes the temporary file before returning.
     pub(crate) fn save(&self, path: &Path) -> io::Result<()> {
-        if self.entries.is_empty() {
+        if self.persistent_entries.is_empty() {
             return Ok(());
         }
         let parent = match path.parent() {
@@ -82,11 +141,14 @@ impl History {
             io::Error::new(io::ErrorKind::InvalidInput, "history path has no file name")
         })?;
 
-        let capacity = self.entries.iter().fold(0usize, |capacity, entry| {
-            capacity.saturating_add(for_each_encoded_part(entry, |_| {}).saturating_add(1))
-        });
+        let capacity = self
+            .persistent_entries
+            .iter()
+            .fold(0usize, |capacity, entry| {
+                capacity.saturating_add(for_each_encoded_part(entry, |_| {}).saturating_add(1))
+            });
         let mut contents = String::with_capacity(capacity);
-        for entry in &self.entries {
+        for entry in &self.persistent_entries {
             for_each_encoded_part(entry, |part| contents.push_str(part));
             contents.push('\n');
         }
@@ -105,6 +167,13 @@ impl History {
         }
         Ok(())
     }
+}
+
+fn append_bounded(entries: &mut Vec<Arc<str>>, entry: Arc<str>) {
+    if entries.len() >= MAX_ENTRIES {
+        entries.remove(0);
+    }
+    entries.push(entry);
 }
 
 /// Visits the encoded slices of one entry and returns its encoded byte length. Sharing this
@@ -195,7 +264,36 @@ pub(crate) fn create_temporary(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rcode_protocol::CommandInputPolicy;
     use std::path::Path;
+
+    fn policy(history: CommandHistory, echo: bool) -> CommandInputPolicy {
+        CommandInputPolicy { history, echo }
+    }
+
+    fn descriptor(
+        name: &str,
+        input_policy: CommandInputPolicy,
+        alternative_policy: Option<CommandInputPolicy>,
+    ) -> CommandSpec {
+        CommandSpec {
+            name: name.to_string(),
+            aliases: Vec::new(),
+            usage: name.to_string(),
+            summary: String::new(),
+            grammar: rcode_protocol::CommandGrammar {
+                alternatives: vec![rcode_protocol::CommandAlternative {
+                    arguments: Vec::new(),
+                    input_policy: alternative_policy,
+                }],
+            },
+            input_policy,
+        }
+    }
+
+    fn text(entries: &[Arc<str>]) -> Vec<&str> {
+        entries.iter().map(|entry| entry.as_ref()).collect()
+    }
 
     fn assert_no_temporary_files(directory: &Path) {
         let leftovers = std::fs::read_dir(directory)
@@ -216,18 +314,37 @@ mod tests {
     }
 
     #[test]
-    fn history_skips_blank_lines_and_consecutive_duplicates() {
+    fn history_skips_blank_lines_and_deduplicates_each_eligible_projection() {
         let mut history = History::default();
-        history.push("  first  ");
-        history.push("first");
-        history.push("");
-        history.push("second");
-        history.push("second");
+        history.push("  first  ", CommandHistory::Persistent);
+        history.push("first", CommandHistory::Persistent);
+        history.push("", CommandHistory::Persistent);
+        history.push("volatile", CommandHistory::Process);
+        history.push("volatile", CommandHistory::Process);
+        history.push("first", CommandHistory::Persistent);
 
+        assert_eq!(text(history.entries()), vec!["first", "volatile", "first"]);
+        assert_eq!(text(history.persistent_entries()), vec!["first"]);
+        assert!(Arc::ptr_eq(
+            &history.entries()[0],
+            &history.persistent_entries()[0]
+        ));
+    }
+
+    #[test]
+    fn process_only_entries_cannot_evict_durable_history() {
+        let mut history = History::default();
+        history.push("durable", CommandHistory::Persistent);
+        for index in 0..MAX_ENTRIES {
+            history.push(&format!("volatile-{index}"), CommandHistory::Process);
+        }
+
+        assert_eq!(history.entries().len(), MAX_ENTRIES);
         assert_eq!(
-            history.entries,
-            vec!["first".to_string(), "second".to_string()]
+            history.entries().first().map(|entry| entry.as_ref()),
+            Some("volatile-0")
         );
+        assert_eq!(text(history.persistent_entries()), vec!["durable"]);
     }
 
     #[test]
@@ -235,17 +352,63 @@ mod tests {
         let directory = tempfile::tempdir().expect("temporary directory");
         let path = directory.path().join("nested").join("cli-history");
         let mut history = History::default();
-        history.push("/help");
-        history.push("hello world");
+        history.push("/help", CommandHistory::Persistent);
+        history.push("hello world", CommandHistory::Persistent);
         history.save(&path).expect("history is writable");
 
         let contents = std::fs::read_to_string(&path).expect("history file exists");
         assert_eq!(contents, "/help\nhello world\n");
 
-        let loaded = History::load(&path).expect("history loads");
+        let loaded = History::load(&path, &[]).expect("history loads");
+        assert_eq!(text(loaded.entries()), vec!["/help", "hello world"]);
+        assert_eq!(text(loaded.persistent_entries()), vec!["/help", "hello world"]);
+    }
+
+    #[test]
+    fn raw_command_bytes_survive_recall_file_and_checkpoint_import() {
+        let input = "  /config show path\\ ";
+        let mut history = History::default();
+        history.push(input, CommandHistory::Persistent);
+
+        assert_eq!(text(history.entries()), vec![input]);
+        assert_eq!(text(history.persistent_entries()), vec![input]);
+
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("cli-history");
+        history.save(&path).expect("history is writable");
+        let loaded = History::load(&path, &[]).expect("history loads");
+        assert_eq!(text(loaded.entries()), vec![input]);
+        assert_eq!(text(loaded.persistent_entries()), vec![input]);
+
+        let restored = History::from_entries(vec![input.to_string()], &[]);
+        assert_eq!(text(restored.entries()), vec![input]);
+        assert_eq!(text(restored.persistent_entries()), vec![input]);
+    }
+
+    #[test]
+    fn raw_invalid_command_newline_survives_process_recall() {
+        let input = "/config status\n";
+        let mut history = History::default();
+        history.push(input, CommandHistory::Process);
+
+        assert_eq!(text(history.entries()), vec![input]);
+        assert!(history.persistent_entries().is_empty());
+    }
+
+    #[test]
+    fn ordinary_whitespace_and_quoted_or_escaped_slash_prompts_are_trimmed() {
+        let mut history = History::default();
+        history.push("  ordinary prompt  ", CommandHistory::Persistent);
+        history.push("  \"/config status\"  ", CommandHistory::Persistent);
+        history.push("  \\/config status  ", CommandHistory::Persistent);
+
         assert_eq!(
-            loaded.entries,
-            vec!["/help".to_string(), "hello world".to_string()]
+            text(history.entries()),
+            vec![
+                "ordinary prompt",
+                "\"/config status\"",
+                "\\/config status"
+            ]
         );
     }
 
@@ -262,7 +425,7 @@ mod tests {
             "line",
         );
         let mut history = History::default();
-        history.push(entry);
+        history.push(entry, CommandHistory::Persistent);
         history.save(&path).expect("history is writable");
 
         let contents = std::fs::read_to_string(&path).expect("history file exists");
@@ -274,8 +437,10 @@ mod tests {
             )
         );
         assert_eq!(
-            History::load(&path).expect("history loads").entries,
-            vec![entry.to_string()]
+            text(History::load(&path, &[])
+                .expect("history loads")
+                .entries()),
+            vec![entry]
         );
     }
 
@@ -283,16 +448,74 @@ mod tests {
     fn history_load_keeps_unknown_legacy_escapes_literal() {
         let directory = tempfile::tempdir().expect("temporary directory");
         let path = directory.path().join("cli-history");
-        std::fs::write(
-            &path,
-            concat!(r"C:\path\x", "\n", r"legacy \q", "\n"),
-        )
-        .expect("history is writable");
+        std::fs::write(&path, concat!(r"C:\path\x", "\n", r"legacy \q", "\n"))
+            .expect("history is writable");
 
         assert_eq!(
-            History::load(&path).expect("history loads").entries,
-            vec![r"C:\path\x".to_string(), r"legacy \q".to_string()]
+            text(History::load(&path, &[])
+                .expect("history loads")
+                .entries()),
+            vec![r"C:\path\x", r"legacy \q"]
         );
+    }
+
+    #[test]
+    fn file_import_filters_current_policy_without_changing_other_eligible_inputs() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("cli-history");
+        std::fs::write(
+            &path,
+            concat!(
+                "/omit\n",
+                "/volatile\n",
+                "/malformed \"unfinished\n",
+                "/unknown\n",
+                "\"/omit\"\n",
+            ),
+        )
+        .expect("history is writable");
+        let commands = [
+            descriptor("/omit", policy(CommandHistory::None, false), None),
+            descriptor("/volatile", policy(CommandHistory::Process, false), None),
+            descriptor(
+                "/malformed",
+                policy(CommandHistory::Persistent, true),
+                Some(policy(CommandHistory::None, false)),
+            ),
+        ];
+
+        let loaded = History::load(&path, &commands).expect("history loads");
+        assert_eq!(text(loaded.entries()), vec!["/unknown", "\"/omit\""]);
+        assert_eq!(
+            text(loaded.persistent_entries()),
+            vec!["/unknown", "\"/omit\""]
+        );
+    }
+
+    #[test]
+    fn checkpoint_import_filters_and_bounds_durable_entries() {
+        let commands = [descriptor(
+            "/omit",
+            policy(CommandHistory::None, false),
+            None,
+        )];
+        let entries = (0..MAX_ENTRIES + 1)
+            .map(|index| {
+                if index == 0 {
+                    "/omit".to_string()
+                } else {
+                    format!("entry-{index}")
+                }
+            })
+            .collect();
+
+        let history = History::from_entries(entries, &commands);
+        assert_eq!(history.entries().len(), MAX_ENTRIES);
+        assert_eq!(
+            history.entries().first().map(|entry| entry.as_ref()),
+            Some("entry-1")
+        );
+        assert_eq!(history.persistent_entries().len(), MAX_ENTRIES);
     }
 
     #[test]
@@ -300,15 +523,15 @@ mod tests {
         let directory = tempfile::tempdir().expect("temporary directory");
         let missing = directory.path().join("missing");
         assert!(
-            History::load(&missing)
+            History::load(&missing, &[])
                 .expect("a missing history file loads as empty")
-                .entries
+                .entries()
                 .is_empty()
         );
 
         let unreadable = directory.path().join("history-directory");
         std::fs::create_dir(&unreadable).expect("temporary directory");
-        assert!(History::load(&unreadable).is_err());
+        assert!(History::load(&unreadable, &[]).is_err());
     }
 
     #[test]
@@ -317,7 +540,7 @@ mod tests {
         let path = directory.path().join("cli-history");
         std::fs::write(&path, "/old\n").expect("old history is writable");
         let mut history = History::default();
-        history.push("/new");
+        history.push("/new", CommandHistory::Persistent);
         history.save(&path).expect("history is writable");
 
         assert_eq!(
@@ -333,23 +556,29 @@ mod tests {
         let destination = directory.path().join("history-directory");
         std::fs::create_dir(&destination).expect("temporary directory");
         let mut history = History::default();
-        history.push("/new");
+        history.push("/new", CommandHistory::Persistent);
         assert!(history.save(&destination).is_err());
         assert!(destination.is_dir());
         assert_no_temporary_files(directory.path());
     }
 
     #[test]
-    fn empty_history_neither_creates_nor_truncates_a_file() {
+    fn empty_durable_history_neither_creates_nor_truncates_a_file() {
         let directory = tempfile::tempdir().expect("temporary directory");
-        let path = directory.path().join("cli-history");
-        History::default().save(&path).expect("no-op save succeeds");
+        let path = directory.path().join("nested").join("cli-history");
+        let mut history = History::default();
+        history.push("process only", CommandHistory::Process);
+        history.save(&path).expect("no-op save succeeds");
         assert!(!path.exists());
+        assert!(!path.parent().expect("parent exists").exists());
 
-        std::fs::write(&path, "/old\n").expect("existing history is writable");
-        History::default().save(&path).expect("empty save is a no-op");
+        let existing = directory.path().join("cli-history");
+        std::fs::write(&existing, "/old\n").expect("existing history is writable");
+        history
+            .save(&existing)
+            .expect("process-only save is a no-op");
         assert_eq!(
-            std::fs::read_to_string(&path).expect("existing history remains readable"),
+            std::fs::read_to_string(&existing).expect("existing history remains readable"),
             "/old\n"
         );
     }

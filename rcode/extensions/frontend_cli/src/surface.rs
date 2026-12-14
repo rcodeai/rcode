@@ -9,6 +9,7 @@ use rcode_protocol::{SessionReplay, TurnDisplayAnchor, TurnMetricsView};
 use std::collections::{HashMap, HashSet};
 #[cfg(feature = "tui")]
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
  
 /// Identity of the provider response that produced visible answer output.
@@ -67,9 +68,10 @@ pub(crate) struct UiView<'a> {
     pub(crate) config: &'a ResolvedFrontendConfig,
     pub(crate) command_specs: &'a [CommandSpec],
     #[cfg(feature = "tui")]
-    pub(crate) config_paths: &'a [String],
+    pub(crate) config_paths: &'a [rcode_protocol::SegmentedCandidate],
+
     pub(crate) sessions: &'a [SessionMeta],
-    pub(crate) history: &'a [String],
+    pub(crate) history: &'a [Arc<str>],
     pub(crate) focused: Option<&'a SessionId>,
     #[cfg(feature = "tui")]
     pub(crate) show_thinking: bool,
@@ -289,6 +291,11 @@ pub(crate) trait Surface: Send {
 
     /// Displays the interactive prompt so the next input is visibly expected.
     async fn show_prompt(&mut self, prompt: &str) -> CoreResult<()>;
+    /// Echoes a submission the runtime has already allowed through input policy.
+    fn echo_submitted(&mut self, _input: &str) -> std::io::Result<()> {
+        Ok(())
+    }
+
 
     /// Awaits the next user intent; `None` means end of input (EOF).
     async fn next_input(&mut self) -> CoreResult<Option<InputEvent>>;

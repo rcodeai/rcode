@@ -3,7 +3,8 @@ use crate::config::SharedFrontendTemplates;
 use async_trait::async_trait;
 use rcode_core::{ConfigDocument, ScopeFilter};
 use rcode_protocol::{
-    ActivityStatus, AgentId, CommandInvocation, CommandKind, CommandOutput, DialogMessage,
+    ActivityStatus, AgentId, CommandInvocation, CommandKind, CommandOutput, CommandSpec,
+    DialogMessage,
     LiveSessionStatus, ModelFieldPatch, OperationContext, OperationId,
     OperationIdIssuer, OperationResult, SessionCloseOutcome, SessionClosedEvent,
     SessionCreatedEvent, SessionDeleteOutcome, SessionDeleteStatus, SessionDeletedEvent,
@@ -728,6 +729,7 @@ struct SurfaceLog {
     forgotten: Vec<SessionId>,
     session_transcripts: HashMap<SessionId, Vec<String>>,
     writes: Vec<String>,
+    echoed_submissions: Vec<String>,
     prompt_explicit_at_seed: Vec<bool>,
     timeline: Vec<String>,
     sync_count: usize,
@@ -747,6 +749,15 @@ impl Surface for TestSurface {
     fn accepts_input_while_busy(&self) -> bool { true }
     fn isolates_session_transcripts(&self) -> bool { true }
     fn supports_status_bar(&self) -> bool { self.status_bar }
+
+    fn echo_submitted(&mut self, input: &str) -> std::io::Result<()> {
+        self.log
+            .lock()
+            .expect("surface lock")
+            .echoed_submissions
+            .push(input.to_string());
+        Ok(())
+    }
 
     async fn write(&mut self, _kind: OutputKind, content: &str, _chunk: bool) -> CoreResult<()> {
         let mut log = self.log.lock().expect("surface lock");
@@ -1517,6 +1528,46 @@ impl Harness {
             .expect("status templates reload");
     }
 
+    async fn set_history_file(&mut self, history_file: &Path) {
+        if !self.config_frozen {
+            self.scope
+                .config_store()
+                .freeze_startup()
+                .expect("configuration freezes before history reload");
+            self.config_frozen = true;
+        }
+        let (config, shared) = {
+            let state = lock(&self.state);
+            (
+                CliConfig {
+                    history_file: Some(history_file.to_path_buf()),
+                    ..state.config.cli.clone()
+                },
+                SharedFrontendTemplates {
+                    top_status_bar: state.config.shared.top_status_bar.clone(),
+                    status_bar: state.config.shared.status_bar.clone(),
+                    turn_footer: state.config.shared.turn_footer.clone(),
+                },
+            )
+        };
+        let document = frontend_config_document(&config, &shared);
+        self.scope
+            .config_store()
+            .propose_reload(&self.scope, document)
+            .await
+            .expect("history file reloads");
+        tokio::time::timeout(WAIT, async {
+            loop {
+                if lock(&self.state).history_path.as_deref() == Some(history_file) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("history sink becomes active");
+    }
+
     async fn next_view(&mut self, predicate: impl Fn(&ViewSnapshot) -> bool) -> ViewSnapshot {
         loop {
             let view = tokio::time::timeout(WAIT, self.views.recv()).await
@@ -1669,6 +1720,37 @@ fn new_registry() -> Arc<CommandRegistry> {
     registry.register(Arc::new(TestNewCommand { spec }))
         .expect("new command registers");
     registry
+}
+
+struct QuietAliasCommand {
+    spec: CommandSpec,
+    calls: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl SharedCommand for QuietAliasCommand {
+    fn spec(&self) -> &CommandSpec {
+        &self.spec
+    }
+
+    fn kind(&self, _invocation: &CommandInvocation) -> CommandKind {
+        CommandKind::Query
+    }
+
+    async fn execute(
+        &self,
+        _scope: &Scope,
+        _operation: Option<OperationContext>,
+        _context: &CommandContext,
+        _invocation: &CommandInvocation,
+    ) -> CoreResult<CommandOutput> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(CommandOutput {
+            content: "quiet command handled".to_string(),
+            is_error: false,
+            extra: Map::new(),
+        })
+    }
 }
 
 fn assert_saved_restore_order(log: &SurfaceLog, first: &SessionId, saved: &SessionId) {
@@ -3963,7 +4045,7 @@ async fn pending_registered_close_drains_full_reliable_deletion_queue() {
 }
 
 #[tokio::test]
-async fn tui_private_config_inputs_stay_out_of_history_hooks_and_display_events() {
+async fn tui_config_inputs_are_recallable_but_not_persisted_or_published() {
     let directory = tempfile::tempdir().expect("temporary directory");
     let session = meta("tui-config-session", Some("active"));
     let harness = Harness::start(
@@ -4019,7 +4101,18 @@ async fn tui_private_config_inputs_stay_out_of_history_hooks_and_display_events(
 
     harness.finish().await;
     let writes = log.lock().expect("surface lock").writes.clone();
-    let history = lock(&state).history.entries().to_vec();
+    let (history, persistent_history) = {
+        let state = lock(&state);
+        (
+            state.history.entries().iter().map(|line| line.to_string()).collect::<Vec<_>>(),
+            state
+                .history
+                .persistent_entries()
+                .iter()
+                .map(|line| line.to_string())
+                .collect::<Vec<_>>(),
+        )
+    };
     let output_events = displayed
         .drain_observer_snapshot()
         .expect("output display receiver is an observer");
@@ -4029,8 +4122,17 @@ async fn tui_private_config_inputs_stay_out_of_history_hooks_and_display_events(
     assert!(writes.iter().any(|line| line.contains("invalid /config syntax")));
     assert_eq!(
         history,
-        vec![escaped_input.to_string(), "/exit".to_string()]
+        vec![
+            "/config status".to_string(),
+            "/config set private.path \"TUI_RAW_PRIVATE_TOKEN\"".to_string(),
+            "/config show \"TUI_MALFORMED_PRIVATE_TOKEN".to_string(),
+            "/config\"TUI_AMBIGUOUS_PRIVATE_TOKEN".to_string(),
+            "/conf\"TUI_PREFIX_PRIVATE_TOKEN".to_string(),
+            escaped_input.to_string(),
+            "/exit".to_string(),
+        ]
     );
+    assert!(persistent_history.is_empty());
     assert!(hook_outputs.is_empty());
     assert!(output_events.is_empty());
     for marker in [
@@ -4040,8 +4142,202 @@ async fn tui_private_config_inputs_stay_out_of_history_hooks_and_display_events(
         "TUI_PREFIX_PRIVATE_TOKEN",
     ] {
         assert!(writes.iter().all(|line| !line.contains(marker)), "{writes:?}");
-        assert!(history.iter().all(|line| !line.contains(marker)), "{history:?}");
     }
+}
+
+#[tokio::test]
+async fn tui_late_shared_alias_policy_gates_echo_and_preserves_history_bytes() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let history_file = directory.path().join("history");
+    let session = meta("tui-history-policy-session", Some("active"));
+    let registry = Arc::new(CommandRegistry::new());
+    let mut harness = Harness::start(
+        directory.path(),
+        vec![session.clone()],
+        vec![session.clone()],
+        None,
+        None,
+        Some(Arc::clone(&registry)),
+        None,
+    )
+    .await;
+    harness.set_history_file(&history_file).await;
+
+    let mut spec = crate::commands::completion_specs(None, true)
+        .into_iter()
+        .find(|spec| spec.name == "/switch")
+        .expect("local switch grammar exists");
+    spec.aliases = vec!["/quiet".to_string(), "/q".to_string()];
+    spec.input_policy = rcode_protocol::CommandInputPolicy {
+        history: rcode_protocol::CommandHistory::Process,
+        echo: false,
+    };
+    let calls = Arc::new(AtomicUsize::new(0));
+    registry
+        .register(Arc::new(QuietAliasCommand {
+            spec,
+            calls: Arc::clone(&calls),
+        }))
+        .expect("late shared command registers");
+
+    let quiet_input = "/quiet quiet-target";
+    harness.send(quiet_input);
+    let quiet_handled = tokio::time::timeout(WAIT, async {
+        loop {
+            if calls.load(Ordering::SeqCst) != 0 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .is_ok();
+    assert!(quiet_handled);
+
+    let mut submitted_events = harness
+        .scope
+        .event_bus()
+        .subscribe(&topics::SESSION_TURN_SUBMITTED, ScopeFilter::All)
+        .expect("submitted topic subscribes");
+    let padded_prompt = "  ordinary prompt  ";
+    harness.send(padded_prompt);
+    let submitted = tokio::time::timeout(WAIT, submitted_events.recv())
+        .await
+        .expect("ordinary prompt is submitted")
+        .expect("submitted channel remains open");
+    assert_eq!(submitted.payload.input, "ordinary prompt");
+    harness
+        .scope
+        .event_bus()
+        .publish(
+            &topics::SESSION_TURN_COMPLETED,
+            &harness.scope,
+            "frontend_cli_history_policy_test",
+            None,
+            rcode_protocol::TurnCompletedEvent {
+                session_id: submitted.payload.session_id.clone(),
+                agent_id: AgentId::new("agent-1"),
+                turn_id: submitted.payload.turn_id.clone(),
+                status: TurnCompletionStatus::Completed,
+                final_content: None,
+                error: None,
+                total_usage: rcode_protocol::TokenUsage::default(),
+                turn_metrics: None,
+                operation_id: None,
+            },
+        )
+        .await
+        .expect("ordinary prompt completion publishes");
+    tokio::time::timeout(WAIT, async {
+        loop {
+            if lock(&harness.state).active_turns.is_empty() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("ordinary prompt completion is handled");
+
+    let config_set_input = "/config set private.path \"TUI_RAW_PRIVATE_TOKEN\"";
+    let escaped_space_input = "/config show path\\ ";
+    let malformed_multiline_input = "/config status\n";
+    harness.send(config_set_input);
+    harness.send(escaped_space_input);
+    harness.send(malformed_multiline_input);
+    harness.send("/q");
+    let run_completed = matches!(
+        tokio::time::timeout(WAIT, &mut harness.task).await,
+        Ok(Ok(Ok(())))
+    );
+    if !run_completed {
+        harness.task.abort();
+        let _ = harness.task.await;
+    }
+    assert!(run_completed);
+
+    let (history, persistent_history, echoes) = {
+        let state = lock(&harness.state);
+        (
+            state
+                .history
+                .entries()
+                .iter()
+                .map(|entry| entry.to_string())
+                .collect::<Vec<_>>(),
+            state
+                .history
+                .persistent_entries()
+                .iter()
+                .map(|entry| entry.to_string())
+                .collect::<Vec<_>>(),
+            harness
+                .log
+                .lock()
+                .expect("surface lock")
+                .echoed_submissions
+                .clone(),
+        )
+    };
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(history.iter().any(|entry| entry == quiet_input));
+    assert!(history.iter().any(|entry| entry == config_set_input));
+    assert!(history.iter().any(|entry| entry == escaped_space_input));
+    assert!(history
+        .iter()
+        .any(|entry| entry == malformed_multiline_input));
+    assert!(history.iter().any(|entry| entry == "ordinary prompt"));
+    assert!(!history.iter().any(|entry| entry == padded_prompt));
+    assert!(persistent_history
+        .iter()
+        .any(|entry| entry == escaped_space_input));
+    assert!(persistent_history
+        .iter()
+        .any(|entry| entry == "ordinary prompt"));
+    assert!(!persistent_history.iter().any(|entry| entry == quiet_input));
+    assert!(!persistent_history
+        .iter()
+        .any(|entry| entry == config_set_input));
+    assert!(!persistent_history
+        .iter()
+        .any(|entry| entry == malformed_multiline_input));
+    assert!(echoes.iter().any(|entry| entry.trim() == "ordinary prompt"));
+    assert!(!echoes.iter().any(|entry| entry == quiet_input));
+    assert!(!echoes.iter().any(|entry| entry == config_set_input));
+    assert!(!echoes.iter().any(|entry| entry == escaped_space_input));
+    assert!(!echoes
+        .iter()
+        .any(|entry| entry == malformed_multiline_input));
+
+    lock(&harness.state)
+        .history
+        .save(&history_file)
+        .expect("persistent history saves");
+    let saved_history = std::fs::read_to_string(&history_file).expect("history file is readable");
+    assert!(saved_history.contains("/config show path\\\\ \n"));
+    assert!(saved_history.contains("ordinary prompt\n"));
+    assert!(!saved_history.contains("TUI_RAW_PRIVATE_TOKEN"));
+    assert!(!saved_history.contains("quiet-target"));
+    assert!(!saved_history.contains("/config status\\n"));
+    let descriptors = crate::commands::completion_specs(Some(&registry), true);
+    let loaded_history = crate::history::History::load(&history_file, &descriptors)
+        .expect("history file loads");
+    assert!(loaded_history
+        .entries()
+        .iter()
+        .any(|entry| entry.as_ref() == escaped_space_input));
+    assert!(loaded_history
+        .entries()
+        .iter()
+        .any(|entry| entry.as_ref() == "ordinary prompt"));
+    assert!(!loaded_history
+        .entries()
+        .iter()
+        .any(|entry| entry.as_ref() == quiet_input));
+    assert!(!loaded_history
+        .entries()
+        .iter()
+        .any(|entry| entry.as_ref() == malformed_multiline_input));
 }
 
 struct GatedConfigEditor {
@@ -4208,7 +4504,18 @@ async fn tui_private_config_wait_keeps_lifecycle_responsive_and_input_serialized
     }
 
     let writes = harness.log.lock().expect("surface lock").writes.clone();
-    let history = lock(&harness.state).history.entries().to_vec();
+    let (history, persistent_history) = {
+        let state = lock(&harness.state);
+        (
+            state.history.entries().iter().map(|line| line.to_string()).collect::<Vec<_>>(),
+            state
+                .history
+                .persistent_entries()
+                .iter()
+                .map(|line| line.to_string())
+                .collect::<Vec<_>>(),
+        )
+    };
     let output_events = displayed
         .drain_observer_snapshot()
         .expect("output display receiver is an observer");
@@ -4229,7 +4536,18 @@ async fn tui_private_config_wait_keeps_lifecycle_responsive_and_input_serialized
     );
     assert_eq!(editor.status_calls.load(Ordering::SeqCst), 1);
     assert!(run_completed, "queued input completes after the editor is released");
-    assert_eq!(history, vec!["/exit".to_string()]);
+    assert_eq!(
+        history,
+        vec![
+            "/config set private.path \"TUI_GATED_PRIVATE_TOKEN\"".to_string(),
+            "/config status".to_string(),
+            "/config show \"TUI_GATED_MALFORMED_TOKEN".to_string(),
+            "/config\"TUI_GATED_AMBIGUOUS_TOKEN".to_string(),
+            "/conf\"TUI_GATED_PREFIX_TOKEN".to_string(),
+            "/exit".to_string(),
+        ]
+    );
+    assert!(persistent_history.is_empty());
     for marker in [
         "TUI_GATED_PRIVATE_TOKEN",
         "TUI_GATED_MALFORMED_TOKEN",
@@ -4237,7 +4555,6 @@ async fn tui_private_config_wait_keeps_lifecycle_responsive_and_input_serialized
         "TUI_GATED_PREFIX_TOKEN",
     ] {
         assert!(writes.iter().all(|line| !line.contains(marker)), "{writes:?}");
-        assert!(history.iter().all(|line| !line.contains(marker)), "{history:?}");
         assert!(
             hook_outputs.iter().all(|line| !line.contains(marker)),
             "{hook_outputs:?}"

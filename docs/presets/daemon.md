@@ -109,7 +109,11 @@ To observe deletion, install a session selector containing `session.deleted` whi
 
 #### Shared command RPC details
 
-`command.list` returns grammar-bearing descriptors, not the former coarse `takes_argument` or `arg_kind` metadata. A `CommandSpec` has `name`, `usage`, `summary`, `grammar`, and optional `aliases` (omitted when empty). `grammar.alternatives` contains complete forms, each with an `arguments` array. An argument descriptor has `name`, `kind`, `cardinality`, and optional `candidate_source`; kinds include `token`, `session_id`, `literal`, `choice`, `free_text_remainder`, and `raw_remainder`. For example, this descriptor declares a required session-ID argument with session suggestions:
+`command.list` returns grammar-bearing descriptors, not the former coarse `takes_argument` or `arg_kind` metadata. A `CommandSpec` has `name`, `usage`, `summary`, `grammar`, optional `aliases`, and `input_policy` (omitted from JSON when default). `grammar.alternatives` contains complete forms, each with an `arguments` array and an optional `input_policy` override; absence means inheritance from the command. An argument descriptor has `name`, `kind`, `cardinality`, and optional `candidate_source`; kinds include `token`, `session_id`, `literal`, `choice`, `free_text_remainder`, and `raw_remainder`. For example, this descriptor declares a required session-ID argument with session suggestions:
+
+`input_policy` contains a `history` string and an `echo` boolean; `history` serializes as `"none"`, `"process"`, or `"persistent"`. The default policy is persistent history with echo enabled, and default command policies are omitted from JSON. An omitted alternative policy inherits its command policy; a present alternative policy overrides it. `None` means neither recall nor durable history, `Process` permits volatile recall only, and `Persistent` permits both recall and durable history when available; echo is independent. These optional fields are exposed through the existing `command.list` descriptor, not a new daemon command or JSON-RPC method (`PROTO-API-08`).
+
+When a recognized command has invalid arguments, policy resolution uses the most restrictive history and echo settings across that command and its alternatives. An ambiguous command name combines every matching canonical name or alias; any suppressed echo wins. This metadata does not relax the strict parsing or execution rules of `command.execute`.
 
 ```json
 {

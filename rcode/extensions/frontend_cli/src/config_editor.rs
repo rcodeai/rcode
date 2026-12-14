@@ -14,6 +14,8 @@ pub(crate) struct PrivateOutput {
     pub(crate) text: String,
     #[cfg(feature = "tui")]
     pub(crate) styles: Vec<(std::ops::Range<usize>, PrivateRole)>,
+    #[cfg(feature = "tui")]
+    pub(crate) receipt: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -33,6 +35,8 @@ impl Default for PrivateOutput {
             text: String::new(),
             #[cfg(feature = "tui")]
             styles: Vec::new(),
+            #[cfg(feature = "tui")]
+            receipt: false,
         }
     }
 }
@@ -42,6 +46,29 @@ impl PrivateOutput {
         let mut output = Self::default();
         output.push_role(text, role);
         output
+    }
+    pub(crate) fn receipt(text: impl Into<String>, role: PrivateRole) -> Self {
+        let text = text.into();
+        #[cfg(feature = "tui")]
+        let styles = if text.is_empty() {
+            Vec::new()
+        } else {
+            vec![(0..text.len(), role)]
+        };
+        #[cfg(not(feature = "tui"))]
+        let _ = role;
+        Self {
+            text,
+            #[cfg(feature = "tui")]
+            styles,
+            #[cfg(feature = "tui")]
+            receipt: true,
+        }
+    }
+
+    #[cfg(feature = "tui")]
+    pub(crate) fn is_receipt(&self) -> bool {
+        self.receipt
     }
 
     fn push_str(&mut self, text: &str) {
@@ -78,16 +105,16 @@ impl PrivateOutput {
     }
 }
 
-fn private_notice(text: &str) -> PrivateOutput {
-    PrivateOutput::with_role(text, PrivateRole::Notice)
+fn private_receipt_notice(text: &str) -> PrivateOutput {
+    PrivateOutput::receipt(text, PrivateRole::Notice)
 }
 
-fn private_error(text: &str) -> PrivateOutput {
-    PrivateOutput::with_role(text, PrivateRole::Error)
+fn private_receipt_error(text: &str) -> PrivateOutput {
+    PrivateOutput::receipt(text, PrivateRole::Error)
 }
 
 fn editor_error_output(error: &EditorError) -> PrivateOutput {
-    private_error(editor_error_message(error))
+    private_receipt_error(editor_error_message(error))
 }
 
 fn push_row_field_label(output: &mut PrivateOutput, label: &str) {
@@ -127,7 +154,7 @@ impl LocalEditor {
         invocation: &CommandInvocation,
     ) -> PrivateOutput {
         if invocation.command_name != "/config" {
-            return private_notice(config_usage());
+            return private_receipt_notice(config_usage());
         }
 
         let action = argument(invocation, "action").map(|argument| argument.value.as_str());
@@ -146,22 +173,22 @@ impl LocalEditor {
                     argument(invocation, "path"),
                     argument(invocation, "value"),
                 ) else {
-                    return private_notice(config_usage());
+                    return private_receipt_notice(config_usage());
                 };
                 self.set(scope, &path.value, &value.value).await
             }
             Some("unset") => {
                 let Some(path) = argument(invocation, "path") else {
-                    return private_notice(config_usage());
+                    return private_receipt_notice(config_usage());
                 };
                 self.unset(scope, &path.value).await
             }
             Some("save") => match argument(invocation, "confirm") {
                 Some(confirm) if confirm.value == "confirm" => self.save(scope, true).await,
-                Some(_) => private_notice(config_usage()),
+                Some(_) => private_receipt_notice(config_usage()),
                 None => self.save(scope, false).await,
             },
-            Some(_) => private_notice(config_usage()),
+            Some(_) => private_receipt_notice(config_usage()),
         }
     }
 
@@ -177,7 +204,7 @@ impl LocalEditor {
 
     async fn status(&self, scope: &Scope) -> PrivateOutput {
         let Some(editor) = scope.service::<dyn ConfigEditor>() else {
-            return private_error(CONFIG_UNAVAILABLE);
+            return private_receipt_error(CONFIG_UNAVAILABLE);
         };
         match editor.status().await {
             Ok(status) => render_status(&status),
@@ -187,20 +214,20 @@ impl LocalEditor {
 
     async fn set(&self, scope: &Scope, path: &str, value: &str) -> PrivateOutput {
         let Some(editor) = scope.service::<dyn ConfigEditor>() else {
-            return private_error(CONFIG_UNAVAILABLE);
+            return private_receipt_error(CONFIG_UNAVAILABLE);
         };
         match editor.set(path.to_owned(), value.to_owned()).await {
-            Ok(_outcome) => private_notice("Configuration change submitted."),
+            Ok(_outcome) => private_receipt_notice("Configuration change submitted."),
             Err(error) => editor_error_output(&error),
         }
     }
 
     async fn unset(&self, scope: &Scope, path: &str) -> PrivateOutput {
         let Some(editor) = scope.service::<dyn ConfigEditor>() else {
-            return private_error(CONFIG_UNAVAILABLE);
+            return private_receipt_error(CONFIG_UNAVAILABLE);
         };
         match editor.unset(path.to_owned()).await {
-            Ok(_outcome) => private_notice("Configuration change submitted."),
+            Ok(_outcome) => private_receipt_notice("Configuration change submitted."),
             Err(error) => editor_error_output(&error),
         }
     }
@@ -210,12 +237,12 @@ impl LocalEditor {
             if confirm {
                 self.pending_confirmation = None;
             }
-            return private_error(CONFIG_UNAVAILABLE);
+            return private_receipt_error(CONFIG_UNAVAILABLE);
         };
 
         let result = if confirm {
             let Some(token) = self.pending_confirmation.take() else {
-                return private_notice("No save confirmation is pending.");
+                return private_receipt_notice("No save confirmation is pending.");
             };
             editor.save(Some(token)).await
         } else {
@@ -229,23 +256,20 @@ impl LocalEditor {
                 entry_count,
                 saved_but_masked,
             }) => {
-                let mut output = PrivateOutput::default();
-                output.push_with_role(PrivateRole::Notice, |text| {
-                    let _ = write!(
-                        text,
-                        "Saved {entry_count} entries; {saved_but_masked} remain in the live overlay."
-                    );
-                });
-                output
+                saved_receipt(entry_count, saved_but_masked)
             }
-            Ok(SaveOutcome::NoEntries) => private_notice("No configuration entries to save."),
+            Ok(SaveOutcome::NoEntries) => {
+                private_receipt_notice("No configuration entries to save.")
+            }
             Ok(SaveOutcome::ConfirmationRequired { token, warnings }) if !confirm => {
                 self.pending_confirmation = Some(token);
                 render_save_confirmation(&warnings)
             }
             // A confirmation call consumes precisely the supplied token. A new/stale plan is
             // never retained or retried from this terminal path.
-            Ok(SaveOutcome::ConfirmationRequired { .. }) => private_error(INVALID_CONFIRMATION),
+            Ok(SaveOutcome::ConfirmationRequired { .. }) => {
+                private_receipt_error(INVALID_CONFIRMATION)
+            }
             Err(error) => editor_error_output(&error),
         }
     }
@@ -253,12 +277,13 @@ impl LocalEditor {
 
 #[cfg(feature = "tui")]
 /// Safe owner-declared static path candidates for Protocol completion (`CQC-API-03`).
-pub(crate) async fn safe_completion_paths(scope: &Scope) -> Vec<String> {
+pub(crate) async fn safe_completion_paths(scope: &Scope) -> Vec<rcode_protocol::SegmentedCandidate> {
+
     if let Some(editor) = scope.service::<dyn ConfigEditor>() {
         return match editor.complete_path(&[]).await {
             Ok(candidates) => candidates
                 .into_iter()
-                .map(|candidate| display_path(candidate.path.segments()))
+                .map(|candidate| display_segmented_path(candidate.path.segments()))
                 .collect(),
             Err(_) => Vec::new(),
         };
@@ -272,7 +297,7 @@ pub(crate) async fn safe_completion_paths(scope: &Scope) -> Vec<String> {
     };
     graph
         .presentation_metadata_iter()
-        .map(|metadata| display_path(metadata.key().path().segments().iter().copied()))
+        .map(|metadata| display_segmented_path(metadata.key().path().segments().iter().copied()))
         .collect()
 }
 
@@ -281,7 +306,7 @@ async fn show_owner_defaults(scope: &Scope, path: Option<&str>) -> PrivateOutput
         return no_safe_output(path.is_some());
     };
     let Ok(graph) = registry.verify() else {
-        return private_error(PRESENTATION_UNAVAILABLE);
+        return private_receipt_error(PRESENTATION_UNAVAILABLE);
     };
 
     let mut metadata: Vec<_> = graph.presentation_metadata_iter().cloned().collect();
@@ -309,11 +334,11 @@ async fn show_owner_defaults(scope: &Scope, path: Option<&str>) -> PrivateOutput
         .collect();
     let batch = match PresentationBatch::new(entries, graph.clone()) {
         Ok(batch) => batch,
-        Err(_) => return private_error(PRESENTATION_UNAVAILABLE),
+        Err(_) => return private_receipt_error(PRESENTATION_UNAVAILABLE),
     };
     let rows = match batch.dispatch(scope).await {
         Ok(rows) => rows,
-        Err(_) => return private_error(PRESENTATION_UNAVAILABLE),
+        Err(_) => return private_receipt_error(PRESENTATION_UNAVAILABLE),
     };
     render_rows(&rows, false, path.is_some())
 }
@@ -328,9 +353,9 @@ fn config_usage() -> &'static str {
 
 fn no_safe_output(path_supplied: bool) -> PrivateOutput {
     if path_supplied {
-        private_error(NO_SAFE_SETTING)
+        PrivateOutput::with_role(NO_SAFE_SETTING, PrivateRole::Error)
     } else {
-        private_error(NO_SAFE_SETTINGS)
+        PrivateOutput::with_role(NO_SAFE_SETTINGS, PrivateRole::Error)
     }
 }
 
@@ -436,6 +461,15 @@ fn render_status(status: &EditorStatus) -> PrivateOutput {
     output
 }
 
+fn saved_receipt(entry_count: usize, saved_but_masked: usize) -> PrivateOutput {
+    PrivateOutput::receipt(
+        format!(
+            "Saved {entry_count} entries; {saved_but_masked} remain in the live overlay."
+        ),
+        PrivateRole::Notice,
+    )
+}
+
 fn render_save_confirmation(warnings: &[SaveWarning]) -> PrivateOutput {
     let mut output = PrivateOutput::default();
     output.push_role("Save confirmation required:", PrivateRole::Heading);
@@ -538,6 +572,27 @@ where
     output
 }
 
+#[cfg(feature = "tui")]
+fn display_segmented_path<I, S>(segments: I) -> rcode_protocol::SegmentedCandidate
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut value = String::new();
+    let mut boundaries = Vec::new();
+    let mut first = true;
+    for segment in segments {
+        if !first {
+            value.push('.');
+            boundaries.push(value.len());
+        }
+        append_toml_key(&mut value, segment.as_ref());
+        first = false;
+    }
+    rcode_protocol::SegmentedCandidate { value, boundaries }
+}
+
+
 fn append_toml_key(output: &mut String, segment: &str) {
     if !segment.is_empty()
         && segment
@@ -609,6 +664,79 @@ mod tests {
             assert!(!output.text[range.clone()].contains('\n'));
             previous_end = range.end;
         }
+    }
+
+    #[cfg(feature = "tui")]
+    #[test]
+    fn receipt_classification_is_explicit_and_fail_closed() {
+        let receipt = PrivateOutput::receipt("Safe feedback.", PrivateRole::Notice);
+        assert!(receipt.is_receipt());
+        assert_role(&receipt, PrivateRole::Notice, "Safe feedback.");
+        assert_valid_role_ranges(&receipt);
+
+        assert!(!PrivateOutput::default().is_receipt());
+        for role in [
+            PrivateRole::Heading,
+            PrivateRole::Path,
+            PrivateRole::Label,
+            PrivateRole::Value,
+            PrivateRole::Notice,
+            PrivateRole::Warning,
+            PrivateRole::Error,
+        ] {
+            assert!(!PrivateOutput::with_role("Unclassified output.", role).is_receipt());
+        }
+
+        let empty_receipt = PrivateOutput::receipt(String::new(), PrivateRole::Error);
+        assert!(empty_receipt.is_receipt());
+        assert!(empty_receipt.styles.is_empty());
+    }
+
+    #[cfg(feature = "tui")]
+    #[test]
+    fn only_safe_feedback_and_mutation_receipts_are_classified() {
+        assert!(private_receipt_notice(config_usage()).is_receipt());
+        assert!(private_receipt_error(CONFIG_UNAVAILABLE).is_receipt());
+        assert!(editor_error_output(&EditorError::ValidationRejected).is_receipt());
+        assert!(private_receipt_notice("Configuration change submitted.").is_receipt());
+        assert!(private_receipt_notice("No configuration entries to save.").is_receipt());
+        assert!(private_receipt_notice("No save confirmation is pending.").is_receipt());
+        assert!(private_receipt_error(INVALID_CONFIRMATION).is_receipt());
+
+        let saved = saved_receipt(4, 2);
+        assert_eq!(
+            saved.text,
+            "Saved 4 entries; 2 remain in the live overlay."
+        );
+        assert!(saved.is_receipt());
+    }
+
+    #[cfg(feature = "tui")]
+    #[test]
+    fn value_bearing_inspection_status_and_confirmation_remain_overlays() {
+        let inspection = render_inspection(
+            &Inspection {
+                rows: vec![projected_row()],
+            },
+            false,
+        );
+        assert!(inspection.text.contains("effective prompt"));
+        assert!(!inspection.is_receipt());
+
+        let status = render_status(&EditorStatus {
+            effective_version: 7,
+            pending_paths: Vec::new(),
+            override_hint: OverrideHint::None,
+            save: rcode_config_contract::SaveStatus {
+                unsaved_entries: 3,
+                saved_but_masked_entries: 1,
+            },
+        });
+        assert!(!status.is_receipt());
+
+        let confirmation = render_save_confirmation(&[SaveWarning::MaskedEntry]);
+        assert!(!confirmation.is_receipt());
+        assert!(!no_safe_output(false).is_receipt());
     }
 
     #[test]
@@ -776,4 +904,24 @@ frontend.cli."line\n\u001B[2J"
         assert_eq!(display_path(["frontend", "provider.name"]), "frontend.\"provider.name\"");
         assert_eq!(display_path(["frontend", "key name"]), "frontend.\"key name\"");
     }
+    #[cfg(feature = "tui")]
+    #[test]
+    fn segmented_static_paths_stop_only_after_separating_dots() {
+        let candidate = display_segmented_path(["providers", "é.x", "api_key"]);
+        assert_eq!(candidate.value, "providers.\"é.x\".api_key");
+        assert_eq!(candidate.boundaries, vec![10, 17]);
+        assert_eq!(
+            candidate.value.get(..candidate.boundaries[0]),
+            Some("providers.")
+        );
+        assert_eq!(
+            candidate.value.get(..candidate.boundaries[1]),
+            Some("providers.\"é.x\".")
+        );
+        assert!(candidate
+            .boundaries
+            .iter()
+            .all(|&boundary| candidate.value.is_char_boundary(boundary)));
+    }
+
 }
