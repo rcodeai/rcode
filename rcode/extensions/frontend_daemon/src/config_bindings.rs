@@ -272,16 +272,19 @@ impl DaemonConfigBindings {
         for declaration in [
             PresentationDeclaration::new(
                 MAX_CONNECTIONS_PRESENTATION,
+                "limit simultaneous daemon client connections",
                 [MAX_CONNECTIONS_FINAL.id(), MAX_CONNECTIONS_DEFAULT.id()],
                 [MAX_CONNECTIONS_FIELD],
             ),
             PresentationDeclaration::new(
                 MAX_FRAME_BYTES_PRESENTATION,
+                "limit incoming daemon JSON-RPC frame size",
                 [MAX_FRAME_BYTES_FINAL.id(), MAX_FRAME_BYTES_DEFAULT.id()],
                 [MAX_FRAME_BYTES_FIELD],
             ),
             PresentationDeclaration::new(
                 MAX_REQUESTS_PER_SECOND_PRESENTATION,
+                "limit the per-connection daemon request rate",
                 [
                     MAX_REQUESTS_PER_SECOND_FINAL.id(),
                     MAX_REQUESTS_PER_SECOND_DEFAULT.id(),
@@ -290,6 +293,7 @@ impl DaemonConfigBindings {
             ),
             PresentationDeclaration::new(
                 MAX_REQUEST_BURST_PRESENTATION,
+                "limit the per-connection daemon request burst capacity",
                 [MAX_REQUEST_BURST_FINAL.id(), MAX_REQUEST_BURST_DEFAULT.id()],
                 [MAX_REQUEST_BURST_FIELD],
             ),

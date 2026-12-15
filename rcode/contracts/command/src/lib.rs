@@ -6,7 +6,7 @@
 
 use rcode_protocol::{
     CommandAlternative, CommandArgCardinality, CommandArgKind, CommandArgSpec,
-    CommandCandidateSource, CommandGrammar, CommandSpec,
+    CommandCandidateSource, CommandGrammar, CommandHistory, CommandInputPolicy, CommandSpec,
 };
 
 /// Returns the canonical descriptor for Agent's `/new` command.
@@ -134,6 +134,58 @@ pub fn reload_command_spec() -> CommandSpec {
     )
 }
 
+/// Returns the canonical descriptor for the shared `/config` command.
+///
+/// Spec: CMD-API-01
+pub fn config_command_spec() -> CommandSpec {
+    let mut spec = command_spec(
+        "/config",
+        "/config [show [path] | status | set <path> <raw TOML> | unset <path> | save [confirm]]",
+        "inspect or edit configuration",
+        vec![
+            Vec::new(),
+            vec![
+                literal_argument("action", "show", CommandArgCardinality::Required),
+                config_path_argument(CommandArgCardinality::Optional),
+            ],
+            vec![literal_argument(
+                "action",
+                "status",
+                CommandArgCardinality::Required,
+            )],
+            vec![
+                literal_argument("action", "set", CommandArgCardinality::Required),
+                config_path_argument(CommandArgCardinality::Required),
+                argument(
+                    "value",
+                    CommandArgKind::RawRemainder,
+                    CommandArgCardinality::Required,
+                ),
+            ],
+            vec![
+                literal_argument("action", "unset", CommandArgCardinality::Required),
+                config_path_argument(CommandArgCardinality::Required),
+            ],
+            vec![
+                literal_argument("action", "save", CommandArgCardinality::Required),
+                literal_argument("confirm", "confirm", CommandArgCardinality::Optional),
+            ],
+        ],
+    );
+    spec.input_policy = CommandInputPolicy {
+        history: CommandHistory::Process,
+        echo: false,
+    };
+    let persistent_policy = CommandInputPolicy {
+        history: CommandHistory::Persistent,
+        echo: false,
+    };
+    for index in [0, 1, 2, 4, 5] {
+        spec.grammar.alternatives[index].input_policy = Some(persistent_policy);
+    }
+    spec
+}
+
 fn command_spec(
     name: &str,
     usage: &str,
@@ -170,6 +222,32 @@ fn argument(
         candidate_source: None,
     }
 }
+
+fn literal_argument(
+    name: &str,
+    value: &str,
+    cardinality: CommandArgCardinality,
+) -> CommandArgSpec {
+    argument(
+        name,
+        CommandArgKind::Literal {
+            value: value.to_string(),
+        },
+        cardinality,
+    )
+}
+
+fn config_path_argument(cardinality: CommandArgCardinality) -> CommandArgSpec {
+    CommandArgSpec {
+        name: "path".to_string(),
+        kind: CommandArgKind::Token,
+        cardinality,
+        candidate_source: Some(CommandCandidateSource::Context {
+            key: "config_paths".to_string(),
+        }),
+    }
+}
+
 
 #[cfg(test)]
 mod tests {
@@ -426,4 +504,157 @@ mod tests {
         assert_eq!(completion.candidates.len(), 1);
         assert_eq!(completion.candidates[0].insert_text, "confirm");
     }
+    #[test]
+    fn config_constructor_preserves_grammar_and_restrictive_input_policy() {
+        let mut path_optional = expected_argument(
+            "path",
+            CommandArgKind::Token,
+            CommandArgCardinality::Optional,
+        );
+        path_optional.candidate_source = Some(CommandCandidateSource::Context {
+            key: "config_paths".to_string(),
+        });
+        let mut path_required = path_optional.clone();
+        path_required.cardinality = CommandArgCardinality::Required;
+        let expected_value = expected_argument(
+            "value",
+            CommandArgKind::RawRemainder,
+            CommandArgCardinality::Required,
+        );
+        let mut expected = expected_spec(
+            "/config",
+            "/config [show [path] | status | set <path> <raw TOML> | unset <path> | save [confirm]]",
+            "inspect or edit configuration",
+            vec![
+                Vec::new(),
+                vec![
+                    expected_argument(
+                        "action",
+                        CommandArgKind::Literal {
+                            value: "show".to_string(),
+                        },
+                        CommandArgCardinality::Required,
+                    ),
+                    path_optional,
+                ],
+                vec![expected_argument(
+                    "action",
+                    CommandArgKind::Literal {
+                        value: "status".to_string(),
+                    },
+                    CommandArgCardinality::Required,
+                )],
+                vec![
+                    expected_argument(
+                        "action",
+                        CommandArgKind::Literal {
+                            value: "set".to_string(),
+                        },
+                        CommandArgCardinality::Required,
+                    ),
+                    path_required.clone(),
+                    expected_value,
+                ],
+                vec![
+                    expected_argument(
+                        "action",
+                        CommandArgKind::Literal {
+                            value: "unset".to_string(),
+                        },
+                        CommandArgCardinality::Required,
+                    ),
+                    path_required,
+                ],
+                vec![
+                    expected_argument(
+                        "action",
+                        CommandArgKind::Literal {
+                            value: "save".to_string(),
+                        },
+                        CommandArgCardinality::Required,
+                    ),
+                    expected_argument(
+                        "confirm",
+                        CommandArgKind::Literal {
+                            value: "confirm".to_string(),
+                        },
+                        CommandArgCardinality::Optional,
+                    ),
+                ],
+            ],
+        );
+        expected.input_policy = CommandInputPolicy {
+            history: CommandHistory::Process,
+            echo: false,
+        };
+        let persistent_policy = CommandInputPolicy {
+            history: CommandHistory::Persistent,
+            echo: false,
+        };
+        for index in [0, 1, 2, 4, 5] {
+            expected.grammar.alternatives[index].input_policy = Some(persistent_policy);
+        }
+        let config = config_command_spec();
+        assert_eq!(config, expected);
+
+        assert_parses(&config, "/config", &[]);
+        assert_parses(&config, "/config show", &[("action", "show")]);
+        assert_parses(
+            &config,
+            "/config show \"ui.title\"",
+            &[("action", "show"), ("path", "ui.title")],
+        );
+        assert_parses(&config, "/config status", &[("action", "status")]);
+        assert_parses(
+            &config,
+            "/config set \"ui.title\" { value = 1 }",
+            &[
+                ("action", "set"),
+                ("path", "ui.title"),
+                ("value", "{ value = 1 }"),
+            ],
+        );
+        assert_parses(
+            &config,
+            "/config unset ui.title",
+            &[("action", "unset"), ("path", "ui.title")],
+        );
+        assert_parses(&config, "/config save", &[("action", "save")]);
+        assert_parses(
+            &config,
+            "/config save confirm",
+            &[("action", "save"), ("confirm", "confirm")],
+        );
+        assert_rejected(&config, "/config set ui.title");
+        assert_rejected(&config, "/config save now");
+
+        for input in [
+            "/config",
+            "/config show ui.title",
+            "/config status",
+            "/config unset ui.title",
+            "/config save",
+            "/config save confirm",
+        ] {
+            assert_eq!(
+                rcode_protocol::command_input_policy(input, std::slice::from_ref(&config)),
+                persistent_policy
+            );
+        }
+        assert_eq!(
+            rcode_protocol::command_input_policy(
+                "/config set ui.title value",
+                std::slice::from_ref(&config)
+            ),
+            config.input_policy
+        );
+        assert_eq!(
+            rcode_protocol::command_input_policy(
+                "/config set",
+                std::slice::from_ref(&config)
+            ),
+            config.input_policy
+        );
+    }
+
 }

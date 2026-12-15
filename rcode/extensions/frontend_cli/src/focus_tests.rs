@@ -4,20 +4,20 @@ use async_trait::async_trait;
 use rcode_core::{ConfigDocument, ScopeFilter};
 use rcode_protocol::{
     ActivityStatus, AgentId, CommandInvocation, CommandKind, CommandOutput, CommandSpec,
-    DialogMessage,
-    LiveSessionStatus, ModelFieldPatch, OperationContext, OperationId,
-    OperationIdIssuer, OperationResult, SessionCloseOutcome, SessionClosedEvent,
-    SessionCreatedEvent, SessionDeleteOutcome, SessionDeleteStatus, SessionDeletedEvent,
-    SessionLease, SessionMeta, SessionMetadataUpdatedEvent, SessionModelConfig,
-    SessionModelPatch, SessionReplay, SessionReplayChildReply, SessionStore, SharedCommand,
-    StatusBarItemProvider, StatusBarUpdatedEvent, StoreDeleteOutcome, StoreModelPatchOutcome,
-    TurnCancelOutcome, TurnDisplayAnchor, TurnDisplayAnchorKind, TurnMetricsRecord,
-    TurnMetricsSummary, TurnMetricsTotals, TurnMetricsView, LlmResponseChunkEvent,
+    DialogMessage, FrontendPresentationEvent, LiveSessionStatus, ModelFieldPatch,
+    OperationContext, OperationId, OperationIdIssuer, OperationResult, SessionCloseOutcome,
+    SessionClosedEvent, SessionCreatedEvent, SessionDeleteOutcome, SessionDeleteStatus,
+    SessionDeletedEvent, SessionLease, SessionMeta, SessionMetadataUpdatedEvent,
+    SessionModelConfig, SessionModelPatch, SessionReplay, SessionReplayChildReply, SessionStore,
+    SharedCommand, StatusBarItemProvider, StatusBarUpdatedEvent, StoreDeleteOutcome,
+    StoreModelPatchOutcome, TurnCancelOutcome, TurnDisplayAnchor, TurnDisplayAnchorKind,
+    TurnMetricsRecord, TurnMetricsSummary, TurnMetricsTotals, TurnMetricsView,
+    LlmResponseChunkEvent,
 };
 use serde_json::{json, Map, Value};
 use rcode_config_contract::{
-    EditOutcome, EditorError, EditorFuture, EditorStatus, Inspection, SafePathCandidate,
-    SaveConfirmation, SaveOutcome, SaveStatus,
+    EditOutcome, EditorError, EditorFuture, EditorMutationFuture, EditorReply, EditorStatus,
+    Inspection, SafePathCandidate, SaveConfirmation, SaveOutcome, SaveStatus,
 };
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -730,6 +730,9 @@ struct SurfaceLog {
     session_transcripts: HashMap<SessionId, Vec<String>>,
     writes: Vec<String>,
     echoed_submissions: Vec<String>,
+    presentations: Vec<(Option<SessionId>, bool)>,
+    presentation_outputs: Vec<(String, bool)>,
+    preview_generations: Vec<Option<u64>>,
     prompt_explicit_at_seed: Vec<bool>,
     timeline: Vec<String>,
     sync_count: usize,
@@ -749,6 +752,11 @@ impl Surface for TestSurface {
     fn accepts_input_while_busy(&self) -> bool { true }
     fn isolates_session_transcripts(&self) -> bool { true }
     fn supports_status_bar(&self) -> bool { self.status_bar }
+    fn set_input_preview_generation(&mut self, generation: Option<u64>) {
+        let mut log = self.log.lock().expect("surface lock");
+        log.preview_generations.push(generation);
+        log.timeline.push(format!("input-preview:{generation:?}"));
+    }
 
     fn echo_submitted(&mut self, input: &str) -> std::io::Result<()> {
         self.log
@@ -763,6 +771,23 @@ impl Surface for TestSurface {
         let mut log = self.log.lock().expect("surface lock");
         log.writes.push(content.to_string());
         log.timeline.push(format!("write:{content}"));
+        Ok(())
+    }
+    async fn write_presentation(
+        &mut self,
+        session_id: Option<&SessionId>,
+        output: &CommandOutput,
+    ) -> CoreResult<()> {
+        let mut log = self.log.lock().expect("surface lock");
+        log.presentations
+            .push((session_id.cloned(), output.presentation.is_some()));
+        log.presentation_outputs
+            .push((output.content.clone(), output.presentation.is_some()));
+        log.writes.push(output.content.clone());
+        log.timeline.push(format!(
+            "presentation:{}",
+            session_id.map_or("local", |session| session.0.as_str())
+        ));
         Ok(())
     }
     async fn write_session(
@@ -1148,6 +1173,7 @@ impl SharedCommand for TestCloseCommand {
             content: content.to_string(),
             is_error,
             extra,
+            presentation: None,
         };
         if invocation.arguments.is_empty() {
             return Ok(output(
@@ -1707,6 +1733,7 @@ impl SharedCommand for TestNewCommand {
             content: "new command output points to misleading-output-session".to_string(),
             is_error: false,
             extra,
+            presentation: None,
         })
     }
 }
@@ -1749,6 +1776,37 @@ impl SharedCommand for QuietAliasCommand {
             content: "quiet command handled".to_string(),
             is_error: false,
             extra: Map::new(),
+            presentation: None,
+        })
+    }
+}
+
+struct PresentedCommand {
+    spec: CommandSpec,
+}
+
+#[async_trait]
+impl SharedCommand for PresentedCommand {
+    fn spec(&self) -> &CommandSpec {
+        &self.spec
+    }
+
+    fn kind(&self, _invocation: &CommandInvocation) -> CommandKind {
+        CommandKind::Query
+    }
+
+    async fn execute(
+        &self,
+        _scope: &Scope,
+        _operation: Option<OperationContext>,
+        _context: &CommandContext,
+        _invocation: &CommandInvocation,
+    ) -> CoreResult<CommandOutput> {
+        Ok(CommandOutput {
+            content: "shared-command-marker".to_string(),
+            is_error: false,
+            extra: Map::new(),
+            presentation: Some(Presentation::message("shared command presentation")),
         })
     }
 }
@@ -4163,6 +4221,23 @@ async fn tui_late_shared_alias_policy_gates_echo_and_preserves_history_bytes() {
     .await;
     harness.set_history_file(&history_file).await;
 
+    let mut presentation_spec = crate::commands::completion_specs(None, true)
+        .into_iter()
+        .find(|spec| spec.name == "/exit")
+        .expect("local exit grammar exists");
+    presentation_spec.name = "/presentation".to_string();
+    presentation_spec.aliases.clear();
+    presentation_spec.usage = "/presentation".to_string();
+    registry
+        .register(Arc::new(PresentedCommand {
+            spec: presentation_spec,
+        }))
+        .expect("presentation command registers");
+    harness.send("/presentation");
+    harness
+        .wait_for_logged_write("shared-command-marker")
+        .await;
+
     let mut spec = crate::commands::completion_specs(None, true)
         .into_iter()
         .find(|spec| spec.name == "/switch")
@@ -4256,8 +4331,9 @@ async fn tui_late_shared_alias_policy_gates_echo_and_preserves_history_bytes() {
     }
     assert!(run_completed);
 
-    let (history, persistent_history, echoes) = {
+    let (history, persistent_history, echoes, presentation_outputs) = {
         let state = lock(&harness.state);
+        let log = harness.log.lock().expect("surface lock");
         (
             state
                 .history
@@ -4271,15 +4347,14 @@ async fn tui_late_shared_alias_policy_gates_echo_and_preserves_history_bytes() {
                 .iter()
                 .map(|entry| entry.to_string())
                 .collect::<Vec<_>>(),
-            harness
-                .log
-                .lock()
-                .expect("surface lock")
-                .echoed_submissions
-                .clone(),
+            log.echoed_submissions.clone(),
+            log.presentation_outputs.clone(),
         )
     };
     assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(presentation_outputs.iter().any(|(content, presented)| {
+        content == "shared-command-marker" && *presented
+    }));
     assert!(history.iter().any(|entry| entry == quiet_input));
     assert!(history.iter().any(|entry| entry == config_set_input));
     assert!(history.iter().any(|entry| entry == escaped_space_input));
@@ -4288,7 +4363,7 @@ async fn tui_late_shared_alias_policy_gates_echo_and_preserves_history_bytes() {
         .any(|entry| entry == malformed_multiline_input));
     assert!(history.iter().any(|entry| entry == "ordinary prompt"));
     assert!(!history.iter().any(|entry| entry == padded_prompt));
-    assert!(persistent_history
+    assert!(!persistent_history
         .iter()
         .any(|entry| entry == escaped_space_input));
     assert!(persistent_history
@@ -4314,7 +4389,7 @@ async fn tui_late_shared_alias_policy_gates_echo_and_preserves_history_bytes() {
         .save(&history_file)
         .expect("persistent history saves");
     let saved_history = std::fs::read_to_string(&history_file).expect("history file is readable");
-    assert!(saved_history.contains("/config show path\\\\ \n"));
+    assert!(!saved_history.contains("/config show path\\\\ \n"));
     assert!(saved_history.contains("ordinary prompt\n"));
     assert!(!saved_history.contains("TUI_RAW_PRIVATE_TOKEN"));
     assert!(!saved_history.contains("quiet-target"));
@@ -4322,7 +4397,7 @@ async fn tui_late_shared_alias_policy_gates_echo_and_preserves_history_bytes() {
     let descriptors = crate::commands::completion_specs(Some(&registry), true);
     let loaded_history = crate::history::History::load(&history_file, &descriptors)
         .expect("history file loads");
-    assert!(loaded_history
+    assert!(!loaded_history
         .entries()
         .iter()
         .any(|entry| entry.as_ref() == escaped_space_input));
@@ -4398,7 +4473,7 @@ impl rcode_config_contract::ConfigEditor for GatedConfigEditor {
         &'a self,
         _path: String,
         _raw_toml_value: String,
-    ) -> EditorFuture<'a, EditOutcome> {
+    ) -> EditorMutationFuture<'a, EditOutcome> {
         let started = self.set_started.lock().expect("set started lock").take();
         let release = self.set_release.lock().expect("set release lock").take();
         Box::pin(async move {
@@ -4408,19 +4483,210 @@ impl rcode_config_contract::ConfigEditor for GatedConfigEditor {
             if let Some(release) = release {
                 let _ = release.await;
             }
-            Err(EditorError::Cancelled)
+            EditorReply {
+                operation_id: None,
+                outcome: Err(EditorError::Cancelled),
+            }
         })
     }
 
-    fn unset<'a>(&'a self, _path: String) -> EditorFuture<'a, EditOutcome> {
-        Box::pin(async { Err(EditorError::Cancelled) })
+    fn unset<'a>(&'a self, _path: String) -> EditorMutationFuture<'a, EditOutcome> {
+        Box::pin(async {
+            EditorReply {
+                operation_id: None,
+                outcome: Err(EditorError::Cancelled),
+            }
+        })
     }
 
     fn save<'a>(
         &'a self,
         _confirmation: Option<SaveConfirmation>,
-    ) -> EditorFuture<'a, SaveOutcome> {
-        Box::pin(async { Ok(SaveOutcome::NoEntries) })
+    ) -> EditorMutationFuture<'a, SaveOutcome> {
+        Box::pin(async {
+            EditorReply {
+                operation_id: None,
+                outcome: Ok(SaveOutcome::NoEntries),
+            }
+        })
+    }
+}
+
+struct ReceiptConfigEditor {
+    save_confirmations: Mutex<Vec<bool>>,
+}
+
+impl rcode_config_contract::ConfigEditor for ReceiptConfigEditor {
+    fn inspect<'a>(&'a self, _path: Option<String>) -> EditorFuture<'a, Inspection> {
+        Box::pin(async { Ok(Inspection { rows: Vec::new() }) })
+    }
+
+    fn status<'a>(&'a self) -> EditorFuture<'a, EditorStatus> {
+        Box::pin(async {
+            Ok(EditorStatus {
+                effective_version: 1,
+                pending_paths: Vec::new(),
+                override_hint: rcode_config_contract::OverrideHint::Unknown,
+                save: SaveStatus {
+                    unsaved_entries: 1,
+                    saved_but_masked_entries: 0,
+                },
+            })
+        })
+    }
+
+    fn complete_path<'a>(
+        &'a self,
+        _prefix: &'a [String],
+    ) -> EditorFuture<'a, Vec<SafePathCandidate>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn set<'a>(
+        &'a self,
+        _path: String,
+        _raw_toml_value: String,
+    ) -> EditorMutationFuture<'a, EditOutcome> {
+        Box::pin(async {
+            EditorReply {
+                operation_id: None,
+                outcome: Err(EditorError::Cancelled),
+            }
+        })
+    }
+
+    fn unset<'a>(&'a self, _path: String) -> EditorMutationFuture<'a, EditOutcome> {
+        Box::pin(async {
+            EditorReply {
+                operation_id: None,
+                outcome: Err(EditorError::Cancelled),
+            }
+        })
+    }
+
+    fn save<'a>(
+        &'a self,
+        confirmation: Option<SaveConfirmation>,
+    ) -> EditorMutationFuture<'a, SaveOutcome> {
+        let save_confirmations = &self.save_confirmations;
+        Box::pin(async move {
+            let confirmed = confirmation.is_some();
+            save_confirmations
+                .lock()
+                .expect("save confirmation lock")
+                .push(confirmed);
+            let outcome = if confirmed {
+                Ok(SaveOutcome::NoEntries)
+            } else {
+                let (token, _key) = SaveConfirmation::issue();
+                Ok(SaveOutcome::ConfirmationRequired {
+                    token,
+                    warnings: Vec::new(),
+                })
+            };
+            EditorReply {
+                operation_id: None,
+                outcome,
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn save_confirmation_uses_the_generation_at_input_receipt() {
+    let scope = Scope::new_root(ConfigDocument::new());
+    let editor = Arc::new(ReceiptConfigEditor {
+        save_confirmations: Mutex::new(Vec::new()),
+    });
+    let service: Arc<dyn rcode_config_contract::ConfigEditor> = editor.clone();
+    scope
+        .register_service::<dyn rcode_config_contract::ConfigEditor>(service)
+        .expect("config editor registers");
+
+    let state = Arc::new(Mutex::new(CliState::default()));
+    let log = Arc::new(Mutex::new(SurfaceLog::default()));
+    let (_input, input) = mpsc::unbounded_channel();
+    let (views, _views_rx) = mpsc::unbounded_channel();
+    let events = EventStreams::subscribe(&scope).expect("event subscriptions");
+    let mut ui = Ui::new(
+        scope.clone(),
+        state,
+        Arc::new(DrainControl::new()),
+        Box::new(TestSurface {
+            input,
+            views,
+            log: Arc::clone(&log),
+            prompt_explicit: false,
+            status_bar: false,
+            retained_replay_record_ids: None,
+        }),
+        events,
+        Arc::new(ConfigResolutionContext::new(None)),
+    );
+    ui.refresh_command_view().expect("command view refreshes");
+
+    let buffered_before_preview = InputEvent::SubmittedLine {
+        line: "/config save confirm".to_string(),
+        preview_generation: None,
+    };
+    ui.handle_input(InputEvent::Line("/config save".to_string()))
+        .await
+        .expect("first preview displays");
+    let first_generation = ui
+        .save_confirmation_generation
+        .expect("first displayed preview is armed");
+
+    let buffered_under_first_preview = InputEvent::SubmittedLine {
+        line: "/config save confirm".to_string(),
+        preview_generation: Some(first_generation),
+    };
+    ui.handle_input(InputEvent::SubmittedLine {
+        line: "/config save".to_string(),
+        preview_generation: Some(first_generation),
+    })
+    .await
+    .expect("replacement preview displays");
+    let second_generation = ui
+        .save_confirmation_generation
+        .expect("replacement preview is armed");
+    assert_ne!(first_generation, second_generation);
+
+    ui.handle_input(buffered_before_preview)
+        .await
+        .expect("pre-preview buffered confirmation is rejected");
+    assert_eq!(ui.save_confirmation_generation, Some(second_generation));
+    ui.handle_input(buffered_under_first_preview)
+        .await
+        .expect("old-preview buffered confirmation is rejected");
+    assert_eq!(ui.save_confirmation_generation, Some(second_generation));
+    assert_eq!(
+        *editor.save_confirmations.lock().expect("save confirmation lock"),
+        vec![false, false]
+    );
+
+    ui.handle_input(InputEvent::SubmittedLine {
+        line: "/config save confirm".to_string(),
+        preview_generation: Some(second_generation),
+    })
+    .await
+    .expect("current preview confirmation is accepted");
+    assert!(ui.save_confirmation_generation.is_none());
+    assert_eq!(
+        *editor.save_confirmations.lock().expect("save confirmation lock"),
+        vec![false, false, true]
+    );
+
+    let timeline = log.lock().expect("surface lock").timeline.clone();
+    for generation in [first_generation, second_generation] {
+        let marker = format!("input-preview:Some({generation})");
+        let index = timeline
+            .iter()
+            .position(|entry| entry == &marker)
+            .expect("preview generation is committed");
+        assert_eq!(
+            timeline.get(index - 1).map(String::as_str),
+            Some("presentation:local")
+        );
     }
 }
 
@@ -4566,4 +4832,122 @@ async fn tui_private_config_wait_keeps_lifecycle_responsive_and_input_serialized
             "{output_events:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn missing_root_registry_keeps_fallback_command_completion() {
+    let scope = Scope::new_root(ConfigDocument::new());
+    let state = Arc::new(Mutex::new(CliState::default()));
+    let log = Arc::new(Mutex::new(SurfaceLog::default()));
+    let (_input, input) = mpsc::unbounded_channel();
+    let (views, _views_rx) = mpsc::unbounded_channel();
+    let events = EventStreams::subscribe(&scope).expect("event subscriptions");
+    let mut ui = Ui::new(
+        scope.clone(),
+        state,
+        Arc::new(DrainControl::new()),
+        Box::new(TestSurface {
+            input,
+            views,
+            log,
+            prompt_explicit: false,
+            status_bar: false,
+            retained_replay_record_ids: None,
+        }),
+        events,
+        Arc::new(ConfigResolutionContext::new(None)),
+    );
+
+    ui.refresh_command_view().expect("fallback command view builds");
+    for fallback in ["/config", "/new", "/sessions", "/model", "/reload"] {
+        assert!(
+            ui.command_view.specs().iter().any(|spec| spec.name == fallback),
+            "fallback descriptor missing for {fallback}"
+        );
+    }
+    assert!(ui.command_view.is_registered_spelling("/config"));
+    assert!(!ui.command_view.is_registered_spelling("/new"));
+}
+
+#[tokio::test]
+async fn frontend_presentations_require_the_exact_live_session_scope() {
+    let scope = Scope::new_root(ConfigDocument::new());
+    let session_scope = scope.fork();
+    let nested_scope = session_scope.fork();
+    let session_id = SessionId::new("targeted-session");
+    let session_meta = meta("targeted-session", None);
+    let controller = replay_controller(&scope, None, Vec::new());
+    controller
+        .live
+        .lock()
+        .expect("live sessions lock")
+        .push(session_meta.clone());
+    controller
+        .live_status
+        .lock()
+        .expect("live status lock")
+        .insert(session_id.clone(), live_status(session_scope.id()));
+    let service: Arc<dyn SessionController> = controller;
+    scope
+        .register_service::<dyn SessionController>(service)
+        .expect("controller registers");
+
+    let state = Arc::new(Mutex::new(CliState::default()));
+    {
+        let mut state = lock(&state);
+        state.sessions.push(session_meta);
+        state.focused = Some(session_id.clone());
+    }
+    let log = Arc::new(Mutex::new(SurfaceLog::default()));
+    let (_input, input) = mpsc::unbounded_channel();
+    let (views, _views_rx) = mpsc::unbounded_channel();
+    let events = EventStreams::subscribe(&scope).expect("event subscriptions");
+    let mut ui = Ui::new(
+        scope.clone(),
+        state,
+        Arc::new(DrainControl::new()),
+        Box::new(TestSurface {
+            input,
+            views,
+            log: Arc::clone(&log),
+            prompt_explicit: false,
+            status_bar: false,
+            retained_replay_record_ids: None,
+        }),
+        events,
+        Arc::new(ConfigResolutionContext::new(None)),
+    );
+
+    for origin in [&scope, &nested_scope, &session_scope] {
+        origin
+            .event_bus()
+            .publish(
+                &topics::FRONTEND_PRESENTATION,
+                origin,
+                "presentation-test",
+                None,
+                FrontendPresentationEvent {
+                    session_id: session_id.clone(),
+                    presentation: Presentation::message("session-scoped message"),
+                },
+            )
+            .await
+            .expect("presentation publishes");
+        let event = ui
+            .events
+            .next()
+            .await
+            .expect("event stream is open")
+            .expect("presentation is delivered");
+        ui.handle_enveloped_event(event)
+            .await
+            .expect("presentation handling succeeds");
+    }
+
+    let presentations = log
+        .lock()
+        .expect("surface log lock")
+        .presentations
+        .clone();
+    assert_eq!(presentations, vec![(Some(session_id), true)]);
 }

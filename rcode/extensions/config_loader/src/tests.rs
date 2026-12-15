@@ -135,20 +135,21 @@ async fn editor_set(
     editor(harness)
         .set(path.to_string(), raw_toml_value.to_string())
         .await
+        .outcome
 }
 
 async fn editor_unset(
     harness: &Harness,
     path: &str,
 ) -> Result<rcode_config_contract::EditOutcome, EditorError> {
-    editor(harness).unset(path.to_string()).await
+    editor(harness).unset(path.to_string()).await.outcome
 }
 
 async fn editor_save(
     harness: &Harness,
     confirmation: Option<SaveConfirmation>,
 ) -> Result<SaveOutcome, EditorError> {
-    editor(harness).save(confirmation).await
+    editor(harness).save(confirmation).await.outcome
 }
 fn assert_editor_error<T>(
     result: Result<T, EditorError>,
@@ -380,11 +381,13 @@ impl Extension for EditorScenarioOwner {
         ))?;
         owner.register_presentation(PresentationDeclaration::new(
             EDITOR_TEST_VALUE_KEY,
+            "inspect the demo value",
             [EDITOR_TEST_VALUE_FACT.id()],
             [EDITOR_TEST_VALUE_FIELD],
         ))?;
         owner.register_presentation(PresentationDeclaration::new(
             EDITOR_TEST_LATER_KEY,
+            "inspect the later demo value",
             [EDITOR_TEST_LATER_FACT.id()],
             [EDITOR_TEST_LATER_FIELD],
         ))?;
@@ -4830,6 +4833,176 @@ async fn editor_overlay_survives_reload_and_rejected_command_stays_private() {
     assert_eq!(editor(&harness).status().await.unwrap().save.unsaved_entries, 0);
     assert_eq!(runner.calls(), 0);
 }
+#[tokio::test]
+async fn editor_replies_correlate_admitted_mutations_but_not_previews() {
+    let directory = TempDir::new().expect("unique temporary directory");
+    let config_path = directory.path().join("rcode.toml");
+    write_file(&config_path, "[demo]\nvalue = 'initial'\n");
+    let harness = init_harness(
+        MapEnvironment::new().with("RCODE_CONFIG", path_string(&config_path)),
+        json!({ "config_loader": { "watch_enabled": false } }),
+        false,
+    )
+    .await;
+    let mut activity = harness
+        .scope
+        .event_bus()
+        .subscribe_observer(
+            &rcode_protocol::topics::ACTIVITY_COMPLETED,
+            ScopeFilter::Exact(harness.scope.id()),
+        )
+        .expect("activity observer subscribes");
+    let service = editor(&harness);
+
+    let empty = service.save(None).await;
+    assert!(empty.operation_id.is_none());
+    assert!(matches!(empty.outcome, Ok(SaveOutcome::NoEntries)));
+    assert!(activity.drain_observer_snapshot().unwrap().is_empty());
+
+    let set = service
+        .set("demo.value".to_string(), "'temporary'".to_string())
+        .await;
+    let set_id = set.operation_id.expect("admitted set returns its Loader ID");
+    assert_eq!(
+        set.outcome.expect("set succeeds").reload.status,
+        ConfigReloadStatus::Applied
+    );
+    let completed = activity.drain_observer_snapshot().unwrap();
+    assert_eq!(completed.len(), 1);
+    assert_eq!(completed[0].payload.operation_id, set_id);
+    assert_eq!(completed[0].payload.status, ActivityStatus::Succeeded);
+
+    let unset = service.unset("demo.value".to_string()).await;
+    let unset_id = unset.operation_id.expect("admitted unset returns its Loader ID");
+    assert_eq!(
+        unset.outcome.expect("unset succeeds").reload.status,
+        ConfigReloadStatus::Applied
+    );
+    let completed = activity.drain_observer_snapshot().unwrap();
+    assert_eq!(completed.len(), 1);
+    assert_eq!(completed[0].payload.operation_id, unset_id);
+    assert_eq!(completed[0].payload.status, ActivityStatus::Succeeded);
+
+    let set = service
+        .set("demo.value".to_string(), "'temporary'".to_string())
+        .await;
+    let set_id = set.operation_id.expect("admitted set returns its Loader ID");
+    assert_eq!(
+        set.outcome.expect("set succeeds").reload.status,
+        ConfigReloadStatus::Applied
+    );
+    let completed = activity.drain_observer_snapshot().unwrap();
+    assert_eq!(completed.len(), 1);
+    assert_eq!(completed[0].payload.operation_id, set_id);
+
+    let preview = service.save(None).await;
+    assert!(preview.operation_id.is_none());
+    let SaveOutcome::ConfirmationRequired { token, warnings } =
+        preview.outcome.expect("unknown fields require confirmation")
+    else {
+        panic!("save preview requires confirmation");
+    };
+    assert!(warnings.contains(&SaveWarning::UnknownSetting));
+    assert!(activity.drain_observer_snapshot().unwrap().is_empty());
+
+    let saved = service.save(Some(token)).await;
+    let save_id = saved.operation_id.expect("admitted save returns its Loader ID");
+    assert!(matches!(
+        saved.outcome.expect("confirmed save succeeds"),
+        SaveOutcome::Saved {
+            entry_count: 1,
+            saved_but_masked: 0
+        }
+    ));
+    let completed = activity.drain_observer_snapshot().unwrap();
+    assert_eq!(completed.len(), 1);
+    assert_eq!(completed[0].payload.operation_id, save_id);
+    assert_eq!(completed[0].payload.status, ActivityStatus::Succeeded);
+}
+
+#[tokio::test]
+async fn editor_save_preflight_conflict_has_no_operation_id_or_completion() {
+    let directory = TempDir::new().expect("unique temporary directory");
+    let config_path = directory.path().join("rcode.toml");
+    write_file(&config_path, "[demo]\nvalue = 'initial'\n");
+    let harness = init_harness(
+        MapEnvironment::new().with("RCODE_CONFIG", path_string(&config_path)),
+        json!({ "config_loader": { "watch_enabled": false } }),
+        false,
+    )
+    .await;
+    let mut activity = harness
+        .scope
+        .event_bus()
+        .subscribe_observer(
+            &rcode_protocol::topics::ACTIVITY_COMPLETED,
+            ScopeFilter::Exact(harness.scope.id()),
+        )
+        .expect("activity observer subscribes");
+    let service = editor(&harness);
+    service
+        .set("demo.value".to_string(), "'temporary'".to_string())
+        .await
+        .outcome
+        .expect("overlay edit succeeds");
+    assert_eq!(activity.drain_observer_snapshot().unwrap().len(), 1);
+
+    let external_file = "[demo]\nvalue = 'external'\n";
+    write_file(&config_path, external_file);
+    let conflict = service.save(None).await;
+    assert!(conflict.operation_id.is_none());
+    assert!(matches!(conflict.outcome, Err(EditorError::Conflict)));
+    assert!(activity.drain_observer_snapshot().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn admitted_confirmed_save_conflict_correlates_with_failed_activity() {
+    let directory = TempDir::new().expect("unique temporary directory");
+    let config_path = directory.path().join("rcode.toml");
+    write_file(&config_path, "[demo]\nvalue = 'initial'\n");
+    let harness = init_harness(
+        MapEnvironment::new().with("RCODE_CONFIG", path_string(&config_path)),
+        json!({ "config_loader": { "watch_enabled": false } }),
+        false,
+    )
+    .await;
+    let mut activity = harness
+        .scope
+        .event_bus()
+        .subscribe_observer(
+            &rcode_protocol::topics::ACTIVITY_COMPLETED,
+            ScopeFilter::Exact(harness.scope.id()),
+        )
+        .expect("activity observer subscribes");
+    let service = editor(&harness);
+    service
+        .set("demo.value".to_string(), "'temporary'".to_string())
+        .await
+        .outcome
+        .expect("overlay edit succeeds");
+    assert_eq!(activity.drain_observer_snapshot().unwrap().len(), 1);
+
+    let preview = service.save(None).await;
+    assert!(preview.operation_id.is_none());
+    let SaveOutcome::ConfirmationRequired { token, .. } =
+        preview.outcome.expect("unknown fields require confirmation")
+    else {
+        panic!("save preview requires confirmation");
+    };
+    assert!(activity.drain_observer_snapshot().unwrap().is_empty());
+
+    write_file(&config_path, "[demo]\nvalue = 'external'\n");
+    let conflict = service.save(Some(token)).await;
+    let operation_id = conflict
+        .operation_id
+        .expect("admitted confirmed save retains its Loader ID");
+    assert!(matches!(conflict.outcome, Err(EditorError::Conflict)));
+    let completed = activity.drain_observer_snapshot().unwrap();
+    assert_eq!(completed.len(), 1);
+    assert_eq!(completed[0].payload.operation_id, operation_id);
+    assert_eq!(completed[0].payload.status, ActivityStatus::Failed);
+}
+
 
 #[tokio::test]
 async fn masked_save_requires_current_confirmation_and_keeps_live_overlay() {
@@ -5431,16 +5604,15 @@ async fn editor_transactions_join_the_existing_observer_drain_gate() {
         "DrainObservers waits for the admitted editor transaction"
     );
 
-    assert_editor_error(
-        editor(&harness)
-            .set("demo.later".to_string(), "'refused'".to_string())
-            .await,
-        EditorError::Cancelled,
-    );
+    let refused = editor(&harness)
+        .set("demo.later".to_string(), "'refused'".to_string())
+        .await;
+    assert!(refused.operation_id.is_none());
+    assert_editor_error(refused.outcome, EditorError::Cancelled);
 
     gate.release.notify_one();
     let result = editor_task.await.expect("editor task does not panic");
-    assert_edit_outcome(result, ConfigReloadStatus::Applied, 2);
+    assert_edit_outcome(result.outcome, ConfigReloadStatus::Applied, 2);
     drain_task
         .await
         .expect("drain task does not panic")
@@ -6256,7 +6428,8 @@ async fn editor_status_and_inspection_withhold_command_taint_and_unattested_exte
     assert_edit_outcome(
         service
             .set("demo.value".to_string(), "'safe literal'".to_string())
-            .await,
+            .await
+            .outcome,
         ConfigReloadStatus::Applied,
         2,
     );
@@ -6305,7 +6478,13 @@ async fn editor_status_and_inspection_withhold_command_taint_and_unattested_exte
 async fn complete_path_returns_only_safe_exact_static_owner_names() {
     let harness = init_harness(
         MapEnvironment::new(),
-        json!({ "config_loader": { "watch_enabled": false } }),
+        json!({
+            "config_loader": {
+                "watch_enabled": false,
+                "debounce_ms": 347,
+                "env_prefix": "private-config-value-canary"
+            }
+        }),
         false,
     )
     .await;
@@ -6315,21 +6494,30 @@ async fn complete_path_returns_only_safe_exact_static_owner_names() {
         .await
         .expect("safe static completions")
         .into_iter()
-        .map(|candidate| (candidate.path, candidate.key.name().to_string()))
+        .map(|candidate| {
+            (
+                candidate.path,
+                candidate.key.name().to_string(),
+                candidate.description,
+            )
+        })
         .collect::<Vec<_>>();
     actual.sort_by(|left, right| left.0.cmp(&right.0));
     let expected = vec![
         (
             ConfigPath::new(["config_loader", "debounce_ms"]).unwrap(),
             "config_loader.debounce_ms".to_string(),
+            "coalesce file-change events before reloading",
         ),
         (
             ConfigPath::new(["config_loader", "path"]).unwrap(),
             "config_loader.path".to_string(),
+            "select the TOML configuration file",
         ),
         (
             ConfigPath::new(["config_loader", "watch_enabled"]).unwrap(),
             "config_loader.watch_enabled".to_string(),
+            "reload configuration automatically when the file changes",
         ),
     ];
     assert_eq!(actual, expected);
@@ -6386,20 +6574,23 @@ async fn editor_latches_terminal_observer_failure_for_every_public_operation() {
         observer_id: "direct-writer-panic",
         effective_version: 2,
     };
-    assert_editor_error(
-        service
-            .set("demo.value".to_string(), "'temporary value'".to_string())
-            .await,
-        terminal_error.clone(),
-    );
+    let terminal_set = service
+        .set("demo.value".to_string(), "'temporary value'".to_string())
+        .await;
+    assert!(terminal_set.operation_id.is_none());
+    assert_editor_error(terminal_set.outcome, terminal_error.clone());
     assert_editor_error(service.status().await, terminal_error.clone());
     assert_editor_error(service.inspect(None).await, terminal_error.clone());
     assert_editor_error(
         service.complete_path(&["config_loader".to_string()]).await,
         terminal_error.clone(),
     );
-    assert_editor_error(service.unset("demo.value".to_string()).await, terminal_error.clone());
-    assert_editor_error(service.save(None).await, terminal_error);
+    let terminal_unset = service.unset("demo.value".to_string()).await;
+    assert!(terminal_unset.operation_id.is_none());
+    assert_editor_error(terminal_unset.outcome, terminal_error.clone());
+    let terminal_save = service.save(None).await;
+    assert!(terminal_save.operation_id.is_none());
+    assert_editor_error(terminal_save.outcome, terminal_error);
     assert_eq!(std::fs::read_to_string(&config_path).unwrap(), accepted_file);
 
     let state = super::lock(&core.state);
@@ -6648,7 +6839,8 @@ async fn display_override_hint_tracks_identical_overlay_and_clears_after_save() 
     assert_edit_outcome(
         service
             .set("demo.value".to_string(), "'initial'".to_string())
-            .await,
+            .await
+            .outcome,
         ConfigReloadStatus::Unchanged,
         1,
     );
@@ -6670,7 +6862,11 @@ async fn display_override_hint_tracks_identical_overlay_and_clears_after_save() 
     }
 
     assert_saved(
-        service.save(None).await.expect("ordinary save needs no warning"),
+        service
+            .save(None)
+            .await
+            .outcome
+            .expect("ordinary save needs no warning"),
         1,
         0,
     );

@@ -801,10 +801,10 @@ impl rcode_core::CheckpointBackend for FileCheckpointBackend {
   MUST NOT own, seal, or inspect any admission gate, and it MUST NOT add a quiescence
   phase, an `EventBus` admission API, or an admission capability; it only stores bytes
   after capture.
-- **`CSP-EXC-02`**: MUST NOT depend on `rcode-protocol`, any extension crate, a preset, or
+- **`CSP-EXC-02`**: MUST NOT directly depend on `rcode-protocol`, any extension crate, a preset, or
   `rcode-build`; its only additional internal dependency beyond `rcode-core` is the
   explicitly approved `rcode-config-contract` for owner-local configuration registration
-  and safe presentation (`ARCH-INV-02`, `CQC-API-01..02`).
+  and safe presentation (`ARCH-INV-02`, `CQC-API-01..02`). Do not enable the `editor` feature; the isolated graph stays Protocol-free. Feature unification in other compositions grants no editor access.
 - **`CSP-EXC-03`**: MUST NOT open, read, lock, verify, repair, or delete the shared JSONL
   session store, session files, or frontend history backing files; it only stores and
   returns opaque participant payload bytes. It MUST NOT parse, compare, or resolve session
@@ -850,7 +850,7 @@ impl rcode_core::CheckpointBackend for FileCheckpointBackend {
 - **Test-Only Dependencies**:
   - `tokio` (`macros`, `rt`, `rt-multi-thread`)
   - `tempfile` (`3`) for unique per-test temporary directories
-- **Forbidden Dependencies**: `rcode-protocol`, `rcode-command-contract`, any extension
+- **Forbidden Direct Dependencies**: `rcode-protocol`, `rcode-command-contract`, any extension
   crate, `rcode-build`, UI/HTTP/TLS crates, `nix`/`rustix`/`fs2`, and any C-linked native
   library.
 - **Configuration Namespace**: `"checkpoint"` with `directory` (restart-required) and
@@ -865,8 +865,7 @@ impl rcode_core::CheckpointBackend for FileCheckpointBackend {
 The preset composition contract is; custom programs using this component MUST also satisfy
 it:
 
-1. Depend on `rcode-checkpoint-support` (which alone may add the direct
-   `rcode-config-contract` project dependency among shared components).
+1. Depend on `rcode-checkpoint-support` with its graph-only `rcode-config-contract` dependency.
 2. Register exactly one `CheckpointSupport::new(CheckpointNamespace::new("<namespace>")?)`
    before `Engine::build()`. The extension explicitly registers its root backend service
    during `post_init`, after startup validation and before Core's mandatory backend check

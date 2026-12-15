@@ -6,7 +6,7 @@ use rcode_core::{
 };
 use rcode_protocol::topics;
 use rcode_protocol::{
-    ActivityCompletedEvent, FrontendOutputDisplayEvent, LlmErrorEvent, LlmResponseChunkEvent,
+    ActivityCompletedEvent, FrontendOutputDisplayEvent, FrontendPresentationEvent, LlmErrorEvent, LlmResponseChunkEvent,
     LlmResponseCompletedEvent, SessionClosedEvent, SessionCreatedEvent, SessionDeletedEvent,
     SessionMetadataUpdatedEvent, SessionMeta, StatusBarUpdatedEvent, SubagentCompletedEvent,
     SubagentSpawnedEvent, ToolCallCompletedEvent, ToolCallStartedEvent, ToolOutputChunkEvent,
@@ -41,6 +41,7 @@ pub(crate) enum BusEvent {
     SubagentSpawned(Arc<SubagentSpawnedEvent>),
     SubagentCompleted(Arc<SubagentCompletedEvent>),
     OutputDisplay(Arc<FrontendOutputDisplayEvent>, String),
+    FrontendPresentation(Arc<FrontendPresentationEvent>),
     ConfigReloaded(Arc<ConfigReloadedEvent>),
     ConfigReloadFailed,
 }
@@ -62,12 +63,13 @@ impl BusEvent {
             Self::ToolCompleted(event) => Some(&event.session_id),
             Self::SubagentSpawned(event) => Some(&event.session_id),
             Self::SubagentCompleted(event) => Some(&event.session_id),
+            Self::StatusBarUpdated { payload, .. } => payload.session_id.as_ref(),
             Self::OutputDisplay(event, _) => event.session_id.as_ref(),
             Self::SessionCreated(_)
             | Self::SessionClosed(_)
             | Self::SessionDeleted(_)
             | Self::ActivityCompleted(_)
-            | Self::StatusBarUpdated { .. }
+            | Self::FrontendPresentation(_)
             | Self::ConfigReloaded(_)
             | Self::ConfigReloadFailed => None,
         }
@@ -412,6 +414,7 @@ struct DomainStreams {
     subagent_spawned: EventReceiver<SubagentSpawnedEvent>,
     subagent_completed: EventReceiver<SubagentCompletedEvent>,
     output_display: EventReceiver<FrontendOutputDisplayEvent>,
+    frontend_presentation: EventReceiver<FrontendPresentationEvent>,
     config_reloaded: EventReceiver<ConfigReloadedEvent>,
     config_reload_failed: EventReceiver<ConfigReloadFailedEvent>,
     lifecycle_heads: LifecycleHeads,
@@ -705,6 +708,8 @@ impl DomainStreams {
             subagent_completed: bus
                 .subscribe(&topics::AGENT_SUBAGENT_COMPLETED, ScopeFilter::All)?,
             output_display: bus.subscribe(&topics::FRONTEND_OUTPUT_DISPLAY, ScopeFilter::All)?,
+            frontend_presentation: bus
+                .subscribe(&topics::FRONTEND_PRESENTATION, ScopeFilter::All)?,
             config_reloaded: bus.subscribe(&rcode_core::TOPIC_CONFIG_RELOADED, ScopeFilter::All)?,
             config_reload_failed: bus
                 .subscribe(&rcode_core::TOPIC_CONFIG_RELOAD_FAILED, ScopeFilter::All)?,
@@ -835,6 +840,13 @@ impl DomainStreams {
                     })
                 })
                 .ok_or_else(|| closed("frontend.output.display")),
+            envelope = self.frontend_presentation.recv() => envelope
+                .map(|envelope| {
+                    sequence_event(envelope, |payload, _, _| {
+                        BusEvent::FrontendPresentation(payload)
+                    })
+                })
+                .ok_or_else(|| closed("frontend.presentation")),
             envelope = self.config_reloaded.recv() => envelope
                 .map(|envelope| {
                     sequence_event(envelope, |payload, _, _| BusEvent::ConfigReloaded(payload))

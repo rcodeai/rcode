@@ -1,6 +1,7 @@
 //! Injectable terminal streams and a cancellation-safe line reader (`CLI-ACC-01`,
 //! `CTR-INV-07`).
 
+use std::collections::VecDeque;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite};
 
 /// Boxed input side of an interactive terminal (`CTR-INV-07`).
@@ -23,43 +24,81 @@ pub struct CliIo {
 /// Incremental UTF-8 line reader that is safe to drop between reads.
 ///
 /// `AsyncBufReadExt::read_line` may lose partially buffered bytes when cancelled. The
-/// interactive loop races input against scoped events, so this reader consumes complete
-/// newlines only and keeps partial bytes in `pending` across cancelled `next_line` futures.
+/// interactive loop races input against scoped events, so this reader keeps partial lines
+/// across cancelled reads and queues complete lines from each buffered read with their
+/// first-byte generation.
 pub(crate) struct LineReader {
     input: BoxedTerminalInput,
     pending: Vec<u8>,
+    // Outer `None` means no first byte yet; `Some(None)` means it arrived while unarmed.
+    pending_generation: Option<Option<u64>>,
+    queued: VecDeque<(String, Option<u64>)>,
 }
 
 impl LineReader {
     pub(crate) fn new(input: BoxedTerminalInput) -> Self {
-        Self { input, pending: Vec::new() }
+        Self {
+            input,
+            pending: Vec::new(),
+            pending_generation: None,
+            queued: VecDeque::new(),
+        }
     }
 
     /// Returns the next line without its `\n`/`\r\n` terminator, or `None` at EOF.
+    #[cfg(test)]
     pub(crate) async fn next_line(&mut self) -> std::io::Result<Option<String>> {
+        Ok(self
+            .next_line_with_generation(None)
+            .await?
+            .map(|(line, _)| line))
+    }
+
+    /// Returns a line with the generation active when its first byte was read.
+    pub(crate) async fn next_line_with_generation(
+        &mut self,
+        preview_generation: Option<u64>,
+    ) -> std::io::Result<Option<(String, Option<u64>)>> {
+        if let Some(line) = self.queued.pop_front() {
+            return Ok(Some(line));
+        }
         loop {
-            let (consumed, found_newline) = {
+            let consumed = {
                 let available = self.input.fill_buf().await?;
                 if available.is_empty() {
                     if self.pending.is_empty() {
                         return Ok(None);
                     }
-                    return Ok(Some(take_line(&mut self.pending)));
+                    let generation = self.pending_generation.take().unwrap_or(preview_generation);
+                    return Ok(Some((take_line(&mut self.pending), generation)));
                 }
-                match available.iter().position(|byte| *byte == b'\n') {
-                    Some(position) => {
-                        self.pending.extend_from_slice(&available[..position]);
-                        (position + 1, true)
+
+                let consumed = available.len();
+                let mut start = 0;
+                while let Some(relative_newline) =
+                    available[start..].iter().position(|byte| *byte == b'\n')
+                {
+                    if self.pending_generation.is_none() {
+                        self.pending_generation = Some(preview_generation);
                     }
-                    None => {
-                        self.pending.extend_from_slice(available);
-                        (available.len(), false)
-                    }
+                    let newline = start + relative_newline;
+                    self.pending.extend_from_slice(&available[start..newline]);
+                    let generation = self.pending_generation.take().unwrap_or(preview_generation);
+                    self.queued
+                        .push_back((take_line(&mut self.pending), generation));
+                    start = newline + 1;
                 }
+                if start < available.len() {
+                    if self.pending_generation.is_none() {
+                        self.pending_generation = Some(preview_generation);
+                    }
+                    self.pending.extend_from_slice(&available[start..]);
+                }
+                consumed
             };
             self.input.consume(consumed);
-            if found_newline {
-                return Ok(Some(take_line(&mut self.pending)));
+            if let Some(line) = self.queued.pop_front() {
+                return Ok(Some(line));
             }
         }
     }
@@ -132,4 +171,49 @@ mod tests {
         );
         assert_eq!(reader.next_line().await.unwrap(), None);
     }
+
+    #[tokio::test]
+    async fn prefetched_lines_keep_their_receipt_generation() {
+        let (client, mut peer) = tokio::io::duplex(64);
+        let mut reader = reader_from(client);
+        peer.write_all(b"first\nprefetched\n").await.unwrap();
+
+        assert_eq!(
+            reader.next_line_with_generation(None).await.unwrap(),
+            Some(("first".to_string(), None))
+        );
+        assert_eq!(
+            reader.next_line_with_generation(Some(7)).await.unwrap(),
+            Some(("prefetched".to_string(), None))
+        );
+
+        peer.write_all(b"fresh\n").await.unwrap();
+        assert_eq!(
+            reader.next_line_with_generation(Some(7)).await.unwrap(),
+            Some(("fresh".to_string(), Some(7)))
+        );
+    }
+
+    #[tokio::test]
+    async fn partial_prefix_keeps_its_first_byte_generation() {
+        let (client, mut peer) = tokio::io::duplex(64);
+        let mut reader = reader_from(client);
+        peer.write_all(b"pre").await.unwrap();
+
+        {
+            let pending = reader.next_line_with_generation(None);
+            tokio::select! {
+                biased;
+                result = pending => panic!("incomplete line unexpectedly completed: {result:?}"),
+                _ = tokio::task::yield_now() => {}
+            }
+        }
+
+        peer.write_all(b"fix\n").await.unwrap();
+        assert_eq!(
+            reader.next_line_with_generation(Some(7)).await.unwrap(),
+            Some(("prefix".to_string(), None))
+        );
+    }
+
 }

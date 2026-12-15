@@ -5,6 +5,7 @@ use std::borrow::Cow;
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
+use rcode_config_command::ConfigCompletionPaths;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -26,7 +27,17 @@ impl History {
     ///
     /// A missing file is empty, while any other I/O failure is reported to the caller so it can
     /// disable persistence without overwriting the destination.
+    #[cfg(test)]
     pub(crate) fn load(path: &Path, commands: &[CommandSpec]) -> io::Result<Self> {
+        Self::load_with_paths(path, commands, &ConfigCompletionPaths::default())
+    }
+
+    /// Loads entries through the current shared safe-path history projection.
+    pub(crate) fn load_with_paths(
+        path: &Path,
+        commands: &[CommandSpec],
+        config_paths: &ConfigCompletionPaths,
+    ) -> io::Result<Self> {
         let contents = match fs::read_to_string(path) {
             Ok(contents) => contents,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -37,9 +48,12 @@ impl History {
         let mut history = Self::default();
         for line in contents.lines() {
             let decoded = decode_entry(line);
-            if command_input_policy(decoded.as_ref(), commands).history == CommandHistory::Persistent
-            {
-                history.push(decoded.as_ref(), CommandHistory::Persistent);
+            let eligibility = config_paths.history(
+                decoded.as_ref(),
+                command_input_policy(decoded.as_ref(), commands).history,
+            );
+            if eligibility == CommandHistory::Persistent {
+                history.push(decoded.as_ref(), eligibility);
             }
         }
         Ok(history)
@@ -56,11 +70,25 @@ impl History {
     }
 
     /// Installs checkpoint entries that remain eligible for the current durable sink.
+    #[cfg(test)]
     pub(crate) fn from_entries(entries: Vec<String>, commands: &[CommandSpec]) -> Self {
+        Self::from_entries_with_paths(entries, commands, &ConfigCompletionPaths::default())
+    }
+
+    /// Installs checkpoint entries through the current shared safe-path history projection.
+    pub(crate) fn from_entries_with_paths(
+        entries: Vec<String>,
+        commands: &[CommandSpec],
+        config_paths: &ConfigCompletionPaths,
+    ) -> Self {
         let mut history = Self::default();
         for entry in entries {
-            if command_input_policy(&entry, commands).history == CommandHistory::Persistent {
-                history.push(&entry, CommandHistory::Persistent);
+            let eligibility = config_paths.history(
+                &entry,
+                command_input_policy(&entry, commands).history,
+            );
+            if eligibility == CommandHistory::Persistent {
+                history.push(&entry, eligibility);
             }
         }
         history
@@ -366,7 +394,7 @@ mod tests {
 
     #[test]
     fn raw_command_bytes_survive_recall_file_and_checkpoint_import() {
-        let input = "  /config show path\\ ";
+        let input = "  /help path\\ ";
         let mut history = History::default();
         history.push(input, CommandHistory::Persistent);
 
@@ -490,6 +518,36 @@ mod tests {
             text(loaded.persistent_entries()),
             vec!["/unknown", "\"/omit\""]
         );
+    }
+
+    #[test]
+    fn file_and_checkpoint_imports_exclude_unverified_config_paths() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("cli-history");
+        let contents = concat!(
+            "/config show\n",
+            "/config status\n",
+            "/config show unverified.field\n",
+            "/config unset unverified.field\n",
+        );
+        std::fs::write(&path, contents).expect("history is writable");
+        let commands = crate::commands::completion_specs(None, false);
+        let paths = ConfigCompletionPaths::default();
+
+        let loaded = History::load_with_paths(&path, &commands, &paths)
+            .expect("history loads");
+        let restored = History::from_entries_with_paths(
+            contents.lines().map(str::to_string).collect(),
+            &commands,
+            &paths,
+        );
+
+        for history in [loaded, restored] {
+            assert_eq!(
+                text(history.persistent_entries()),
+                vec!["/config show", "/config status"]
+            );
+        }
     }
 
     #[test]

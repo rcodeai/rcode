@@ -24,6 +24,8 @@ serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal"] }
 
 [dev-dependencies]
+async-trait = "0.1"
+rcode-protocol = { path = "../../contracts/protocol" }
 tempfile = "3"
 
 [workspace]

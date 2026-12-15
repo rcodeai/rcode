@@ -38,7 +38,8 @@ pub(crate) mod defaults {
 }
 
 macro_rules! define_field_presentation {
-    ($field:ident) => {
+    ($field:ident, $description:literal) => {
+        pub(super) const DESCRIPTION: &'static str = $description;
         pub(super) const PRESENTATION: PresentationKey = PresentationKey::new(
             concat!("agent_runtime.", stringify!($field)),
             FieldPath::new(&[SECTION, stringify!($field)]),
@@ -50,7 +51,7 @@ macro_rules! define_field_presentation {
 macro_rules! define_field {
     (
         $module:ident, $field:ident, $type:ty, $default:expr,
-        $null:expr, $apply:expr, $disclosure:expr, $sensitivity:expr, $decoder:ident $(, $presentation:ident)?
+        $null:expr, $apply:expr, $disclosure:expr, $sensitivity:expr, $decoder:ident $(, $description:literal)? $(, $presentation:ident)?
     ) => {
         mod $module {
             use super::*;
@@ -67,7 +68,7 @@ macro_rules! define_field {
                 stringify!($field),
                 ".final"
             ));
-            define_field_presentation!($field $(, $presentation)?);
+            define_field_presentation!($field $(, $description)? $(, $presentation)?);
             pub(super) fn default_value(
                 _candidate: &Candidate<'_>,
                 _inputs: &DeclaredInputs<'_>,
@@ -106,7 +107,7 @@ define_field!(
     ApplyTiming::NextTurn,
     DisclosurePolicy::OwnerSafeProjection,
     PersistenceSensitivity::Ordinary,
-    decode_json
+    decode_json, "select the default provider for model requests"
 );
 define_field!(
     default_model,
@@ -117,7 +118,7 @@ define_field!(
     ApplyTiming::NextTurn,
     DisclosurePolicy::OwnerSafeProjection,
     PersistenceSensitivity::Ordinary,
-    decode_json
+    decode_json, "select the default model for requests"
 );
 define_field!(
     fallback_models,
@@ -128,7 +129,7 @@ define_field!(
     ApplyTiming::NextTurn,
     DisclosurePolicy::OwnerSafeProjection,
     PersistenceSensitivity::Ordinary,
-    decode_json
+    decode_json, "set ordered fallback targets for model requests"
 );
 define_field!(
     subagent_roles,
@@ -163,7 +164,7 @@ define_field!(
     ApplyTiming::NextTurn,
     DisclosurePolicy::OwnerSafeProjection,
     PersistenceSensitivity::Ordinary,
-    decode_json
+    decode_json, "set the sampling temperature for model requests"
 );
 define_field!(
     max_tokens,
@@ -174,7 +175,7 @@ define_field!(
     ApplyTiming::NextTurn,
     DisclosurePolicy::OwnerSafeProjection,
     PersistenceSensitivity::Ordinary,
-    decode_json
+    decode_json, "limit generated response tokens"
 );
 define_field!(
     request_timeout_ms,
@@ -185,7 +186,7 @@ define_field!(
     ApplyTiming::NextTurn,
     DisclosurePolicy::OwnerSafeProjection,
     PersistenceSensitivity::Ordinary,
-    decode_duration
+    decode_duration, "set the timeout for each model request"
 );
 define_field!(
     max_retries,
@@ -196,7 +197,7 @@ define_field!(
     ApplyTiming::NextTurn,
     DisclosurePolicy::OwnerSafeProjection,
     PersistenceSensitivity::Ordinary,
-    decode_json
+    decode_json, "set the retry limit for model requests"
 );
 define_field!(
     stream_responses,
@@ -207,7 +208,7 @@ define_field!(
     ApplyTiming::NextTurn,
     DisclosurePolicy::OwnerSafeProjection,
     PersistenceSensitivity::Ordinary,
-    decode_json
+    decode_json, "stream response text as it is generated"
 );
 define_field!(
     max_tool_iterations,
@@ -218,7 +219,7 @@ define_field!(
     ApplyTiming::NextTurn,
     DisclosurePolicy::OwnerSafeProjection,
     PersistenceSensitivity::Ordinary,
-    decode_json
+    decode_json, "limit model and tool iterations per turn"
 );
 define_field!(
     max_concurrent_sessions,
@@ -229,7 +230,7 @@ define_field!(
     ApplyTiming::NewSession,
     DisclosurePolicy::OwnerSafeProjection,
     PersistenceSensitivity::Ordinary,
-    decode_json
+    decode_json, "limit live sessions admitted by the runtime"
 );
 define_field!(
     max_subagent_depth,
@@ -240,7 +241,7 @@ define_field!(
     ApplyTiming::NextTurn,
     DisclosurePolicy::OwnerSafeProjection,
     PersistenceSensitivity::Ordinary,
-    decode_json
+    decode_json, "limit nested subagent levels"
 );
 define_field!(
     max_concurrent_subagents,
@@ -251,7 +252,7 @@ define_field!(
     ApplyTiming::NextTurn,
     DisclosurePolicy::OwnerSafeProjection,
     PersistenceSensitivity::Ordinary,
-    decode_json
+    decode_json, "limit simultaneous subagents per session"
 );
 define_field!(
     tool_batch_timeout_ms,
@@ -262,7 +263,7 @@ define_field!(
     ApplyTiming::NextTurn,
     DisclosurePolicy::OwnerSafeProjection,
     PersistenceSensitivity::Ordinary,
-    decode_duration
+    decode_duration, "set the timeout for each tool-call batch"
 );
 define_field!(
     auto_create_session,
@@ -273,7 +274,7 @@ define_field!(
     ApplyTiming::NextTurn,
     DisclosurePolicy::OwnerSafeProjection,
     PersistenceSensitivity::Ordinary,
-    decode_json
+    decode_json, "create sessions for unknown submitted identifiers"
 );
 define_field!(
     mailbox_capacity,
@@ -284,7 +285,7 @@ define_field!(
     ApplyTiming::OwnerDefined("agent_context_creation"),
     DisclosurePolicy::OwnerSafeProjection,
     PersistenceSensitivity::Ordinary,
-    decode_json
+    decode_json, "limit unread messages buffered for each agent"
 );
 
 fn raw_value<'a>(document: &'a ConfigDocument, path: &FieldPath) -> CoreResult<Option<&'a Value>> {
@@ -402,6 +403,7 @@ macro_rules! register_presentation {
     ($owner:expr, $field:ident) => {
         $owner.register_presentation(PresentationDeclaration::new(
             $field::PRESENTATION,
+            $field::DESCRIPTION,
             [$field::FINAL.id(), $field::DEFAULT.id()],
             [$field::KEY],
         ))?

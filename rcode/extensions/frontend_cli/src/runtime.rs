@@ -21,6 +21,7 @@ use crate::surface::{
 };
 use crate::FRONTEND_SOURCE;
 use rcode_config_contract::{ConfigEditor, OverrideHint};
+use rcode_config_command::ConfigCompletionPaths;
 use rcode_core::{
     ConfigResolutionContext, ConfigSnapshot, CoreError, CoreResult, HookOutcome,
     InterruptSignalPayload, Scope, ScopeId, HOOK_SIGNAL_INTERRUPT,
@@ -34,10 +35,11 @@ use rcode_protocol::StatusBarRegistry;
 use rcode_protocol::topics;
 use rcode_protocol::{
     command_input_policy, classify_command_name, session_metadata_keys, ActivityCompletedEvent,
-    ActivityStatus, AgentId, CommandContext, CommandHistory, CommandInvocation, CommandKind,
-    CommandRegistry, FrontendOutputDisplayEvent, FrontendOutputHookPayload,
+    ActivityStatus, AgentId, CallerCommandResult, CommandCaller, CommandContext, CommandHistory,
+    CommandInvocation, CommandKind,
+    CommandOutput, CommandRegistry, FrontendOutputDisplayEvent, FrontendOutputHookPayload,
     ModelFieldPatch, ModelSpec, OperationContext, OperationId, OperationIdIssuer,
-    OperationReloader, PreparedCommand, ReloadTerminalEvent, ReloadTerminalObserver,
+    OperationReloader, PreparedCommand, Presentation, ReloadTerminalEvent, ReloadTerminalObserver,
     ReloadTerminalStatus, SafeReloadFailure, SessionController, SessionId, SessionModelPatch,
     SessionStore, TurnCompletionStatus, TurnId, TurnSubmittedEvent,
 };
@@ -409,7 +411,7 @@ enum LocalMessage<'a> {
         session_id: Option<SessionId>,
         text: &'a str,
     },
-    Config(crate::config_editor::PrivateOutput),
+    PrivateCommand(CommandOutput),
     PrivateNotice {
         kind: PrivateNoticeKind,
         text: &'a str,
@@ -433,7 +435,7 @@ pub(crate) struct Ui {
     state: Arc<Mutex<CliState>>,
     control: Arc<DrainControl>,
     resolution: Arc<ConfigResolutionContext>,
-    local_editor: crate::config_editor::LocalEditor,
+    command_registry: Arc<CommandRegistry>,
     surface: Box<dyn Surface>,
     events: EventStreams,
     config_rx: watch::Receiver<Arc<ConfigSnapshot>>,
@@ -441,9 +443,10 @@ pub(crate) struct Ui {
     config_version: u64,
     #[cfg(feature = "tui")]
     parsed_config_snapshot: Arc<ConfigSnapshot>,
-    #[cfg(feature = "tui")]
-    config_paths: Vec<rcode_protocol::SegmentedCandidate>,
-
+    config_paths: ConfigCompletionPaths,
+    command_caller: CommandCaller,
+    save_confirmation_generation: Option<u64>,
+    next_save_confirmation_generation: Option<u64>,
     command_view: crate::commands::CommandView,
     open_streams: HashSet<Option<SessionId>>,
     stored_only_sessions: HashSet<SessionId>,
@@ -557,8 +560,11 @@ impl Ui {
         let config_snapshot = scope.config();
         let config_version = config_snapshot.version();
         let tui = Self::active_surface_is_tui(surface.as_ref());
+        let command_registry = scope
+            .service::<CommandRegistry>()
+            .unwrap_or_else(|| Arc::new(CommandRegistry::new()));
         let command_view =
-            crate::commands::command_view(scope.service::<CommandRegistry>().as_deref(), tui);
+            crate::commands::command_view(Some(command_registry.as_ref()), tui);
         #[cfg(feature = "tui")]
         let (summary_hydration_request, summary_hydration_request_rx) =
             watch::channel(SummaryHydrationCommand::Idle);
@@ -570,7 +576,6 @@ impl Ui {
             operation_issuer,
             control,
             resolution,
-            local_editor: crate::config_editor::LocalEditor::default(),
             surface,
             events,
             config_rx,
@@ -578,8 +583,11 @@ impl Ui {
             config_version,
             #[cfg(feature = "tui")]
             parsed_config_snapshot: config_snapshot,
-            #[cfg(feature = "tui")]
-            config_paths: Vec::new(),
+            config_paths: ConfigCompletionPaths::default(),
+            command_registry,
+            command_caller: CommandCaller::default(),
+            save_confirmation_generation: None,
+            next_save_confirmation_generation: Some(1),
             command_view,
             open_streams: HashSet::new(),
             stored_only_sessions: HashSet::new(),
@@ -692,17 +700,13 @@ impl Ui {
 
     async fn run_loop(&mut self) -> CoreResult<()> {
         self.apply_config()?;
-        self.refresh_command_view();
+        self.refresh_command_view()?;
+        self.refresh_config_paths().await;
         self.initialize_history().await?;
         #[cfg(feature = "tui")]
         let saved_focus = self.configure_local_state().await?;
         #[cfg(not(feature = "tui"))]
         let saved_focus = None;
-        #[cfg(feature = "tui")]
-        if self.surface.supports_status_bar() {
-            self.config_paths =
-                crate::config_editor::safe_completion_paths(&self.scope).await;
-        }
         self.prepare_prompt()?;
         self.seed_sessions(saved_focus).await?;
         #[cfg(feature = "tui")]
@@ -766,6 +770,8 @@ impl Ui {
                 }
                 Step::ConfigChanged(true) => {
                     self.apply_config()?;
+                    self.refresh_command_view()?;
+                    self.refresh_config_paths().await;
                     self.apply_history_change().await?;
                     #[cfg(feature = "tui")]
                     self.configure_local_state().await?;
@@ -1185,12 +1191,23 @@ impl Ui {
         Ok(())
     }
 
-    fn refresh_command_view(&mut self) {
+    fn refresh_command_view(&mut self) -> CoreResult<()> {
         let tui = Self::active_surface_is_tui(self.surface.as_ref());
-        self.command_view = crate::commands::command_view(
-            self.scope.service::<CommandRegistry>().as_deref(),
-            tui,
-        );
+        let root_registry = self.scope.service::<CommandRegistry>();
+        self.command_registry = Arc::new(rcode_config_command::command_registry(
+            root_registry.as_deref(),
+            true,
+        )?);
+        let visible_registry = root_registry
+            .as_ref()
+            .map(|_| self.command_registry.as_ref());
+        self.command_view = crate::commands::command_view(visible_registry, tui);
+        Ok(())
+    }
+
+    async fn refresh_config_paths(&mut self) {
+        self.config_paths =
+            rcode_config_command::safe_completion_paths(&self.scope).await;
     }
 
     async fn initialize_history(&mut self) -> CoreResult<()> {
@@ -1209,7 +1226,11 @@ impl Ui {
             state.history_last_configured = configured.clone();
         }
         match configured {
-            Some(path) => match History::load(&path, self.command_view.specs()) {
+            Some(path) => match History::load_with_paths(
+                &path,
+                self.command_view.specs(),
+                &self.config_paths,
+            ) {
                 Ok(history) => {
                     let mut state = lock(&self.state);
                     state.history = history;
@@ -1265,7 +1286,6 @@ impl Ui {
             return None;
         }
 
-        self.refresh_command_view();
 
         // Record the observed change before any I/O so duplicate watch/reload notifications
         // cannot repeat the switch.
@@ -1288,7 +1308,11 @@ impl Ui {
 
         if failure.is_none() {
             match configured {
-                Some(new_path) => match History::load(&new_path, self.command_view.specs()) {
+                Some(new_path) => match History::load_with_paths(
+                    &new_path,
+                    self.command_view.specs(),
+                    &self.config_paths,
+                ) {
                     Ok(history) => {
                         let mut state = lock(&self.state);
                         state.history = history;
@@ -1311,13 +1335,12 @@ impl Ui {
 
     /// Retries the active configured sink as part of an admitted explicit `/reload`.
     fn retry_history_after_reload_admitted(&mut self) -> Option<HistoryFailure> {
-        self.refresh_command_view();
         let configured = lock(&self.state).config.cli.history_file.clone();
         let path = configured?;
         if lock(&self.state).history_path.is_some() {
             return None;
         }
-        match History::load(&path, self.command_view.specs()) {
+        match History::load_with_paths(&path, self.command_view.specs(), &self.config_paths) {
             Ok(history) => {
                 let mut state = lock(&self.state);
                 state.history = history;
@@ -1327,7 +1350,6 @@ impl Ui {
             Err(_) => Some(HistoryFailure::Load),
         }
     }
-
     async fn report_history_failure(
         &mut self,
         failure: Option<HistoryFailure>,
@@ -2945,12 +2967,12 @@ impl Ui {
                 self.render_event_content(kind, session_id, text.to_string(), false)
                     .await?;
             }
-            LocalMessage::Config(output) => {
-                if output.text.is_empty() {
+            LocalMessage::PrivateCommand(output) => {
+                if output.content.is_empty() && output.presentation.is_none() {
                     return Ok(());
                 }
                 self.finish_stream().await?;
-                self.surface.write_config(output).await?;
+                self.surface.write_presentation(None, &output).await?;
             }
             LocalMessage::PrivateNotice {
                 kind,
@@ -3316,6 +3338,67 @@ impl Ui {
         if let BusEvent::ActivityCompleted(payload) = &event {
             self.active_operations.remove(&payload.operation_id);
             return Ok(false);
+        }
+        if let BusEvent::FrontendPresentation(payload) = &event {
+            let session_id = &payload.session_id;
+            if scope_lineage.first().copied() != Some(root_scope_id)
+                || scope_lineage.last().copied() != Some(scope_id)
+                || scope_id == root_scope_id
+                || self.deleted_sessions.contains_key(session_id)
+                || self
+                    .session_event_floor
+                    .get(session_id)
+                    .is_some_and(|floor| event_id <= *floor)
+                || self.stored_only_sessions.contains(session_id)
+                || !self.is_known_session(session_id)
+                || self
+                    .live_session_scopes
+                    .get(session_id)
+                    .is_some_and(|live| live.scope_id != scope_id)
+            {
+                return Ok(false);
+            }
+            let Some(controller) = self.scope.service::<dyn SessionController>() else {
+                return Ok(false);
+            };
+            match controller
+                .read_live_session_status(session_id, false)
+                .await
+            {
+                Ok(Some(status)) if status.scope_id == scope_id => {}
+                Ok(Some(_)) | Ok(None) => return Ok(false),
+                Err(error) => {
+                    tracing::debug!(
+                        %error,
+                        session_id = %session_id.0,
+                        "unable to revalidate frontend presentation target"
+                    );
+                    return Ok(false);
+                }
+            }
+            let had_live_binding = self.live_session_scopes.contains_key(session_id);
+            if !had_live_binding {
+                self.refresh_live_session_scope_from_status(session_id)
+                    .await?;
+            }
+            let Some(live) = self.live_session_scopes.get(session_id) else {
+                return Ok(false);
+            };
+            if live.scope_id != scope_id
+                || (had_live_binding && event_id <= live.generation_fence)
+            {
+                return Ok(false);
+            }
+            let focused = self.is_focused(session_id);
+            if !focused && !self.surface.isolates_session_transcripts() {
+                return Ok(false);
+            }
+            self.finish_stream_for(Some(session_id)).await?;
+            let output = CommandOutput::presented(payload.presentation.clone(), false);
+            self.surface
+                .write_presentation(Some(session_id), &output)
+                .await?;
+            return Ok(focused);
         }
         let mut deletion_already_applied = false;
         if let BusEvent::SessionCreated(payload) = &event {
@@ -4339,9 +4422,12 @@ impl Ui {
                     .await?;
                 Ok(focused && wrote)
             }
+            BusEvent::FrontendPresentation(_) => Ok(false),
             BusEvent::ActivityCompleted(_) => Ok(false),
             BusEvent::ConfigReloaded(payload) => {
                 self.apply_config()?;
+                self.refresh_command_view()?;
+                self.refresh_config_paths().await;
                 self.apply_history_change().await?;
                 let text = format!(
                     "config reloaded: v{} -> v{}",
@@ -4359,6 +4445,8 @@ impl Ui {
                 // A rejected candidate leaves the effective snapshot unchanged; never retry
                 // history persistence from an automatic event.
                 self.apply_config()?;
+                self.refresh_command_view()?;
+                self.refresh_config_paths().await;
                 self.write_local_message(LocalMessage::PrivateNotice {
                     kind: PrivateNoticeKind::ReloadFailure,
                     text: "config reload failed",
@@ -4373,6 +4461,10 @@ impl Ui {
     async fn handle_input(&mut self, input: InputEvent) -> CoreResult<LineOutcome> {
         let outcome = match input {
             InputEvent::Line(line) => self.handle_line(&line).await,
+            InputEvent::SubmittedLine {
+                line,
+                preview_generation,
+            } => self.handle_submitted_line(&line, preview_generation).await,
             InputEvent::Quit => {
                 self.scope.request_shutdown();
                 Ok(LineOutcome::Exit)
@@ -4506,6 +4598,14 @@ impl Ui {
 
 
     async fn handle_line(&mut self, line: &str) -> CoreResult<LineOutcome> {
+        self.handle_submitted_line(line, None).await
+    }
+
+    async fn handle_submitted_line(
+        &mut self,
+        line: &str,
+        preview_generation: Option<u64>,
+    ) -> CoreResult<LineOutcome> {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             if self.focused_is_idle() {
@@ -4515,23 +4615,35 @@ impl Ui {
         }
         let command_name = classify_command_name(line);
         if command_name.is_some() {
-            self.refresh_command_view();
+            self.refresh_command_view()?;
         }
         let private_config = command_name.as_ref().is_some_and(|classification| {
             classification.decoded_name == "/config"
                 || (classification.ambiguous
                     && "/config".starts_with(&classification.decoded_name))
         });
+        let confirmation = private_config && rcode_config_command::is_save_confirmation(line);
+        let confirmation_matches = confirmation
+            && self.save_confirmation_generation.is_some()
+            && self.save_confirmation_generation == preview_generation;
+        if confirmation_matches {
+            self.save_confirmation_generation = None;
+            self.surface.set_input_preview_generation(None);
+        } else if !confirmation && self.save_confirmation_generation.is_some() {
+            rcode_config_command::discard_confirmation(&mut self.command_caller);
+            self.save_confirmation_generation = None;
+            self.surface.set_input_preview_generation(None);
+        }
+        let confirmation_unarmed = confirmation && !confirmation_matches;
         let input_policy = command_input_policy(line, self.command_view.specs());
         if input_policy.echo {
             self.surface.echo_submitted(line)?;
         }
-        if input_policy.history != CommandHistory::None {
+        let eligibility = self.config_paths.history(line, input_policy.history);
+        if eligibility != CommandHistory::None {
             if let Some(_permit) = self.control.try_admit() {
-                // Durable eligibility is meaningful only while a loaded sink is active. Process
-                // recall remains available after a disabled or failed sink (`CLI-API-04`).
                 let mut state = lock(&self.state);
-                let eligibility = match input_policy.history {
+                let eligibility = match eligibility {
                     CommandHistory::Persistent if state.history_path.is_none() => {
                         CommandHistory::Process
                     }
@@ -4540,12 +4652,18 @@ impl Ui {
                 state.history.push(line, eligibility);
             }
         }
+        if confirmation_unarmed {
+            self.write_local_message(LocalMessage::PrivateCommand(
+                CommandOutput::presented(Presentation::message(CONFIG_SYNTAX_ERROR), true),
+            ))
+            .await?;
+            self.finish_command().await?;
+            return Ok(LineOutcome::Continue);
+        }
 
-        let registry = self.scope.service::<CommandRegistry>();
+        let registry = Arc::clone(&self.command_registry);
         let tui = Self::active_surface_is_tui(self.surface.as_ref());
-        if let (Some(registry), Some(classification)) =
-            (registry.as_ref(), command_name.as_ref())
-        {
+        if let Some(classification) = command_name.as_ref() {
             let is_cli_local = matches!(
                 classification.decoded_name.as_str(),
                 "/switch" | "/exit" | "/q"
@@ -4561,12 +4679,22 @@ impl Ui {
                     let prepared = match registry.prepare(line) {
                         Ok(prepared) => prepared,
                         Err(error) => {
-                            let message = crate::commands::usage_for_input(
-                                line,
-                                self.command_view.specs(),
-                            )
-                            .unwrap_or_else(|| error.to_string());
-                            self.notice(&message).await?;
+                            if private_config {
+                                self.write_local_message(LocalMessage::PrivateCommand(
+                                    CommandOutput::presented(
+                                        Presentation::message(CONFIG_SYNTAX_ERROR),
+                                        true,
+                                    ),
+                                ))
+                                .await?;
+                            } else {
+                                let message = crate::commands::usage_for_input(
+                                    line,
+                                    self.command_view.specs(),
+                                )
+                                .unwrap_or_else(|| error.to_string());
+                                self.notice(&message).await?;
+                            }
                             self.finish_command().await?;
                             return Ok(LineOutcome::Continue);
                         }
@@ -4578,53 +4706,32 @@ impl Ui {
                         .dispatch_prepared_command(
                             prepared,
                             canonical_name,
-                            Arc::clone(registry),
+                            registry,
                             help_text,
                         )
                         .await;
                 }
             }
         }
-
-        let command = match parse(line, self.command_view.specs()) {
-            Ok(command) => command,
-            Err(error) => {
-                if private_config {
-                    self.write_local_message(LocalMessage::Config(
-                        crate::config_editor::PrivateOutput::receipt(
-                            CONFIG_SYNTAX_ERROR,
-                            crate::config_editor::PrivateRole::Error,
-                        ),
-                    ))
-                    .await?;
-                } else {
-                    let message = crate::commands::usage_for_input(
-                        line,
-                        self.command_view.specs(),
-                    )
-                    .unwrap_or_else(|| error.to_string());
-                    self.notice(&message).await?;
-                }
-                self.finish_command().await?;
-                return Ok(LineOutcome::Continue);
-            }
-        };
-        if private_config
-            && !matches!(
-                &command,
-                Command::Invocation(invocation) if invocation.command_name == "/config"
-            )
-        {
-            self.write_local_message(LocalMessage::Config(
-                crate::config_editor::PrivateOutput::receipt(
-                    CONFIG_SYNTAX_ERROR,
-                    crate::config_editor::PrivateRole::Error,
-                ),
+        if private_config {
+            self.write_local_message(LocalMessage::PrivateCommand(
+                CommandOutput::presented(Presentation::message(CONFIG_SYNTAX_ERROR), true),
             ))
             .await?;
             self.finish_command().await?;
             return Ok(LineOutcome::Continue);
         }
+
+        let command = match parse(line, self.command_view.specs()) {
+            Ok(command) => command,
+            Err(error) => {
+                let message = crate::commands::usage_for_input(line, self.command_view.specs())
+                    .unwrap_or_else(|| error.to_string());
+                self.notice(&message).await?;
+                self.finish_command().await?;
+                return Ok(LineOutcome::Continue);
+            }
+        };
         if !self.focused_is_idle() && matches!(&command, Command::Prompt(_)) {
             self.notice("a turn is already running; wait for it to finish")
                 .await?;
@@ -4633,12 +4740,8 @@ impl Ui {
 
         match command {
             Command::Invocation(invocation) => {
-                if invocation.command_name == "/config" {
-                    self.dispatch_private_config(&invocation).await
-                } else {
-                    let kind = Self::cli_command_kind(&invocation);
-                    self.dispatch_command(invocation, kind).await
-                }
+                let kind = Self::cli_command_kind(&invocation);
+                self.dispatch_command(invocation, kind).await
             }
             Command::Prompt(input) => {
                 self.submit_prompt(input).await?;
@@ -4719,12 +4822,14 @@ impl Ui {
         Ok(())
     }
 
-    async fn await_private_editor(
+    async fn await_private_caller(
         &mut self,
-        invocation: &CommandInvocation,
-    ) -> (crate::config_editor::PrivateOutput, Option<CoreError>) {
+        registry: Arc<CommandRegistry>,
+        prepared: PreparedCommand,
+        context: CommandContext,
+    ) -> (CoreResult<CallerCommandResult>, Option<CoreError>) {
         enum WaitStep {
-            Output(crate::config_editor::PrivateOutput),
+            Output(CoreResult<CallerCommandResult>),
             ConfigChanged(bool),
             Event(CoreResult<Option<SequencedBusEvent>>),
             #[cfg(feature = "tui")]
@@ -4734,12 +4839,12 @@ impl Ui {
         }
 
         let scope = self.scope.clone();
-        let mut local_editor = std::mem::take(&mut self.local_editor);
+        let mut caller = std::mem::take(&mut self.command_caller);
         let mut service_error = None;
         let mut config_watch_open = self.config_watch_open;
         let mut event_stream_open = true;
         let output = {
-            let execution = local_editor.execute(&scope, invocation);
+            let execution = registry.execute_caller(&scope, &mut caller, &context, prepared);
             tokio::pin!(execution);
             loop {
                 #[cfg(feature = "tui")]
@@ -4789,6 +4894,8 @@ impl Ui {
                     WaitStep::ConfigChanged(true) => {
                         let result = async {
                             self.apply_config()?;
+                            self.refresh_command_view()?;
+                            self.refresh_config_paths().await;
                             self.apply_history_change().await?;
                             #[cfg(feature = "tui")]
                             self.configure_local_state().await?;
@@ -4859,23 +4966,70 @@ impl Ui {
                 }
             }
         };
-        self.local_editor = local_editor;
+        self.command_caller = caller;
         (output, service_error)
     }
 
-    async fn dispatch_private_config(
+    async fn dispatch_caller_command(
         &mut self,
-        invocation: &CommandInvocation,
+        registry: Arc<CommandRegistry>,
+        prepared: PreparedCommand,
     ) -> CoreResult<LineOutcome> {
         let Some(permit) = self.control.try_admit() else {
+            rcode_config_command::discard_confirmation(&mut self.command_caller);
+            self.save_confirmation_generation = None;
+            self.surface.set_input_preview_generation(None);
             self.finish_command().await?;
             return Ok(LineOutcome::Continue);
         };
-        let (text, service_error) = self.await_private_editor(invocation).await;
-        self.write_local_message(LocalMessage::Config(text)).await?;
+        let context = CommandContext {
+            session_id: lock(&self.state).focused.clone(),
+            ..CommandContext::default()
+        };
+        let (result, service_error) = self
+            .await_private_caller(registry, prepared, context)
+            .await;
+        let (output, command_error) = match result {
+            Ok(result) => (result.output, None),
+            Err(error) => (
+                CommandOutput::presented(
+                    Presentation::message(CONFIG_SYNTAX_ERROR),
+                    true,
+                ),
+                Some(error),
+            ),
+        };
+        if let Err(error) = self
+            .write_local_message(LocalMessage::PrivateCommand(output))
+            .await
+        {
+            rcode_config_command::discard_confirmation(&mut self.command_caller);
+            self.save_confirmation_generation = None;
+            self.surface.set_input_preview_generation(None);
+            return Err(error);
+        }
+        let pending_confirmation = command_error.is_none()
+            && rcode_config_command::has_pending_confirmation(&mut self.command_caller);
+        if command_error.is_some() {
+            rcode_config_command::discard_confirmation(&mut self.command_caller);
+        }
+        if pending_confirmation {
+            if let Some(generation) = self.next_save_confirmation_generation {
+                self.next_save_confirmation_generation = generation.checked_add(1);
+                self.save_confirmation_generation = Some(generation);
+                self.surface.set_input_preview_generation(Some(generation));
+            } else {
+                rcode_config_command::discard_confirmation(&mut self.command_caller);
+                self.save_confirmation_generation = None;
+                self.surface.set_input_preview_generation(None);
+            }
+        } else {
+            self.save_confirmation_generation = None;
+            self.surface.set_input_preview_generation(None);
+        }
         self.finish_command().await?;
         drop(permit);
-        if let Some(error) = service_error {
+        if let Some(error) = service_error.or(command_error) {
             return Err(error);
         }
         Ok(LineOutcome::Continue)
@@ -4889,6 +5043,11 @@ impl Ui {
         help_text: Option<String>,
     ) -> CoreResult<LineOutcome> {
         let kind = prepared.kind();
+        if kind == CommandKind::Caller {
+            return self
+                .dispatch_caller_command(registry, prepared)
+                .await;
+        }
         let reload_action = name == "/reload" && kind == CommandKind::Action;
         let (terminal_rx, reload_observer) = if reload_action {
             let (sender, receiver) = oneshot::channel();
@@ -4987,7 +5146,10 @@ impl Ui {
                 } else {
                     output
                 };
-                if output.is_error {
+                if output.presentation.is_some() {
+                    self.finish_stream().await?;
+                    self.surface.write_presentation(None, &output).await?;
+                } else if output.is_error {
                     self.write_local_message(LocalMessage::ObservableNotice {
                         kind: OutputKind::Error,
                         session_id: None,
@@ -5133,7 +5295,7 @@ impl Ui {
         drop(permit);
         result?;
         if matches!(name, "/switch" | "/reload") {
-            self.refresh_command_view();
+            self.refresh_command_view()?;
         }
         Ok(LineOutcome::Continue)
     }
@@ -5302,6 +5464,8 @@ impl Ui {
 
     async fn apply_reload_terminal_history(&mut self) -> CoreResult<()> {
         self.apply_config()?;
+        self.refresh_command_view()?;
+        self.refresh_config_paths().await;
         let history_change_failure = self.apply_history_change_admitted();
         self.report_history_failure(history_change_failure).await?;
         let history_recovery_failure = self.retry_history_after_reload_admitted();

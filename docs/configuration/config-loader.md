@@ -43,7 +43,7 @@ The selected TOML file must not contain a `config_loader.path` value. Attempts t
 
 ## Resolving string values with commands
 
-Any string field in the selected TOML file or a structured `RCODE__*` override that starts with `!` runs the text after `!` as a command through the platform shell: `sh -c` on Unix or `cmd /C` on Windows. This applies to string values after environment override parsing; other value types are not commands. The command runs once while configuration is loaded at startup and again for each reload candidate, not every time the setting is used. The loader trims trailing `\r`/`\n` characters from command output and stores the result in the active configuration snapshot until the next reload.
+Any string field in the selected TOML file or a structured `RCODE__*` override that starts with `!` runs the text after `!` as a command through the platform shell: `sh -c` on Unix or `cmd /C` on Windows. This applies to string values after environment override parsing; other value types are not commands. The command runs when startup configuration is loaded, for each reload candidate, and when an ordinary `/config set` or `/config unset` builds a candidate; it does not run each time the setting is used. Inspection and saving do not run this resolver. The loader trims trailing `\r`/`\n` characters from command output and stores the result in the accepted configuration snapshot.
 
 Commands have a 10-second timeout. `!` with no command, a spawn failure, a non-zero exit status, or a timeout rejects startup or the reload candidate. A rejected reload leaves the active configuration unchanged.
 

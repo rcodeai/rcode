@@ -121,11 +121,13 @@ pub(crate) fn register(
     ))?;
     owner.register_presentation(PresentationDeclaration::new(
         DIRECTORY_PRESENTATION,
+        "set the root directory for checkpoint data",
         [DIRECTORY_VALUE.id(), DIRECTORY_DEFAULT.id()],
         [DIRECTORY_FIELD],
     ))?;
     owner.register_presentation(PresentationDeclaration::new(
         RETENTION_PRESENTATION,
+        "set how many complete checkpoint generations to retain",
         [RETENTION_VALUE.id(), RETENTION_DEFAULT.id()],
         [RETENTION_FIELD],
     ))?;

@@ -19,21 +19,23 @@ use rcode_protocol::topics;
 use rcode_protocol::{
     session_metadata_keys, ActivityStatus, AgentId, CommandArgCardinality, CommandArgKind,
     CommandArgSpec, CommandAlternative, CommandContext, CommandGrammar, CommandInputPolicy,
-    CommandInvocation, CommandOutput, CommandRegistry, CommandSpec, ContextMode, FrontendOutputDisplayEvent,
-    FrontendOutputHookPayload, ModelFieldPatch, ModelSpec, OperationContext, OperationId,
-    OperationIdIssuer, OperationResult, OperationReloader, ReloadTerminalStatus,
-    SafeReloadFailure, SessionCloseOutcome, SessionClosedEvent, SessionController,
-    SessionCreatedEvent, SessionDeleteOutcome, SessionDeleteStatus, SessionDeletedEvent,
-    SessionId, SessionLease, SessionMeta, SessionMetadataUpdatedEvent,
-    SessionModelPatch, SessionStore, SharedCommand, StoreDeleteOutcome, StoreModelPatchOutcome,
-    SubagentCompletedEvent, SubagentSpawnedEvent, TokenUsage, ToolCallCompletedEvent,
-    ToolCallRequest, LlmErrorEvent, ToolCallResult, ToolCallStartedEvent, ToolOutputChunkEvent,
-    TurnCancelOutcome, TurnCompletedEvent, TurnCompletionStatus, TurnId,
+    CommandInvocation, CommandOutput, CommandRegistry, CommandSpec, CompletionCandidate,
+    CompletionResult, ContextMode, FrontendOutputDisplayEvent, FrontendOutputHookPayload,
+    ModelFieldPatch, ModelSpec, OperationContext, OperationId, OperationIdIssuer,
+    OperationResult, OperationReloader, ReloadTerminalStatus, SafeReloadFailure,
+    SessionCloseOutcome, SessionClosedEvent, SessionController, SessionCreatedEvent,
+    SessionDeleteOutcome, SessionDeleteStatus, SessionDeletedEvent, SessionId, SessionLease,
+    SessionMeta, SessionMetadataUpdatedEvent, SessionModelPatch, SessionStore, SharedCommand,
+    StoreDeleteOutcome, StoreModelPatchOutcome, SubagentCompletedEvent, SubagentSpawnedEvent,
+    TokenUsage, ToolCallCompletedEvent, ToolCallRequest, LlmErrorEvent, ToolCallResult,
+    ToolCallStartedEvent, ToolOutputChunkEvent, TurnCancelOutcome, TurnCompletedEvent,
+    TurnCompletionStatus, TurnId,
 };
 use rcode_config_contract::{
-    ApplyTiming, ConfigEditor, Disclosure, EditOutcome, EditorError, EditorFuture, EditorStatus,
-    FieldPath, Inspection, OverrideHint, PresentationKey, PresentationRow, SafeDisplayValue,
-    SaveConfirmation, SaveConfirmationKey, SaveOutcome, SaveStatus, SaveWarning, SourceFlags,
+    ApplyTiming, ConfigEditor, Disclosure, EditOutcome, EditorError, EditorFuture,
+    EditorMutationFuture, EditorReply, EditorStatus, FieldPath, Inspection, OverrideHint,
+    PresentationKey, PresentationRow, SafeDisplayValue, SafePathCandidate, SaveConfirmation,
+    SaveConfirmationKey, SaveOutcome, SaveStatus, SaveWarning, SourceFlags,
 };
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, VecDeque};
@@ -911,6 +913,7 @@ impl SharedCommand for SessionsProbeCommand {
             content: "registry sessions".to_string(),
             is_error: false,
             extra: serde_json::Map::new(),
+            presentation: None,
         })
     }
 }
@@ -997,6 +1000,7 @@ impl SharedCommand for NewSessionCommand {
             content: format!("registered new session {}", created.session_id.0),
             is_error: false,
             extra,
+            presentation: None,
         })
     }
 }
@@ -1054,6 +1058,7 @@ impl SharedCommand for RegisteredReloadCommand {
             ),
             is_error: false,
             extra: serde_json::Map::new(),
+            presentation: None,
         })
     }
 }
@@ -1318,31 +1323,51 @@ impl ConfigEditor for MockConfigEditor {
     fn complete_path<'a>(
         &'a self,
         _prefix: &'a [String],
-    ) -> EditorFuture<'a, Vec<rcode_config_contract::SafePathCandidate>> {
-        Box::pin(async { Ok(Vec::new()) })
+    ) -> EditorFuture<'a, Vec<SafePathCandidate>> {
+        Box::pin(async {
+            Ok(vec![SafePathCandidate {
+                path: ConfigPath::new(["frontend", "cli", "prompt"])
+                    .expect("prompt path is valid"),
+                key: PresentationKey::new(
+                    "frontend.cli.prompt",
+                    FieldPath::new(&["frontend", "cli", "prompt"]),
+                ),
+                description: "the prompt displayed before each command",
+            }])
+        })
     }
 
-    fn set<'a>(&'a self, path: String, raw_toml_value: String) -> EditorFuture<'a, EditOutcome> {
+    fn set<'a>(
+        &'a self,
+        path: String,
+        raw_toml_value: String,
+    ) -> EditorMutationFuture<'a, EditOutcome> {
         Box::pin(async move {
             self.set_calls
                 .lock()
                 .expect("set calls lock")
                 .push((path, raw_toml_value));
-            Ok(edit_outcome())
+            EditorReply {
+                operation_id: None,
+                outcome: Ok(edit_outcome()),
+            }
         })
     }
 
-    fn unset<'a>(&'a self, path: String) -> EditorFuture<'a, EditOutcome> {
+    fn unset<'a>(&'a self, path: String) -> EditorMutationFuture<'a, EditOutcome> {
         Box::pin(async move {
             self.unset_calls.lock().expect("unset calls lock").push(path);
-            Ok(edit_outcome())
+            EditorReply {
+                operation_id: None,
+                outcome: Ok(edit_outcome()),
+            }
         })
     }
 
     fn save<'a>(
         &'a self,
         confirmation: Option<SaveConfirmation>,
-    ) -> EditorFuture<'a, SaveOutcome> {
+    ) -> EditorMutationFuture<'a, SaveOutcome> {
         Box::pin(async move {
             let confirmation_key = confirmation.map(SaveConfirmation::into_key);
             self.save_calls
@@ -1355,10 +1380,14 @@ impl ConfigEditor for MockConfigEditor {
                 .expect("save results lock")
                 .pop_front()
                 .unwrap_or(ProbeSaveResult::NoEntries);
-            match result {
-                ProbeSaveResult::Saved { entry_count, saved_but_masked } => {
-                    Ok(SaveOutcome::Saved { entry_count, saved_but_masked })
-                }
+            let outcome = match result {
+                ProbeSaveResult::Saved {
+                    entry_count,
+                    saved_but_masked,
+                } => Ok(SaveOutcome::Saved {
+                    entry_count,
+                    saved_but_masked,
+                }),
                 ProbeSaveResult::ConfirmationRequired => {
                     assert!(confirmation_key.is_none(), "preview uses no confirmation");
                     let (token, key) = SaveConfirmation::issue();
@@ -1379,12 +1408,18 @@ impl ConfigEditor for MockConfigEditor {
                         .last()
                         .cloned();
                     assert!(
-                        confirmation_key.as_ref().is_some_and(|key| Some(key) == issued.as_ref()),
+                        confirmation_key
+                            .as_ref()
+                            .is_some_and(|key| Some(key) == issued.as_ref()),
                         "stale-plan test receives the exact private token"
                     );
                     Err(EditorError::InvalidConfirmation)
                 }
                 ProbeSaveResult::NoEntries => Ok(SaveOutcome::NoEntries),
+            };
+            EditorReply {
+                operation_id: None,
+                outcome,
             }
         })
     }
@@ -1826,9 +1861,11 @@ async fn builtin_commands_degrade_gracefully_without_services() {
     let (extension, handle) = start(&scope, io).await;
     terminal.wait_for(PROMPT).await;
 
-    for line in ["/new", "/sessions", "/switch nowhere", "/close", "/reload", "/exit"] {
-        terminal.send_line(line).await;
+    for line in ["/help", "/new", "/sessions", "/switch nowhere", "/close"] {
+        send_line_with_prompt(&mut terminal, line).await;
     }
+    send_line_with_prompt(&mut terminal, "/reload").await;
+    terminal.send_line("/exit").await;
     finish_run(handle).await;
     let output = terminal.drain().await;
     extension.shutdown(&scope).await.expect("shutdown");
@@ -1837,7 +1874,16 @@ async fn builtin_commands_degrade_gracefully_without_services() {
     assert!(output.contains("no active sessions."), "{output}");
     assert!(output.contains("unknown session: nowhere"), "{output}");
     assert!(output.contains("shared /close command unavailable"), "{output}");
-    assert!(output.contains("config reloader unavailable"), "{output}");
+    assert!(output.contains("config reload failed"), "{output}");
+    assert!(
+        output.contains(
+            "/config [show [path] | status | set <path> <raw TOML> | unset <path> | save [confirm]] — inspect or edit configuration"
+        ),
+        "{output}"
+    );
+    for fallback in ["/new", "/sessions", "/model", "/reload", "/config"] {
+        assert!(output.contains(fallback), "{output}");
+    }
 }
 async fn send_line_with_prompt(terminal: &mut TerminalHarness, line: &str) {
     let next_prompt = terminal.occurrences(PROMPT) + 1;
@@ -1935,9 +1981,70 @@ async fn config_editor_renders_safe_rows_and_fails_closed_on_stale_confirmation(
     assert!(output.contains("Save confirmation required:"), "{output}");
     assert!(output.contains("Run /config save confirm to continue."), "{output}");
     assert_eq!(output.matches("Saved 2 entries; 1 remain in the live overlay.").count(), 1);
+    assert!(output.contains("invalid /config syntax"), "{output}");
     assert!(!output.contains("raw-private-token"), "{output}");
     assert!(!output.contains("private.pending"), "{output}");
     assert!(!output.contains("odd.path"), "{output}");
+}
+
+#[tokio::test]
+async fn config_history_import_uses_verified_paths_and_current_descriptions() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let history_path = directory.path().join("history");
+    std::fs::write(
+        &history_path,
+        concat!(
+            "/config show frontend.cli.prompt\n",
+            "/config unset frontend.cli.prompt\n",
+            "/config show unverified.secret\n",
+            "/config unset unverified.secret\n",
+            "/config show\n",
+            "/config status\n",
+            "/config set frontend.cli.prompt \"private value\"\n",
+        ),
+    )
+    .expect("history file is writable");
+    let config = CliConfig {
+        history_file: Some(history_path.clone()),
+        ..CliConfig::default()
+    };
+    let scope = scope_with(&config);
+    let (io, mut terminal) = TerminalHarness::new();
+    let (extension, handle) = start(&scope, io).await;
+    terminal.wait_for(PROMPT).await;
+
+    let paths = rcode_config_command::safe_completion_paths(&scope).await;
+    let input = "/config show frontend.cli.prompt";
+    let mut completion = CompletionResult {
+        candidates: vec![CompletionCandidate {
+            insert_text: "frontend.cli.prompt".to_string(),
+            label: "frontend.cli.prompt".to_string(),
+            description: String::new(),
+            trailing_space: false,
+        }],
+        hint: String::new(),
+        replace_range: Some((13, input.len())),
+    };
+    paths.describe(input, &mut completion);
+    assert_eq!(
+        completion.candidates[0].description,
+        "format the CLI input prompt"
+    );
+
+    terminal.send_line("/exit").await;
+    finish_run(handle).await;
+    let output = terminal.drain().await;
+    extension.shutdown(&scope).await.expect("shutdown");
+
+    let persisted = std::fs::read_to_string(&history_path).expect("history file is readable");
+    assert!(persisted.contains("/config show frontend.cli.prompt\n"));
+    assert!(persisted.contains("/config unset frontend.cli.prompt\n"));
+    assert!(persisted.contains("/config show\n"));
+    assert!(persisted.contains("/config status\n"));
+    assert!(persisted.contains("/exit\n"));
+    assert!(!persisted.contains("unverified.secret"));
+    assert!(!persisted.contains("private value"));
+    assert!(!output.contains("private value"));
 }
 
 #[tokio::test]
@@ -1968,7 +2075,8 @@ async fn config_commands_without_loader_use_fixed_feedback_and_never_dump_the_sn
     let output = terminal.drain().await;
     extension.shutdown(&scope).await.expect("shutdown");
 
-    assert_eq!(output.matches("Configuration editor is unavailable.").count(), 5, "{output}");
+    assert_eq!(output.matches("Configuration editor is unavailable.").count(), 4, "{output}");
+    assert!(output.contains("invalid /config syntax"), "{output}");
     assert!(output.contains("No safe setting is registered for that path."), "{output}");
     assert!(!output.contains(private_value), "{output}");
     assert!(!output.contains("secret-value"), "{output}");
@@ -2025,12 +2133,16 @@ async fn private_config_input_stays_out_of_plain_hooks_events_and_persisted_hist
     terminal.wait_for(PROMPT).await;
 
     let escaped_space_input = "/config show path\\ ";
+    let verified_show_input = "/config show frontend.cli.prompt";
+    let verified_unset_input = "/config unset frontend.cli.prompt";
     for input in [
         "/config",
         "/config show",
         escaped_space_input,
+        verified_show_input,
         "/config status",
         "/config unset safe.path",
+        verified_unset_input,
         "/config save",
         "/config save confirm",
     ] {
@@ -2098,16 +2210,15 @@ async fn private_config_input_stays_out_of_plain_hooks_events_and_persisted_hist
         vec![
             "/config".to_string(),
             "/config show".to_string(),
-            escaped_space_input.to_string(),
+            verified_show_input.to_string(),
             "/config status".to_string(),
-            "/config unset safe.path".to_string(),
+            verified_unset_input.to_string(),
             "/config save".to_string(),
             "/config save confirm".to_string(),
             escaped_input.to_string(),
             "/exit".to_string(),
         ]
     );
-    assert!(output.contains("Configuration change submitted."), "{output}");
     assert!(hook_outputs.lock().expect("hook observations lock").is_empty());
     assert!(display_events.is_empty());
     for marker in [
@@ -4306,6 +4417,7 @@ async fn config_history_policy_filters_loaded_entries_across_switch_and_shutdown
         "/config show \"A_LIVE_MALFORMED_TOKEN",
         "/config\"A_LIVE_AMBIGUOUS_TOKEN",
         "/config unset LIVE_UNSET_PATH_SENTINEL",
+        "/config unset frontend.cli.prompt",
         "/config save",
     ];
     for input in inputs_a {
@@ -4350,6 +4462,7 @@ async fn config_history_policy_filters_loaded_entries_across_switch_and_shutdown
         "/config show \"B_LIVE_MALFORMED_TOKEN",
         "/config\"B_LIVE_AMBIGUOUS_TOKEN",
         "/config unset LIVE_UNSET_PATH_SENTINEL",
+        "/config unset frontend.cli.prompt",
         "/config save confirm",
     ];
     for input in inputs_b {
@@ -4448,11 +4561,11 @@ async fn config_history_policy_filters_loaded_entries_across_switch_and_shutdown
     }
     assert_eq!(
         history_a,
-        "alpha\n/config\n/config status\n/config unset LIVE_UNSET_PATH_SENTINEL\n/config save\nhistory policy ordinary prompt\n"
+        "alpha\n/config\n/config status\n/config unset frontend.cli.prompt\n/config save\nhistory policy ordinary prompt\n"
     );
     assert_eq!(
         history_b,
-        "beta\n/config status\n/config show\n/config unset LIVE_UNSET_PATH_SENTINEL\n/config save confirm\n/exit\n"
+        "beta\n/config status\n/config show\n/config unset frontend.cli.prompt\n/config save confirm\n/exit\n"
     );
     assert_no_temporary_history_files(directory.path());
 }
@@ -5506,14 +5619,20 @@ async fn checkpoint_restore_filters_legacy_process_only_entries_after_fingerprin
     let directory = tempfile::tempdir().expect("temporary directory");
     let path = directory.path().join("cli-history");
     let process_only = "/config set frontend.cli.history_file never-applied";
-    let legacy_bytes = format!("alpha\n{process_only}\n");
+    let verified_show = "/config show frontend.cli.prompt";
+    let verified_unset = "/config unset frontend.cli.prompt";
+    let unverified_show = "/config show unverified.secret";
+    let unverified_unset = "/config unset unverified.secret";
+    let legacy_bytes = format!(
+        "alpha\n{process_only}\n{verified_show}\n{verified_unset}\n{unverified_show}\n{unverified_unset}\n"
+    );
     write_history(&path, &legacy_bytes);
     let fingerprint = checkpoint_fingerprint(legacy_bytes.as_bytes());
     let legacy_payload = serde_json::to_vec(&serde_json::json!({
         "version": 1,
         "history": {
             "path": path.to_str().expect("UTF-8 temporary path"),
-            "entries": ["alpha", process_only],
+            "entries": ["alpha", process_only, verified_show, verified_unset, unverified_show, unverified_unset],
             "capture": fingerprint.clone(),
             "canonical": fingerprint,
         }
@@ -5547,8 +5666,8 @@ async fn checkpoint_restore_filters_legacy_process_only_entries_after_fingerprin
         .await
         .expect("tamper-guard extension shutdown");
 
-    // The unchanged legacy baseline is accepted, then process-only entries are removed from
-    // the in-memory history before the ordinary shutdown save.
+    // The unchanged legacy baseline is accepted, then process-only and unverified path entries
+    // are removed from in-memory history before the ordinary shutdown save.
     write_history(&path, &legacy_bytes);
     let restore_scope = scope_with(&config);
     let restore_extension: Arc<dyn Extension> = Arc::new(FrontendCliExtension::new());
@@ -5574,7 +5693,7 @@ async fn checkpoint_restore_filters_legacy_process_only_entries_after_fingerprin
         .shutdown(&restore_scope)
         .await
         .expect("legacy extension shutdown");
-    assert_eq!(read_history(&path), "alpha\n");
+    assert_eq!(read_history(&path), format!("alpha\n{verified_show}\n{verified_unset}\n"));
 }
 
 #[tokio::test]

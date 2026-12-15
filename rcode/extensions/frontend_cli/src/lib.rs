@@ -14,7 +14,6 @@ mod bindings;
 mod checkpoint;
 mod commands;
 mod config;
-mod config_editor;
 mod history;
 mod io;
 #[cfg(feature = "tui")]

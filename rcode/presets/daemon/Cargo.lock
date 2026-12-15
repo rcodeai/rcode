@@ -1154,10 +1154,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "rcode-config-command"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "rcode-command-contract",
+ "rcode-config-contract",
+ "rcode-core",
+ "rcode-protocol",
+]
+
+[[package]]
 name = "rcode-config-contract"
 version = "0.1.0"
 dependencies = [
  "rcode-core",
+ "rcode-protocol",
 ]
 
 [[package]]
@@ -1167,6 +1179,7 @@ dependencies = [
  "async-trait",
  "notify",
  "rcode-command-contract",
+ "rcode-config-command",
  "rcode-config-contract",
  "rcode-core",
  "rcode-protocol",
@@ -1197,6 +1210,7 @@ dependencies = [
 name = "rcode-daemon"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "rcode-agent-runtime",
  "rcode-build",
  "rcode-checkpoint-support",
@@ -1205,6 +1219,7 @@ dependencies = [
  "rcode-frontend-daemon",
  "rcode-llm-providers",
  "rcode-observability",
+ "rcode-protocol",
  "rcode-session-store",
  "rcode-tool-runtime",
  "serde_json",
@@ -1217,6 +1232,7 @@ name = "rcode-frontend-daemon"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "rcode-config-command",
  "rcode-config-contract",
  "rcode-core",
  "rcode-protocol",

@@ -54,6 +54,10 @@ A tag that looks like a style but is invalid (for example, `{#12}`) is treated a
 
 Status-bar items that render to empty text are omitted; remaining items are joined by ` · `. Text around an unavailable placeholder remains, so `model: {model}` can render as `model: `.
 
+## Command presentation templates
+
+Shared command presentations use the same recognized style tags and brace escapes as status templates; they are generated command output, not a `[frontend]` setting, and do not resolve status placeholders. A complete nonempty expression such as `{session}` or `{unknown}` remains literal, including its braces; `{{` and `}}` each produce one literal brace. `Presentation::plain_text()` removes recognized style tags, unescapes braces once, preserves line breaks, and neutralizes unsafe controls. Use `push_literal(&str)` when appending projected text so its braces and controls remain literal rather than becoming markup or terminal commands.
+
 ## Built-in top and bottom bar placeholders
 
 Top and bottom bars resolve the built-in values below. The focused session means the TUI's focused session or the explicitly requested live session for a daemon bar read.

@@ -59,6 +59,12 @@ pub async fn execute_command(
     let operation = match prepared.kind() {
         CommandKind::Query => None,
         CommandKind::Action => Some(operation_context()),
+        CommandKind::Caller => {
+            return Err(CoreError::External {
+                extension: "agent_runtime".to_string(),
+                message: "caller-bound command reached the shared command test helper".to_string(),
+            });
+        }
     };
     registry.execute(scope, operation, context, prepared).await
 }

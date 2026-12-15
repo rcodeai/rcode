@@ -279,39 +279,45 @@ fn register_facts(
 }
 
 fn register_presentation(owner: &OwnerRegistration) -> CoreResult<()> {
-    for (key, final_value, default_value, field) in [
+    for (key, description, final_value, default_value, field) in [
         (
             LOG_FILTER_PRESENTATION,
+            "filter diagnostic log output",
             LOG_FILTER.id(),
             DEFAULT_LOG_FILTER.id(),
             LOG_FILTER_FIELD,
         ),
         (
             FORMAT_PRESENTATION,
+            "choose the format for diagnostic log output",
             FORMAT.id(),
             DEFAULT_FORMAT.id(),
             FORMAT_FIELD,
         ),
         (
             LOG_FILE_PRESENTATION,
+            "write diagnostic logs to a file",
             LOG_FILE.id(),
             DEFAULT_LOG_FILE.id(),
             LOG_FILE_FIELD,
         ),
         (
             TRACK_TOKEN_USAGE_PRESENTATION,
+            "track token-usage metrics",
             TRACK_TOKEN_USAGE.id(),
             DEFAULT_TRACK_TOKEN_USAGE.id(),
             TRACK_TOKEN_USAGE_FIELD,
         ),
         (
             TRACK_TOOL_LATENCY_PRESENTATION,
+            "track tool-latency metrics",
             TRACK_TOOL_LATENCY.id(),
             DEFAULT_TRACK_TOOL_LATENCY.id(),
             TRACK_TOOL_LATENCY_FIELD,
         ),
         (
             TRACK_SUBAGENT_TREE_PRESENTATION,
+            "track subagent-tree metrics",
             TRACK_SUBAGENT_TREE.id(),
             DEFAULT_TRACK_SUBAGENT_TREE.id(),
             TRACK_SUBAGENT_TREE_FIELD,
@@ -319,6 +325,7 @@ fn register_presentation(owner: &OwnerRegistration) -> CoreResult<()> {
     ] {
         owner.register_presentation(PresentationDeclaration::new(
             key,
+            description,
             [final_value, default_value],
             [field],
         ))?;

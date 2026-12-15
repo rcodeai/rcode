@@ -9,6 +9,15 @@ use std::sync::Arc;
 /// CQC-API-03: Standard-library future used by the object-safe editor service.
 pub type EditorFuture<'a, T> =
     Pin<Box<dyn Future<Output = Result<T, EditorError>> + Send + 'a>>;
+/// CQC-API-03: Value-free result of one editor mutation.
+pub struct EditorReply<T> {
+    pub operation_id: Option<rcode_protocol::OperationId>,
+    pub outcome: Result<T, EditorError>,
+}
+
+/// CQC-API-03: Standard-library future used by editor mutations.
+pub type EditorMutationFuture<'a, T> =
+    Pin<Box<dyn Future<Output = EditorReply<T>> + Send + 'a>>;
 
 /// CQC-API-03: Value-free failures exposed by local editor operations.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,10 +61,11 @@ pub struct Inspection {
     pub rows: Vec<PresentationRow>,
 }
 
-/// CQC-API-03: One owner-declared safe static path and its exact presentation key.
+/// CQC-API-03: One owner-declared safe static path, exact key, and verified description.
 pub struct SafePathCandidate {
     pub path: ConfigPath,
     pub key: PresentationKey,
+    pub description: &'static str,
 }
 
 /// CQC-API-03: Plaintext or save-safety warnings requiring explicit confirmation.
@@ -88,10 +98,10 @@ pub trait ConfigEditor: Send + Sync + 'static {
     fn complete_path<'a>(&'a self, prefix: &'a [String])
         -> EditorFuture<'a, Vec<SafePathCandidate>>;
     fn set<'a>(&'a self, path: String, raw_toml_value: String)
-        -> EditorFuture<'a, EditOutcome>;
-    fn unset<'a>(&'a self, path: String) -> EditorFuture<'a, EditOutcome>;
+        -> EditorMutationFuture<'a, EditOutcome>;
+    fn unset<'a>(&'a self, path: String) -> EditorMutationFuture<'a, EditOutcome>;
     fn save<'a>(&'a self, confirmation: Option<SaveConfirmation>)
-        -> EditorFuture<'a, SaveOutcome>;
+        -> EditorMutationFuture<'a, SaveOutcome>;
 }
 
 /// Private identity allocation retained by all keys for one confirmation.

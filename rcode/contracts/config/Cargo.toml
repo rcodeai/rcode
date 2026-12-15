@@ -5,5 +5,10 @@ edition = "2021"
 rust-version.workspace = true
 description = "Typed owner configuration facts and presentation contract for rcode"
 
+[features]
+default = []
+editor = ["dep:rcode-protocol"]
+
 [dependencies]
 rcode-core = { path = "../../core" }
+rcode-protocol = { path = "../protocol", optional = true }

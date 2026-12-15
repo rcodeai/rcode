@@ -381,6 +381,7 @@ fn register_presentations(registration: &OwnerRegistration) -> CoreResult<()> {
     register_presentation(
         registration,
         WORKSPACE_ROOT_PRESENTATION,
+        "set the workspace boundary for file and command access",
         WORKSPACE_ROOT_FIELD,
         WORKSPACE_ROOT_DEFAULT,
         WORKSPACE_ROOT_FINAL,
@@ -388,6 +389,7 @@ fn register_presentations(registration: &OwnerRegistration) -> CoreResult<()> {
     register_presentation(
         registration,
         DEFAULT_TIMEOUT_MS_PRESENTATION,
+        "limit the duration of each tool call",
         DEFAULT_TIMEOUT_MS_FIELD,
         DEFAULT_TIMEOUT_MS_DEFAULT,
         DEFAULT_TIMEOUT_MS_FINAL,
@@ -395,6 +397,7 @@ fn register_presentations(registration: &OwnerRegistration) -> CoreResult<()> {
     register_presentation(
         registration,
         MAX_OUTPUT_BYTES_PRESENTATION,
+        "limit returned output bytes for each tool call",
         MAX_OUTPUT_BYTES_FIELD,
         MAX_OUTPUT_BYTES_DEFAULT,
         MAX_OUTPUT_BYTES_FINAL,
@@ -402,6 +405,7 @@ fn register_presentations(registration: &OwnerRegistration) -> CoreResult<()> {
     register_presentation(
         registration,
         ALLOWED_COMMANDS_PRESENTATION,
+        "allow exact executable strings for command calls",
         ALLOWED_COMMANDS_FIELD,
         ALLOWED_COMMANDS_DEFAULT,
         ALLOWED_COMMANDS_FINAL,
@@ -409,6 +413,7 @@ fn register_presentations(registration: &OwnerRegistration) -> CoreResult<()> {
     register_presentation(
         registration,
         MAX_PARALLEL_CALLS_PRESENTATION,
+        "limit concurrent tool calls in a batch",
         MAX_PARALLEL_CALLS_FIELD,
         MAX_PARALLEL_CALLS_DEFAULT,
         MAX_PARALLEL_CALLS_FINAL,
@@ -416,6 +421,7 @@ fn register_presentations(registration: &OwnerRegistration) -> CoreResult<()> {
     register_presentation(
         registration,
         ENABLE_BUILTIN_FS_PRESENTATION,
+        "enable built-in file reading and writing",
         ENABLE_BUILTIN_FS_FIELD,
         ENABLE_BUILTIN_FS_DEFAULT,
         ENABLE_BUILTIN_FS_FINAL,
@@ -423,6 +429,7 @@ fn register_presentations(registration: &OwnerRegistration) -> CoreResult<()> {
     register_presentation(
         registration,
         ENABLE_BUILTIN_COMMAND_PRESENTATION,
+        "enable external command execution",
         ENABLE_BUILTIN_COMMAND_FIELD,
         ENABLE_BUILTIN_COMMAND_DEFAULT,
         ENABLE_BUILTIN_COMMAND_FINAL,
@@ -430,6 +437,7 @@ fn register_presentations(registration: &OwnerRegistration) -> CoreResult<()> {
     register_presentation(
         registration,
         ENABLE_BUILTIN_SUBAGENT_TOOL_PRESENTATION,
+        "enable spawning configured subagents",
         ENABLE_BUILTIN_SUBAGENT_TOOL_FIELD,
         ENABLE_BUILTIN_SUBAGENT_TOOL_DEFAULT,
         ENABLE_BUILTIN_SUBAGENT_TOOL_FINAL,
@@ -437,6 +445,7 @@ fn register_presentations(registration: &OwnerRegistration) -> CoreResult<()> {
     register_presentation(
         registration,
         ENABLE_CUSTOM_SUBAGENT_PRESENTATION,
+        "enable custom subagent model and prompt overrides",
         ENABLE_CUSTOM_SUBAGENT_FIELD,
         ENABLE_CUSTOM_SUBAGENT_DEFAULT,
         ENABLE_CUSTOM_SUBAGENT_FINAL,
@@ -446,12 +455,14 @@ fn register_presentations(registration: &OwnerRegistration) -> CoreResult<()> {
 fn register_presentation<T>(
     registration: &OwnerRegistration,
     key: PresentationKey,
+    description: &'static str,
     field: FieldKey,
     default_fact: FactKey<T>,
     final_fact: FactKey<T>,
 ) -> CoreResult<()> {
     registration.register_presentation(PresentationDeclaration::new(
         key,
+        description,
         [default_fact.id(), final_fact.id()],
         [field],
     ))

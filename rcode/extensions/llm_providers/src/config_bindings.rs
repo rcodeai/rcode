@@ -66,6 +66,7 @@ pub(crate) fn register(
     ))?;
     owner.register_presentation(PresentationDeclaration::new(
         PRESENTATION_KEY,
+        "configure language model providers",
         [],
         [SECTION_FIELD],
     ))?;

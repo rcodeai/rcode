@@ -17,6 +17,7 @@ use rcode_core::{
     CheckpointParticipant, ConfigResolutionContext, CoreError, CoreResult, PreparedRestore, Scope,
 };
 use rcode_protocol::CommandRegistry;
+use rcode_config_command::ConfigCompletionPaths;
 use serde::ser::SerializeSeq;
 use serde::{Deserialize, Serialize, Serializer};
 use sha2::{Digest, Sha256};
@@ -139,7 +140,12 @@ impl CheckpointParticipant for HistoryCheckpointParticipant {
         }
         let surface_plan = self.selected_surface_plan();
         let registry = scope.service::<CommandRegistry>();
-        let history = restore_history(captured.entries, registry.as_deref(), surface_plan);
+        let history = restore_history(
+            captured.entries,
+            registry.as_deref(),
+            surface_plan,
+            scope,
+        );
         Ok(Box::new(PreparedHistoryRestore::Memory {
             path: captured.path,
             history,
@@ -273,9 +279,18 @@ fn restore_history(
     entries: Vec<String>,
     registry: Option<&CommandRegistry>,
     surface_plan: SurfacePlan,
+    scope: &Scope,
 ) -> History {
-    let commands = crate::commands::completion_specs(registry, surface_is_tui(surface_plan));
-    History::from_entries(entries, &commands)
+    let mut commands =
+        crate::commands::completion_specs(registry, surface_is_tui(surface_plan));
+    if !commands
+        .iter()
+        .any(|spec| spec.name == "/config" || spec.aliases.iter().any(|alias| alias == "/config"))
+    {
+        commands.push(rcode_config_command::config_command_spec());
+    }
+    let config_paths = ConfigCompletionPaths::from_scope(scope);
+    History::from_entries_with_paths(entries, &commands, &config_paths)
 }
 
 fn surface_is_tui(surface_plan: SurfacePlan) -> bool {
@@ -554,6 +569,7 @@ mod tests {
                     content: String::new(),
                     is_error: false,
                     extra: Default::default(),
+                    presentation: None,
                 })
             }
         }
@@ -586,9 +602,10 @@ mod tests {
                 },
             }))
             .expect("restricted shared command registers");
+        let scope = Scope::new_root(rcode_core::ConfigDocument::new());
 
         let input = "/thinking off".to_string();
-        let tui = restore_history(vec![input.clone()], Some(&registry), SurfacePlan::Tui);
+        let tui = restore_history(vec![input.clone()], Some(&registry), SurfacePlan::Tui, &scope);
         assert_eq!(
             tui.persistent_entries()
                 .iter()
@@ -598,7 +615,7 @@ mod tests {
         );
 
         let injected_plain =
-            restore_history(vec![input], Some(&registry), SurfacePlan::InjectedPlain);
+            restore_history(vec![input], Some(&registry), SurfacePlan::InjectedPlain, &scope);
         assert!(injected_plain.persistent_entries().is_empty());
     }
 }

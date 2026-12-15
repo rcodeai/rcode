@@ -145,6 +145,11 @@ fn event_topics_match_ctr_evt_02() {
         DeliveryMode::Broadcast,
     );
     assert_topic(
+        &topics::FRONTEND_PRESENTATION,
+        "frontend.presentation",
+        DeliveryMode::Broadcast,
+    );
+    assert_topic(
         &topics::STATUS_BAR_UPDATED,
         "status_bar.updated",
         DeliveryMode::Broadcast,
@@ -177,6 +182,7 @@ fn event_topics_match_ctr_evt_02() {
         topics::TOOL_CALL_COMPLETED.name(),
         topics::TOOL_BATCH_COMPLETED.name(),
         topics::FRONTEND_OUTPUT_DISPLAY.name(),
+        topics::FRONTEND_PRESENTATION.name(),
         topics::STATUS_BAR_UPDATED.name(),
         topics::ACTIVITY_COMPLETED.name(),
     ];

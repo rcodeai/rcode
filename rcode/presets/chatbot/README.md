@@ -49,7 +49,7 @@ Save conflicts if the active file's bytes have changed since the loader accepted
 
 When available, reload notices may include a generic, value-free hint only when status proves an applicable preset-initial override, environment override, or temporary overlay is active. The hint includes no source name, path, or value; no hint is shown when there is no override or provenance is unavailable or unknown.
 
-If a composition omits the configuration loader, `/config show` can display only owner-attested built-in defaults independent of loader provenance. Status, editing, and saving are unavailable; there is no raw-snapshot fallback. `/config` is CLI-local and is not exposed by the daemon.
+If a composition omits the configuration loader, `/config show` can display only built-in defaults explicitly attested by their owners. Status, editing, and saving are unavailable; there is no raw-snapshot fallback. `/config` is the shared command used by both the CLI and the daemon's command APIs, not a CLI-only facility.
 
 The CLI keeps submitted `/config` input—including malformed or ambiguous command prefixes—out of its own echo, history, logs, generic output hooks, and events. This boundary does not hide the live draft while it is being typed and does not protect terminal-emulator, shell, or operating-system input/history.
 

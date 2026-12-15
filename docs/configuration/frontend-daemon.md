@@ -88,3 +88,5 @@ enabled = true
 Each schedule requires `id` (string), `session_id` (string), `interval_secs` (integer of at least `1`), `prompt` (string), and `enabled` (boolean). A scheduled prompt normally targets an existing session. If its `session_id` does not exist, behavior follows `agent_runtime.auto_create_session`, which defaults to `false`; create the session first or enable automatic session creation in the agent runtime configuration.
 
 For daemon startup instructions, JSON-RPC methods, and client examples, see the [daemon preset guide](/presets/daemon). The [configuration overview](/configuration/) explains environment overrides and reload behavior.
+
+The shared `/config` command is also available through daemon `command.list`, `command.complete`, and `command.execute` when the connection has official local transport provenance. It is a caller-bound command, not a separate editor RPC; see the [daemon protocol guide](/presets/daemon) for transport permissions, private presentations, and confirmation behavior.

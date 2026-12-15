@@ -704,6 +704,7 @@ mod tests {
         owner
             .register_presentation(PresentationDeclaration::new(
                 presentation_key,
+                "show presentation test value",
                 [fact.id()],
                 [],
             ))
@@ -1031,6 +1032,7 @@ mod tests {
             owner
                 .register_presentation(PresentationDeclaration::new(
                     keys[index],
+                    "show presentation test value",
                     [facts[index].id()],
                     [field_keys[index]],
                 ))

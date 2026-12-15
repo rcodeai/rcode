@@ -19,7 +19,7 @@
 
 ## Workspace & Architecture
 
-- [x] Workspace manifest `rcode/Cargo.toml` (workspace root; `[workspace]` members: `core`, `checkpoint_support`, `build_support`, `extensions/*`, `user_extensions/*`; contract packages join automatically through path dependencies from real in-workspace consumers, with no `contracts/*` glob, explicit contract-member list, contract-specific exclusion, or placeholder/spec-only packages; `exclude = ["presets/*"]`; shared `[workspace.dependencies]`, `resolver = "2"`)
+- [x] Workspace manifest `rcode/Cargo.toml` (workspace root; `[workspace]` members: `core`, `checkpoint_support`, `config_command`, `build_support`, `extensions/*`, `user_extensions/*`; contract packages join automatically through path dependencies from real in-workspace consumers, with no `contracts/*` glob, explicit contract-member list, contract-specific exclusion, or placeholder/spec-only packages; `exclude = ["presets/*"]`; shared `[workspace.dependencies]`, `resolver = "2"`)
 - [x] `rcode/rust-toolchain.toml` (`stable` channel) and workspace minimum `rust-version = "1.99"` (edition 2021; standalone presets declare their own `rust-version`)
 - [x] Workspace dependency audit (`cargo tree`, run from `rcode/`, confirms pure-Rust `rustls` TLS and zero `openssl-sys` / `native-tls`)
 - [x] Workspace test hygiene verified against `CTR-INV-07` (`cargo test --workspace`, run from `rcode/`, passes in parallel offline with zero `std::env::set_var` races, zero hardcoded test ports, and isolated temp dirs)

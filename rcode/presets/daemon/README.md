@@ -2,7 +2,7 @@
 
 `rcode-daemon` is a standalone, headless multi-session agent service. Its build script auto-discovers the configured extensions: `agent_runtime`, `session_store`, `llm_providers`, `tool_runtime`, `config_loader`, `frontend_daemon`, and `observability`. It has no CLI or TUI dependency.
 
-`/config` is available only in the interactive chatbot CLI (Plain/TUI); the daemon exposes no remote configuration editor or `/config` RPC.
+`/config` is the same shared caller-bound command used by the chatbot, exposed through `command.list`, `command.complete`, and `command.execute` on official local daemon transports; it is not a separate configuration-editor RPC. Those transport checks are not peer authentication: any process able to connect to loopback TCP or the Unix socket, or drive stdio, can edit the process-wide overlay and save the complete accepted batch, including other callers' changes. If a composition omits the loader, only owner-attested built-in defaults can be shown; status, editing, and saving are unavailable.
 
 The daemon frontend defaults to `TcpLoopback { port: 7878 }`. Configure another transport in `~/.rcode/shared/config.toml` (or select a file explicitly with `RCODE_CONFIG`) when needed:
 

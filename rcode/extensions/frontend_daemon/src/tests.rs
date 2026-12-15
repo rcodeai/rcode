@@ -18,16 +18,17 @@ use rcode_core::{
     TOPIC_CONFIG_RELOADED, TOPIC_CONFIG_RESTART_REQUIRED,
 };
 use rcode_protocol::{
-    topics, ActivityStatus, AgentId, AgentMetrics, CommandAlternative, CommandArgCardinality,
-    CommandArgKind, CommandArgSpec, CommandCandidateSource, CommandContext, CommandGrammar,
-    CommandInvocation, CommandKind, CommandOutput, CommandRegistry, CommandSpec, ContextMode,
-    DialogMessage, FinishReason, LlmEventStream, LlmProvider, LlmRequest, LlmResponse,
+    topics, ActivityStatus, AgentId, AgentMetrics, CallerCommand, CallerCommandResult,
+    CommandAlternative, CommandArgCardinality, CommandArgKind, CommandArgSpec,
+    CommandCandidateSource, CommandCaller, CommandContext, CommandGrammar, CommandInvocation,
+    CommandKind, CommandOutput, CommandRegistry, CommandSpec, ContextMode, DialogMessage,
+    FinishReason, FrontendPresentationEvent, LlmEventStream, LlmProvider, LlmRequest, LlmResponse,
     LlmResponseChunkEvent, LlmResponseCompletedEvent, LiveSessionStatus, MetricsReader,
     ModelFieldPatch, OperationContext, OperationId, OperationIdIssuer, OperationReloader,
-    OperationResult, PluginProviderOwner, ProviderRegistry, SessionCloseOutcome, SessionClosedEvent,
-    SessionController, SessionCreatedEvent, SessionDeleteOutcome, SessionDeleteStatus,
-    SessionDeletedEvent, SessionId, SessionMeta, SessionMetadataUpdatedEvent, SessionModelConfig,
-    SessionModelPatch, SharedCommand, StatusBarItemProvider, StatusBarRegistry,
+    OperationResult, PluginProviderOwner, Presentation, ProviderRegistry, SessionCloseOutcome,
+    SessionClosedEvent, SessionController, SessionCreatedEvent, SessionDeleteOutcome,
+    SessionDeleteStatus, SessionDeletedEvent, SessionId, SessionMeta, SessionMetadataUpdatedEvent,
+    SessionModelConfig, SessionModelPatch, SharedCommand, StatusBarItemProvider, StatusBarRegistry,
     StatusBarUpdatedEvent, StoreModelPatchOutcome, SubagentCompletedEvent, SubagentSpawnedEvent,
     TokenUsage, ToolCallCompletedEvent, ToolCallRequest, ToolCallResult, ToolCallStartedEvent,
     ToolOutputChunkEvent, TurnCancelOutcome, TurnCompletedEvent, TurnCompletionStatus, TurnId,
@@ -439,6 +440,40 @@ async fn official_stdio_client(
     let (client_reader, client_writer) = tokio::io::split(client_stream);
     (JsonClient::new(client_reader, client_writer), serve_task)
 }
+
+/// Starts one injected stdio-shaped connection with deliberately untrusted provenance.
+async fn unknown_stdio_client(
+    extension: &Arc<FrontendDaemonExtension>,
+    scope: &Scope,
+) -> (
+    DuplexJsonClient,
+    tokio::task::JoinHandle<CoreResult<()>>,
+) {
+    ensure_operation_id_issuer(scope);
+    let (client_stream, server_stream) = tokio::io::duplex(1 << 16);
+    let (server_reader, server_writer) = tokio::io::split(server_stream);
+    let inner = Arc::clone(&extension.inner);
+    let setup_work = extension
+        .inner
+        .ingress()
+        .try_admit()
+        .expect("admit test unknown connection");
+    let serve_scope = scope.clone();
+    let serve_task = spawn_gracefully(extension, scope, async move {
+        crate::rpc::serve_connection(
+            inner,
+            serve_scope,
+            server_reader,
+            server_writer,
+            setup_work,
+            crate::transport::ConnectionOrigin::Unknown,
+        )
+        .await
+    });
+    let (client_reader, client_writer) = tokio::io::split(client_stream);
+    (JsonClient::new(client_reader, client_writer), serve_task)
+}
+
 
 async fn gated_stdio_client(
     extension: &Arc<FrontendDaemonExtension>,
@@ -1044,6 +1079,7 @@ impl SharedCommand for SessionContextCommand {
             ),
             is_error: false,
             extra,
+            presentation: None,
         };
         if let Some(operation) = operation {
             let owner_scope = context
@@ -1061,6 +1097,133 @@ impl SharedCommand for SessionContextCommand {
             .await?;
         }
         Ok(output)
+    }
+}
+
+struct FixtureConfirmation;
+
+struct CallerFixtureCommand {
+    spec: CommandSpec,
+    calls: Arc<Mutex<Vec<String>>>,
+    operation_ids: Arc<Mutex<Vec<String>>>,
+}
+
+impl CallerFixtureCommand {
+    fn new(
+        calls: Arc<Mutex<Vec<String>>>,
+        operation_ids: Arc<Mutex<Vec<String>>>,
+    ) -> Self {
+        let actions = ["popup", "message", "mutate", "preview", "confirm"];
+        Self {
+            spec: CommandSpec {
+                name: "/config".to_string(),
+                aliases: vec!["/cfg".to_string()],
+                usage: "/config <action>".to_string(),
+                summary: "private caller-bound fixture".to_string(),
+                grammar: CommandGrammar {
+                    alternatives: actions
+                        .into_iter()
+                        .map(|action| CommandAlternative {
+                            arguments: vec![CommandArgSpec {
+                                name: "action".to_string(),
+                                kind: CommandArgKind::Literal {
+                                    value: action.to_string(),
+                                },
+                                cardinality: CommandArgCardinality::Required,
+                                candidate_source: None,
+                            }],
+                            input_policy: None,
+                        })
+                        .collect(),
+                },
+                input_policy: Default::default(),
+            },
+            calls,
+            operation_ids,
+        }
+    }
+
+    fn admitted_result(
+        &self,
+        scope: &Scope,
+        output: CommandOutput,
+    ) -> CoreResult<CallerCommandResult> {
+        let operation_id = scope
+            .service::<OperationIdIssuer>()
+            .expect("test operation ID issuer")
+            .issue()?;
+        lock_or_recover(&self.operation_ids).push(operation_id.as_str().to_string());
+        Ok(CallerCommandResult {
+            operation_id: Some(operation_id),
+            output,
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl CallerCommand for CallerFixtureCommand {
+    fn spec(&self) -> &CommandSpec {
+        &self.spec
+    }
+
+    async fn execute(
+        &self,
+        scope: &Scope,
+        caller: &mut CommandCaller,
+        _context: &CommandContext,
+        invocation: &CommandInvocation,
+    ) -> CoreResult<CallerCommandResult> {
+        let action = invocation
+            .arguments
+            .first()
+            .expect("fixture action argument")
+            .value
+            .as_str();
+        lock_or_recover(&self.calls).push(action.to_string());
+        match action {
+            "popup" => Ok(CallerCommandResult {
+                operation_id: None,
+                output: CommandOutput::presented(Presentation::popup("popup-safe"), false),
+            }),
+            "message" => Ok(CallerCommandResult {
+                operation_id: None,
+                output: CommandOutput::presented(Presentation::message("message-safe"), false),
+            }),
+            "mutate" => self.admitted_result(
+                scope,
+                CommandOutput::presented(Presentation::message("mutation-receipt"), false),
+            ),
+            "preview" => {
+                caller.insert(FixtureConfirmation);
+                Ok(CallerCommandResult {
+                    operation_id: None,
+                    output: CommandOutput::presented(
+                        Presentation::popup("confirmation-preview"),
+                        false,
+                    ),
+                })
+            }
+            "confirm" => {
+                if caller.take::<FixtureConfirmation>().is_some() {
+                    self.admitted_result(
+                        scope,
+                        CommandOutput::presented(
+                            Presentation::message("confirmation-receipt"),
+                            false,
+                        ),
+                    )
+                } else {
+                    Ok(CallerCommandResult {
+                        operation_id: None,
+                        output: CommandOutput::presented(
+                            Presentation::message("No confirmation is pending."),
+                            true,
+                        ),
+                    })
+                }
+            }
+            _ => unreachable!("fixture grammar contains only known actions"),
+        }
     }
 }
 
@@ -2487,7 +2650,7 @@ async fn command_rpc_classifies_queries_and_actions_from_parsed_arguments() {
     assert!(drop_spec.get("takes_argument").is_none());
     assert!(drop_spec.get("arg_kind").is_none());
     assert!(specs.iter().any(|spec| spec["name"].as_str() == Some("/help")));
-    assert!(!specs.iter().any(|spec| spec["name"] == json!("/config")));
+    assert!(specs.iter().any(|spec| spec["name"] == json!("/config")));
 
     let completion_id = client
         .send_request(
@@ -2597,6 +2760,11 @@ async fn command_rpc_classifies_queries_and_actions_from_parsed_arguments() {
         .expect("help content")
         .contains("/drop [<target> confirm | confirm]"));
 
+    assert!(help["result"]["content"]
+        .as_str()
+        .expect("help content")
+        .contains("/config"));
+
     scope.request_shutdown();
     finish_run(serve_task)
         .await
@@ -2611,31 +2779,294 @@ async fn command_rpc_handles_missing_registry() {
         ..DaemonConfig::default()
     };
     let scope = Scope::new_root(document(&config));
-    scope
-        .register_service::<dyn SessionController>(Arc::new(MockController::new(&scope)))
-        .expect("register session controller");
-    let (mut client, serve_task) = creator_client(&scope).await;
+    let extension = Arc::new(FrontendDaemonExtension::new());
+    initialize_daemon(&extension, &scope).await;
+    let (mut trusted, trusted_task) = official_stdio_client(&extension, &scope).await;
+    let (mut untrusted, untrusted_task) = unknown_stdio_client(&extension, &scope).await;
 
-    let list_id = client.send_request("command.list", json!({})).await;
-    let (list, _) = client.read_until_response(list_id).await;
-    assert_eq!(list["result"], json!([]));
+    let list_id = trusted.send_request("command.list", json!({})).await;
+    let (list, _) = trusted.read_until_response(list_id).await;
+    let trusted_specs = list["result"].as_array().expect("trusted command list");
+    assert_eq!(trusted_specs.len(), 1);
+    assert_eq!(trusted_specs[0]["name"], json!("/config"));
 
-    let complete_id = client
+    let complete_id = trusted
         .send_request("command.complete", json!({ "input": "/" }))
         .await;
-    let (complete, _) = client.read_until_response(complete_id).await;
-    assert_eq!(complete["result"]["candidates"], json!([]));
+    let (complete, _) = trusted.read_until_response(complete_id).await;
+    let trusted_candidates = complete["result"]["candidates"]
+        .as_array()
+        .expect("trusted completion candidates");
+    assert_eq!(trusted_candidates.len(), 1);
+    assert_eq!(trusted_candidates[0]["insert_text"], json!("/config"));
 
-    let execute_id = client
+    let help_id = trusted
         .send_request("command.execute", json!({ "input": "/help" }))
         .await;
-    let (execute, _) = client.read_until_response(execute_id).await;
-    assert_fixed_error(&execute, -32603, "Internal error");
+    let (help, _) = trusted.read_until_response(help_id).await;
+    assert_fixed_error(&help, -32603, "Internal error");
+    let unknown_id = trusted
+        .send_request("command.execute", json!({ "input": "/not-registered" }))
+        .await;
+    let (unknown, _) = trusted.read_until_response(unknown_id).await;
+    assert_fixed_error(&unknown, -32603, "Internal error");
+
+    let show_id = trusted
+        .send_request("command.execute", json!({ "input": "/config show" }))
+        .await;
+    let (show, _) = trusted.read_until_response(show_id).await;
+    assert!(show["result"].get("operation_id").is_none());
+    assert_eq!(show["result"]["presentation"]["target"], json!("message"));
+    assert_eq!(show["result"]["is_error"], json!(true));
+    assert_eq!(
+        show["result"]["content"],
+        json!("No safely presentable settings.")
+    );
+
+    let status_id = trusted
+        .send_request("command.execute", json!({ "input": "/config status" }))
+        .await;
+    let (status, _) = trusted.read_until_response(status_id).await;
+    assert!(status["result"].get("operation_id").is_none());
+    assert_eq!(status["result"]["presentation"]["target"], json!("message"));
+    assert_eq!(status["result"]["is_error"], json!(true));
+    assert_eq!(
+        status["result"]["content"],
+        json!("Configuration editor is unavailable.")
+    );
+
+    let untrusted_list_id = untrusted.send_request("command.list", json!({})).await;
+    let (untrusted_list, _) = untrusted.read_until_response(untrusted_list_id).await;
+    assert_eq!(untrusted_list["result"], json!([]));
+
+    let untrusted_complete_id = untrusted
+        .send_request("command.complete", json!({ "input": "/" }))
+        .await;
+    let (untrusted_complete, _) = untrusted.read_until_response(untrusted_complete_id).await;
+    assert_eq!(untrusted_complete["result"]["candidates"], json!([]));
+
+    let untrusted_help_id = untrusted
+        .send_request("command.execute", json!({ "input": "/help" }))
+        .await;
+    let (untrusted_help, _) = untrusted.read_until_response(untrusted_help_id).await;
+    assert_fixed_error(&untrusted_help, -32603, "Internal error");
+
+    let denied_id = untrusted
+        .send_request("command.execute", json!({ "input": "/config show" }))
+        .await;
+    let (denied, _) = untrusted.read_until_response(denied_id).await;
+    assert_fixed_error(&denied, -32000, "Operation failed");
 
     scope.request_shutdown();
-    finish_run(serve_task)
+    finish_run(trusted_task)
         .await
-        .expect("stdio connection shutdown");
+        .expect("trusted stdio connection shutdown");
+    finish_run(untrusted_task)
+        .await
+        .expect("untrusted connection shutdown");
+}
+
+// Spec: DMN-ACC-14 / PROTO-API-08 / CCM-ACC-02.
+#[tokio::test]
+async fn caller_commands_are_private_and_keep_confirmation_per_connection() {
+    let config = DaemonConfig {
+        transport: DaemonTransport::StdioNdjson,
+        ..DaemonConfig::default()
+    };
+    let scope = Scope::new_root(document(&config));
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let operation_ids = Arc::new(Mutex::new(Vec::new()));
+    let registry = Arc::new(CommandRegistry::new());
+    registry
+        .register_caller(Arc::new(CallerFixtureCommand::new(
+            Arc::clone(&calls),
+            Arc::clone(&operation_ids),
+        )))
+        .expect("register caller-bound fixture");
+    scope
+        .register_service::<CommandRegistry>(registry)
+        .expect("register command registry");
+    let extension = Arc::new(FrontendDaemonExtension::new());
+    initialize_daemon(&extension, &scope).await;
+    let (mut trusted, trusted_task) = official_stdio_client(&extension, &scope).await;
+    let (mut second, second_task) = official_stdio_client(&extension, &scope).await;
+    let (mut untrusted, untrusted_task) = unknown_stdio_client(&extension, &scope).await;
+
+    let (activity_scope, activity_notes) = trusted
+        .subscribe_global_events(&["activity.completed"])
+        .await;
+    assert_eq!(activity_scope["result"]["scope"], json!({ "global": true }));
+    assert!(activity_notes.is_empty());
+
+    let list_id = trusted.send_request("command.list", json!({})).await;
+    let (list, _) = trusted.read_until_response(list_id).await;
+    let specs = list["result"].as_array().expect("trusted command list");
+    assert!(specs.iter().any(|spec| spec["name"] == json!("/config")));
+    assert!(!specs.iter().any(|spec| spec["name"] == json!("/cfg")));
+
+    let complete_id = trusted
+        .send_request("command.complete", json!({ "input": "/" }))
+        .await;
+    let (complete, _) = trusted.read_until_response(complete_id).await;
+    assert!(complete["result"]["candidates"]
+        .as_array()
+        .expect("trusted completion candidates")
+        .iter()
+        .any(|candidate| candidate["insert_text"] == json!("/config")));
+
+    let help_id = trusted
+        .send_request("command.execute", json!({ "input": "/help" }))
+        .await;
+    let (help, _) = trusted.read_until_response(help_id).await;
+    let help_content = help["result"]["content"]
+        .as_str()
+        .expect("trusted help content");
+    assert!(help_content.contains("/config <action>"));
+    assert!(help_content.contains("private caller-bound fixture"));
+    assert!(!help_content.contains("/cfg"));
+
+    let unknown_list_id = untrusted.send_request("command.list", json!({})).await;
+    let (unknown_list, _) = untrusted.read_until_response(unknown_list_id).await;
+    assert!(!unknown_list["result"]
+        .as_array()
+        .expect("untrusted command list")
+        .iter()
+        .any(|spec| spec["name"] == json!("/config") || spec["aliases"] == json!(["/cfg"])));
+
+    let unknown_complete_id = untrusted
+        .send_request("command.complete", json!({ "input": "/" }))
+        .await;
+    let (unknown_complete, _) = untrusted.read_until_response(unknown_complete_id).await;
+    assert!(!unknown_complete["result"]["candidates"]
+        .as_array()
+        .expect("untrusted completion candidates")
+        .iter()
+        .any(|candidate| candidate["insert_text"] == json!("/config")
+            || candidate["insert_text"] == json!("/cfg")));
+
+    let unknown_help_id = untrusted
+        .send_request("command.execute", json!({ "input": "/help" }))
+        .await;
+    let (unknown_help, _) = untrusted.read_until_response(unknown_help_id).await;
+    let unknown_help_content = unknown_help["result"]["content"]
+        .as_str()
+        .expect("untrusted help content");
+    assert!(!unknown_help_content.contains("/config"));
+    assert!(!unknown_help_content.contains("/cfg"));
+
+    for input in ["/config popup", "/cfg message"] {
+        let denied_id = untrusted
+            .send_request("command.execute", json!({ "input": input }))
+            .await;
+        let (denied, _) = untrusted.read_until_response(denied_id).await;
+        assert_fixed_error(&denied, -32000, "Operation failed");
+    }
+
+    let popup_id = trusted
+        .send_request("command.execute", json!({ "input": "/cfg popup" }))
+        .await;
+    let (popup, popup_notes) = trusted.read_until_response(popup_id).await;
+    assert_eq!(popup["result"]["content"], json!("popup-safe"));
+    assert_eq!(popup["result"]["presentation"]["target"], json!("popup"));
+    assert_eq!(popup["result"]["presentation"]["template"], json!("popup-safe"));
+    assert!(popup["result"].get("operation_id").is_none());
+    assert!(popup_notes.is_empty());
+
+    let message_id = trusted
+        .send_request("command.execute", json!({ "input": "/config message" }))
+        .await;
+    let (message, message_notes) = trusted.read_until_response(message_id).await;
+    assert_eq!(message["result"]["content"], json!("message-safe"));
+    assert_eq!(message["result"]["presentation"]["target"], json!("message"));
+    assert!(message["result"].get("operation_id").is_none());
+    assert!(message_notes.is_empty());
+
+    let mutate_id = trusted
+        .send_request("command.execute", json!({ "input": "/config mutate" }))
+        .await;
+    let (mutate, mutate_notes) = trusted.read_until_response(mutate_id).await;
+    let mutation_operation = assert_operation_envelope(&mutate).to_string();
+    assert_eq!(mutate["result"]["outcome"]["content"], json!("mutation-receipt"));
+    assert_eq!(
+        mutate["result"]["outcome"]["presentation"]["target"],
+        json!("message")
+    );
+    assert_eq!(
+        lock_or_recover(&operation_ids).as_slice(),
+        &[mutation_operation.clone()]
+    );
+    assert!(mutate_notes.is_empty(), "caller receipts do not publish activity");
+
+    let preview_id = trusted
+        .send_request("command.execute", json!({ "input": "/config preview" }))
+        .await;
+    let (preview, preview_notes) = trusted.read_until_response(preview_id).await;
+    assert!(preview["result"].get("operation_id").is_none());
+    assert_eq!(preview["result"]["presentation"]["target"], json!("popup"));
+    assert!(preview_notes.is_empty());
+
+    let other_confirm_id = second
+        .send_request("command.execute", json!({ "input": "/cfg confirm" }))
+        .await;
+    let (other_confirm, other_confirm_notes) = second.read_until_response(other_confirm_id).await;
+    assert!(other_confirm["result"].get("operation_id").is_none());
+    assert_eq!(other_confirm["result"]["is_error"], json!(true));
+    assert!(other_confirm_notes.is_empty());
+
+    let confirm_id = trusted
+        .send_request("command.execute", json!({ "input": "/config confirm" }))
+        .await;
+    let (confirm, confirm_notes) = trusted.read_until_response(confirm_id).await;
+    let confirmation_operation = assert_operation_envelope(&confirm).to_string();
+    assert_ne!(mutation_operation, confirmation_operation);
+    assert_eq!(
+        confirm["result"]["outcome"]["presentation"]["target"],
+        json!("message")
+    );
+    assert_eq!(
+        lock_or_recover(&operation_ids).as_slice(),
+        &[mutation_operation, confirmation_operation]
+    );
+    assert!(confirm_notes.is_empty(), "caller receipts do not publish activity");
+
+    let calls_before_idless = lock_or_recover(&calls).len();
+    trusted
+        .write_frame(&json!({
+            "jsonrpc": "2.0",
+            "method": "command.execute",
+            "params": { "input": "/config mutate" }
+        }))
+        .await;
+    let health_id = trusted.send_request("health", json!({})).await;
+    let (health, health_notes) = trusted.read_until_response(health_id).await;
+    assert_eq!(health["result"]["status"], json!("ok"));
+    assert!(health_notes.is_empty());
+    assert_eq!(lock_or_recover(&calls).len(), calls_before_idless);
+
+    let unknown_idless_calls = lock_or_recover(&calls).len();
+    untrusted
+        .write_frame(&json!({
+            "jsonrpc": "2.0",
+            "method": "command.execute",
+            "params": { "input": "/cfg mutate" }
+        }))
+        .await;
+    let health_id = untrusted.send_request("health", json!({})).await;
+    let (health, health_notes) = untrusted.read_until_response(health_id).await;
+    assert_eq!(health["result"]["status"], json!("ok"));
+    assert!(health_notes.is_empty());
+    assert_eq!(lock_or_recover(&calls).len(), unknown_idless_calls);
+
+    scope.request_shutdown();
+    finish_run(trusted_task)
+        .await
+        .expect("trusted stdio connection shutdown");
+    finish_run(second_task)
+        .await
+        .expect("second trusted connection shutdown");
+    finish_run(untrusted_task)
+        .await
+        .expect("untrusted connection shutdown");
 }
 
 // Spec: DMN-ACC-13.
@@ -4320,6 +4751,162 @@ async fn event_subscriptions_are_explicit_scoped_and_retain_deletion_only_access
     finish_run(run_task).await.expect("graceful daemon shutdown");
 }
 
+// Spec: DMN-ACC-06 / DMN-ACC-14.
+#[tokio::test]
+async fn frontend_presentation_is_exact_live_session_scoped_and_unsubscribable() {
+    let config = DaemonConfig {
+        transport: DaemonTransport::StdioNdjson,
+        ..DaemonConfig::default()
+    };
+    let scope = Scope::new_root(document(&config));
+    let controller = Arc::new(MockController::new(&scope));
+    scope
+        .register_service::<dyn SessionController>(controller.clone())
+        .expect("register session controller");
+    let extension = Arc::new(FrontendDaemonExtension::new());
+    initialize_daemon(&extension, &scope).await;
+    let (mut client, serve_task) = official_stdio_client(&extension, &scope).await;
+    let (mut untrusted, untrusted_task) = unknown_stdio_client(&extension, &scope).await;
+    let session_id = client.create_session("presentation-target").await;
+    let other_session_id = client.create_session("presentation-other").await;
+    let session_scope = controller
+        .session_scope(&SessionId::new(session_id.clone()))
+        .expect("selected live session scope");
+    let other_scope = controller
+        .session_scope(&SessionId::new(other_session_id.clone()))
+        .expect("other live session scope");
+
+    let (global, _) = client
+        .subscribe_global_events(&["frontend.presentation"])
+        .await;
+    assert_fixed_error(&global, -32602, "Invalid params");
+
+    let denied_subscribe_id = untrusted
+        .send_request(
+            "events.subscribe",
+            json!({
+                "session_id": session_id,
+                "events": ["frontend.presentation"]
+            }),
+        )
+        .await;
+    let (denied_subscribe, _) = untrusted.read_until_response(denied_subscribe_id).await;
+    assert_fixed_error(&denied_subscribe, -32000, "Operation failed");
+
+    let (subscribe, subscribe_notes) = client
+        .subscribe_session_events(&session_id, &["frontend.presentation"])
+        .await;
+    assert_eq!(
+        subscribe["result"],
+        json!({
+            "scope": { "session_id": session_id },
+            "events": ["frontend.presentation"]
+        })
+    );
+    assert!(subscribe_notes.is_empty());
+
+    for (source, payload_session, template) in [
+        (&other_scope, session_id.as_str(), "other-scope-payload-spoof"),
+        (&scope, session_id.as_str(), "root-scope-payload-spoof"),
+        (&other_scope, other_session_id.as_str(), "other-session"),
+    ] {
+        source
+            .event_bus()
+            .publish(
+                &topics::FRONTEND_PRESENTATION,
+                source,
+                "frontend_daemon_presentation_test",
+                None,
+                FrontendPresentationEvent {
+                    session_id: SessionId::new(payload_session.to_string()),
+                    presentation: Presentation::message(template),
+                },
+            )
+            .await
+            .expect("publish scoped-presentation eligibility probe");
+    }
+
+    let presentation = Presentation::popup("selected-session {literal}");
+    let expected_content = presentation.plain_text();
+    session_scope
+        .event_bus()
+        .publish(
+            &topics::FRONTEND_PRESENTATION,
+            &session_scope,
+            "frontend_daemon_presentation_test",
+            None,
+            FrontendPresentationEvent {
+                session_id: SessionId::new(session_id.clone()),
+                presentation: presentation.clone(),
+            },
+        )
+        .await
+        .expect("publish selected live-session presentation");
+    extension
+        .quiesce(&scope, QuiescePhase::DrainObservers)
+        .await
+        .expect("drain presentation events");
+
+    let notification = client.read_next_frame().await;
+    assert_eq!(notification["method"], json!("frontend.presentation"));
+    assert_eq!(
+        notification["params"],
+        json!({
+            "session_id": session_id,
+            "presentation": {
+                "target": "popup",
+                "template": "selected-session {literal}"
+            },
+            "content": expected_content
+        })
+    );
+
+    let (unsubscribe, unsubscribe_notes) = client
+        .unsubscribe_session_events(&session_id, &["frontend.presentation"])
+        .await;
+    assert_eq!(
+        unsubscribe["result"],
+        json!({
+            "scope": { "session_id": session_id },
+            "events": ["frontend.presentation"]
+        })
+    );
+    assert!(unsubscribe_notes.is_empty());
+
+    session_scope
+        .event_bus()
+        .publish(
+            &topics::FRONTEND_PRESENTATION,
+            &session_scope,
+            "frontend_daemon_presentation_test",
+            None,
+            FrontendPresentationEvent {
+                session_id: SessionId::new(session_id.clone()),
+                presentation: Presentation::message("after-unsubscribe"),
+            },
+        )
+        .await
+        .expect("publish post-unsubscribe presentation");
+    extension
+        .quiesce(&scope, QuiescePhase::DrainObservers)
+        .await
+        .expect("drain post-unsubscribe event");
+    let health_id = client.send_request("health", json!({})).await;
+    let (health, health_notes) = client.read_until_response(health_id).await;
+    assert_eq!(health["result"]["status"], json!("ok"));
+    assert!(health_notes
+        .iter()
+        .all(|frame| frame["method"] != json!("frontend.presentation")));
+
+    scope.request_shutdown();
+    finish_run(serve_task)
+        .await
+        .expect("presentation stdio connection shutdown");
+    finish_run(untrusted_task)
+        .await
+        .expect("untrusted presentation connection shutdown");
+}
+
 #[tokio::test]
 async fn unsubscribe_waits_for_the_current_write_and_purges_queued_session_frames() {
     let config = DaemonConfig {
@@ -4483,6 +5070,211 @@ async fn unsubscribe_waits_for_the_current_write_and_purges_queued_session_frame
     finish_run(serve_task)
         .await
         .expect("stdio unsubscribe connection shutdown");
+}
+// Spec: DMN-ACC-06 / DMN-ACC-14.
+#[tokio::test]
+async fn queued_frontend_presentations_are_dropped_after_session_close_or_generation_change() {
+    let config = DaemonConfig {
+        transport: DaemonTransport::StdioNdjson,
+        ..DaemonConfig::default()
+    };
+    let scope = Scope::new_root(document(&config));
+    let controller = Arc::new(MockController::new(&scope));
+    scope
+        .register_service::<dyn SessionController>(controller.clone())
+        .expect("register session controller");
+    let extension = Arc::new(FrontendDaemonExtension::new());
+    initialize_daemon(&extension, &scope).await;
+    let write_gate = Arc::new(TestWriteGate::default());
+    let (mut client, serve_task) =
+        gated_stdio_client(&extension, &scope, Arc::clone(&write_gate)).await;
+
+    let closed_session_id = client.create_session("presentation-close-target").await;
+    let generation_session_id = client.create_session("presentation-generation-target").await;
+    let marker_session_id = client.create_session("presentation-marker").await;
+    let closed_scope = controller
+        .session_scope(&SessionId::new(closed_session_id.clone()))
+        .expect("live close-target session scope");
+    let generation_scope = controller
+        .session_scope(&SessionId::new(generation_session_id.clone()))
+        .expect("live generation-target session scope");
+    let marker_scope = controller
+        .session_scope(&SessionId::new(marker_session_id.clone()))
+        .expect("live marker session scope");
+    for session_id in [
+        &closed_session_id,
+        &generation_session_id,
+        &marker_session_id,
+    ] {
+        let (subscribe, notifications) = client
+            .subscribe_session_events(session_id, &["frontend.presentation"])
+            .await;
+        assert_eq!(
+            subscribe["result"]["scope"],
+            json!({ "session_id": session_id })
+        );
+        assert!(notifications.is_empty());
+    }
+
+    write_gate.arm_next_write();
+    let close_health_id = client.send_request("health", json!({})).await;
+    tokio::time::timeout(Duration::from_secs(5), write_gate.entered.acquire())
+        .await
+        .expect("writer did not reach the close-case gate")
+        .expect("writer gate closed")
+        .forget();
+
+    closed_scope
+        .event_bus()
+        .publish(
+            &topics::FRONTEND_PRESENTATION,
+            &closed_scope,
+            "frontend_daemon_stale_presentation_test",
+            None,
+            FrontendPresentationEvent {
+                session_id: SessionId::new(closed_session_id.clone()),
+                presentation: Presentation::message("queued-before-close"),
+            },
+        )
+        .await
+        .expect("publish queued presentation for closing session");
+    extension
+        .quiesce(&scope, QuiescePhase::DrainObservers)
+        .await
+        .expect("enqueue close-case presentation");
+    lock_or_recover(&controller.live_scopes).remove(&closed_session_id);
+    closed_scope
+        .event_bus()
+        .publish(
+            &topics::SESSION_CLOSED,
+            &closed_scope,
+            "frontend_daemon_stale_presentation_test",
+            None,
+            rcode_protocol::SessionClosedEvent {
+                session_id: SessionId::new(closed_session_id.clone()),
+                reason: "closed-before-write".to_string(),
+                operation_id: None,
+            },
+        )
+        .await
+        .expect("publish close for queued presentation target");
+    extension
+        .quiesce(&scope, QuiescePhase::DrainObservers)
+        .await
+        .expect("drain close before releasing writer");
+    marker_scope
+        .event_bus()
+        .publish(
+            &topics::FRONTEND_PRESENTATION,
+            &marker_scope,
+            "frontend_daemon_stale_presentation_test",
+            None,
+            FrontendPresentationEvent {
+                session_id: SessionId::new(marker_session_id.clone()),
+                presentation: Presentation::message("after-close"),
+            },
+        )
+        .await
+        .expect("publish close-case marker");
+    extension
+        .quiesce(&scope, QuiescePhase::DrainObservers)
+        .await
+        .expect("enqueue close-case marker");
+
+    write_gate.release();
+    let (close_health, close_health_notes) = client.read_until_response(close_health_id).await;
+    assert_eq!(close_health["result"]["status"], json!("ok"));
+    let mut close_frames = close_health_notes;
+    loop {
+        let frame = client.read_next_frame().await;
+        let is_marker = frame["method"] == json!("frontend.presentation")
+            && frame["params"]["session_id"] == json!(marker_session_id)
+            && frame["params"]["presentation"]["template"] == json!("after-close");
+        close_frames.push(frame);
+        if is_marker {
+            break;
+        }
+    }
+    assert!(
+        close_frames
+            .iter()
+            .all(|frame| frame["params"]["session_id"] != json!(closed_session_id)),
+        "a queued presentation must not survive its session closing"
+    );
+
+    write_gate.arm_next_write();
+    let generation_health_id = client.send_request("health", json!({})).await;
+    tokio::time::timeout(Duration::from_secs(5), write_gate.entered.acquire())
+        .await
+        .expect("writer did not reach the generation-case gate")
+        .expect("writer gate closed")
+        .forget();
+    generation_scope
+        .event_bus()
+        .publish(
+            &topics::FRONTEND_PRESENTATION,
+            &generation_scope,
+            "frontend_daemon_stale_presentation_test",
+            None,
+            FrontendPresentationEvent {
+                session_id: SessionId::new(generation_session_id.clone()),
+                presentation: Presentation::popup("queued-before-generation-change"),
+            },
+        )
+        .await
+        .expect("publish queued presentation for old generation");
+    extension
+        .quiesce(&scope, QuiescePhase::DrainObservers)
+        .await
+        .expect("enqueue generation-case presentation");
+    let replacement_scope =
+        controller.replace_session_scope(&SessionId::new(generation_session_id.clone()));
+    assert_ne!(generation_scope.id(), replacement_scope.id());
+    marker_scope
+        .event_bus()
+        .publish(
+            &topics::FRONTEND_PRESENTATION,
+            &marker_scope,
+            "frontend_daemon_stale_presentation_test",
+            None,
+            FrontendPresentationEvent {
+                session_id: SessionId::new(marker_session_id.clone()),
+                presentation: Presentation::message("after-generation-change"),
+            },
+        )
+        .await
+        .expect("publish generation-case marker");
+    extension
+        .quiesce(&scope, QuiescePhase::DrainObservers)
+        .await
+        .expect("enqueue generation-case marker");
+
+    write_gate.release();
+    let (generation_health, generation_health_notes) =
+        client.read_until_response(generation_health_id).await;
+    assert_eq!(generation_health["result"]["status"], json!("ok"));
+    let mut generation_frames = generation_health_notes;
+    loop {
+        let frame = client.read_next_frame().await;
+        let is_marker = frame["method"] == json!("frontend.presentation")
+            && frame["params"]["session_id"] == json!(marker_session_id)
+            && frame["params"]["presentation"]["template"] == json!("after-generation-change");
+        generation_frames.push(frame);
+        if is_marker {
+            break;
+        }
+    }
+    assert!(
+        generation_frames
+            .iter()
+            .all(|frame| frame["params"]["session_id"] != json!(generation_session_id)),
+        "a queued presentation must not survive a target-session generation change"
+    );
+
+    scope.request_shutdown();
+    finish_run(serve_task)
+        .await
+        .expect("stdio stale-presentation connection shutdown");
 }
 
 // --- DMN-API-03 / DMN-ACC-15: local session/status RPC contract ---
@@ -7126,7 +7918,9 @@ async fn unknown_injected_transport_denies_local_methods_and_idless_attach() {
     scope
         .register_service::<dyn SessionController>(controller.clone())
         .expect("register session controller");
-    let (mut client, run_task) = creator_client(&scope).await;
+    let extension = Arc::new(FrontendDaemonExtension::new());
+    initialize_daemon(&extension, &scope).await;
+    let (mut client, run_task) = unknown_stdio_client(&extension, &scope).await;
     let methods = [
         ("session.stored.list", json!({})),
         ("session.attach", json!({ "session_id": "private-session-id" })),
@@ -7157,7 +7951,7 @@ async fn unknown_injected_transport_denies_local_methods_and_idless_attach() {
     let malformed_metrics = client
         .send_request(
             "turn.metrics.list",
-            json!(["private-session-id", "cursor", 1]),
+            json!({ "session_id": ["private-session-id"] }),
         )
         .await;
     let (malformed_error, notifications) = client.read_until_response(malformed_metrics).await;
@@ -7170,7 +7964,13 @@ async fn unknown_injected_transport_denies_local_methods_and_idless_attach() {
     assert!(!malformed_error.to_string().contains("private-session-id"));
 
     let malformed_turn_status = client
-        .send_request("status.turn.get", json!(["private-session-id", "private-record-id"]))
+        .send_request(
+            "status.turn.get",
+            json!({
+                "session_id": "private-session-id",
+                "record_id": ["private-record-id"]
+            }),
+        )
         .await;
     let (malformed_turn_error, notifications) =
         client.read_until_response(malformed_turn_status).await;
@@ -7215,7 +8015,10 @@ async fn unknown_injected_transport_denies_local_methods_and_idless_attach() {
         .write_frame(&json!({
             "jsonrpc": "2.0",
             "method": "status.turn.get",
-            "params": ["private-session-id", "private-record-id"]
+            "params": {
+                "session_id": "private-session-id",
+                "record_id": "private-record-id"
+            }
         }))
         .await;
     let health_id = client.send_request("health", json!({})).await;
@@ -10563,4 +11366,278 @@ fn transport_comparator_stays_lexical_and_ignores_hot_unit_string_fields() {
         .expect("raw path spellings compare lexically"),
         "the comparator must not expand a leading home reference"
     );
+}
+
+fn config_caller_test_document() -> &'static str {
+    r#"
+[config_loader]
+watch_enabled = false
+debounce_ms = 20
+
+[frontend.daemon]
+transport = { type = "stdio_ndjson" }
+max_connections = 8
+max_frame_bytes = 1048576
+max_requests_per_second = 1000
+max_request_burst = 1000
+schedules = []
+
+"#
+}
+
+// Spec: DMN-ACC-14 / CCM-ACC-03.
+#[test]
+fn caller_confirmation_is_connection_scoped_and_ingress_armed() {
+    let config_dir = tempfile::tempdir().expect("create isolated caller config directory");
+    let config_path = config_dir.path().join("rcode.toml");
+    std::fs::write(&config_path, config_caller_test_document())
+        .expect("write isolated caller config");
+    let child_cwd = tempfile::tempdir().expect("create isolated caller child working directory");
+    let current_exe = std::env::current_exe().expect("current test binary");
+    let output = std::process::Command::new(current_exe)
+        .arg("--exact")
+        .arg("--ignored")
+        .arg("--nocapture")
+        .arg("--test-threads=1")
+        .arg("tests::caller_confirmation_is_connection_scoped_and_ingress_armed_helper")
+        .env_clear()
+        .env("RCODE_CONFIG", &config_path)
+        .env("RCODE__FRONTEND__DAEMON__MAX_REQUESTS_PER_SECOND", "999")
+        .env("TMPDIR", child_cwd.path())
+        .current_dir(child_cwd.path())
+        .output()
+        .expect("launch isolated caller confirmation helper");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "caller confirmation helper failed with {}:\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        output.status
+    );
+    let persisted = std::fs::read_to_string(&config_path)
+        .expect("read isolated caller config after child completion");
+    assert!(persisted.contains("max_requests_per_second = 1001"));
+}
+
+#[tokio::test]
+#[ignore = "launched by caller_confirmation_is_connection_scoped_and_ingress_armed"]
+async fn caller_confirmation_is_connection_scoped_and_ingress_armed_helper() {
+    let config_path = std::env::var("RCODE_CONFIG")
+        .expect("parent provides the isolated RCODE_CONFIG path");
+    let test_override = "RCODE__FRONTEND__DAEMON__MAX_REQUESTS_PER_SECOND";
+    assert_eq!(std::env::var(test_override).as_deref(), Ok("999"));
+    assert!(std::env::vars_os().all(|(name, _)| {
+        let name = name.to_string_lossy();
+        !name.starts_with("RCODE__") || name == test_override
+    }));
+    assert!(std::env::var_os("HOME").is_none());
+
+    let loader = rcode_config_loader::create_extension().expect("real config loader factory");
+    let daemon = Arc::new(FrontendDaemonExtension::new());
+    let daemon_extension: Arc<dyn Extension> = daemon.clone();
+    let engine = EngineBuilder::new()
+        .with_root_checkpoint_participation(CheckpointParticipation::Stateless)
+        .register_arc(loader.clone())
+        .expect("register real config loader")
+        .register_arc(daemon_extension)
+        .expect("register real frontend daemon")
+        .build()
+        .expect("build real caller test composition");
+    let root = engine.root_scope();
+    let backend_service: Arc<dyn CheckpointBackend> =
+        Arc::new(InMemoryCheckpointBackend::new());
+    root.register_service::<dyn CheckpointBackend>(backend_service)
+        .expect("register in-memory checkpoint backend");
+    let engine = Arc::new(engine);
+    engine
+        .init()
+        .await
+        .expect("initialize config-loader and daemon composition");
+
+    let gate = Arc::new(TestWriteGate::default());
+    let (mut client, serve_task) =
+        gated_stdio_client(&daemon, &root, Arc::clone(&gate)).await;
+    let (other_stream, other_server) = tokio::io::duplex(1 << 16);
+    let (other_reader, other_writer) = tokio::io::split(other_server);
+    let other_inner = Arc::clone(&daemon.inner);
+    let other_work = daemon
+        .inner
+        .ingress()
+        .try_admit()
+        .expect("admit second official test connection");
+    let other_scope = root.clone();
+    let other_task = tokio::spawn(async move {
+        crate::rpc::serve_connection(
+            other_inner,
+            other_scope,
+            other_reader,
+            other_writer,
+            other_work,
+            crate::transport::ConnectionOrigin::Stdio,
+        )
+        .await
+    });
+    let (other_reader, other_writer) = tokio::io::split(other_stream);
+    let mut other = JsonClient::new(other_reader, other_writer);
+
+    let (activity_subscribe, activity_notes) = client
+        .subscribe_global_events(&["activity.completed"])
+        .await;
+    assert_eq!(
+        activity_subscribe["result"]["scope"],
+        json!({ "global": true })
+    );
+    assert!(activity_notes.is_empty());
+
+    let set_id = client
+        .send_request(
+            "command.execute",
+            json!({
+                "input": "/config set frontend.daemon.max_requests_per_second 1001"
+            }),
+        )
+        .await;
+    let (set, mut set_notes) = client.read_until_response(set_id).await;
+    let set_operation = assert_operation_envelope(&set).to_string();
+    assert_eq!(
+        set["result"]["outcome"]["presentation"]["target"],
+        json!("message")
+    );
+    assert_eq!(set["result"]["outcome"]["is_error"], json!(false));
+    let set_content = set["result"]["outcome"]["content"]
+        .as_str()
+        .expect("private config edit receipt");
+    assert!(!set_content.contains("frontend.daemon.max_requests_per_second"));
+    assert!(!set_content.contains("1001"));
+    daemon
+        .quiesce(&root, QuiescePhase::DrainObservers)
+        .await
+        .expect("drain Loader set activity");
+    while set_notes.is_empty() {
+        set_notes.push(client.read_next_frame().await);
+    }
+    assert_eq!(set_notes.len(), 1);
+    assert_eq!(set_notes[0]["method"], json!("activity.completed"));
+    assert_eq!(set_notes[0]["params"]["operation_id"], json!(set_operation));
+    assert_eq!(set_notes[0]["params"]["kind"], json!("config.edit"));
+    assert_eq!(set_notes[0]["params"]["status"], json!("succeeded"));
+
+    gate.arm_next_write();
+    let preview_id = client
+        .send_request("command.execute", json!({ "input": "/config save" }))
+        .await;
+    tokio::time::timeout(Duration::from_secs(5), gate.entered.acquire())
+        .await
+        .expect("save preview did not reach the gated writer")
+        .expect("writer gate closed")
+        .forget();
+
+    let dispatch_gate = TestDispatchGate::new();
+    daemon.set_handler_dispatch_gate_for_test(Arc::clone(&dispatch_gate));
+    let pipelined_confirm_id = client
+        .send_request(
+            "command.execute",
+            json!({ "input": "/config save confirm" }),
+        )
+        .await;
+    tokio::time::timeout(Duration::from_secs(5), dispatch_gate.entered.acquire())
+        .await
+        .expect("pipelined confirmation was not admitted")
+        .expect("dispatch gate closed")
+        .forget();
+    dispatch_gate.proceed.add_permits(1);
+    gate.release();
+
+    let (responses, pipeline_notes) = client
+        .read_until_responses(&[preview_id, pipelined_confirm_id])
+        .await;
+    assert!(pipeline_notes.is_empty());
+    let preview = responses
+        .iter()
+        .find(|response| response["id"] == json!(preview_id))
+        .expect("preview response");
+    assert!(preview["result"].get("operation_id").is_none());
+    assert_eq!(preview["result"]["presentation"]["target"], json!("popup"));
+    let preview_content = preview["result"]["content"]
+        .as_str()
+        .expect("value-free save confirmation preview");
+    assert!(preview_content.contains("Save confirmation required:"));
+    assert!(!preview_content.contains("frontend.daemon.max_requests_per_second"));
+    assert!(!preview_content.contains("1001"));
+    let pipelined_confirm = responses
+        .iter()
+        .find(|response| response["id"] == json!(pipelined_confirm_id))
+        .expect("pipelined confirmation response");
+    assert_fixed_error(&pipelined_confirm, -32000, "Operation failed");
+    assert!(pipelined_confirm.get("result").is_none());
+    assert!(std::fs::read_to_string(&config_path)
+        .expect("read config before accepted confirmation")
+        .contains("max_requests_per_second = 1000"));
+    // The daemon-wide dispatch gate also parks the next request on the other connection.
+    dispatch_gate.proceed.add_permits(1);
+
+    let other_confirm_id = other
+        .send_request(
+            "command.execute",
+            json!({ "input": "/config save confirm" }),
+        )
+        .await;
+    let (other_confirm, other_confirm_notes) = other.read_until_response(other_confirm_id).await;
+    assert_fixed_error(&other_confirm, -32000, "Operation failed");
+    assert!(other_confirm.get("result").is_none());
+    assert!(other_confirm_notes.is_empty());
+    dispatch_gate.proceed.add_permits(1);
+
+    let confirm_id = client
+        .send_request(
+            "command.execute",
+            json!({ "input": "/config save confirm" }),
+        )
+        .await;
+    let (confirm, mut confirm_notes) = client.read_until_response(confirm_id).await;
+    let confirm_operation = assert_operation_envelope(&confirm).to_string();
+    assert_ne!(set_operation, confirm_operation);
+    assert_eq!(confirm["result"]["outcome"]["is_error"], json!(false));
+    assert_eq!(confirm["result"]["outcome"]["presentation"]["target"], json!("message"));
+    let confirm_content = confirm["result"]["outcome"]["content"]
+        .as_str()
+        .expect("value-free save receipt");
+    assert!(!confirm_content.contains("frontend.daemon.max_requests_per_second"));
+    assert!(!confirm_content.contains("1001"));
+    daemon
+        .quiesce(&root, QuiescePhase::DrainObservers)
+        .await
+        .expect("drain Loader save activity");
+    while confirm_notes.is_empty() {
+        confirm_notes.push(client.read_next_frame().await);
+    }
+    assert_eq!(confirm_notes.len(), 1);
+    assert_eq!(confirm_notes[0]["method"], json!("activity.completed"));
+    assert_eq!(confirm_notes[0]["params"]["operation_id"], json!(confirm_operation));
+    assert_eq!(confirm_notes[0]["params"]["kind"], json!("config.save"));
+    assert_eq!(confirm_notes[0]["params"]["status"], json!("succeeded"));
+
+    root.request_shutdown();
+    finish_run(serve_task)
+        .await
+        .expect("gated primary daemon connection shutdown");
+    other_task
+        .await
+        .expect("second connection task panicked")
+        .expect("second daemon connection shutdown");
+    for phase in [
+        QuiescePhase::StopIngress,
+        QuiescePhase::DrainProducers,
+        QuiescePhase::DrainObservers,
+    ] {
+        loader
+            .quiesce(&root, phase)
+            .await
+            .expect("quiesce isolated config loader");
+    }
+    loader
+        .shutdown(&root)
+        .await
+        .expect("shut down isolated config loader");
+    drop(engine);
 }

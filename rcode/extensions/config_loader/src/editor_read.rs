@@ -143,7 +143,11 @@ impl LoaderCore {
             let Ok(path) = key.path().to_core_path() else {
                 continue;
             };
-            candidates.push(SafePathCandidate { path, key });
+            candidates.push(SafePathCandidate {
+                path,
+                key,
+                description: metadata.description(),
+            });
         }
         Ok(candidates)
     }

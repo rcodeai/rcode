@@ -28,16 +28,17 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use ratatui::{Frame, Terminal};
 use rcode_core::{CoreError, CoreResult, ScopeId};
 use rcode_protocol::{
-    AgentId, CommandCompletionContext, CompletionSession,
-    LlmThinkingChunkEvent, SessionId, SessionReplay, SessionReplayChildReply, ThinkingDisplay,
-    TurnDisplayAnchor, TurnDisplayAnchorKind, TurnId, TurnMetricsView, THINKING_DISPLAY_KEY,
+    AgentId, CommandCompletionContext, CompletionSession, CommandOutput,
+    LlmThinkingChunkEvent, PresentationTarget, SessionId, SessionReplay, SessionReplayChildReply,
+    ThinkingDisplay, TurnDisplayAnchor, TurnDisplayAnchorKind, TurnId, TurnMetricsView,
+    THINKING_DISPLAY_KEY,
 };
 use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::IsTerminal;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::path::PathBuf;
 use std::ops::Range;
 use std::time::Duration;
@@ -205,6 +206,74 @@ fn parse_styled_text(
     }
     rendered.width = str_display_width(&rendered.text);
     rendered
+}
+
+fn push_safe_presentation_text(rendered: &mut StyledText, text: &str, style: Style) {
+    let mut start = 0;
+    for (index, character) in text.char_indices() {
+        if character == '\n'
+            || (!character.is_control() && !matches!(character, '\u{2028}' | '\u{2029}'))
+        {
+            continue;
+        }
+        if start < index {
+            rendered.push(&text[start..index], style);
+        }
+        let escaped = format!("\\u{{{:X}}}", character as u32);
+        rendered.push(&escaped, style);
+        start = index + character.len_utf8();
+    }
+    if start < text.len() {
+        rendered.push(&text[start..], style);
+    }
+}
+
+fn parse_presentation(template: &str) -> StyledText {
+    let mut rendered = StyledText::default();
+    let mut style = Style::default();
+    for token in rcode_protocol::scan_status_template(template) {
+        match token {
+            rcode_protocol::StatusTemplateToken::Literal(text) => {
+                push_safe_presentation_text(&mut rendered, text, style)
+            }
+            rcode_protocol::StatusTemplateToken::EscapedBrace(brace) => {
+                let mut encoded = [0; 4];
+                rendered.push(brace.encode_utf8(&mut encoded), style);
+            }
+            rcode_protocol::StatusTemplateToken::Placeholder(key) => {
+                rendered.push("{", style);
+                push_safe_presentation_text(&mut rendered, key, style);
+                rendered.push("}", style);
+            }
+            rcode_protocol::StatusTemplateToken::Style(style_tag) => {
+                apply_status_template_style(style_tag, &mut style);
+            }
+        }
+    }
+    rendered.width = str_display_width(&rendered.text);
+    rendered
+}
+
+fn styled_plain_text(text: &str, style: Style) -> StyledText {
+    let mut rendered = StyledText::default();
+    push_safe_presentation_text(&mut rendered, text, style);
+    rendered.width = str_display_width(&rendered.text);
+    rendered
+}
+
+fn styled_text_range_line<'a>(styled: &'a StyledText, range: &Range<usize>) -> Line<'a> {
+    let start = range.start.min(styled.text.len());
+    let end = range.end.min(styled.text.len());
+    let spans = styled
+        .spans
+        .iter()
+        .filter_map(|span| {
+            let start = span.start.max(start);
+            let end = span.end.min(end);
+            (start < end).then(|| Span::styled(&styled.text[start..end], span.style))
+        })
+        .collect::<Vec<_>>();
+    Line::from(spans)
 }
 
 
@@ -699,9 +768,10 @@ struct TuiLine {
     rows: Option<Vec<markdown::Item>>,
     carry: markdown::Carry,
     hidden: bool,
-    private_role: Option<crate::config_editor::PrivateRole>,
-}
+    formatted: Option<Arc<StyledText>>,
+    formatted_range: Option<Range<usize>>,
 
+}
 impl TuiLine {
     fn source(
         text: String,
@@ -725,7 +795,8 @@ impl TuiLine {
             rows: None,
             carry: markdown::Carry::default(),
             hidden: false,
-            private_role: None,
+            formatted: None,
+            formatted_range: None,
         }
     }
 
@@ -743,7 +814,8 @@ impl TuiLine {
             rows: None,
             carry: markdown::Carry::default(),
             hidden: false,
-            private_role: None,
+            formatted: None,
+            formatted_range: None,
         }
     }
 }
@@ -788,17 +860,7 @@ fn owned_row_spans<'a>(row: &markdown::Row, text: &str, highlight: bool) -> Vec<
 
 fn styled_text_line<'a>(styled: &'a StyledText, text: &'a str) -> Line<'a> {
     let text_start = text.as_ptr() as usize - styled.text.as_ptr() as usize;
-    let text_end = text_start + text.len();
-    let spans = styled
-        .spans
-        .iter()
-        .filter_map(|span| {
-            let start = span.start.max(text_start);
-            let end = span.end.min(text_end);
-            (start < end).then(|| Span::styled(&styled.text[start..end], span.style))
-        })
-        .collect::<Vec<_>>();
-    Line::from(spans)
+    styled_text_range_line(styled, &(text_start..text_start + text.len()))
 }
 
 fn own_visual_line(line: Line<'_>) -> Line<'static> {
@@ -1033,7 +1095,7 @@ struct PrivateFeedbackAnchor {
 
 struct PrivateNotice {
     kind: crate::surface::PrivateNoticeKind,
-    output: crate::config_editor::PrivateOutput,
+    output: StyledText,
     separated: bool,
 }
 
@@ -1142,7 +1204,7 @@ fn is_standalone_modifier(key: &KeyEvent) -> bool {
 }
 
 struct PrivateFeedback {
-    output: crate::config_editor::PrivateOutput,
+    output: StyledText,
     notices: Vec<PrivateNotice>,
     rows: Vec<PrivateFeedbackRow>,
     width: usize,
@@ -1155,7 +1217,7 @@ struct PrivateFeedback {
 
 impl PrivateFeedback {
     fn new(
-        output: crate::config_editor::PrivateOutput,
+        output: StyledText,
         policy: OverlayPolicy,
     ) -> Self {
         Self {
@@ -1271,25 +1333,22 @@ fn private_notice_output(
     kind: crate::surface::PrivateNoticeKind,
     text: &str,
     separated: bool,
-) -> crate::config_editor::PrivateOutput {
-    let mut output = crate::config_editor::PrivateOutput::default();
-    if separated {
-        output.text.push('\n');
-    }
-    let start = output.text.len();
-    output.text.push_str(&escape_private_block(text));
-    let role = match kind {
-        crate::surface::PrivateNoticeKind::ReloadSuccess => {
-            crate::config_editor::PrivateRole::Notice
-        }
+) -> StyledText {
+    let style = match kind {
+        crate::surface::PrivateNoticeKind::ReloadSuccess => Style::default().fg(Color::Cyan),
         crate::surface::PrivateNoticeKind::ReloadFailure
         | crate::surface::PrivateNoticeKind::HistoryFailure => {
-            crate::config_editor::PrivateRole::Error
+            Style::default()
+                .fg(Color::Red)
+                .add_modifier(Modifier::BOLD)
         }
     };
-    if start < output.text.len() {
-        output.styles.push((start..output.text.len(), role));
+    let mut output = StyledText::default();
+    if separated {
+        push_safe_presentation_text(&mut output, "\n", style);
     }
+    push_safe_presentation_text(&mut output, text, style);
+    output.width = str_display_width(&output.text);
     output
 }
 
@@ -1331,59 +1390,8 @@ fn wrap_private_text(text: &str, max_width: usize) -> Vec<Range<usize>> {
 }
 
 
-fn private_role_style(role: crate::config_editor::PrivateRole) -> Style {
-    match role {
-        crate::config_editor::PrivateRole::Heading => {
-            Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)
-        }
-        crate::config_editor::PrivateRole::Path => {
-            Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)
-        }
-        crate::config_editor::PrivateRole::Label => {
-            Style::default().fg(Color::Magenta).add_modifier(Modifier::BOLD)
-        }
-        crate::config_editor::PrivateRole::Value => Style::default(),
-        crate::config_editor::PrivateRole::Notice => Style::default().fg(Color::Cyan),
-        crate::config_editor::PrivateRole::Warning => {
-            Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)
-        }
-        crate::config_editor::PrivateRole::Error => {
-            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
-        }
-    }
-}
-
-fn private_feedback_line<'a>(
-    output: &'a crate::config_editor::PrivateOutput,
-    row: &Range<usize>,
-) -> Line<'a> {
-    let mut spans = Vec::new();
-    let mut cursor = row.start;
-    let style_start = output
-        .styles
-        .partition_point(|(range, _)| range.end <= row.start);
-    for (range, role) in &output.styles[style_start..] {
-        if range.start >= row.end {
-            break;
-        }
-        let start = range.start.max(row.start);
-        let end = range.end.min(row.end);
-        if start >= end {
-            continue;
-        }
-        if cursor < start {
-            spans.push(Span::raw(&output.text[cursor..start]));
-        }
-        spans.push(Span::styled(
-            &output.text[start..end],
-            private_role_style(*role),
-        ));
-        cursor = end;
-    }
-    if cursor < row.end {
-        spans.push(Span::raw(&output.text[cursor..row.end]));
-    }
-    Line::from(spans)
+fn private_feedback_line<'a>(output: &'a StyledText, row: &Range<usize>) -> Line<'a> {
+    styled_text_range_line(output, row)
 }
 
 
@@ -1392,7 +1400,7 @@ fn refresh_markdown_block(lines: &mut [TuiLine], block: u64, highlight: bool) {
         .iter()
         .enumerate()
         .filter(|(_, line)| {
-            line.block == Some(block) && line.private_role.is_none()
+            line.block == Some(block) && line.formatted.is_none()
         })
         .map(|(index, _)| index)
         .collect::<Vec<_>>();
@@ -1759,7 +1767,7 @@ fn trim_transcript_lines(
         let mut starts = HashMap::new();
         let mut groups: HashMap<u64, Vec<&str>> = HashMap::new();
         for line in lines.iter().take(excess) {
-            if line.private_role.is_some() {
+            if line.formatted.is_some() {
                 continue;
             }
             let Some(block) = line.block else {
@@ -2374,6 +2382,41 @@ fn push_transcript_with_answer(
     }
 }
 
+fn append_formatted_message(
+    lines: &mut Vec<TuiLine>,
+    streams: &mut TranscriptStreams,
+    formatted: Arc<StyledText>,
+    highlight: bool,
+) {
+    finish_generic_transcript(lines, streams, highlight);
+    finish_transcript_block(lines, streams, highlight);
+    let cursor = streams.new_cursor(LineKind::Text, None);
+    let mut start = 0;
+    for (source_line, text) in formatted.text.split('\n').enumerate() {
+        let end = start + text.len();
+        let mut line = TuiLine::source(
+            text.to_string(),
+            LineKind::Text,
+            None,
+            cursor.block,
+            source_line,
+            cursor.display_order,
+            false,
+        );
+        line.formatted = Some(Arc::clone(&formatted));
+        line.formatted_range = Some(start..end);
+        lines.push(line);
+        if lines.len() > MAX_TRANSCRIPT_LINES + TRIM_BATCH_LINES {
+            let trimmed = trim_transcript_lines(lines, streams, None);
+            for (block, carry) in trimmed.evicted {
+                retire_evicted_stream_block(streams, block, carry);
+            }
+        }
+        start = end + 1;
+    }
+    streams.display_order.take();
+    finish_transcript_block(lines, streams, highlight);
+}
 fn push_user_transcript(
     lines: &mut Vec<TuiLine>,
     streams: &mut TranscriptStreams,
@@ -2764,6 +2807,10 @@ enum ModelKeyOutcome {
 
 enum TerminalInput {
     Key(KeyEvent),
+    KeyReceived {
+        key: KeyEvent,
+        preview_generation: Option<u64>,
+    },
     Paste(String),
     MouseScroll(bool),
     MouseDown(MouseEvent),
@@ -2793,7 +2840,7 @@ struct TuiModel {
     highlight: bool,
     bindings: ParsedKeybindings,
     bindings_source: Option<TuiKeybindings>,
-    config_paths: Vec<rcode_protocol::SegmentedCandidate>,
+    config_paths: rcode_config_command::ConfigCompletionPaths,
     completion_context: CommandCompletionContext,
     completion_specs: Vec<rcode_protocol::CommandSpec>,
     history: Vec<Arc<str>>,
@@ -2846,7 +2893,7 @@ impl TuiModel {
             highlight: false,
             bindings: ParsedKeybindings::default(),
             bindings_source: None,
-            config_paths: Vec::new(),
+            config_paths: rcode_config_command::ConfigCompletionPaths::default(),
             completion_context: CommandCompletionContext::default(),
             completion_specs: crate::commands::completion_specs(None, true),
             history: Vec::new(),
@@ -2973,9 +3020,8 @@ impl TuiModel {
             self.completion_specs.clear();
             self.completion_specs.extend_from_slice(view.command_specs);
         }
-        if self.config_paths.as_slice() != view.config_paths {
-            self.config_paths.clear();
-            self.config_paths.extend_from_slice(view.config_paths);
+        if self.config_paths != *view.config_paths {
+            self.config_paths.clone_from(view.config_paths);
         }
         self.completion_context.session_id = view.focused.cloned();
         self.completion_context.sessions.clear();
@@ -3432,6 +3478,7 @@ impl TuiModel {
         if session_id.map(|id| id.0.as_str()) == self.focused_session_id.as_deref() {
             return;
         }
+        self.private_feedback = None;
 
         let current = SessionTranscript {
             generation: self.transcript_generation,
@@ -3818,14 +3865,15 @@ impl TuiModel {
         }
 
         let cursor = self.byte_index(self.cursor);
-        let result = rcode_protocol::complete_input_with_segments(
+        let mut result = rcode_protocol::complete_input_with_segments(
             &self.input,
             cursor,
             &self.completion_specs,
             &self.completion_context,
             crate::commands::CONFIG_PATH_CANDIDATES,
-            &self.config_paths,
+            self.config_paths.paths(),
         )?;
+        self.config_paths.describe(&self.input, &mut result);
         let hint = if result.hint == "Command completion" {
             self.completion_navigation_hint()
         } else {
@@ -4233,73 +4281,31 @@ impl TuiModel {
         self.projection.invalidate();
     }
 
-    fn append_private_row(
-        &mut self,
-        text: &str,
-        role: crate::config_editor::PrivateRole,
-    ) -> bool {
+    fn append_private_row(&mut self, text: &str, style: Style) -> bool {
         if !is_short_private_row(text) {
             return false;
         }
 
         self.finish_stream();
-        finish_transcript_block(&mut self.lines, &mut self.streams, self.highlight);
-        let cursor = self.streams.new_cursor(LineKind::Text, None);
-        let mut line = TuiLine::source(
-            escape_private_block(text),
-            LineKind::Text,
-            None,
-            cursor.block,
-            cursor.next_source_line,
-            cursor.display_order,
-            false,
+        append_formatted_message(
+            &mut self.lines,
+            &mut self.streams,
+            Arc::new(styled_plain_text(text, style)),
+            self.highlight,
         );
-        line.private_role = Some(role);
-        self.lines.push(line);
-        self.streams.display_order.take();
-        finish_transcript_block(&mut self.lines, &mut self.streams, self.highlight);
         self.projection.invalidate();
         true
     }
 
-    fn append_private_receipt(
-        &mut self,
-        output: &crate::config_editor::PrivateOutput,
-    ) -> bool {
-        if !output.is_receipt() {
-            return false;
-        }
-        let Some((range, role)) = output.styles.first() else {
-            return false;
-        };
-        if range.is_empty()
-            || !matches!(
-                *role,
-                crate::config_editor::PrivateRole::Notice
-                    | crate::config_editor::PrivateRole::Error
-            )
-        {
-            return false;
-        }
-        self.append_private_row(&output.text, *role)
-    }
-
     fn set_private_feedback(&mut self, text: &str) {
-        self.set_config_feedback(crate::config_editor::PrivateOutput {
-            text: escape_private_block(text),
-            ..crate::config_editor::PrivateOutput::default()
-        });
+        self.set_presentation_feedback(styled_plain_text(text, Style::default()));
     }
 
-    fn set_config_feedback(&mut self, output: crate::config_editor::PrivateOutput) {
+    fn set_presentation_feedback(&mut self, output: StyledText) {
         self.show_overlay(output, OverlayPolicy::other_input());
     }
 
-    fn show_overlay(
-        &mut self,
-        output: crate::config_editor::PrivateOutput,
-        policy: OverlayPolicy,
-    ) {
+    fn show_overlay(&mut self, output: StyledText, policy: OverlayPolicy) {
         self.private_feedback = Some(PrivateFeedback::new(output, policy));
     }
 
@@ -4309,12 +4315,43 @@ impl TuiModel {
         text: &str,
     ) {
         let feedback = self.private_feedback.get_or_insert_with(|| {
-            PrivateFeedback::new(
-                crate::config_editor::PrivateOutput::default(),
-                OverlayPolicy::other_input(),
-            )
+            PrivateFeedback::new(StyledText::default(), OverlayPolicy::other_input())
         });
         feedback.push_notice(kind, text);
+    }
+
+    fn push_presentation_message(
+        &mut self,
+        session_id: Option<&SessionId>,
+        formatted: Arc<StyledText>,
+    ) {
+        if formatted.text.is_empty() {
+            return;
+        }
+        if session_id.is_none()
+            || session_id.map(|id| id.0.as_str()) == self.focused_session_id.as_deref()
+        {
+            self.finish_stream();
+            append_formatted_message(
+                &mut self.lines,
+                &mut self.streams,
+                formatted,
+                self.highlight,
+            );
+            self.projection.invalidate();
+        } else if let Some(session_id) = session_id {
+            let transcript = self
+                .session_transcripts
+                .entry(session_id.0.clone())
+                .or_default();
+            transcript.stream_open = false;
+            append_formatted_message(
+                &mut transcript.lines,
+                &mut transcript.streams,
+                formatted,
+                self.highlight,
+            );
+        }
     }
 
     fn insert_char(&mut self, character: char) {
@@ -4625,6 +4662,22 @@ impl TuiModel {
                         }
                     }
                 }
+            } else if let (Some(formatted), Some(formatted_range)) =
+                (&line.formatted, &line.formatted_range)
+            {
+                for text in wrap_str_words(line.text.as_str(), width) {
+                    if !text.trim().is_empty() {
+                        visible_text = true;
+                    }
+                    let offset = text.as_ptr() as usize - line.text.as_ptr() as usize;
+                    let range = formatted_range.start + offset
+                        ..formatted_range.start + offset + text.len();
+                    visual_lines.push_source(block, line.source_line, || {
+                        styled_text_range_line(formatted, &range)
+                    });
+                    *emitted += 1;
+                    last_is_layout = false;
+                }
             } else {
                 let wrapped = wrap_str_words(line.text.as_str(), width);
                 for text in wrapped {
@@ -4635,11 +4688,7 @@ impl TuiModel {
                         }
                     }
                     visual_lines.push_source(block, line.source_line, || {
-                        Line::from(vec![Span::styled(
-                            text,
-                            line.private_role
-                                .map_or_else(|| line.kind.style(), private_role_style),
-                        )])
+                        Line::from(vec![Span::styled(text, line.kind.style())])
                     });
                     *emitted += 1;
                     last_is_layout = false;
@@ -5100,6 +5149,7 @@ pub(crate) struct TuiSurface<B: Backend + Send = CrosstermBackend<std::io::Stdou
     model: TuiModel,
     keys: mpsc::UnboundedReceiver<TerminalInput>,
     stop: Arc<AtomicBool>,
+    input_preview_generation: Arc<Mutex<Option<u64>>>,
     mouse_capture_enabled: bool,
     _guard: Option<TerminalGuard>,
 }
@@ -5119,12 +5169,18 @@ impl TuiSurface<CrosstermBackend<std::io::Stdout>> {
         let terminal = Terminal::new(CrosstermBackend::new(std::io::stdout()))?;
         let (sender, keys) = mpsc::unbounded_channel();
         let stop = Arc::new(AtomicBool::new(false));
-        spawn_key_reader(sender, Arc::clone(&stop))?;
+        let input_preview_generation = Arc::new(Mutex::new(None));
+        spawn_key_reader(
+            sender,
+            Arc::clone(&stop),
+            Arc::clone(&input_preview_generation),
+        )?;
         let mut surface = Self {
             terminal,
             model: TuiModel::new_with_templates(&config.cli, &config.shared),
             keys,
             stop,
+            input_preview_generation,
             mouse_capture_enabled: config.cli.enable_mouse_scroll,
             _guard: Some(guard),
         };
@@ -5134,6 +5190,35 @@ impl TuiSurface<CrosstermBackend<std::io::Stdout>> {
 }
 
 impl<B: Backend + Send> TuiSurface<B> {
+    fn handle_key_input(
+        &mut self,
+        key: KeyEvent,
+        preview_generation: Option<u64>,
+    ) -> CoreResult<Option<InputEvent>> {
+        let had_private_feedback = self.model.private_feedback.is_some();
+        match self.model.handle_key(&key) {
+            ModelKeyOutcome::Consumed => self.draw()?,
+            ModelKeyOutcome::NoRedraw => {}
+            ModelKeyOutcome::Input(event) => {
+                self.draw()?;
+                let event = match event {
+                    InputEvent::Line(line) => InputEvent::SubmittedLine {
+                        line,
+                        preview_generation,
+                    },
+                    event => event,
+                };
+                return Ok(Some(event));
+            }
+            ModelKeyOutcome::Ignored
+                if had_private_feedback && self.model.private_feedback.is_none() =>
+            {
+                self.draw()?;
+            }
+            ModelKeyOutcome::Ignored => {}
+        }
+        Ok(None)
+    }
     fn draw(&mut self) -> CoreResult<()> {
         self.draw_io()?;
         Ok(())
@@ -5194,13 +5279,13 @@ impl<B: Backend + Send> Surface for TuiSurface<B> {
         kind: crate::surface::PrivateNoticeKind,
         text: &str,
     ) -> CoreResult<()> {
-        let role = match kind {
-            crate::surface::PrivateNoticeKind::ReloadSuccess => {
-                crate::config_editor::PrivateRole::Notice
-            }
+        let style = match kind {
+            crate::surface::PrivateNoticeKind::ReloadSuccess => Style::default().fg(Color::Cyan),
             crate::surface::PrivateNoticeKind::ReloadFailure
             | crate::surface::PrivateNoticeKind::HistoryFailure => {
-                crate::config_editor::PrivateRole::Error
+                Style::default()
+                    .fg(Color::Red)
+                    .add_modifier(Modifier::BOLD)
             }
         };
         if matches!(
@@ -5208,21 +5293,43 @@ impl<B: Backend + Send> Surface for TuiSurface<B> {
             crate::surface::PrivateNoticeKind::ReloadSuccess
                 | crate::surface::PrivateNoticeKind::ReloadFailure
         ) && self.model.private_feedback.is_none()
-            && self.model.append_private_row(text, role)
+            && self.model.append_private_row(text, style)
         {
             return self.draw();
         }
         self.model.show_overlay_notice(kind, text);
         self.draw()
     }
-    async fn write_config(
+
+    async fn write_presentation(
         &mut self,
-        output: crate::config_editor::PrivateOutput,
+        session_id: Option<&SessionId>,
+        output: &CommandOutput,
     ) -> CoreResult<()> {
-        if !self.model.append_private_receipt(&output) {
-            self.model.set_config_feedback(output);
+        let Some(presentation) = output.presentation.as_ref() else {
+            self.model
+                .push_for_session(session_id, OutputKind::Notice, &output.content, false);
+            return self.draw();
+        };
+        match &presentation.target {
+            PresentationTarget::Message => {
+                self.model.push_presentation_message(
+                    session_id,
+                    Arc::new(parse_presentation(&presentation.template)),
+                );
+                self.draw()
+            }
+            PresentationTarget::Popup => {
+                if session_id.is_some_and(|session_id| {
+                    self.model.focused_session_id.as_deref() != Some(session_id.0.as_str())
+                }) {
+                    return Ok(());
+                }
+                self.model
+                    .set_presentation_feedback(parse_presentation(&presentation.template));
+                self.draw()
+            }
         }
-        self.draw()
     }
 
     async fn write_session(
@@ -5403,6 +5510,13 @@ impl<B: Backend + Send> Surface for TuiSurface<B> {
         self.draw()
     }
 
+    fn set_input_preview_generation(&mut self, generation: Option<u64>) {
+        *self
+            .input_preview_generation
+            .lock()
+            .expect("input preview generation lock is not poisoned") = generation;
+    }
+
     async fn next_input(&mut self) -> CoreResult<Option<InputEvent>> {
         loop {
             let Some(input) = self.keys.recv().await else {
@@ -5420,20 +5534,16 @@ impl<B: Backend + Send> Surface for TuiSurface<B> {
                     }
                 }
                 TerminalInput::Key(key) => {
-                    let had_private_feedback = self.model.private_feedback.is_some();
-                    match self.model.handle_key(&key) {
-                        ModelKeyOutcome::Consumed => self.draw()?,
-                        ModelKeyOutcome::NoRedraw => {}
-                        ModelKeyOutcome::Input(event) => {
-                            self.draw()?;
-                            return Ok(Some(event));
-                        }
-                        ModelKeyOutcome::Ignored
-                            if had_private_feedback && self.model.private_feedback.is_none() =>
-                        {
-                            self.draw()?;
-                        }
-                        ModelKeyOutcome::Ignored => {}
+                    if let Some(event) = self.handle_key_input(key, None)? {
+                        return Ok(Some(event));
+                    }
+                }
+                TerminalInput::KeyReceived {
+                    key,
+                    preview_generation,
+                } => {
+                    if let Some(event) = self.handle_key_input(key, preview_generation)? {
+                        return Ok(Some(event));
                     }
                 }
                 TerminalInput::Paste(text) => {
@@ -5471,6 +5581,7 @@ impl<B: Backend + Send> Surface for TuiSurface<B> {
 fn spawn_key_reader(
     sender: mpsc::UnboundedSender<TerminalInput>,
     stop: Arc<AtomicBool>,
+    input_preview_generation: Arc<Mutex<Option<u64>>>,
 ) -> CoreResult<()> {
     // The handle is intentionally detached; the thread exits on the stop flag or a closed
     // input channel, and `TuiSurface::drop` flips the stop flag before restoring the terminal.
@@ -5481,7 +5592,12 @@ fn spawn_key_reader(
                 match crossterm::event::poll(Duration::from_millis(50)) {
                     Ok(true) => match crossterm::event::read() {
                         Ok(event) => {
-                            if let Some(input) = terminal_input_from_event(event) {
+                            let preview_generation = *input_preview_generation
+                                .lock()
+                                .expect("input preview generation lock is not poisoned");
+                            if let Some(input) =
+                                terminal_input_from_event_with_generation(event, preview_generation)
+                            {
                                 if sender.send(input).is_err() {
                                     break;
                                 }
@@ -5507,6 +5623,19 @@ fn terminal_input_from_event(event: Event) -> Option<TerminalInput> {
             _height: height,
         }),
         _ => None,
+    }
+}
+
+fn terminal_input_from_event_with_generation(
+    event: Event,
+    preview_generation: Option<u64>,
+) -> Option<TerminalInput> {
+    match event {
+        Event::Key(key) => Some(TerminalInput::KeyReceived {
+            key,
+            preview_generation,
+        }),
+        event => terminal_input_from_event(event),
     }
 }
 
@@ -5759,6 +5888,7 @@ mod tests {
             model: TuiModel::new_with_templates(config, shared),
             keys,
             stop: Arc::new(AtomicBool::new(false)),
+            input_preview_generation: Arc::new(Mutex::new(None)),
             mouse_capture_enabled: false,
             _guard: None,
         }
@@ -5836,7 +5966,7 @@ mod tests {
     fn apply_test_view_with_config_paths(
         model: &mut TuiModel,
         config: &CliConfig,
-        config_paths: &[rcode_protocol::SegmentedCandidate],
+        config_paths: &rcode_config_command::ConfigCompletionPaths,
     ) {
         let resolved = ResolvedFrontendConfig {
             cli: config.clone(),
@@ -5900,7 +6030,7 @@ mod tests {
         let view = UiView {
             config: &resolved,
             command_specs: &command_specs,
-            config_paths: &[],
+            config_paths: &rcode_config_command::ConfigCompletionPaths::default(),
             sessions,
             focused: None,
             history,
@@ -5949,7 +6079,7 @@ mod tests {
         let view = UiView {
             config: &resolved,
             command_specs: &command_specs,
-            config_paths: &[],
+            config_paths: &rcode_config_command::ConfigCompletionPaths::default(),
             sessions,
             focused,
             history: &[],
@@ -8264,6 +8394,7 @@ mod tests {
             model: TuiModel::new(&resolved.cli),
             keys,
             stop: Arc::new(AtomicBool::new(false)),
+            input_preview_generation: Arc::new(Mutex::new(None)),
             mouse_capture_enabled: false,
             _guard: None,
         };
@@ -8275,7 +8406,7 @@ mod tests {
         let view = UiView {
             config: &resolved,
             command_specs: &command_specs,
-            config_paths: &[],
+            config_paths: &rcode_config_command::ConfigCompletionPaths::default(),
             sessions: &sessions,
             focused: Some(&focused_session),
             history: &[],
@@ -9986,10 +10117,7 @@ mod tests {
         let anchor = manual_transcript_anchor(&model);
 
         model.show_overlay(
-            crate::config_editor::PrivateOutput::with_role(
-                "overlay-result",
-                crate::config_editor::PrivateRole::Notice,
-            ),
+            parse_presentation("overlay-result"),
             OverlayPolicy::other_input(),
         );
         let overlay = render_text(&mut model);
@@ -10187,6 +10315,7 @@ mod tests {
             model,
             keys,
             stop: Arc::new(AtomicBool::new(false)),
+            input_preview_generation: Arc::new(Mutex::new(None)),
             mouse_capture_enabled: false,
             _guard: None,
         };
@@ -10234,10 +10363,11 @@ mod tests {
             ("config_version".to_string(), "4".to_string()),
             ("session".to_string(), "alpha".to_string()),
         ]);
+        let config_paths = rcode_config_command::ConfigCompletionPaths::default();
         let view = UiView {
             config: &resolved,
             command_specs: &[],
-            config_paths: &[],
+            config_paths: &config_paths,
             sessions: &sessions,
             focused,
             history: &[],
@@ -10303,10 +10433,11 @@ mod tests {
         let active_turns = HashMap::new();
         let busy = HashSet::new();
         let status_items = BTreeMap::from([("config_version".to_string(), "7".to_string())]);
+        let config_paths = rcode_config_command::ConfigCompletionPaths::default();
         let view = UiView {
             config: &resolved,
             command_specs: &[],
-            config_paths: &[],
+            config_paths: &config_paths,
             sessions: &sessions,
             focused: None,
             history: &[],
@@ -10394,6 +10525,7 @@ mod tests {
             model,
             keys,
             stop: Arc::new(AtomicBool::new(false)),
+            input_preview_generation: Arc::new(Mutex::new(None)),
             mouse_capture_enabled: false,
             _guard: None,
         };
@@ -10411,7 +10543,10 @@ mod tests {
 
         assert_eq!(
             surface.next_input().await.expect("input event"),
-            Some(InputEvent::Line(pasted.to_string()))
+            Some(InputEvent::SubmittedLine {
+                line: pasted.to_string(),
+                preview_generation: None,
+            })
         );
         assert!(surface.model.lines.is_empty(), "private paste is not echoed");
         assert_eq!(surface.model.history, existing_history);
@@ -10432,6 +10567,7 @@ mod tests {
             model,
             keys,
             stop: Arc::new(AtomicBool::new(false)),
+            input_preview_generation: Arc::new(Mutex::new(None)),
             mouse_capture_enabled: false,
             _guard: None,
         };
@@ -10541,6 +10677,7 @@ mod tests {
             model,
             keys,
             stop: Arc::new(AtomicBool::new(false)),
+            input_preview_generation: Arc::new(Mutex::new(None)),
             mouse_capture_enabled: false,
             _guard: None,
         };
@@ -10663,20 +10800,61 @@ mod tests {
     #[test]
     fn config_path_completion_uses_only_safe_segmented_candidates() {
         let config = CliConfig::default();
-        let paths = vec![
-            rcode_protocol::SegmentedCandidate {
-                value: "agent.model".to_string(),
-                boundaries: vec![6],
-            },
-            rcode_protocol::SegmentedCandidate {
-                value: "providers.\"a.b\".api_key".to_string(),
-                boundaries: vec![10, 16],
-            },
-        ];
+        let paths = [
+            (
+                rcode_protocol::SegmentedCandidate {
+                    value: "frontend.cli.enable_mouse_scroll".to_string(),
+                    boundaries: vec![9, 13],
+                },
+                "enable mouse-wheel scrolling",
+            ),
+            (
+                rcode_protocol::SegmentedCandidate {
+                    value: "llm_providers.providers.\"open.ai\".api_key".to_string(),
+                    boundaries: vec![14, 24, 34],
+                },
+                "provide a provider API key",
+            ),
+            (
+                rcode_protocol::SegmentedCandidate {
+                    value: "llm_providers.providers.\"open.ai\".api_key_env".to_string(),
+                    boundaries: vec![14, 24, 34],
+                },
+                "select an API-key environment variable",
+            ),
+        ]
+        .into_iter()
+        .collect::<rcode_config_command::ConfigCompletionPaths>();
         let mut model = TuiModel::new(&config);
         apply_test_view_with_config_paths(&mut model, &config, &paths);
 
-        type_input(&mut model, "/config unset providers");
+        type_input(&mut model, "/config ");
+        let popup = model.completion_popup().expect("config actions popup");
+        for action in ["show", "status", "set", "unset", "save"] {
+            assert!(
+                popup.candidates.iter().any(|candidate| candidate.label == action),
+                "the /config {action} action is available"
+            );
+        }
+        model.input.clear();
+        model.cursor = 0;
+        type_input(&mut model, "/config save con");
+        let popup = model.completion_popup().expect("save confirmation popup");
+        assert!(popup.candidates.iter().any(|candidate| candidate.label == "confirm"));
+        assert_eq!(
+            model.handle_key(&KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)),
+            ModelKeyOutcome::Consumed
+        );
+        let confirmation = rcode_protocol::parse_command(&model.input, &model.completion_specs)
+            .expect("confirmation completion remains a valid command");
+        assert!(confirmation
+            .arguments
+            .iter()
+            .any(|argument| argument.name == "confirm" && argument.value == "confirm"));
+
+        model.input.clear();
+        model.cursor = 0;
+        type_input(&mut model, "/config unset ");
         let popup = model.completion_popup().expect("path completion popup");
         assert_eq!(
             popup
@@ -10684,67 +10862,7 @@ mod tests {
                 .iter()
                 .map(|candidate| candidate.label.as_str())
                 .collect::<Vec<_>>(),
-            vec!["providers."]
-        );
-        assert_eq!(
-            model.handle_key(&KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)),
-            ModelKeyOutcome::Consumed
-        );
-        assert_eq!(model.input, "/config unset providers.");
-
-        let popup = model.completion_popup().expect("next path segment popup");
-        assert_eq!(
-            popup
-                .candidates
-                .iter()
-                .map(|candidate| candidate.label.as_str())
-                .collect::<Vec<_>>(),
-            vec![r#"providers."a.b"."#]
-        );
-        assert_eq!(
-            model.handle_key(&KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)),
-            ModelKeyOutcome::Consumed
-        );
-        let invocation = rcode_protocol::parse_command(&model.input, &model.completion_specs)
-            .expect("intermediate path remains one decoded argument");
-        assert!(invocation
-            .arguments
-            .iter()
-            .any(|argument| argument.name == "path"
-                && argument.value == r#"providers."a.b"."#));
-
-        let popup = model.completion_popup().expect("leaf path popup");
-        assert_eq!(
-            popup
-                .candidates
-                .iter()
-                .map(|candidate| candidate.label.as_str())
-                .collect::<Vec<_>>(),
-            vec![r#"providers."a.b".api_key"#]
-        );
-        assert_eq!(
-            model.handle_key(&KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)),
-            ModelKeyOutcome::Consumed
-        );
-        let invocation = rcode_protocol::parse_command(&model.input, &model.completion_specs)
-            .expect("completed path remains one decoded argument");
-        assert!(invocation
-            .arguments
-            .iter()
-            .any(|argument| argument.name == "path"
-                && argument.value == r#"providers."a.b".api_key"#));
-
-        model.input.clear();
-        model.cursor = 0;
-        type_input(&mut model, "/config unset ");
-        let popup = model.completion_popup().expect("sibling path popup");
-        assert_eq!(
-            popup
-                .candidates
-                .iter()
-                .map(|candidate| candidate.label.as_str())
-                .collect::<Vec<_>>(),
-            vec!["agent.", "providers."]
+            vec!["frontend.", "llm_providers."]
         );
         assert_eq!(
             model.handle_key(&KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)),
@@ -10754,42 +10872,189 @@ mod tests {
             model.handle_key(&KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)),
             ModelKeyOutcome::Consumed
         );
-        assert_eq!(model.input, "/config unset providers.");
+        assert_eq!(model.input, "/config unset llm_providers.");
 
-        model.input = "/config set pro \"private-raw-value\"".to_string();
-        model.cursor = "/config set pro".chars().count();
-        let popup = model.completion_popup().expect("path with value suffix");
-        assert_eq!(popup.candidates[0].label, "providers.");
+        let popup = model.completion_popup().expect("next path segment popup");
+        assert_eq!(
+            popup
+                .candidates
+                .iter()
+                .map(|candidate| candidate.label.as_str())
+                .collect::<Vec<_>>(),
+            vec!["llm_providers.providers."]
+        );
+        assert_eq!(
+            model.handle_key(&KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)),
+            ModelKeyOutcome::Consumed
+        );
+        assert_eq!(model.input, "/config unset llm_providers.providers.");
+
+        let popup = model.completion_popup().expect("quoted provider branch popup");
+        assert_eq!(
+            popup
+                .candidates
+                .iter()
+                .map(|candidate| candidate.label.as_str())
+                .collect::<Vec<_>>(),
+            vec![r#"llm_providers.providers."open.ai"."#]
+        );
+        assert_eq!(popup.candidates[0].description, "browse nested settings");
         assert_eq!(
             model.handle_key(&KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)),
             ModelKeyOutcome::Consumed
         );
         assert_eq!(
             model.input,
-            "/config set providers. \"private-raw-value\""
+            r##"/config unset "llm_providers.providers.\"open.ai\".""##
         );
+        let branch = rcode_protocol::parse_command(&model.input, &model.completion_specs)
+            .expect("quoted branch completion remains one valid path argument");
         assert_eq!(
-            model.cursor,
-            "/config set providers.".chars().count(),
-            "an intermediate segment does not add a space"
+            branch
+                .arguments
+                .iter()
+                .find(|argument| argument.name == "path")
+                .expect("branch path argument")
+                .value,
+            r#"llm_providers.providers."open.ai"."#
         );
 
-        model.input = r#"/config set "providers.\"a.b\".api_key""#.to_string();
-        model.cursor = model.input.chars().count();
-        let popup = model.completion_popup().expect("leaf with following value");
-        assert_eq!(popup.candidates[0].label, r#"providers."a.b".api_key"#);
-        assert!(popup.candidates[0].trailing_space);
+        let popup = model.completion_popup().expect("quoted provider leaf popup");
+        for (label, description) in [
+            (
+                r#"llm_providers.providers."open.ai".api_key"#,
+                "provide a provider API key",
+            ),
+            (
+                r#"llm_providers.providers."open.ai".api_key_env"#,
+                "select an API-key environment variable",
+            ),
+        ] {
+            let candidate = popup
+                .candidates
+                .iter()
+                .find(|candidate| candidate.label == label)
+                .expect("quoted provider leaf candidate");
+            assert_eq!(candidate.description, description);
+        }
+
+        for (input, completion_prefix, expected_path, expected_description) in [
+            (
+                "/config show frontend.cli.enable_mouse_scroll",
+                "/config show frontend.cli.enable_mouse_scroll",
+                "frontend.cli.enable_mouse_scroll",
+                "enable mouse-wheel scrolling",
+            ),
+            (
+                r#"/config set "llm_providers.providers.\"open.ai\".api_key" "private-raw-value""#,
+                r#"/config set "llm_providers.providers.\"open.ai\".api_key""#,
+                r#"llm_providers.providers."open.ai".api_key"#,
+                "provide a provider API key",
+            ),
+            (
+                r#"/config unset "llm_providers.providers.\"open.ai\".api_key_env""#,
+                r#"/config unset "llm_providers.providers.\"open.ai\".api_key_env""#,
+                r#"llm_providers.providers."open.ai".api_key_env"#,
+                "select an API-key environment variable",
+            ),
+        ] {
+            model.input.clear();
+            model.cursor = 0;
+            type_input(&mut model, input);
+            model.cursor = completion_prefix.chars().count();
+            let popup = model.completion_popup().expect("described safe path popup");
+            let candidate = popup
+                .candidates
+                .iter()
+                .find(|candidate| candidate.label == expected_path)
+                .expect("matching safe path candidate");
+            assert_eq!(candidate.description, expected_description);
+
+            let invocation = rcode_protocol::parse_command(input, &model.completion_specs)
+                .expect("quoted setting path remains one valid argument");
+            assert_eq!(
+                invocation
+                    .arguments
+                    .iter()
+                    .find(|argument| argument.name == "path")
+                    .expect("setting path argument")
+                    .value,
+                expected_path
+            );
+        }
+
+        model.input.clear();
+        model.cursor = 0;
+        type_input(&mut model, "/config set llm_providers.providers");
+        let popup = model.completion_popup().expect("sibling path popup");
+        assert_eq!(
+            popup
+                .candidates
+                .iter()
+                .map(|candidate| candidate.label.as_str())
+                .collect::<Vec<_>>(),
+            vec!["llm_providers.providers."]
+        );
         assert_eq!(
             model.handle_key(&KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)),
             ModelKeyOutcome::Consumed
         );
-        assert!(model.input.ends_with(' '), "leaf completion adds its separator");
+        assert_eq!(model.input, "/config set llm_providers.providers.");
 
+        model.input = "/config set llm_providers.providers \"private-raw-value\"".to_string();
+        model.cursor = "/config set llm_providers.providers".chars().count();
+        let popup = model.completion_popup().expect("path with value suffix");
+        assert_eq!(popup.candidates[0].label, "llm_providers.providers.");
+        assert_eq!(
+            model.handle_key(&KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)),
+            ModelKeyOutcome::Consumed
+        );
+        assert_eq!(
+            model.input,
+            "/config set llm_providers.providers. \"private-raw-value\""
+        );
+        assert_eq!(
+            model.cursor,
+            "/config set llm_providers.providers.".chars().count(),
+            "an intermediate segment does not add a space"
+        );
+
+        model.input =
+            r#"/config set "llm_providers.providers.\"open.ai\".api_key""#.to_string();
+        model.cursor = model.input.chars().count();
+        let popup = model.completion_popup().expect("leaf with following value");
+        let candidate = popup
+            .candidates
+            .iter()
+            .find(|candidate| candidate.label == r#"llm_providers.providers."open.ai".api_key"#)
+            .expect("quoted API-key candidate");
+        assert_eq!(candidate.description, "provide a provider API key");
+        assert!(candidate.trailing_space);
+        assert_eq!(
+            model.handle_key(&KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)),
+            ModelKeyOutcome::Consumed
+        );
+        assert_eq!(
+            model.input,
+            r#"/config set "llm_providers.providers.\"open.ai\".api_key" "#
+        );
+        assert_eq!(model.cursor, model.input.chars().count());
+        model.input.push_str("\"private-raw-value\"");
+        let leaf = rcode_protocol::parse_command(&model.input, &model.completion_specs)
+            .expect("quoted leaf completion remains a valid set command");
+        assert_eq!(
+            leaf.arguments
+                .iter()
+                .find(|argument| argument.name == "path")
+                .expect("leaf path argument")
+                .value,
+            r#"llm_providers.providers."open.ai".api_key"#
+        );
         model.input.clear();
         model.cursor = 0;
         type_input(
             &mut model,
-            r#"/config set "providers.\"a.b\".api_key" "private-raw-value""#,
+            r#"/config set "llm_providers.providers.\"open.ai\".api_key" "private-raw-value""#,
         );
         let popup = model.completion_popup();
         assert!(
@@ -10984,10 +11249,11 @@ mod tests {
             ("turn_status".to_string(), "running".to_string()),
             ("config_version".to_string(), "1".to_string()),
         ]);
+        let config_paths = rcode_config_command::ConfigCompletionPaths::default();
         let view = UiView {
             config: &resolved,
             command_specs: &[],
-            config_paths: &[],
+            config_paths: &config_paths,
             sessions: &sessions,
             history: &[],
             focused,
@@ -12301,16 +12567,4 @@ mod tests {
     fn pty_raw_mode_enabled() -> bool {
         crossterm::terminal::is_raw_mode_enabled().expect("query PTY raw mode")
     }
-}
-fn escape_private_block(text: &str) -> String {
-    let mut escaped = String::with_capacity(text.len());
-    for line in text.split_inclusive('\n') {
-        if let Some(content) = line.strip_suffix('\n') {
-            escaped.push_str(&crate::config_editor::escape_private_text(content));
-            escaped.push('\n');
-        } else {
-            escaped.push_str(&crate::config_editor::escape_private_text(line));
-        }
-    }
-    escaped
 }

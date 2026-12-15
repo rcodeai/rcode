@@ -1,5 +1,5 @@
 use super::*;
-use crate::config_editor::{PrivateOutput, PrivateRole};
+use rcode_protocol::{CommandOutput, Presentation};
 use crate::surface::{InputEvent, OutputKind, PrivateNoticeKind, Surface};
 use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -28,6 +28,7 @@ fn test_surface(
             model: TuiModel::new_with_templates(config, &SharedFrontendTemplates::default()),
             keys,
             stop: Arc::new(AtomicBool::new(false)),
+            input_preview_generation: Arc::new(Mutex::new(None)),
             mouse_capture_enabled: config.enable_mouse_scroll,
             _guard: None,
         },
@@ -35,13 +36,11 @@ fn test_surface(
     )
 }
 
-fn output(text: impl Into<String>) -> PrivateOutput {
-    PrivateOutput {
-        text: text.into(),
-        ..PrivateOutput::default()
-    }
+fn output(text: impl Into<String>) -> StyledText {
+    parse_presentation(&text.into())
 }
-fn long_unicode_output(prefix: &str, rows: usize) -> PrivateOutput {
+
+fn long_unicode_output(prefix: &str, rows: usize) -> StyledText {
     let mut text = String::new();
     for row in 0..rows {
         if row > 0 {
@@ -54,6 +53,22 @@ fn long_unicode_output(prefix: &str, rows: usize) -> PrivateOutput {
         text.push_str(&format!(" END-{row:02}"));
     }
     output(text)
+}
+
+fn popup_output(text: impl Into<String>) -> CommandOutput {
+    CommandOutput::presented(Presentation::popup(text), false)
+}
+
+fn message_output(text: impl Into<String>) -> CommandOutput {
+    CommandOutput::presented(Presentation::message(text), false)
+}
+
+async fn write_popup(surface: &mut TuiSurface<TestBackend>, text: impl Into<String>) {
+    let output = popup_output(text);
+    surface
+        .write_presentation(None, &output)
+        .await
+        .expect("writes a typed popup presentation");
 }
 
 fn key(code: KeyCode, modifiers: KeyModifiers) -> TerminalInput {
@@ -149,6 +164,60 @@ fn hint_row<'a>(rows: &'a [String], hint: &str) -> &'a str {
         .expect("private scroll hint is visible")
 }
 
+#[test]
+fn config_completion_actions_confirm_and_safe_description_are_rendered() {
+    let config = CliConfig::default();
+    let (mut surface, _) = test_surface(&config, 100, 20);
+    let config_paths = [(
+        rcode_protocol::SegmentedCandidate {
+            value: "frontend.cli.enable_mouse_scroll".to_string(),
+            boundaries: vec![9, 13],
+        },
+        "enable mouse-wheel scrolling",
+    )]
+    .into_iter()
+    .collect::<rcode_config_command::ConfigCompletionPaths>();
+    let resolved = crate::config::ResolvedFrontendConfig {
+        cli: config,
+        shared: SharedFrontendTemplates::default(),
+    };
+    let command_specs = crate::commands::completion_specs(None, true);
+    let active_turns = std::collections::HashMap::new();
+    let busy = std::collections::HashSet::new();
+    let status_items = std::collections::BTreeMap::new();
+    let view = crate::surface::UiView {
+        config: &resolved,
+        command_specs: &command_specs,
+        config_paths: &config_paths,
+        sessions: &[],
+        history: &[],
+        focused: None,
+        show_thinking: false,
+        prompt_explicit: false,
+        status_items: &status_items,
+        active_turns: &active_turns,
+        busy: &busy,
+    };
+    surface.model.apply_view(&view);
+
+    surface.model.input = "/config ".to_string();
+    surface.model.cursor = surface.model.input.chars().count();
+    let actions = rendered(&draw_rows(&mut surface));
+    for action in ["show", "status", "set", "unset", "save"] {
+        assert!(actions.contains(action), "the /config {action} action is visible");
+    }
+
+    surface.model.input = "/config save con".to_string();
+    surface.model.cursor = surface.model.input.chars().count();
+    let confirmation = rendered(&draw_rows(&mut surface));
+    assert!(confirmation.contains("confirm"));
+
+    surface.model.input = "/config show frontend.cli.enable_mouse_scroll".to_string();
+    surface.model.cursor = surface.model.input.chars().count();
+    let description = rendered(&draw_rows(&mut surface));
+    assert!(description.contains("enable mouse-wheel scrolling"));
+}
+
 async fn process_inputs(
     surface: &mut TuiSurface<TestBackend>,
     sender: mpsc::UnboundedSender<TerminalInput>,
@@ -177,10 +246,7 @@ async fn config_overlay_arrows_scroll_without_touching_history() {
     surface.model.history = vec![Arc::<str>::from("older"), Arc::from("recent")];
     surface.model.input = "draft".to_string();
     surface.model.cursor = surface.model.input.chars().count();
-    surface
-        .write_config(long_unicode_output("CONFIG", 36))
-        .await
-        .expect("opens /config result");
+    write_popup(&mut surface, long_unicode_output("CONFIG", 36).text).await;
     let initial = draw_rows(&mut surface);
     assert!(rendered(&initial).contains("CONFIG-00"));
     assert!(hint_row(&initial, "Any other input closes").contains("pageup/pagedown"));
@@ -221,7 +287,7 @@ async fn page_keys_and_home_end_reach_both_overlay_bounds() {
     let (mut surface, sender) = test_surface(&config, 80, 16);
     surface
         .model
-        .set_config_feedback(long_unicode_output("PAGE", 36));
+        .set_presentation_feedback(long_unicode_output("PAGE", 36));
     let top = draw_rows(&mut surface);
     assert!(hint_row(&top, "Any other input closes").contains("ctrl+u/ctrl+d"));
 
@@ -304,7 +370,7 @@ async fn wheel_is_opt_in_and_moves_one_private_visual_row() {
     let (mut enabled, sender) = test_surface(&config, 80, 16);
     enabled
         .model
-        .set_config_feedback(long_unicode_output("WHEEL", 36));
+        .set_presentation_feedback(long_unicode_output("WHEEL", 36));
     let top = draw_rows(&mut enabled);
     assert_eq!(private_scroll(&enabled), 0);
 
@@ -338,7 +404,7 @@ async fn wheel_is_opt_in_and_moves_one_private_visual_row() {
     let (mut disabled, sender) = test_surface(&config, 80, 16);
     disabled
         .model
-        .set_config_feedback(long_unicode_output("NO-WHEEL", 36));
+        .set_presentation_feedback(long_unicode_output("NO-WHEEL", 36));
     let _ = draw_rows(&mut disabled);
     assert_eq!(
         process_inputs(&mut disabled, sender, wheel_events(false, 8)).await,
@@ -354,7 +420,7 @@ async fn overlay_scroll_accepts_repeat_and_ignores_release_events() {
     let (mut surface, sender) = test_surface(&config, 80, 16);
     surface
         .model
-        .set_config_feedback(long_unicode_output("REPEAT", 36));
+        .set_presentation_feedback(long_unicode_output("REPEAT", 36));
     let _ = draw_rows(&mut surface);
     assert_eq!(
         process_inputs(
@@ -437,7 +503,7 @@ async fn configured_scroll_binding_precedes_plain_arrow_navigation() {
     surface.model.cursor = surface.model.input.chars().count();
     surface
         .model
-        .set_config_feedback(long_unicode_output("PRIORITY", 36));
+        .set_presentation_feedback(long_unicode_output("PRIORITY", 36));
     let initial = draw_rows(&mut surface);
     assert!(hint_row(&initial, "Any other input closes").contains("pageup/up"));
 
@@ -457,7 +523,7 @@ async fn replacing_private_output_resets_the_visible_result() {
     let (mut surface, sender) = test_surface(&config, 80, 12);
     surface
         .model
-        .set_config_feedback(long_unicode_output("OLD-RESULT", 32));
+        .set_presentation_feedback(long_unicode_output("OLD-RESULT", 32));
     assert!(rendered(&draw_rows(&mut surface)).contains("OLD-RESULT-00"));
     assert_eq!(
         process_inputs(
@@ -472,7 +538,7 @@ async fn replacing_private_output_resets_the_visible_result() {
 
     surface
         .model
-        .set_config_feedback(output("REPLACED-RESULT"));
+        .set_presentation_feedback(output("REPLACED-RESULT"));
     let replaced = rendered(&draw_rows(&mut surface));
     assert!(replaced.contains("REPLACED-RESULT"));
     assert!(!replaced.contains("OLD-RESULT"));
@@ -484,7 +550,7 @@ async fn resize_reflows_around_the_private_reading_anchor() {
     let (mut surface, sender) = test_surface(&config, 60, 8);
     surface
         .model
-        .set_config_feedback(long_unicode_output("RESIZE", 36));
+        .set_presentation_feedback(long_unicode_output("RESIZE", 36));
     let _ = draw_rows(&mut surface);
     assert_eq!(
         process_inputs(
@@ -516,7 +582,7 @@ fn one_and_two_row_overlays_show_content_first() {
     for height in [3, 4] {
         let config = CliConfig::default();
         let (mut surface, _sender) = test_surface(&config, 80, height);
-        surface.model.set_config_feedback(output("TINY-CONTENT"));
+        surface.model.set_presentation_feedback(output("TINY-CONTENT"));
         let rows = draw_rows(&mut surface);
         assert!(rendered(&rows).contains("TINY-CONTENT"));
         if height == 4 {
@@ -539,11 +605,11 @@ async fn inline_notices_coalesce_by_kind_and_preserve_private_reading_position()
         .expect("writes background transcript");
     let baseline = draw_rows(&mut surface);
 
-    let private_output = long_unicode_output("PRIVATE-NOTICE", 24);
-    surface
-        .write_config(private_output)
-        .await
-        .expect("opens private result");
+    write_popup(
+        &mut surface,
+        long_unicode_output("PRIVATE-NOTICE", 24).text,
+    )
+    .await;
     assert_eq!(
         process_inputs(
             &mut surface,
@@ -610,55 +676,54 @@ async fn inline_notices_coalesce_by_kind_and_preserve_private_reading_position()
 }
 
 #[tokio::test]
-async fn classified_receipts_are_literal_chat_rows_but_inspection_and_previews_keep_the_overlay() {
+async fn typed_messages_and_popups_keep_their_explicit_routes() {
     let config = CliConfig::default();
     let history = vec![Arc::<str>::from("existing prompt")];
     let (mut surface, _sender) = test_surface(&config, 88, 14);
     surface.model.history = history.clone();
 
+    let receipt = message_output(
+        "{bold}{#00FF00}SAFE-SET-RECEIPT{reset} {{literal}} {unknown}",
+    );
     surface
-        .write_config(PrivateOutput::receipt(
-            "SAFE-SET-RECEIPT",
-            PrivateRole::Notice,
-        ))
+        .write_presentation(None, &receipt)
         .await
-        .expect("writes the classified receipt");
+        .expect("writes the classified message presentation");
     let receipt_screen = rendered(&draw_rows(&mut surface));
     assert!(receipt_screen.contains("SAFE-SET-RECEIPT"));
+    assert!(receipt_screen.contains("{literal}"));
+    assert!(receipt_screen.contains("{unknown}"));
     assert!(!receipt_screen.contains("Any other input closes"));
     assert!(surface.model.private_feedback.is_none());
     assert_eq!(surface.model.history, history);
-    let receipt = surface
+    let receipt_line = surface
         .model
         .lines
         .iter()
         .find(|line| line.text.contains("SAFE-SET-RECEIPT"))
-        .expect("receipt is retained in the transcript");
-    assert!(matches!(receipt.private_role, Some(PrivateRole::Notice)));
-    assert!(receipt.rows.is_none(), "private text bypasses Markdown");
-    assert_eq!(
-        cell_with_symbol(surface.terminal.backend().buffer(), "S").fg,
-        Color::Cyan
-    );
+        .expect("message presentation is retained in the transcript");
+    assert!(receipt_line.formatted.is_some());
+    assert!(receipt_line.rows.is_none(), "formatted messages bypass Markdown");
+    assert!(!receipt_line.answer);
+    assert!(receipt_line.turn.is_none());
+    let receipt_style = cell_with_symbol(surface.terminal.backend().buffer(), "S");
+    assert_eq!(receipt_style.fg, Color::Rgb(0, 255, 0));
+    assert!(receipt_style.modifier.contains(Modifier::BOLD));
 
+    let error = message_output("{#FF0000}! SAFE-ERROR-RECEIPT");
     surface
-        .write_config(PrivateOutput::receipt(
-            "! SAFE-ERROR-RECEIPT",
-            PrivateRole::Error,
-        ))
+        .write_presentation(None, &error)
         .await
-        .expect("writes the classified error receipt");
+        .expect("writes the error message presentation");
     assert!(surface.model.private_feedback.is_none());
     assert_eq!(
         cell_with_symbol(surface.terminal.backend().buffer(), "!").fg,
-        Color::Red
+        Color::Rgb(255, 0, 0)
     );
 
+    let inspection = popup_output("{#00FFFF}INSPECTION-DETAIL");
     surface
-        .write_config(PrivateOutput::with_role(
-            "INSPECTION-DETAIL",
-            PrivateRole::Value,
-        ))
+        .write_presentation(None, &inspection)
         .await
         .expect("opens the inspection result view");
     let inspection_screen = rendered(&draw_rows(&mut surface));
@@ -675,39 +740,25 @@ async fn classified_receipts_are_literal_chat_rows_but_inspection_and_previews_k
         process_inputs_again(&mut surface, vec![key(KeyCode::Esc, KeyModifiers::NONE)]).await,
         None
     );
+    let preview = popup_output("{#FFFF00}SAVE-CONFIRMATION-PREVIEW");
     surface
-        .write_config(PrivateOutput::with_role(
-            "SAVE-CONFIRMATION-PREVIEW",
-            PrivateRole::Warning,
-        ))
+        .write_presentation(None, &preview)
         .await
-        .expect("keeps the confirmation preview in the result view");
-    let preview_screen = rendered(&draw_rows(&mut surface));
-    assert!(preview_screen.contains("SAVE-CONFIRMATION-PREVIEW"));
-    assert!(preview_screen.contains("Any other input closes"));
+        .expect("opens the confirmation preview");
+    assert!(rendered(&draw_rows(&mut surface)).contains("Any other input closes"));
     assert!(surface.model.private_feedback.is_some());
-    assert!(!surface
-        .model
-        .lines
-        .iter()
-        .any(|line| line.text.contains("SAVE-CONFIRMATION-PREVIEW")));
 
+    let multiline = message_output("MULTI-LINE-RECEIPT\nPRIVATE-DETAIL");
     surface
-        .write_config(PrivateOutput::receipt(
-            "MULTI-LINE-RECEIPT\nPRIVATE-DETAIL",
-            PrivateRole::Notice,
-        ))
+        .write_presentation(None, &multiline)
         .await
-        .expect("keeps multi-line private material in the result view");
-    let multiline_screen = rendered(&draw_rows(&mut surface));
-    assert!(multiline_screen.contains("MULTI-LINE-RECEIPT"));
-    assert!(multiline_screen.contains("PRIVATE-DETAIL"));
-    assert!(surface.model.private_feedback.is_some());
-    assert!(!surface
+        .expect("keeps message output in the transcript while a popup is open");
+    assert!(surface
         .model
         .lines
         .iter()
         .any(|line| line.text.contains("MULTI-LINE-RECEIPT")));
+    assert!(surface.model.private_feedback.is_some());
 }
 
 #[tokio::test]
@@ -801,11 +852,21 @@ async fn independent_reload_rows_preserve_manual_reading_and_session_isolation()
     assert!(!tail.contains("Any other input closes"));
     assert!(surface.model.lines.iter().any(|line| {
         line.text.contains("Configuration overrides are present.")
-            && line.private_role == Some(PrivateRole::Notice)
+            && line.formatted.as_ref().is_some_and(|formatted| {
+                formatted
+                    .spans
+                    .iter()
+                    .any(|span| span.style.fg == Some(Color::Cyan))
+            })
     }));
     assert!(surface.model.lines.iter().any(|line| {
         line.text.contains("config reload failed")
-            && line.private_role == Some(PrivateRole::Error)
+            && line.formatted.as_ref().is_some_and(|formatted| {
+                formatted.spans.iter().any(|span| {
+                    span.style.fg == Some(Color::Red)
+                        && span.style.add_modifier.contains(Modifier::BOLD)
+                })
+            })
     }));
 }
 
@@ -829,7 +890,7 @@ async fn caller_policies_route_key_paste_and_click_once() {
     let (mut other_input, sender) = test_surface(&config, 120, 16);
     other_input
         .model
-        .set_config_feedback(output("PRIVATE-OTHER-INPUT"));
+        .set_presentation_feedback(output("PRIVATE-OTHER-INPUT"));
     let _ = draw_rows(&mut other_input);
     let paste = "α\nβ";
     let click = click_event();
@@ -847,7 +908,10 @@ async fn caller_policies_route_key_paste_and_click_once() {
             ],
         )
         .await,
-        Some(InputEvent::Line(format!("x{paste}")))
+        Some(InputEvent::SubmittedLine {
+            line: format!("x{paste}"),
+            preview_generation: None,
+        })
     );
     assert!(other_input.model.private_feedback.is_none());
     assert_eq!(other_input.model.input, "");
@@ -950,20 +1014,6 @@ async fn caller_policies_route_key_paste_and_click_once() {
     assert_eq!(disabled.model.history_index, None);
 }
 
-fn styled_output(parts: &[(PrivateRole, &str)]) -> PrivateOutput {
-    let mut text = String::new();
-    let mut styles = Vec::with_capacity(parts.len());
-    for (role, fragment) in parts {
-        let start = text.len();
-        text.push_str(fragment);
-        styles.push((start..text.len(), *role));
-    }
-    PrivateOutput {
-        text,
-        styles,
-        ..PrivateOutput::default()
-    }
-}
 
 fn cell_with_symbol<'a>(buffer: &'a Buffer, symbol: &str) -> &'a Cell {
     for y in 0..buffer.area.height {
@@ -982,46 +1032,142 @@ fn cell_with_symbol<'a>(buffer: &'a Buffer, symbol: &str) -> &'a Cell {
     panic!("missing rendered cell {symbol:?}");
 }
 
-#[test]
-fn semantic_styles_render_literally_in_the_private_view() {
+#[tokio::test]
+async fn status_styles_wrap_and_literal_values_remain_inert_in_both_routes() {
     let config = CliConfig::default();
-    let (mut surface, _sender) = test_surface(&config, 88, 14);
-    surface.model.set_config_feedback(styled_output(&[
-        (PrivateRole::Heading, "HEAD: Settings\n"),
-        (PrivateRole::Path, "frontend.cli.prompt"),
-        (PrivateRole::Label, "\nLABEL:"),
-        (PrivateRole::Value, " {red}literal\n"),
-        (PrivateRole::Notice, "NOTICE: safe\n"),
-        (PrivateRole::Warning, "WARNING: unchanged\n"),
-        (PrivateRole::Error, "ERROR!: invalid field"),
-    ]));
-    let rows = draw_rows(&mut surface);
-    let screen = rendered(&rows);
-    assert!(screen.contains("frontend.cli.prompt"));
-    assert!(screen.contains("{red}literal"));
+    let (mut surface, _) = test_surface(&config, 88, 14);
+    let mut popup = Presentation::popup(format!(
+        "{{bold}}{{#00FF00}}POPUP-STYLE {}Z{{reset}} {{unknown}}\n",
+        "x".repeat(100)
+    ));
+    popup.push_literal("{red} @界🙂\u{1b}\u{2028}");
+    let popup = CommandOutput::presented(popup, false);
+    surface
+        .write_presentation(None, &popup)
+        .await
+        .expect("writes a styled popup");
+    let popup_screen = rendered(&draw_rows(&mut surface));
+    let popup_flat = popup_screen.replace('\n', "");
+    assert!(popup_flat.contains("POPUP-STYLE"));
+    assert!(popup_flat.contains("{unknown}"));
+    assert!(popup_flat.contains("{red} @界🙂"));
+    assert!(popup_flat.contains("\\u{1b}"));
+    assert!(popup_flat.contains("\\u{2028}"));
+    assert!(surface.model.private_feedback.is_some());
+    let popup_buffer = surface.terminal.backend().buffer();
+    let wrapped_style = cell_with_symbol(popup_buffer, "Z");
+    assert_eq!(wrapped_style.fg, Color::Rgb(0, 255, 0));
+    assert!(wrapped_style.modifier.contains(Modifier::BOLD));
+    let literal = cell_with_symbol(popup_buffer, "@");
+    assert_eq!(literal.fg, Color::Reset);
+    assert!(!literal.modifier.contains(Modifier::BOLD));
 
-    let buffer = surface.terminal.backend().buffer();
-    let heading = cell_with_symbol(buffer, "H");
-    assert_eq!(heading.fg, Color::Cyan);
-    assert!(heading.modifier.contains(Modifier::BOLD));
-    let path = cell_with_symbol(buffer, "f");
-    assert_eq!(path.fg, Color::Cyan);
-    assert!(path.modifier.contains(Modifier::BOLD));
-    let label = cell_with_symbol(buffer, "L");
-    assert_eq!(label.fg, Color::Magenta);
-    assert!(label.modifier.contains(Modifier::BOLD));
-    let value = cell_with_symbol(buffer, "{");
-    assert_eq!(value.fg, Color::Reset);
-    assert!(!value.modifier.contains(Modifier::BOLD));
-    let notice = cell_with_symbol(buffer, "N");
-    assert_eq!(notice.fg, Color::Cyan);
-    let warning = cell_with_symbol(buffer, "W");
-    assert_eq!(warning.fg, Color::Yellow);
-    assert!(warning.modifier.contains(Modifier::BOLD));
-    let error = cell_with_symbol(buffer, "!");
-    assert_eq!(error.fg, Color::Red);
-    assert!(error.modifier.contains(Modifier::BOLD));
-    assert_ne!(warning.fg, error.fg);
+    let focused = SessionId::new("presentation-focused");
+    let background = SessionId::new("presentation-background");
+    surface.model.focus_session(Some(&focused));
+    assert!(
+        surface.model.private_feedback.is_none(),
+        "a popup is discarded when its focused session changes"
+    );
+    let mut background_popup = Presentation::popup("BACKGROUND-POPUP");
+    background_popup.push_literal(" is not shown");
+    let background_popup = CommandOutput::presented(background_popup, false);
+    surface
+        .write_presentation(Some(&background), &background_popup)
+        .await
+        .expect("ignores a popup for an unfocused session");
+    assert!(surface.model.private_feedback.is_none());
+
+    let mut message = Presentation::message(format!(
+        "{{bold}}{{#00FF00}}STREAM-STYLE {}Z{{reset}} {{missing}}",
+        "s".repeat(100)
+    ));
+    message.push_literal(" @{not-a-tag} café");
+    let message = CommandOutput::presented(message, false);
+    surface
+        .write_presentation(Some(&background), &message)
+        .await
+        .expect("writes to the exact background session transcript");
+    assert!(!surface
+        .model
+        .lines
+        .iter()
+        .any(|line| line.text.contains("STREAM-STYLE")));
+    assert!(surface.model.session_transcripts[&background.0]
+        .lines
+        .iter()
+        .any(|line| line.text.contains("STREAM-STYLE")));
+    surface.model.focus_session(Some(&background));
+    let stream_screen = rendered(&draw_rows(&mut surface));
+    assert!(stream_screen.contains("STREAM-STYLE"));
+    assert!(stream_screen.contains("{missing}"));
+    assert!(
+        stream_screen.contains("{not-a-tag} café"),
+        "rendered message stream:\n{stream_screen}"
+    );
+    let stream_buffer = surface.terminal.backend().buffer();
+    let wrapped_style = cell_with_symbol(stream_buffer, "Z");
+    assert_eq!(wrapped_style.fg, Color::Rgb(0, 255, 0));
+    assert!(wrapped_style.modifier.contains(Modifier::BOLD));
+    let literal = cell_with_symbol(stream_buffer, "@");
+    assert_eq!(literal.fg, Color::Reset);
+    assert!(!literal.modifier.contains(Modifier::BOLD));
+    assert!(
+        surface
+            .model
+            .lines
+            .iter()
+            .all(|line| !line.answer && line.turn.is_none()),
+        "message output is not counted as an assistant turn"
+    );
+}
+
+#[tokio::test]
+async fn queued_and_fresh_tui_submissions_keep_receipt_generations() {
+    let config = CliConfig::default();
+    let (mut surface, _) = test_surface(&config, 80, 14);
+    let (sender, keys) = mpsc::unbounded_channel();
+    surface.keys = keys;
+
+    surface.model.input = "/config save confirm queued".to_string();
+    let queued_generation = *surface
+        .input_preview_generation
+        .lock()
+        .expect("input preview generation lock is not poisoned");
+    let queued = terminal_input_from_event_with_generation(
+        Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+        queued_generation,
+    )
+    .expect("captures a queued Enter submission");
+    assert!(sender.send(queued).is_ok());
+
+    surface.set_input_preview_generation(Some(41));
+    assert_eq!(
+        surface.next_input().await.expect("pre-preview input event"),
+        Some(InputEvent::SubmittedLine {
+            line: "/config save confirm queued".to_string(),
+            preview_generation: None,
+        })
+    );
+
+    surface.model.input = "/help".to_string();
+    let fresh_generation = *surface
+        .input_preview_generation
+        .lock()
+        .expect("input preview generation lock is not poisoned");
+    let fresh = terminal_input_from_event_with_generation(
+        Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+        fresh_generation,
+    )
+    .expect("captures a post-preview Enter submission");
+    assert!(sender.send(fresh).is_ok());
+    assert_eq!(
+        surface.next_input().await.expect("post-preview input event"),
+        Some(InputEvent::SubmittedLine {
+            line: "/help".to_string(),
+            preview_generation: Some(41),
+        })
+    );
 }
 
 #[tokio::test]
@@ -1030,7 +1176,7 @@ async fn printable_key_and_paste_dismiss_and_submit_once() {
     let (mut typed_surface, typed_sender) = test_surface(&config, 80, 14);
     typed_surface
         .model
-        .set_config_feedback(output("PRIVATE-KEY-RESULT"));
+        .set_presentation_feedback(output("PRIVATE-KEY-RESULT"));
     let _ = draw_rows(&mut typed_surface);
     assert_eq!(
         process_inputs(
@@ -1042,7 +1188,10 @@ async fn printable_key_and_paste_dismiss_and_submit_once() {
             ],
         )
         .await,
-        Some(InputEvent::Line("x".to_string()))
+        Some(InputEvent::SubmittedLine {
+            line: "x".to_string(),
+            preview_generation: None,
+        })
     );
     assert!(!rendered(&draw_rows(&mut typed_surface)).contains("PRIVATE-KEY-RESULT"));
     assert_eq!(typed_surface.next_input().await.expect("closed input"), None);
@@ -1050,7 +1199,7 @@ async fn printable_key_and_paste_dismiss_and_submit_once() {
     let (mut paste_surface, paste_sender) = test_surface(&config, 80, 14);
     paste_surface
         .model
-        .set_config_feedback(output("PRIVATE-PASTE-RESULT"));
+        .set_presentation_feedback(output("PRIVATE-PASTE-RESULT"));
     let _ = draw_rows(&mut paste_surface);
     let pasted = "α\nβ";
     let paste = terminal_input_from_event(Event::Paste(pasted.to_string()))
@@ -1062,7 +1211,10 @@ async fn printable_key_and_paste_dismiss_and_submit_once() {
             vec![paste, key(KeyCode::Enter, KeyModifiers::NONE)],
         )
         .await,
-        Some(InputEvent::Line(pasted.to_string()))
+        Some(InputEvent::SubmittedLine {
+            line: pasted.to_string(),
+            preview_generation: None,
+        })
     );
     assert!(!rendered(&draw_rows(&mut paste_surface)).contains("PRIVATE-PASTE-RESULT"));
     assert_eq!(paste_surface.next_input().await.expect("closed input"), None);
@@ -1084,7 +1236,7 @@ async fn captured_click_dismisses_then_routes_later_input_once() {
         .expect("writes background transcript");
     let baseline = draw_rows(&mut surface);
 
-    surface.model.set_config_feedback(output("PRIVATE-CLICK-RESULT"));
+    surface.model.set_presentation_feedback(output("PRIVATE-CLICK-RESULT"));
     let _ = draw_rows(&mut surface);
     let mut inputs = vec![click_input()];
     inputs.extend(wheel_events(true, 1));
@@ -1106,7 +1258,7 @@ async fn ignored_key_dismisses_private_view_without_a_synthetic_input() {
     let mut config = CliConfig::default();
     config.enable_mouse_scroll = true;
     let (mut surface, sender) = test_surface(&config, 80, 14);
-    surface.model.set_config_feedback(output("PRIVATE-IGNORED-RESULT"));
+    surface.model.set_presentation_feedback(output("PRIVATE-IGNORED-RESULT"));
     let _ = draw_rows(&mut surface);
     let result = process_inputs(
         &mut surface,
@@ -1138,7 +1290,7 @@ async fn private_scrolling_does_not_move_or_record_background_transcript() {
 
     surface
         .model
-        .set_config_feedback(long_unicode_output("PRIVATE-ONLY", 36));
+        .set_presentation_feedback(long_unicode_output("PRIVATE-ONLY", 36));
     let _ = draw_rows(&mut surface);
     let mut inputs = key_events(KeyCode::PageDown, KeyModifiers::NONE, 16);
     inputs.extend(key_events(KeyCode::PageUp, KeyModifiers::NONE, 16));

@@ -52,8 +52,13 @@ pub(crate) enum PrivateNoticeKind {
 #[cfg_attr(not(feature = "tui"), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum InputEvent {
-    /// A submitted input line; commands start with `/`.
+    /// A model-generated or legacy submitted line without a receipt generation.
     Line(String),
+    /// A submitted line stamped with the preview generation active at receipt.
+    SubmittedLine {
+        line: String,
+        preview_generation: Option<u64>,
+    },
     /// Cooperative `Ctrl+C` equivalent, routed through `HOOK_SIGNAL_INTERRUPT`.
     Interrupt,
     /// `/exit` equivalent (TUI quit binding).
@@ -68,7 +73,7 @@ pub(crate) struct UiView<'a> {
     pub(crate) config: &'a ResolvedFrontendConfig,
     pub(crate) command_specs: &'a [CommandSpec],
     #[cfg(feature = "tui")]
-    pub(crate) config_paths: &'a [rcode_protocol::SegmentedCandidate],
+    pub(crate) config_paths: &'a rcode_config_command::ConfigCompletionPaths,
 
     pub(crate) sessions: &'a [SessionMeta],
     pub(crate) history: &'a [Arc<str>],
@@ -115,12 +120,13 @@ pub(crate) trait Surface: Send {
         self.write_private(text).await
     }
 
-    /// Writes typed private configuration output; plain surfaces keep its exact text.
-    async fn write_config(
+    /// Writes an explicit command presentation to its local or session-targeted destination.
+    async fn write_presentation(
         &mut self,
-        output: crate::config_editor::PrivateOutput,
+        _session_id: Option<&SessionId>,
+        output: &rcode_protocol::CommandOutput,
     ) -> CoreResult<()> {
-        self.write_private(&output.text).await
+        self.write_private(&output.content).await
     }
 
     /// Writes output scoped to a specific session (isolating into that session's transcript on TUI).
@@ -296,6 +302,9 @@ pub(crate) trait Surface: Send {
         Ok(())
     }
 
+
+    /// Arms future input receipts after a preview is fully presented; old buffered input stays unstamped.
+    fn set_input_preview_generation(&mut self, _generation: Option<u64>) {}
 
     /// Awaits the next user intent; `None` means end of input (EOF).
     async fn next_input(&mut self) -> CoreResult<Option<InputEvent>>;

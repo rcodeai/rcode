@@ -1518,10 +1518,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "rcode-config-command"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "rcode-command-contract",
+ "rcode-config-contract",
+ "rcode-core",
+ "rcode-protocol",
+]
+
+[[package]]
 name = "rcode-config-contract"
 version = "0.1.0"
 dependencies = [
  "rcode-core",
+ "rcode-protocol",
 ]
 
 [[package]]
@@ -1531,6 +1543,7 @@ dependencies = [
  "async-trait",
  "notify",
  "rcode-command-contract",
+ "rcode-config-command",
  "rcode-config-contract",
  "rcode-core",
  "rcode-protocol",
@@ -1567,6 +1580,7 @@ dependencies = [
  "crossterm",
  "ratatui",
  "rcode-command-contract",
+ "rcode-config-command",
  "rcode-config-contract",
  "rcode-core",
  "rcode-protocol",
@@ -1586,6 +1600,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "rcode-agent-runtime",
+ "rcode-config-command",
  "rcode-config-contract",
  "rcode-config-loader",
  "rcode-core",

@@ -45,6 +45,7 @@ fn command_output(content: impl Into<String>, is_error: bool) -> CommandOutput {
         content: content.into(),
         is_error,
         extra: Map::new(),
+        presentation: None,
     }
 }
 

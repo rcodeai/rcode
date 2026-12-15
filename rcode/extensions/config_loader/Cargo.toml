@@ -11,7 +11,8 @@ entry = "create_extension"
 
 [dependencies]
 rcode-command-contract = { path = "../../contracts/command" }
-rcode-config-contract = { path = "../../contracts/config" }
+rcode-config-command = { path = "../../config_command" }
+rcode-config-contract = { path = "../../contracts/config", features = ["editor"] }
 rcode-core = { path = "../../core" }
 rcode-protocol = { path = "../../contracts/protocol" }
 async-trait = { workspace = true }

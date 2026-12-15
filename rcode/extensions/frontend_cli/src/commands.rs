@@ -7,7 +7,7 @@ use rcode_command_contract::{
 };
 use rcode_protocol::{
     parse_command, CommandArgCardinality, CommandArgKind, CommandArgSpec, CommandAlternative,
-    CommandCandidateSource, CommandGrammar, CommandHistory, CommandInputPolicy,
+    CommandCandidateSource, CommandGrammar, CommandInputPolicy,
     CommandInvocation, CommandRegistry, CommandSpec,
 };
 use std::collections::HashSet;
@@ -20,7 +20,8 @@ pub(crate) enum Command {
     Empty,
 }
 
-pub(crate) const CONFIG_PATH_CANDIDATES: &str = "config_paths";
+#[cfg(feature = "tui")]
+pub(crate) use rcode_config_command::CONFIG_PATH_CANDIDATES;
 
 /// An effective descriptor snapshot and its visible registered spellings.
 
@@ -74,7 +75,16 @@ pub(crate) fn command_view(registry: Option<&CommandRegistry>, tui: bool) -> Com
                 specs.push(close_command_spec());
             }
         }
-        None => specs.extend(fallback_command_specs()),
+        None => {
+            specs.extend(fallback_command_specs());
+            registered_spellings.insert("/config".to_string());
+        }
+    }
+    if !specs.iter().any(|spec| {
+        spec.name == "/config" || spec.aliases.iter().any(|alias| alias == "/config")
+    }) {
+        specs.push(rcode_config_command::config_command_spec());
+        registered_spellings.insert("/config".to_string());
     }
     CommandView {
         specs,
@@ -266,7 +276,6 @@ fn conflicts_with_name(name: &str, existing: &[CommandSpec]) -> bool {
 
 fn local_command_specs(tui: bool) -> Vec<CommandSpec> {
     let mut specs = vec![
-        config_command_spec(),
         command_spec(
             "/switch",
             &[],
@@ -303,56 +312,7 @@ fn local_command_specs(tui: bool) -> Vec<CommandSpec> {
     specs
 }
 
-/// Declares `/config` submission policy separately from its shared grammar (`CLI-API-09`).
-fn config_command_spec() -> CommandSpec {
-    let mut spec = command_spec(
-        "/config",
-        &[],
-        "/config [show [path] | status | set <path> <raw TOML> | unset <path> | save [confirm]]",
-        "inspect or edit configuration locally",
-        vec![
-            Vec::new(),
-            vec![
-                literal_argument("action", "show", CommandArgCardinality::Required),
-                config_path_argument(CommandArgCardinality::Optional),
-            ],
-            vec![literal_argument(
-                "action",
-                "status",
-                CommandArgCardinality::Required,
-            )],
-            vec![
-                literal_argument("action", "set", CommandArgCardinality::Required),
-                config_path_argument(CommandArgCardinality::Required),
-                argument(
-                    "value",
-                    CommandArgKind::RawRemainder,
-                    CommandArgCardinality::Required,
-                ),
-            ],
-            vec![
-                literal_argument("action", "unset", CommandArgCardinality::Required),
-                config_path_argument(CommandArgCardinality::Required),
-            ],
-            vec![
-                literal_argument("action", "save", CommandArgCardinality::Required),
-                literal_argument("confirm", "confirm", CommandArgCardinality::Optional),
-            ],
-        ],
-    );
-    spec.input_policy = CommandInputPolicy {
-        history: CommandHistory::Process,
-        echo: false,
-    };
-    let persistent_policy = CommandInputPolicy {
-        history: CommandHistory::Persistent,
-        echo: false,
-    };
-    for index in [0, 1, 2, 4, 5] {
-        spec.grammar.alternatives[index].input_policy = Some(persistent_policy.clone());
-    }
-    spec
-}
+
 
 
 fn fallback_command_specs() -> Vec<CommandSpec> {
@@ -364,6 +324,7 @@ fn fallback_command_specs() -> Vec<CommandSpec> {
             "show this help",
             vec![Vec::new()],
         ),
+        rcode_config_command::config_command_spec(),
         new_command_spec(),
         sessions_command_spec(),
         close_command_spec(),
@@ -411,30 +372,6 @@ fn argument(
     }
 }
 
-fn literal_argument(
-    name: &str,
-    value: &str,
-    cardinality: CommandArgCardinality,
-) -> CommandArgSpec {
-    argument(
-        name,
-        CommandArgKind::Literal {
-            value: value.to_string(),
-        },
-        cardinality,
-    )
-}
-
-fn config_path_argument(cardinality: CommandArgCardinality) -> CommandArgSpec {
-    CommandArgSpec {
-        name: "path".to_string(),
-        kind: CommandArgKind::Token,
-        cardinality,
-        candidate_source: Some(CommandCandidateSource::Context {
-            key: CONFIG_PATH_CANDIDATES.to_string(),
-        }),
-    }
-}
 fn session_id_argument() -> CommandArgSpec {
     CommandArgSpec {
         name: "session_id".to_string(),
@@ -460,6 +397,7 @@ pub(crate) fn parse(input: &str, specs: &[CommandSpec]) -> CoreResult<Command> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rcode_protocol::CommandHistory;
 
 
     struct RegisteredTestCommand {
@@ -486,6 +424,7 @@ mod tests {
                 content: String::new(),
                 is_error: false,
                 extra: Default::default(),
+                presentation: None,
             })
         }
     }
@@ -625,7 +564,7 @@ mod tests {
     fn surface_help_uses_registered_or_fallback_descriptors() {
         let fallback = surface_help_specs(command_view(None, false).specs());
         assert!(fallback.contains(
-            "/config [show [path] | status | set <path> <raw TOML> | unset <path> | save [confirm]] — inspect or edit configuration locally"
+            "/config [show [path] | status | set <path> <raw TOML> | unset <path> | save [confirm]] — inspect or edit configuration"
         ));
         assert!(fallback.contains("/new [title] — create a new session"));
         assert!(!fallback.contains("/thinking"));
@@ -636,7 +575,7 @@ mod tests {
         let registry = report_registry();
         let registered = surface_help_specs(command_view(Some(&registry), true).specs());
         assert!(registered.contains(
-            "/config [show [path] | status | set <path> <raw TOML> | unset <path> | save [confirm]] — inspect or edit configuration locally"
+            "/config [show [path] | status | set <path> <raw TOML> | unset <path> | save [confirm]] — inspect or edit configuration"
         ));
         assert!(registered.contains("/report — show report"));
         assert!(registered.contains("/thinking [on|off]"));
@@ -795,140 +734,6 @@ mod tests {
         assert_eq!(parse("", &specs).unwrap(), Command::Empty);
     }
 
-    #[test]
-    fn local_config_grammar_preserves_decoded_paths_and_raw_values() {
-        let specs = fallback_specs();
-
-        let bare = invocation(parse("/config", &specs).unwrap());
-        assert_eq!(bare.command_name, "/config");
-        assert!(bare.arguments.is_empty());
-
-        let show = invocation(parse("/config show", &specs).unwrap());
-        assert_eq!(show.arguments[0].name, "action");
-        assert_eq!(show.arguments[0].value, "show");
-
-        let status = invocation(parse("/config status", &specs).unwrap());
-        assert_eq!(status.arguments[0].name, "action");
-        assert_eq!(status.arguments[0].value, "status");
-
-        let quoted = invocation(parse(r#"/config show "providers.\"a.b\"""#, &specs).unwrap());
-        assert_eq!(quoted.arguments[0].name, "action");
-        assert_eq!(quoted.arguments[1].name, "path");
-        assert_eq!(quoted.arguments[1].value, r#"providers."a.b""#);
-
-        let raw_value = r#"{ greeting = "hello world", list = [1, 2] }"#;
-        let set_input = format!(r#"/config set "providers.\"a.b\"" {raw_value}"#);
-        let set = invocation(parse(&set_input, &specs).unwrap());
-        assert_eq!(
-            set.arguments
-                .iter()
-                .map(|argument| argument.name.as_str())
-                .collect::<Vec<_>>(),
-            vec!["action", "path", "value"]
-        );
-        assert_eq!(set.arguments[0].value, "set");
-        assert_eq!(set.arguments[1].value, r#"providers."a.b""#);
-        assert_eq!(set.arguments[2].value, raw_value);
-
-        let unset = invocation(parse("/config unset frontend.cli.prompt", &specs).unwrap());
-        assert_eq!(unset.arguments[0].value, "unset");
-        assert_eq!(unset.arguments[1].name, "path");
-        assert_eq!(unset.arguments[1].value, "frontend.cli.prompt");
-
-        let save = invocation(parse("/config save", &specs).unwrap());
-        assert_eq!(save.arguments[0].name, "action");
-        assert_eq!(save.arguments[0].value, "save");
-
-        let confirmed = invocation(parse("/config save confirm", &specs).unwrap());
-        assert_eq!(confirmed.arguments[1].name, "confirm");
-        assert_eq!(confirmed.arguments[1].value, "confirm");
-    }
-
-    #[test]
-    fn config_path_completion_uses_only_safe_segmented_candidates() {
-        let specs = fallback_specs();
-        let paths = vec![
-            rcode_protocol::SegmentedCandidate {
-                value: "frontend.cli.prompt".to_string(),
-                boundaries: vec![9, 13],
-            },
-            rcode_protocol::SegmentedCandidate {
-                value: "providers.\"a.b\"".to_string(),
-                boundaries: vec![10],
-            },
-        ];
-        let context = rcode_protocol::CommandCompletionContext::default();
-
-        let plain = "/config show frontend.cli.p";
-        let plain_result = rcode_protocol::complete_input_with_segments(
-            plain,
-            plain.len(),
-            &specs,
-            &context,
-            CONFIG_PATH_CANDIDATES,
-            &paths,
-        )
-        .unwrap();
-        assert_eq!(
-            plain_result
-                .candidates
-                .iter()
-                .map(|candidate| candidate.label.as_str())
-                .collect::<Vec<_>>(),
-            vec!["frontend.cli.prompt"]
-        );
-
-        let quoted = r#"/config show "providers."#;
-        let quoted_result = rcode_protocol::complete_input_with_segments(
-            quoted,
-            quoted.len(),
-            &specs,
-            &context,
-            CONFIG_PATH_CANDIDATES,
-            &paths,
-        )
-        .unwrap();
-        assert_eq!(
-            quoted_result
-                .candidates
-                .iter()
-                .map(|candidate| candidate.label.as_str())
-                .collect::<Vec<_>>(),
-            vec![r#"providers."a.b""#]
-        );
-
-        let malformed = "/config show \"frontend.cli.p";
-        assert!(parse(malformed, &specs).is_err());
-        let malformed_result = rcode_protocol::complete_input_with_segments(
-            malformed,
-            malformed.len(),
-            &specs,
-            &context,
-            CONFIG_PATH_CANDIDATES,
-            &paths,
-        )
-        .unwrap();
-        assert_eq!(
-            malformed_result
-                .candidates
-                .iter()
-                .map(|candidate| candidate.label.as_str())
-                .collect::<Vec<_>>(),
-            vec!["frontend.cli.prompt"]
-        );
-
-        let raw_value = "/config set frontend.cli.prompt frontend.cli.p";
-        let raw_result = rcode_protocol::complete_input_with_segments(
-            raw_value,
-            raw_value.len(),
-            &specs,
-            &context,
-            CONFIG_PATH_CANDIDATES,
-            &paths,
-        )
-        .unwrap();
-        assert!(raw_result.candidates.is_empty());
-    }
 
     #[test]
     fn config_input_policy_matches_declared_alternatives() {
@@ -1079,13 +884,25 @@ mod tests {
 
     #[test]
     fn fallback_specs_are_used_only_without_a_registry() {
+        let fallback = completion_specs(None, false);
+        for name in ["/config", "/new", "/sessions", "/model", "/reload"] {
+            assert!(
+                fallback.iter().any(|spec| spec.name == name),
+                "missing fallback completion for {name}"
+            );
+        }
+
         let registry = CommandRegistry::new();
         let installed = completion_specs(Some(&registry), false);
         assert!(installed.iter().any(|spec| spec.name == "/help"));
         assert!(installed.iter().any(|spec| spec.name == "/config"));
-        assert!(!installed.iter().any(|spec| spec.name == "/new"));
+        for name in ["/new", "/sessions", "/model", "/reload"] {
+            assert!(
+                !installed.iter().any(|spec| spec.name == name),
+                "real registries must not widen with {name}"
+            );
+        }
         assert!(parse("/new title", &installed).is_err());
-        assert!(fallback_specs().iter().any(|spec| spec.name == "/new"));
     }
 
     #[test]
@@ -1101,5 +918,26 @@ mod tests {
         assert_eq!(switch.arguments.len(), 1);
         assert_eq!(switch.arguments[0].name, "session_id");
         assert_eq!(switch.arguments[0].value, "session-2");
+    }
+
+    #[cfg(feature = "tui")]
+    #[test]
+    fn config_completion_does_not_offer_raw_toml_values() {
+        let spec = rcode_config_command::config_command_spec();
+        let candidates = [rcode_protocol::SegmentedCandidate {
+            value: "setting".to_string(),
+            boundaries: Vec::new(),
+        }];
+        let input = "/config set setting \"raw value\"";
+        let result = rcode_protocol::complete_input_with_segments(
+            input,
+            input.len(),
+            std::slice::from_ref(&spec),
+            &rcode_protocol::CommandCompletionContext::default(),
+            CONFIG_PATH_CANDIDATES,
+            &candidates,
+        )
+        .expect("the parsed value slot remains a completion context");
+        assert!(result.candidates.is_empty());
     }
 }

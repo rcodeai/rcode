@@ -89,9 +89,9 @@ Read methods return their listed result shape directly. Business actions return 
 | `status.top.watch`, `status.bottom.watch` | Required `session_id` (string). | `{ "watching": true }` after installing a connection-local watch; no snapshot is included. |
 | `status.top.unwatch`, `status.bottom.unwatch` | Required `session_id` (string). | `{ "watching": false }` after removing that bar/session watch. |
 | `config.reload` | None; use `{}` or omit `params`. | `OperationResult<{ status: "Applied" \| "Partial" \| "Unchanged", version, pending_paths }>` with the complete sorted pending restart-required paths. |
-| `command.list` | None; use `{}` or omit `params`. | Registered shared `CommandSpec` objects, or `[]` if no `CommandRegistry` is registered. Frontend-local commands are not included. |
-| `command.complete` | Required `input`; optional `cursor` (UTF-8 byte offset, default input byte length) and `session_id`. | `CompletionResult` directly, or `null`. |
-| `command.execute` | Required `input`; optional `session_id`. | Classification follows the parsed command: `Query` returns raw `CommandOutput`; `Action` returns `OperationResult<CommandOutput>`. |
+| `command.list` | None; use `{}` or omit `params`. | `CommandSpec` objects from this connection's authorized registry view, or `[]` if no registry is registered. Caller-bound `/config` is listed only for official local origins; frontend-local commands are omitted. |
+| `command.complete` | Required `input`; optional `cursor` (UTF-8 byte offset, default input byte length) and `session_id`. | `CompletionResult` or `null`, using the same authorized registry view as listing and execution. `/config` values are never completions. |
+| `command.execute` | Required `input`; optional `session_id`. | `Query` returns raw `CommandOutput`; `Action` returns `OperationResult<CommandOutput>`. Caller-bound `/config` reads and previews return raw output; an admitted mutation returns an operation result with the exact Loader-issued ID. |
 | `events.subscribe` | Strict event selector described below. | `{ scope, events }` acknowledgement after installing the selected routes. |
 | `events.unsubscribe` | Same strict selector as `events.subscribe`. | `{ scope, events }` acknowledgement after removing the selected routes. |
 
@@ -162,6 +162,40 @@ Each record's optional `totals.request_output` contains raw paired request-outpu
 The request duration starts immediately before dispatch of the successful HTTP attempt, after request preparation and retry backoff, and ends at the body read that completes its accepted native terminal frame. It includes network delivery, provider queueing and prefill, hidden work, and proxy delivery; it excludes failed attempts and their backoff, runtime admission-queue waits, and tool execution between requests. For Responses, clean-EOF/tail validation must succeed before `Completed` is published, but post-terminal time is excluded. This is a client-side request-throughput approximation, not model decode speed or whole-execution time, and it never falls back to `duration_ms`.
 
 `status.turn.get` returns values as raw numeric text (for example, `3.1`, without `~`); the shared default template remains `~{turn_estimated_output_tokens_per_second} tps`, rendering `~3.1 tps`. Custom-footer owners must replace `{turn_output_tokens_per_second}` with `{turn_estimated_output_tokens_per_second}`; the old key is obsolete and omitted from `values`. See [per-turn footer placeholders](/configuration/frontend#per-turn-footer-placeholders).
+
+#### Shared `/config` command and private presentations
+
+`/config` is the shared caller-bound command used by the chatbot and daemon; the standard presets include the configuration loader. It is not a new `config.*` editor RPC: use `command.list`, `command.complete`, and `command.execute`. These methods use one authorized registry view. On official local origins, `/config` and its aliases appear in listing, completion, and `/help`; on other origins they are hidden and caller-bound execution has no editor effect. ID-less caller-bound command requests are ignored without editor effects.
+
+The official daemon origins are its configured loopback-TCP listener, Unix socket, and stdio streams. This is server-assigned transport provenance, not authentication or peer identification. Any process able to connect to the listener or socket, or drive the stdio streams, can invoke the editor. The accepted overlay is process-wide: any such caller can edit it, and `/config save` writes the complete accepted overlay batch, including changes made by other callers. Protect these local transports as privileged access.
+
+`/config show` displays a value only when its owner has approved that exact path for safe presentation; status is value-free. Without the loader, the shared command can show only owner-attested built-in defaults, while status, editing, and saving are unavailable. There is no raw-snapshot fallback. Completion does not disclose values: exact eligible field leaves carry their owner's static purpose description, and branch stops provide navigation help only.
+
+New executable `!command` values supplied to `/config set` are rejected. Existing executable sources may run again when a `set` or `unset` candidate is built, as well as during startup and reload. Inspection and saving do not run the resolver. Saving writes the overlay to the active selected TOML file but does not reload the process.
+
+Each daemon connection owns separate private command continuation state, which is not serialized. When a save plan needs confirmation, the `/config save` preview belongs to that connection; send `/config save confirm` on the same connection only after the preview response has been fully written. A pipelined or stale confirmation fails rather than consuming another caller's plan. The word `confirm` is the complete wire syntax: no confirmation token or epoch is sent. An `operation_id` returned for an admitted mutation is correlation data, not a confirmation credential.
+
+A direct command reply may contain `CommandOutput.presentation` with `{ "target": "message" | "popup", "template": "..." }`; the matching `content` is the plain-text fallback. It remains a private response to the invoking connection and is not an event or generic output hook. For example, the following schematic `/config status` query response shows the shape; angle-bracket text is explanatory, not literal protocol content:
+
+```json
+{"jsonrpc":"2.0","id":20,"method":"command.execute","params":{"input":"/config status"}}
+{"jsonrpc":"2.0","id":20,"result":{"content":"<plain-text status projection>","is_error":false,"presentation":{"target":"popup","template":"<same value-free status in status-style syntax>"}}}
+```
+
+If `/config save` returns a warning preview, it has no operation ID. Its later `/config save confirm` on that same connection is an admitted mutation and returns `OperationResult<CommandOutput>` with the Loader-issued operation ID and a value-free receipt. If the save plan is warning-free, `/config save` performs the save immediately. Neither form sends or returns a confirmation token.
+
+For a warning-bearing plan, the same connection performs the following exchange; the angle-bracket values are explanatory and are not literal protocol content:
+
+```json
+{"jsonrpc":"2.0","id":21,"method":"command.execute","params":{"input":"/config save"}}
+{"jsonrpc":"2.0","id":21,"result":{"content":"<fixed value-free warning>","is_error":false,"presentation":{"target":"popup","template":"<same warning in status-style syntax>"}}}
+{"jsonrpc":"2.0","id":22,"method":"command.execute","params":{"input":"/config save confirm"}}
+{"jsonrpc":"2.0","id":22,"result":{"operation_id":"<server-issued operation ID; correlation only>","outcome":{"content":"<fixed value-free receipt>","is_error":false,"presentation":{"target":"message","template":"<same receipt>"}}}}
+```
+
+The JSON-RPC request IDs correlate these two requests; they do not authorize the confirmation. No confirmation token is present in either request.
+
+
 
 ### Examples
 
@@ -292,11 +326,23 @@ For `events.subscribe`, a session selector requires the target to be live in thi
 
 The exact event names accepted by a session selector are:
 
-`session.created`, `session.closed`, `session.deleted`, `session.metadata_updated`, `session.turn.started`, `session.turn.completed`, `turn.chunk`, `turn.call.completed`, `tool.event`, `subagent.event`, `status.updated`, `activity.completed`.
+`session.created`, `session.closed`, `session.deleted`, `session.metadata_updated`, `session.turn.started`, `session.turn.completed`, `turn.chunk`, `turn.call.completed`, `tool.event`, `subagent.event`, `status.updated`, `frontend.presentation`, `activity.completed`.
+
+Global event selectors do not accept `frontend.presentation`; presentations are never routed to a global audience.
 
 The exact names accepted by a global selector are:
 
 `activity.completed`, `config.reloaded`, `config.reload.failed`, `config.restart_required`, `status.updated`.
+
+For example, a client explicitly subscribes to presentations for one live session:
+
+```json
+{"jsonrpc":"2.0","id":15,"method":"events.subscribe","params":{"session_id":"sess-1","events":["frontend.presentation"]}}
+{"jsonrpc":"2.0","id":15,"result":{"scope":{"session_id":"sess-1"},"events":["frontend.presentation"]}}
+{"jsonrpc":"2.0","method":"frontend.presentation","params":{"session_id":"sess-1","presentation":{"target":"popup","template":"{bold}Progress{reset}\n{{ready}} {unknown}"},"content":"Progress\n{ready} {unknown}"}}
+```
+
+The notification is eligible only for that exact session-scoped subscription. It cannot be selected globally, and a direct `command.execute` reply is never republished as this event.
 
 Global event routes receive only actual root-scoped, sessionless events. Session-targeted activity is never promoted to global activity, and `session.deleted`, lifecycle, turn, LLM, tool, and subagent notifications are never global. The wire `activity.completed` payload omits its internal session-routing key.
 
@@ -319,6 +365,7 @@ Every server notification is a JSON-RPC object without an `id`: `{"jsonrpc":"2.0
 | `tool.event` | `{ topic, payload }` for an actual `tool.call.started` or `tool.call.completed` event. |
 | `subagent.event` | `{ topic, payload }` for an actual `agent.subagent.spawned` or `agent.subagent.completed` event. |
 | `status.updated` | Actual `{ session_id: string \| null, key: string \| null }` status event; scoped and global selectors receive only their respective scope. |
+| `frontend.presentation` | Exactly `{ session_id, presentation: { target: "message" \| "popup", template }, content }`; session-scoped only. `content` is the plain-text fallback from the presentation. |
 | `activity.completed` | `{ operation_id, kind, status }`; status is `succeeded`, `no_op`, `partial`, `failed`, or `cancelled`. `session_id` is never exposed. |
 | `config.reloaded` | The unchanged Core `ConfigReloadedEvent` payload; global selector only. |
 | `config.reload.failed` | The unchanged value-free Core `ConfigReloadFailedEvent` payload; global selector only. |

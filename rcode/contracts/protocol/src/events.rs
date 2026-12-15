@@ -2,7 +2,7 @@
 //!
 //! Spec: PROTO-API-03, PROTO-API-12, CTR-EVT-02, CTR-HOOK-02
 
-use crate::{AgentId, DialogMessage, LlmRequest, LlmResponse};
+use crate::{AgentId, DialogMessage, LlmRequest, LlmResponse, Presentation};
 use crate::{FinishReason, SessionId, SessionMeta, SubagentResult, SubagentSpec, TokenUsage};
 use crate::{ContextMode, ToolCallRequest, ToolCallResult, TurnId, TurnMetricsView};
 use rcode_core::{DeliveryMode, EventTopic, HookErrorPolicy, HookKey, ScopeId};
@@ -291,6 +291,14 @@ pub struct FrontendOutputDisplayEvent {
     pub content: String,
     pub is_stream_chunk: bool,
 }
+/// A formatted message or popup explicitly directed to one session.
+///
+/// Spec: PROTO-API-03, PROTO-API-08, PROTO-API-09
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FrontendPresentationEvent {
+    pub session_id: SessionId,
+    pub presentation: Presentation,
+}
 
 /// Status bar item refresh notification (`PROTO-API-09`).
 ///
@@ -466,6 +474,8 @@ pub mod topics {
         EventTopic::new("tool.batch.completed", DeliveryMode::Broadcast);
     pub const FRONTEND_OUTPUT_DISPLAY: EventTopic<FrontendOutputDisplayEvent> =
         EventTopic::new("frontend.output.display", DeliveryMode::Broadcast);
+    pub const FRONTEND_PRESENTATION: EventTopic<FrontendPresentationEvent> =
+        EventTopic::new("frontend.presentation", DeliveryMode::Broadcast);
     pub const STATUS_BAR_UPDATED: EventTopic<StatusBarUpdatedEvent> =
         EventTopic::new("status_bar.updated", DeliveryMode::Broadcast);
     pub const ACTIVITY_COMPLETED: EventTopic<ActivityCompletedEvent> =

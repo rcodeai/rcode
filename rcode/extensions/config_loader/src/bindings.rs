@@ -174,16 +174,19 @@ pub(super) fn register(
 
     owner.register_presentation(PresentationDeclaration::new(
         PATH_PRESENTATION,
+        "select the TOML configuration file",
         [PATH_DEFAULT.id(), PATH_VALUE.id()],
         [PATH_FIELD],
     ))?;
     owner.register_presentation(PresentationDeclaration::new(
         WATCH_ENABLED_PRESENTATION,
+        "reload configuration automatically when the file changes",
         [WATCH_ENABLED_DEFAULT.id(), WATCH_ENABLED_VALUE.id()],
         [WATCH_ENABLED_FIELD],
     ))?;
     owner.register_presentation(PresentationDeclaration::new(
         DEBOUNCE_MS_PRESENTATION,
+        "coalesce file-change events before reloading",
         [DEBOUNCE_MS_DEFAULT.id(), DEBOUNCE_MS_VALUE.id()],
         [DEBOUNCE_MS_FIELD],
     ))?;

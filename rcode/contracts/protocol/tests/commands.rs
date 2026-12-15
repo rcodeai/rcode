@@ -6,12 +6,13 @@ use async_trait::async_trait;
 use rcode_core::{CoreError, CoreResult, Scope};
 use rcode_protocol::{
     classify_command_name, command_input_policy, complete_input, complete_input_with_segments,
-    parse_command, CommandArgCardinality, CommandArgKind, CommandArgSpec, CommandArgument,
-    CommandByteSpan, CommandCandidateSource, CommandCandidateValue, CommandCompletionContext,
-    CommandContext, CommandGrammar, CommandHistory, CommandInputPolicy, CommandInvocation,
-    CommandKind, CommandOutput, CommandRegistry, CommandSpec, CompletionCandidate, CompletionResult,
-    CompletionSession, OperationContext, OperationId, OperationIdIssuer, SegmentedCandidate,
-    SessionId, SharedCommand,
+    parse_command, scan_status_template, CallerCommand, CallerCommandResult, CommandArgCardinality,
+    CommandArgKind, CommandArgSpec, CommandArgument, CommandByteSpan, CommandCaller,
+    CommandCandidateSource, CommandCandidateValue, CommandCompletionContext, CommandContext,
+    CommandGrammar, CommandHistory, CommandInputPolicy, CommandInvocation, CommandKind,
+    CommandOutput, CommandRegistry, CommandSpec, CompletionCandidate, CompletionResult,
+    CompletionSession, OperationContext, OperationId, OperationIdIssuer, Presentation,
+    PresentationTarget, SegmentedCandidate, SessionId, SharedCommand, StatusTemplateToken,
 };
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -162,6 +163,7 @@ impl SharedCommand for RecordingCommand {
                 .join(" "),
             is_error: false,
             extra: Map::new(),
+            presentation: None,
         })
     }
 }
@@ -202,8 +204,72 @@ impl SharedCommand for ClassifyingCommand {
             content: invocation.arguments[0].value.clone(),
             is_error: false,
             extra: Map::new(),
+            presentation: None,
         })
     }
+}
+
+struct RecordingCallerCommand {
+    spec: CommandSpec,
+    operation_id: Option<OperationId>,
+    invocations: Mutex<Vec<CommandInvocation>>,
+}
+
+impl RecordingCallerCommand {
+    fn new(spec: CommandSpec) -> Self {
+        Self {
+            spec,
+            operation_id: None,
+            invocations: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+#[async_trait]
+impl CallerCommand for RecordingCallerCommand {
+    fn spec(&self) -> &CommandSpec {
+        &self.spec
+    }
+
+    async fn execute(
+        &self,
+        _scope: &Scope,
+        caller: &mut CommandCaller,
+        _ctx: &CommandContext,
+        invocation: &CommandInvocation,
+    ) -> CoreResult<CallerCommandResult> {
+        self.invocations
+            .lock()
+            .expect("caller command lock must not be poisoned")
+            .push(invocation.clone());
+        let previous = caller.take::<String>().unwrap_or_default();
+        let value = invocation
+            .arguments
+            .first()
+            .map(|argument| argument.value.as_str())
+            .unwrap_or_default();
+        caller.insert(format!("{previous}{value}"));
+        let mut presentation = Presentation::message("handled ");
+        presentation.push_literal(value);
+        Ok(CallerCommandResult {
+            operation_id: self.operation_id.clone(),
+            output: CommandOutput::presented(presentation, false),
+        })
+    }
+}
+
+fn caller_spec(name: &str, aliases: &[&str]) -> CommandSpec {
+    command_spec(
+        name,
+        aliases,
+        "/private <text>",
+        "run a private command",
+        vec![arg(
+            "text",
+            CommandArgKind::Token,
+            CommandArgCardinality::Required,
+        )],
+    )
 }
 
 fn assert_protocol_error(error: CoreError, sensitive_values: &[&str]) {
@@ -232,6 +298,208 @@ fn session(
         title: title.map(str::to_string),
         focused,
         busy,
+    }
+}
+
+#[test]
+fn presentation_escapes_literal_data_and_keeps_legacy_json_compatible() {
+    let mut presentation = Presentation::message("{bold}safe{reset} {unknown}\n");
+    presentation.push_literal(" {rust} {{value}} \u{1b}\n\u{2028}\u{2029}");
+    assert_eq!(
+        presentation.plain_text(),
+        "safe {unknown}\n {rust} {{value}} \\u{1b}\\n\\u{2028}\\u{2029}"
+    );
+    assert_roundtrip(presentation.clone());
+
+    let output = CommandOutput::presented(presentation, false);
+    assert_eq!(output.content, "safe {unknown}\n {rust} {{value}} \\u{1b}\\n\\u{2028}\\u{2029}");
+    assert_eq!(
+        output.presentation.as_ref().map(|value| value.target),
+        Some(PresentationTarget::Message)
+    );
+    assert_roundtrip(output);
+
+    let legacy = json!({"content": "legacy", "is_error": false});
+    let decoded: CommandOutput =
+        serde_json::from_value(legacy).expect("legacy output JSON must deserialize");
+    assert_eq!(decoded.presentation, None);
+    assert!(
+        serde_json::to_value(decoded)
+            .expect("legacy output must serialize")
+            .get("presentation")
+            .is_none()
+    );
+}
+
+#[test]
+fn presentation_closes_unmatched_template_prefix_before_appending_literals() {
+    let mut presentation = Presentation::popup("prefix {bo");
+    presentation.push_literal("ld} {rust}");
+    assert_eq!(presentation.plain_text(), "prefix {bold} {rust}");
+    assert!(scan_status_template(&presentation.template)
+        .all(|token| !matches!(token, StatusTemplateToken::Style(_))));
+}
+
+#[test]
+fn caller_values_are_typed_and_taken_once() {
+    let mut caller = CommandCaller::default();
+    caller.insert(String::from("first"));
+    caller.insert(String::from("replacement"));
+    caller.insert(7_u8);
+
+    assert_eq!(caller.take::<String>().as_deref(), Some("replacement"));
+    assert_eq!(caller.take::<String>(), None);
+    assert_eq!(caller.take::<u8>(), Some(7));
+    assert_eq!(caller.take::<u8>(), None);
+}
+
+#[test]
+fn caller_registry_views_hide_names_and_bind_help_to_visible_commands() {
+    let registry = CommandRegistry::new();
+    let command = Arc::new(RecordingCallerCommand::new(caller_spec("/private", &["/p"])));
+    registry
+        .register_caller(command)
+        .expect("caller command must register");
+
+    let untrusted = registry.view(false);
+    let trusted = registry.view(true);
+    assert!(untrusted.get("/private").is_none());
+    assert!(untrusted.get("/p").is_none());
+    assert!(untrusted.prepare("/private value").is_err());
+    assert!(untrusted.prepare("/p value").is_err());
+    assert!(trusted.get("/p").is_some());
+    assert_eq!(
+        trusted
+            .prepare("/p value")
+            .expect("trusted view resolves the alias")
+            .kind(),
+        CommandKind::Caller
+    );
+
+    let scope = Scope::new_root(Map::new());
+    let help = execute_query(&untrusted, &scope, &CommandContext::default(), "/help")
+        .expect("filtered help must execute");
+    assert!(help.content.contains("/help — show this help"));
+    assert!(!help.content.contains("/private"));
+    assert!(!help.content.contains("/p"));
+
+    let late = Arc::new(RecordingCallerCommand::new(caller_spec("/late", &[])));
+    registry
+        .register_caller(late)
+        .expect("later caller command must register on the root");
+    assert!(untrusted.get("/late").is_none());
+    assert!(trusted.get("/late").is_none());
+}
+
+#[test]
+fn caller_execution_is_prepared_once_and_rejects_the_shared_route() {
+    let registry = CommandRegistry::new();
+    let issuer = OperationIdIssuer::new();
+    let operation_id = issuer.issue().expect("caller operation identity");
+    let mut command = RecordingCallerCommand::new(caller_spec("/private", &["/p"]));
+    command.operation_id = Some(operation_id.clone());
+    let command = Arc::new(command);
+    registry
+        .register_caller(Arc::clone(&command) as Arc<dyn CallerCommand>)
+        .expect("caller command must register");
+    let shared = Arc::new(RecordingCommand::new(caller_spec("/shared", &[])));
+    registry
+        .register(Arc::clone(&shared) as Arc<dyn SharedCommand>)
+        .expect("shared command must register");
+
+    let scope = Scope::new_root(Map::new());
+    let context = CommandContext::default();
+    let mut caller = CommandCaller::default();
+    caller.insert(String::from("prior:"));
+
+    let caller_prepared = registry
+        .prepare("/p value")
+        .expect("caller command must prepare");
+    assert_eq!(caller_prepared.kind(), CommandKind::Caller);
+    let result = poll_ready(registry.execute_caller(
+        &scope,
+        &mut caller,
+        &context,
+        caller_prepared,
+    ))
+    .expect("caller-bound command must execute");
+    assert_eq!(result.operation_id, Some(operation_id));
+    assert_eq!(result.output.content, "handled value");
+    assert_eq!(
+        result.output.presentation.as_ref().map(|value| value.target),
+        Some(PresentationTarget::Message)
+    );
+    assert_eq!(caller.take::<String>().as_deref(), Some("prior:value"));
+    assert_eq!(caller.take::<String>(), None);
+    assert_eq!(
+        command
+            .invocations
+            .lock()
+            .expect("caller command lock")
+            .len(),
+        1
+    );
+
+    let caller_on_shared_route = registry
+        .prepare("/shared ignored")
+        .expect("shared command must prepare");
+    assert!(
+        poll_ready(registry.execute_caller(
+            &scope,
+            &mut caller,
+            &context,
+            caller_on_shared_route,
+        ))
+        .is_err()
+    );
+    assert!(shared
+        .invocations
+        .lock()
+        .expect("invocation lock")
+        .is_empty());
+
+    let shared_on_caller_route = registry
+        .prepare("/p ignored")
+        .expect("caller command must prepare");
+    assert!(
+        poll_ready(registry.execute(
+            &scope,
+            None,
+            &context,
+            shared_on_caller_route,
+        ))
+        .is_err()
+    );
+    assert_eq!(
+        command
+            .invocations
+            .lock()
+            .expect("caller command lock")
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn caller_and_shared_registrations_share_one_collision_namespace() {
+    let registry = CommandRegistry::new();
+    registry
+        .register(Arc::new(RecordingCommand::new(caller_spec(
+            "/shared",
+            &["/taken"],
+        ))))
+        .expect("shared command must register");
+
+    for spec in [
+        caller_spec("/private", &["/taken"]),
+        caller_spec("/shared", &[]),
+    ] {
+        assert_protocol_error(
+            registry
+                .register_caller(Arc::new(RecordingCallerCommand::new(spec)))
+                .expect_err("cross-route command collisions must fail"),
+            &[],
+        );
     }
 }
 
@@ -2203,15 +2471,18 @@ fn command_dtos_roundtrip_and_serialize_the_grammar_descriptor_shape() {
         content: "done".to_string(),
         is_error: true,
         extra,
+        presentation: None,
     });
     assert_roundtrip(CommandOutput {
         content: "ok".to_string(),
         is_error: false,
         extra: Map::new(),
+        presentation: None,
     });
     let output: CommandOutput = serde_json::from_value(json!({"content": "ok"}))
         .expect("omitted is_error must default to false");
     assert!(!output.is_error);
+    assert_eq!(output.presentation, None);
 
     assert_roundtrip(session("session-1", Some("one"), true, false));
     assert_roundtrip(session("session-2", None, false, true));

@@ -337,10 +337,11 @@ impl PresentationKey {
     pub const fn path(self) -> FieldPath { self.path }
 }
 
-/// Owner-static roots for one safe presentation row (`CQC-API-02`).
+/// Owner-static description and roots for one safe presentation row (`CQC-API-02`).
 #[derive(Clone, Debug)]
 pub struct PresentationDeclaration {
     pub key: PresentationKey,
+    pub description: &'static str,
     pub fact_roots: Vec<FactId>,
     pub field_roots: Vec<FieldKey>,
 }
@@ -348,10 +349,16 @@ pub struct PresentationDeclaration {
 impl PresentationDeclaration {
     pub fn new(
         key: PresentationKey,
+        description: &'static str,
         fact_roots: impl IntoIterator<Item = FactId>,
         field_roots: impl IntoIterator<Item = FieldKey>,
     ) -> Self {
-        Self { key, fact_roots: fact_roots.into_iter().collect(), field_roots: field_roots.into_iter().collect() }
+        Self {
+            key,
+            description,
+            fact_roots: fact_roots.into_iter().collect(),
+            field_roots: field_roots.into_iter().collect(),
+        }
     }
 }
 
@@ -368,10 +375,11 @@ impl DeclaredField {
     pub const fn path(&self) -> &FieldPath { &self.path }
 }
 
-/// Complete verified transitive closure for one registered presentation key (`CQC-API-02`).
+/// Verified description and complete transitive closure for one presentation key (`CQC-API-02`).
 #[derive(Clone, Debug)]
 pub struct PresentationMetadata {
     key: PresentationKey,
+    description: &'static str,
     fact_closure: Vec<FactId>,
     field_closure: Vec<DeclaredField>,
     restart_paths: Vec<FieldPath>,
@@ -379,6 +387,7 @@ pub struct PresentationMetadata {
 
 impl PresentationMetadata {
     pub const fn key(&self) -> &PresentationKey { &self.key }
+    pub const fn description(&self) -> &'static str { self.description }
 
     pub fn fact_closure(&self) -> &[FactId] { &self.fact_closure }
 
@@ -862,6 +871,7 @@ fn verify_owners(
                 .collect();
             let metadata = PresentationMetadata {
                 key: declaration.key,
+                description: declaration.description,
                 fact_closure: fact_closure.into_iter().collect(),
                 field_closure: field_closure.into_iter().collect(),
                 restart_paths: restart_paths.into_iter().collect(),
@@ -961,6 +971,7 @@ fn validate_owners(owners: &[OwnerRecord], issues: &mut BTreeSet<GraphIssue>) {
             let key_id = format!("{}@{}", key.name(), key.path().segments().join("."));
             let has_declared_path = declaration.fields.iter().any(|field| field.path == key.path());
             if key.name().is_empty() || !key.path().is_valid()
+                || !presentation_description_is_valid(presentation.description)
                 || !path_is_in_namespace(key.path(), declaration.namespace)
                 || !has_declared_path
             {
@@ -1549,11 +1560,13 @@ mod tests {
         let daemon_key = PresentationKey::new("frontend.daemon.enabled", DAEMON_PATH);
         cli.register_presentation(PresentationDeclaration::new(
             cli_key,
+            "enable command-line controls",
             [CLI_FACT.id()],
             [CLI_FIELD],
         )).unwrap();
         daemon.register_presentation(PresentationDeclaration::new(
             daemon_key,
+            "enable daemon access",
             [DAEMON_FACT.id()],
             [DAEMON_FIELD],
         )).unwrap();
@@ -1561,13 +1574,19 @@ mod tests {
         let graph = registry.verify().unwrap();
         let graph_metadata: Vec<_> = graph.presentation_metadata_iter().collect();
         assert_eq!(
-            graph_metadata.iter().map(|metadata| metadata.key().name()).collect::<Vec<_>>(),
-            vec!["frontend.cli.enabled", "frontend.daemon.enabled"],
+            graph_metadata.iter().map(|metadata| (metadata.key().name(), metadata.description())).collect::<Vec<_>>(),
+            vec![
+                ("frontend.cli.enabled", "enable command-line controls"),
+                ("frontend.daemon.enabled", "enable daemon access"),
+            ],
         );
         let registry_metadata = registry.presentation_metadata().unwrap();
         assert_eq!(
-            registry_metadata.iter().map(|metadata| metadata.key().name()).collect::<Vec<_>>(),
-            vec!["frontend.cli.enabled", "frontend.daemon.enabled"],
+            registry_metadata.iter().map(|metadata| (metadata.key().name(), metadata.description())).collect::<Vec<_>>(),
+            vec![
+                ("frontend.cli.enabled", "enable command-line controls"),
+                ("frontend.daemon.enabled", "enable daemon access"),
+            ],
         );
         let public_path = CLI_PATH.to_core_path().unwrap();
         let private_path = PRIVATE_PATH.to_core_path().unwrap();
@@ -1575,8 +1594,9 @@ mod tests {
         let unregistered_path =
             FieldPath::new(&["frontend", "cli", "unregistered"]).to_core_path().unwrap();
         assert_eq!(
-            registry.presentation_for_path(&public_path).unwrap().map(|metadata| metadata.key().name()),
-            Some("frontend.cli.enabled"),
+            registry.presentation_for_path(&public_path).unwrap()
+                .map(|metadata| (metadata.key().name(), metadata.description())),
+            Some(("frontend.cli.enabled", "enable command-line controls")),
         );
         assert!(registry.presentation_for_path(&private_path).unwrap().is_none());
         assert!(registry.presentation_for_path(&parent_path).unwrap().is_none());
@@ -1586,6 +1606,131 @@ mod tests {
             Some(PersistenceSensitivity::Credential),
         );
         assert_eq!(registry.persistence_sensitivity(&parent_path).unwrap(), None);
+    }
+    #[test]
+    fn presentation_descriptions_reject_blank_and_unsafe_text_without_exposing_it() {
+        const VALUE_FIELD: FieldKey = FieldKey::new("value");
+        const VALUE_PATH: FieldPath = FieldPath::new(&["description", "value"]);
+        const VALUE_FACT: FactKey<usize> = FactKey::new("test.description.value");
+        const VALUE_KEY: PresentationKey = PresentationKey::new("description.value", VALUE_PATH);
+
+        for description in [
+            "",
+            " \t",
+            "\u{2003}",
+            "line one\nprivate-description",
+            "line one\rprivate-description",
+            "\0private-description",
+            "\u{2028}private-description",
+            "\u{2029}private-description",
+        ] {
+            let registry = BindingRegistry::new();
+            let registration = registry.register_owner(owner(
+                "description",
+                "description",
+                vec![declared_field(
+                    VALUE_FIELD,
+                    VALUE_PATH,
+                    VALUE_FACT.id(),
+                    DisclosurePolicy::OwnerSafeProjection,
+                )],
+            ));
+            registration.register_fact(FactDeclaration::new(
+                VALUE_FACT,
+                ConfigResolutionContext::new(None),
+                [],
+                [],
+                pure_compute,
+            )).unwrap();
+            registration.register_presentation(PresentationDeclaration::new(
+                VALUE_KEY,
+                description,
+                [VALUE_FACT.id()],
+                [VALUE_FIELD],
+            )).unwrap();
+
+            let error = registry.verify().err().unwrap();
+            assert_eq!(error.kind(), BindingGraphErrorKind::InvalidDeclaration);
+            assert!(error.ids().contains(&"description".to_string()));
+            assert!(error.ids().contains(&"description.value@description.value".to_string()));
+            assert!(!error.ids().iter().any(|id| id.contains("private-description")));
+        }
+    }
+
+    #[test]
+    fn presentation_description_validation_does_not_authorize_withheld_fields() {
+        const HIDDEN_FIELD: FieldKey = FieldKey::new("value");
+        const HIDDEN_PATH: FieldPath = FieldPath::new(&["description", "value"]);
+        const HIDDEN_FACT: FactKey<usize> = FactKey::new("test.description.hidden");
+        const HIDDEN_KEY: PresentationKey = PresentationKey::new("description.value", HIDDEN_PATH);
+        let registry = BindingRegistry::new();
+        let registration = registry.register_owner(owner(
+            "description",
+            "description",
+            vec![declared_field(
+                HIDDEN_FIELD,
+                HIDDEN_PATH,
+                HIDDEN_FACT.id(),
+                DisclosurePolicy::Withhold,
+            )],
+        ));
+        registration.register_fact(FactDeclaration::new(
+            HIDDEN_FACT,
+            ConfigResolutionContext::new(None),
+            [],
+            [],
+            pure_compute,
+        )).unwrap();
+        registration.register_presentation(PresentationDeclaration::new(
+            HIDDEN_KEY,
+            "show hidden setting",
+            [HIDDEN_FACT.id()],
+            [HIDDEN_FIELD],
+        )).unwrap();
+
+        let error = registry.verify().err().unwrap();
+        assert_eq!(error.kind(), BindingGraphErrorKind::InvalidDeclaration);
+        assert!(error.ids().contains(&"description.value".to_string()));
+        assert!(!error.ids().contains(&"show hidden setting".to_string()));
+    }
+
+    #[test]
+    fn presentation_descriptions_are_available_only_as_verified_metadata() {
+        const VALUE_FIELD: FieldKey = FieldKey::new("value");
+        const VALUE_PATH: FieldPath = FieldPath::new(&["metadata", "value"]);
+        const VALUE_FACT: FactKey<usize> = FactKey::new("test.metadata.value");
+        const VALUE_KEY: PresentationKey = PresentationKey::new("metadata.value", VALUE_PATH);
+        const DESCRIPTION: &str = "enable the metadata value";
+
+        let registry = BindingRegistry::new();
+        let registration = registry.register_owner(owner(
+            "metadata",
+            "metadata",
+            vec![declared_field(
+                VALUE_FIELD,
+                VALUE_PATH,
+                VALUE_FACT.id(),
+                DisclosurePolicy::OwnerSafeProjection,
+            )],
+        ));
+        registration.register_fact(FactDeclaration::new(
+            VALUE_FACT,
+            ConfigResolutionContext::new(None),
+            [],
+            [],
+            pure_compute,
+        )).unwrap();
+        registration.register_presentation(PresentationDeclaration::new(
+            VALUE_KEY,
+            DESCRIPTION,
+            [VALUE_FACT.id()],
+            [VALUE_FIELD],
+        )).unwrap();
+
+        let graph = registry.verify().unwrap();
+        let metadata = graph.presentation_metadata(&VALUE_KEY).unwrap();
+        assert_eq!(metadata.key(), &VALUE_KEY);
+        assert_eq!(metadata.description(), DESCRIPTION);
     }
 
     #[test]
@@ -1735,6 +1880,7 @@ mod tests {
         )).unwrap();
         first.register_presentation(PresentationDeclaration::new(
             FIRST_KEY,
+            "show first setting",
             [FIRST_FACT.id()],
             [FIRST_FIELD],
         )).unwrap();
@@ -1780,13 +1926,14 @@ mod tests {
         )).unwrap();
         hidden_owner.register_presentation(PresentationDeclaration::new(
             HIDDEN_KEY,
+            "show hidden setting",
             [HIDDEN_FACT.id()],
             [HIDDEN_FIELD],
         )).unwrap();
-        assert_eq!(
-            registry.verify().err().unwrap().kind(),
-            BindingGraphErrorKind::InvalidDeclaration,
-        );
+        let error = registry.verify().err().unwrap();
+        assert_eq!(error.kind(), BindingGraphErrorKind::InvalidDeclaration);
+        assert!(error.ids().contains(&"first.hidden".to_string()));
+        assert!(!error.ids().contains(&"show hidden setting".to_string()));
 
         const FIRST_FIELD: FieldKey = FieldKey::new("first.value");
         const FIRST_PATH: FieldPath = FieldPath::new(&["first", "value"]);
@@ -1832,6 +1979,7 @@ mod tests {
         )).unwrap();
         first.register_presentation(PresentationDeclaration::new(
             FIRST_KEY,
+            "show first setting",
             [FIRST_FACT.id()],
             [FIRST_FIELD],
         )).unwrap();
@@ -1878,6 +2026,7 @@ mod tests {
             )).unwrap();
             first.register_presentation(PresentationDeclaration::new(
                 FIRST_KEY,
+                "show first setting",
                 [fact_root],
                 [field_root],
             )).unwrap();
@@ -1920,6 +2069,12 @@ fn field_null_id_is_empty(policy: FieldNull) -> bool {
 
 fn namespace_is_valid(namespace: &str) -> bool {
     !namespace.is_empty() && namespace.split('.').all(|segment| !segment.is_empty())
+}
+fn presentation_description_is_valid(description: &str) -> bool {
+    !description.trim().is_empty()
+        && !description.chars().any(|character| {
+            character.is_control() || matches!(character, '\u{2028}' | '\u{2029}')
+        })
 }
 
 fn path_is_in_namespace(path: FieldPath, namespace: &str) -> bool {

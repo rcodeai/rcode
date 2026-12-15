@@ -242,6 +242,12 @@ mod unix {
         assert_eq!(ids, expected_ids, "unexpected stdout response sequence");
     }
 
+    fn assert_operation_envelope(response: &Value) -> &str {
+        response["result"]["operation_id"]
+            .as_str()
+            .expect("admitted command result includes its operation_id")
+    }
+
     fn write_config(path: &Path, log_file: &Path) {
         let log_file = serde_json::to_string(&log_file.to_string_lossy())
             .expect("serialize log file path for TOML");
@@ -923,4 +929,167 @@ mod unix {
         let stdout = daemon.terminate("-TERM").await;
         assert_response_ids(&stdout, &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
     }
+    // Spec: DMN-ACC-14 / CCM-ACC-02.
+    #[tokio::test]
+    async fn config_command_uses_private_presentations_and_loader_operation_ids() {
+        let temp = tempfile::tempdir().expect("create isolated config-command directory");
+        let home = temp.path().join("home");
+        let tmpdir = temp.path().join("tmp");
+        std::fs::create_dir_all(&home).expect("create temporary HOME");
+        std::fs::create_dir_all(&tmpdir).expect("create temporary TMPDIR");
+        let config = temp.path().join("rcode.toml");
+        let log_file = temp.path().join("observability.log");
+        write_config(&config, &log_file);
+
+        let mut daemon = StdioDaemon::spawn(
+            &home,
+            &tmpdir,
+            Some(&config),
+            &[("RCODE__FRONTEND__DAEMON__MAX_REQUESTS_PER_SECOND", "19")],
+        )
+        .await;
+        let subscription = daemon
+            .request(
+                br#"{"jsonrpc":"2.0","id":1,"method":"events.subscribe","params":{"global":true,"events":["activity.completed"]}}"#,
+                1,
+            )
+            .await;
+        assert_eq!(
+            subscription["result"]["scope"]["global"].as_bool(),
+            Some(true)
+        );
+
+        let listed = daemon
+            .request(br#"{"jsonrpc":"2.0","id":2,"method":"command.list","params":{}}"#, 2)
+            .await;
+        let specs = listed["result"]
+            .as_array()
+            .expect("command.list returns descriptors");
+        assert!(specs.iter().any(|spec| spec["name"] == json!("/config")));
+
+        let completion = daemon
+            .request(
+                br#"{"jsonrpc":"2.0","id":3,"method":"command.complete","params":{"input":"/"}}"#,
+                3,
+            )
+            .await;
+        assert!(completion["result"]["candidates"]
+            .as_array()
+            .expect("command completion candidates")
+            .iter()
+            .any(|candidate| candidate["insert_text"] == json!("/config")));
+
+        let help = daemon
+            .request(
+                br#"{"jsonrpc":"2.0","id":4,"method":"command.execute","params":{"input":"/help"}}"#,
+                4,
+            )
+            .await;
+        assert!(help["result"]["content"]
+            .as_str()
+            .expect("help output")
+            .contains("/config"));
+
+        let status = daemon
+            .request(
+                br#"{"jsonrpc":"2.0","id":5,"method":"command.execute","params":{"input":"/config status"}}"#,
+                5,
+            )
+            .await;
+        assert!(status["result"].get("operation_id").is_none());
+        assert_eq!(status["result"]["presentation"]["target"], json!("popup"));
+        assert!(status["result"]["presentation"]["template"]
+            .as_str()
+            .is_some_and(|template| !template.is_empty()));
+        let activity_start = daemon.stdout_lines.len();
+
+        let set_request = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "command.execute",
+            "params": {
+                "input": "/config set frontend.daemon.max_requests_per_second 21"
+            }
+        }))
+        .expect("encode private config mutation");
+        let set = daemon.request(&set_request, 6).await;
+        let set_operation = assert_operation_envelope(&set).to_owned();
+        assert_eq!(set["result"]["outcome"]["presentation"]["target"], json!("message"));
+        assert_eq!(set["result"]["outcome"]["is_error"], json!(false));
+        let set_content = set["result"]["outcome"]["content"]
+            .as_str()
+            .expect("private set receipt");
+        assert!(!set_content.contains("frontend.daemon.max_requests_per_second"));
+        assert!(!set_content.contains("21"));
+
+        let preview = daemon
+            .request(
+                br#"{"jsonrpc":"2.0","id":7,"method":"command.execute","params":{"input":"/config save"}}"#,
+                7,
+            )
+            .await;
+        assert!(preview["result"].get("operation_id").is_none());
+        assert_eq!(preview["result"]["presentation"]["target"], json!("popup"));
+        let preview_content = preview["result"]["content"]
+            .as_str()
+            .expect("value-free save preview");
+        assert!(preview_content.contains("Save confirmation required:"));
+        assert!(!preview_content.contains("frontend.daemon.max_requests_per_second"));
+        assert!(!preview_content.contains("21"));
+
+        let confirm = daemon
+            .request(
+                br#"{"jsonrpc":"2.0","id":8,"method":"command.execute","params":{"input":"/config save confirm"}}"#,
+                8,
+            )
+            .await;
+        let save_operation = assert_operation_envelope(&confirm).to_owned();
+        assert_ne!(set_operation, save_operation);
+        assert_eq!(
+            confirm["result"]["outcome"]["presentation"]["target"],
+            json!("message")
+        );
+        assert_eq!(confirm["result"]["outcome"]["is_error"], json!(false));
+        let save_content = confirm["result"]["outcome"]["content"]
+            .as_str()
+            .expect("value-free save receipt");
+        assert!(!save_content.contains("frontend.daemon.max_requests_per_second"));
+        assert!(!save_content.contains("21"));
+        let saved_config =
+            std::fs::read_to_string(&config).expect("read saved Loader configuration");
+        assert!(
+            saved_config.contains("max_requests_per_second = 21"),
+            "confirmed save persists the masked fixture value"
+        );
+
+        let barrier = daemon
+            .request(
+                br#"{"jsonrpc":"2.0","id":9,"method":"config.reload","params":{}}"#,
+                9,
+            )
+            .await;
+        let barrier_operation = assert_operation_envelope(&barrier).to_owned();
+        let notifications = daemon
+            .activity_notifications_through(activity_start, &barrier_operation)
+            .await;
+        assert_eq!(notifications.len(), 3);
+        assert_eq!(notifications[0]["params"]["operation_id"], json!(set_operation));
+        assert_eq!(notifications[0]["params"]["kind"], json!("config.edit"));
+        assert_eq!(notifications[0]["params"]["status"], json!("succeeded"));
+        assert_eq!(notifications[1]["params"]["operation_id"], json!(save_operation));
+        assert_eq!(notifications[1]["params"]["kind"], json!("config.save"));
+        assert_eq!(notifications[1]["params"]["status"], json!("succeeded"));
+        assert_eq!(
+            notifications[2]["params"]["operation_id"],
+            json!(barrier_operation)
+        );
+        assert_eq!(notifications[2]["params"]["kind"], json!("config.reload"));
+        assert_eq!(notifications[2]["params"]["status"], json!("no_op"));
+        assert!(notifications
+            .iter()
+            .all(|notification| notification["params"].get("session_id").is_none()));
+        let stdout = daemon.terminate("-TERM").await;
+        assert_response_ids(&stdout, &[1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    }
+
 }

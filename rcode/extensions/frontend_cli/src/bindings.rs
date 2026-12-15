@@ -1180,9 +1180,10 @@ fn register_cli_facts(
 }
 
 macro_rules! register_presentation {
-    ($owner:ident, $key:ident, $default:ident, $final:ident, $field:ident) => {
+    ($owner:ident, $key:ident, $description:literal, $default:ident, $final:ident, $field:ident) => {
         $owner.register_presentation(PresentationDeclaration::new(
             $key,
+            $description,
             [$default.id(), $final.id()],
             [$field],
         ))?;
@@ -1190,30 +1191,156 @@ macro_rules! register_presentation {
 }
 
 fn register_shared_presentations(owner: &OwnerRegistration) -> CoreResult<()> {
-    register_presentation!(owner, TOP_STATUS_PRESENTATION, TOP_STATUS_DEFAULT, TOP_STATUS_FINAL, FIELD_TOP_STATUS);
-    register_presentation!(owner, STATUS_PRESENTATION, STATUS_DEFAULT, STATUS_FINAL, FIELD_STATUS);
-    register_presentation!(owner, TURN_FOOTER_PRESENTATION, TURN_FOOTER_DEFAULT, TURN_FOOTER_FINAL, FIELD_TURN_FOOTER);
+    register_presentation!(
+        owner,
+        TOP_STATUS_PRESENTATION,
+        "configure TUI top status-bar template items",
+        TOP_STATUS_DEFAULT,
+        TOP_STATUS_FINAL,
+        FIELD_TOP_STATUS
+    );
+    register_presentation!(
+        owner,
+        STATUS_PRESENTATION,
+        "configure TUI bottom status-bar template items",
+        STATUS_DEFAULT,
+        STATUS_FINAL,
+        FIELD_STATUS
+    );
+    register_presentation!(
+        owner,
+        TURN_FOOTER_PRESENTATION,
+        "configure TUI per-turn reply footer template items",
+        TURN_FOOTER_DEFAULT,
+        TURN_FOOTER_FINAL,
+        FIELD_TURN_FOOTER
+    );
     Ok(())
 }
 
 fn register_cli_presentations(owner: &OwnerRegistration) -> CoreResult<()> {
-    register_presentation!(owner, PROMPT_PRESENTATION, PROMPT_DEFAULT, PROMPT_FINAL, FIELD_PROMPT);
-    register_presentation!(owner, SYNTAX_HIGHLIGHTING_PRESENTATION, SYNTAX_HIGHLIGHTING_DEFAULT, SYNTAX_HIGHLIGHTING_FINAL, FIELD_SYNTAX_HIGHLIGHTING);
-    register_presentation!(owner, MOUSE_SCROLL_PRESENTATION, MOUSE_SCROLL_DEFAULT, MOUSE_SCROLL_FINAL, FIELD_MOUSE_SCROLL);
-    register_presentation!(owner, SUBAGENT_TREE_PRESENTATION, SUBAGENT_TREE_DEFAULT, SUBAGENT_TREE_FINAL, FIELD_SUBAGENT_TREE);
-    register_presentation!(owner, TOOL_OUTPUT_PRESENTATION, TOOL_OUTPUT_DEFAULT, TOOL_OUTPUT_FINAL, FIELD_TOOL_OUTPUT);
-    register_presentation!(owner, SHOW_THINKING_PRESENTATION, SHOW_THINKING_DEFAULT, SHOW_THINKING_FINAL, FIELD_SHOW_THINKING);
-    register_presentation!(owner, DIVIDER_COLOR_PRESENTATION, DIVIDER_COLOR_DEFAULT, DIVIDER_COLOR_FINAL, FIELD_DIVIDER_COLOR);
+    register_presentation!(
+        owner,
+        PROMPT_PRESENTATION,
+        "format the CLI input prompt",
+        PROMPT_DEFAULT,
+        PROMPT_FINAL,
+        FIELD_PROMPT
+    );
+    register_presentation!(
+        owner,
+        SYNTAX_HIGHLIGHTING_PRESENTATION,
+        "highlight fenced code in the TUI",
+        SYNTAX_HIGHLIGHTING_DEFAULT,
+        SYNTAX_HIGHLIGHTING_FINAL,
+        FIELD_SYNTAX_HIGHLIGHTING
+    );
+    register_presentation!(
+        owner,
+        MOUSE_SCROLL_PRESENTATION,
+        "enable mouse-wheel scrolling",
+        MOUSE_SCROLL_DEFAULT,
+        MOUSE_SCROLL_FINAL,
+        FIELD_MOUSE_SCROLL
+    );
+    register_presentation!(
+        owner,
+        SUBAGENT_TREE_PRESENTATION,
+        "show subagent notices for the focused session",
+        SUBAGENT_TREE_DEFAULT,
+        SUBAGENT_TREE_FINAL,
+        FIELD_SUBAGENT_TREE
+    );
+    register_presentation!(
+        owner,
+        TOOL_OUTPUT_PRESENTATION,
+        "show tool activity and output",
+        TOOL_OUTPUT_DEFAULT,
+        TOOL_OUTPUT_FINAL,
+        FIELD_TOOL_OUTPUT
+    );
+    register_presentation!(
+        owner,
+        SHOW_THINKING_PRESENTATION,
+        "display provider thinking text in the TUI",
+        SHOW_THINKING_DEFAULT,
+        SHOW_THINKING_FINAL,
+        FIELD_SHOW_THINKING
+    );
+    register_presentation!(
+        owner,
+        DIVIDER_COLOR_PRESENTATION,
+        "set the TUI status-bar divider color",
+        DIVIDER_COLOR_DEFAULT,
+        DIVIDER_COLOR_FINAL,
+        FIELD_DIVIDER_COLOR
+    );
     #[cfg(feature = "tui")]
     {
-        register_presentation!(owner, KEYBINDING_SUBMIT_PRESENTATION, KEYBINDING_SUBMIT_DEFAULT, KEYBINDING_SUBMIT_FINAL, FIELD_KEYBINDING_SUBMIT);
-        register_presentation!(owner, KEYBINDING_NEWLINE_PRESENTATION, KEYBINDING_NEWLINE_DEFAULT, KEYBINDING_NEWLINE_FINAL, FIELD_KEYBINDING_NEWLINE);
-        register_presentation!(owner, KEYBINDING_CLEAR_INPUT_PRESENTATION, KEYBINDING_CLEAR_INPUT_DEFAULT, KEYBINDING_CLEAR_INPUT_FINAL, FIELD_KEYBINDING_CLEAR_INPUT);
-        register_presentation!(owner, KEYBINDING_CANCEL_TURN_PRESENTATION, KEYBINDING_CANCEL_TURN_DEFAULT, KEYBINDING_CANCEL_TURN_FINAL, FIELD_KEYBINDING_CANCEL_TURN);
-        register_presentation!(owner, KEYBINDING_NEXT_SESSION_PRESENTATION, KEYBINDING_NEXT_SESSION_DEFAULT, KEYBINDING_NEXT_SESSION_FINAL, FIELD_KEYBINDING_NEXT_SESSION);
-        register_presentation!(owner, KEYBINDING_SCROLL_UP_PRESENTATION, KEYBINDING_SCROLL_UP_DEFAULT, KEYBINDING_SCROLL_UP_FINAL, FIELD_KEYBINDING_SCROLL_UP);
-        register_presentation!(owner, KEYBINDING_SCROLL_DOWN_PRESENTATION, KEYBINDING_SCROLL_DOWN_DEFAULT, KEYBINDING_SCROLL_DOWN_FINAL, FIELD_KEYBINDING_SCROLL_DOWN);
-        register_presentation!(owner, KEYBINDING_QUIT_PRESENTATION, KEYBINDING_QUIT_DEFAULT, KEYBINDING_QUIT_FINAL, FIELD_KEYBINDING_QUIT);
+        register_presentation!(
+            owner,
+            KEYBINDING_SUBMIT_PRESENTATION,
+            "submit the current input",
+            KEYBINDING_SUBMIT_DEFAULT,
+            KEYBINDING_SUBMIT_FINAL,
+            FIELD_KEYBINDING_SUBMIT
+        );
+        register_presentation!(
+            owner,
+            KEYBINDING_NEWLINE_PRESENTATION,
+            "insert a newline in the prompt",
+            KEYBINDING_NEWLINE_DEFAULT,
+            KEYBINDING_NEWLINE_FINAL,
+            FIELD_KEYBINDING_NEWLINE
+        );
+        register_presentation!(
+            owner,
+            KEYBINDING_CLEAR_INPUT_PRESENTATION,
+            "clear a non-empty draft input",
+            KEYBINDING_CLEAR_INPUT_DEFAULT,
+            KEYBINDING_CLEAR_INPUT_FINAL,
+            FIELD_KEYBINDING_CLEAR_INPUT
+        );
+        register_presentation!(
+            owner,
+            KEYBINDING_CANCEL_TURN_PRESENTATION,
+            "cancel the focused session's active turn",
+            KEYBINDING_CANCEL_TURN_DEFAULT,
+            KEYBINDING_CANCEL_TURN_FINAL,
+            FIELD_KEYBINDING_CANCEL_TURN
+        );
+        register_presentation!(
+            owner,
+            KEYBINDING_NEXT_SESSION_PRESENTATION,
+            "focus the next session",
+            KEYBINDING_NEXT_SESSION_DEFAULT,
+            KEYBINDING_NEXT_SESSION_FINAL,
+            FIELD_KEYBINDING_NEXT_SESSION
+        );
+        register_presentation!(
+            owner,
+            KEYBINDING_SCROLL_UP_PRESENTATION,
+            "page the visible scrolling surface up",
+            KEYBINDING_SCROLL_UP_DEFAULT,
+            KEYBINDING_SCROLL_UP_FINAL,
+            FIELD_KEYBINDING_SCROLL_UP
+        );
+        register_presentation!(
+            owner,
+            KEYBINDING_SCROLL_DOWN_PRESENTATION,
+            "page the visible scrolling surface down",
+            KEYBINDING_SCROLL_DOWN_DEFAULT,
+            KEYBINDING_SCROLL_DOWN_FINAL,
+            FIELD_KEYBINDING_SCROLL_DOWN
+        );
+        register_presentation!(
+            owner,
+            KEYBINDING_QUIT_PRESENTATION,
+            "request a graceful TUI exit",
+            KEYBINDING_QUIT_DEFAULT,
+            KEYBINDING_QUIT_FINAL,
+            FIELD_KEYBINDING_QUIT
+        );
     }
     Ok(())
 }
@@ -1569,6 +1696,7 @@ mod tests {
             .find(|metadata| metadata.key() == &KEYBINDING_NEWLINE_PRESENTATION)
             .expect("newline presentation is registered")
             .clone();
+        assert_eq!(metadata.description(), "insert a newline in the prompt");
         let enter_submit = scope_with_frontend(json!({
             "cli": { "keybindings": { "submit": "enter", "newline": null } }
         }))

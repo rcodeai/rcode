@@ -58,7 +58,7 @@ The `RCODE__FRONTEND__TOP_STATUS_BAR` variable targets `frontend.top_status_bar`
 
 ## Command-based string values
 
-In `config.toml` and structured `RCODE__*` overrides, any string field whose value starts with `!` is resolved by running the text after `!` through the platform shell (`sh -c` on Unix, `cmd /C` on Windows). The command runs once while the startup configuration is loaded and again for each reload, not on each use of the value. The loader trims trailing `\r` and `\n` characters from the output and keeps the result in the active snapshot until the next reload.
+In `config.toml` and structured `RCODE__*` overrides, any string field whose value starts with `!` is resolved by running the text after `!` through the platform shell (`sh -c` on Unix, `cmd /C` on Windows). The command runs when startup configuration is loaded, for each reload candidate, and when an ordinary `/config set` or `/config unset` builds a candidate; it does not run each time the setting is used. Inspection and saving do not run this resolver. The loader trims trailing `\r` and `\n` characters from the output and keeps the result in the accepted configuration snapshot.
 
 Commands have a 10-second timeout. An empty command, spawn failure, non-zero exit status, or timeout rejects startup or the reload candidate; a failed reload leaves the active configuration unchanged. To use a literal leading `!` without running a command, prefix it with `\!`: write `"\\!..."` in a TOML basic string or `'\!...'` in a TOML literal string. The same `\!` escape works for string values supplied through `RCODE__*` overrides.
 

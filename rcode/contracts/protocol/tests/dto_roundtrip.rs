@@ -835,11 +835,16 @@ fn all_event_payloads_roundtrip() {
         content: "hello".to_string(),
         is_stream_chunk: false,
     });
+    assert_roundtrip(FrontendPresentationEvent {
+        session_id: session_id.clone(),
+        presentation: Presentation::popup("{bold}more details{reset}"),
+    });
     assert_roundtrip(FrontendOutputDisplayEvent {
         session_id: None,
         content: "startup notice".to_string(),
         is_stream_chunk: true,
     });
+    assert_roundtrip(Presentation::message("ready"));
     assert_roundtrip(StatusBarUpdatedEvent {
         session_id: Some(session_id),
         key: Some("branch".to_string()),

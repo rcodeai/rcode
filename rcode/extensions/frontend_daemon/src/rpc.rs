@@ -2,7 +2,7 @@
 //!
 //! Requests, owner operations, event observation, and socket writes have independent lifetimes.
 
-use crate::codec::{read_frame, FrameRead};
+use crate::codec::{read_frame_with_epoch, EpochReader, FrameRead};
 use crate::outbound::OutboundQueue;
 use crate::status_api::{self, Bar};
 use crate::transport::ConnectionOrigin;
@@ -17,15 +17,17 @@ use rcode_core::{
     TOPIC_CONFIG_RESTART_REQUIRED,
 };
 use rcode_protocol::{
-    classify_command_name, complete_input, topics, ActivityCompletedEvent, CommandCompletionContext,
-    CommandContext, CommandKind, CommandRegistry, CommandSpec, LlmResponseChunkEvent,
+    classify_command_name, complete_input, complete_input_with_segments, topics,
+    ActivityCompletedEvent, CommandCaller, CommandCompletionContext, CommandContext, CommandKind,
+    CommandRegistry, FrontendPresentationEvent, LlmResponseChunkEvent,
     LlmResponseCompletedEvent, MetricsReader, ModelFieldPatch, ModelSpec, OperationContext,
-    OperationId, OperationIdIssuer, OperationReloader, OperationResult, SessionController,
-    SessionCreatedEvent, SessionDeletedEvent, SessionId, SessionMetadataUpdatedEvent,
-    SessionModelPatch, SessionStore, StatusBarRegistry, StatusBarUpdatedEvent,
-    SubagentCompletedEvent, SubagentSpawnedEvent, ToolCallCompletedEvent, ToolCallStartedEvent,
-    TurnCompletedEvent, TurnId, TurnStartedEvent,
+    OperationId, OperationIdIssuer, OperationReloader, OperationResult, RegisteredCommand,
+    SessionController, SessionCreatedEvent, SessionDeletedEvent, SessionId,
+    SessionMetadataUpdatedEvent, SessionModelPatch, SessionStore, StatusBarRegistry,
+    StatusBarUpdatedEvent, SubagentCompletedEvent, SubagentSpawnedEvent, ToolCallCompletedEvent,
+    ToolCallStartedEvent, TurnCompletedEvent, TurnId, TurnStartedEvent,
 };
+use rcode_config_command;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -34,9 +36,9 @@ use std::io::{self, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncWrite, BufReader};
-use tokio::sync::{mpsc, oneshot, Semaphore};
+use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex, Notify, Semaphore};
 use tokio::time::timeout;
+use tokio::io::{AsyncRead, AsyncWrite, BufReader};
 
 const JSONRPC_VERSION: &str = "2.0";
 const MAX_IN_FLIGHT: usize = 64;
@@ -58,11 +60,140 @@ const SUBSCRIPTION_FENCE: EventTopic<SubscriptionFence> = EventTopic::new(
 pub(crate) struct ConnectionState {
     outbound: OutboundQueue,
     controls: mpsc::Sender<ForwardControl>,
+    caller: Arc<CallerConnection>,
+}
+
+#[derive(Default)]
+struct PreviewGeneration {
+    next: Option<u64>,
+    current: Option<u64>,
+    armed: Option<u64>,
+    disconnected: bool,
+}
+
+struct CallerConnection {
+    command_caller: AsyncMutex<CommandCaller>,
+    preview: Mutex<PreviewGeneration>,
+    next_ticket: AtomicU64,
+    serving_ticket: AtomicU64,
+    turn_ready: Notify,
+}
+
+impl CallerConnection {
+    fn new() -> Self {
+        Self {
+            command_caller: AsyncMutex::new(CommandCaller::default()),
+            preview: Mutex::new(PreviewGeneration {
+                next: Some(1),
+                ..PreviewGeneration::default()
+            }),
+            next_ticket: AtomicU64::new(0),
+            serving_ticket: AtomicU64::new(0),
+            turn_ready: Notify::new(),
+        }
+    }
+
+    fn reserve_ticket(&self) -> u64 {
+        self.next_ticket.fetch_add(1, Ordering::Relaxed)
+    }
+
+    async fn acquire_turn(self: &Arc<Self>, ticket: u64) -> CallerTurnGuard {
+        loop {
+            let notified = self.turn_ready.notified();
+            tokio::pin!(notified);
+            let _ = notified.as_mut().enable();
+            if self.serving_ticket.load(Ordering::Acquire) == ticket {
+                return CallerTurnGuard { connection: Arc::clone(self) };
+            }
+            notified.await;
+        }
+    }
+
+    fn is_disconnected(&self) -> bool {
+        lock_or_recover(&self.preview).disconnected
+    }
+    fn capture_generation(&self) -> Option<u64> {
+        lock_or_recover(&self.preview).armed
+    }
+
+    fn claim_confirmation(&self, captured: Option<u64>) -> bool {
+        let mut preview = lock_or_recover(&self.preview);
+        if preview.disconnected
+            || captured.is_none()
+            || preview.current != captured
+            || preview.armed != captured
+        {
+            return false;
+        }
+        preview.current = None;
+        preview.armed = None;
+        true
+    }
+
+    fn begin_preview(&self) -> Option<u64> {
+        let mut preview = lock_or_recover(&self.preview);
+        preview.current = None;
+        preview.armed = None;
+        if preview.disconnected {
+            return None;
+        }
+        let generation = preview.next?;
+        preview.next = generation.checked_add(1);
+        preview.current = Some(generation);
+        Some(generation)
+    }
+
+    fn arm_preview(&self, generation: u64) {
+        let mut preview = lock_or_recover(&self.preview);
+        if !preview.disconnected && preview.current == Some(generation) {
+            preview.armed = Some(generation);
+        }
+    }
+
+    fn clear_preview(&self) {
+        let mut preview = lock_or_recover(&self.preview);
+        preview.current = None;
+        preview.armed = None;
+    }
+
+    fn disconnect(&self) {
+        let mut preview = lock_or_recover(&self.preview);
+        preview.disconnected = true;
+        preview.current = None;
+        preview.armed = None;
+    }
+}
+struct CallerTurnGuard {
+    connection: Arc<CallerConnection>,
+}
+
+impl Drop for CallerTurnGuard {
+    fn drop(&mut self) {
+        self.connection.serving_ticket.fetch_add(1, Ordering::Release);
+        self.connection.turn_ready.notify_waiters();
+    }
+}
+
+type FlushAcknowledgement = Box<dyn FnOnce() + Send>;
+
+#[derive(Default)]
+struct RequestDelivery {
+    after_flush: Mutex<Option<FlushAcknowledgement>>,
+}
+
+impl RequestDelivery {
+    fn acknowledge_after_flush(&self, acknowledgement: FlushAcknowledgement) {
+        *lock_or_recover(&self.after_flush) = Some(acknowledgement);
+    }
+
+    fn take_acknowledgement(&self) -> Option<FlushAcknowledgement> {
+        lock_or_recover(&self.after_flush).take()
+    }
 }
 
 impl ConnectionState {
     fn new(outbound: OutboundQueue, controls: mpsc::Sender<ForwardControl>) -> Self {
-        Self { outbound, controls }
+        Self { outbound, controls, caller: Arc::new(CallerConnection::new()) }
     }
 }
 
@@ -111,8 +242,10 @@ where
         Arc::clone(&state), subscriptions, control_rx, root_scope, ingress.clone(),
     ));
     let writer_outbound = outbound.clone();
-    let mut writer_task = tokio::spawn(async move { writer_outbound.run(writer).await });
-
+    let writer_scope = scope.clone();
+    let mut writer_task = tokio::spawn(async move {
+        writer_outbound.run(writer, writer_scope).await
+    });
     let clock: Arc<dyn MonotonicClock> = inner.clock();
     let bucket = scope.config_store().admit(|_| -> CoreResult<Arc<Mutex<crate::TokenBucket>>> {
         let config = inner.config();
@@ -122,7 +255,8 @@ where
     })??;
     drop(setup_work);
 
-    let mut reader = BufReader::new(reader);
+    let frame_caller = Arc::clone(&state.caller);
+    let mut reader = BufReader::new(EpochReader::new(reader, move || frame_caller.capture_generation()));
     let slots = Arc::new(Semaphore::new(MAX_IN_FLIGHT));
     let mut writer_finished = false;
     loop {
@@ -140,9 +274,9 @@ where
                 writer_finished = true;
                 break;
             },
-            frame = read_frame(&mut reader, max_frame_bytes) => match frame {
-                Ok(FrameRead::Eof) => break,
-                Ok(frame) => {
+            frame = read_frame_with_epoch(&mut reader, max_frame_bytes) => match frame {
+                Ok((FrameRead::Eof, _)) => break,
+                Ok((frame, preview_generation)) => {
                     let line = match frame {
                         FrameRead::Line(line) => line,
                         FrameRead::Oversized => {
@@ -183,7 +317,7 @@ where
                         drop(work);
                         continue;
                     }
-                    let request = match parse_request(&line) {
+                    let mut request = match parse_request(&line) {
                         Ok(request) => request,
                         Err((id, error)) => {
                             if id.is_some() {
@@ -199,6 +333,27 @@ where
                         }
                         drop(work);
                         continue;
+                    };
+                    let command_execution = if request.method == "command.execute" && request.id.is_some() {
+                        let params_value = std::mem::replace(
+                            &mut request.params,
+                            Value::Object(serde_json::Map::new()),
+                        );
+                        let params = fixed_params::<ExecuteParams>(params_value);
+                        let mut registry = None;
+                        let mut caller_ticket = None;
+                        if let Ok(params) = &params {
+                            let effective = effective_command_registry(&scope, origin);
+                            if let Ok(registry) = &effective {
+                                if input_targets_caller(registry, &params.input) {
+                                    caller_ticket = Some(state.caller.reserve_ticket());
+                                }
+                            }
+                            registry = Some(effective);
+                        }
+                        Some(CommandExecutionRequest { params, registry, caller_ticket })
+                    } else {
+                        None
                     };
                     #[cfg(test)]
                     let handler_dispatch_gate = inner.handler_dispatch_gate();
@@ -218,7 +373,17 @@ where
                         if let Some(gate) = handler_dispatch_gate {
                             gate.park().await;
                         }
-                        handle_request(request, handler_state, request_scope, work, origin, notification_barrier).await;
+                        handle_request(
+                            request,
+                            handler_state,
+                            request_scope,
+                            work,
+                            origin,
+                            notification_barrier,
+                            preview_generation,
+                            command_execution,
+                        )
+                        .await;
                     });
                 }
                 Err(error) => {
@@ -231,6 +396,12 @@ where
 
     // A peer loss closes only connection-local delivery. Detached owner calls keep their scope
     // and admitted-work permit until the owner returns and its reply enqueue is attempted.
+    state.caller.disconnect();
+    let disconnected_caller = Arc::clone(&state.caller);
+    tokio::spawn(async move {
+        let mut caller = disconnected_caller.command_caller.lock().await;
+        rcode_config_command::discard_confirmation(&mut caller);
+    });
     let _ = state.controls.try_send(ForwardControl::Disconnect);
     outbound.close();
     drop(state);
@@ -308,18 +479,30 @@ async fn handle_request(
     work: AdmittedWork,
     origin: ConnectionOrigin,
     notification_barrier: Option<crate::outbound::NotificationBarrier>,
+    preview_generation: Option<u64>,
+    command_execution: Option<CommandExecutionRequest>,
 ) {
     let id = request.id.clone();
     let forwarder_replied = id.is_some() && matches!(request.method.as_str(),
         "events.subscribe" | "events.unsubscribe" | "status.top.watch" | "status.bottom.watch" |
         "status.top.unwatch" | "status.bottom.unwatch");
-    let result = dispatch(request, &state, &scope, origin).await;
+    let delivery = RequestDelivery::default();
+    let result = dispatch(
+        request,
+        &state,
+        &scope,
+        origin,
+        preview_generation,
+        &delivery,
+        command_execution,
+    )
+    .await;
     if let Some(id) = id {
         if forwarder_replied {
             if let Err(error) = result { let _ = queue_error(&state, id, error); }
         } else {
             match result {
-                Ok(value) => { let _ = queue_result(&state, id, value); }
+                Ok(value) => { let _ = queue_result_after_flush(&state, id, value, delivery.take_acknowledgement()); }
                 Err(error) => { let _ = queue_error(&state, id, error); }
             }
         }
@@ -368,14 +551,33 @@ struct ErrorFrame<'a> { jsonrpc: &'static str, id: &'a Value, error: &'a RpcErro
 struct NotificationFrame<'a> { jsonrpc: &'static str, method: &'a str, params: &'a Value }
 
 fn queue_result(state: &ConnectionState, id: Value, result: Value) -> bool {
-    serialize_reply(state, &ResultFrame { jsonrpc: JSONRPC_VERSION, id: &id, result: &result })
+    queue_result_after_flush(state, id, result, None)
+}
+fn queue_result_after_flush(
+    state: &ConnectionState,
+    id: Value,
+    result: Value,
+    after_flush: Option<FlushAcknowledgement>,
+) -> bool {
+    serialize_reply_after_flush(
+        state,
+        &ResultFrame { jsonrpc: JSONRPC_VERSION, id: &id, result: &result },
+        after_flush,
+    )
 }
 fn queue_error(state: &ConnectionState, id: Value, error: RpcError) -> bool {
     serialize_reply(state, &ErrorFrame { jsonrpc: JSONRPC_VERSION, id: &id, error: &error })
 }
 fn serialize_reply<T: Serialize>(state: &ConnectionState, value: &T) -> bool {
+    serialize_reply_after_flush(state, value, None)
+}
+fn serialize_reply_after_flush<T: Serialize>(
+    state: &ConnectionState,
+    value: &T,
+    after_flush: Option<FlushAcknowledgement>,
+) -> bool {
     match serde_json::to_vec(value) {
-        Ok(frame) => state.outbound.enqueue_reply(frame),
+        Ok(frame) => state.outbound.enqueue_reply_after_flush(frame, after_flush),
         Err(_) => { state.outbound.close(); false }
     }
 }
@@ -385,6 +587,28 @@ fn queue_notification(state: &ConnectionState, method: &str, params: &Value, rou
         Err(_) => true,
     }
 }
+fn queue_presentation(
+    state: &ConnectionState,
+    session_id: &SessionId,
+    scope_id: ScopeId,
+    route_id: u64,
+    params: &Value,
+) -> bool {
+    match serde_json::to_vec(&NotificationFrame {
+        jsonrpc: JSONRPC_VERSION,
+        method: EventName::FrontendPresentation.as_str(),
+        params,
+    }) {
+        Ok(frame) => state.outbound.try_enqueue_presentation(
+            frame,
+            route_id,
+            session_id.clone(),
+            scope_id,
+        ),
+        Err(_) => true,
+    }
+}
+
 
 fn parse_params<T: DeserializeOwned>(value: Value) -> Result<T, RpcError> {
     serde_json::from_value(value).map_err(|_| RpcError::invalid_params())
@@ -470,6 +694,11 @@ struct CancelParams { session_id: SessionId, #[serde(default)] turn_id: Option<T
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ExecuteParams { input: String, #[serde(default)] session_id: Option<SessionId> }
+struct CommandExecutionRequest {
+    params: Result<ExecuteParams, RpcError>,
+    registry: Option<Result<CommandRegistry, RpcError>>,
+    caller_ticket: Option<u64>,
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CompleteParams { input: String, #[serde(default)] cursor: Option<usize>, #[serde(default)] session_id: Option<SessionId> }
@@ -494,7 +723,7 @@ enum SelectorScope { Session(SessionId), Global }
 #[derive(Clone)]
 struct Selector { scope: SelectorScope, events: Vec<EventName> }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum EventName { Created, Closed, Deleted, MetadataUpdated, TurnStarted, TurnCompleted, TurnChunk, TurnCallCompleted, Tool, Subagent, Activity, ConfigReloaded, ConfigReloadFailed, ConfigRestartRequired, StatusUpdated }
+enum EventName { Created, Closed, Deleted, MetadataUpdated, TurnStarted, TurnCompleted, TurnChunk, TurnCallCompleted, Tool, Subagent, Activity, ConfigReloaded, ConfigReloadFailed, ConfigRestartRequired, StatusUpdated, FrontendPresentation }
 impl EventName {
     fn as_str(self) -> &'static str { match self {
         Self::Created => "session.created", Self::Closed => "session.closed", Self::Deleted => "session.deleted",
@@ -503,7 +732,7 @@ impl EventName {
         Self::TurnCallCompleted => "turn.call.completed", Self::Tool => "tool.event", Self::Subagent => "subagent.event",
         Self::Activity => "activity.completed", Self::ConfigReloaded => "config.reloaded",
         Self::ConfigReloadFailed => "config.reload.failed", Self::ConfigRestartRequired => "config.restart_required",
-        Self::StatusUpdated => "status.updated",
+        Self::StatusUpdated => "status.updated", Self::FrontendPresentation => "frontend.presentation",
     } }
     fn parse(name: &str, global: bool) -> Option<Self> {
         let event = match name {
@@ -514,6 +743,7 @@ impl EventName {
             "subagent.event" => Self::Subagent, "activity.completed" => Self::Activity,
             "config.reloaded" => Self::ConfigReloaded, "config.reload.failed" => Self::ConfigReloadFailed,
             "config.restart_required" => Self::ConfigRestartRequired, "status.updated" => Self::StatusUpdated,
+            "frontend.presentation" => Self::FrontendPresentation,
             _ => return None,
         };
         if global && !matches!(event, Self::Activity | Self::ConfigReloaded | Self::ConfigReloadFailed | Self::ConfigRestartRequired | Self::StatusUpdated) { return None; }
@@ -521,7 +751,6 @@ impl EventName {
         Some(event)
     }
 }
-
 fn parse_selector(value: Value) -> Result<Selector, RpcError> {
     let object = value.as_object().ok_or_else(RpcError::invalid_params)?;
     let global = object.get("global");
@@ -556,12 +785,17 @@ async fn dispatch(
     state: &ConnectionState,
     scope: &Scope,
     origin: ConnectionOrigin,
+    preview_generation: Option<u64>,
+    delivery: &RequestDelivery,
+    command_execution: Option<CommandExecutionRequest>,
 ) -> Result<Value, RpcError> {
     let RpcRequest { id, method, params } = request;
     // Provenance is checked before control-notification elision, params, liveness, or services.
     require_official_local(origin, &method)?;
-    if id.is_none() && matches!(method.as_str(), "events.subscribe" | "events.unsubscribe" |
-        "status.top.watch" | "status.bottom.watch" | "status.top.unwatch" | "status.bottom.unwatch") {
+    if id.is_none() && matches!(method.as_str(),
+        "events.subscribe" | "events.unsubscribe" |
+        "status.top.watch" | "status.bottom.watch" | "status.top.unwatch" | "status.bottom.unwatch" |
+        "command.list" | "command.complete" | "command.execute") {
         return Ok(Value::Null);
     }
 
@@ -706,11 +940,35 @@ async fn dispatch(
         }
         "command.list" => {
             strict_empty(params)?;
-            let specs = scope.service::<CommandRegistry>().map_or_else(Vec::<CommandSpec>::new, |registry| registry.specs());
+            let registry = effective_command_registry(scope, origin)?;
+            let specs = if scope.service::<CommandRegistry>().is_none() {
+                if origin.allows_local_status() {
+                    let config_name = rcode_config_command::config_command_spec().name;
+                    registry
+                        .specs()
+                        .into_iter()
+                        .filter(|spec| spec.name.as_str() == config_name.as_str())
+                        .collect()
+                } else {
+                    Vec::new()
+                }
+            } else {
+                registry.specs()
+            };
             serde_json::to_value(specs).map_err(|_| RpcError::internal())
         }
-        "command.complete" => command_complete(scope, params).await,
-        "command.execute" => command_execute(scope, params).await,
+        "command.complete" => command_complete(scope, params, origin).await,
+        "command.execute" => {
+            command_execute(
+                scope,
+                state,
+                origin,
+                preview_generation,
+                delivery,
+                command_execution.ok_or_else(RpcError::internal)?,
+            )
+            .await
+        }
         "config.reload" => {
             strict_empty(params)?;
             let reloader = scope.service::<dyn OperationReloader>().ok_or_else(RpcError::internal)?;
@@ -744,10 +1002,36 @@ fn session_controller(scope: &Scope) -> Result<Arc<dyn SessionController>, RpcEr
     scope.service::<dyn SessionController>().ok_or_else(RpcError::internal)
 }
 
-async fn command_complete(scope: &Scope, params: Value) -> Result<Value, RpcError> {
-    let CompleteParams { input, cursor, session_id } = fixed_params(params)?;
+fn effective_command_registry(
+    scope: &Scope,
+    origin: ConnectionOrigin,
+) -> Result<CommandRegistry, RpcError> {
     let registry = scope.service::<CommandRegistry>();
-    let specs = registry.as_ref().map_or_else(Vec::<CommandSpec>::new, |registry| registry.specs());
+    rcode_config_command::command_registry(registry.as_deref(), origin.allows_local_status())
+        .map_err(|_| RpcError::internal())
+}
+
+async fn command_complete(
+    scope: &Scope,
+    params: Value,
+    origin: ConnectionOrigin,
+) -> Result<Value, RpcError> {
+    let CompleteParams { input, cursor, session_id } = fixed_params(params)?;
+    let registry = effective_command_registry(scope, origin)?;
+    let specs = if scope.service::<CommandRegistry>().is_none() {
+        if origin.allows_local_status() {
+            let config_name = rcode_config_command::config_command_spec().name;
+            registry
+                .specs()
+                .into_iter()
+                .filter(|spec| spec.name.as_str() == config_name.as_str())
+                .collect()
+        } else {
+            Vec::new()
+        }
+    } else {
+        registry.specs()
+    };
     let sessions = if let Some(controller) = scope.service::<dyn SessionController>() {
         controller.list_active_sessions().await.map_err(|_| RpcError::internal())?
     } else if let Some(store) = scope.service::<dyn SessionStore>() {
@@ -763,13 +1047,73 @@ async fn command_complete(scope: &Scope, params: Value) -> Result<Value, RpcErro
         }).collect(),
         ..CommandCompletionContext::default()
     };
-    serde_json::to_value(complete_input(&input, cursor.unwrap_or(input.len()), &specs, &context))
-        .map_err(|_| RpcError::internal())
+    let cursor = cursor.unwrap_or(input.len());
+    let has_caller_command = classify_command_name(&input)
+        .filter(|classification| !classification.ambiguous)
+        .and_then(|classification| registry.get(&classification.decoded_name))
+        .is_some_and(|command| matches!(command, RegisteredCommand::Caller(_)));
+    let completion = if has_caller_command {
+        let paths = rcode_config_command::safe_completion_paths(scope).await;
+        let mut completion = complete_input_with_segments(
+            &input,
+            cursor,
+            &specs,
+            &context,
+            rcode_config_command::CONFIG_PATH_CANDIDATES,
+            paths.paths(),
+        );
+        if let Some(completion) = completion.as_mut() {
+            paths.describe(&input, completion);
+        }
+        completion
+    } else {
+        complete_input(&input, cursor, &specs, &context)
+    };
+    serde_json::to_value(completion).map_err(|_| RpcError::internal())
 }
 
-async fn command_execute(scope: &Scope, params: Value) -> Result<Value, RpcError> {
-    let ExecuteParams { input, session_id } = fixed_params(params)?;
-    let registry = scope.service::<CommandRegistry>().ok_or_else(RpcError::internal)?;
+fn input_targets_caller(registry: &CommandRegistry, input: &str) -> bool {
+    classify_command_name(input)
+        .filter(|classification| !classification.ambiguous)
+        .and_then(|classification| registry.get(&classification.decoded_name))
+        .is_some_and(|command| matches!(command, RegisteredCommand::Caller(_)))
+}
+
+fn input_targets_config_command(input: &str) -> bool {
+    let spec = rcode_config_command::config_command_spec();
+    classify_command_name(input)
+        .filter(|classification| !classification.ambiguous)
+        .is_some_and(|classification| {
+            classification.decoded_name.as_str() == spec.name.as_str()
+                || spec.aliases.iter().any(|alias| alias == &classification.decoded_name)
+        })
+}
+
+async fn command_execute(
+    scope: &Scope,
+    state: &ConnectionState,
+    origin: ConnectionOrigin,
+    preview_generation: Option<u64>,
+    delivery: &RequestDelivery,
+    execution: CommandExecutionRequest,
+) -> Result<Value, RpcError> {
+    let ExecuteParams { input, session_id } = execution.params?;
+    let registry = execution.registry.ok_or_else(RpcError::internal)??;
+    let service_registry = scope.service::<CommandRegistry>();
+    let targets_caller = input_targets_caller(&registry, &input);
+    if service_registry.is_none() && !targets_caller {
+        if !origin.allows_local_status() && input_targets_config_command(&input) {
+            return Err(RpcError::operation_failed(None));
+        }
+        return Err(RpcError::internal());
+    }
+    let caller_turn = match execution.caller_ticket {
+        Some(ticket) => Some(state.caller.acquire_turn(ticket).await),
+        None => None,
+    };
+    if caller_turn.is_some() && state.caller.is_disconnected() {
+        return Err(fixed_value_error());
+    }
     let prepared = registry.prepare(&input).map_err(|_| {
         let unknown_command = classify_command_name(&input).is_some_and(|classification| {
             !classification.ambiguous && registry.get(&classification.decoded_name).is_none()
@@ -777,18 +1121,70 @@ async fn command_execute(scope: &Scope, params: Value) -> Result<Value, RpcError
         if unknown_command { RpcError::operation_failed(None) } else { RpcError::invalid_params() }
     })?;
     let kind = prepared.kind();
+    if service_registry.is_none() && kind != CommandKind::Caller {
+        return Err(RpcError::internal());
+    }
     let context = CommandContext { session_id, extra: serde_json::Map::new() };
-    if kind == CommandKind::Query {
-        let output = registry.execute(scope, None, &context, prepared).await.map_err(|_| RpcError::operation_failed(None))?;
-        serde_json::to_value(output).map_err(|_| RpcError::internal())
-    } else {
-        let (operation_id, operation) = operation_context(scope)?;
-        match registry.execute(scope, Some(operation), &context, prepared).await {
-            Ok(outcome) => {
-                let result = OperationResult { operation_id, outcome };
-                serde_json::to_value(result).map_err(|_| RpcError::internal())
+    match kind {
+        CommandKind::Query => {
+            let output = registry.execute(scope, None, &context, prepared).await.map_err(|_| RpcError::operation_failed(None))?;
+            serde_json::to_value(output).map_err(|_| RpcError::internal())
+        }
+        CommandKind::Action => {
+            let (operation_id, operation) = operation_context(scope)?;
+            match registry.execute(scope, Some(operation), &context, prepared).await {
+                Ok(outcome) => {
+                    let result = OperationResult { operation_id, outcome };
+                    serde_json::to_value(result).map_err(|_| RpcError::internal())
+                }
+                Err(_) => Err(RpcError::operation_failed(Some(&operation_id))),
             }
-            Err(_) => Err(RpcError::operation_failed(Some(&operation_id))),
+        }
+        CommandKind::Caller => {
+            if caller_turn.is_none() || state.caller.is_disconnected() {
+                return Err(fixed_value_error());
+            }
+            let is_confirmation = rcode_config_command::is_save_confirmation(&input);
+            let is_preview = rcode_config_command::is_save_preview(&input);
+            let mut caller = state.caller.command_caller.lock().await;
+            if is_confirmation && !state.caller.claim_confirmation(preview_generation) {
+                return Err(fixed_value_error());
+            }
+            let result = match registry
+                .execute_caller(scope, &mut caller, &context, prepared)
+                .await
+            {
+                Ok(result) => result,
+                Err(_) => {
+                    if is_confirmation || is_preview {
+                        rcode_config_command::discard_confirmation(&mut caller);
+                        state.caller.clear_preview();
+                    }
+                    return Err(fixed_value_error());
+                }
+            };
+            let has_pending = rcode_config_command::has_pending_confirmation(&mut caller);
+            if is_confirmation {
+                if has_pending {
+                    rcode_config_command::discard_confirmation(&mut caller);
+                }
+                state.caller.clear_preview();
+            } else if is_preview && has_pending {
+                if let Some(generation) = state.caller.begin_preview() {
+                    let caller = Arc::clone(&state.caller);
+                    delivery.acknowledge_after_flush(Box::new(move || caller.arm_preview(generation)));
+                } else {
+                    rcode_config_command::discard_confirmation(&mut caller);
+                }
+            } else if !has_pending {
+                state.caller.clear_preview();
+            }
+            if let Some(operation_id) = result.operation_id {
+                serde_json::to_value(OperationResult { operation_id, outcome: result.output })
+                    .map_err(|_| RpcError::internal())
+            } else {
+                serde_json::to_value(result.output).map_err(|_| RpcError::internal())
+            }
         }
     }
 }
@@ -867,6 +1263,7 @@ struct ConnectionSubscriptions {
     subagent_spawned: EventReceiver<SubagentSpawnedEvent>,
     subagent_completed: EventReceiver<SubagentCompletedEvent>,
     status_updated: EventReceiver<StatusBarUpdatedEvent>,
+    frontend_presentation: EventReceiver<FrontendPresentationEvent>,
     activity_completed: EventReceiver<ActivityCompletedEvent>,
     config_reloaded: EventReceiver<ConfigReloadedEvent>,
     config_reload_failed: EventReceiver<ConfigReloadFailedEvent>,
@@ -888,6 +1285,7 @@ impl ConnectionSubscriptions {
             subagent_spawned: bus.subscribe_observer(&topics::AGENT_SUBAGENT_SPAWNED, ScopeFilter::All)?,
             subagent_completed: bus.subscribe_observer(&topics::AGENT_SUBAGENT_COMPLETED, ScopeFilter::All)?,
             status_updated: bus.subscribe_observer(&topics::STATUS_BAR_UPDATED, ScopeFilter::All)?,
+            frontend_presentation: bus.subscribe_observer(&topics::FRONTEND_PRESENTATION, ScopeFilter::All)?,
             activity_completed: bus.subscribe_observer(&topics::ACTIVITY_COMPLETED, ScopeFilter::All)?,
             config_reloaded: bus.subscribe_observer(&TOPIC_CONFIG_RELOADED, ScopeFilter::All)?,
             config_reload_failed: bus.subscribe_observer(&TOPIC_CONFIG_RELOAD_FAILED, ScopeFilter::All)?,
@@ -910,6 +1308,7 @@ enum BusEvent {
     SubagentSpawned(EventEnvelope<SubagentSpawnedEvent>),
     SubagentCompleted(EventEnvelope<SubagentCompletedEvent>),
     Status(EventEnvelope<StatusBarUpdatedEvent>),
+    Presentation(EventEnvelope<FrontendPresentationEvent>),
     Activity(EventEnvelope<ActivityCompletedEvent>),
     ConfigReloaded(EventEnvelope<ConfigReloadedEvent>),
     ConfigReloadFailed(EventEnvelope<ConfigReloadFailedEvent>),
@@ -954,6 +1353,7 @@ async fn forward_events(
             event = subs.subagent_spawned.recv() => event.map(|event| ForwardAction::Event(BusEvent::SubagentSpawned(event))),
             event = subs.subagent_completed.recv() => event.map(|event| ForwardAction::Event(BusEvent::SubagentCompleted(event))),
             event = subs.status_updated.recv() => event.map(|event| ForwardAction::Event(BusEvent::Status(event))),
+            event = subs.frontend_presentation.recv() => event.map(|event| ForwardAction::Event(BusEvent::Presentation(event))),
             event = subs.activity_completed.recv() => event.map(|event| ForwardAction::Event(BusEvent::Activity(event))),
             event = subs.config_reloaded.recv() => event.map(|event| ForwardAction::Event(BusEvent::ConfigReloaded(event))),
             event = subs.config_reload_failed.recv() => event.map(|event| ForwardAction::Event(BusEvent::ConfigReloadFailed(event))),
@@ -1065,6 +1465,9 @@ async fn install_selector(
                 } else {
                     if let Some(retired) = entry.retired.remove(&event) {
                         state.outbound.remove_routes(&HashSet::from([retired.id]));
+                    }
+                    if event == EventName::FrontendPresentation {
+                        state.outbound.register_presentation_route(route.id, session_id.clone(), live_scope);
                     }
                     entry.live.insert(event, route);
                 }
@@ -1184,6 +1587,15 @@ async fn handle_bus_event(
             let p = event.payload.as_ref();
             (event.id, event.scope_id, event.scope_lineage.to_vec(), EventName::StatusUpdated, p.session_id.clone(), json!({"session_id":p.session_id,"key":p.key}), p.session_id.is_none(), false)
         }
+        BusEvent::Presentation(event) => {
+            let p = event.payload.as_ref();
+            let value = json!({
+                "session_id": &p.session_id,
+                "presentation": &p.presentation,
+                "content": p.presentation.plain_text(),
+            });
+            (event.id, event.scope_id, event.scope_lineage.to_vec(), EventName::FrontendPresentation, Some(p.session_id.clone()), value, false, false)
+        }
         BusEvent::Activity(event) => {
             let p = event.payload.as_ref();
             (event.id, event.scope_id, event.scope_lineage.to_vec(), EventName::Activity, p.session_id.clone(), json!({"operation_id":p.operation_id,"kind":p.kind,"status":p.status}), p.session_id.is_none(), false)
@@ -1248,7 +1660,19 @@ async fn handle_bus_event(
     seen_order.push_back(id);
     let root_scope = scope.id();
     let is_root = event_scope == root_scope && lineage.len() == 1 && lineage[0] == root_scope;
-    if event_name == EventName::Deleted && is_root {
+    if event_name == EventName::FrontendPresentation {
+        if let Some(session_id) = session_id.as_ref() {
+            if let Some(route) = sessions
+                .get(session_id)
+                .and_then(|routes| routes.live.get(&event_name))
+                .filter(|route| id > route.cutoff && route.scope_id == Some(event_scope))
+            {
+                if live_scope_matches(scope, session_id, route.scope_id).await {
+                    let _ = queue_presentation(state, session_id, event_scope, route.id, &payload);
+                }
+            }
+        }
+    } else if event_name == EventName::Deleted && is_root {
         if let Some(session_id) = session_id.as_ref() {
             if let Some(route) = sessions.get(session_id).and_then(|routes| routes.deletion.as_ref()) {
                 if id > route.cutoff { enqueue_routed(state, event_name, payload.clone(), HashSet::from([route.id])); }
@@ -1270,6 +1694,9 @@ async fn handle_bus_event(
         if let Some(route) = globals.get(&event_name).filter(|route| id > route.cutoff) {
             enqueue_routed(state, event_name, payload.clone(), HashSet::from([route.id]));
         }
+    }
+    if event_name == EventName::FrontendPresentation {
+        return;
     }
 
     if event_name == EventName::Closed {
@@ -1339,6 +1766,9 @@ fn retire_closed_session(state: &ConnectionState, sessions: &mut HashMap<Session
     let remove = {
         let Some(routes) = sessions.get_mut(session_id) else { return; };
         if routes.scope_id != Some(event_scope) && !lineage.contains(&routes.scope_id.unwrap_or(event_scope)) { return; }
+        if let Some(route) = routes.live.remove(&EventName::FrontendPresentation) {
+            state.outbound.remove_routes(&HashSet::from([route.id]));
+        }
         routes.retired.extend(routes.live.drain());
         routes.scope_id = None;
         let pending = state.outbound.pending_notification_routes();

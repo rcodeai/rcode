@@ -101,16 +101,19 @@ impl OwnerBindings {
 
         registration.register_presentation(PresentationDeclaration::new(
             BACKEND_PRESENTATION,
+            "select memory or jsonl session storage",
             [BACKEND_VALUE.id()],
             [BACKEND_FIELD],
         ))?;
         registration.register_presentation(PresentationDeclaration::new(
             MAX_MESSAGES_PRESENTATION,
+            "limit retained messages in each agent history",
             [MAX_MESSAGES_VALUE.id(), MAX_MESSAGES_DEFAULT.id()],
             [MAX_MESSAGES_FIELD],
         ))?;
         registration.register_presentation(PresentationDeclaration::new(
             FSYNC_PRESENTATION,
+            "sync jsonl appends and prompt-cache metadata writes",
             [FSYNC_VALUE.id()],
             [FSYNC_FIELD],
         ))?;

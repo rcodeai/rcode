@@ -2,11 +2,11 @@
 //!
 //! Spec: PROTO-API-08, PROTO-API-10, PROTO-API-12
 
-use crate::SessionId;
-use crate::OperationContext;
+use crate::{OperationContext, OperationId, Presentation, SessionId};
 use rcode_core::{CoreError, CoreResult, Scope};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use std::any::{Any, TypeId};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
 
@@ -286,7 +286,7 @@ pub struct CommandInvocation {
     pub arguments: Vec<CommandArgument>,
 }
 
-/// Result of executing a shared command.
+/// Result of executing a shared or caller-bound command.
 ///
 /// Spec: PROTO-API-08
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -296,13 +296,30 @@ pub struct CommandOutput {
     pub is_error: bool,
     #[serde(default, skip_serializing_if = "Map::is_empty")]
     pub extra: Map<String, Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presentation: Option<Presentation>,
 }
+
+impl CommandOutput {
+    /// Builds a presented output together with its plain-text fallback.
+    pub fn presented(presentation: Presentation, is_error: bool) -> Self {
+        let content = presentation.plain_text();
+        Self {
+            content,
+            is_error,
+            extra: Map::new(),
+            presentation: Some(presentation),
+        }
+    }
+}
+
 
 /// Classification of one complete parsed command invocation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommandKind {
     Query,
     Action,
+    Caller,
 }
 
 /// Strictly parsed handler invocation classified before action admission.
@@ -310,7 +327,7 @@ pub enum CommandKind {
 /// This value is intentionally neither `Clone` nor serializable, so a handler and its prepared
 /// invocation cannot be duplicated or reconstructed from a wire payload.
 pub struct PreparedCommand {
-    handler: Arc<dyn SharedCommand>,
+    handler: RegisteredCommand,
     invocation: CommandInvocation,
     kind: CommandKind,
 }
@@ -340,9 +357,73 @@ pub trait SharedCommand: Send + Sync {
     ) -> CoreResult<CommandOutput>;
 }
 
+/// Result of invoking a caller-bound command.
+///
+/// Spec: PROTO-API-08/12
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallerCommandResult {
+    pub operation_id: Option<OperationId>,
+    pub output: CommandOutput,
+}
+
+/// Executable command registered for trusted caller-owned continuations.
+///
+/// Spec: PROTO-API-08
+#[async_trait::async_trait]
+pub trait CallerCommand: Send + Sync {
+    fn spec(&self) -> &CommandSpec;
+
+    async fn execute(
+        &self,
+        scope: &Scope,
+        caller: &mut CommandCaller,
+        ctx: &CommandContext,
+        invocation: &CommandInvocation,
+    ) -> CoreResult<CallerCommandResult>;
+}
+
+/// A private typed continuation store owned by one trusted command origin.
+///
+/// Spec: PROTO-API-08
+#[derive(Default)]
+pub struct CommandCaller {
+    values: HashMap<TypeId, Box<dyn Any + Send + Sync>>,
+}
+
+impl CommandCaller {
+    pub fn insert<T: Send + Sync + 'static>(&mut self, value: T) {
+        self.values.insert(TypeId::of::<T>(), Box::new(value));
+    }
+
+    pub fn take<T: Send + Sync + 'static>(&mut self) -> Option<T> {
+        self.values
+            .remove(&TypeId::of::<T>())
+            .and_then(|value| value.downcast::<T>().ok())
+            .map(|value| *value)
+    }
+}
+
+/// One registered shared or caller-bound command handler.
+///
+/// Spec: PROTO-API-08
+#[derive(Clone)]
+pub enum RegisteredCommand {
+    Shared(Arc<dyn SharedCommand>),
+    Caller(Arc<dyn CallerCommand>),
+}
+
+impl RegisteredCommand {
+    pub fn spec(&self) -> &CommandSpec {
+        match self {
+            Self::Shared(command) => command.spec(),
+            Self::Caller(command) => command.spec(),
+        }
+    }
+}
+
 #[derive(Default)]
 struct RegistryState {
-    commands: HashMap<String, Arc<dyn SharedCommand>>,
+    commands: HashMap<String, RegisteredCommand>,
     names: HashMap<String, String>,
 }
 
@@ -407,7 +488,9 @@ impl Default for CommandRegistry {
         {
             let mut entries = inner.write();
             entries.names.insert(name.clone(), name.clone());
-            entries.commands.insert(name, command);
+            entries
+                .commands
+                .insert(name, RegisteredCommand::Shared(command));
         }
         Self { inner }
     }
@@ -421,6 +504,15 @@ impl CommandRegistry {
 
     /// Registers a command after validating its canonical name, aliases, and grammar.
     pub fn register(&self, command: Arc<dyn SharedCommand>) -> CoreResult<()> {
+        self.register_handler(RegisteredCommand::Shared(command))
+    }
+
+    /// Registers a caller-bound command in the shared command-name namespace.
+    pub fn register_caller(&self, command: Arc<dyn CallerCommand>) -> CoreResult<()> {
+        self.register_handler(RegisteredCommand::Caller(command))
+    }
+
+    fn register_handler(&self, command: RegisteredCommand) -> CoreResult<()> {
         let spec = command.spec();
         if !is_command_name(&spec.name) {
             return Err(command_registry_error(
@@ -434,12 +526,14 @@ impl CommandRegistry {
         }
         parser::validate_spec(spec).map_err(command_registry_error)?;
 
+        let name = spec.name.clone();
+        let aliases = spec.aliases.clone();
         let mut entries = self.inner.write();
-        if entries.names.contains_key(&spec.name) {
-            return Err(duplicate_command_name(&spec.name));
+        if entries.names.contains_key(&name) {
+            return Err(duplicate_command_name(&name));
         }
-        for (index, alias) in spec.aliases.iter().enumerate() {
-            if alias == &spec.name || spec.aliases[..index].contains(alias) {
+        for (index, alias) in aliases.iter().enumerate() {
+            if alias == &name || aliases[..index].contains(alias) {
                 return Err(duplicate_command_name(alias));
             }
             if entries.names.contains_key(alias) {
@@ -447,21 +541,48 @@ impl CommandRegistry {
             }
         }
 
-        entries
-            .names
-            .insert(spec.name.clone(), spec.name.clone());
-        for alias in &spec.aliases {
-            entries.names.insert(alias.clone(), spec.name.clone());
+        entries.names.insert(name.clone(), name.clone());
+        for alias in aliases {
+            entries.names.insert(alias, name.clone());
         }
-        entries.commands.insert(spec.name.clone(), command);
+        entries.commands.insert(name, command);
         Ok(())
     }
 
     /// Resolves a canonical command name or one of its aliases.
-    pub fn get(&self, name_or_alias: &str) -> Option<Arc<dyn SharedCommand>> {
+    pub fn get(&self, name_or_alias: &str) -> Option<RegisteredCommand> {
         let entries = self.inner.read();
         let canonical_name = entries.names.get(name_or_alias)?;
-        entries.commands.get(canonical_name).map(Arc::clone)
+        entries.commands.get(canonical_name).cloned()
+    }
+
+    /// Builds an independent registry containing only commands authorized for this view.
+    ///
+    /// The view's `/help` is bound to its own visible specifications.
+    pub fn view(&self, include_callers: bool) -> Self {
+        let view = Self::default();
+        let source = self.inner.read();
+        let mut destination = view.inner.write();
+        for command in source.commands.values() {
+            let spec = command.spec();
+            if spec.name == "/help"
+                || (!include_callers && matches!(command, RegisteredCommand::Caller(_)))
+            {
+                continue;
+            }
+            destination.names.insert(spec.name.clone(), spec.name.clone());
+            for alias in &spec.aliases {
+                destination
+                    .names
+                    .insert(alias.clone(), spec.name.clone());
+            }
+            destination
+                .commands
+                .insert(spec.name.clone(), command.clone());
+        }
+        drop(destination);
+        drop(source);
+        view
     }
 
     /// Returns command specifications in deterministic canonical-name order.
@@ -480,7 +601,10 @@ impl CommandRegistry {
         let handler = self
             .get(&invocation.command_name)
             .ok_or_else(|| command_registry_error("unknown command"))?;
-        let kind = handler.kind(&invocation);
+        let kind = match &handler {
+            RegisteredCommand::Shared(command) => command.kind(&invocation),
+            RegisteredCommand::Caller(_) => CommandKind::Caller,
+        };
         Ok(PreparedCommand {
             handler,
             invocation,
@@ -488,7 +612,7 @@ impl CommandRegistry {
         })
     }
 
-    /// Executes only an already prepared command without issuing or consuming an operation permit.
+    /// Executes only an already prepared shared command.
     pub async fn execute(
         &self,
         scope: &Scope,
@@ -496,6 +620,16 @@ impl CommandRegistry {
         ctx: &CommandContext,
         prepared: PreparedCommand,
     ) -> CoreResult<CommandOutput> {
+        let RegisteredCommand::Shared(handler) = prepared.handler else {
+            return Err(command_registry_error(
+                "caller-bound commands require execute_caller",
+            ));
+        };
+        if prepared.kind == CommandKind::Caller {
+            return Err(command_registry_error(
+                "prepared command route does not match its handler",
+            ));
+        }
         if prepared.kind == CommandKind::Query
             && operation
                 .as_ref()
@@ -514,9 +648,29 @@ impl CommandRegistry {
             (CommandKind::Query, Some(context)) => Some(context.nested()),
             (_, operation) => operation,
         };
-        prepared
-            .handler
+        handler
             .execute(scope, operation, ctx, &prepared.invocation)
+            .await
+    }
+
+    /// Executes only an already prepared caller-bound command without issuing an operation ID.
+    pub async fn execute_caller(
+        &self,
+        scope: &Scope,
+        caller: &mut CommandCaller,
+        ctx: &CommandContext,
+        prepared: PreparedCommand,
+    ) -> CoreResult<CallerCommandResult> {
+        if prepared.kind != CommandKind::Caller {
+            return Err(command_registry_error(
+                "prepared command route does not match its handler",
+            ));
+        }
+        let RegisteredCommand::Caller(handler) = prepared.handler else {
+            return Err(command_registry_error("shared commands require execute"));
+        };
+        handler
+            .execute(scope, caller, ctx, &prepared.invocation)
             .await
     }
 }
@@ -569,6 +723,7 @@ impl SharedCommand for HelpCommand {
             content,
             is_error: false,
             extra: Map::new(),
+            presentation: None,
         })
     }
 }
