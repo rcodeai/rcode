@@ -2167,11 +2167,12 @@ async fn prepare_restore_rejects_incompatible_payloads_without_mutating_state() 
     within(async {
         let root = Scope::new_root(ConfigDocument::new());
         let extension = create_extension().expect("factory");
+        let participant = participant_of(&extension);
         extension.init(&root).await.expect("init");
         root.config_store()
             .freeze_startup()
             .expect("freeze startup configuration");
-        let participant = participant_of(&extension);
+        extension.post_init(&root).await.expect("post init activation");
         let controller = root
             .require_service::<dyn SessionController>()
             .expect("controller");
@@ -2284,6 +2285,13 @@ async fn prepare_restore_rejects_incompatible_payloads_without_mutating_state() 
         missing_fallback["fallback"] = serde_json::Value::Null;
         let mut missing_live = valid.clone();
         missing_live["fallback"]["sessions"] = serde_json::json!([]);
+        let mut suffixless_model_metadata = valid.clone();
+        suffixless_model_metadata["fallback"]["sessions"][0]["meta"]["metadata"]["model"] =
+            serde_json::json!("openai/gpt-4o");
+        let mut malformed_fallback_model_metadata = valid.clone();
+        malformed_fallback_model_metadata["fallback"]["sessions"][0]["meta"]["metadata"]
+            ["model_fallbacks"] =
+            serde_json::json!("openai/gpt-4o:high,anthropic/claude-sonnet-4");
 
         let cases = [
             ("invalid json", b"{not-json".to_vec(), 2u32),
@@ -2347,6 +2355,16 @@ async fn prepare_restore_rejects_incompatible_payloads_without_mutating_state() 
                 2,
             ),
             (
+                "suffixless reserved model metadata",
+                serde_json::to_vec(&suffixless_model_metadata).unwrap(),
+                2,
+            ),
+            (
+                "malformed model fallback metadata",
+                serde_json::to_vec(&malformed_fallback_model_metadata).unwrap(),
+                2,
+            ),
+            (
                 "missing live session",
                 serde_json::to_vec(&missing_live).unwrap(),
                 2,
@@ -2366,6 +2384,14 @@ async fn prepare_restore_rejects_incompatible_payloads_without_mutating_state() 
                 .expect("active sessions")
                 .is_empty(),
             "failed prepare must not mutate live state"
+        );
+        assert!(
+            controller
+                .list_stored_sessions()
+                .await
+                .expect("stored sessions")
+                .is_empty(),
+            "failed prepare must not mutate the fallback store"
         );
         extension.shutdown(&root).await.expect("shutdown");
     })

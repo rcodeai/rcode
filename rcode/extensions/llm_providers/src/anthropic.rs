@@ -5,7 +5,10 @@
 use crate::config::{EnvSource, PromptCacheConfig, ProviderSettings};
 use crate::schema::{json_kind, map_finish_reason, tool_json_schema, validate_tool_call_ids};
 use crate::sse::{stream_response, Assembled, AssembledDelta, SseAssembler, SseEvent};
-use crate::transport::{AuthStyle, ObservedHttpClient, RedirectMode, WireClient};
+use crate::transport::{
+    list_anthropic_models, AuthStyle, BuiltinModelDiscovery, DiscoveryCredential,
+    ObservedHttpClient, RedirectMode, WireClient,
+};
 use crate::{external, now_ms};
 use rcode_core::{CoreResult, Scope};
 use rcode_protocol::{
@@ -14,6 +17,7 @@ use rcode_protocol::{
     NativeContinuationDialect, PromptCacheCandidate, PromptCacheContext,
     PromptCacheStreamCandidate, PromptCacheStrategy, Role, ThinkingLevel, TokenMeasurements,
     TokenUsage, ToolCallRequest, PROVIDER_CONTINUATION_KEY, TOOL_RESULT_IS_ERROR_KEY,
+    ProviderModelInfo,
 };
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -230,6 +234,12 @@ impl LlmProvider for AnthropicProvider {
     fn id(&self) -> &str {
         self.wire.provider_id()
     }
+    // Spec: PROTO-API-05, LLM-API-05.
+    async fn list_models(&self, scope: &Scope) -> CoreResult<Option<Vec<ProviderModelInfo>>> {
+        let credential = <Self as BuiltinModelDiscovery>::resolve_credential(self)?;
+        <Self as BuiltinModelDiscovery>::list_models_with_credential(self, scope, &credential)
+            .await
+    }
 
     fn native_continuation(&self) -> Option<&NativeContinuationCapability> {
         self.native_continuation.as_ref()
@@ -279,6 +289,22 @@ impl LlmProvider for AnthropicProvider {
             None
         };
         Ok(LlmPromptCacheStream { stream, candidate })
+    }
+}
+#[async_trait::async_trait]
+impl BuiltinModelDiscovery for AnthropicProvider {
+    fn resolve_credential(&self) -> CoreResult<DiscoveryCredential> {
+        self.wire.resolve_model_listing_credential()
+    }
+
+    async fn list_models_with_credential(
+        &self,
+        scope: &Scope,
+        credential: &DiscoveryCredential,
+    ) -> CoreResult<Option<Vec<ProviderModelInfo>>> {
+        Ok(Some(
+            list_anthropic_models(&self.wire, scope, credential).await?,
+        ))
     }
 }
 
@@ -1788,5 +1814,103 @@ mod prompt_cache_tests {
         assert_eq!(prepared.body["tools"][1]["name"], json!("second"));
         assert_eq!(prepared.body["messages"][1]["content"], native_content);
         assert_eq!(prepared.body["cache_control"], json!({"type": "ephemeral"}));
+    }
+}
+#[cfg(test)]
+mod model_listing_tests {
+    use super::*;
+    use crate::config::{ApiKeySource, EnvSource};
+    use crate::transport::{model_listing_test_support, BuiltinModelDiscovery};
+    use rcode_core::ConfigDocument;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    struct RotatingEnv(AtomicUsize);
+
+    impl EnvSource for RotatingEnv {
+        fn get(&self, name: &str) -> Option<String> {
+            (name == "MODEL_LISTING_KEY").then(|| {
+                format!(
+                    "local-anthropic-key-{}",
+                    self.0.fetch_add(1, Ordering::SeqCst)
+                )
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn anthropic_model_listing_follows_after_id_pages_safely() {
+        let (base_url, server) = model_listing_test_support::model_server_with_status(vec![
+            (503, r#"{"error":"temporary"}"#.to_string()),
+            (
+                200,
+                r#"{"data":[{"id":"claude/first&before=bad","display_name":"Claude One","vision":true}],"has_more":true,"last_id":"claude/first&before=bad"}"#
+                    .to_string(),
+            ),
+            (
+                200,
+                r#"{"data":[{"id":"claude-second","display_name":"Claude Two","tool_calling":true}],"has_more":false,"last_id":"claude-second"}"#
+                    .to_string(),
+            ),
+        ])
+        .await;
+        let env = Arc::new(RotatingEnv(AtomicUsize::new(0)));
+        let provider = AnthropicProvider::with_client(
+            ObservedHttpClient::build(crate::USER_AGENT).expect("build test HTTP client"),
+            "anthropic",
+            ProviderSettings {
+                base_url: format!("{base_url}?tenant=anthropic"),
+                api_key: Some(ApiKeySource::Env("MODEL_LISTING_KEY".to_string())),
+                default_timeout_ms: Some(1_000),
+                default_max_retries: Some(1),
+                ..ProviderSettings::default()
+            },
+            env.clone(),
+            None,
+        )
+        .expect("build Anthropic provider");
+        let scope = Scope::new_root(ConfigDocument::new());
+        let credential = provider
+            .resolve_credential()
+            .expect("resolve listing credential");
+        let models = provider
+            .list_models_with_credential(&scope, &credential)
+            .await
+            .expect("list Anthropic models")
+            .expect("listing is supported");
+
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0].id, "claude/first&before=bad");
+        assert_eq!(models[0].display_name.as_deref(), Some("Claude One"));
+        assert_eq!(models[0].vision, None);
+        assert_eq!(models[1].id, "claude-second");
+        assert_eq!(models[1].display_name.as_deref(), Some("Claude Two"));
+        assert_eq!(models[1].tool_calling, None);
+        assert_eq!(env.0.load(Ordering::SeqCst), 1);
+
+        let requests = server.await.expect("join local model server");
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[0].method, "GET");
+        assert_eq!(requests[0].target, "/v1/models?tenant=anthropic");
+        assert_eq!(requests[1].method, "GET");
+        assert_eq!(requests[1].target, "/v1/models?tenant=anthropic");
+        assert_eq!(requests[2].method, "GET");
+        assert_eq!(
+            requests[2].target,
+            "/v1/models?tenant=anthropic&after_id=claude%2Ffirst%26before%3Dbad"
+        );
+        for request in requests {
+            assert_eq!(
+                request.headers.get("x-api-key").map(String::as_str),
+                Some("local-anthropic-key-0")
+            );
+            assert_eq!(
+                request
+                    .headers
+                    .get("anthropic-version")
+                    .map(String::as_str),
+                Some("2023-06-01")
+            );
+        }
     }
 }

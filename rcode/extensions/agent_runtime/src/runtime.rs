@@ -535,23 +535,33 @@ impl SessionOperationAction {
             Self::UpdateModel => "session.update_model",
         }
     }
+
+    // Spec: PROTO-API-12
+    fn message_kind(self) -> &'static str {
+        match self {
+            Self::Create => rcode_protocol::operation_message_kinds::SESSION_CREATE,
+            Self::Close => rcode_protocol::operation_message_kinds::SESSION_CLOSE,
+            Self::Delete => rcode_protocol::operation_message_kinds::SESSION_DELETE,
+            Self::UpdateModel => rcode_protocol::operation_message_kinds::SESSION_MODEL_UPDATE,
+        }
+    }
 }
 
 fn session_operation_summary(
     action: SessionOperationAction,
     status: ActivityStatus,
-    session_id: Option<&SessionId>,
+    summary_session_id: Option<&SessionId>,
 ) -> String {
-    let target_session_id = match action {
-        SessionOperationAction::Create => session_id,
-        SessionOperationAction::Close
-        | SessionOperationAction::Delete
-        | SessionOperationAction::UpdateModel => None,
+    // Spec: AGT-API-03, PROTO-API-12
+    let target = match (action, status, summary_session_id) {
+        (SessionOperationAction::Create, ActivityStatus::Succeeded, Some(session_id)) => {
+            format!(
+                "session {}",
+                rcode_protocol::short_session_id(session_id)
+            )
+        }
+        _ => "session".to_string(),
     };
-    let target = target_session_id
-        .map(rcode_protocol::short_session_id)
-        .map(|id| format!("session {id}"))
-        .unwrap_or_else(|| "session".to_string());
 
     match status {
         ActivityStatus::Succeeded => match action {
@@ -618,6 +628,7 @@ pub(crate) async fn complete_session_operation(
         action.activity_kind().to_string(),
         status,
         activity_session_id,
+        action.message_kind(),
         content,
     );
     if let Some(root_scope) = root_scope {
@@ -2229,6 +2240,8 @@ impl RuntimeCore {
         let config = self.read_config_snapshot(&self.root.config())?;
         let store = self.resolve_store();
         let meta = store.load_session(session_id).await?;
+        // Spec: AGT-API-03, PROTO-API-01
+        SessionModelConfig::from_metadata(&meta.metadata)?;
         let (handle, queue_rx) = self.build_live_handle(meta, store, &config);
         {
             let deleting = lock_or_recover(&self.deleting_sessions);

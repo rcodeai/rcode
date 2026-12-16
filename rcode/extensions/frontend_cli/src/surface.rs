@@ -86,6 +86,9 @@ pub(crate) struct UiView<'a> {
     pub(crate) status_items: &'a BTreeMap<String, String>,
     pub(crate) active_turns: &'a HashMap<SessionId, TurnId>,
     pub(crate) busy: &'a HashSet<SessionId>,
+    #[cfg(feature = "tui")]
+    pub(crate) model_catalog: Arc<rcode_protocol::ModelCatalogCompletionCandidates>,
+
 }
 
 /// Renders output and produces user input without assuming a real terminal.
@@ -105,6 +108,17 @@ pub(crate) trait Surface: Send {
 
     /// Writes user-visible content for the focused session; `stream_chunk` content is appended without a newline.
     async fn write(&mut self, kind: OutputKind, content: &str, stream_chunk: bool) -> CoreResult<()>;
+    /// Writes a typed global operation notification; Plain retains ordinary write behavior.
+    async fn write_operation(
+        &mut self,
+        kind: OutputKind,
+        content: &str,
+        stream_chunk: bool,
+        _notification_kind: &'static str,
+    ) -> CoreResult<()> {
+        self.write(kind, content, stream_chunk).await
+    }
+
 
     /// Writes local feedback; surfaces without a private display route fall back to a notice.
     async fn write_private(&mut self, text: &str) -> CoreResult<()> {

@@ -321,12 +321,12 @@ async fn model_patch_child() {
     let session = SessionId::new(session_id);
     let patch = match field.as_str() {
         "primary" => SessionModelPatch {
-            primary: ModelFieldPatch::Set(test_model("process/primary")),
+            primary: ModelFieldPatch::Set(test_model("process/primary:default")),
             fallbacks: ModelFieldPatch::Preserve,
         },
         "fallbacks" => SessionModelPatch {
             primary: ModelFieldPatch::Preserve,
-            fallbacks: ModelFieldPatch::Set(vec![test_model("process/fallback")]),
+            fallbacks: ModelFieldPatch::Set(vec![test_model("process/fallback:default")]),
         },
         other => panic!("unknown model-patch field {other:?}"),
     };
@@ -612,8 +612,8 @@ async fn jsonl_cross_process_disjoint_model_patches_preserve_both_fields() {
     let session = SessionId::new("cross-process-model-patch");
     let mut initial_meta = meta(&session, 1);
     SessionModelConfig {
-        primary: Some(test_model("initial/primary")),
-        fallbacks: vec![test_model("initial/fallback")],
+        primary: Some(test_model("initial/primary:default")),
+        fallbacks: vec![test_model("initial/fallback:default")],
     }
     .apply_to_metadata(&mut initial_meta.metadata);
     store.create_session(initial_meta.clone()).await.expect("create model-patch session");
@@ -634,8 +634,8 @@ async fn jsonl_cross_process_disjoint_model_patches_preserve_both_fields() {
 
     let mut expected = initial_meta;
     SessionModelConfig {
-        primary: Some(test_model("process/primary")),
-        fallbacks: vec![test_model("process/fallback")],
+        primary: Some(test_model("process/primary:default")),
+        fallbacks: vec![test_model("process/fallback:default")],
     }
     .apply_to_metadata(&mut expected.metadata);
     assert_eq!(

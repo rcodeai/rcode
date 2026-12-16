@@ -308,7 +308,7 @@ mod tests {
             name: name.to_string(),
             aliases: Vec::new(),
             usage: name.to_string(),
-            summary: String::new(),
+            summary: "history test command".to_string(),
             grammar: rcode_protocol::CommandGrammar {
                 alternatives: vec![rcode_protocol::CommandAlternative {
                     arguments: Vec::new(),

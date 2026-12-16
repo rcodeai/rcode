@@ -29,6 +29,13 @@ const RESUME_AGENT_ID_ARGUMENT: &str = "resume_agent_id";
 const MODEL_ARGUMENT: &str = "model";
 const SYSTEM_PROMPT_ARGUMENT: &str = "system_prompt";
 const MAX_ITERATIONS_ARGUMENT: &str = "max_iterations";
+const MODEL_TARGET_PATTERN: &str =
+    r"^\s*[^/\s]+/[^\s]+:(?:none|minimal|low|medium|high|xhigh|max|default|auto)\s*$";
+const MODEL_TARGET_EXAMPLES: [&str; 3] = [
+    "openai/gpt-4.1:high",
+    "openai/gpt-4.1:default",
+    "openai/gpt-4.1:auto",
+];
 const DEFAULT_CONTEXT_MODE: &str = "isolated";
 const CONTEXT_MODE_DESCRIPTION: &str =
     "isolated | forked_snapshot | shared_workspace (defaults to isolated)";
@@ -223,6 +230,8 @@ impl SpawnCustomSubagentTool {
             .transpose()
             .map_err(|error| policy::tool_error(error.to_string()))?;
         let (provider_override, model_override, thinking_level) = match model {
+            // Some provider/model plus no level is an explicit :default/:auto override. Keep
+            // that distinct from an omitted model so Agent can clear inherited thinking.
             Some(model) => (Some(model.provider), Some(model.model), model.thinking_level),
             None => (None, None, None),
         };
@@ -268,7 +277,7 @@ impl Tool for SpawnCustomSubagentTool {
             name_parameter(),
             parameter(
                 MODEL_ARGUMENT,
-                "Optional model override in <provider>/<model>[:<thinking_level>] format",
+                "Optional model override in provider/model:thinking_level format (suffix required), e.g. openai/gpt-4.1:high, openai/gpt-4.1:default, or openai/gpt-4.1:auto",
                 ParamType::String,
                 false,
                 None,
@@ -288,11 +297,16 @@ impl Tool for SpawnCustomSubagentTool {
                 None,
             ),
         ];
+        let mut raw_json_schema = raw_schema_from_parameters(&parameters);
+        raw_json_schema["properties"][MODEL_ARGUMENT]["pattern"] =
+            Value::String(MODEL_TARGET_PATTERN.to_string());
+        raw_json_schema["properties"][MODEL_ARGUMENT]["examples"] =
+            json!(MODEL_TARGET_EXAMPLES);
         ToolDefinition {
             name: SPAWN_CUSTOM_SUBAGENT_TOOL_NAME.to_string(),
             description: "Spawn a child subagent with optional custom model and prompt overrides"
                 .to_string(),
-            raw_json_schema: Some(raw_schema_from_parameters(&parameters)),
+            raw_json_schema: Some(raw_json_schema),
             parameters,
         }
     }

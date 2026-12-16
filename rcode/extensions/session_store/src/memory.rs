@@ -11,8 +11,8 @@
 //! internally and release it before returning (`STR-API-05`).
 
 use crate::common::{
-    duplicate_session, patch_session_model_meta, prune_messages, released, released_lease,
-    sort_sessions, unknown_session,
+    data_error, duplicate_session, model_metadata_is_valid, patch_session_model_meta,
+    prune_messages, released, released_lease, sort_sessions, unknown_session,
 };
 use crate::id;
 use crate::locks::KeyedLocks;
@@ -220,7 +220,14 @@ impl MemorySessionStore {
         session_id: &SessionId,
     ) -> CoreResult<SessionMeta> {
         let lease = self.existing_lease(session_id).await?;
-        let result = self.session(session_id).map(|session| session.meta());
+        let result = self.session(session_id).and_then(|session| {
+            let meta = session.meta();
+            if model_metadata_is_valid(&meta) {
+                Ok(meta)
+            } else {
+                Err(data_error("stored session contains invalid model metadata"))
+            }
+        });
         released(result, lease.release().await)
     }
 

@@ -21,7 +21,8 @@ use rcode_protocol::keys;
 use rcode_protocol::{
     ChildConversation,
     AgentContextState, AgentId, AgentMailbox, AgentMailboxMessage, ArtifactEntry, ArtifactStore,
-    ContextMode, DialogMessage, SessionId, SessionLease, SessionMeta, SessionStore,
+    ContextMode, DialogMessage, SessionId, SessionLease, SessionMeta, SessionModelConfig,
+    SessionStore,
     TurnMetricsRecord,
 };
 use serde::{Deserialize, Serialize};
@@ -802,6 +803,7 @@ fn checkpoint_error(message: &str) -> CoreError {
     CoreError::Checkpoint(message.to_string())
 }
 
+// Spec: AGT-API-08, PROTO-API-01
 fn validate_snapshot(
     snapshot: &AgentRuntimeCheckpointV2,
     current_mode: CapturedStoreMode,
@@ -859,6 +861,9 @@ fn validate_snapshot(
                         "restored session metadata does not match its identifier",
                     ));
                 }
+                SessionModelConfig::from_metadata(&meta.metadata).map_err(|_| {
+                    checkpoint_error("restored session model metadata is invalid")
+                })?;
             }
             (CapturedStoreMode::External, None) => {
                 return Err(checkpoint_error(
@@ -1066,6 +1071,9 @@ fn validate_fallback(fallback: &FallbackStoreV2) -> CoreResult<()> {
         }
     }
     for session in &fallback.sessions {
+        SessionModelConfig::from_metadata(&session.meta.metadata).map_err(|_| {
+            checkpoint_error("restored fallback session model metadata is invalid")
+        })?;
         for pair in session.agents.windows(2) {
             if pair[0].agent_id.0 >= pair[1].agent_id.0 {
                 return Err(checkpoint_error(

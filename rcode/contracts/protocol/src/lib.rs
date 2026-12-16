@@ -11,6 +11,7 @@
 //! Spec: PROTO-API-01..12
 
 mod artifact;
+mod catalog;
 mod commands;
 mod domain;
 mod events;
@@ -29,6 +30,7 @@ pub mod keys;
 
 pub use artifact::*;
 pub use commands::*;
+pub use catalog::*;
 pub use domain::*;
 pub use events::*;
 pub use history::*;

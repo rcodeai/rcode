@@ -767,6 +767,7 @@ struct TuiLine {
     rows: Option<Vec<markdown::Item>>,
     carry: markdown::Carry,
     hidden: bool,
+    notification_kind: Option<&'static str>,
     formatted: Option<Arc<StyledText>>,
     formatted_range: Option<Range<usize>>,
 
@@ -794,6 +795,7 @@ impl TuiLine {
             rows: None,
             carry: markdown::Carry::default(),
             hidden: false,
+            notification_kind: None,
             formatted: None,
             formatted_range: None,
         }
@@ -813,6 +815,7 @@ impl TuiLine {
             rows: None,
             carry: markdown::Carry::default(),
             hidden: false,
+            notification_kind: None,
             formatted: None,
             formatted_range: None,
         }
@@ -1088,6 +1091,7 @@ struct PrivateFeedbackRow {
     range: Range<usize>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct PrivateFeedbackAnchor {
     source: PrivateFeedbackSource,
     byte: usize,
@@ -1097,6 +1101,10 @@ struct PrivateNotice {
     kind: crate::surface::PrivateNoticeKind,
     output: StyledText,
     separated: bool,
+}
+struct PrivateOperationMessage {
+    kind: &'static str,
+    output: StyledText,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1206,7 +1214,7 @@ fn is_standalone_modifier(key: &KeyEvent) -> bool {
 struct PrivateFeedback {
     output: StyledText,
     notices: Vec<PrivateNotice>,
-    operation_messages: Vec<StyledText>,
+    operation_messages: Vec<PrivateOperationMessage>,
     rows: Vec<PrivateFeedbackRow>,
     width: usize,
     height: usize,
@@ -1214,6 +1222,7 @@ struct PrivateFeedback {
     policy: OverlayPolicy,
     layout_dirty: bool,
     pending_anchor: Option<PrivateFeedbackAnchor>,
+    hidden_notifications: Vec<String>,
 }
 
 impl PrivateFeedback {
@@ -1232,6 +1241,18 @@ impl PrivateFeedback {
             policy,
             layout_dirty: false,
             pending_anchor: None,
+            hidden_notifications: Vec::new(),
+        }
+    }
+
+    fn set_hidden_notifications(&mut self, patterns: &[String]) {
+        if self.hidden_notifications != patterns {
+            if self.pending_anchor.is_none() {
+                self.pending_anchor = self.current_anchor();
+            }
+            self.hidden_notifications.clear();
+            self.hidden_notifications.extend_from_slice(patterns);
+            self.layout_dirty = true;
         }
     }
 
@@ -1256,7 +1277,12 @@ impl PrivateFeedback {
         }
         self.layout_dirty = true;
     }
-    fn push_operation_message(&mut self, kind: OutputKind, text: &str) {
+    fn push_operation_message(
+        &mut self,
+        kind: OutputKind,
+        text: &str,
+        notification_kind: &'static str,
+    ) {
         if text.is_empty() {
             return;
         }
@@ -1268,8 +1294,10 @@ impl PrivateFeedback {
         if self.pending_anchor.is_none() {
             self.pending_anchor = self.current_anchor();
         }
-        self.operation_messages
-            .push(styled_plain_text(text, line_kind.style()));
+        self.operation_messages.push(PrivateOperationMessage {
+            kind: notification_kind,
+            output: styled_plain_text(text, line_kind.style()),
+        });
         self.layout_dirty = true;
     }
 
@@ -1281,26 +1309,39 @@ impl PrivateFeedback {
     }
 
     fn anchor_row(&self, anchor: PrivateFeedbackAnchor) -> Option<usize> {
-        let mut last = None;
+        let target_order = private_feedback_source_order(anchor.source);
+        let mut same_source = None;
+        let mut successor = None;
+        let mut predecessor = None;
         for (index, row) in self.rows.iter().enumerate() {
-            if row.source != anchor.source {
+            if row.source == anchor.source {
+                same_source = Some(index);
+                if row.range.contains(&anchor.byte) || row.range.start == anchor.byte {
+                    return Some(index);
+                }
                 continue;
             }
-            last = Some(index);
-            if row.range.contains(&anchor.byte) || row.range.start == anchor.byte {
-                return Some(index);
+            if private_feedback_source_order(row.source) > target_order {
+                successor.get_or_insert(index);
+            } else {
+                predecessor = Some(index);
             }
         }
-        last
+        same_source.or(successor).or(predecessor)
     }
 
     fn ensure_layout(&mut self, width: usize, height: usize) {
         let width_changed = self.width != width;
+        let viewport_changed = self.width > 0
+            && self.height > 0
+            && (self.width != width || self.height != height);
+        if viewport_changed {
+            self.pending_anchor = None;
+        }
+        let mut requested_anchor = None;
         if width_changed || self.layout_dirty {
-            let anchor = self
-                .pending_anchor
-                .take()
-                .or_else(|| self.current_anchor());
+            let anchor = self.pending_anchor.or_else(|| self.current_anchor());
+            requested_anchor = anchor;
             self.rows.clear();
             if !self.output.text.is_empty() {
                 self.rows.extend(
@@ -1323,8 +1364,11 @@ impl PrivateFeedback {
                 );
             }
             for (index, message) in self.operation_messages.iter().enumerate() {
+                if notification_is_hidden(&self.hidden_notifications, message.kind) {
+                    continue;
+                }
                 self.rows.extend(
-                    wrap_private_text(&message.text, width)
+                    wrap_private_text(&message.output.text, width)
                         .into_iter()
                         .map(|range| PrivateFeedbackRow {
                             source: PrivateFeedbackSource::OperationMessage(index),
@@ -1342,6 +1386,15 @@ impl PrivateFeedback {
         }
         self.height = height;
         self.scroll = clamp_visual_scroll(self.scroll, self.rows.len(), height);
+        if !viewport_changed {
+            if let Some(anchor) = requested_anchor {
+                if self.current_anchor() == Some(anchor) {
+                    self.pending_anchor = None;
+                } else {
+                    self.pending_anchor = Some(anchor);
+                }
+            }
+        }
     }
 
     fn navigate(&mut self, motion: ScrollMotion) -> bool {
@@ -1350,11 +1403,28 @@ impl PrivateFeedback {
         }
         let next = motion.apply(self.scroll, self.rows.len(), self.height);
         if next == self.scroll {
+            self.pending_anchor = None;
             return false;
         }
         self.scroll = next;
+        self.pending_anchor = None;
         true
     }
+}
+fn private_feedback_source_order(source: PrivateFeedbackSource) -> (u8, usize) {
+    match source {
+        PrivateFeedbackSource::Result => (0, 0),
+        PrivateFeedbackSource::Notice(index) => (1, index),
+        PrivateFeedbackSource::OperationMessage(index) => (2, index),
+    }
+}
+
+fn notification_is_hidden(patterns: &[String], kind: &str) -> bool {
+    patterns.iter().any(|pattern| {
+        pattern
+            .strip_suffix('*')
+            .map_or(kind == pattern, |prefix| kind.starts_with(prefix))
+    })
 }
 
 fn private_notice_output(text: &str, separated: bool) -> StyledText {
@@ -2842,6 +2912,7 @@ struct TuiModel {
     session_transcripts: HashMap<String, SessionTranscript>,
     viewport_height: usize,
     viewport_width: usize,
+    transcript_viewport_width: usize,
     prompt: String,
     prompt_text: Arc<StyledText>,
     prompt_explicit: bool,
@@ -2849,6 +2920,7 @@ struct TuiModel {
     bindings: ParsedKeybindings,
     bindings_source: Option<TuiKeybindings>,
     config_paths: rcode_config_command::ConfigCompletionPaths,
+    model_catalog: Arc<rcode_protocol::ModelCatalogCompletionCandidates>,
     completion_context: CommandCompletionContext,
     completion_specs: Vec<rcode_protocol::CommandSpec>,
     history: Vec<Arc<str>>,
@@ -2867,6 +2939,8 @@ struct TuiModel {
     selected_index: usize,
     popup_dismissed: bool,
     private_feedback: Option<PrivateFeedback>,
+    hidden_notifications: Vec<String>,
+    filter_anchor: Option<transcript_reading::TranscriptAnchor>,
 }
 
 impl TuiModel {
@@ -2895,6 +2969,7 @@ impl TuiModel {
             session_transcripts: HashMap::new(),
             viewport_height: 0,
             viewport_width: 0,
+            transcript_viewport_width: 0,
             prompt: String::new(),
             prompt_text: Arc::default(),
             prompt_explicit: false,
@@ -2902,6 +2977,7 @@ impl TuiModel {
             bindings: ParsedKeybindings::default(),
             bindings_source: None,
             config_paths: rcode_config_command::ConfigCompletionPaths::default(),
+            model_catalog: Arc::new(Default::default()),
             completion_context: CommandCompletionContext::default(),
             completion_specs: crate::commands::completion_specs(None, true),
             history: Vec::new(),
@@ -2920,6 +2996,8 @@ impl TuiModel {
             selected_index: 0,
             popup_dismissed: false,
             private_feedback: None,
+            hidden_notifications: config.hidden_notifications.clone(),
+            filter_anchor: None,
         };
         model.set_config(config, shared, false);
         model.refresh_status_bars();
@@ -2932,6 +3010,20 @@ impl TuiModel {
         prompt_explicit: bool,
     ) -> bool {
         self.set_prompt(&config.prompt, prompt_explicit);
+        if self.hidden_notifications != config.hidden_notifications {
+            if self.filter_anchor.is_none() {
+                self.filter_anchor = match self.reading {
+                    transcript_reading::TranscriptReading::Manual(anchor) => Some(anchor),
+                    transcript_reading::TranscriptReading::FollowTail => None,
+                };
+            }
+            self.hidden_notifications
+                .clone_from(&config.hidden_notifications);
+            self.projection.invalidate();
+            if let Some(feedback) = self.private_feedback.as_mut() {
+                feedback.set_hidden_notifications(&self.hidden_notifications);
+            }
+        }
         let highlight_changed = self.highlight != config.enable_syntax_highlighting;
         self.highlight = config.enable_syntax_highlighting;
         self.mouse_scroll_enabled = config.enable_mouse_scroll;
@@ -3077,6 +3169,25 @@ impl TuiModel {
         {
             self.focus_session(view.focused);
         }
+        let model_provider_key = "model.providers";
+        let provider_candidates = &view.model_catalog.providers;
+        if !provider_candidates.is_empty() {
+            if self.completion_context.contextual_candidates.get(model_provider_key)
+                != Some(provider_candidates)
+            {
+                self.completion_context.contextual_candidates.insert(
+                    model_provider_key.to_string(),
+                    provider_candidates.clone(),
+                );
+            }
+        } else if !self.model_catalog.providers.is_empty() {
+            self.completion_context
+                .contextual_candidates
+                .remove(model_provider_key);
+        }
+        if !Arc::ptr_eq(&self.model_catalog, &view.model_catalog) {
+            self.model_catalog = Arc::clone(&view.model_catalog);
+        }
     }
 
 
@@ -3195,6 +3306,39 @@ impl TuiModel {
         }
         if !content.is_empty() {
             self.projection.invalidate();
+        }
+    }
+    fn push_operation(
+        &mut self,
+        kind: OutputKind,
+        content: &str,
+        stream_chunk: bool,
+        notification_kind: &'static str,
+    ) {
+        if content.is_empty() {
+            return;
+        }
+        let line_kind = match kind {
+            OutputKind::Content => LineKind::Text,
+            OutputKind::Notice => LineKind::Notice,
+            OutputKind::Error => LineKind::Error,
+        };
+        let existing_block = stream_chunk
+            .then(|| self.streams.generic.as_ref())
+            .flatten()
+            .filter(|cursor| cursor.kind == line_kind)
+            .map(|cursor| cursor.block);
+        let first_block = existing_block.unwrap_or(self.streams.next_block + 1);
+        self.push(kind, content, stream_chunk);
+        let last_block = self.streams.next_block;
+        for line in &mut self.lines {
+            if line.block.is_some_and(|block| (first_block..=last_block).contains(&block))
+                || (line.block.is_none()
+                    && line.display_order.1 == 2
+                    && (first_block..=last_block).contains(&line.display_order.0))
+            {
+                line.notification_kind = Some(notification_kind);
+            }
         }
     }
 
@@ -3498,6 +3642,23 @@ impl TuiModel {
         if session_id.map(|id| id.0.as_str()) == self.focused_session_id.as_deref() {
             return;
         }
+        if (self.filter_anchor.is_some() || self.projection.deferred_anchor().is_some())
+            && self.transcript_viewport_width > 0
+            && self.viewport_height > 0
+        {
+            let start = self
+                .ensure_transcript_projection(self.transcript_viewport_width, self.viewport_height);
+            let anchor = self
+                .projection
+                .row_anchor(start)
+                .or_else(|| self.projection.fallback_anchor());
+            self.reading = anchor.map_or(
+                transcript_reading::TranscriptReading::FollowTail,
+                transcript_reading::TranscriptReading::Manual,
+            );
+        }
+        self.filter_anchor = None;
+        self.projection.clear_deferred_anchor();
         self.private_feedback = None;
 
         let current = SessionTranscript {
@@ -3885,16 +4046,19 @@ impl TuiModel {
         }
 
         let cursor = self.byte_index(self.cursor);
-        let mut result = rcode_protocol::complete_input_with_segments(
+        let config_sources = [rcode_protocol::SegmentedSource {
+            key: crate::commands::CONFIG_PATH_CANDIDATES,
+            candidates: self.config_paths.paths(),
+            list_separator: None,
+        }];
+        let result = rcode_protocol::complete_input_with_catalog(
             &self.input,
             cursor,
             &self.completion_specs,
             &self.completion_context,
-            crate::commands::CONFIG_PATH_CANDIDATES,
-            self.config_paths.paths(),
+            &config_sources,
+            self.model_catalog.as_ref(),
         )?;
-        self.describe_session_completions(&mut result);
-        self.config_paths.describe(&self.input, &mut result);
         let hint = if result.hint == "Command completion" {
             self.completion_navigation_hint()
         } else {
@@ -3905,42 +4069,6 @@ impl TuiModel {
             hint,
             replace_range: result.replace_range,
         })
-    }
-    fn describe_session_completions(&self, result: &mut rcode_protocol::CompletionResult) {
-        let is_session_choice = |candidate: &CompletionCandidate| {
-            candidate.description.is_empty()
-                && candidate.label == candidate.insert_text
-                && matches!(
-                    candidate.label.as_str(),
-                    "sw" | "ls" | "rm" | "current" | "all" | "confirm"
-                )
-        };
-        if !result.candidates.iter().any(is_session_choice) {
-            return;
-        }
-        let Some(command) = rcode_protocol::classify_command_name(&self.input) else {
-            return;
-        };
-        if command.ambiguous || command.decoded_name != "/session" {
-            return;
-        }
-
-        for candidate in &mut result.candidates {
-            if !is_session_choice(candidate) {
-                continue;
-            }
-            let description = match candidate.label.as_str() {
-                "sw" => "switch to a session",
-                "ls" => "list sessions",
-                "rm" => "delete a session with confirmation",
-                "current" => "list current sessions in the preferred directory",
-                "all" => "list all sessions across all directories",
-                "confirm" => "confirm deletion",
-                _ => continue,
-            };
-            candidate.description.clear();
-            candidate.description.push_str(description);
-        }
     }
 
 
@@ -4336,6 +4464,8 @@ impl TuiModel {
         );
         finish_transcript_block(&mut self.lines, &mut self.streams, self.highlight);
         self.reading = transcript_reading::TranscriptReading::FollowTail;
+        self.filter_anchor = None;
+        self.projection.clear_deferred_anchor();
         self.projection.invalidate();
     }
 
@@ -4349,7 +4479,9 @@ impl TuiModel {
     }
 
     fn show_overlay(&mut self, output: StyledText, policy: OverlayPolicy) {
-        self.private_feedback = Some(PrivateFeedback::new(output, policy));
+        let mut feedback = PrivateFeedback::new(output, policy);
+        feedback.set_hidden_notifications(&self.hidden_notifications);
+        self.private_feedback = Some(feedback);
     }
 
     fn show_overlay_notice(
@@ -4357,9 +4489,13 @@ impl TuiModel {
         kind: crate::surface::PrivateNoticeKind,
         text: &str,
     ) {
-        let feedback = self.private_feedback.get_or_insert_with(|| {
-            PrivateFeedback::new(StyledText::default(), OverlayPolicy::other_input())
-        });
+        if self.private_feedback.is_none() {
+            self.show_overlay(StyledText::default(), OverlayPolicy::other_input());
+        }
+        let feedback = self
+            .private_feedback
+            .as_mut()
+            .expect("private notice creates a result view");
         feedback.push_notice(kind, text);
     }
 
@@ -4594,6 +4730,11 @@ impl TuiModel {
         });
         for index in 0..self.lines.len() {
             let line = &self.lines[ordered.get(index).copied().unwrap_or(index)];
+            if line.notification_kind.is_some_and(|kind| {
+                notification_is_hidden(&self.hidden_notifications, kind)
+            }) {
+                continue;
+            }
             if line.block.is_none() {
                 visual_lines.emit_layout_blank(&mut last_is_layout);
                 continue;
@@ -4825,7 +4966,7 @@ impl TuiModel {
                             &feedback.notices[index].output
                         }
                         PrivateFeedbackSource::OperationMessage(index) => {
-                            &feedback.operation_messages[index]
+                            &feedback.operation_messages[index].output
                         }
                     };
                     private_feedback_line(output, &row.range)
@@ -5312,9 +5453,21 @@ impl<B: Backend + Send> Surface for TuiSurface<B> {
         stream_chunk: bool,
     ) -> CoreResult<()> {
         self.model.push(kind, content, stream_chunk);
+        self.draw()
+    }
+
+    async fn write_operation(
+        &mut self,
+        kind: OutputKind,
+        content: &str,
+        stream_chunk: bool,
+        notification_kind: &'static str,
+    ) -> CoreResult<()> {
+        self.model
+            .push_operation(kind, content, stream_chunk, notification_kind);
         if !stream_chunk && kind != OutputKind::Content {
             if let Some(feedback) = self.model.private_feedback.as_mut() {
-                feedback.push_operation_message(kind, content);
+                feedback.push_operation_message(kind, content, notification_kind);
             }
         }
         self.draw()
@@ -6002,6 +6155,38 @@ mod tests {
             &status_items,
         );
     }
+    fn apply_test_view_with_model_catalog(
+        model: &mut TuiModel,
+        config: &CliConfig,
+        model_catalog: Arc<rcode_protocol::ModelCatalogCompletionCandidates>,
+    ) {
+        let resolved = ResolvedFrontendConfig {
+            cli: config.clone(),
+            shared: SharedFrontendTemplates::default(),
+        };
+        let active_turns = HashMap::new();
+        let busy = HashSet::new();
+        let status_items = BTreeMap::new();
+        let command_specs = shared_test_command_specs();
+        let sessions: &[SessionMeta] = &[];
+        let view = UiView {
+            config: &resolved,
+            command_specs: &command_specs,
+            config_paths: &rcode_config_command::ConfigCompletionPaths::default(),
+            model_catalog,
+            sessions,
+            preferred_session_directory: None,
+            focused: None,
+            history: &[],
+            active_turns: &active_turns,
+            busy: &busy,
+            prompt_explicit: false,
+            status_items: &status_items,
+            show_thinking: false,
+        };
+        model.apply_view(&view);
+    }
+
 
     fn apply_test_view_with_preferred_directory(
         model: &mut TuiModel,
@@ -6021,6 +6206,7 @@ mod tests {
             config: &resolved,
             command_specs: &command_specs,
             config_paths: &rcode_config_command::ConfigCompletionPaths::default(),
+            model_catalog: Arc::new(Default::default()),
             sessions,
             preferred_session_directory,
             focused: None,
@@ -6051,6 +6237,7 @@ mod tests {
             config: &resolved,
             command_specs: &command_specs,
             config_paths,
+            model_catalog: Arc::new(Default::default()),
             sessions: &[],
             preferred_session_directory: None,
             focused: None,
@@ -6103,6 +6290,7 @@ mod tests {
             config: &resolved,
             command_specs: &command_specs,
             config_paths: &rcode_config_command::ConfigCompletionPaths::default(),
+            model_catalog: Arc::new(Default::default()),
             sessions,
             preferred_session_directory: None,
             focused: None,
@@ -6153,6 +6341,7 @@ mod tests {
             config: &resolved,
             command_specs: &command_specs,
             config_paths: &rcode_config_command::ConfigCompletionPaths::default(),
+            model_catalog: Arc::new(Default::default()),
             sessions,
             focused,
             preferred_session_directory: None,
@@ -8481,6 +8670,7 @@ mod tests {
             config: &resolved,
             command_specs: &command_specs,
             config_paths: &rcode_config_command::ConfigCompletionPaths::default(),
+            model_catalog: Arc::new(Default::default()),
             sessions: &sessions,
             preferred_session_directory: None,
             focused: Some(&focused_session),
@@ -10443,6 +10633,7 @@ mod tests {
             config: &resolved,
             command_specs: &[],
             config_paths: &config_paths,
+            model_catalog: Arc::new(Default::default()),
             sessions: &sessions,
             preferred_session_directory: None,
             focused,
@@ -10514,6 +10705,7 @@ mod tests {
             config: &resolved,
             command_specs: &[],
             config_paths: &config_paths,
+            model_catalog: Arc::new(Default::default()),
             sessions: &sessions,
             preferred_session_directory: None,
             focused: None,
@@ -10881,21 +11073,62 @@ mod tests {
             (
                 rcode_protocol::SegmentedCandidate {
                     value: "frontend.cli.enable_mouse_scroll".to_string(),
-                    boundaries: vec![9, 13],
+                    boundaries: vec![
+                        rcode_protocol::SegmentBoundary {
+                            end: 9,
+                            description: "browse nested settings",
+                        },
+                        rcode_protocol::SegmentBoundary {
+                            end: 13,
+                            description: "browse nested settings",
+                        },
+                    ],
+                    label: "frontend.cli.enable_mouse_scroll".to_string(),
+                    description: "enable mouse-wheel scrolling".to_string(),
                 },
                 "enable mouse-wheel scrolling",
             ),
             (
                 rcode_protocol::SegmentedCandidate {
                     value: "llm_providers.providers.\"open.ai\".api_key".to_string(),
-                    boundaries: vec![14, 24, 34],
+                    boundaries: vec![
+                        rcode_protocol::SegmentBoundary {
+                            end: 14,
+                            description: "browse nested settings",
+                        },
+                        rcode_protocol::SegmentBoundary {
+                            end: 24,
+                            description: "browse nested settings",
+                        },
+                        rcode_protocol::SegmentBoundary {
+                            end: 34,
+                            description: "browse nested settings",
+                        },
+                    ],
+                    label: "llm_providers.providers.\"open.ai\".api_key".to_string(),
+                    description: "provide a provider API key".to_string(),
                 },
                 "provide a provider API key",
             ),
             (
                 rcode_protocol::SegmentedCandidate {
                     value: "llm_providers.providers.\"open.ai\".api_key_env".to_string(),
-                    boundaries: vec![14, 24, 34],
+                    boundaries: vec![
+                        rcode_protocol::SegmentBoundary {
+                            end: 14,
+                            description: "browse nested settings",
+                        },
+                        rcode_protocol::SegmentBoundary {
+                            end: 24,
+                            description: "browse nested settings",
+                        },
+                        rcode_protocol::SegmentBoundary {
+                            end: 34,
+                            description: "browse nested settings",
+                        },
+                    ],
+                    label: "llm_providers.providers.\"open.ai\".api_key_env".to_string(),
+                    description: "select an API-key environment variable".to_string(),
                 },
                 "select an API-key environment variable",
             ),
@@ -11331,6 +11564,7 @@ mod tests {
             config: &resolved,
             command_specs: &[],
             config_paths: &config_paths,
+            model_catalog: Arc::new(Default::default()),
             sessions: &sessions,
             preferred_session_directory: None,
             history: &[],
@@ -11950,6 +12184,100 @@ mod tests {
         assert!(rendered.contains("Tab complete"), "completion hint is visible");
         assert!(rendered.contains("hello world"), "transcript remains visible");
         assert!(rendered.contains("rcode> "), "prompt remains below the popup");
+    }
+
+    #[test]
+    fn catalog_model_completion_renders_descriptive_metadata() {
+        let config = CliConfig::default();
+        let snapshot = rcode_protocol::ModelCatalogSnapshot {
+            providers: vec![rcode_protocol::ProviderModelCatalog {
+                provider_id: "acme".to_string(),
+                status: rcode_protocol::ModelCatalogStatus::Available,
+                generation: Some(1),
+                models: vec![rcode_protocol::ProviderModelInfo {
+                    id: "vision".to_string(),
+                    display_name: Some("Vision".to_string()),
+                    context_window: Some(128_000),
+                    max_output_tokens: Some(8_192),
+                    thinking_levels: Some(vec![rcode_protocol::ThinkingLevel::High]),
+                    vision: Some(true),
+                    tool_calling: Some(true),
+                }],
+                refreshed_at_ms: Some(1),
+            }],
+        };
+        let model_catalog = Arc::new(rcode_protocol::model_catalog_completion_candidates(&snapshot));
+        let mut model = TuiModel::new(&config);
+        apply_test_view_with_model_catalog(&mut model, &config, model_catalog);
+
+        type_input(&mut model, "/model ls a");
+        let provider_popup = model
+            .completion_popup()
+            .expect("provider catalog completion popup");
+        assert!(provider_popup
+            .candidates
+            .iter()
+            .any(|candidate| candidate.label == "acme (ready)"
+                && candidate.description == "1 model(s); catalog ready"));
+        let provider_screen = render_text(&mut model);
+        assert!(provider_screen.contains("acme (ready)"));
+        assert!(provider_screen.contains("1 model(s); catalog ready"));
+
+        model.take_input();
+        type_input(&mut model, "/model acme/vision:");
+        let model_popup = model
+            .completion_popup()
+            .expect("model catalog completion popup");
+        assert!(model_popup.candidates.iter().any(|candidate| {
+            candidate.label == "Vision (high)"
+                && candidate.description == "acme/vision · thinking level: high"
+        }));
+        let model_screen = render_text(&mut model);
+        assert!(model_screen.contains("Vision (high)"));
+        assert!(model_screen.contains("acme/vision · thinking level: high"));
+    }
+
+    #[test]
+    fn model_catalog_refresh_renders_open_completion_without_new_input() {
+        let config = CliConfig::default();
+        let snapshot = rcode_protocol::ModelCatalogSnapshot {
+            providers: vec![rcode_protocol::ProviderModelCatalog {
+                provider_id: "acme".to_string(),
+                status: rcode_protocol::ModelCatalogStatus::Available,
+                generation: Some(1),
+                models: vec![rcode_protocol::ProviderModelInfo {
+                    id: "vision".to_string(),
+                    display_name: Some("Vision".to_string()),
+                    context_window: None,
+                    max_output_tokens: None,
+                    thinking_levels: Some(vec![rcode_protocol::ThinkingLevel::High]),
+                    vision: None,
+                    tool_calling: None,
+                }],
+                refreshed_at_ms: Some(1),
+            }],
+        };
+        let mut model = TuiModel::new(&config);
+        apply_test_view_with_model_catalog(
+            &mut model,
+            &config,
+            Arc::new(rcode_protocol::model_catalog_completion_candidates(&snapshot)),
+        );
+        type_input(&mut model, "/model acme/vision:");
+        assert!(render_text(&mut model).contains("Vision (high)"));
+        let input = model.input.clone();
+
+        let mut refreshed = snapshot;
+        refreshed.providers[0].models[0].display_name = Some("Vision Revised".to_string());
+        apply_test_view_with_model_catalog(
+            &mut model,
+            &config,
+            Arc::new(rcode_protocol::model_catalog_completion_candidates(&refreshed)),
+        );
+        let rendered = render_text(&mut model);
+        assert_eq!(model.input, input, "catalog refresh does not edit the query");
+        assert!(rendered.contains("Vision Revised (high)"));
+        assert!(!rendered.contains("Vision (high)"));
     }
 
     #[test]

@@ -376,6 +376,8 @@ mod unix {
         notification: &Value,
         operation_id: &str,
         source_id: &str,
+        expected_kind: &str,
+        expected_status: &str,
         private_title: &str,
     ) {
         assert_eq!(notification["method"].as_str(), Some("operation.message"));
@@ -384,10 +386,11 @@ mod unix {
             .expect("operation.message params object");
         let mut keys = params.keys().map(String::as_str).collect::<Vec<_>>();
         keys.sort_unstable();
-        assert_eq!(keys, ["content", "operation_id", "source_id", "status"]);
+        assert_eq!(keys, ["content", "kind", "operation_id", "source_id", "status"]);
         assert_eq!(params["operation_id"].as_str(), Some(operation_id));
         assert_eq!(params["source_id"].as_str(), Some(source_id));
-        assert_eq!(params["status"].as_str(), Some("succeeded"));
+        assert_eq!(params["kind"].as_str(), Some(expected_kind));
+        assert_eq!(params["status"].as_str(), Some(expected_status));
 
         let content = params["content"]
             .as_str()
@@ -520,6 +523,8 @@ mod unix {
             &first_message,
             operation_id,
             &first_source_id,
+            "session.create",
+            "succeeded",
             private_title,
         );
 
@@ -550,6 +555,8 @@ mod unix {
             &first_new_message,
             new_operation_id,
             &first_source_id,
+            "session.create",
+            "succeeded",
             new_title,
         );
 
@@ -564,7 +571,7 @@ mod unix {
             .expect("/new creates a session with its requested title")
             .to_owned();
 
-        let model_input = "/model \"openai/gpt-4.1:high\" \"anthropic/claude-sonnet-4\" openai/o3";
+        let model_input = "/model \"openai/gpt-4.1:high\" \"anthropic/claude-sonnet-4:default\" \"openai/o3:default\"";
         let (model_action, model_notifications) = first
             .request(
                 7,
@@ -594,6 +601,8 @@ mod unix {
             &first_model_message,
             model_operation_id,
             &first_source_id,
+            "session.model.update",
+            "succeeded",
             model_input,
         );
 
@@ -612,7 +621,7 @@ mod unix {
         );
         assert_eq!(
             modeled_session["metadata"]["model_fallbacks"].as_str(),
-            Some("anthropic/claude-sonnet-4,openai/o3")
+            Some("anthropic/claude-sonnet-4:default,openai/o3:default")
         );
 
         let unknown_session_id = "unknown-session-private-target";
@@ -642,12 +651,13 @@ mod unix {
             .expect("unknown close operation.message params");
         let mut close_keys = close_params.keys().map(String::as_str).collect::<Vec<_>>();
         close_keys.sort_unstable();
-        assert_eq!(close_keys, ["content", "operation_id", "source_id", "status"]);
+        assert_eq!(close_keys, ["content", "kind", "operation_id", "source_id", "status"]);
         assert_eq!(
             close_params["operation_id"].as_str(),
             Some(close_operation_id)
         );
         assert_eq!(close_params["source_id"].as_str(), Some(first_source_id.as_str()));
+        assert_eq!(close_params["kind"].as_str(), Some("session.close"));
         assert_eq!(close_params["status"].as_str(), Some("no_op"));
         let close_content = close_params["content"]
             .as_str()
@@ -719,6 +729,10 @@ mod unix {
         assert_eq!(
             successful_close_params["operation_id"].as_str(),
             Some(close_operation_id)
+        );
+        assert_eq!(
+            successful_close_params["kind"].as_str(),
+            Some("session.close")
         );
         assert_eq!(
             successful_close_params["source_id"].as_str(),
@@ -1540,9 +1554,9 @@ mod unix {
             Some("config.reload")
         );
 
-        let global_model_input = "/model \"anthropic/claude-sonnet-4\"";
+        let global_model_input = "/model \"anthropic/claude-sonnet-4:default\"";
         let model_input =
-            "/model \"openai/gpt-4.1:high\" \"anthropic/claude-sonnet-4\" openai/o3";
+            "/model \"openai/gpt-4.1:high\" \"anthropic/claude-sonnet-4:default\" \"openai/o3:default\"";
         let global_action_start = daemon.stdout_lines.len();
         let global_model_request = serde_json::to_vec(&json!({
             "jsonrpc": "2.0",
@@ -1639,7 +1653,7 @@ mod unix {
         assert_eq!(session["metadata"]["model"].as_str(), Some("openai/gpt-4.1:high"));
         assert_eq!(
             session["metadata"]["model_fallbacks"].as_str(),
-            Some("anthropic/claude-sonnet-4,openai/o3")
+            Some("anthropic/claude-sonnet-4:default,openai/o3:default")
         );
 
         let barrier_request = serde_json::to_vec(&json!({
@@ -1844,6 +1858,404 @@ mod unix {
             .all(|notification| notification["params"].get("session_id").is_none()));
         let stdout = daemon.terminate("-TERM").await;
         assert_response_ids(&stdout, &[1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    }
+
+    // Spec: DMN-API-03 / PROTO-API-05 / PROTO-API-08 / PROTO-API-12.
+    // Spec: DMN-ACC-20 / DMN-ACC-21.
+    #[tokio::test]
+    async fn registered_model_catalog_commands_and_completion_are_sessionless() {
+        let temp = tempfile::tempdir().expect("create isolated model catalog directory");
+        let home = temp.path().join("home");
+        let tmpdir = temp.path().join("tmp");
+        std::fs::create_dir_all(&home).expect("create temporary HOME");
+        std::fs::create_dir_all(&tmpdir).expect("create temporary TMPDIR");
+        let config = temp.path().join("rcode.toml");
+        let log_file = temp.path().join("observability.log");
+        let catalog_server = MockServer::start(vec![Reply::json(json!({
+            "data": [{"id": "remote-model"}]
+        }))])
+        .await;
+        write_config(&config, &log_file);
+        let base_url = serde_json::to_string(&format!("{}/v1", catalog_server.base_url()))
+            .expect("serialize loopback catalog URL for TOML");
+        append_config(
+            &config,
+            &format!(
+                "\n[llm_providers.providers.openai]\n\
+                 kind = \"openai_compat\"\n\
+                 base_url = {base_url}\n\
+                 auto_discover = false\n\
+                 models = [{{ id = \"manual-model\", display_name = \"Manual Model\", context_window = 8192 }}]\n"
+            ),
+        );
+
+        let mut daemon = StdioDaemon::spawn(&home, &tmpdir, Some(&config), &[]).await;
+        let command_start = daemon.stdout_lines.len();
+        let commands = daemon
+            .request(
+                br#"{"jsonrpc":"2.0","id":1,"method":"command.list","params":{}}"#,
+                1,
+            )
+            .await;
+        assert_no_notifications(&daemon.stdout_lines[command_start..]);
+        let command_specs = commands["result"]
+            .as_array()
+            .expect("command.list descriptors");
+        let model_spec = command_specs
+            .iter()
+            .find(|spec| spec["name"] == json!("/model"))
+            .expect("registered /model command");
+        let model_ls = model_spec["grammar"]["alternatives"]
+            .as_array()
+            .expect("/model alternatives")
+            .iter()
+            .flat_map(|alternative| alternative["arguments"].as_array().expect("/model arguments"))
+            .find(|argument| {
+                argument["name"] == json!("action") && argument["kind"]["value"] == json!("ls")
+            })
+            .expect("/model ls subcommand");
+        assert_eq!(
+            model_ls["kind"]["description"],
+            json!("List providers or browse their models")
+        );
+        let new_spec = command_specs
+            .iter()
+            .find(|spec| spec["name"] == json!("/new"))
+            .expect("registered /new command");
+        assert_eq!(
+            new_spec["grammar"]["alternatives"][0]["options"][0]["description"],
+            json!("Set the working directory for the new session")
+        );
+
+        let provider_completion_start = daemon.stdout_lines.len();
+        let provider_completion = daemon
+            .request(
+                br#"{"jsonrpc":"2.0","id":2,"method":"command.complete","params":{"input":"/model openai"}}"#,
+                2,
+            )
+            .await;
+        assert_no_notifications(&daemon.stdout_lines[provider_completion_start..]);
+        let provider_stop = provider_completion["result"]["candidates"]
+            .as_array()
+            .expect("provider-boundary completion candidates")
+            .iter()
+            .find(|candidate| candidate["insert_text"] == json!("openai/"))
+            .expect("provider completion stops after the slash");
+        assert_eq!(provider_stop["trailing_space"], json!(false));
+        assert_eq!(provider_stop["description"], json!("Choose a model"));
+
+        let model_completion_start = daemon.stdout_lines.len();
+        let model_completion = daemon
+            .request(
+                br#"{"jsonrpc":"2.0","id":3,"method":"command.complete","params":{"input":"/model openai/"}}"#,
+                3,
+            )
+            .await;
+        assert_no_notifications(&daemon.stdout_lines[model_completion_start..]);
+        let model_stop = model_completion["result"]["candidates"]
+            .as_array()
+            .expect("model-boundary completion candidates")
+            .iter()
+            .find(|candidate| {
+                candidate["insert_text"] == json!("openai/manual-model:")
+            })
+            .expect("model completion stops after the colon");
+        assert_eq!(model_stop["trailing_space"], json!(false));
+        assert_eq!(
+            model_stop["description"],
+            json!("Choose a thinking level")
+        );
+
+        let primary_input = "/model openai/manual-model:";
+        let primary_completion_request = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "command.complete",
+            "params": {"input": primary_input}
+        }))
+        .expect("encode model level completion request");
+        let primary_completion_start = daemon.stdout_lines.len();
+        let primary_completion = daemon.request(&primary_completion_request, 4).await;
+        assert_no_notifications(&daemon.stdout_lines[primary_completion_start..]);
+        let primary_result = &primary_completion["result"];
+        let primary_candidates = primary_result["candidates"]
+            .as_array()
+            .expect("model level completion candidates");
+        let primary_candidate = primary_candidates
+            .iter()
+            .find(|candidate| {
+                candidate["insert_text"] == json!("openai/manual-model:default")
+            })
+            .expect("model level completion candidate");
+        assert!(primary_candidates
+            .iter()
+            .any(|candidate| candidate["insert_text"] == json!("openai/manual-model:auto")));
+        let primary_start = primary_input
+            .rfind("openai/manual-model:")
+            .expect("model level prefix");
+        assert_eq!(
+            primary_result["replace_range"],
+            json!([primary_start, primary_input.len()])
+        );
+        let completed_primary = format!(
+            "{}{}{}",
+            &primary_input[..primary_start],
+            primary_candidate["insert_text"].as_str().expect("model insertion"),
+            &primary_input[primary_input.len()..]
+        );
+        assert_eq!(completed_primary, "/model openai/manual-model:default");
+
+        let csv_provider_completion_start = daemon.stdout_lines.len();
+        let csv_provider_completion = daemon
+            .request(
+                br#"{"jsonrpc":"2.0","id":5,"method":"command.complete","params":{"input":"/model fallbacks openai"}}"#,
+                5,
+            )
+            .await;
+        assert_no_notifications(&daemon.stdout_lines[csv_provider_completion_start..]);
+        let csv_provider_stop = csv_provider_completion["result"]["candidates"]
+            .as_array()
+            .expect("CSV provider-boundary completion candidates")
+            .iter()
+            .find(|candidate| candidate["insert_text"] == json!("openai/"))
+            .expect("CSV provider completion stops after the slash");
+        assert_eq!(csv_provider_stop["trailing_space"], json!(false));
+
+        let csv_model_completion_start = daemon.stdout_lines.len();
+        let csv_model_completion = daemon
+            .request(
+                br#"{"jsonrpc":"2.0","id":6,"method":"command.complete","params":{"input":"/model fallbacks openai/"}}"#,
+                6,
+            )
+            .await;
+        assert_no_notifications(&daemon.stdout_lines[csv_model_completion_start..]);
+        let csv_model_stop = csv_model_completion["result"]["candidates"]
+            .as_array()
+            .expect("CSV model-boundary completion candidates")
+            .iter()
+            .find(|candidate| {
+                candidate["insert_text"] == json!("openai/manual-model:")
+            })
+            .expect("CSV model completion stops after the colon");
+        assert_eq!(csv_model_stop["trailing_space"], json!(false));
+
+        let csv_input =
+            "/model fallbacks openai/manual-model:default,openai/manual-model:";
+        let csv_completion_request = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "command.complete",
+            "params": {"input": csv_input}
+        }))
+        .expect("encode CSV model level completion request");
+        let csv_completion_start = daemon.stdout_lines.len();
+        let csv_completion = daemon.request(&csv_completion_request, 7).await;
+        assert_no_notifications(&daemon.stdout_lines[csv_completion_start..]);
+        let csv_result = &csv_completion["result"];
+        let csv_start = csv_input
+            .rfind("openai/manual-model:")
+            .expect("CSV model level prefix");
+        assert_eq!(
+            csv_result["replace_range"],
+            json!([csv_start, csv_input.len()])
+        );
+        let csv_candidate = csv_result["candidates"]
+            .as_array()
+            .expect("CSV model level completion candidates")
+            .iter()
+            .find(|candidate| {
+                candidate["insert_text"] == json!("openai/manual-model:default")
+            })
+            .expect("CSV model level completion candidate");
+        let completed_csv = format!(
+            "{}{}{}",
+            &csv_input[..csv_start],
+            csv_candidate["insert_text"]
+                .as_str()
+                .expect("CSV model insertion"),
+            &csv_input[csv_input.len()..]
+        );
+        assert_eq!(
+            completed_csv,
+            "/model fallbacks openai/manual-model:default,openai/manual-model:default"
+        );
+
+        let ls_request = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "command.execute",
+            "params": {"input": "/model ls --all"}
+        }))
+        .expect("encode sessionless /model ls request");
+        let listing_start = daemon.stdout_lines.len();
+        let listing = daemon.request(&ls_request, 8).await;
+        assert_no_notifications(&daemon.stdout_lines[listing_start..]);
+        assert!(listing["result"].get("operation_id").is_none());
+        assert_eq!(listing["result"]["is_error"], json!(false));
+        let listing_presentation = &listing["result"]["presentation"];
+        assert_eq!(listing_presentation["target"], json!("popup"));
+        let listing_content = listing_presentation["template"]
+            .as_str()
+            .expect("/model ls --all returns a safe popup template");
+        let plain_text = listing["result"]["content"]
+            .as_str()
+            .expect("/model ls --all returns a plain-text fallback");
+        assert!(listing_content.contains("manual-model"));
+        assert!(plain_text.contains("manual-model"));
+        assert!(!listing_content.contains(&catalog_server.base_url()));
+        assert!(!plain_text.contains(&catalog_server.base_url()));
+        assert_eq!(catalog_server.request_count(), 0, "reads do not discover models");
+
+        let subscribe_start = daemon.stdout_lines.len();
+        let subscribe = daemon
+            .request(
+                br#"{"jsonrpc":"2.0","id":9,"method":"events.subscribe","params":{"global":true,"events":["models.updated","operation.message","activity.completed"]}}"#,
+                9,
+            )
+            .await;
+        assert_no_notifications(&daemon.stdout_lines[subscribe_start..]);
+        let source_id = subscribe["result"]["source_id"]
+            .as_str()
+            .expect("operation.message selector has a trusted source ID")
+            .to_owned();
+        assert!(source_id.starts_with("rpc:"));
+        let repeated_subscribe_start = daemon.stdout_lines.len();
+        let repeated_subscribe = daemon
+            .request(
+                br#"{"jsonrpc":"2.0","id":10,"method":"events.subscribe","params":{"global":true,"events":["models.updated","operation.message","activity.completed"]}}"#,
+                10,
+            )
+            .await;
+        assert_no_notifications(&daemon.stdout_lines[repeated_subscribe_start..]);
+        assert_eq!(repeated_subscribe["result"]["source_id"], json!(source_id));
+
+        let refresh_start = daemon.stdout_lines.len();
+        let refresh_request = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "command.execute",
+            "params": {"input": "/model refresh"}
+        }))
+        .expect("encode sessionless /model refresh request");
+        let refresh = daemon.request(&refresh_request, 11).await;
+        let operation_id = assert_operation_envelope(&refresh).to_owned();
+        assert_eq!(refresh["result"]["outcome"]["is_error"], json!(false));
+
+        let refresh_notifications = daemon
+            .notifications_since(
+                refresh_start,
+                &["models.updated", "operation.message", "activity.completed"],
+                3,
+            )
+            .await;
+        assert_eq!(
+            refresh_notifications.len(),
+            3,
+            "one refresh publishes one update, activity, and summary"
+        );
+        let update_index = refresh_notifications
+            .iter()
+            .position(|notification| notification["method"] == "models.updated")
+            .expect("refresh publishes one model update");
+        let message_index = refresh_notifications
+            .iter()
+            .position(|notification| notification["method"] == "operation.message")
+            .expect("refresh publishes one aggregate summary");
+        let activity_index = refresh_notifications
+            .iter()
+            .position(|notification| notification["method"] == "activity.completed")
+            .expect("refresh publishes one root activity");
+        assert!(
+            update_index < message_index,
+            "committed catalog updates precede the aggregate summary"
+        );
+        let update = &refresh_notifications[update_index];
+        assert_eq!(
+            update["params"],
+            json!({"provider_id": "openai", "generation": 1, "count": 2})
+        );
+        let message = &refresh_notifications[message_index]["params"];
+        let activity = &refresh_notifications[activity_index]["params"];
+        assert_eq!(message["operation_id"].as_str(), Some(operation_id.as_str()));
+        assert_eq!(message["source_id"], json!(source_id));
+        assert_eq!(message["kind"], json!("model.catalog.refresh"));
+        assert_eq!(message["status"], json!("succeeded"));
+        assert_eq!(
+            activity,
+            &json!({
+                "operation_id": operation_id.as_str(),
+                "kind": "model.catalog.refresh",
+                "status": "succeeded"
+            })
+        );
+        let message_content = message["content"]
+            .as_str()
+            .expect("safe catalog refresh summary");
+        assert!(!message_content.contains("openai"));
+        assert!(!message_content.contains("manual-model"));
+        assert!(!message_content.contains("remote-model"));
+        assert!(!message_content.contains(&catalog_server.base_url()));
+        assert!(refresh_notifications
+            .iter()
+            .all(|notification| notification["params"].get("session_id").is_none()));
+        assert_eq!(catalog_server.request_count(), 1);
+        let requests = catalog_server.requests();
+        let request = &requests[0];
+        assert_eq!(request.method, "GET");
+        assert_eq!(request.path, "/v1/models");
+
+        let health_start = daemon.stdout_lines.len();
+        let health = daemon
+            .request(
+                br#"{"jsonrpc":"2.0","id":12,"method":"health","params":{}}"#,
+                12,
+            )
+            .await;
+        assert_eq!(health["result"]["status"], json!("ok"));
+        assert_no_notifications(&daemon.stdout_lines[health_start..]);
+        let model_action_start = daemon.stdout_lines.len();
+        let model_action_completion = daemon
+            .request(
+                br#"{"jsonrpc":"2.0","id":13,"method":"command.complete","params":{"input":"/model "}}"#,
+                13,
+            )
+            .await;
+        assert_no_notifications(&daemon.stdout_lines[model_action_start..]);
+        let model_ls_completion = model_action_completion["result"]["candidates"]
+            .as_array()
+            .expect("/model action completion candidates")
+            .iter()
+            .find(|candidate| candidate["insert_text"] == json!("ls"))
+            .expect("/model ls completion");
+        assert_eq!(
+            model_ls_completion["description"],
+            json!("List providers or browse their models")
+        );
+
+        let directory_option_start = daemon.stdout_lines.len();
+        let directory_option_completion = daemon
+            .request(
+                br#"{"jsonrpc":"2.0","id":14,"method":"command.complete","params":{"input":"/new - "}}"#,
+                14,
+            )
+            .await;
+        assert_no_notifications(&daemon.stdout_lines[directory_option_start..]);
+        let option_candidates = directory_option_completion["result"]["candidates"]
+            .as_array()
+            .expect("/new option completion candidates");
+        for spelling in ["--dir", "-d"] {
+            let option = option_candidates
+                .iter()
+                .find(|candidate| candidate["insert_text"] == json!(spelling))
+                .unwrap_or_else(|| panic!("/new completion includes {spelling}"));
+            assert_eq!(
+                option["description"],
+                json!("Set the working directory for the new session")
+            );
+        }
+
+        let stdout = daemon.terminate("-TERM").await;
+        assert_response_ids(&stdout, &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]);
     }
 
 }

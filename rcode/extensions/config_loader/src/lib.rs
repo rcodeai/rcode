@@ -36,11 +36,11 @@ use rcode_config_contract::{BindingRegistry, OwnerRegistration, CONFIG_CONTRACT_
 use rcode_config_command::register_config_command;
 use rcode_command_contract::reload_command_spec;
 use rcode_protocol::{
-    topics, ActivityStatus, CommandContext, CommandFeedback, CommandInvocation, CommandKind,
-    CommandOutput, CommandRegistry, CommandSpec, CommandTerminal, OperationContext,
-    OperationIdIssuer, OperationMessage, OperationReloader, OperationResult, OperationSource,
-    ReloadTerminalStatus, SafeReloadFailure, SessionId, SharedCommand, StatusBarItemProvider,
-    StatusBarRegistry,
+    operation_message_kinds, topics, ActivityStatus, CommandContext, CommandFeedback,
+    CommandInvocation, CommandKind, CommandOutput, CommandRegistry, CommandSpec, CommandTerminal,
+    OperationContext, OperationIdIssuer, OperationMessage, OperationReloader, OperationResult,
+    OperationSource, ReloadTerminalStatus, SafeReloadFailure, SessionId, SharedCommand,
+    StatusBarItemProvider, StatusBarRegistry,
 };
 use serde::{Deserialize, Serialize};
 use std::io::Write;
@@ -455,7 +455,13 @@ async fn publish_reload_feedback(
     };
     publish_operation_message(
         scope,
-        OperationMessage::background(source, status, content),
+        // CFG-API-03, PROTO-API-12: all reload sources publish the explicit stable kind.
+        OperationMessage::background(
+            source,
+            status,
+            operation_message_kinds::CONFIG_RELOAD,
+            content,
+        ),
     )
     .await;
 }
@@ -1516,10 +1522,12 @@ impl OperationReloader for OperationReloadService {
             let (activity_status, content) = reload_result_feedback(&result);
             let _ = operation.notify_reload_terminal(terminal_status, version);
             if let Some(completion) = operation.take_completion() {
+                // CFG-API-03, PROTO-API-12: keep the operation-message kind explicit.
                 let (message, event) = completion.into_message_and_event(
                     "config.reload".to_string(),
                     activity_status,
                     None,
+                    operation_message_kinds::CONFIG_RELOAD,
                     content,
                 );
                 publish_operation_message(&scope, message).await;

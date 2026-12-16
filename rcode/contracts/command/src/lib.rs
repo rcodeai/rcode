@@ -5,11 +5,15 @@
 #![forbid(unsafe_code)]
 
 use rcode_protocol::{
-    CommandAlternative, CommandArgCardinality, CommandArgKind, CommandArgSpec, CommandCandidateSource,
-    CommandGrammar, CommandHistory, CommandInputPolicy, CommandInvocation, CommandOptionArity,
-    CommandOptionSpec, CommandSpec,
+    CommandAlternative, CommandArgCardinality, CommandArgKind, CommandArgSpec,
+    CommandCandidateSource, CommandGrammar, CommandHistory, CommandInputPolicy,
+    CommandInvocation, CommandOptionArity, CommandOptionSpec, CommandOutput, CommandSpec,
+    ModelCatalogSnapshot, Presentation, ProviderModelCatalog,
 };
 use std::path::PathBuf;
+
+const MODEL_LIST_DESCRIPTION: &str = "List providers or browse their models";
+const MODEL_FALLBACKS_DESCRIPTION: &str = "Set or clear fallback models";
 
 /// Returns the canonical descriptor for Agent's `/new` command.
 ///
@@ -29,6 +33,7 @@ pub fn new_command_spec() -> CommandSpec {
         name: "directory".to_string(),
         long: "dir".to_string(),
         short: Some('d'),
+        description: "Set the working directory for the new session".to_string(),
         arity: CommandOptionArity::Value {
             kind: CommandArgKind::Token,
             candidate_source: None,
@@ -67,45 +72,246 @@ pub fn new_session_arguments(invocation: &CommandInvocation) -> (Option<String>,
 pub fn model_command_spec() -> CommandSpec {
     command_spec(
         "/model",
-        "/model [<provider/model[:level]> [fallback1 ...] | fallbacks <spec1,spec2,...|clear> | reset]",
-        "inspect or update session model overrides",
+        "/model [ls [<provider> | --all] | refresh [<provider>] | <provider/model:level> [<provider/model:level> ...] | fallbacks <spec1,spec2,...|clear> | reset]",
+        "inspect/update session overrides or browse/refresh the catalog",
         vec![
             Vec::new(),
-            vec![argument(
-                "action",
-                CommandArgKind::Literal {
-                    value: "reset".to_string(),
-                },
-                CommandArgCardinality::Required,
-            )],
             vec![
-                argument(
+                literal_argument(
                     "action",
-                    CommandArgKind::Literal {
-                        value: "fallbacks".to_string(),
-                    },
+                    "ls",
+                    MODEL_LIST_DESCRIPTION,
                     CommandArgCardinality::Required,
                 ),
-                argument(
-                    "fallback_specs",
-                    CommandArgKind::Token,
+                literal_argument(
+                    "all",
+                    "--all",
+                    "Show models from all providers",
                     CommandArgCardinality::Required,
                 ),
             ],
             vec![
-                argument(
+                literal_argument(
+                    "action",
+                    "ls",
+                    MODEL_LIST_DESCRIPTION,
+                    CommandArgCardinality::Required,
+                ),
+                context_argument(
+                    "provider",
+                    CommandArgKind::Token,
+                    CommandArgCardinality::Optional,
+                    "model.providers",
+                ),
+            ],
+            vec![
+                literal_argument(
+                    "action",
+                    "refresh",
+                    "Refresh the model catalog",
+                    CommandArgCardinality::Required,
+                ),
+                context_argument(
+                    "provider",
+                    CommandArgKind::Token,
+                    CommandArgCardinality::Optional,
+                    "model.providers",
+                ),
+            ],
+            vec![literal_argument(
+                "action",
+                "reset",
+                "Restore the default model and fallbacks",
+                CommandArgCardinality::Required,
+            )],
+            vec![
+                literal_argument(
+                    "action",
+                    "fallbacks",
+                    MODEL_FALLBACKS_DESCRIPTION,
+                    CommandArgCardinality::Required,
+                ),
+                literal_argument(
+                    "fallback_specs",
+                    "clear",
+                    "Clear fallback model overrides",
+                    CommandArgCardinality::Required,
+                ),
+            ],
+            vec![
+                literal_argument(
+                    "action",
+                    "fallbacks",
+                    MODEL_FALLBACKS_DESCRIPTION,
+                    CommandArgCardinality::Required,
+                ),
+                context_argument(
+                    "fallback_specs",
+                    CommandArgKind::Token,
+                    CommandArgCardinality::Required,
+                    "model.specs.csv",
+                ),
+            ],
+            vec![
+                context_argument(
                     "model",
                     CommandArgKind::Token,
                     CommandArgCardinality::Required,
+                    "model.specs",
                 ),
-                argument(
+                context_argument(
                     "fallback",
                     CommandArgKind::Token,
                     CommandArgCardinality::ZeroOrMore,
+                    "model.specs",
                 ),
             ],
         ],
     )
+}
+
+
+/// Builds a safe catalog listing popup with its plain-text fallback.
+///
+/// Spec: CMD-API-01
+pub fn model_catalog_output(
+    snapshot: &ModelCatalogSnapshot,
+    provider: Option<&str>,
+    all: bool,
+) -> CommandOutput {
+    if let Some(provider_id) = provider {
+        let Some(catalog) = snapshot
+            .providers
+            .iter()
+            .find(|catalog| catalog.provider_id == provider_id)
+        else {
+            return CommandOutput::presented(
+                Presentation::popup("No enabled model provider matches the requested name."),
+                true,
+            );
+        };
+
+        let mut presentation = Presentation::popup("Model catalog\n");
+        append_provider_models(&mut presentation, catalog);
+        return CommandOutput::presented(presentation, false);
+    }
+
+    if snapshot.providers.is_empty() {
+        return CommandOutput::presented(
+            Presentation::popup("No model providers are enabled."),
+            false,
+        );
+    }
+
+    let mut presentation = Presentation::popup("Model catalog\n");
+    if all {
+        for (index, catalog) in snapshot.providers.iter().enumerate() {
+            if index > 0 {
+                presentation.template.push('\n');
+            }
+            append_provider_models(&mut presentation, catalog);
+        }
+    } else {
+        for catalog in &snapshot.providers {
+            append_provider_summary(&mut presentation, catalog);
+            presentation.template.push('\n');
+        }
+    }
+    CommandOutput::presented(presentation, false)
+}
+
+fn append_provider_summary(presentation: &mut Presentation, catalog: &ProviderModelCatalog) {
+    presentation.push_literal(&catalog.provider_id);
+    presentation.template.push_str(" — ");
+    presentation.push_literal(catalog.state_name());
+    let count = catalog.models.len();
+    presentation.template.push_str(" (");
+    presentation.push_literal(&count.to_string());
+    presentation
+        .template
+        .push_str(if count == 1 { " model)" } else { " models)" });
+}
+
+fn append_provider_models(presentation: &mut Presentation, catalog: &ProviderModelCatalog) {
+    append_provider_summary(presentation, catalog);
+    if catalog.models.is_empty() {
+        presentation.template.push_str("\n  ");
+        presentation.push_literal(if catalog.state_name() == "empty" {
+            "No models are currently listed."
+        } else {
+            "No cached models are available."
+        });
+        return;
+    }
+
+    for model in &catalog.models {
+        presentation.template.push_str("\n  Model: ");
+        presentation.push_literal(&model.id);
+        if let Some(display_name) = model.display_name.as_deref() {
+            presentation.template.push_str("\n    Display name: ");
+            presentation.push_literal(display_name);
+        }
+        append_optional_u64(presentation, "Context window", model.context_window);
+        append_optional_u64(presentation, "Max output tokens", model.max_output_tokens);
+        if let Some(levels) = &model.thinking_levels {
+            presentation.template.push_str("\n    Thinking levels: ");
+            if levels.is_empty() {
+                presentation.push_literal("none");
+            } else {
+                for (index, level) in levels.iter().enumerate() {
+                    if index > 0 {
+                        presentation.template.push_str(", ");
+                    }
+                    presentation.push_literal(thinking_level_label(*level));
+                }
+            }
+        }
+        append_optional_bool(presentation, "Vision", model.vision);
+        append_optional_bool(presentation, "Tool calling", model.tool_calling);
+    }
+}
+
+fn append_optional_u64(presentation: &mut Presentation, label: &str, value: Option<u64>) {
+    if let Some(value) = value {
+        presentation.template.push_str("\n    ");
+        presentation.template.push_str(label);
+        presentation.template.push_str(": ");
+        presentation.push_literal(&value.to_string());
+    }
+}
+
+fn append_optional_bool(presentation: &mut Presentation, label: &str, value: Option<bool>) {
+    if let Some(value) = value {
+        presentation.template.push_str("\n    ");
+        presentation.template.push_str(label);
+        presentation.template.push_str(": ");
+        presentation.push_literal(if value { "true" } else { "false" });
+    }
+}
+
+fn thinking_level_label(level: rcode_protocol::ThinkingLevel) -> &'static str {
+    match level {
+        rcode_protocol::ThinkingLevel::None => "none",
+        rcode_protocol::ThinkingLevel::Minimal => "minimal",
+        rcode_protocol::ThinkingLevel::Low => "low",
+        rcode_protocol::ThinkingLevel::Medium => "medium",
+        rcode_protocol::ThinkingLevel::High => "high",
+        rcode_protocol::ThinkingLevel::Xhigh => "xhigh",
+        rcode_protocol::ThinkingLevel::Max => "max",
+    }
+}
+
+fn context_argument(
+    name: &str,
+    kind: CommandArgKind,
+    cardinality: CommandArgCardinality,
+    key: &str,
+) -> CommandArgSpec {
+    let mut argument = argument(name, kind, cardinality);
+    argument.candidate_source = Some(CommandCandidateSource::Context {
+        key: key.to_string(),
+    });
+    argument
 }
 
 /// Returns the canonical descriptor for Loader's `/reload` command.
@@ -131,16 +337,27 @@ pub fn config_command_spec() -> CommandSpec {
         vec![
             Vec::new(),
             vec![
-                literal_argument("action", "show", CommandArgCardinality::Required),
+                literal_argument(
+                    "action",
+                    "show",
+                    "show safe configuration settings",
+                    CommandArgCardinality::Required,
+                ),
                 config_path_argument(CommandArgCardinality::Optional),
             ],
             vec![literal_argument(
                 "action",
                 "status",
+                "show configuration status",
                 CommandArgCardinality::Required,
             )],
             vec![
-                literal_argument("action", "set", CommandArgCardinality::Required),
+                literal_argument(
+                    "action",
+                    "set",
+                    "set a temporary configuration override",
+                    CommandArgCardinality::Required,
+                ),
                 config_path_argument(CommandArgCardinality::Required),
                 argument(
                     "value",
@@ -149,12 +366,27 @@ pub fn config_command_spec() -> CommandSpec {
                 ),
             ],
             vec![
-                literal_argument("action", "unset", CommandArgCardinality::Required),
+                literal_argument(
+                    "action",
+                    "unset",
+                    "remove a temporary configuration override",
+                    CommandArgCardinality::Required,
+                ),
                 config_path_argument(CommandArgCardinality::Required),
             ],
             vec![
-                literal_argument("action", "save", CommandArgCardinality::Required),
-                literal_argument("confirm", "confirm", CommandArgCardinality::Optional),
+                literal_argument(
+                    "action",
+                    "save",
+                    "save accepted changes to the active configuration file",
+                    CommandArgCardinality::Required,
+                ),
+                literal_argument(
+                    "confirm",
+                    "confirm",
+                    "confirm saving changes to the active configuration file",
+                    CommandArgCardinality::Optional,
+                ),
             ],
         ],
     );
@@ -213,12 +445,14 @@ fn argument(
 fn literal_argument(
     name: &str,
     value: &str,
+    description: &str,
     cardinality: CommandArgCardinality,
 ) -> CommandArgSpec {
     argument(
         name,
         CommandArgKind::Literal {
             value: value.to_string(),
+            description: description.to_string(),
         },
         cardinality,
     )
@@ -239,7 +473,7 @@ fn config_path_argument(cardinality: CommandArgCardinality) -> CommandArgSpec {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rcode_protocol::parse_command;
+    use rcode_protocol::{parse_command, ProviderModelInfo};
 
     fn expected_argument(
         name: &str,
@@ -252,6 +486,34 @@ mod tests {
             cardinality,
             candidate_source: None,
         }
+    }
+    fn expected_literal_argument(
+        name: &str,
+        value: &str,
+        description: &str,
+        cardinality: CommandArgCardinality,
+    ) -> CommandArgSpec {
+        expected_argument(
+            name,
+            CommandArgKind::Literal {
+                value: value.to_string(),
+                description: description.to_string(),
+            },
+            cardinality,
+        )
+    }
+
+    fn expected_context_argument(
+        name: &str,
+        kind: CommandArgKind,
+        cardinality: CommandArgCardinality,
+        key: &str,
+    ) -> CommandArgSpec {
+        let mut argument = expected_argument(name, kind, cardinality);
+        argument.candidate_source = Some(CommandCandidateSource::Context {
+            key: key.to_string(),
+        });
+        argument
     }
 
     fn expected_spec(
@@ -297,6 +559,31 @@ mod tests {
             "input unexpectedly matched the descriptor: {input}"
         );
     }
+    fn assert_completion_descriptions(
+        commands: &[CommandSpec],
+        input: &str,
+        expected: &[(&str, &str)],
+    ) {
+        let result = rcode_protocol::complete_input(
+            input,
+            input.len(),
+            commands,
+            &rcode_protocol::CommandCompletionContext::default(),
+        )
+        .expect("shared command input should produce Protocol completions");
+        for (insert_text, description) in expected {
+            let candidate = result
+                .candidates
+                .iter()
+                .find(|candidate| candidate.insert_text == *insert_text)
+                .unwrap_or_else(|| panic!("missing completion {insert_text:?} for {input:?}"));
+            assert_eq!(
+                candidate.description.as_str(),
+                *description,
+                "completion {insert_text:?} for {input:?}"
+            );
+        }
+    }
 
     #[test]
     fn constructors_return_exact_canonical_descriptors() {
@@ -314,6 +601,7 @@ mod tests {
             name: "directory".to_string(),
             long: "dir".to_string(),
             short: Some('d'),
+            description: "Set the working directory for the new session".to_string(),
             arity: CommandOptionArity::Value {
                 kind: CommandArgKind::Token,
                 candidate_source: None,
@@ -326,41 +614,98 @@ mod tests {
             model_command_spec(),
             expected_spec(
                 "/model",
-                "/model [<provider/model[:level]> [fallback1 ...] | fallbacks <spec1,spec2,...|clear> | reset]",
-                "inspect or update session model overrides",
+                "/model [ls [<provider> | --all] | refresh [<provider>] | <provider/model:level> [<provider/model:level> ...] | fallbacks <spec1,spec2,...|clear> | reset]",
+                "inspect/update session overrides or browse/refresh the catalog",
                 vec![
                     Vec::new(),
-                    vec![expected_argument(
-                        "action",
-                        CommandArgKind::Literal {
-                            value: "reset".to_string(),
-                        },
-                        CommandArgCardinality::Required,
-                    )],
                     vec![
-                        expected_argument(
+                        expected_literal_argument(
                             "action",
-                            CommandArgKind::Literal {
-                                value: "fallbacks".to_string(),
-                            },
+                            "ls",
+                            "List providers or browse their models",
                             CommandArgCardinality::Required,
                         ),
-                        expected_argument(
-                            "fallback_specs",
-                            CommandArgKind::Token,
+                        expected_literal_argument(
+                            "all",
+                            "--all",
+                            "Show models from all providers",
                             CommandArgCardinality::Required,
                         ),
                     ],
                     vec![
-                        expected_argument(
+                        expected_literal_argument(
+                            "action",
+                            "ls",
+                            "List providers or browse their models",
+                            CommandArgCardinality::Required,
+                        ),
+                        expected_context_argument(
+                            "provider",
+                            CommandArgKind::Token,
+                            CommandArgCardinality::Optional,
+                            "model.providers",
+                        ),
+                    ],
+                    vec![
+                        expected_literal_argument(
+                            "action",
+                            "refresh",
+                            "Refresh the model catalog",
+                            CommandArgCardinality::Required,
+                        ),
+                        expected_context_argument(
+                            "provider",
+                            CommandArgKind::Token,
+                            CommandArgCardinality::Optional,
+                            "model.providers",
+                        ),
+                    ],
+                    vec![expected_literal_argument(
+                        "action",
+                        "reset",
+                        "Restore the default model and fallbacks",
+                        CommandArgCardinality::Required,
+                    )],
+                    vec![
+                        expected_literal_argument(
+                            "action",
+                            "fallbacks",
+                            "Set or clear fallback models",
+                            CommandArgCardinality::Required,
+                        ),
+                        expected_literal_argument(
+                            "fallback_specs",
+                            "clear",
+                            "Clear fallback model overrides",
+                            CommandArgCardinality::Required,
+                        ),
+                    ],
+                    vec![
+                        expected_literal_argument(
+                            "action",
+                            "fallbacks",
+                            "Set or clear fallback models",
+                            CommandArgCardinality::Required,
+                        ),
+                        expected_context_argument(
+                            "fallback_specs",
+                            CommandArgKind::Token,
+                            CommandArgCardinality::Required,
+                            "model.specs.csv",
+                        ),
+                    ],
+                    vec![
+                        expected_context_argument(
                             "model",
                             CommandArgKind::Token,
                             CommandArgCardinality::Required,
+                            "model.specs",
                         ),
-                        expected_argument(
+                        expected_context_argument(
                             "fallback",
                             CommandArgKind::Token,
                             CommandArgCardinality::ZeroOrMore,
+                            "model.specs",
                         ),
                     ],
                 ],
@@ -378,6 +723,66 @@ mod tests {
     }
 
     #[test]
+    fn protocol_completion_uses_shared_fixed_descriptions() {
+        let commands = [
+            new_command_spec(),
+            model_command_spec(),
+            config_command_spec(),
+        ];
+
+        assert_completion_descriptions(
+            &commands,
+            "/new ",
+            &[
+                (
+                    "--dir",
+                    "Set the working directory for the new session",
+                ),
+                ("-d", "Set the working directory for the new session"),
+            ],
+        );
+        assert_completion_descriptions(
+            &commands,
+            "/model ",
+            &[
+                ("ls", "List providers or browse their models"),
+                ("refresh", "Refresh the model catalog"),
+                ("reset", "Restore the default model and fallbacks"),
+                ("fallbacks", "Set or clear fallback models"),
+            ],
+        );
+        assert_completion_descriptions(
+            &commands,
+            "/model ls --",
+            &[("--all", "Show models from all providers")],
+        );
+        assert_completion_descriptions(
+            &commands,
+            "/model fallbacks c",
+            &[("clear", "Clear fallback model overrides")],
+        );
+        assert_completion_descriptions(
+            &commands,
+            "/config ",
+            &[
+                ("show", "show safe configuration settings"),
+                ("status", "show configuration status"),
+                ("set", "set a temporary configuration override"),
+                ("unset", "remove a temporary configuration override"),
+                ("save", "save accepted changes to the active configuration file"),
+            ],
+        );
+        assert_completion_descriptions(
+            &commands,
+            "/config save c",
+            &[(
+                "confirm",
+                "confirm saving changes to the active configuration file",
+            )],
+        );
+    }
+
+    #[test]
     fn protocol_parses_declared_forms_and_rejects_invalid_alternatives() {
         let new = new_command_spec();
         assert_parses(&new, "/new", &[]);
@@ -386,20 +791,39 @@ mod tests {
         let model = model_command_spec();
         assert_parses(&model, "/model", &[]);
         assert_parses(&model, "/model reset", &[("action", "reset")]);
+        assert_parses(&model, "/model ls --all", &[("action", "ls"), ("all", "--all")]);
         assert_parses(
             &model,
-            "/model fallbacks gpt-4,claude-3",
-            &[("action", "fallbacks"), ("fallback_specs", "gpt-4,claude-3")],
+            "/model ls provider-a",
+            &[("action", "ls"), ("provider", "provider-a")],
         );
+        assert_parses(&model, "/model refresh", &[("action", "refresh")]);
         assert_parses(
             &model,
-            "/model openai/gpt-4 anthropic/claude-3 local/fast",
+            "/model refresh provider-a",
+            &[("action", "refresh"), ("provider", "provider-a")],
+        );
+        assert_parses(&model, "/model fallbacks clear", &[("action", "fallbacks"), ("fallback_specs", "clear")]);
+        assert_parses(
+            &model,
+            "/model fallbacks openai/gpt-4:default,anthropic/claude-3:high",
             &[
-                ("model", "openai/gpt-4"),
-                ("fallback", "anthropic/claude-3"),
-                ("fallback", "local/fast"),
+                ("action", "fallbacks"),
+                ("fallback_specs", "openai/gpt-4:default,anthropic/claude-3:high"),
             ],
         );
+        assert_parses(
+            &model,
+            "/model openai/gpt-4:default anthropic/claude-3:auto local/fast:high",
+            &[
+                ("model", "openai/gpt-4:default"),
+                ("fallback", "anthropic/claude-3:auto"),
+                ("fallback", "local/fast:high"),
+            ],
+        );
+        assert!(rcode_protocol::ModelSpec::parse("openai/gpt-4").is_err());
+        assert!(rcode_protocol::ModelSpec::parse("openai/gpt-4:default").is_ok());
+        assert_rejected(&model, "/model ls --all extra");
         assert_rejected(&model, "/model reset extra");
         assert_rejected(&model, "/model fallbacks");
 
@@ -413,6 +837,104 @@ mod tests {
                 parse_command(input, &shared).is_err(),
                 "legacy command unexpectedly matched: {input}"
             );
+        }
+    }
+
+
+    #[test]
+    fn model_catalog_output_handles_empty_failed_and_unknown_providers_safely() {
+        let empty = ModelCatalogSnapshot::default();
+        let output = model_catalog_output(&empty, None, true);
+        assert!(!output.is_error);
+        assert_eq!(
+            output.presentation.as_ref().unwrap().target,
+            rcode_protocol::PresentationTarget::Popup
+        );
+        assert!(output.content.contains("No model providers are enabled."));
+
+        let failed = ModelCatalogSnapshot {
+            providers: vec![ProviderModelCatalog {
+                provider_id: "provider-a".to_string(),
+                status: rcode_protocol::ModelCatalogStatus::Failed,
+                generation: None,
+                models: Vec::new(),
+                refreshed_at_ms: None,
+            }],
+        };
+        let output = model_catalog_output(&failed, Some("provider-a"), false);
+        assert!(!output.is_error);
+        assert!(output.content.contains("failed"));
+        assert!(output.content.contains("No cached models are available."));
+
+        let output = model_catalog_output(&failed, Some("unconfigured-private-id"), false);
+        assert!(output.is_error);
+        assert!(!output.content.contains("unconfigured-private-id"));
+        assert!(output.content.contains("No enabled model provider matches"));
+    }
+
+    #[test]
+    fn model_catalog_output_projects_safe_metadata_and_escapes_popup_literals() {
+        let snapshot = ModelCatalogSnapshot {
+            providers: vec![ProviderModelCatalog {
+                provider_id: "provider{literal}".to_string(),
+                status: rcode_protocol::ModelCatalogStatus::Available,
+                generation: Some(1),
+                models: vec![
+                    ProviderModelInfo {
+                        id: "model{literal}".to_string(),
+                        display_name: Some("{display}".to_string()),
+                        context_window: Some(16_384),
+                        max_output_tokens: Some(4_096),
+                        thinking_levels: Some(vec![
+                            rcode_protocol::ThinkingLevel::Low,
+                            rcode_protocol::ThinkingLevel::High,
+                        ]),
+                        vision: Some(false),
+                        tool_calling: Some(true),
+                    },
+                    ProviderModelInfo {
+                        id: "bare-model".to_string(),
+                        display_name: None,
+                        context_window: None,
+                        max_output_tokens: None,
+                        thinking_levels: Some(Vec::new()),
+                        vision: None,
+                        tool_calling: None,
+                    },
+                ],
+                refreshed_at_ms: Some(1),
+            }],
+        };
+
+        let selected = model_catalog_output(&snapshot, Some("provider{literal}"), false);
+        let all = model_catalog_output(&snapshot, None, true);
+        let presentation = selected.presentation.as_ref().unwrap();
+        assert_eq!(presentation.target, rcode_protocol::PresentationTarget::Popup);
+        assert_eq!(selected.content, presentation.plain_text());
+        assert_eq!(selected.content, all.content);
+        assert!(presentation.template.contains("provider{{literal}}"));
+        assert!(presentation.template.contains("model{{literal}}"));
+        assert!(presentation.template.contains("{{display}}"));
+        assert!(selected.content.contains("provider{literal}"));
+        assert!(selected.content.contains("Model: model{literal}"));
+        assert!(selected.content.contains("Display name: {display}"));
+        assert!(selected.content.contains("Context window: 16384"));
+        assert!(selected.content.contains("Max output tokens: 4096"));
+        assert!(selected.content.contains("Thinking levels: low, high"));
+        assert!(selected.content.contains("Vision: false"));
+        assert!(selected.content.contains("Tool calling: true"));
+        assert!(!selected.content.to_ascii_lowercase().contains("unknown"));
+
+        let bare_model = selected.content.split("Model: bare-model").nth(1).unwrap();
+        assert!(bare_model.contains("Thinking levels: none"));
+        for absent_field in [
+            "Display name:",
+            "Context window:",
+            "Max output tokens:",
+            "Vision:",
+            "Tool calling:",
+        ] {
+            assert!(!bare_model.contains(absent_field));
         }
     }
 
@@ -504,56 +1026,50 @@ mod tests {
             vec![
                 Vec::new(),
                 vec![
-                    expected_argument(
+                    expected_literal_argument(
                         "action",
-                        CommandArgKind::Literal {
-                            value: "show".to_string(),
-                        },
+                        "show",
+                        "show safe configuration settings",
                         CommandArgCardinality::Required,
                     ),
                     path_optional,
                 ],
-                vec![expected_argument(
+                vec![expected_literal_argument(
                     "action",
-                    CommandArgKind::Literal {
-                        value: "status".to_string(),
-                    },
+                    "status",
+                    "show configuration status",
                     CommandArgCardinality::Required,
                 )],
                 vec![
-                    expected_argument(
+                    expected_literal_argument(
                         "action",
-                        CommandArgKind::Literal {
-                            value: "set".to_string(),
-                        },
+                        "set",
+                        "set a temporary configuration override",
                         CommandArgCardinality::Required,
                     ),
                     path_required.clone(),
                     expected_value,
                 ],
                 vec![
-                    expected_argument(
+                    expected_literal_argument(
                         "action",
-                        CommandArgKind::Literal {
-                            value: "unset".to_string(),
-                        },
+                        "unset",
+                        "remove a temporary configuration override",
                         CommandArgCardinality::Required,
                     ),
                     path_required,
                 ],
                 vec![
-                    expected_argument(
+                    expected_literal_argument(
                         "action",
-                        CommandArgKind::Literal {
-                            value: "save".to_string(),
-                        },
+                        "save",
+                        "save accepted changes to the active configuration file",
                         CommandArgCardinality::Required,
                     ),
-                    expected_argument(
+                    expected_literal_argument(
                         "confirm",
-                        CommandArgKind::Literal {
-                            value: "confirm".to_string(),
-                        },
+                        "confirm",
+                        "confirm saving changes to the active configuration file",
                         CommandArgCardinality::Optional,
                     ),
                 ],

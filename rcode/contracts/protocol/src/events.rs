@@ -322,6 +322,18 @@ pub struct StatusBarUpdatedEvent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
 }
+/// Public metadata-only update for one committed provider model catalog.
+///
+/// Spec: PROTO-API-03, CTR-EVT-02
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelCatalogUpdatedEvent {
+    /// Configured provider instance ID, not the adapter kind.
+    pub provider_id: String,
+    pub generation: u64,
+    pub count: u64,
+}
+
 
 // --- Hook Payloads ---
 
@@ -494,6 +506,8 @@ pub mod topics {
         EventTopic::new("activity.completed", DeliveryMode::Broadcast);
     pub const OPERATION_MESSAGE: EventTopic<OperationMessage> =
         EventTopic::new("operation.message", DeliveryMode::Broadcast);
+    pub const MODELS_UPDATED: EventTopic<ModelCatalogUpdatedEvent> =
+        EventTopic::new("models.updated", DeliveryMode::Broadcast);
 }
 
 /// Canonical typed hooks (`CTR-HOOK-02`).

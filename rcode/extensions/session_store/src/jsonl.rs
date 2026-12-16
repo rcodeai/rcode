@@ -55,8 +55,8 @@
 //! before releasing that state lock (`STR-ACC-09`).
 
 use crate::common::{
-    data_error, duplicate_session, patch_session_model_meta, prune_messages, released,
-    released_lease, sort_sessions, unknown_session,
+    data_error, duplicate_session, model_metadata_is_valid, patch_session_model_meta,
+    prune_messages, released, released_lease, sort_sessions, unknown_session,
 };
 use crate::id;
 use crate::locks::{shared_session_gate, KeyedLocks};
@@ -395,7 +395,14 @@ impl JsonlSessionStore {
         let result = lease
             .validated_meta
             .clone()
-            .ok_or_else(|| unknown_session(session_id));
+            .ok_or_else(|| unknown_session(session_id))
+            .and_then(|meta| {
+                if model_metadata_is_valid(&meta) {
+                    Ok(meta)
+                } else {
+                    Err(data_error("stored session contains invalid model metadata"))
+                }
+            });
         released(result, lease.release().await)
     }
 

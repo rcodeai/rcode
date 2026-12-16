@@ -58,11 +58,25 @@ The chatbot preset already supplies the JSONL session-store defaults (`backend =
 | `/session ls [current\|all]` | List sessions in the preferred directory by default (`current`), or list all known sessions grouped by recorded directory. In TUI mode the result opens in a scrollable popup; plain mode prints it. |
 | `/session sw <id>` | Focus a known session by its exact ID; stored-only sessions are attached when selected. A successful switch updates the preferred directory. |
 | `/session rm [id] confirm` | Delete the focused session with `/session rm confirm`, or the exact explicit ID with `/session rm <id> confirm`. The final `confirm` is required and case-sensitive; bare `/session rm` only prints a warning. |
-| `/model`<br>`/model <provider/model[:level]> [fallbacks...]`<br>`/model fallbacks <list\|clear>`<br>`/model reset` | Show the focused session's model overrides; set its primary model with optional ordered fallbacks (omitting them uses configured fallbacks); change or clear only its fallback list; or reset both overrides to inherit `agent_runtime` defaults (`CLI-API-06`). |
+| `/model`<br>`/model ls [<provider> \| --all]`<br>`/model refresh [<provider>]`<br>`/model <provider/model:level> [fallbacks...]`<br>`/model fallbacks <list\|clear>`<br>`/model reset` | Inspect focused-session model overrides; browse or explicitly refresh the process-wide catalog; set the primary model and optional ordered fallbacks; change or clear only the fallback list; or reset both overrides to inherit `agent_runtime` defaults (`CLI-API-06`). |
 | `/reload` | Reload configuration from disk and environment variables. |
 | `/exit`, `/q` | Request a graceful exit; `/q` is an alias for `/exit`. |
 
 `/session` is CLI-local and is not part of daemon shared command APIs; daemon clients use the separate direct session JSON-RPC methods.
+
+
+### Model catalog and target syntax
+
+`/model ls` reads the committed catalog snapshot and shows enabled-provider counts; `/model ls <provider>` lists one configured provider, and `/model ls --all` lists all enabled providers. These queries do not need a focused session and do not start network discovery. `/model refresh [<provider>]` is an explicit session-independent action that may contact an enabled provider whose adapter supports discovery. Automatic network discovery defaults are described in [LLM provider configuration](/configuration/llm-providers#model-catalog-and-discovery).
+
+Complete primary and fallback targets require `provider/model:level`; a suffixless target is rejected. `auto` and `default` are aliases for unspecified upstream thinking and canonicalize to `:default`; `:none` is a distinct explicit level. The global `default_provider` and `default_model` remain separate fields. Catalog rows help find model names but are not a whitelist.
+
+```text
+/model ls --all
+/model refresh openai
+/model openai/gpt-4o:high openai/gpt-4o-mini:default
+/model fallbacks openai/gpt-4o:high,openai/gpt-4o-mini:default
+```
 
 ### Operation feedback
 

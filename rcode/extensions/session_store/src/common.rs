@@ -27,6 +27,11 @@ pub(crate) fn duplicate_session(session_id: &SessionId) -> CoreError {
 pub(crate) fn data_error(message: impl Into<String>) -> CoreError {
     CoreError::External { extension: "session_store".to_string(), message: message.into() }
 }
+/// Checks reserved model-selection fields without changing metadata (`PROTO-API-01`, `STR-API-06`).
+pub(crate) fn model_metadata_is_valid(meta: &SessionMeta) -> bool {
+    rcode_protocol::SessionModelConfig::from_metadata(&meta.metadata).is_ok()
+}
+
 
 /// Stable error for an operation attempted through an already-released lease (`STR-API-05`).
 pub(crate) fn released_lease(session_id: &SessionId) -> CoreError {

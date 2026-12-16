@@ -6,13 +6,14 @@ use rcode_core::{
 };
 use rcode_protocol::topics;
 use rcode_protocol::{
-    ActivityCompletedEvent, FrontendOutputDisplayEvent, FrontendPresentationEvent, LlmErrorEvent, LlmResponseChunkEvent,
-    OperationMessage,
-    LlmResponseCompletedEvent, SessionClosedEvent, SessionCreatedEvent, SessionDeletedEvent,
-    SessionMetadataUpdatedEvent, SessionMeta, StatusBarUpdatedEvent, SubagentCompletedEvent,
-    SubagentSpawnedEvent, ToolCallCompletedEvent, ToolCallStartedEvent, ToolOutputChunkEvent,
-    TurnCompletedEvent, TurnStartedEvent,
+    ActivityCompletedEvent, FrontendOutputDisplayEvent, FrontendPresentationEvent, LlmErrorEvent,
+    LlmResponseChunkEvent, ModelCatalogUpdatedEvent, OperationMessage, LlmResponseCompletedEvent,
+    SessionClosedEvent, SessionCreatedEvent, SessionDeletedEvent, SessionMetadataUpdatedEvent,
+    SessionMeta, StatusBarUpdatedEvent, SubagentCompletedEvent, SubagentSpawnedEvent,
+    ToolCallCompletedEvent, ToolCallStartedEvent, ToolOutputChunkEvent, TurnCompletedEvent,
+    TurnStartedEvent,
 };
+
 #[cfg(feature = "tui")]
 use rcode_protocol::LlmThinkingChunkEvent;
 use std::sync::Arc;
@@ -44,6 +45,8 @@ pub(crate) enum BusEvent {
     OutputDisplay(Arc<FrontendOutputDisplayEvent>, String),
     FrontendPresentation(Arc<FrontendPresentationEvent>),
     ConfigReloaded,
+    ModelsUpdated(Arc<ModelCatalogUpdatedEvent>),
+
     OperationMessage(Arc<OperationMessage>),
 }
 
@@ -71,8 +74,10 @@ impl BusEvent {
             | Self::SessionDeleted(_)
             | Self::ActivityCompleted(_)
             | Self::OperationMessage(_)
+            | Self::ModelsUpdated(_)
             | Self::FrontendPresentation(_)
             | Self::ConfigReloaded => None,
+
         }
     }
 }
@@ -450,6 +455,8 @@ struct DomainStreams {
     turn_completed: EventReceiver<TurnCompletedEvent>,
     activity_completed: EventReceiver<ActivityCompletedEvent>,
     operation_message: EventReceiver<OperationMessage>,
+    models_updated: EventReceiver<ModelCatalogUpdatedEvent>,
+
     status_bar_updated: EventReceiver<rcode_protocol::StatusBarUpdatedEvent>,
     llm_chunk: EventReceiver<LlmResponseChunkEvent>,
     llm_completed: EventReceiver<LlmResponseCompletedEvent>,
@@ -877,6 +884,11 @@ impl DomainStreams {
                 &topics::OPERATION_MESSAGE,
                 ScopeFilter::Exact(root_scope_id),
             )?,
+            models_updated: bus.subscribe(
+                &topics::MODELS_UPDATED,
+                ScopeFilter::Exact(root_scope_id),
+            )?,
+
             status_bar_updated: bus.subscribe(&topics::STATUS_BAR_UPDATED, ScopeFilter::All)?,
             llm_chunk: bus.subscribe(&topics::LLM_RESPONSE_CHUNK, ScopeFilter::All)?,
             llm_completed: bus.subscribe(&topics::LLM_RESPONSE_COMPLETED, ScopeFilter::All)?,
@@ -1037,6 +1049,12 @@ impl DomainStreams {
                     })
                 })
                 .ok_or_else(|| closed("operation.message")),
+            envelope = self.models_updated.recv() => envelope
+                .map(|envelope| {
+                    sequence_event(envelope, |payload, _, _| BusEvent::ModelsUpdated(payload))
+                })
+                .ok_or_else(|| closed("models.updated")),
+
         }?;
         let is_lifecycle = matches!(
             &event.event,
@@ -1224,6 +1242,15 @@ impl DomainStreams {
             |_, _, _| BusEvent::ConfigReloaded,
         )
         .await;
+        append_ready_through(
+            &mut self.models_updated,
+            cutoff,
+            ready,
+            pending,
+            |payload, _, _| BusEvent::ModelsUpdated(payload),
+        )
+        .await;
+
         self.llm_chunk.lagged_count() > chunk_lagged_before
             || self.llm_completed.lagged_count() > completed_lagged_before
     }
@@ -1299,6 +1326,7 @@ mod tests {
     use super::*;
     use rcode_core::{ConfigDocument, EventTopic};
     use rcode_protocol::topics;
+    use rcode_protocol::operation_message_kinds;
     use rcode_protocol::{
         ActivityStatus, AgentId, DialogMessage, FinishReason, LlmResponseChunkEvent,
         LlmResponseCompletedEvent, OperationMessage, OperationSource, SessionId,
@@ -1429,6 +1457,8 @@ mod tests {
                 format!("metadata:{}", meta.session_id.0)
             }
             BusEvent::ConfigReloaded => "config.reloaded".to_string(),
+            BusEvent::ModelsUpdated(event) => format!("models.updated:{}", event.provider_id),
+
             BusEvent::SubagentCompleted(event) => format!("subagent:{}", event.child_agent_id.0),
             BusEvent::OperationMessage(message) => format!("operation:{}", message.content),
             _ => "unexpected".to_string(),
@@ -1467,6 +1497,17 @@ mod tests {
         )
         .await;
         publish(
+            &scope,
+            &topics::MODELS_UPDATED,
+            ModelCatalogUpdatedEvent {
+                provider_id: "provider-a".to_string(),
+                generation: 1,
+                count: 2,
+            },
+        )
+        .await;
+
+        publish(
             &child_scope,
             &topics::AGENT_SUBAGENT_COMPLETED,
             SubagentCompletedEvent {
@@ -1488,6 +1529,7 @@ mod tests {
             OperationMessage::background(
                 OperationSource::Internal,
                 ActivityStatus::Succeeded,
+                operation_message_kinds::SESSION_CREATE,
                 "done".to_string(),
             ),
         )
@@ -1503,11 +1545,13 @@ mod tests {
             vec![
                 "metadata:session-1",
                 "config.reloaded",
+                "models.updated:provider-a",
                 "chunk:child-answer",
                 "subagent:agent-1",
                 "operation:done",
             ]
         );
+
         assert!(matches!(
             events.next().await.expect("stream remains open").expect("later event").event,
             BusEvent::TurnStarted(_)

@@ -1042,8 +1042,8 @@ async fn exercise_contract(store: &dyn SessionStore) -> Snapshot {
     // Metadata replacement returns the complete updated record and preserves every history
     // (`STR-ACC-17`).
     let updated_metadata = BTreeMap::from([
-        ("model".to_string(), "test-provider/test-model".to_string()),
-        ("model_fallbacks".to_string(), "fallback-provider/fallback-model".to_string()),
+        ("model".to_string(), "test-provider/test-model:default".to_string()),
+        ("model_fallbacks".to_string(), "fallback-provider/fallback-model:default".to_string()),
     ]);
     let mut updated_main_meta = main_meta.clone();
     updated_main_meta.metadata = updated_metadata.clone();
@@ -6431,8 +6431,8 @@ async fn exercise_session_model_patch_contract(
     session: SessionId,
     directory: Option<PathBuf>,
 ) -> SessionMeta {
-    let initial_primary = test_model("initial/primary");
-    let initial_fallbacks = vec![test_model("initial/fallback")];
+    let initial_primary = test_model("initial/primary:default");
+    let initial_fallbacks = vec![test_model("initial/fallback:default")];
     let mut initial_meta = rich_meta(&session, 700);
     initial_meta.directory = directory;
     SessionModelConfig {
@@ -6451,7 +6451,7 @@ async fn exercise_session_model_patch_contract(
         .expect("update model-patch metadata");
     assert_eq!(updated, initial_meta, "metadata update preserves the directory");
 
-    let updated_primary = test_model("updated/primary");
+    let updated_primary = test_model("updated/primary:default");
     let first = store
         .patch_session_model(
             &session,
@@ -6470,7 +6470,10 @@ async fn exercise_session_model_patch_contract(
     expected_models.apply_to_metadata(&mut expected_meta.metadata);
     assert_eq!(first.meta, expected_meta, "primary patch preserves all omitted data");
 
-    let updated_fallbacks = vec![test_model("updated/fallback"), test_model("backup/fallback")];
+    let updated_fallbacks = vec![
+        test_model("updated/fallback:default"),
+        test_model("backup/fallback:default"),
+    ];
     let second = store
         .patch_session_model(
             &session,
@@ -6519,7 +6522,7 @@ async fn exercise_session_model_patch_contract(
             .patch_session_model(
                 &missing,
                 SessionModelPatch {
-                    primary: ModelFieldPatch::Set(test_model("missing/target")),
+                    primary: ModelFieldPatch::Set(test_model("missing/target:default")),
                     fallbacks: ModelFieldPatch::Preserve,
                 },
             )
@@ -6669,4 +6672,41 @@ async fn jsonl_backend_opens_only_after_validation_and_post_init() {
         extension.post_init(&scope).await,
         Err(CoreError::InvalidLifecycleState { .. })
     ));
+}
+#[tokio::test]
+async fn load_session_rejects_legacy_model_metadata_without_mutation() {
+    let session = SessionId::new("legacy-model-attach");
+    let mut meta = rich_meta(&session, 100);
+    meta.metadata.insert("model".to_string(), "legacy-provider/legacy-model".to_string());
+
+    let memory = setup(memory_config()).await;
+    memory.store.create_session(meta.clone()).await.expect("create legacy Memory session");
+    assert_external_identity(
+        memory.store.load_session(&session).await,
+        "attach read of legacy Memory model metadata",
+    );
+    assert_eq!(
+        memory.store.list_sessions().await.expect("list legacy Memory session"),
+        vec![meta.clone()],
+        "failed attach reads leave Memory metadata unchanged"
+    );
+
+    let temp = tempfile::tempdir().expect("temp JSONL directory");
+    let jsonl = setup(jsonl_config(temp.path())).await;
+    jsonl.store.create_session(meta.clone()).await.expect("create legacy JSONL session");
+    let metadata_path = temp.path().join("sessions").join(&session.0).join("meta.json");
+    let metadata_before = std::fs::read(&metadata_path).expect("read legacy JSONL metadata");
+    assert_external_identity(
+        jsonl.store.load_session(&session).await,
+        "attach read of legacy JSONL model metadata",
+    );
+    assert_eq!(
+        std::fs::read(&metadata_path).expect("read JSONL metadata after rejected attach"),
+        metadata_before,
+        "failed attach reads never rewrite persisted metadata"
+    );
+    assert_eq!(
+        jsonl.store.list_sessions().await.expect("list legacy JSONL session"),
+        vec![meta]
+    );
 }

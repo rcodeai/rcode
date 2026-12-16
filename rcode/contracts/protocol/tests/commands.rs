@@ -5,17 +5,19 @@
 use async_trait::async_trait;
 use rcode_core::{CoreError, CoreResult, Scope};
 use rcode_protocol::{
-    classify_command_name, command_input_policy, complete_input, complete_input_with_segments,
-    parse_command, scan_status_template, session_directory_label, short_session_id,
-    CallerCommand, CallerCommandResult, CommandArgCardinality, CommandArgKind, CommandArgSpec,
-    CommandArgument, CommandByteSpan, CommandCaller, CommandCandidateSource,
-    CommandCandidateValue, CommandCompletionContext, CommandContext, CommandFeedback,
-    CommandGrammar, CommandHistory, CommandInputPolicy, CommandInvocation, CommandKind,
-    CommandOptionArity, CommandOptionOccurrence, CommandOptionSpec, CommandOutput, CommandRegistry,
-    CommandSpec, CommandTerminal, CompletionCandidate, CompletionResult, CompletionSession,
-    OperationContext, OperationId, OperationIdIssuer, OperationSource, Presentation,
-    PresentationTarget,
-    SegmentedCandidate, SessionId, SharedCommand, StatusTemplateToken,
+    classify_command_name, command_input_policy, complete_input, complete_input_with_catalog,
+    complete_input_with_segments, model_catalog_completion_candidates,
+    parse_command, scan_status_template, session_directory_label, short_session_id, CallerCommand,
+    CallerCommandResult, CommandArgCardinality, CommandArgKind, CommandArgSpec, CommandArgument,
+    CommandByteSpan, CommandCaller, CommandCandidateSource, CommandCandidateValue, CommandChoice,
+    CommandCompletionContext, CommandContext, CommandFeedback, CommandGrammar, CommandHistory,
+    CommandInputPolicy, CommandInvocation, CommandKind, CommandOptionArity, CommandOptionOccurrence,
+    CommandOptionSpec, CommandOutput, CommandRegistry, CommandSpec, CommandTerminal,
+    CompletionCandidate, CompletionResult, CompletionSession, ModelCatalogSnapshot,
+    ModelCatalogStatus, OperationContext, OperationId, OperationIdIssuer, OperationSource,
+    Presentation, PresentationTarget, ProviderModelCatalog, ProviderModelInfo, SegmentBoundary,
+    SegmentedCandidate, SegmentedSource, SessionId, SharedCommand, StatusTemplateToken,
+    ThinkingLevel,
 };
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -97,6 +99,25 @@ fn command_spec_with_alternatives(
     }
 }
 
+fn literal(value: &str, description: &str) -> CommandArgKind {
+    CommandArgKind::Literal {
+        value: value.to_string(),
+        description: description.to_string(),
+    }
+}
+
+fn choice(values: &[(&str, &str)]) -> CommandArgKind {
+    CommandArgKind::Choice {
+        values: values
+            .iter()
+            .map(|(value, description)| CommandChoice {
+                value: (*value).to_string(),
+                description: (*description).to_string(),
+            })
+            .collect(),
+    }
+}
+
 fn arg(name: &str, kind: CommandArgKind, cardinality: CommandArgCardinality) -> CommandArgSpec {
     arg_with_source(name, kind, cardinality, None)
 }
@@ -125,6 +146,7 @@ fn flag_option(
         name: name.to_string(),
         long: long.to_string(),
         short,
+        description: format!("Enable {name}"),
         arity: CommandOptionArity::Flag,
         repeatable,
     }
@@ -142,6 +164,7 @@ fn value_option(
         name: name.to_string(),
         long: long.to_string(),
         short,
+        description: format!("Set {name}"),
         arity: CommandOptionArity::Value {
             kind,
             candidate_source,
@@ -337,6 +360,34 @@ fn assert_protocol_error(error: CoreError, sensitive_values: &[&str]) {
     }
 }
 
+fn assert_registration_rejects_both_routes(spec: CommandSpec) {
+    let name = spec.name.clone();
+    let aliases = spec.aliases.clone();
+    let shared_registry = CommandRegistry::new();
+    assert_protocol_error(
+        shared_registry
+            .register(Arc::new(RecordingCommand::new(spec.clone())))
+            .expect_err("invalid shared command metadata must fail registration"),
+        &[],
+    );
+    assert!(shared_registry.get(&name).is_none());
+    assert!(aliases
+        .iter()
+        .all(|alias| shared_registry.get(alias).is_none()));
+
+    let caller_registry = CommandRegistry::new();
+    assert_protocol_error(
+        caller_registry
+            .register_caller(Arc::new(RecordingCallerCommand::new(spec)))
+            .expect_err("invalid caller command metadata must fail registration"),
+        &[],
+    );
+    assert!(caller_registry.get(&name).is_none());
+    assert!(aliases
+        .iter()
+        .all(|alias| caller_registry.get(alias).is_none()));
+}
+
 fn session(
     id: &str,
     title: Option<&str>,
@@ -349,6 +400,35 @@ fn session(
         directory: None,
         focused,
         busy,
+    }
+}
+
+fn completion_catalog() -> ModelCatalogSnapshot {
+    ModelCatalogSnapshot {
+        providers: vec![
+            ProviderModelCatalog {
+                provider_id: "clear".to_string(),
+                status: ModelCatalogStatus::Unsupported,
+                generation: None,
+                models: Vec::new(),
+                refreshed_at_ms: None,
+            },
+            ProviderModelCatalog {
+                provider_id: "north".to_string(),
+                status: ModelCatalogStatus::Available,
+                generation: Some(1),
+                models: vec![ProviderModelInfo {
+                    id: "llm-星".to_string(),
+                    display_name: Some("Star Model".to_string()),
+                    context_window: Some(2048),
+                    max_output_tokens: Some(256),
+                    thinking_levels: Some(vec![ThinkingLevel::High, ThinkingLevel::Low]),
+                    vision: Some(true),
+                    tool_calling: Some(true),
+                }],
+                refreshed_at_ms: Some(1),
+            },
+        ],
     }
 }
 
@@ -664,14 +744,12 @@ fn command_preparation_classifies_queries_and_actions_before_prepared_execution(
             "manage one target",
             vec![arg(
                 "mode",
-                CommandArgKind::Choice {
-                    values: vec![
-                        "inspect".to_string(),
-                        "preview".to_string(),
-                        "confirm".to_string(),
-                        "apply".to_string(),
-                    ],
-                },
+                choice(&[
+                    ("inspect", "Inspect without changes"),
+                    ("preview", "Preview the changes"),
+                    ("confirm", "Confirm the changes"),
+                    ("apply", "Apply the changes"),
+                ]),
                 CommandArgCardinality::Required,
             )],
         ),
@@ -880,9 +958,7 @@ fn strict_parse_rejects_invalid_input_before_dispatch_and_completion_tolerates_p
         vec![
             arg(
                 "state",
-                CommandArgKind::Choice {
-                    values: vec!["ready".to_string(), "review".to_string()],
-                },
+                choice(&[("ready", "Ready to submit"), ("review", "Ready for review")]),
                 CommandArgCardinality::Required,
             ),
             arg(
@@ -906,6 +982,12 @@ fn strict_parse_rejects_invalid_input_before_dispatch_and_completion_tolerates_p
     )
     .expect("unfinished quote must still identify a completion slot");
     assert_eq!(completion.candidates.len(), 1);
+    let ready = completion
+        .candidates
+        .iter()
+        .find(|candidate| candidate.label == "ready")
+        .expect("the ready choice remains available");
+    assert_eq!(ready.description, "Ready to submit");
     assert!(registry.parse(tolerant_input).is_err());
 
     let scope = Scope::new_root(Map::new());
@@ -1250,9 +1332,7 @@ fn strict_parse_matches_ordered_alternatives_literals_choices_and_variadic_argum
             vec![
                 arg(
                     "operation",
-                    CommandArgKind::Literal {
-                        value: "apply".to_string(),
-                    },
+                    literal("apply", "Apply the operation"),
                     CommandArgCardinality::Required,
                 ),
                 arg(
@@ -1262,9 +1342,7 @@ fn strict_parse_matches_ordered_alternatives_literals_choices_and_variadic_argum
                 ),
                 arg(
                     "format",
-                    CommandArgKind::Choice {
-                        values: vec!["brief".to_string(), "full".to_string()],
-                    },
+                    choice(&[("brief", "Use brief output"), ("full", "Use full output")]),
                     CommandArgCardinality::Optional,
                 ),
                 arg(
@@ -1761,6 +1839,17 @@ fn named_option_completion_suggests_names_and_values_with_utf8_safe_ranges() {
             false,
         ),
         flag_option("verbose", "verbose", Some('v'), false),
+        value_option(
+            "format",
+            "format",
+            Some('f'),
+            choice(&[
+                ("compact", "Use compact output"),
+                ("expanded", "Use expanded output"),
+            ]),
+            None,
+            false,
+        ),
     ];
     let context = CommandCompletionContext {
         contextual_candidates: BTreeMap::from([(
@@ -1790,12 +1879,12 @@ fn named_option_completion_suggests_names_and_values_with_utf8_safe_ranges() {
     let names = complete_input(input, input.len(), &[choose.clone()], &context)
         .expect("an option prefix offers declared names");
     assert_eq!(names.replace_range, Some((input.len() - 2, input.len())));
-    assert!(
-        names
-            .candidates
-            .iter()
-            .any(|candidate| candidate.insert_text == "--dir")
-    );
+    let long_directory = names
+        .candidates
+        .iter()
+        .find(|candidate| candidate.insert_text == "--dir")
+        .expect("the long directory option is offered");
+    assert_eq!(long_directory.description, "Set directory");
     let short_input = "/choose -";
     let short_names = complete_input(short_input, short_input.len(), &[choose.clone()], &context)
         .expect("a short option prefix offers its declared aliases");
@@ -1803,18 +1892,36 @@ fn named_option_completion_suggests_names_and_values_with_utf8_safe_ranges() {
         short_names.replace_range,
         Some((short_input.len() - 1, short_input.len()))
     );
-    assert!(
-        short_names
-            .candidates
-            .iter()
-            .any(|candidate| candidate.insert_text == "-d")
-    );
-    assert!(
-        names
-            .candidates
-            .iter()
-            .any(|candidate| candidate.insert_text == "--verbose")
-    );
+    let short_directory = short_names
+        .candidates
+        .iter()
+        .find(|candidate| candidate.insert_text == "-d")
+        .expect("the short directory alias is offered");
+    assert_eq!(short_directory.description, "Set directory");
+    let verbose = names
+        .candidates
+        .iter()
+        .find(|candidate| candidate.insert_text == "--verbose")
+        .expect("the verbose option is offered");
+    assert_eq!(verbose.description, "Enable verbose");
+    let short_verbose = short_names
+        .candidates
+        .iter()
+        .find(|candidate| candidate.insert_text == "-v")
+        .expect("the short verbose alias is offered");
+    assert_eq!(short_verbose.description, "Enable verbose");
+    let long_format = names
+        .candidates
+        .iter()
+        .find(|candidate| candidate.insert_text == "--format")
+        .expect("the format option is offered");
+    assert_eq!(long_format.description, "Set format");
+    let short_format = short_names
+        .candidates
+        .iter()
+        .find(|candidate| candidate.insert_text == "-f")
+        .expect("the short format alias is offered");
+    assert_eq!(short_format.description, "Set format");
 
     let input = "/choose --dir ";
     let values = complete_input(input, input.len(), &[choose.clone()], &context)
@@ -1825,13 +1932,23 @@ fn named_option_completion_suggests_names_and_values_with_utf8_safe_ranges() {
         .find(|candidate| candidate.label == "Café Workspace")
         .expect("the directory candidate is offered");
     assert_eq!(values.replace_range, Some((input.len(), input.len())));
-    assert_eq!(value.insert_text, "\"café workspace\"");
+    assert_eq!(value.description, "directory candidate");
     let dash_value = values
         .candidates
         .iter()
         .find(|candidate| candidate.label == "Future option-like value")
         .expect("option-like values are safely quoted");
     assert_eq!(dash_value.insert_text, "\"--future\"");
+
+    let input = "/choose --format ";
+    let formats = complete_input(input, input.len(), &[choose.clone()], &context)
+        .expect("choice values remain available for option completion");
+    let compact = formats
+        .candidates
+        .iter()
+        .find(|candidate| candidate.insert_text == "compact")
+        .expect("a described option value is offered");
+    assert_eq!(compact.description, "Use compact output");
 
     let input = "/choose --dir café路径";
     let cursor = input.find("路径").expect("input contains a UTF-8 suffix");
@@ -2081,17 +2198,13 @@ fn drop_completion_distinguishes_focus_literal_from_session_targets() {
                 ),
                 arg(
                     "confirmation",
-                    CommandArgKind::Literal {
-                        value: "confirm".to_string(),
-                    },
+                    literal("confirm", "Confirm the explicit target"),
                     CommandArgCardinality::Required,
                 ),
             ],
             vec![arg(
                 "intent",
-                CommandArgKind::Literal {
-                    value: "confirm".to_string(),
-                },
+                literal("confirm", "Confirm the focused session"),
                 CommandArgCardinality::Required,
             )],
         ],
@@ -2179,9 +2292,7 @@ fn mid_token_completion_does_not_offer_rejected_reserved_reset_before_fallback()
         vec![
             vec![arg(
                 "operation",
-                CommandArgKind::Literal {
-                    value: "reset".to_string(),
-                },
+                    literal("reset", "Restore defaults"),
                 CommandArgCardinality::Required,
             )],
             vec![
@@ -2314,9 +2425,7 @@ fn contextual_token_candidate_cannot_claim_a_reserved_choice_value() {
             vec![
                 arg(
                     "choice",
-                    CommandArgKind::Choice {
-                        values: vec![reserved_value.to_string()],
-                    },
+                    choice(&[(reserved_value, "Reserved literal choice")]),
                     CommandArgCardinality::Required,
                 ),
                 arg(
@@ -2390,16 +2499,12 @@ fn optional_literal_after_omission_blocks_generic_fallback() {
             vec![
                 arg(
                     "scope",
-                    CommandArgKind::Literal {
-                        value: "local".to_string(),
-                    },
+                    literal("local", "Limit the operation to this session"),
                     CommandArgCardinality::Optional,
                 ),
                 arg(
                     "operation",
-                    CommandArgKind::Literal {
-                        value: "reset".to_string(),
-                    },
+                    literal("reset", "Restore defaults"),
                     CommandArgCardinality::Required,
                 ),
                 arg(
@@ -2609,22 +2714,50 @@ fn segmented_context_completion_advances_boundaries_and_keeps_flat_sources() {
         SegmentedCandidate {
             value: "alpha".to_string(),
             boundaries: vec![],
+            label: "alpha".to_string(),
+            description: "Complete alpha target".to_string(),
         },
         SegmentedCandidate {
             value: "alpha.beta".to_string(),
-            boundaries: vec![6],
+            boundaries: vec![SegmentBoundary {
+                end: 6,
+                description: "Choose a nested target",
+            }],
+            label: "Alpha Beta".to_string(),
+            description: "Nested target leaf".to_string(),
         },
         SegmentedCandidate {
             value: "alpha.gamma".to_string(),
-            boundaries: vec![6],
+            boundaries: vec![SegmentBoundary {
+                end: 6,
+                description: "Choose an alternate target",
+            }],
+            label: "Alpha Gamma".to_string(),
+            description: "Alternate target leaf".to_string(),
         },
         SegmentedCandidate {
             value: "alpha.beta.gamma".to_string(),
-            boundaries: vec![6, 11],
+            boundaries: vec![
+                SegmentBoundary {
+                    end: 6,
+                    description: "Choose a nested target",
+                },
+                SegmentBoundary {
+                    end: 11,
+                    description: "Choose a deeper target",
+                },
+            ],
+            label: "Alpha Beta Gamma".to_string(),
+            description: "Deep target leaf".to_string(),
         },
         SegmentedCandidate {
             value: "alpine.delta".to_string(),
-            boundaries: vec![7],
+            boundaries: vec![SegmentBoundary {
+                end: 7,
+                description: "Choose a child of Alpine",
+            }],
+            label: "Alpine Delta".to_string(),
+            description: "Other target leaf".to_string(),
         },
     ];
 
@@ -2646,6 +2779,7 @@ fn segmented_context_completion_advances_boundaries_and_keeps_flat_sources() {
         &context,
         "other-source",
         &segmented,
+        None,
     )
     .expect("an unrelated segmented source leaves the flat context unchanged");
     assert_eq!(unmatched_source, flat);
@@ -2657,6 +2791,7 @@ fn segmented_context_completion_advances_boundaries_and_keeps_flat_sources() {
         &context,
         "targets",
         &segmented,
+        None,
     )
     .expect("segmented target context remains completable");
     let leaf = first
@@ -2670,8 +2805,7 @@ fn segmented_context_completion_advances_boundaries_and_keeps_flat_sources() {
         .iter()
         .find(|candidate| candidate.insert_text == "alpha.")
         .expect("the next segment stop includes its separator");
-    assert_eq!(first_stop.label, "alpha.");
-    assert_eq!(first_stop.description, "");
+    assert_eq!(first_stop.description, "Choose a nested target");
     assert!(!first_stop.trailing_space);
     assert_eq!(
         first
@@ -2699,14 +2833,23 @@ fn segmented_context_completion_advances_boundaries_and_keeps_flat_sources() {
         &context,
         "targets",
         &segmented,
+        None,
     )
     .expect("the next segment remains completable");
-    assert!(second.candidates.iter().any(|candidate| {
-        candidate.insert_text == "alpha.beta" && candidate.trailing_space
-    }));
-    assert!(second.candidates.iter().any(|candidate| {
-        candidate.insert_text == "alpha.beta." && !candidate.trailing_space
-    }));
+    let nested_leaf = second
+        .candidates
+        .iter()
+        .find(|candidate| candidate.insert_text == "alpha.beta")
+        .expect("a complete nested leaf remains available");
+    assert!(nested_leaf.trailing_space);
+    assert_eq!(nested_leaf.description, "Nested target leaf");
+    let deeper_stop = second
+        .candidates
+        .iter()
+        .find(|candidate| candidate.insert_text == "alpha.beta.")
+        .expect("the deeper navigation stop remains available");
+    assert_eq!(deeper_stop.description, "Choose a deeper target");
+    assert!(!deeper_stop.trailing_space);
 
     let input = "/choose alpha.beta.";
     let third = complete_input_with_segments(
@@ -2716,11 +2859,16 @@ fn segmented_context_completion_advances_boundaries_and_keeps_flat_sources() {
         &context,
         "targets",
         &segmented,
+        None,
     )
     .expect("the complete path leaf remains completable");
-    assert!(third.candidates.iter().any(|candidate| {
-        candidate.insert_text == "alpha.beta.gamma" && candidate.trailing_space
-    }));
+    let deep_leaf = third
+        .candidates
+        .iter()
+        .find(|candidate| candidate.insert_text == "alpha.beta.gamma")
+        .expect("the complete path leaf remains available");
+    assert!(deep_leaf.trailing_space);
+    assert_eq!(deep_leaf.description, "Deep target leaf");
 
     let input = "/choose \"al\"pha.beta payload";
     let cursor = input.find("\"al\"").expect("quoted prefix exists") + "\"al\"".len();
@@ -2731,6 +2879,7 @@ fn segmented_context_completion_advances_boundaries_and_keeps_flat_sources() {
         &context,
         "targets",
         &segmented,
+        None,
     )
     .expect("a quoted decoded prefix matches segmented leaves");
     let stop = quoted
@@ -2765,6 +2914,7 @@ fn segmented_context_completion_advances_boundaries_and_keeps_flat_sources() {
         &context,
         "targets",
         &segmented,
+        None,
     )
     .expect("a distinct context source retains ordinary completion");
     assert!(other_source
@@ -2792,23 +2942,60 @@ fn segmented_completion_rejects_malformed_utf8_boundaries() {
     let candidates = vec![
         SegmentedCandidate {
             value: "élan.星".to_string(),
-            boundaries: vec![6],
+            boundaries: vec![SegmentBoundary {
+                end: 6,
+                description: "Choose a nested model",
+            }],
+            label: "élan star".to_string(),
+            description: "Valid nested value".to_string(),
         },
         SegmentedCandidate {
             value: "éclair".to_string(),
-            boundaries: vec![1],
+            boundaries: vec![SegmentBoundary {
+                end: 1,
+                description: "Invalid byte boundary",
+            }],
+            label: "Invalid byte boundary".to_string(),
+            description: "Malformed test candidate".to_string(),
         },
         SegmentedCandidate {
             value: "étage.foo".to_string(),
-            boundaries: vec![4, 3],
+            boundaries: vec![
+                SegmentBoundary {
+                    end: 4,
+                    description: "First invalid boundary",
+                },
+                SegmentBoundary {
+                    end: 3,
+                    description: "Second invalid boundary",
+                },
+            ],
+            label: "Invalid boundary order".to_string(),
+            description: "Malformed test candidate".to_string(),
         },
         SegmentedCandidate {
             value: "élanbad".to_string(),
-            boundaries: vec![usize::MAX],
+            boundaries: vec![SegmentBoundary {
+                end: usize::MAX,
+                description: "Out-of-range boundary",
+            }],
+            label: "Out-of-range boundary".to_string(),
+            description: "Malformed test candidate".to_string(),
         },
         SegmentedCandidate {
             value: "éclair".to_string(),
-            boundaries: vec!["éclair".len()],
+            boundaries: vec![
+                SegmentBoundary {
+                    end: "éclair".len(),
+                    description: "First terminal boundary",
+                },
+                SegmentBoundary {
+                    end: "éclair".len(),
+                    description: "Duplicate terminal boundary",
+                },
+            ],
+            label: "Duplicate terminal boundary".to_string(),
+            description: "Malformed test candidate".to_string(),
         },
     ];
     let context = CommandCompletionContext::default();
@@ -2820,6 +3007,7 @@ fn segmented_completion_rejects_malformed_utf8_boundaries() {
         &context,
         "targets",
         &candidates,
+        None,
     )
     .expect("the Unicode token prefix remains completable");
 
@@ -2833,6 +3021,880 @@ fn segmented_completion_rejects_malformed_utf8_boundaries() {
 }
 
 #[test]
+fn model_catalog_projection_drives_staged_and_provider_completion() {
+    let catalog = model_catalog_completion_candidates(&completion_catalog());
+    assert_eq!(
+        catalog
+            .providers
+            .iter()
+            .map(|candidate| candidate.value.as_str())
+            .collect::<Vec<_>>(),
+        vec!["clear", "north"]
+    );
+    let targets = catalog
+        .specs
+        .iter()
+        .map(|candidate| candidate.value.as_str())
+        .collect::<Vec<_>>();
+    assert!(targets.contains(&"north/llm-星:default"));
+    assert!(targets.contains(&"north/llm-星:auto"));
+    assert!(targets.contains(&"north/llm-星:high"));
+    assert!(targets.contains(&"north/llm-星:low"));
+    assert!(!targets.contains(&"north/llm-星:medium"));
+    assert_eq!(catalog.specs_csv, catalog.specs);
+    let empty_provider = catalog
+        .specs
+        .iter()
+        .find(|candidate| candidate.value == "clear/")
+        .expect("providers without rows remain navigable");
+    assert_eq!(empty_provider.boundaries.len(), 1);
+    assert_eq!(empty_provider.boundaries[0].end, "clear/".len());
+    assert!(empty_provider.boundaries[0]
+        .description
+        .contains("model names may be entered manually"));
+    assert!(empty_provider
+        .description
+        .contains("model names may be entered manually"));
+    let model_path = catalog
+        .specs
+        .iter()
+        .find(|candidate| candidate.value == "north/llm-星:high")
+        .expect("a known model path is projected");
+    assert_eq!(
+        model_path.boundaries,
+        vec![
+            SegmentBoundary {
+                end: "north/".len(),
+                description: "Choose a model",
+            },
+            SegmentBoundary {
+                end: "north/llm-星:".len(),
+                description: "Choose a thinking level",
+            },
+        ]
+    );
+
+    let provider_spec = command_spec(
+        "/provider",
+        &[],
+        "/provider <provider>",
+        "select a provider",
+        vec![arg_with_source(
+            "provider",
+            CommandArgKind::Token,
+            CommandArgCardinality::Required,
+            Some(CommandCandidateSource::Context {
+                key: "model.providers".to_string(),
+            }),
+        )],
+    );
+    let context = CommandCompletionContext {
+        contextual_candidates: BTreeMap::from([(
+            "model.providers".to_string(),
+            catalog.providers.clone(),
+        )]),
+        ..CommandCompletionContext::default()
+    };
+    let input = "/provider no";
+    let providers = complete_input_with_catalog(
+        input,
+        input.len(),
+        &[provider_spec],
+        &context,
+        &[],
+        &catalog,
+    )
+    .expect("the provider source stays flat");
+    assert!(providers
+        .candidates
+        .iter()
+        .any(|candidate| candidate.insert_text == "north"));
+
+    let target_spec = command_spec(
+        "/target",
+        &[],
+        "/target <model>",
+        "select a model",
+        vec![arg_with_source(
+            "model",
+            CommandArgKind::Token,
+            CommandArgCardinality::Required,
+            Some(CommandCandidateSource::Context {
+                key: "model.specs".to_string(),
+            }),
+        )],
+    );
+    let input = "/target north/";
+    let model_stage = complete_input_with_catalog(
+        input,
+        input.len(),
+        &[target_spec.clone()],
+        &CommandCompletionContext::default(),
+        &[],
+        &catalog,
+    )
+    .expect("the provider/model stage is available");
+    let model_stop = model_stage
+        .candidates
+        .iter()
+        .find(|candidate| candidate.insert_text == "north/llm-星:")
+        .expect("the thinking-level navigation stop is available");
+    assert!(!model_stop.trailing_space);
+    assert_eq!(model_stop.description, "Choose a thinking level");
+    let input = "/target north/llm-星:";
+    let levels = complete_input_with_catalog(
+        input,
+        input.len(),
+        &[target_spec.clone()],
+        &CommandCompletionContext::default(),
+        &[],
+        &catalog,
+    )
+    .expect("advertised thinking levels remain completable");
+    let high = levels
+        .candidates
+        .iter()
+        .find(|candidate| candidate.insert_text == "north/llm-星:high")
+        .expect("an advertised level is offered");
+    let invocation = parse_command(
+        &format!("/target {}", high.insert_text),
+        &[target_spec.clone()],
+    )
+    .expect("a projected model target strictly parses");
+    assert_eq!(invocation.arguments[0].value, "north/llm-星:high");
+
+    let input = "/target clear";
+    let provider_stage = complete_input_with_catalog(
+        input,
+        input.len(),
+        &[target_spec.clone()],
+        &CommandCompletionContext::default(),
+        &[],
+        &catalog,
+    )
+    .expect("an empty provider still has a navigation stop");
+    let empty_provider_stop = provider_stage
+        .candidates
+        .iter()
+        .find(|candidate| candidate.insert_text == "clear/")
+        .expect("an empty provider still has a navigation stop");
+    assert!(!empty_provider_stop.trailing_space);
+    assert!(empty_provider_stop
+        .description
+        .contains("model names may be entered manually"));
+    let input = "/target clear/";
+    let no_known_model = complete_input_with_catalog(
+        input,
+        input.len(),
+        &[target_spec],
+        &CommandCompletionContext::default(),
+        &[],
+        &catalog,
+    )
+    .expect("the incomplete provider prefix is still a grammar slot");
+    assert!(no_known_model.candidates.is_empty());
+}
+
+#[test]
+fn csv_completion_preserves_quoted_escaped_suffix_and_utf8_items() {
+    let catalog = model_catalog_completion_candidates(&completion_catalog());
+    let fallback_spec = command_spec_with_alternatives(
+        "/fallbacks",
+        &[],
+        "/fallbacks <specs>",
+        "select fallback models",
+        vec![vec![arg_with_source(
+            "specs",
+            CommandArgKind::Token,
+            CommandArgCardinality::Required,
+            Some(CommandCandidateSource::Context {
+                key: "model.specs.csv".to_string(),
+            }),
+        )]],
+    );
+    let context = CommandCompletionContext::default();
+
+    let input = "/fallbacks \"north/old:default,north/llm-星:high,north/plain:auto\"";
+    let item_prefix = "north/llm-星:";
+    let cursor = input.find(item_prefix).expect("current item is present") + item_prefix.len();
+    let result = complete_input_with_catalog(
+        input,
+        cursor,
+        &[fallback_spec.clone()],
+        &context,
+        &[],
+        &catalog,
+    )
+    .expect("quoted CSV item is completable");
+    let candidate = result
+        .candidates
+        .iter()
+        .find(|candidate| candidate.label == "Star Model (high)")
+        .expect("catalog metadata labels the model candidate");
+    assert_eq!(
+        candidate.description,
+        "north/llm-星 · thinking level: high"
+    );
+    let range = result.replace_range.expect("the selected item has a range");
+    let item = "north/llm-星:high";
+    let item_start = input.find(item).expect("current item is present");
+    assert_eq!(range, (item_start, item_start + item.len()));
+    assert!(!candidate.trailing_space);
+    let replaced = format!(
+        "{}{}{}",
+        &input[..range.0],
+        candidate.insert_text,
+        &input[range.1..]
+    );
+    let invocation = parse_command(&replaced, &[fallback_spec.clone()])
+        .expect("quoted CSV replacement strictly parses");
+    assert_eq!(
+        invocation.arguments[0].value,
+        "north/old:default,north/llm-星:high,north/plain:auto"
+    );
+
+    let input = "/fallbacks north/old:default\\,north/llm-星:high,north/plain:auto";
+    let item_prefix = "north/llm-星:";
+    let cursor = input.find(item_prefix).expect("current item is present") + item_prefix.len();
+    let result = complete_input_with_catalog(
+        input,
+        cursor,
+        &[fallback_spec.clone()],
+        &context,
+        &[],
+        &catalog,
+    )
+    .expect("an escaped CSV separator remains a list boundary");
+    let candidate = result
+        .candidates
+        .iter()
+        .find(|candidate| candidate.label == "Star Model (high)")
+        .expect("the matching model is offered");
+    let range = result.replace_range.expect("the item range is present");
+    let item = "north/llm-星:high";
+    let item_start = input.find(item).expect("current item is present");
+    assert_eq!(range, (item_start, item_start + item.len()));
+    let replaced = format!(
+        "{}{}{}",
+        &input[..range.0],
+        candidate.insert_text,
+        &input[range.1..]
+    );
+    let invocation = parse_command(&replaced, &[fallback_spec.clone()])
+        .expect("escaped CSV replacement strictly parses");
+    assert_eq!(
+        invocation.arguments[0].value,
+        "north/old:default,north/llm-星:high,north/plain:auto"
+    );
+
+    let input = "/fallbacks north/old:default,north/llm-星X:high,north/plain:auto";
+    let cursor = input.find('星').expect("model ID contains UTF-8") + 1;
+    let staged = complete_input_with_catalog(
+        input,
+        cursor,
+        &[fallback_spec.clone()],
+        &context,
+        &[],
+        &catalog,
+    )
+    .expect("a cursor inside a UTF-8 code point clamps safely");
+    let stage = staged
+        .candidates
+        .iter()
+        .find(|candidate| candidate.insert_text == "north/llm-星:");
+    let stage = stage.expect("the model segment is offered before its level");
+    let stage_range = staged.replace_range.expect("the current item has a range");
+    assert!(input.is_char_boundary(stage_range.0));
+    assert!(input.is_char_boundary(stage_range.1));
+    let stage_replaced = format!(
+        "{}{}{}",
+        &input[..stage_range.0],
+        stage.insert_text,
+        &input[stage_range.1..]
+    );
+    let staged_invocation = parse_command(&stage_replaced, &[fallback_spec.clone()])
+        .expect("the UTF-8-safe intermediate list item strictly parses");
+    assert_eq!(
+        staged_invocation.arguments[0].value,
+        "north/old:default,north/llm-星:,north/plain:auto"
+    );
+
+    let level_prefix = "north/llm-星:";
+    let cursor = stage_replaced.find(level_prefix).expect("model stage is present")
+        + level_prefix.len();
+    let levels = complete_input_with_catalog(
+        &stage_replaced,
+        cursor,
+        &[fallback_spec.clone()],
+        &context,
+        &[],
+        &catalog,
+    )
+    .expect("the model level remains completable after the UTF-8 stage");
+    let candidate = levels
+        .candidates
+        .iter()
+        .find(|candidate| candidate.label == "Star Model (high)")
+        .expect("the matching model level is offered");
+    assert_eq!(
+        candidate.description,
+        "north/llm-星 · thinking level: high"
+    );
+    let range = levels.replace_range.expect("the current item has a range");
+    let replaced = format!(
+        "{}{}{}",
+        &stage_replaced[..range.0],
+        candidate.insert_text,
+        &stage_replaced[range.1..]
+    );
+    let invocation = parse_command(&replaced, &[fallback_spec])
+        .expect("UTF-8 CSV replacement strictly parses");
+    assert_eq!(
+        invocation.arguments[0].value,
+        "north/old:default,north/llm-星:high,north/plain:auto"
+    );
+}
+
+#[test]
+fn csv_clear_literal_and_segmented_sources_keep_grammar_slots_distinct() {
+    let catalog = model_catalog_completion_candidates(&completion_catalog());
+    let command = command_spec_with_alternatives(
+        "/fallbacks",
+        &[],
+        "/fallbacks <clear|specs>",
+        "select fallback models",
+        vec![
+            vec![arg(
+                "clear",
+                    literal("clear", "Clear fallback model overrides"),
+                CommandArgCardinality::Required,
+            )],
+            vec![arg_with_source(
+                "specs",
+                CommandArgKind::Token,
+                CommandArgCardinality::Required,
+                Some(CommandCandidateSource::Context {
+                    key: "model.specs.csv".to_string(),
+                }),
+            )],
+        ],
+    );
+    let input = "/fallbacks cl";
+    let result = complete_input_with_catalog(
+        input,
+        input.len(),
+        &[command.clone()],
+        &CommandCompletionContext::default(),
+        &[],
+        &catalog,
+    )
+    .expect("both valid grammar slots are considered");
+    let clear = result
+        .candidates
+        .iter()
+        .find(|candidate| candidate.insert_text == "clear")
+        .expect("the clear literal remains available");
+    assert_eq!(clear.description, "Clear fallback model overrides");
+    assert!(result
+        .candidates
+        .iter()
+        .any(|candidate| candidate.insert_text == "clear/"));
+    assert!(parse_command("/fallbacks clear", &[command.clone()])
+        .expect("clear remains the literal grammar branch")
+        .arguments
+        .iter()
+        .any(|argument| argument.name == "clear"));
+    assert!(parse_command("/fallbacks clear/", &[command.clone()])
+        .expect("provider navigation remains the token grammar branch")
+        .arguments
+        .iter()
+        .any(|argument| argument.name == "specs"));
+    let input = "/fallbacks clear,north/llm-星:high";
+    let cursor = input.find("clear").expect("clear prefix is present") + "cl".len();
+    let result = complete_input_with_catalog(
+        input,
+        cursor,
+        &[command.clone()],
+        &CommandCompletionContext::default(),
+        &[],
+        &catalog,
+    )
+    .expect("a separator after the cursor selects the CSV slot");
+    assert!(!result
+        .candidates
+        .iter()
+        .any(|candidate| candidate.insert_text == "clear"));
+    let candidate = result
+        .candidates
+        .iter()
+        .find(|candidate| candidate.insert_text == "clear/")
+        .expect("the current CSV item is completed without replacing the list");
+    let range = result.replace_range.expect("the selected item has a range");
+    let item_start = input.find("clear").expect("current item is present");
+    assert_eq!(range, (item_start, item_start + "clear".len()));
+    let replaced = format!(
+        "{}{}{}",
+        &input[..range.0],
+        candidate.insert_text,
+        &input[range.1..]
+    );
+    let invocation =
+        parse_command(&replaced, &[command]).expect("the remaining CSV items are preserved");
+    assert_eq!(
+        invocation.arguments[0].value,
+        "clear/,north/llm-星:high"
+    );
+}
+
+
+#[test]
+fn csv_completion_preserves_item_whitespace_inside_quoted_tokens() {
+    let catalog = model_catalog_completion_candidates(&completion_catalog());
+    let fallback_spec = command_spec(
+        "/fallbacks",
+        &[],
+        "/fallbacks <specs>",
+        "select fallback models",
+        vec![arg_with_source(
+            "specs",
+            CommandArgKind::Token,
+            CommandArgCardinality::Required,
+            Some(CommandCandidateSource::Context {
+                key: "model.specs.csv".to_string(),
+            }),
+        )],
+    );
+    let input =
+        "/fallbacks \"north/old:default,  north/llm-星:high  ,north/plain:auto\"";
+    let prefix = "north/llm-星:";
+    let cursor = input.find(prefix).expect("current item is present") + prefix.len();
+    let result = complete_input_with_catalog(
+        input,
+        cursor,
+        &[fallback_spec.clone()],
+        &CommandCompletionContext::default(),
+        &[],
+        &catalog,
+    )
+    .expect("the quoted item after a spaced delimiter is completable");
+    let candidate = result
+        .candidates
+        .iter()
+        .find(|candidate| candidate.label == "Star Model (high)")
+        .expect("the full model candidate is offered");
+    let range = result.replace_range.expect("the item-local range is present");
+    let item = "north/llm-星:high";
+    let item_start = input.find(item).expect("current item is present");
+    assert_eq!(range, (item_start, item_start + item.len()));
+    assert_eq!(input.get(item_start - 2..item_start), Some("  "));
+    assert_eq!(input.get(range.1..range.1 + 2), Some("  "));
+    let replaced = format!(
+        "{}{}{}",
+        &input[..range.0],
+        candidate.insert_text,
+        &input[range.1..]
+    );
+    let invocation = parse_command(&replaced, &[fallback_spec])
+        .expect("the spaced quoted list strictly parses");
+    assert_eq!(
+        invocation.arguments[0].value,
+        "north/old:default,  north/llm-星:high  ,north/plain:auto"
+    );
+}
+
+#[test]
+fn list_completion_rejects_separator_candidates_only_for_list_sources() {
+    let command = command_spec(
+        "/choose",
+        &[],
+        "/choose <target>",
+        "choose a target",
+        vec![arg_with_source(
+            "target",
+            CommandArgKind::Token,
+            CommandArgCardinality::Required,
+            Some(CommandCandidateSource::Context {
+                key: "targets".to_string(),
+            }),
+        )],
+    );
+    let candidates = vec![SegmentedCandidate {
+        value: "alpha,beta".to_string(),
+        boundaries: Vec::new(),
+        label: "Comma-bearing target".to_string(),
+        description: "target with a comma".to_string(),
+    }];
+    let input = "/choose al";
+    let flat = complete_input_with_segments(
+        input,
+        input.len(),
+        &[command.clone()],
+        &CommandCompletionContext::default(),
+        "targets",
+        &candidates,
+        None,
+    )
+    .expect("the same source remains valid outside list mode");
+    assert!(flat
+        .candidates
+        .iter()
+        .any(|candidate| candidate.insert_text == "alpha,beta"));
+
+    let list = complete_input_with_segments(
+        input,
+        input.len(),
+        &[command],
+        &CommandCompletionContext::default(),
+        "targets",
+        &candidates,
+        Some(','),
+    )
+    .expect("the list slot remains completable");
+    assert!(!list
+        .candidates
+        .iter()
+        .any(|candidate| candidate.insert_text == "alpha,beta"));
+}
+#[test]
+fn catalog_multi_source_wrapper_keeps_config_path_completion_unchanged() {
+    let catalog = model_catalog_completion_candidates(&completion_catalog());
+    let config = command_spec_with_alternatives(
+        "/config",
+        &[],
+        "/config show [path]",
+        "inspect configuration",
+        vec![
+            vec![],
+            vec![
+                arg(
+                    "action",
+                    literal("show", "Show configuration values"),
+                    CommandArgCardinality::Required,
+                ),
+                arg_with_source(
+                    "path",
+                    CommandArgKind::Token,
+                    CommandArgCardinality::Optional,
+                    Some(CommandCandidateSource::Context {
+                        key: "config_paths".to_string(),
+                    }),
+                ),
+            ],
+        ],
+    );
+    let config_paths = [SegmentedCandidate {
+        value: "models.default_provider".to_string(),
+        boundaries: vec![SegmentBoundary {
+            end: "models.".len(),
+            description: "Choose a nested configuration value",
+        }],
+        label: "Default provider".to_string(),
+        description: "Configured model provider".to_string(),
+    }];
+    let sources = [SegmentedSource {
+        key: "config_paths",
+        candidates: &config_paths,
+        list_separator: None,
+    }];
+    let input = "/config show models.";
+    let result = complete_input_with_catalog(
+        input,
+        input.len(),
+        &[config],
+        &CommandCompletionContext::default(),
+        &sources,
+        &catalog,
+    )
+    .expect("configuration paths remain completable alongside catalog sources");
+    assert_eq!(
+        result.replace_range,
+        Some(("/config show ".len(), input.len()))
+    );
+    assert_eq!(result.candidates.len(), 1);
+    assert_eq!(result.candidates[0].insert_text, "models.default_provider");
+    assert_eq!(result.candidates[0].label, "Default provider");
+}
+
+#[test]
+fn registry_requires_safe_static_metadata_on_both_routes() {
+    let blank_summary = command_spec(
+        "/blank-summary",
+        &[],
+        "/blank-summary",
+        " \t",
+        Vec::new(),
+    );
+    assert_registration_rejects_both_routes(blank_summary);
+
+    let control_summary = command_spec(
+        "/control-summary",
+        &[],
+        "/control-summary",
+        "safe\nsummary",
+        Vec::new(),
+    );
+    assert_registration_rejects_both_routes(control_summary);
+
+    let blank_literal = command_spec(
+        "/blank-literal",
+        &[],
+        "/blank-literal <action>",
+        "run an operation",
+        vec![arg(
+            "action",
+            literal("run", " \t"),
+            CommandArgCardinality::Required,
+        )],
+    );
+    assert_registration_rejects_both_routes(blank_literal);
+
+    let control_choice = command_spec(
+        "/control-choice",
+        &[],
+        "/control-choice <action>",
+        "run an operation",
+        vec![arg(
+            "action",
+            choice(&[("run", "Run safely"), ("stop", "Stop\nsafely")]),
+            CommandArgCardinality::Required,
+        )],
+    );
+    assert_registration_rejects_both_routes(control_choice);
+
+    let mut control_option = command_spec(
+        "/control-option",
+        &[],
+        "/control-option",
+        "configure an option",
+        Vec::new(),
+    );
+    control_option.grammar.alternatives[0].options =
+        vec![flag_option("verbose", "verbose", Some('v'), false)];
+    control_option.grammar.alternatives[0].options[0].description = "Enable\nverbose".to_string();
+    assert_registration_rejects_both_routes(control_option);
+
+    let mut blank_option_value = command_spec(
+        "/blank-option-value",
+        &[],
+        "/blank-option-value",
+        "configure an option value",
+        Vec::new(),
+    );
+    blank_option_value.grammar.alternatives[0].options = vec![value_option(
+        "mode",
+        "mode",
+        None,
+        choice(&[("safe", " \t")]),
+        None,
+        false,
+    )];
+    assert_registration_rejects_both_routes(blank_option_value);
+}
+
+#[test]
+fn registry_rejects_duplicate_choice_values_on_both_routes() {
+    let duplicate_positional = command_spec(
+        "/duplicate-choice",
+        &[],
+        "/duplicate-choice <mode>",
+        "select a mode",
+        vec![arg(
+            "mode",
+            choice(&[("same", "First meaning"), ("same", "Second meaning")]),
+            CommandArgCardinality::Required,
+        )],
+    );
+    assert_registration_rejects_both_routes(duplicate_positional);
+
+    let mut duplicate_option_value = command_spec(
+        "/duplicate-option-choice",
+        &[],
+        "/duplicate-option-choice",
+        "select a mode",
+        Vec::new(),
+    );
+    duplicate_option_value.grammar.alternatives[0].options = vec![value_option(
+        "mode",
+        "mode",
+        Some('m'),
+        choice(&[("same", "First meaning"), ("same", "Second meaning")]),
+        None,
+        false,
+    )];
+    assert_registration_rejects_both_routes(duplicate_option_value);
+}
+
+#[test]
+fn command_metadata_json_requires_descriptions_and_rejects_blank_values() {
+    assert!(serde_json::from_value::<CommandArgKind>(json!({
+        "kind": "literal",
+        "value": "run"
+    }))
+    .is_err());
+    assert!(serde_json::from_value::<CommandChoice>(json!({"value": "run"})).is_err());
+    assert!(serde_json::from_value::<CommandOptionSpec>(json!({
+        "name": "verbose",
+        "long": "verbose",
+        "short": "v",
+        "arity": "Flag"
+    }))
+    .is_err());
+
+    let mut missing_summary = serde_json::to_value(command_spec(
+        "/missing-summary",
+        &[],
+        "/missing-summary",
+        "summary",
+        Vec::new(),
+    ))
+    .expect("command spec must serialize");
+    missing_summary
+        .as_object_mut()
+        .expect("spec JSON must be an object")
+        .remove("summary");
+    assert!(serde_json::from_value::<CommandSpec>(missing_summary).is_err());
+
+    let blank_literal = serde_json::from_value::<CommandArgKind>(json!({
+        "kind": "literal",
+        "value": "run",
+        "description": " \t"
+    }))
+    .expect("blank metadata remains representable on the wire");
+    let spec = command_spec(
+        "/json-blank-literal",
+        &[],
+        "/json-blank-literal <action>",
+        "run an operation",
+        vec![arg(
+            "action",
+            blank_literal,
+            CommandArgCardinality::Required,
+        )],
+    );
+    assert_registration_rejects_both_routes(spec);
+
+    let mut blank_summary = serde_json::to_value(command_spec(
+        "/json-blank-summary",
+        &[],
+        "/json-blank-summary",
+        "summary",
+        Vec::new(),
+    ))
+    .expect("command spec must serialize");
+    blank_summary["summary"] = json!(" \t");
+    let spec = serde_json::from_value(blank_summary)
+        .expect("blank summary remains representable on the wire");
+    assert_registration_rejects_both_routes(spec);
+
+    let missing_description = serde_json::from_value::<CommandCandidateValue>(json!({
+        "value": "dynamic",
+        "label": "Dynamic value"
+    }))
+    .expect("legacy dynamic values default to an undescribed candidate");
+    assert!(missing_description.description.is_empty());
+}
+
+#[test]
+fn completion_preserves_literal_and_choice_descriptions() {
+    let literal_spec = command_spec(
+        "/literal",
+        &[],
+        "/literal apply",
+        "apply an operation",
+        vec![arg(
+            "operation",
+            literal("apply", "Apply the operation"),
+            CommandArgCardinality::Required,
+        )],
+    );
+    let input = "/literal a";
+    let literal_result = complete_input(
+        input,
+        input.len(),
+        &[literal_spec],
+        &CommandCompletionContext::default(),
+    )
+    .expect("the literal remains completable");
+    assert_eq!(literal_result.candidates.len(), 1);
+    assert_eq!(literal_result.candidates[0].insert_text, "apply");
+    assert_eq!(
+        literal_result.candidates[0].description,
+        "Apply the operation"
+    );
+
+    let choice_spec = command_spec(
+        "/choice",
+        &[],
+        "/choice <format>",
+        "select an output format",
+        vec![arg(
+            "format",
+            choice(&[("brief", "Use brief output"), ("full", "Use full output")]),
+            CommandArgCardinality::Required,
+        )],
+    );
+    let input = "/choice ";
+    let choice_result = complete_input(
+        input,
+        input.len(),
+        &[choice_spec],
+        &CommandCompletionContext::default(),
+    )
+    .expect("choice values remain completable");
+    assert_eq!(
+        choice_result
+            .candidates
+            .iter()
+            .map(|candidate| candidate.description.as_str())
+            .collect::<Vec<_>>(),
+        vec!["Use brief output", "Use full output"]
+    );
+}
+
+#[test]
+fn completion_ignores_undescribed_dynamic_collisions_before_deduplication() {
+    let spec = command_spec_with_alternatives(
+        "/choose",
+        &[],
+        "/choose <target>",
+        "choose a target",
+        vec![
+            vec![arg_with_source(
+                "target",
+                CommandArgKind::Token,
+                CommandArgCardinality::Required,
+                Some(CommandCandidateSource::Context {
+                    key: "targets".to_string(),
+                }),
+            )],
+            vec![arg(
+                "target",
+                literal("clear", "Clear fallback model overrides"),
+                CommandArgCardinality::Required,
+            )],
+        ],
+    );
+    let context = serde_json::from_value::<CommandCompletionContext>(json!({
+        "contextual_candidates": {
+            "targets": [
+                {"value": "clear", "label": "Undescribed collision"},
+                {"value": "covert", "label": "Undescribed dynamic", "description": " \t"}
+            ]
+        }
+    }))
+    .expect("legacy undescribed dynamic candidates remain readable");
+    let input = "/choose c";
+    let result = complete_input(input, input.len(), &[spec], &context)
+        .expect("both completion alternatives remain viable");
+    assert_eq!(result.candidates.len(), 1);
+    assert_eq!(result.candidates[0].insert_text, "clear");
+    assert_eq!(
+        result.candidates[0].description,
+        "Clear fallback model overrides"
+    );
+}
+
+#[test]
 fn command_input_policy_uses_matching_alternatives_and_conservative_fallbacks() {
     let mut operate = command_spec_with_alternatives(
         "/operate",
@@ -2842,16 +3904,12 @@ fn command_input_policy_uses_matching_alternatives_and_conservative_fallbacks() 
         vec![
             vec![arg(
                 "operation",
-                CommandArgKind::Literal {
-                    value: "inspect".to_string(),
-                },
+                literal("inspect", "Inspect without changes"),
                 CommandArgCardinality::Required,
             )],
             vec![arg(
                 "operation",
-                CommandArgKind::Literal {
-                    value: "change".to_string(),
-                },
+                literal("change", "Change persistent state"),
                 CommandArgCardinality::Required,
             )],
         ],
@@ -2956,9 +4014,7 @@ fn command_input_policy_uses_matching_alternatives_and_conservative_fallbacks() 
         "beta",
         vec![arg(
             "operation",
-            CommandArgKind::Literal {
-                value: "run".to_string(),
-            },
+            literal("run", "Run the operation"),
             CommandArgCardinality::Required,
         )],
     );
@@ -2974,9 +4030,7 @@ fn command_input_policy_uses_matching_alternatives_and_conservative_fallbacks() 
         "alpine",
         vec![arg(
             "operation",
-            CommandArgKind::Literal {
-                value: "run".to_string(),
-            },
+            literal("run", "Run the operation"),
             CommandArgCardinality::Required,
         )],
     );
@@ -3056,9 +4110,7 @@ fn command_dtos_roundtrip_and_serialize_the_grammar_descriptor_shape() {
             arguments: vec![
                 arg(
                     "operation",
-                    CommandArgKind::Literal {
-                        value: "apply".to_string(),
-                    },
+                    literal("apply", "Apply the operation"),
                     CommandArgCardinality::Required,
                 ),
                 arg_with_source(
@@ -3090,6 +4142,7 @@ fn command_dtos_roundtrip_and_serialize_the_grammar_descriptor_shape() {
     assert_roundtrip(grammar);
     assert_roundtrip(spec.clone());
     let encoded_spec = serde_json::to_value(&spec).expect("spec must serialize");
+    assert_eq!(encoded_spec["summary"], json!("dispatch a request"));
     assert_eq!(encoded_spec["aliases"], json!(["/d"]));
     assert!(encoded_spec["grammar"]["alternatives"][0]
         .get("options")
@@ -3098,7 +4151,11 @@ fn command_dtos_roundtrip_and_serialize_the_grammar_descriptor_shape() {
         encoded_spec["grammar"]["alternatives"][0]["arguments"][0],
         json!({
             "name": "operation",
-            "kind": {"kind": "literal", "value": "apply"},
+            "kind": {
+                "kind": "literal",
+                "value": "apply",
+                "description": "Apply the operation"
+            },
             "cardinality": "required"
         })
     );
@@ -3112,11 +4169,18 @@ fn command_dtos_roundtrip_and_serialize_the_grammar_descriptor_shape() {
         })
     );
     assert_eq!(
-        serde_json::to_value(CommandArgKind::Choice {
-            values: vec!["first".to_string(), "second".to_string()]
-        })
+        serde_json::to_value(choice(&[
+            ("first", "First choice"),
+            ("second", "Second choice"),
+        ]))
         .expect("argument kind must serialize"),
-        json!({"kind": "choice", "values": ["first", "second"]})
+        json!({
+            "kind": "choice",
+            "values": [
+                {"value": "first", "description": "First choice"},
+                {"value": "second", "description": "Second choice"}
+            ]
+        })
     );
     assert_eq!(
         serde_json::to_value(CommandArgCardinality::OneOrMore)
@@ -3137,6 +4201,10 @@ fn command_dtos_roundtrip_and_serialize_the_grammar_descriptor_shape() {
         false,
     );
     assert_roundtrip(directory_option.clone());
+    assert_eq!(
+        serde_json::to_value(&directory_option).expect("option must serialize")["description"],
+        json!("Set directory")
+    );
     assert_eq!(
         serde_json::to_value(&directory_option.arity).expect("arity must serialize"),
         json!({"Value": {"kind": {"kind": "token"}, "candidate_source": null}})

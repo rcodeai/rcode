@@ -12,7 +12,7 @@ use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Wake, Waker};
 
@@ -304,6 +304,505 @@ fn llm_provider_stream_yields_answer_and_thinking_deltas_then_completion() {
 
     assert_eq!(answer, "hello");
     assert_eq!(thinking, "weighing");
+}
+
+#[test]
+fn llm_provider_model_discovery_is_unsupported_by_default() {
+    let scope = new_scope();
+    let provider: Arc<dyn LlmProvider> = Arc::new(StubProvider);
+
+    assert!(
+        poll_ready(provider.list_models(&scope))
+            .expect("default model discovery succeeds")
+            .is_none()
+    );
+}
+
+struct NamedProvider {
+    id: String,
+}
+
+#[async_trait]
+impl LlmProvider for NamedProvider {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    async fn complete(&self, _scope: &Scope, _req: &LlmRequest) -> CoreResult<LlmResponse> {
+        Err(CoreError::External {
+            extension: "protocol-test".to_string(),
+            message: "unused provider method".to_string(),
+        })
+    }
+
+    async fn stream(&self, _scope: &Scope, _req: &LlmRequest) -> CoreResult<LlmEventStream> {
+        Err(CoreError::External {
+            extension: "protocol-test".to_string(),
+            message: "unused provider method".to_string(),
+        })
+    }
+}
+
+fn catalog_row(provider_id: &str) -> ProviderModelCatalog {
+    ProviderModelCatalog {
+        provider_id: provider_id.to_string(),
+        status: ModelCatalogStatus::Available,
+        generation: Some(1),
+        models: vec![ProviderModelInfo {
+            id: format!("{provider_id}-model"),
+            display_name: None,
+            context_window: None,
+            max_output_tokens: None,
+            thinking_levels: None,
+            vision: None,
+            tool_calling: None,
+        }],
+        refreshed_at_ms: Some(10),
+    }
+}
+
+struct StaticModelCatalogProducer {
+    snapshot: ModelCatalogSnapshot,
+    refresh_requests: Mutex<Vec<Option<String>>>,
+}
+
+#[async_trait]
+impl ModelCatalogProducer for StaticModelCatalogProducer {
+    fn snapshot(&self) -> ModelCatalogSnapshot {
+        self.snapshot.clone()
+    }
+
+    async fn refresh(
+        &self,
+        _scope: &Scope,
+        provider_id: Option<&str>,
+    ) -> CoreResult<ModelCatalogSnapshot> {
+        self.refresh_requests
+            .lock()
+            .expect("refresh request lock is available")
+            .push(provider_id.map(str::to_string));
+        Ok(self.snapshot())
+    }
+}
+
+struct ReplacingModelCatalogProducer {
+    owner: PluginProviderOwner,
+    snapshot: ModelCatalogSnapshot,
+}
+
+#[async_trait]
+impl ModelCatalogProducer for ReplacingModelCatalogProducer {
+    fn snapshot(&self) -> ModelCatalogSnapshot {
+        self.snapshot.clone()
+    }
+
+    async fn refresh(
+        &self,
+        _scope: &Scope,
+        _provider_id: Option<&str>,
+    ) -> CoreResult<ModelCatalogSnapshot> {
+        self.owner.replace(Arc::new(NamedProvider {
+            id: self.owner.id().to_string(),
+        }))?;
+        Ok(self.snapshot())
+    }
+}
+
+#[test]
+fn provider_registry_catalog_without_producer_reports_enabled_plugins_as_unsupported() {
+    let root = new_scope();
+    let registry = ProviderRegistry::new(&root);
+    let mut enabled = Vec::new();
+    for id in ["z-plugin", "a-plugin"] {
+        let owner = registry.declare_plugin(id).expect("plugin ID reserves");
+        let provider: Arc<dyn LlmProvider> = Arc::new(NamedProvider { id: id.to_string() });
+        owner.enable(Arc::clone(&provider)).expect("reserved provider enables");
+        enabled.push((id.to_string(), provider));
+    }
+
+    let snapshot = registry.model_catalog_snapshot();
+    assert_eq!(
+        snapshot
+            .providers
+            .iter()
+            .map(|provider| provider.provider_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["a-plugin", "z-plugin"]
+    );
+    assert!(snapshot.providers.iter().all(|provider| {
+        provider.status == ModelCatalogStatus::Unsupported
+            && provider.generation.is_none()
+            && provider.models.is_empty()
+            && provider.refreshed_at_ms.is_none()
+    }));
+    assert_eq!(
+        poll_ready(registry.refresh_model_catalog(&root, Some("a-plugin")))
+            .expect("uncomposed refresh returns its unsupported snapshot"),
+        ModelCatalogSnapshot {
+            providers: vec![snapshot.providers[0].clone()],
+        }
+    );
+
+    let registered = registry.enabled_providers();
+    assert_eq!(registered[0].0, "a-plugin");
+    assert!(Arc::ptr_eq(&registered[0].1, &enabled[1].1));
+    assert_eq!(registered[1].0, "z-plugin");
+    assert!(Arc::ptr_eq(&registered[1].1, &enabled[0].1));
+}
+
+#[test]
+fn provider_registry_with_current_provider_guards_exact_instance() {
+    let root = new_scope();
+    let registry = ProviderRegistry::new(&root);
+    let owner = registry
+        .declare_plugin("guarded")
+        .expect("plugin ID reserves");
+    let provider: Arc<dyn LlmProvider> = Arc::new(NamedProvider {
+        id: "guarded".to_string(),
+    });
+    owner
+        .enable(Arc::clone(&provider))
+        .expect("reserved provider enables");
+    let replacement: Arc<dyn LlmProvider> = Arc::new(NamedProvider {
+        id: "guarded".to_string(),
+    });
+    let mut called = false;
+    assert_eq!(
+        registry.with_current_provider("guarded", &provider, || {
+            called = true;
+            7
+        }),
+        Some(7)
+    );
+    assert!(called);
+    called = false;
+    assert_eq!(
+        registry.with_current_provider("guarded", &replacement, || {
+            called = true;
+            8
+        }),
+        None
+    );
+    assert!(!called);
+    owner.disable().expect("reserved provider disables");
+    assert_eq!(
+        registry.with_current_provider("guarded", &provider, || 9),
+        None
+    );
+}
+
+
+
+#[test]
+fn provider_registry_catalog_watch_signals_changes_after_unlocking() {
+    let root = new_scope();
+    let registry = Arc::new(ProviderRegistry::new(&root));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let reentrant_reads = Arc::new(AtomicUsize::new(0));
+    let callback_registry = Arc::clone(&registry);
+    let callback_calls = Arc::clone(&calls);
+    let callback_reads = Arc::clone(&reentrant_reads);
+    let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        callback_calls.fetch_add(1, Ordering::SeqCst);
+        let _ = callback_registry.list();
+        callback_reads.fetch_add(1, Ordering::SeqCst);
+    });
+    registry.watch_model_catalog(&wake);
+
+    let plugin_owner = registry
+        .declare_plugin("watched")
+        .expect("plugin ID reserves");
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    let original: Arc<dyn LlmProvider> = Arc::new(NamedProvider {
+        id: "watched".to_string(),
+    });
+    plugin_owner
+        .enable(Arc::clone(&original))
+        .expect("reserved provider enables");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    let _ = registry.list();
+    let _ = registry.get("watched");
+    let _ = registry.model_catalog_snapshot();
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    plugin_owner
+        .replace(Arc::clone(&original))
+        .expect("same provider instance remains enabled");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    plugin_owner
+        .replace(Arc::new(NamedProvider {
+            id: "watched".to_string(),
+        }))
+        .expect("provider instance replaces");
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    plugin_owner.disable().expect("provider disables");
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    plugin_owner.disable().expect("disabled provider remains disabled");
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+    let configured_owner = registry
+        .claim_configured_owner()
+        .expect("configured provider owner is claimed");
+    let configured: Arc<dyn LlmProvider> = Arc::new(NamedProvider {
+        id: "configured".to_string(),
+    });
+    configured_owner
+        .replace_all(vec![Arc::clone(&configured)])
+        .expect("configured provider set changes");
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
+    configured_owner
+        .replace_all(vec![Arc::clone(&configured)])
+        .expect("same configured instance remains installed");
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
+    configured_owner
+        .replace_all(Vec::new())
+        .expect("configured provider set clears");
+    assert_eq!(calls.load(Ordering::SeqCst), 5);
+    configured_owner
+        .replace_all(Vec::new())
+        .expect("empty configured provider set remains empty");
+    assert_eq!(calls.load(Ordering::SeqCst), 5);
+
+    let producer: Arc<dyn ModelCatalogProducer> =
+        Arc::new(StaticModelCatalogProducer {
+            snapshot: ModelCatalogSnapshot::default(),
+            refresh_requests: Mutex::new(Vec::new()),
+        });
+    configured_owner
+        .install_catalog(Arc::downgrade(&producer))
+        .expect("catalog producer installs");
+    assert_eq!(calls.load(Ordering::SeqCst), 6);
+    drop(producer);
+    registry.notify_model_catalog_changed();
+    assert_eq!(calls.load(Ordering::SeqCst), 7);
+    assert_eq!(reentrant_reads.load(Ordering::SeqCst), 7);
+}
+
+#[test]
+fn provider_registry_catalog_watch_does_not_retain_callbacks() {
+    let registry = ProviderRegistry::new(&new_scope());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let callback_calls = Arc::clone(&calls);
+    let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        callback_calls.fetch_add(1, Ordering::SeqCst);
+    });
+    registry.watch_model_catalog(&wake);
+    drop(wake);
+
+    registry.notify_model_catalog_changed();
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn provider_registry_catalog_delegates_and_filters_disabled_plugins() {
+    let root = new_scope();
+    let registry = ProviderRegistry::new(&root);
+    let visible_owner = registry
+        .declare_plugin("visible")
+        .expect("visible plugin reserves");
+    let visible_provider: Arc<dyn LlmProvider> = Arc::new(NamedProvider {
+        id: "visible".to_string(),
+    });
+    visible_owner
+        .enable(Arc::clone(&visible_provider))
+        .expect("visible provider enables");
+    let other_owner = registry
+        .declare_plugin("other")
+        .expect("other plugin reserves");
+    let other_provider: Arc<dyn LlmProvider> = Arc::new(NamedProvider {
+        id: "other".to_string(),
+    });
+    other_owner
+        .enable(Arc::clone(&other_provider))
+        .expect("other provider enables");
+
+    let configured_owner = registry
+        .claim_configured_owner()
+        .expect("configured provider owner is claimed");
+    let implementation = Arc::new(StaticModelCatalogProducer {
+        snapshot: ModelCatalogSnapshot {
+            providers: vec![
+                catalog_row("disabled"),
+                catalog_row("other"),
+                catalog_row("visible"),
+            ],
+        },
+        refresh_requests: Mutex::new(Vec::new()),
+    });
+    let producer: Arc<dyn ModelCatalogProducer> = implementation.clone();
+    configured_owner
+        .install_catalog(Arc::downgrade(&producer))
+        .expect("catalog producer installs");
+
+    let snapshot = registry.model_catalog_snapshot();
+    assert_eq!(
+        snapshot.providers,
+        vec![catalog_row("other"), catalog_row("visible")]
+    );
+    assert_eq!(
+        poll_ready(registry.refresh_model_catalog(&root, Some("visible")))
+            .expect("refresh delegates to the producer")
+            .providers,
+        vec![catalog_row("visible")]
+    );
+    assert_eq!(
+        *implementation
+            .refresh_requests
+            .lock()
+            .expect("refresh request lock is available"),
+        vec![Some("visible".to_string())]
+    );
+}
+
+
+#[test]
+fn provider_registry_discards_refresh_results_for_replaced_instances() {
+    let root = new_scope();
+    let registry = ProviderRegistry::new(&root);
+    let plugin_owner = registry
+        .declare_plugin("replaceable")
+        .expect("plugin ID reserves");
+    let original: Arc<dyn LlmProvider> = Arc::new(NamedProvider {
+        id: "replaceable".to_string(),
+    });
+    plugin_owner
+        .enable(Arc::clone(&original))
+        .expect("reserved provider enables");
+    let other_owner = registry
+        .declare_plugin("other")
+        .expect("other plugin reserves");
+    other_owner
+        .enable(Arc::new(NamedProvider {
+            id: "other".to_string(),
+        }))
+        .expect("other provider enables");
+
+    let configured_owner = registry
+        .claim_configured_owner()
+        .expect("configured provider owner is claimed");
+    let producer: Arc<dyn ModelCatalogProducer> = Arc::new(ReplacingModelCatalogProducer {
+        owner: plugin_owner,
+        snapshot: ModelCatalogSnapshot {
+            providers: vec![catalog_row("replaceable"), catalog_row("other")],
+        },
+    });
+    configured_owner
+        .install_catalog(Arc::downgrade(&producer))
+        .expect("catalog producer installs");
+
+    let result = poll_ready(registry.refresh_model_catalog(&root, Some("replaceable")))
+        .expect("refresh delegates to the producer");
+    assert!(result.providers.is_empty());
+    let current = registry.get("replaceable").expect("replacement remains enabled");
+    assert!(!Arc::ptr_eq(&current, &original));
+}
+
+#[test]
+fn provider_model_catalog_dtos_reject_unknown_fields_and_round_trip() {
+    let snapshot = ModelCatalogSnapshot {
+        providers: vec![catalog_row("stub")],
+    };
+    let encoded = serde_json::to_value(&snapshot).expect("catalog serializes");
+    assert_eq!(
+        serde_json::from_value::<ModelCatalogSnapshot>(encoded.clone())
+            .expect("catalog deserializes"),
+        snapshot
+    );
+    let mut unknown_field = encoded;
+    unknown_field["unexpected"] = json!(true);
+    assert!(serde_json::from_value::<ModelCatalogSnapshot>(unknown_field).is_err());
+}
+
+#[test]
+fn provider_model_catalog_state_name_projects_safe_statuses() {
+    let mut catalog = catalog_row("private-provider-id");
+    assert_eq!(catalog.state_name(), "ready");
+    catalog.models.clear();
+    assert_eq!(catalog.state_name(), "empty");
+
+    for (status, expected) in [
+        (ModelCatalogStatus::Loading, "loading"),
+        (ModelCatalogStatus::Unsupported, "unsupported"),
+        (ModelCatalogStatus::Failed, "failed"),
+        (ModelCatalogStatus::Stale, "stale"),
+        (ModelCatalogStatus::ManualOnly, "manual_only"),
+    ] {
+        catalog.status = status;
+        assert_eq!(catalog.state_name(), expected);
+    }
+}
+
+#[test]
+fn model_catalog_refresh_summary_aggregates_statuses_without_provider_details() {
+    let mut failed = catalog_row("private-failed-provider");
+    failed.status = ModelCatalogStatus::Failed;
+    failed.models.clear();
+    let mut stale = catalog_row("private-stale-provider");
+    stale.status = ModelCatalogStatus::Stale;
+    stale.models.clear();
+    let mixed = ModelCatalogSnapshot {
+        providers: vec![catalog_row("private-ready-provider"), failed, stale],
+    };
+    let (status, summary) = mixed.refresh_summary();
+    assert_eq!(status, ActivityStatus::Partial);
+    assert_eq!(
+        summary,
+        "Model catalog refresh: 1 succeeded, 1 failed, 1 stale, 0 unsupported, \
+         0 manual-only, 0 loading; model rows: 1."
+    );
+    assert!(!summary.contains("private-"));
+
+    let failed_only = ModelCatalogSnapshot {
+        providers: vec![{
+            let mut failed = catalog_row("private-failed-provider");
+            failed.status = ModelCatalogStatus::Failed;
+            failed.models.clear();
+            failed
+        }],
+    };
+    assert_eq!(failed_only.refresh_summary().0, ActivityStatus::Failed);
+    let available_only = ModelCatalogSnapshot {
+        providers: vec![catalog_row("private-ready-provider")],
+    };
+    assert_eq!(available_only.refresh_summary().0, ActivityStatus::Succeeded);
+    let stale_only = ModelCatalogSnapshot {
+        providers: vec![{
+            let mut stale = catalog_row("private-stale-provider");
+            stale.status = ModelCatalogStatus::Stale;
+            stale.models.clear();
+            stale
+        }],
+    };
+    assert_eq!(stale_only.refresh_summary().0, ActivityStatus::Failed);
+
+    let unsupported = ModelCatalogSnapshot {
+        providers: vec![{
+            let mut provider = catalog_row("private-unsupported-provider");
+            provider.status = ModelCatalogStatus::Unsupported;
+            provider.models.clear();
+            provider
+        }],
+    };
+    let manual_only = ModelCatalogSnapshot {
+        providers: vec![{
+            let mut provider = catalog_row("private-manual-provider");
+            provider.status = ModelCatalogStatus::ManualOnly;
+            provider.models.clear();
+            provider
+        }],
+    };
+    let no_targets = ModelCatalogSnapshot::default();
+    assert_eq!(unsupported.refresh_summary().0, ActivityStatus::NoOp);
+    assert_eq!(manual_only.refresh_summary().0, ActivityStatus::NoOp);
+    assert_eq!(no_targets.refresh_summary().0, ActivityStatus::NoOp);
+    assert_ne!(
+        unsupported.refresh_summary().1,
+        manual_only.refresh_summary().1
+    );
+    assert_ne!(
+        manual_only.refresh_summary().1,
+        no_targets.refresh_summary().1
+    );
 }
 
 // --- PROTO-API-06: SessionStore ---
@@ -826,6 +1325,7 @@ fn session_controller_creates_closes_and_cancels_turns() {
         Some("demo".to_string()),
         vec!["tag".to_string()],
         metadata,
+        None,
     ))
     .expect("create session");
     assert_eq!(created.operation_id, operation_id);

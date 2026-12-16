@@ -102,10 +102,28 @@ impl std::fmt::Display for OperationSource {
     }
 }
 
+/// The one canonical closed set of operation-message kind identifiers (`PROTO-API-12`).
+pub mod operation_message_kinds {
+    pub const SESSION_CREATE: &'static str = "session.create";
+    pub const SESSION_CLOSE: &'static str = "session.close";
+    pub const SESSION_DELETE: &'static str = "session.delete";
+    pub const SESSION_MODEL_UPDATE: &'static str = "session.model.update";
+    pub const CONFIG_RELOAD: &'static str = "config.reload";
+    pub const CONFIG_SET: &'static str = "config.set";
+    pub const CONFIG_UNSET: &'static str = "config.unset";
+    pub const CONFIG_SAVE: &'static str = "config.save";
+    pub const SUBAGENT_FAILED: &'static str = "subagent.failed";
+    pub const SUBAGENT_CANCELLED: &'static str = "subagent.cancelled";
+    pub const SUBAGENT_MAX_ITERATIONS: &'static str = "subagent.max_iterations";
+    pub const MODEL_CATALOG_REFRESH: &'static str = "model.catalog.refresh";
+}
+
 /// A concise user-facing outcome for an operation or background trigger.
 #[derive(Debug, Clone)]
 pub struct OperationMessage {
     pub operation_id: Option<OperationId>,
+    /// Required, stable producer-supplied identifier from the closed `PROTO-API-12` list.
+    pub kind: &'static str,
     pub source: OperationSource,
     pub status: ActivityStatus,
     pub content: String,
@@ -116,10 +134,12 @@ impl OperationMessage {
     pub fn background(
         source: OperationSource,
         status: ActivityStatus,
+        kind: &'static str,
         content: String,
     ) -> Self {
         Self {
             operation_id: None,
+            kind,
             source,
             status,
             content,
@@ -145,6 +165,7 @@ impl OperationMessage {
             .map(|_| ())
     }
 }
+
 
 /// Process-local issuer shared by trusted frontends through the root `Services` registry.
 ///
@@ -353,11 +374,13 @@ impl ActivityCompletionPermit {
         kind: String,
         status: ActivityStatus,
         session_id: Option<SessionId>,
+        message_kind: &'static str,
         content: String,
     ) -> (OperationMessage, ActivityCompletedEvent) {
         let operation_id = self.operation_id;
         let message = OperationMessage {
             operation_id: Some(operation_id.clone()),
+            kind: message_kind,
             source: self.source,
             status,
             content,

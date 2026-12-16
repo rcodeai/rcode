@@ -44,6 +44,7 @@ use rcode_protocol::{
     SessionMeta, SessionModelPatch, SessionStore, TurnCompletionStatus, TurnId, TurnSubmittedEvent,
 };
 use rcode_protocol::{CommandFeedback, OperationSource};
+use rcode_protocol::operation_message_kinds;
 #[cfg(feature = "tui")]
 use rcode_protocol::TurnMetricsSummary;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -55,8 +56,9 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::{oneshot, watch};
 #[cfg(feature = "tui")]
 use tokio::task::JoinSet;
-const MODEL_USAGE: &str =
-    "usage: /model [<provider/model[:level]> [fallback1 ...] | fallbacks <spec1,spec2,...|clear> | reset]";
+const MODEL_USAGE: &str = "usage: /model [ls [<provider> | --all] | refresh [<provider>] | <provider/model:level> [<provider/model:level> ...] | fallbacks <spec1,spec2,...|clear> | reset]";
+
+
 
 #[cfg(feature = "tui")]
 const THINKING_USAGE: &str = "usage: /thinking [on|off]";
@@ -274,6 +276,7 @@ enum Step {
     ConfigChanged(bool),
     Event(CoreResult<Option<SequencedBusEvent>>),
     Input(CoreResult<Option<InputEvent>>),
+    ModelCatalogChanged,
     #[cfg(feature = "tui")]
     SummaryHydration(Option<SummaryHydrationResult>),
     #[cfg(feature = "tui")]
@@ -445,6 +448,13 @@ pub(crate) struct Ui {
     #[cfg(feature = "tui")]
     parsed_config_snapshot: Arc<ConfigSnapshot>,
     config_paths: ConfigCompletionPaths,
+    #[cfg(feature = "tui")]
+    model_catalog: Arc<rcode_protocol::ModelCatalogCompletionCandidates>,
+    #[cfg(feature = "tui")]
+    _model_catalog_watch: Arc<dyn Fn() + Send + Sync>,
+    #[cfg(feature = "tui")]
+    model_catalog_wake_rx: tokio::sync::mpsc::Receiver<()>,
+
     command_caller: CommandCaller,
     save_confirmation_generation: Option<u64>,
     next_save_confirmation_generation: Option<u64>,
@@ -546,6 +556,64 @@ impl Ui {
             false
         }
     }
+    #[cfg(feature = "tui")]
+    fn subscribe_model_catalog(
+        scope: &Scope,
+    ) -> (
+        Arc<rcode_protocol::ModelCatalogCompletionCandidates>,
+        Arc<dyn Fn() + Send + Sync>,
+        tokio::sync::mpsc::Receiver<()>,
+    ) {
+        let (wake_tx, wake_rx) = tokio::sync::mpsc::channel(1);
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            let _ = wake_tx.try_send(());
+        });
+        let candidates = scope
+            .service::<rcode_protocol::ProviderRegistry>()
+            .map(|registry| {
+                registry.watch_model_catalog(&wake);
+                rcode_protocol::model_catalog_completion_candidates(
+                    &registry.model_catalog_snapshot(),
+                )
+            })
+            .unwrap_or_default();
+        (Arc::new(candidates), wake, wake_rx)
+    }
+
+    fn refresh_model_catalog_projection(&mut self, changed_provider: Option<&str>) {
+        #[cfg(feature = "tui")]
+        {
+            while self.model_catalog_wake_rx.try_recv().is_ok() {}
+            let snapshot = self
+                .scope
+                .service::<rcode_protocol::ProviderRegistry>()
+                .map(|registry| registry.model_catalog_snapshot());
+            if let Some(provider_id) = changed_provider {
+                let was_visible = self
+                    .model_catalog
+                    .providers
+                    .iter()
+                    .any(|provider| provider.value == provider_id);
+                let is_visible = snapshot.as_ref().is_some_and(|snapshot| {
+                    snapshot
+                        .providers
+                        .iter()
+                        .any(|provider| provider.provider_id == provider_id)
+                });
+                if !was_visible && !is_visible {
+                    return;
+                }
+            }
+            let candidates = snapshot
+                .as_ref()
+                .map(rcode_protocol::model_catalog_completion_candidates)
+                .unwrap_or_default();
+            self.model_catalog = Arc::new(candidates);
+        }
+        #[cfg(not(feature = "tui"))]
+        let _ = changed_provider;
+    }
+
 
     pub(crate) fn new(
         scope: Scope,
@@ -577,6 +645,10 @@ impl Ui {
         let command_view =
             crate::commands::command_view(Some(command_registry.as_ref()), tui);
         #[cfg(feature = "tui")]
+        let (model_catalog, model_catalog_watch, model_catalog_wake_rx) =
+            Self::subscribe_model_catalog(&scope);
+
+        #[cfg(feature = "tui")]
         let (summary_hydration_request, summary_hydration_request_rx) =
             watch::channel(SummaryHydrationCommand::Idle);
         #[cfg(feature = "tui")]
@@ -598,6 +670,13 @@ impl Ui {
             #[cfg(feature = "tui")]
             parsed_config_snapshot: config_snapshot,
             config_paths: ConfigCompletionPaths::default(),
+            #[cfg(feature = "tui")]
+            model_catalog,
+            #[cfg(feature = "tui")]
+            _model_catalog_watch: model_catalog_watch,
+            #[cfg(feature = "tui")]
+            model_catalog_wake_rx,
+
             command_registry,
             command_caller: CommandCaller::with_source(operation_source),
             save_confirmation_generation: None,
@@ -764,6 +843,10 @@ impl Ui {
             };
             #[cfg(not(feature = "tui"))]
             let status_hydration = std::future::pending::<Step>();
+            #[cfg(feature = "tui")]
+            let model_catalog_wake = self.model_catalog_wake_rx.recv();
+            #[cfg(not(feature = "tui"))]
+            let model_catalog_wake = std::future::pending::<Option<()>>();
             let step = tokio::select! {
                 biased;
                 _ = self.scope.cancellation().cancelled() => Step::Cancelled,
@@ -772,6 +855,13 @@ impl Ui {
                     Step::ConfigChanged(changed.is_ok())
                 }
                 event = self.events.next() => Step::Event(event),
+                catalog_wake = model_catalog_wake => {
+                    if catalog_wake.is_some() {
+                        Step::ModelCatalogChanged
+                    } else {
+                        Step::Cancelled
+                    }
+                }
                 input = self.surface.next_input(), if accepts_input => Step::Input(input),
                 status = status_hydration, if status_hydration_enabled => status,
             };
@@ -804,6 +894,10 @@ impl Ui {
                     if matches!(self.handle_input(input).await?, LineOutcome::Exit) {
                         break;
                     }
+                    self.sync()?;
+                }
+                Step::ModelCatalogChanged => {
+                    self.refresh_model_catalog_projection(None);
                     self.sync()?;
                 }
                 #[cfg(feature = "tui")]
@@ -1597,6 +1691,9 @@ impl Ui {
         let view = UiView {
             config: &state.config,
             command_specs: self.command_view.specs(),
+            #[cfg(feature = "tui")]
+            model_catalog: Arc::clone(&self.model_catalog),
+
             sessions: &[],
             preferred_session_directory: state.preferred_session_directory.as_deref(),
             history: &[],
@@ -1656,6 +1753,9 @@ impl Ui {
         let view = UiView {
             config: &state.config,
             command_specs: self.command_view.specs(),
+            #[cfg(feature = "tui")]
+            model_catalog: Arc::clone(&self.model_catalog),
+
             sessions: &state.sessions,
             preferred_session_directory: state.preferred_session_directory.as_deref(),
             history: state.history.entries(),
@@ -4409,13 +4509,20 @@ impl Ui {
             BusEvent::OperationMessage(payload) => {
                 self.render_operation_message(payload.as_ref()).await
             }
+            BusEvent::ModelsUpdated(event) => {
+                self.refresh_model_catalog_projection(Some(&event.provider_id));
+                Ok(false)
+            }
             BusEvent::ConfigReloaded => {
                 self.apply_config()?;
                 self.refresh_command_view()?;
                 self.refresh_config_paths().await;
                 self.apply_history_change().await?;
+                self.refresh_model_catalog_projection(None);
                 Ok(false)
             }
+
+
         }
     }
     async fn handle_event_from_loop(
@@ -4497,7 +4604,10 @@ impl Ui {
             }
         };
         self.finish_stream().await?;
-        self.surface.write(kind, &content, false).await?;
+        self.surface
+            .write_operation(kind, &content, false, message.kind)
+            .await?;
+
         Ok(true)
     }
 
@@ -4832,8 +4942,14 @@ impl Ui {
                 }
                 _ => CommandKind::Query,
             },
-            "/model" if invocation.arguments.is_empty() => CommandKind::Query,
-            "/exit" | "/thinking" | "/new" | "/reload" | "/model" => CommandKind::Action,
+            "/model" => match command_argument(invocation, "action") {
+                Some("ls") => CommandKind::Query,
+                Some(_) => CommandKind::Action,
+                None if invocation.arguments.is_empty() => CommandKind::Query,
+                None => CommandKind::Action,
+            },
+            "/exit" | "/thinking" | "/new" | "/reload" => CommandKind::Action,
+
             _ => CommandKind::Query,
         }
     }
@@ -5327,6 +5443,7 @@ impl Ui {
             self.complete_cli_operation_with_message(
                 operation,
                 "session.delete",
+                operation_message_kinds::SESSION_DELETE,
                 ActivityStatus::Failed,
                 Some(target.clone()),
                 message,
@@ -5418,6 +5535,14 @@ impl Ui {
         invocation: CommandInvocation,
         kind: CommandKind,
     ) -> CoreResult<LineOutcome> {
+        if invocation.command_name == "/model" {
+            match command_argument(&invocation, "action") {
+                Some("ls") => return self.list_model_catalog(&invocation).await,
+                Some("refresh") => return self.refresh_model_catalog_command(&invocation).await,
+                _ => {}
+            }
+        }
+
         if invocation.command_name == "/session" {
             return self.dispatch_session_command(invocation, kind).await;
         }
@@ -5571,15 +5696,20 @@ impl Ui {
         kind: &str,
         status: ActivityStatus,
         session_id: Option<SessionId>,
-        message_content: Option<String>,
+        message: Option<(&'static str, String)>,
     ) -> CoreResult<()> {
         let Some(permit) = operation.take_completion() else {
             return Ok(());
         };
-        let (event, message) = match message_content {
-            Some(content) => {
-                let (message, event) =
-                    permit.into_message_and_event(kind.to_string(), status, session_id, content);
+        let (event, message) = match message {
+            Some((message_kind, content)) => {
+                let (message, event) = permit.into_message_and_event(
+                    kind.to_string(),
+                    status,
+                    session_id,
+                    message_kind,
+                    content,
+                );
                 (event, Some(message))
             }
             None => (
@@ -5622,11 +5752,18 @@ impl Ui {
         &mut self,
         operation: OperationContext,
         kind: &str,
+        message_kind: &'static str,
         status: ActivityStatus,
         session_id: Option<SessionId>,
         content: String,
     ) -> CoreResult<()> {
-        self.complete_cli_operation_inner(operation, kind, status, session_id, Some(content))
+        self.complete_cli_operation_inner(
+            operation,
+            kind,
+            status,
+            session_id,
+            Some((message_kind, content)),
+        )
             .await
     }
 
@@ -5636,12 +5773,12 @@ impl Ui {
         kind: &str,
         status: ActivityStatus,
         session_id: Option<SessionId>,
-        message_content: Option<String>,
+        message: Option<(&'static str, String)>,
     ) -> CoreResult<()> {
         let operation_id = operation.operation_id().clone();
         self.active_operations.insert(operation_id.clone());
         let published = self
-            .publish_cli_completion(operation, kind, status, session_id, message_content)
+            .publish_cli_completion(operation, kind, status, session_id, message)
             .await;
         if published.is_ok() {
             let drained = self.drain_operation_boundary().await;
@@ -5826,6 +5963,7 @@ impl Ui {
                 OperationContext::new(operation_id.clone())
                     .with_source(self.operation_source),
                 "session.create",
+                operation_message_kinds::SESSION_CREATE,
                 ActivityStatus::Failed,
                 None,
                 "session creation failed: session controller unavailable".to_string(),
@@ -5871,7 +6009,10 @@ impl Ui {
                 "config.reload",
                 ActivityStatus::Failed,
                 None,
-                Some("configuration reload failed: service unavailable".to_string()),
+                Some((
+                    operation_message_kinds::CONFIG_RELOAD,
+                    "configuration reload failed: service unavailable".to_string(),
+                )),
             )
             .await?;
             let (_, _terminal) = self
@@ -5909,6 +6050,7 @@ impl Ui {
             self.complete_cli_operation_with_message(
                 operation,
                 "session.create",
+                operation_message_kinds::SESSION_CREATE,
                 ActivityStatus::Failed,
                 None,
                 "session creation failed: session controller unavailable".to_string(),
@@ -6005,6 +6147,118 @@ impl Ui {
             .any(|meta| &meta.session_id == session_id)
     }
 
+    async fn list_model_catalog(
+        &mut self,
+        invocation: &CommandInvocation,
+    ) -> CoreResult<LineOutcome> {
+        let provider = command_argument(invocation, "provider");
+        let all = command_argument(invocation, "all").is_some();
+        let snapshot = self
+            .scope
+            .service::<rcode_protocol::ProviderRegistry>()
+            .map_or_else(
+                rcode_protocol::ModelCatalogSnapshot::default,
+                |registry| registry.model_catalog_snapshot(),
+            );
+        let output = rcode_command_contract::model_catalog_output(&snapshot, provider, all);
+        self.write_local_message(LocalMessage::PrivateCommand(output))
+            .await?;
+        self.finish_command().await?;
+        Ok(LineOutcome::Continue)
+    }
+
+    async fn refresh_model_catalog_command(
+        &mut self,
+        invocation: &CommandInvocation,
+    ) -> CoreResult<LineOutcome> {
+        let provider_id = command_argument(invocation, "provider").map(str::to_string);
+        let Some(registry) = self.scope.service::<rcode_protocol::ProviderRegistry>() else {
+            self.write_local_message(LocalMessage::PrivateCommand(CommandOutput::presented(
+                Presentation::message("model catalog is unavailable"),
+                true,
+            )))
+            .await?;
+            self.finish_command().await?;
+            return Ok(LineOutcome::Continue);
+        };
+        let current_snapshot = registry.model_catalog_snapshot();
+        if provider_id.as_ref().is_some_and(|provider_id| {
+            !current_snapshot
+                .providers
+                .iter()
+                .any(|provider| provider.provider_id == *provider_id)
+        }) {
+            let output = rcode_command_contract::model_catalog_output(
+                &current_snapshot,
+                provider_id.as_deref(),
+                false,
+            );
+            self.write_local_message(LocalMessage::PrivateCommand(output))
+                .await?;
+            self.finish_command().await?;
+            return Ok(LineOutcome::Continue);
+        }
+
+        let operation_id = self.issue_operation_id()?;
+        let Some(permit) = self.control.try_admit() else {
+            self.finish_command().await?;
+            return Ok(LineOutcome::Continue);
+        };
+        self.active_operations.insert(operation_id.clone());
+        let operation =
+            OperationContext::new(operation_id).with_source(self.operation_source);
+        let scope = self.scope.clone();
+        let refresh = registry.refresh_model_catalog(&scope, provider_id.as_deref());
+        let refresh_result = self.await_with_events(refresh).await;
+        let (status, summary, event_error) = match refresh_result {
+            Ok(Ok(snapshot)) => {
+                let (status, summary) = snapshot.refresh_summary();
+                (status, summary, None)
+            }
+            Ok(Err(CoreError::Cancelled)) => (
+                ActivityStatus::Cancelled,
+                "Model catalog refresh cancelled.".to_string(),
+                None,
+            ),
+            Ok(Err(_)) => (
+                ActivityStatus::Failed,
+                "Model catalog refresh failed.".to_string(),
+                None,
+            ),
+            Err(error) => {
+                let cancelled = matches!(&error, CoreError::Cancelled);
+                (
+                    if cancelled {
+                        ActivityStatus::Cancelled
+                    } else {
+                        ActivityStatus::Failed
+                    },
+                    if cancelled {
+                        "Model catalog refresh cancelled.".to_string()
+                    } else {
+                        "Model catalog refresh failed.".to_string()
+                    },
+                    Some(error),
+                )
+            }
+        };
+        self.complete_cli_operation_with_message(
+            operation,
+            "model.catalog.refresh",
+            operation_message_kinds::MODEL_CATALOG_REFRESH,
+            status,
+            None,
+            summary,
+        )
+        .await?;
+        drop(permit);
+        self.finish_command().await?;
+        if let Some(error) = event_error {
+            return Err(error);
+        }
+        Ok(LineOutcome::Continue)
+    }
+
     // Spec: CLI-API-06
     async fn update_model(
         &mut self,
@@ -6029,6 +6283,7 @@ impl Ui {
                 self.complete_cli_operation_with_message(
                     operation,
                     "session.update_model",
+                    operation_message_kinds::SESSION_MODEL_UPDATE,
                     ActivityStatus::NoOp,
                     None,
                     "session model update skipped: no session is focused".to_string(),
@@ -6088,6 +6343,7 @@ impl Ui {
                                 self.complete_cli_operation_with_message(
                                     operation,
                                     "session.update_model",
+                                    operation_message_kinds::SESSION_MODEL_UPDATE,
                                     ActivityStatus::Failed,
                                     Some(session.session_id.clone()),
                                     message,
@@ -6115,6 +6371,7 @@ impl Ui {
                             self.complete_cli_operation_with_message(
                                 operation,
                                 "session.update_model",
+                                operation_message_kinds::SESSION_MODEL_UPDATE,
                                 ActivityStatus::Failed,
                                 Some(session.session_id.clone()),
                                 message,
@@ -6140,6 +6397,7 @@ impl Ui {
                                 self.complete_cli_operation_with_message(
                                     operation,
                                     "session.update_model",
+                                    operation_message_kinds::SESSION_MODEL_UPDATE,
                                     ActivityStatus::Failed,
                                     Some(session.session_id.clone()),
                                     message,
@@ -6176,6 +6434,7 @@ impl Ui {
             self.complete_cli_operation_with_message(
                 operation,
                 "session.update_model",
+                operation_message_kinds::SESSION_MODEL_UPDATE,
                 ActivityStatus::Failed,
                 Some(session.session_id.clone()),
                 message,

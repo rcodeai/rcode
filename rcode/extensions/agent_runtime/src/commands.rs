@@ -5,13 +5,13 @@
 use async_trait::async_trait;
 use rcode_core::{CoreError, CoreResult, Scope};
 use rcode_command_contract::{
-    model_command_spec, new_command_spec, new_session_arguments,
+    model_catalog_output, model_command_spec, new_command_spec, new_session_arguments,
 };
 use rcode_protocol::{
     session_metadata_keys, ActivityStatus, CommandContext, CommandFeedback, CommandInvocation,
     CommandKind, CommandOutput, CommandRegistry, CommandSpec, ModelFieldPatch, ModelSpec,
-    OperationContext, OperationId, OperationResult, SessionController, SessionId, SessionMeta,
-    SessionModelPatch, SharedCommand, StoreModelPatchOutcome,
+    OperationContext, OperationId, OperationResult, ProviderRegistry, SessionController, SessionId,
+    SessionMeta, SessionModelPatch, SharedCommand, StoreModelPatchOutcome,
 };
 use serde_json::Map;
 use std::collections::BTreeMap;
@@ -19,7 +19,7 @@ use std::future::Future;
 use std::sync::{Arc, OnceLock};
 
 const MODEL_USAGE: &str =
-    "usage: /model [<provider/model[:level]> [fallback1 ...] | fallbacks <spec1,spec2,...|clear> | reset]";
+    "usage: /model [<provider/model:level> [fallback1 ...] | fallbacks <spec1,spec2,...|clear> | reset]";
 
 pub(crate) fn register(registry: &CommandRegistry) -> CoreResult<()> {
     registry.register(Arc::new(NewCommand::new()))?;
@@ -120,6 +120,69 @@ async fn complete_action(
         summary_session_id,
     )
     .await;
+}
+
+fn command_root_scope(scope: &Scope) -> Option<Scope> {
+    scope
+        .service::<crate::runtime::RuntimeServiceBinding>()
+        .and_then(|service| service.upgrade_for_roles().ok())
+        .map(|runtime| runtime.root.clone())
+        .or_else(|| (scope.parent_id().is_none()).then(|| scope.clone()))
+}
+
+// Spec: AGT-API-09, PROTO-API-05, PROTO-API-12
+async fn complete_model_catalog_refresh(
+    activity_scope: &Scope,
+    root_scope: Option<&Scope>,
+    operation: OperationContext,
+    status: ActivityStatus,
+    content: String,
+) {
+    let Some(permit) = operation.take_completion() else {
+        return;
+    };
+    let (message, activity) = permit.into_message_and_event(
+        rcode_protocol::operation_message_kinds::MODEL_CATALOG_REFRESH.to_string(),
+        status,
+        None,
+        rcode_protocol::operation_message_kinds::MODEL_CATALOG_REFRESH,
+        content,
+    );
+    let owner_scope = root_scope.unwrap_or(activity_scope);
+    if let Err(error) = message.publish(owner_scope).await {
+        tracing::warn!(
+            topic = rcode_protocol::topics::OPERATION_MESSAGE.name(),
+            %error,
+            "failed to publish agent runtime model catalog refresh message"
+        );
+    }
+    if let Err(error) = owner_scope
+        .event_bus()
+        .publish(
+            &rcode_protocol::topics::ACTIVITY_COMPLETED,
+            owner_scope,
+            crate::SOURCE,
+            None,
+            activity,
+        )
+        .await
+    {
+        tracing::warn!(
+            topic = rcode_protocol::topics::ACTIVITY_COMPLETED.name(),
+            %error,
+            "failed to publish agent runtime model catalog activity completion"
+        );
+    }
+}
+
+fn model_catalog_refresh_error(error: &CoreError) -> (ActivityStatus, &'static str) {
+    match error {
+        CoreError::Cancelled => (
+            ActivityStatus::Cancelled,
+            "Model catalog refresh cancelled.",
+        ),
+        _ => (ActivityStatus::Failed, "Model catalog refresh failed."),
+    }
 }
 
 fn model_patch(
@@ -328,7 +391,9 @@ impl SharedCommand for ModelCommand {
     }
 
     fn kind(&self, invocation: &CommandInvocation) -> CommandKind {
-        if invocation.arguments.is_empty() {
+        if invocation.arguments.is_empty()
+            || argument_value(invocation, "action") == Some("ls")
+        {
             CommandKind::Query
         } else {
             CommandKind::Action
@@ -363,7 +428,72 @@ impl SharedCommand for ModelCommand {
             return Ok(command_output(model_info(&session), false));
         }
 
+        if argument_value(invocation, "action") == Some("ls") {
+            let Some(root_scope) = command_root_scope(scope) else {
+                return Ok(command_output("model catalog is unavailable", true));
+            };
+            let Some(providers) = root_scope.service::<ProviderRegistry>() else {
+                return Ok(command_output("model catalog is unavailable", true));
+            };
+            return Ok(model_catalog_output(
+                &providers.model_catalog_snapshot(),
+                argument_value(invocation, "provider"),
+                argument_value(invocation, "all") == Some("--all"),
+            ));
+        }
+
         let operation = require_operation(operation)?;
+        if argument_value(invocation, "action") == Some("refresh") {
+            let root_scope = command_root_scope(scope);
+            let refresh_result = match root_scope
+                .as_ref()
+                .and_then(|root_scope| root_scope.service::<ProviderRegistry>())
+            {
+                Some(providers) => {
+                    providers
+                        .refresh_model_catalog(scope, argument_value(invocation, "provider"))
+                        .await
+                }
+                None => Err(CoreError::ServiceMissing(
+                    "rcode_protocol::ProviderRegistry",
+                )),
+            };
+            return match refresh_result {
+                Ok(snapshot) => {
+                    let (status, summary) = snapshot.refresh_summary();
+                    complete_model_catalog_refresh(
+                        scope,
+                        root_scope.as_ref(),
+                        operation,
+                        status,
+                        summary.clone(),
+                    )
+                    .await;
+                    Ok(command_output(
+                        summary,
+                        matches!(
+                            status,
+                            ActivityStatus::Failed
+                                | ActivityStatus::Partial
+                                | ActivityStatus::Cancelled
+                        ),
+                    ))
+                }
+                Err(error) => {
+                    let (status, summary) = model_catalog_refresh_error(&error);
+                    complete_model_catalog_refresh(
+                        scope,
+                        root_scope.as_ref(),
+                        operation,
+                        status,
+                        summary.to_string(),
+                    )
+                    .await;
+                    Err(error)
+                }
+            };
+        }
+
         let Some(session_id) = ctx.session_id.clone() else {
             complete_action(
                 scope,

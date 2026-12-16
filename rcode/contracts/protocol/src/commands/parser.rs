@@ -251,7 +251,49 @@ fn valid_long_option(long: &str) -> bool {
     bytes.next().is_some_and(|byte| byte.is_ascii_alphabetic())
         && bytes.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
 }
+fn valid_description(description: &str) -> bool {
+    !description.trim().is_empty() && !description.chars().any(char::is_control)
+}
+
+fn validate_fixed_kind(kind: &CommandArgKind) -> Result<(), &'static str> {
+    match kind {
+        CommandArgKind::Literal {
+            value,
+            description,
+        } => {
+            if value.is_empty() {
+                return Err("literal values must be non-empty");
+            }
+            if !valid_description(description) {
+                return Err("literal descriptions must be non-empty and control-free");
+            }
+        }
+        CommandArgKind::Choice { values } => {
+            if values.is_empty() {
+                return Err("choice values must be non-empty");
+            }
+            let mut unique_values = HashSet::with_capacity(values.len());
+            for choice in values {
+                if choice.value.is_empty() {
+                    return Err("choice values must be non-empty");
+                }
+                if !valid_description(&choice.description) {
+                    return Err("choice descriptions must be non-empty and control-free");
+                }
+                if !unique_values.insert(choice.value.as_str()) {
+                    return Err("choice values must be unique");
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 pub(super) fn validate_spec(spec: &CommandSpec) -> Result<(), &'static str> {
+    if !valid_description(&spec.summary) {
+        return Err("command summary must be non-empty and contain no control characters");
+    }
     if spec.grammar.alternatives.is_empty() {
         return Err("command grammar must contain at least one alternative");
     }
@@ -276,27 +318,15 @@ pub(super) fn validate_spec(spec: &CommandSpec) -> Result<(), &'static str> {
             if argument.candidate_source.is_some() && is_remainder {
                 return Err("completion sources require a token-valued argument");
             }
-            match &argument.kind {
-                CommandArgKind::Literal { value } if value.is_empty() => {
-                    return Err("literal values must be non-empty");
-                }
-                CommandArgKind::Choice { values } => {
-                    if values.is_empty() || values.iter().any(String::is_empty) {
-                        return Err("choice values must be non-empty");
-                    }
-                    for (value_index, value) in values.iter().enumerate() {
-                        if values[..value_index].contains(value) {
-                            return Err("choice values must be unique");
-                        }
-                    }
-                }
-                _ => {}
-            }
+            validate_fixed_kind(&argument.kind)?;
         }
         let mut option_names = HashSet::with_capacity(alternative.options.len());
         let mut long_names = HashSet::with_capacity(alternative.options.len());
         let mut short_names = HashSet::with_capacity(alternative.options.len());
         for option in &alternative.options {
+            if !valid_description(&option.description) {
+                return Err("option descriptions must be non-empty and control-free");
+            }
             if option.name.is_empty()
                 || names.contains(option.name.as_str())
                 || !option_names.insert(option.name.as_str())
@@ -312,27 +342,13 @@ pub(super) fn validate_spec(spec: &CommandSpec) -> Result<(), &'static str> {
                 }
             }
             if let CommandOptionArity::Value { kind, .. } = &option.arity {
-                match kind {
-                    CommandArgKind::FreeTextRemainder | CommandArgKind::RawRemainder => {
-                        return Err("option values must be one token");
-                    }
-                    CommandArgKind::Literal { value } if value.is_empty() => {
-                        return Err("literal values must be non-empty");
-                    }
-                    CommandArgKind::Choice { values }
-                        if values.is_empty() || values.iter().any(String::is_empty) =>
-                    {
-                        return Err("choice values must be non-empty");
-                    }
-                    CommandArgKind::Choice { values } => {
-                        for (value_index, value) in values.iter().enumerate() {
-                            if values[..value_index].contains(value) {
-                                return Err("choice values must be unique");
-                            }
-                        }
-                    }
-                    _ => {}
+                if matches!(
+                    kind,
+                    CommandArgKind::FreeTextRemainder | CommandArgKind::RawRemainder
+                ) {
+                    return Err("option values must be one token");
                 }
+                validate_fixed_kind(kind)?;
             }
         }
     }
@@ -592,8 +608,10 @@ fn has_invalid_option_before_raw(
 pub(super) fn matches_kind(kind: &CommandArgKind, value: &str) -> bool {
     match kind {
         CommandArgKind::Token | CommandArgKind::SessionId => true,
-        CommandArgKind::Literal { value: literal } => value == literal,
-        CommandArgKind::Choice { values } => values.iter().any(|choice| choice == value),
+        CommandArgKind::Literal { value: literal, .. } => value == literal,
+        CommandArgKind::Choice { values } => {
+            values.iter().any(|choice| choice.value == value)
+        }
         CommandArgKind::FreeTextRemainder | CommandArgKind::RawRemainder => false,
     }
 }
@@ -621,9 +639,9 @@ pub(super) fn word_matches(
 pub(super) fn prefix_matches(kind: &CommandArgKind, prefix: &str) -> bool {
     match kind {
         CommandArgKind::Token | CommandArgKind::SessionId => true,
-        CommandArgKind::Literal { value } => value.starts_with(prefix),
+        CommandArgKind::Literal { value, .. } => value.starts_with(prefix),
         CommandArgKind::Choice { values } => {
-            values.iter().any(|value| value.starts_with(prefix))
+            values.iter().any(|choice| choice.value.starts_with(prefix))
         }
         CommandArgKind::FreeTextRemainder | CommandArgKind::RawRemainder => true,
     }
@@ -758,7 +776,9 @@ fn reaches_literal_slot(
 
 fn literal_matches(kind: &CommandArgKind, value: &str, prefix: bool) -> bool {
     match kind {
-        CommandArgKind::Literal { value: literal } => {
+        CommandArgKind::Literal {
+            value: literal, ..
+        } => {
             if prefix {
                 literal.starts_with(value)
             } else {
@@ -767,9 +787,9 @@ fn literal_matches(kind: &CommandArgKind, value: &str, prefix: bool) -> bool {
         }
         CommandArgKind::Choice { values } => values.iter().any(|choice| {
             if prefix {
-                choice.starts_with(value)
+                choice.value.starts_with(value)
             } else {
-                choice == value
+                choice.value == value
             }
         }),
         _ => false,

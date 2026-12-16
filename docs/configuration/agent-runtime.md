@@ -9,13 +9,15 @@ description: Configure model requests, tool loops, sessions, and subagents.
 
 The default provider is an ID, not a protocol kind. It must match a configured provider such as `[llm_providers.providers.openai]`; see [LLM providers](/configuration/llm-providers).
 
+`default_provider` and `default_model` remain separate configuration fields: they are not parsed as a complete model target. Other complete model-target strings, including fallback and role values, use the strict `provider/model:level` syntax described below.
+
 ## Fields and defaults
 
 | Field | Default | What it changes and constraints |
 | --- | --- | --- |
 | `default_provider` | `"openai"` | Provider **ID** used for turns unless a session/runtime override chooses another one. Configure that ID in the provider registry; the name of the provider `kind` is not a substitute for the ID. |
-| `default_model` | `"gpt-4o-mini"` | Model name sent to the selected provider. Use a model name supported by that provider. |
-| `fallback_models` | `[]` | Ordered fallback targets used when a session has no session-specific fallback list. Each target uses `provider/model[:thinking_level]` and must name a configured provider ID and supported model. The runtime tries the next candidate only if the current candidate fails before emitting a text delta; a failure after streaming begins ends the turn without switching. Hot-reloadable (`AGT-API-02`, `AGT-ACC-15`). |
+| `default_model` | `"gpt-4o-mini"` | Model name sent to the selected provider ID. This remains separate from `default_provider` and is not a complete `provider/model:level` target. |
+| `fallback_models` | `[]` | Ordered fallback targets used when a session has no session-specific fallback list. Each target must be a complete `provider/model:level` string naming a configured provider ID and supported model. The runtime tries the next candidate only if the current candidate fails before emitting a text delta; a failure after streaming begins ends the turn without switching. Hot-reloadable (`AGT-API-02`, `AGT-ACC-15`). |
 | `system_prompt` | `None` | Optional system instruction sent with model requests. Omit it to add no agent-level system prompt. |
 | `temperature` | `None` | Optional sampling temperature sent to the provider. Omit it to leave the parameter unset and let provider behavior apply; accepted numeric range is provider-specific. |
 | `max_tokens` | `None` | Optional output-token limit sent to the provider. Omit it to leave the parameter unset; any provider-specific fallback or maximum still applies. |
@@ -41,7 +43,7 @@ This complete example includes every field. Replace `default_provider` and `defa
 [agent_runtime]
 default_provider = "openai"
 default_model = "gpt-4o-mini"
-fallback_models = ["openai/gpt-4o"]
+fallback_models = ["openai/gpt-4o:default"]
 system_prompt = "You are a helpful assistant. Ask for clarification when a request is ambiguous."
 temperature = 0.2
 max_tokens = 2048
@@ -62,6 +64,15 @@ model = "openai/gpt-4o-mini:low"
 allowed_tools = ["read_file"]
 max_iterations = 6
 ```
+
+
+## Model target syntax and thinking levels
+
+Every complete model target uses `provider/model:level`. The parser splits at the first `/` and the final `:`, and requires a nonempty provider, model, and level; a target without the final colon and level is invalid. This applies to global and role fallback entries, role overrides, session model metadata, command and RPC inputs, and custom-subagent inputs.
+
+Accepted levels are `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, and `max`. `auto` and `default` are aliases for an unspecified upstream thinking level and are canonicalized as `:default`; they are not aliases for `none`. An explicit `:default` on a subagent target clears inherited thinking instead of inheriting the parent's level. The typed request field remains `Option<ThinkingLevel>`: unspecified/default and explicit `none` stay distinct.
+
+The split `default_provider` and `default_model` fields retain their existing defaults and semantics; the runtime combines them without an explicit thinking level. They are not changed into a single target string. Model catalog rows can help discover names but do not authorize or reject targets. Suffixless legacy values in stored session metadata or restored checkpoints are rejected; rcode does not migrate them or infer a model whitelist (`PROTO-API-01`, `AGT-API-02`).
 
 ## Reload behavior
 

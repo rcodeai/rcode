@@ -20,6 +20,8 @@ For `rcode-chatbot` and `rcode-daemon`, add provider entries to the default `~/.
 | `providers` | Map of provider ID to entry; defaults to `{}`. | Each key is the ID used by `agent_runtime.default_provider`. IDs must not be blank. Only entries in this map are registered by this extension. |
 | `kind` | Required string in each entry; no default. | Selects the adapter: `"openai"` (OpenAI Responses), `"anthropic"` (Anthropic Messages), `"openai_compat"` (OpenAI-compatible Chat Completions), or `"deepseek_responses"` (DeepSeek Responses). The kind must be enabled in the build. |
 | `base_url` | Optional string. | Defaults to `https://api.openai.com/v1` for `openai`, `https://api.anthropic.com/v1` for `anthropic`, and `https://api.deepseek.com` for `deepseek_responses`. `openai_compat` has no built-in URL, so it must be set explicitly. The URL must be absolute, use `http` or `https`, and include a host. The adapter appends its API endpoint to this base URL. |
+| `auto_discover` | Optional Boolean; omitted by default. | Controls automatic startup and periodic discovery. Omission uses the safe built-in endpoint rule described below; `true` opts in on a discovery-capable provider, and `false` disables automatic discovery without disabling an explicit refresh. |
+| `models` | Array of model metadata objects; `[]`. | Manually supplied safe catalog rows. Each requires an exact `id`; optional fields are `display_name`, `context_window`, `max_output_tokens`, `thinking_levels`, `vision`, and `tool_calling`. |
 | `api_key` | Optional string. | Literal API key or command-backed value; used as a fallback when no applicable environment variable supplies a non-empty key. A leading `!` follows the [string command rules](/configuration/). |
 | `api_key_env` | Optional string. | Names the environment variable containing the API key. A non-empty value in that variable always overrides `api_key`. When omitted, `openai` reads `OPENAI_API_KEY`, `anthropic` reads `ANTHROPIC_API_KEY`, and `deepseek_responses` reads `DEEPSEEK_API_KEY`; `openai_compat` has no default key variable. A custom name must not be blank. |
 | `chat_protocol` | Optional string; valid only for `openai_compat`; defaults to `"generic"`. | Selects the Chat Completions dialect: `"generic"`, `"deepseek"`, or `"kimi"`. DeepSeek and Kimi Chat must be opted into explicitly; rcode does not infer them from provider ID, model, or URL. |
@@ -32,6 +34,29 @@ For `rcode-chatbot` and `rcode-daemon`, add provider entries to the default `~/.
 A provider entry with `kind = "openai_compat"` must specify its own `base_url`; the other three kinds can use their built-in endpoint and environment-variable defaults. A missing or unsupported kind or `chat_protocol`, a kind disabled in the binary, an invalid URL, a zero provider timeout, an empty `api_key_env` or `native_context_scope`, or an invalid header rejects the configuration.
 
 `kind = "openai"` selects OpenAI Responses, not Chat Completions. If an existing `openai` entry targeted a Chat Completions endpoint, change its kind to `openai_compat`, set that endpoint's `base_url`, and set `chat_protocol` only when selecting a DeepSeek or Kimi Chat dialect. Omitting `chat_protocol` selects generic Chat Completions.
+
+
+## Model catalog and discovery
+
+Each provider can supply manual `models` metadata. The `id` is the exact provider model identifier, not a complete model target. Optional metadata is limited to plain inert `display_name`, positive `context_window` and `max_output_tokens`, known `thinking_levels`, and the `vision` and `tool_calling` flags. IDs must be nonempty, unique within that provider, and contain no control characters; `display_name` also rejects control characters, and unknown fields are rejected. For a matching ID, manual values take precedence over remote metadata, and successful discovery may fill only missing known fields. Manual-only rows remain available when discovery is disabled or unsupported. Catalog presence is never a model whitelist.
+
+For example, a custom gateway can publish known metadata without enabling background network discovery:
+
+```toml
+[llm_providers.providers.team-gateway]
+kind = "openai_compat"
+base_url = "https://llm.example.internal/v1"
+auto_discover = false
+models = [
+  { id = "example-model", display_name = "Example Model", context_window = 128000, max_output_tokens = 8192, thinking_levels = ["low", "high"], vision = true, tool_calling = true },
+]
+```
+
+Automatic discovery is enabled by default only for a discovery-capable built-in provider using its unmodified built-in official endpoint. Writing `base_url` explicitly makes it a custom route even when its text matches the built-in URL; `openai_compat` and third-party providers do not discover automatically by default. Set `auto_discover = true` to opt that provider into automatic startup and periodic discovery when its adapter supports listing. `false` disables that background work but still permits an explicit refresh.
+
+Automatic discovery starts asynchronously after restore, not during initialization, configuration validation, or provider construction, and the runtime refreshes its 30-minute catalog cache periodically. `/model ls`, `provider.list`, `model.list`, and completion read the committed snapshot and do not make provider requests. `/model refresh [<provider>]` and daemon `model.refresh` are explicit session-independent actions; they may query any enabled discovery-capable provider, including one with a custom endpoint, regardless of `auto_discover`.
+
+Built-in discovery uses an authenticated relative `GET models` request under the configured provider base path and follows Anthropic pagination. Catalog snapshots and notifications contain only safe known model metadata; they never expose credentials, headers, endpoint URLs, raw provider responses, or arbitrary remote fields. The catalog is process-local and is not checkpointed.
 
 ## How provider routing and credentials work
 

@@ -3,9 +3,10 @@
 //! Spec: PROTO-API-05, PROTO-DEC-02, PROTO-DEC-03
 
 use crate::{
-    DialogMessage, FinishReason, LlmPromptCacheResponse, LlmPromptCacheStream, PromptCacheContext,
-    Role, ThinkingLevel, TokenUsage, ToolCallRequest, ToolDefinition,
-    PROVIDER_CONTINUATION_KEY, THINKING_DISPLAY_KEY,
+    DialogMessage, FinishReason, LlmPromptCacheResponse, LlmPromptCacheStream, ModelCatalogProducer,
+    ModelCatalogSnapshot, ModelCatalogStatus, ProviderModelCatalog, PromptCacheContext, Role,
+    ThinkingLevel, TokenUsage, ToolCallRequest, ToolDefinition, PROVIDER_CONTINUATION_KEY,
+    THINKING_DISPLAY_KEY,
 };
 use crate::domain::DebugSafeExtra;
 use futures_core::Stream;
@@ -348,6 +349,10 @@ pub trait LlmProvider: Send + Sync {
             candidate: None,
         })
     }
+    /// Optional remote model discovery. `None` means unsupported; an empty vector is a successful empty result.
+    async fn list_models(&self, _scope: &Scope) -> CoreResult<Option<Vec<crate::ProviderModelInfo>>> {
+        Ok(None)
+    }
 }
 
 /// Thread-safe registry of enabled LLM providers and their startup-declared owners.
@@ -362,11 +367,15 @@ struct ProviderRegistryInner {
     state: RwLock<ProviderRegistryState>,
 }
 
+type ModelCatalogWake = dyn Fn() + Send + Sync;
+
 #[derive(Default)]
 struct ProviderRegistryState {
     plugin_providers: HashMap<String, Option<Arc<dyn LlmProvider>>>,
     configured_providers: HashMap<String, Arc<dyn LlmProvider>>,
     configured_owner_claimed: bool,
+    catalog_producer: Option<std::sync::Weak<dyn ModelCatalogProducer>>,
+    catalog_watchers: Vec<std::sync::Weak<ModelCatalogWake>>,
 }
 
 /// Opaque, registry-bound authority for one permanently reserved plugin provider ID.
@@ -384,6 +393,94 @@ fn provider_registry_error(message: &'static str) -> CoreError {
     CoreError::External {
         extension: "rcode-protocol".to_string(),
         message: message.to_string(),
+    }
+}
+fn enabled_providers_from_state(
+    state: &ProviderRegistryState,
+) -> Vec<(String, Arc<dyn LlmProvider>)> {
+    let mut providers: Vec<_> = state
+        .configured_providers
+        .iter()
+        .map(|(id, provider)| (id.clone(), Arc::clone(provider)))
+        .collect();
+    providers.extend(state.plugin_providers.iter().filter_map(|(id, provider)| {
+        provider
+            .as_ref()
+            .map(|provider| (id.clone(), Arc::clone(provider)))
+    }));
+    providers.sort_by(|left, right| left.0.cmp(&right.0));
+    providers
+}
+
+fn unsupported_catalog_snapshot(
+    providers: &[(String, Arc<dyn LlmProvider>)],
+) -> ModelCatalogSnapshot {
+    ModelCatalogSnapshot {
+        providers: providers
+            .iter()
+            .map(|(provider_id, _)| ProviderModelCatalog {
+                provider_id: provider_id.clone(),
+                status: ModelCatalogStatus::Unsupported,
+                generation: None,
+                models: Vec::new(),
+                refreshed_at_ms: None,
+            })
+            .collect(),
+    }
+}
+
+fn same_enabled_provider_instances(
+    before: &[(String, Arc<dyn LlmProvider>)],
+    after: &[(String, Arc<dyn LlmProvider>)],
+    provider_id: &str,
+) -> bool {
+    let Some((_, previous)) = before.iter().find(|(id, _)| id == provider_id) else {
+        return false;
+    };
+    let Some((_, current)) = after.iter().find(|(id, _)| id == provider_id) else {
+        return false;
+    };
+    Arc::ptr_eq(previous, current)
+}
+
+fn retain_current_catalog_instances(
+    mut snapshot: ModelCatalogSnapshot,
+    before: &[(String, Arc<dyn LlmProvider>)],
+    after: &[(String, Arc<dyn LlmProvider>)],
+) -> ModelCatalogSnapshot {
+    snapshot.providers.retain(|catalog| {
+        same_enabled_provider_instances(before, after, &catalog.provider_id)
+    });
+    snapshot
+        .providers
+        .sort_by(|left, right| left.provider_id.cmp(&right.provider_id));
+    snapshot
+}
+
+fn provider_catalog_weak(
+    state: &ProviderRegistryState,
+) -> Option<std::sync::Weak<dyn ModelCatalogProducer>> {
+    state.catalog_producer.as_ref().map(std::sync::Weak::clone)
+}
+fn notify_model_catalog_watchers(inner: &ProviderRegistryInner) {
+    let callbacks = {
+        let mut state = inner
+            .state
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut callbacks = Vec::with_capacity(state.catalog_watchers.len());
+        state.catalog_watchers.retain(|watcher| {
+            if let Some(callback) = watcher.upgrade() {
+                callbacks.push(callback);
+                true
+            } else {
+                false
+            }
+        });
+        callbacks
+    };
+    for callback in callbacks {
+        callback();
     }
 }
 
@@ -480,6 +577,153 @@ impl ProviderRegistry {
         ids.sort();
         ids
     }
+    /// Returns one coherent, sorted snapshot of enabled provider instance IDs and handles.
+    pub fn enabled_providers(&self) -> Vec<(String, Arc<dyn LlmProvider>)> {
+        let state = self
+            .inner
+            .state
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        enabled_providers_from_state(&state)
+    }
+
+    /// Runs a synchronous callback only while the exact provider instance remains enabled.
+    ///
+    /// The callback must not await, perform I/O, reenter this registry, or publish events.
+    /// Spec: PROTO-API-05
+    pub fn with_current_provider<R>(
+        &self,
+        id: &str,
+        expected: &Arc<dyn LlmProvider>,
+        f: impl FnOnce() -> R,
+    ) -> Option<R> {
+        let state = self
+            .inner
+            .state
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        let provider = state
+            .plugin_providers
+            .get(id)
+            .and_then(Option::as_ref)
+            .or_else(|| state.configured_providers.get(id))?;
+        if !Arc::ptr_eq(provider, expected) {
+            return None;
+        }
+        Some(f())
+    }
+
+    /// Registers a weak, process-local catalog invalidation callback.
+    ///
+    /// The callback should be nonblocking and only schedule a snapshot reread. Retaining `wake`
+    /// keeps the subscription live; dropping it unsubscribes.
+    /// Spec: PROTO-API-05
+    pub fn watch_model_catalog(&self, wake: &Arc<dyn Fn() + Send + Sync>) {
+        let mut state = self
+            .inner
+            .state
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut already_registered = false;
+        state.catalog_watchers.retain(|watcher| {
+            let Some(callback) = watcher.upgrade() else {
+                return false;
+            };
+            already_registered |= Arc::ptr_eq(&callback, wake);
+            true
+        });
+        if !already_registered {
+            state.catalog_watchers.push(Arc::downgrade(wake));
+        }
+    }
+
+    /// Signals local catalog subscribers after a producer changes its visible projection.
+    ///
+    /// Callbacks run after registry locks are released. This does not publish an event.
+    /// Spec: PROTO-API-05
+    pub fn notify_model_catalog_changed(&self) {
+        notify_model_catalog_watchers(&self.inner);
+    }
+
+    /// Returns the process-wide catalog snapshot without performing provider I/O.
+    pub fn model_catalog_snapshot(&self) -> ModelCatalogSnapshot {
+        let (enabled, producer) = {
+            let state = self
+                .inner
+                .state
+                .read()
+                .unwrap_or_else(PoisonError::into_inner);
+            (
+                enabled_providers_from_state(&state),
+                provider_catalog_weak(&state).and_then(|producer| producer.upgrade()),
+            )
+        };
+        let Some(producer) = producer else {
+            return unsupported_catalog_snapshot(&enabled);
+        };
+        let snapshot = producer.snapshot();
+        let current = self.enabled_providers();
+        retain_current_catalog_instances(snapshot, &enabled, &current)
+    }
+
+    /// Refreshes one enabled provider instance or all enabled instances through the installed owner.
+    pub async fn refresh_model_catalog(
+        &self,
+        scope: &Scope,
+        provider_id: Option<&str>,
+    ) -> CoreResult<ModelCatalogSnapshot> {
+        let (enabled, producer) = {
+            let state = self
+                .inner
+                .state
+                .read()
+                .unwrap_or_else(PoisonError::into_inner);
+            (
+                enabled_providers_from_state(&state),
+                provider_catalog_weak(&state).and_then(|producer| producer.upgrade()),
+            )
+        };
+        let expected_provider = provider_id.and_then(|id| {
+            enabled
+                .iter()
+                .find(|(enabled_id, _)| enabled_id == id)
+                .map(|(_, provider)| provider)
+        });
+        if provider_id.is_some() && expected_provider.is_none() {
+            return Err(provider_registry_error("provider is not enabled"));
+        }
+        let Some(producer) = producer else {
+            if let (Some(provider_id), Some(expected)) = (provider_id, expected_provider) {
+                let mut snapshot = unsupported_catalog_snapshot(&enabled);
+                snapshot
+                    .providers
+                    .retain(|catalog| catalog.provider_id == provider_id);
+                return Ok(self
+                    .with_current_provider(provider_id, expected, || snapshot)
+                    .unwrap_or_default());
+            }
+            return Ok(unsupported_catalog_snapshot(&enabled));
+        };
+        let snapshot = producer.refresh(scope, provider_id).await?;
+        if let (Some(provider_id), Some(expected)) = (provider_id, expected_provider) {
+            let selected = ModelCatalogSnapshot {
+                providers: snapshot
+                    .providers
+                    .into_iter()
+                    .filter(|catalog| catalog.provider_id == provider_id)
+                    .collect(),
+            };
+            return Ok(self
+                .with_current_provider(provider_id, expected, || selected)
+                .unwrap_or_default());
+        }
+        let current = self.enabled_providers();
+        Ok(retain_current_catalog_instances(
+            snapshot,
+            &enabled,
+            &current,
+        ))
+    }
 }
 
 impl PluginProviderOwner {
@@ -512,6 +756,8 @@ impl PluginProviderOwner {
             return Err(provider_registry_error("plugin provider is already enabled"));
         }
         *slot = Some(provider);
+        drop(state);
+        notify_model_catalog_watchers(&registry);
         Ok(())
     }
 
@@ -538,9 +784,15 @@ impl PluginProviderOwner {
         if slot.is_none() {
             return Err(provider_registry_error("plugin provider is disabled"));
         }
+        let changed = slot
+            .as_ref()
+            .is_some_and(|current| !Arc::ptr_eq(current, &provider));
         let previous = slot.replace(provider);
         drop(state);
         drop(previous);
+        if changed {
+            notify_model_catalog_watchers(&registry);
+        }
         Ok(())
     }
 
@@ -559,8 +811,12 @@ impl PluginProviderOwner {
             .get_mut(&self.id)
             .ok_or_else(|| provider_registry_error("plugin provider reservation is unavailable"))?;
         let previous = slot.take();
+        let changed = previous.is_some();
         drop(state);
         drop(previous);
+        if changed {
+            notify_model_catalog_watchers(&registry);
+        }
         Ok(())
     }
 }
@@ -631,9 +887,49 @@ impl ConfiguredProviderOwner {
                 "provider ID conflicts with a plugin reservation",
             ));
         }
+        let changed = state.configured_providers.len() != configured.len()
+            || configured.iter().any(|(id, provider)| {
+                state.configured_providers.get(id).map_or(true, |current| {
+                    !Arc::ptr_eq(current, provider)
+                })
+            });
         let previous = std::mem::replace(&mut state.configured_providers, configured);
         drop(state);
         drop(previous);
+        if changed {
+            notify_model_catalog_watchers(&registry);
+        }
+        Ok(())
+    }
+    /// Installs the optional process-wide model catalog producer exactly once.
+    pub fn install_catalog(
+        &self,
+        producer: std::sync::Weak<dyn ModelCatalogProducer>,
+    ) -> CoreResult<()> {
+        if producer.upgrade().is_none() {
+            return Err(provider_registry_error("model catalog producer is unavailable"));
+        }
+        let registry = self
+            .registry
+            .upgrade()
+            .ok_or_else(|| provider_registry_error("provider registry no longer exists"))?;
+        let mut state = registry
+            .state
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        if registry.config_store.is_startup_frozen() {
+            return Err(CoreError::ConfigStoreStartupClosed {
+                operation: "install_catalog",
+            });
+        }
+        if state.catalog_producer.is_some() {
+            return Err(provider_registry_error(
+                "model catalog producer has already been installed",
+            ));
+        }
+        state.catalog_producer = Some(producer);
+        drop(state);
+        notify_model_catalog_watchers(&registry);
         Ok(())
     }
 }

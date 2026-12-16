@@ -90,3 +90,7 @@ Each schedule requires `id` (string), `session_id` (string), `interval_secs` (in
 For daemon startup instructions, JSON-RPC methods, and client examples, see the [daemon preset guide](/presets/daemon). The [configuration overview](/configuration/) explains environment overrides and reload behavior.
 
 The shared `/config` command is available through daemon `command.list`, `command.complete`, and `command.execute` on every accepted stream, whether configured or injected. It is a caller-bound command, not a separate editor RPC; the daemon does not authenticate peers, so expose its endpoints only to processes you trust. Save confirmation remains private to the invoking connection; see the [daemon preset guide](/presets/daemon) for presentations and confirmation behavior.
+
+## Model catalog RPC
+
+Catalog access does not add any `[frontend.daemon]` settings. `provider.list` and `model.list` read the committed catalog without contacting providers; `model.refresh` is an explicit, session-independent action that may contact enabled providers whose adapters support discovery. It can reach a configured custom endpoint, so expose the daemon only to trusted clients. Background discovery is controlled by each provider's `auto_discover` policy. See the [daemon JSON-RPC reference](/presets/daemon#model-catalog-methods) and [LLM provider discovery configuration](/configuration/llm-providers#model-catalog-and-discovery).

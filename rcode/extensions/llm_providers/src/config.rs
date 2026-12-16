@@ -7,7 +7,7 @@ use rcode_core::{CoreError, CoreResult, DurationResolver, DurationUnit};
 use secrecy::{ExposeSecret, SecretString};
 use serde::de::{self, MapAccess, Visitor};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 /// Native millisecond duration field resolved before ordinary numeric serde.
@@ -171,6 +171,12 @@ pub struct ProviderEntryConfig {
     /// Optional provider prompt-cache policy; omission keeps existing wire behavior.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_cache: Option<PromptCacheConfig>,
+    /// Automatic model discovery override; `None` defers to provider eligibility policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_discover: Option<bool>,
+    /// Public-safe model metadata supplied manually; an empty list is the default.
+    #[serde(default)]
+    pub models: Vec<rcode_protocol::ProviderModelInfo>,
     /// Single canonical base URL (endpoint path is appended by the adapter). `None` uses the
     /// kind's built-in default; `"openai_compat"` requires an explicit value.
     #[serde(default)]
@@ -208,6 +214,13 @@ impl fmt::Debug for ProviderEntryConfig {
             .field("extra_header_names", &header_names)
             .field("prompt_cache", &self.prompt_cache)
             .finish()
+    }
+}
+
+impl ProviderEntryConfig {
+    /// Returns the configured manual rows for initial catalog publication.
+    pub(crate) fn catalog_models(&self) -> Vec<rcode_protocol::ProviderModelInfo> {
+        self.models.clone()
     }
 }
 
@@ -268,6 +281,46 @@ impl fmt::Debug for ProviderSettings {
     }
 }
 
+
+/// Validates manual catalog rows without normalizing identifiers or allocating copies.
+fn validate_catalog_models(
+    provider_id: &str,
+    models: &[rcode_protocol::ProviderModelInfo],
+) -> Result<(), String> {
+    let mut ids = HashSet::with_capacity(models.len());
+    for (index, model) in models.iter().enumerate() {
+        if model.id.is_empty() || model.id.chars().any(char::is_control) {
+            return Err(format!(
+                "provider '{provider_id}': models[{index}].id must be nonempty and contain no control characters"
+            ));
+        }
+        if !ids.insert(model.id.as_str()) {
+            return Err(format!(
+                "provider '{provider_id}': models[{index}].id duplicates another model id"
+            ));
+        }
+        if model
+            .display_name
+            .as_deref()
+            .is_some_and(|name| name.chars().any(char::is_control))
+        {
+            return Err(format!(
+                "provider '{provider_id}': models[{index}].display_name must not contain control characters"
+            ));
+        }
+        if model.context_window == Some(0) {
+            return Err(format!(
+                "provider '{provider_id}': models[{index}].context_window must be greater than zero"
+            ));
+        }
+        if model.max_output_tokens == Some(0) {
+            return Err(format!(
+                "provider '{provider_id}': models[{index}].max_output_tokens must be greater than zero"
+            ));
+        }
+    }
+    Ok(())
+}
 
 /// Validates the whole `"llm_providers"` section, returning a human-readable rejection reason.
 ///
@@ -330,6 +383,8 @@ pub(crate) fn validate_config(config: &LlmProvidersConfig) -> Result<(), String>
                 "provider '{provider_id}': prompt_cache.scope must not be empty"
             ));
         }
+
+        validate_catalog_models(provider_id, &entry.models)?;
 
         match &entry.base_url {
             Some(base_url) => validate_base_url(provider_id, base_url)?,
@@ -424,7 +479,7 @@ pub(crate) fn resolve_section_value(section: Option<&Value>) -> CoreResult<LlmPr
 
 #[cfg(test)]
 mod tests {
-    use super::{resolve_section_value, ApiKeySource, EnvSource};
+    use super::{resolve_section_value, validate_catalog_models, ApiKeySource, EnvSource};
     use rcode_core::{ConfigDocument, Scope};
     use secrecy::SecretString;
     use serde_json::{json, Value};
@@ -589,4 +644,116 @@ mod tests {
         assert_eq!(deepseek.enabled(), cfg!(feature = "openai-compat"));
         assert!(crate::provider_kind_descriptor("unknown").is_none());
     }
+    fn model_metadata(id: &str) -> rcode_protocol::ProviderModelInfo {
+        rcode_protocol::ProviderModelInfo {
+            id: id.to_string(),
+            display_name: None,
+            context_window: None,
+            max_output_tokens: None,
+            thinking_levels: None,
+            vision: None,
+            tool_calling: None,
+        }
+    }
+
+    #[test]
+    fn provider_model_config_defaults_and_projects_manual_catalog_rows() {
+        let config = resolve_section_value(Some(&json!({
+            "providers": { "openai": { "kind": "openai" } }
+        })))
+        .expect("provider defaults");
+        let entry = &config.providers["openai"];
+        assert_eq!(entry.auto_discover, None);
+        assert!(entry.models.is_empty());
+        assert!(entry.catalog_models().is_empty());
+
+        let serialized = serde_json::to_value(&config).expect("serialize provider defaults");
+        assert!(serialized["providers"]["openai"]
+            .get("auto_discover")
+            .is_none());
+        assert_eq!(serialized["providers"]["openai"]["models"], json!([]));
+
+        let config = resolve_section_value(Some(&json!({
+            "providers": {
+                "custom": {
+                    "kind": "openai",
+                    "auto_discover": false,
+                    "models": [{
+                        "id": " model ",
+                        "display_name": "Manual model",
+                        "context_window": 128000,
+                        "thinking_levels": ["low", "high"],
+                        "vision": true
+                    }]
+                }
+            }
+        })))
+        .expect("manual model metadata");
+        let entry = &config.providers["custom"];
+        assert_eq!(entry.auto_discover, Some(false));
+        assert_eq!(
+            entry.catalog_models(),
+            vec![rcode_protocol::ProviderModelInfo {
+                id: " model ".to_string(),
+                display_name: Some("Manual model".to_string()),
+                context_window: Some(128000),
+                max_output_tokens: None,
+                thinking_levels: Some(vec![
+                    rcode_protocol::ThinkingLevel::Low,
+                    rcode_protocol::ThinkingLevel::High,
+                ]),
+                vision: Some(true),
+                tool_calling: None,
+            }]
+        );
+    }
+
+    #[test]
+    fn provider_model_config_rejects_unknown_fields_and_levels() {
+        for model in [
+            json!({"id": "model", "unknown_metadata": true}),
+            json!({"id": "model", "thinking_levels": ["LOW"]}),
+        ] {
+            let config = json!({
+                "providers": {
+                    "custom": { "kind": "openai", "models": [model] }
+                }
+            });
+            assert!(
+                resolve_section_value(Some(&config)).is_err(),
+                "invalid manual model metadata must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn manual_model_validation_rejects_invalid_ids_metadata_and_limits() {
+        let empty_id = model_metadata("");
+        let mut control_id = model_metadata("model");
+        control_id.id.push('\u{7}');
+        let mut control_display_name = model_metadata("model");
+        control_display_name.display_name = Some("bad\nname".to_string());
+        let mut zero_context_window = model_metadata("model");
+        zero_context_window.context_window = Some(0);
+        let mut zero_max_output_tokens = model_metadata("model");
+        zero_max_output_tokens.max_output_tokens = Some(0);
+        let duplicate_ids = vec![model_metadata("same"), model_metadata("same")];
+        let invalid_cases = [
+            ("empty id", vec![empty_id]),
+            ("control character in id", vec![control_id]),
+            ("duplicate ids", duplicate_ids),
+            ("control character in display name", vec![control_display_name]),
+            ("zero context window", vec![zero_context_window]),
+            ("zero output limit", vec![zero_max_output_tokens]),
+        ];
+
+        for (case, models) in invalid_cases {
+            assert!(
+                validate_catalog_models("provider", &models).is_err(),
+                "{case} must be rejected"
+            );
+        }
+        assert!(validate_catalog_models("provider", &[model_metadata("valid")]).is_ok());
+    }
+
 }

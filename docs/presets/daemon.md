@@ -80,7 +80,10 @@ Read methods return their listed result shape directly. Business actions return 
 | `session.attach` | Required `session_id` (string). | `OperationResult<{ session_id: string, title: string | null }>` for the attached session. |
 | `session.close` | Required `session_id` (string); optional `reason` (string). | `OperationResult<{ closed: boolean }>`; closes live session state only and does not delete stored data. |
 | `session.delete` | Required `session_id` (string) and `confirm: true` (JSON boolean). | `OperationResult<{ session_id, status: "deleted" \| "not_found" \| "closed_but_not_deleted", was_live: boolean }>`; deletion is a separate confirmed action from close. |
-| `session.update_model` | Required `session_id`; optional `model` (`provider/model[:thinking_level]` string or `null`) and `fallbacks` (array of strings in the same format or `null`). | `OperationResult<SessionMeta>`. Omitted fields preserve overrides; explicit `null` clears that override. |
+| `session.update_model` | Required `session_id`; optional `model` (`provider/model:level` string or `null`) and `fallbacks` (array of strings in the same format or `null`). | `OperationResult<SessionMeta>`. Omitted fields preserve overrides; explicit `null` clears that override. Every non-null target requires its final `:level`. |
+| `provider.list` | None; use `{}` or omit `params`. | `{ providers: [{ provider_id, state, model_count }] }`; one safe row for each enabled provider instance. |
+| `model.list` | Optional `provider` (configured provider ID); omission selects all enabled providers. | `{ providers: [{ provider_id, state, models: [{ id, display_name?, context_window?, max_output_tokens?, thinking_levels?, vision?, tool_calling? }] }] }`; unknown model metadata is absent. |
+| `model.refresh` | Optional `provider` (configured provider ID); omission requests refresh for all enabled providers. | `OperationResult<{ providers: [{ provider_id, state, model_count }] }>` with safe aggregate state and counts. |
 | `turn.submit` | Required `session_id` and `input` (strings). | `OperationResult<TurnCompletedEvent>` from the actual terminal execution, including its terminal status, content/error, usage, optional metrics, and matching operation correlation. |
 | `turn.cancel` | Required `session_id` (string); optional `turn_id` (string). | `OperationResult<{ accepted: boolean }>`; `accepted` reports cancellation request admission, not terminal completion. |
 | `turn.metrics.list` | Required `session_id`; optional `after_record_id` (string) and `limit` (integer, default `32`). | Append-ordered `TurnMetricsPage`; `limit` must be in `1..=64`. |
@@ -90,7 +93,7 @@ Read methods return their listed result shape directly. Business actions return 
 | `status.top.unwatch`, `status.bottom.unwatch` | Required `session_id` (string). | `{ "watching": false }` after removing that bar/session watch. |
 | `config.reload` | None; use `{}` or omit `params`. | `OperationResult<{ status: "Applied" \| "Partial" \| "Unchanged", version, pending_paths }>` with the complete sorted pending restart-required paths. |
 | `command.list` | None; use `{}` or omit `params`. | Shared `CommandSpec` descriptors from the registry for every accepted stream, or `[]` if no registry is registered. Frontend-local commands are omitted. |
-| `command.complete` | Required `input`; optional `cursor` (UTF-8 byte offset, default input byte length) and `session_id`. | `CompletionResult` or `null`, using the same registry view as listing and execution. `/config` values are never completions. |
+| `command.complete` | Required `input`; optional `cursor` (UTF-8 byte offset, default input byte length) and `session_id`. | `CompletionResult` or `null`, using the same registry view as listing and execution. `/config` values are never completions; `/model` uses the shared staged provider/model/level projection and cached catalog, without provider I/O. |
 | `command.execute` | Required `input`; optional `session_id`. | `Query` returns raw `CommandOutput`; `Action` returns `OperationResult<CommandOutput>`. Caller-bound `/config` reads and previews return raw output; an admitted mutation returns an operation result with the exact Loader-issued ID. |
 | `events.subscribe` | Strict event selector described below. | `{ scope, events, source_id? }` acknowledgement after installation; `source_id` is included only when a global selector requests `operation.message`, and identifies this connection. |
 | `events.unsubscribe` | Same strict selector as `events.subscribe`. | `{ scope, events }` acknowledgement after removing the selected routes. |
@@ -102,6 +105,15 @@ For covered admitted actions (session create/close/delete/model mutation and con
 
 `turn.submit` stays pending until the actual turn completes and returns that terminal result in its single JSON-RPC response. Do not wait for `session.turn.completed` to construct or confirm the response: event observation and client delivery are independent and best-effort. If explicitly subscribed, a client may separately receive the actual `session.turn.completed` owner event. `turn.cancel` returns only whether cancellation was accepted; the original submit resolves to its own terminal result.
 
+
+#### Model catalog methods
+
+`provider.list` and `model.list` are session-independent Reads of the committed process-local snapshot; neither triggers discovery. Omit `provider` to read all enabled provider instances, or supply one configured provider ID to select it. Catalog states are exactly `loading`, `unsupported`, `failed`, `stale`, `empty`, `manual_only`, and `ready`. Model rows expose only `id` and known optional metadata (`display_name`, `context_window`, `max_output_tokens`, `thinking_levels`, `vision`, and `tool_calling`); absent metadata stays absent.
+
+`model.refresh` is a session-independent Action. It explicitly refreshes the selected provider or all enabled providers when `provider` is omitted, using only adapters that support discovery. Its result contains safe aggregate state/counts, never raw provider errors. Every admitted request has one activity completion and one aggregate `operation.message` with kind `model.catalog.refresh`, including partial or failed outcomes. A read or unsupported provider does not publish `models.updated`; a failed provider result does not publish that provider's update.
+
+On successful discovery the producer commits the updated snapshot before attempting the global `models.updated` event. For an explicit refresh, that event attempt precedes the single aggregate `operation.message` after selected provider outcomes; failed, cancelled, stale, or superseded results publish no `models.updated`. Clients must explicitly subscribe to either or both global topics, and should reread `model.list` after `models.updated`: notifications are best-effort, have no replay, and carry no model rows or endpoint/credential data. See [LLM provider discovery configuration](/configuration/llm-providers#model-catalog-and-discovery) for automatic discovery and endpoint policy.
+
 #### Session lifecycle
 
 `session.create` returns the created `SessionMeta` inside its action result. It does not subscribe the connection or replay `session.created`; call `events.subscribe` with the returned `session_id` to receive eligible later events. Since session selectors require an already-live session and have no replay, subscribing after creation cannot recover the earlier `session.created` notification. `session.attach` explicitly reactivates stored data and also does not subscribe. `session.stored.list` is passive discovery; it does not attach or write data.
@@ -112,7 +124,9 @@ To observe deletion, install a session selector containing `session.deleted` whi
 
 #### Shared command RPC details
 
-`command.list` returns grammar-bearing descriptors, not the former coarse `takes_argument` or `arg_kind` metadata. A `CommandSpec` has `name`, `usage`, `summary`, `grammar`, optional `aliases`, and `input_policy` (omitted from JSON when default). `grammar.alternatives` contains complete forms, each with an `arguments` array and an optional `input_policy` override; absence means inheritance from the command. An argument descriptor has `name`, `kind`, `cardinality`, and optional `candidate_source`; kinds include `token`, `session_id`, `literal`, `choice`, `free_text_remainder`, and `raw_remainder`. For example, this descriptor declares a required session-ID argument with session suggestions:
+`command.list` returns grammar-bearing descriptors, not the former coarse `takes_argument` or `arg_kind` metadata. A `CommandSpec` has `name`, `usage`, a required `summary`, `grammar`, optional `aliases`, and `input_policy` (omitted from JSON when default). The nonblank summary describes the command name and aliases. `grammar.alternatives` contains complete forms, each with an `arguments` array, optional `options`, and an optional `input_policy` override; absence means inheritance from the command. An argument descriptor has `name`, `kind`, `cardinality`, and optional `candidate_source`. A `literal` kind is `{"kind":"literal","value":"...","description":"..."}`; a `choice` kind is `{"kind":"choice","values":[{"value":"...","description":"..."}]}`. Each named option includes its canonical `name`, `long` spelling, optional `short` spelling, `description`, `arity`, and `repeatable` flag.
+
+Every literal (including subcommands and confirmation tokens), individual choice value, named option, and fixed option value needs its own nonblank static description; short and long option spellings share one description. Both command registration paths reject malformed descriptors, duplicate command names or aliases, aliases colliding with canonical command names, and missing, blank, or control-bearing summaries or static descriptions. Contextual and segmented completion sources supply safe descriptions for candidates; undescribed dynamic suggestions are ignored before deduplication. Each intermediate navigation stop has its own navigation description, never an arbitrary descendant's description. These descriptions are display-only and do not affect parsing, ordering, or insertion. For example, this descriptor declares a required session-ID argument with session suggestions:
 
 `input_policy` contains a `history` string and an `echo` boolean; `history` serializes as `"none"`, `"process"`, or `"persistent"`. The default policy is persistent history with echo enabled, and default command policies are omitted from JSON. An omitted alternative policy inherits its command policy; a present alternative policy overrides it. `None` means neither recall nor durable history, `Process` permits volatile recall only, and `Persistent` permits both recall and durable history when available; echo is independent. These optional fields are exposed through the existing `command.list` descriptor, not a new daemon command or JSON-RPC method (`PROTO-API-08`).
 
@@ -140,7 +154,7 @@ When a recognized command has invalid arguments, policy resolution uses the most
 }
 ```
 
-Each completion candidate has `insert_text`, `label`, `description`, and `trailing_space`. `insert_text` is the lexical text for the complete replacement range, including needed quoting or escaping. `replace_range`, when present, is a `[start, end]` pair of UTF-8 byte offsets into the original input, with `start` inclusive and `end` exclusive. A selected completion replaces only its declared range, and an offset inside a UTF-8 character moves back to that character's start.
+Each completion candidate has `insert_text`, `label`, a required nonblank `description`, and `trailing_space`. The description is safe display metadata; completion sources must provide descriptions for their suggestions, and undescribed dynamic suggestions are ignored before deduplication. Intermediate segmented stops use their own navigation descriptions rather than borrowing a descendant's description. `insert_text` is the lexical text for the complete replacement range, including needed quoting or escaping. `replace_range`, when present, is a `[start, end]` pair of UTF-8 byte offsets into the original input, with `start` inclusive and `end` exclusive. A selected completion replaces only its declared range, and an offset inside a UTF-8 character moves back to that character's start.
 
 `command.execute` parses the entire input with the same strict grammar used by completion. Unknown commands, unmatched forms, surplus arguments, incomplete quotes or escapes, and malformed command lines fail before a handler runs. The shared lexer provides shell-like quoting only; it does not execute a shell, expand variables or globs, or interpret shell operators. After parsing, the registered command classifies the invocation as `Query` or `Action`; classification is not a command-name whitelist and does not inspect `CommandOutput`. `Query` has no operation ID or activity event. `Action` has one operation ID and its output is nested under `outcome`. `content`, `is_error`, and `extra` are informational only; they never cause lifecycle notifications or other business/UI effects. Plain text may be displayed inertly.
 
@@ -238,7 +252,7 @@ Request this topic explicitly with `global: true`. This example selects only `op
 ```json
 {"jsonrpc":"2.0","id":14,"method":"events.subscribe","params":{"global":true,"events":["operation.message"]}}
 {"jsonrpc":"2.0","id":14,"result":{"scope":{"global":true},"events":["operation.message"],"source_id":"rpc:connection-14"}}
-{"jsonrpc":"2.0","method":"operation.message","params":{"operation_id":"op-create-1","source_id":"rpc:connection-14","status":"succeeded","content":"Created session sess-1"}}
+{"jsonrpc":"2.0","method":"operation.message","params":{"operation_id":"op-create-1","source_id":"rpc:connection-14","kind":"session.create","status":"succeeded","content":"Created session sess-1"}}
 ```
 
 Each subscribed client receives the same event, including the originating `source_id`; it compares that value locally with its own acknowledgement value if it wants to label its UI. The server does not personalize the event, send an `is_self` field, or use source identity for authorization. Subscription still requires an explicit selector. Delivery is best-effort and has no replay (`CTR-EVT-02/03`, `PROTO-API-03/12`, `DMN-API-03`).
@@ -264,11 +278,42 @@ With an active matching subscription, the daemon may also send separate owner-pu
 
 These notification frames are independent of the direct response and may be lost or observed in a different order.
 
+
+**Read the model catalog**
+
+The provider IDs and rows below are illustrative. `model.list` returns only known optional metadata; fields not supplied by manual configuration or discovery are omitted.
+
+```json
+{"jsonrpc":"2.0","id":30,"method":"provider.list","params":{}}
+{"jsonrpc":"2.0","id":30,"result":{"providers":[{"provider_id":"team-gateway","state":"manual_only","model_count":1}]}}
+{"jsonrpc":"2.0","id":31,"method":"model.list","params":{"provider":"team-gateway"}}
+{"jsonrpc":"2.0","id":31,"result":{"providers":[{"provider_id":"team-gateway","state":"manual_only","models":[{"id":"example-model","display_name":"Example Model","context_window":128000,"max_output_tokens":8192,"thinking_levels":["low","high"],"vision":true,"tool_calling":true}]}]}}
+```
+
+**Explicitly refresh the catalog**
+
+`model.refresh` is an action and does not require a session. Omit `provider` to request all enabled providers; the response is a safe aggregate, not a model list.
+The illustrative response assumes the selected provider's adapter supports discovery and returns successfully; unsupported and failed outcomes are reported with their corresponding catalog states.
+
+```json
+{"jsonrpc":"2.0","id":32,"method":"model.refresh","params":{"provider":"team-gateway"}}
+{"jsonrpc":"2.0","id":32,"result":{"operation_id":"op-model-refresh-1","outcome":{"providers":[{"provider_id":"team-gateway","state":"ready","model_count":1}]}}}
+```
+
+To receive catalog and action notifications, explicitly subscribe to both global events before refreshing. A successful provider snapshot is committed before `models.updated` is attempted, and the corresponding aggregate refresh `operation.message` follows the selected providers' successful update publications. These example notifications do not promise delivery or ordering relative to the direct response.
+
+```json
+{"jsonrpc":"2.0","id":33,"method":"events.subscribe","params":{"global":true,"events":["models.updated","operation.message"]}}
+{"jsonrpc":"2.0","id":33,"result":{"scope":{"global":true},"events":["models.updated","operation.message"],"source_id":"rpc:connection-33"}}
+{"jsonrpc":"2.0","method":"models.updated","params":{"provider_id":"team-gateway","generation":4,"count":1}}
+{"jsonrpc":"2.0","method":"operation.message","params":{"operation_id":"op-model-refresh-1","source_id":"rpc:connection-33","kind":"model.catalog.refresh","status":"succeeded","content":"<safe aggregate refresh summary>"}}
+```
+
 **Update a session's model**
 
 ```json
-{"jsonrpc":"2.0","id":5,"method":"session.update_model","params":{"session_id":"sess-1","model":"openai/gpt-4o","fallbacks":["openai/gpt-4o-mini"]}}
-{"jsonrpc":"2.0","id":5,"result":{"operation_id":"op-model-1","outcome":{"session_id":"sess-1","title":"Notes","created_at_ms":1764806400000,"metadata":{"client":"example","model":"openai/gpt-4o","model_fallbacks":"openai/gpt-4o-mini"}}}}
+{"jsonrpc":"2.0","id":5,"method":"session.update_model","params":{"session_id":"sess-1","model":"openai/gpt-4o:high","fallbacks":["openai/gpt-4o-mini:default"]}}
+{"jsonrpc":"2.0","id":5,"result":{"operation_id":"op-model-1","outcome":{"session_id":"sess-1","title":"Notes","created_at_ms":1764806400000,"metadata":{"client":"example","model":"openai/gpt-4o:high","model_fallbacks":"openai/gpt-4o-mini:default"}}}}
 ```
 
 **Delete a session**
@@ -284,7 +329,7 @@ These notification frames are independent of the direct response and may be lost
 
 ```json
 {"jsonrpc":"2.0","id":7,"method":"status.get","params":{"session_id":"sess-1"}}
-{"jsonrpc":"2.0","id":7,"result":{"items":{"background_busy":"1 background session(s) busy","config_version":"7","model":"openai/gpt-4o","session":"Notes","turn_status":""},"rendered":["1 background session(s) busy","7","openai/gpt-4o","Notes"]}}
+{"jsonrpc":"2.0","id":7,"result":{"items":{"background_busy":"1 background session(s) busy","config_version":"7","model":"openai/gpt-4o:default","session":"Notes","turn_status":""},"rendered":["1 background session(s) busy","7","openai/gpt-4o:default","Notes"]}}
 ```
 
 The sample provider values are illustrative; `items` includes empty values while `rendered` omits them.
@@ -340,7 +385,7 @@ Global event selectors do not accept `frontend.presentation`; presentations are 
 
 The exact names accepted by a global selector are:
 
-`activity.completed`, `config.reloaded`, `config.reload.failed`, `config.restart_required`, `status.updated`.
+`activity.completed`, `config.reloaded`, `config.reload.failed`, `config.restart_required`, `models.updated`, `operation.message`, `status.updated`.
 
 For example, a client explicitly subscribes to presentations for one live session:
 
@@ -354,7 +399,7 @@ The notification is eligible only for that exact session-scoped subscription. It
 
 Global event routes receive only actual root-scoped, sessionless events. Session-targeted activity is never promoted to global activity, and `session.deleted`, lifecycle, turn, LLM, tool, and subagent notifications are never global. The wire `activity.completed` payload omits its internal session-routing key.
 
-Each connection can hold at most 64 distinct session IDs across active event selectors and retained deletion entitlements. This is separate from the limit of 64 `(bar, session_id)` status-watch pairs. A global selector can contain at most the five listed names. Repeating a selector is idempotent; adding new event names establishes fresh cutoffs. A newly installed selector's acknowledgement is enqueued before matching post-cutoff notifications. Unsubscribe is serialized with the writer: any notification already being written finishes before its acknowledgement, and no notification authorized only by that selector is sent after the acknowledgement. Delivery remains best-effort, without replay or cross-topic total ordering.
+Each connection can hold at most 64 distinct session IDs across active event selectors and retained deletion entitlements. This is separate from the limit of 64 `(bar, session_id)` status-watch pairs. A global selector can contain at most the seven listed names. Repeating a selector is idempotent; adding new event names establishes fresh cutoffs. A newly installed selector's acknowledgement is enqueued before matching post-cutoff notifications. Unsubscribe is serialized with the writer: any notification already being written finishes before its acknowledgement, and no notification authorized only by that selector is sent after the acknowledgement. Delivery remains best-effort, without replay or cross-topic total ordering.
 
 ### Server notifications
 
@@ -378,6 +423,8 @@ Every server notification is a JSON-RPC object without an `id`: `{"jsonrpc":"2.0
 | `config.reloaded` | The unchanged Core `ConfigReloadedEvent` payload; global selector only. |
 | `config.reload.failed` | The unchanged value-free Core `ConfigReloadFailedEvent` payload; global selector only. |
 | `config.restart_required` | The unchanged value-free Core `ConfigRestartRequiredEvent` payload; global selector only. |
+| `models.updated` | Exactly `{ provider_id, generation, count }` from a committed catalog snapshot; global selector only. It is a wake-up hint and contains no model rows. |
+| `operation.message` | Exactly `{ operation_id?, source_id, kind, status, content }`; global selector only. `kind` is required; see [operation-message kinds](/configuration/frontend#operation-message-notifications). |
 
 `session.turn.completed` is the real runtime event, not a daemon completion substitute. `turn.call.completed` may arrive for a real accepted non-streaming LLM completion without a preceding `turn.chunk`; no notification is fabricated for a missing call ID or failed call. Raw LLM completion/thinking/error, output-display, mailbox, and tool-batch events are not forwarded. `status.updated` is forwarded only from an actual owner-published status event, not synthesized from lifecycle, configuration, operation results, or command output.
 

@@ -1581,7 +1581,7 @@ async fn thinking_only_stream_progress_blocks_retry_and_candidate_fallback() {
         let config = AgentRuntimeConfig {
             default_provider: "thinking-primary".to_string(),
             default_model: "primary-model".to_string(),
-            fallback_models: vec!["fallback/fallback-model".to_string()],
+            fallback_models: vec!["fallback/fallback-model:default".to_string()],
             max_retries: 1,
             ..AgentRuntimeConfig::default()
         };
@@ -2635,7 +2635,7 @@ async fn fallback_candidates_never_receive_another_dialects_continuation() {
         let config = AgentRuntimeConfig {
             default_provider: "native".to_string(),
             default_model: "m".to_string(),
-            fallback_models: vec!["other/m".to_string()],
+            fallback_models: vec!["other/m:default".to_string()],
             max_retries: 0,
             stream_responses: false,
             ..AgentRuntimeConfig::default()
@@ -2730,7 +2730,7 @@ async fn disabling_native_provider_aborts_continuation_without_fallback() {
         let config = AgentRuntimeConfig {
             default_provider: "native".to_string(),
             default_model: "m".to_string(),
-            fallback_models: vec!["other/m".to_string()],
+            fallback_models: vec!["other/m:default".to_string()],
             max_retries: 0,
             stream_responses: false,
             ..AgentRuntimeConfig::default()
@@ -3352,7 +3352,7 @@ async fn malformed_hook_tool_history_skips_candidate_and_rebuilds_fallback_reque
         let config = AgentRuntimeConfig {
             default_provider: "primary".to_string(),
             default_model: "primary-model".to_string(),
-            fallback_models: vec!["fallback/fallback-model".to_string()],
+            fallback_models: vec!["fallback/fallback-model:default".to_string()],
             max_retries: 0,
             stream_responses: false,
             ..AgentRuntimeConfig::default()

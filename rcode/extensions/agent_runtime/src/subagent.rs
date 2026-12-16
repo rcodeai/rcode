@@ -259,14 +259,19 @@ impl RuntimeCore {
                 model: config.default_model.clone(),
                 thinking_level: None,
             });
-        if !inherits_session_model {
+        // Spec: AGT-API-02, PROTO-API-01
+        if !inherits_session_model
+            || spec.provider_override.is_some()
+            || spec.model_override.is_some()
+            || spec.thinking_level.is_some()
+        {
             if let Some(provider) = spec.provider_override.take() {
                 primary.provider = provider;
             }
             if let Some(model) = spec.model_override.take() {
                 primary.model = model;
-            }
-            if let Some(thinking_level) = spec.thinking_level.take() {
+                primary.thinking_level = spec.thinking_level.take();
+            } else if let Some(thinking_level) = spec.thinking_level.take() {
                 primary.thinking_level = Some(thinking_level);
             }
         }
@@ -419,6 +424,7 @@ impl RuntimeCore {
                 operation_id: operation_id.clone(),
                 source,
                 status: ActivityStatus::Cancelled,
+                kind: rcode_protocol::operation_message_kinds::SUBAGENT_CANCELLED,
                 content: "Child cancelled".to_string(),
             },
         );
@@ -626,18 +632,29 @@ fn subagent_output(outcome: &TurnOutcome) -> String {
     }
 }
 
+/// Spec: PROTO-API-12
 fn child_operation_message(
     terminal_status: TurnCompletionStatus,
     operation_id: Option<OperationId>,
     source: OperationSource,
     metrics_record: Option<&TurnMetricsRecord>,
 ) -> Option<OperationMessage> {
-    let (status, label) = match terminal_status {
-        TurnCompletionStatus::Cancelled => (ActivityStatus::Cancelled, "cancelled"),
-        TurnCompletionStatus::Failed => (ActivityStatus::Failed, "failed"),
-        TurnCompletionStatus::MaxIterationsReached => {
-            (ActivityStatus::Failed, "max iterations reached")
-        }
+    let (kind, status, label) = match terminal_status {
+        TurnCompletionStatus::Cancelled => (
+            rcode_protocol::operation_message_kinds::SUBAGENT_CANCELLED,
+            ActivityStatus::Cancelled,
+            "cancelled",
+        ),
+        TurnCompletionStatus::Failed => (
+            rcode_protocol::operation_message_kinds::SUBAGENT_FAILED,
+            ActivityStatus::Failed,
+            "failed",
+        ),
+        TurnCompletionStatus::MaxIterationsReached => (
+            rcode_protocol::operation_message_kinds::SUBAGENT_MAX_ITERATIONS,
+            ActivityStatus::Failed,
+            "max iterations reached",
+        ),
         TurnCompletionStatus::Completed | TurnCompletionStatus::ShortCircuited => return None,
     };
     let mut content = format!("Child {label}");
@@ -652,6 +669,7 @@ fn child_operation_message(
         operation_id,
         source,
         status,
+        kind,
         content,
     })
 }

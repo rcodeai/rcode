@@ -2513,7 +2513,7 @@ async fn default_task_role_inherits_session_models_and_fallbacks() {
         let config = AgentRuntimeConfig {
             default_provider: "config-primary".to_string(),
             default_model: "default-model".to_string(),
-            fallback_models: vec!["config-fallback/config-model".to_string()],
+            fallback_models: vec!["config-fallback/config-model:default".to_string()],
             max_retries: 0,
             ..AgentRuntimeConfig::default()
         };
@@ -2783,7 +2783,7 @@ async fn configured_roles_exclude_and_reject_the_implicit_task_role() {
     .await;
 }
 
-/// Spec: AGT-ACC-16
+/// Spec: AGT-API-02, AGT-ACC-16, PROTO-API-01, PROTO-API-12
 #[tokio::test]
 async fn configured_role_applies_routing_limits_prompt_and_tool_narrowing() {
     within(async {
@@ -2792,7 +2792,7 @@ async fn configured_role_applies_routing_limits_prompt_and_tool_narrowing() {
             "reviewer".to_string(),
             SubagentRoleConfig {
                 description: "Reviews code changes".to_string(),
-                model: Some("role-primary/role-model:medium".to_string()),
+                model: Some("role-primary/role-model:default".to_string()),
                 fallback_models: vec!["role-fallback/role-backup:low".to_string()],
                 system_prompt: Some("Review changes carefully".to_string()),
                 allowed_tools: Some(vec!["read".to_string(), "write".to_string()]),
@@ -2804,7 +2804,7 @@ async fn configured_role_applies_routing_limits_prompt_and_tool_narrowing() {
         let config = AgentRuntimeConfig {
             default_provider: "parent".to_string(),
             default_model: "parent-model".to_string(),
-            fallback_models: vec!["config-fallback/config-backup".to_string()],
+            fallback_models: vec!["config-fallback/config-backup:default".to_string()],
             temperature: Some(0.25),
             max_tokens: Some(999),
             max_tool_iterations: 4,
@@ -2884,10 +2884,37 @@ async fn configured_role_applies_routing_limits_prompt_and_tool_narrowing() {
         assert_eq!(available.len(), 1);
         assert_eq!(available[0].name, "reviewer");
 
-        let session = harness.create_session().await;
+        let session = harness
+            .controller
+            .create_session(
+                common::operation_context(),
+                None,
+                Vec::new(),
+                BTreeMap::from([(
+                    "model".to_string(),
+                    "parent/parent-model:high".to_string(),
+                )]),
+                None,
+            )
+            .await
+            .expect("create session with inherited thinking level")
+            .outcome;
         let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        let mut messages = harness.subscribe(&topics::OPERATION_MESSAGE);
+        let source = OperationSource::cli(true);
+        let operation_id = common::operation_id();
         harness
-            .submit(&session.session_id, "configured-role", "parent task")
+            .publish(
+                &topics::SESSION_TURN_SUBMITTED,
+                TurnSubmittedEvent {
+                    session_id: session.session_id.clone(),
+                    turn_id: TurnId::new("configured-role"),
+                    input: "parent task".to_string(),
+                    source_frontend: "test".to_string(),
+                    source,
+                    operation_id: Some(operation_id.clone()),
+                },
+            )
             .await;
         let completion = Harness::next_completion(
             &mut completed,
@@ -2895,11 +2922,23 @@ async fn configured_role_applies_routing_limits_prompt_and_tool_narrowing() {
         )
         .await;
         assert_eq!(completion.status, TurnCompletionStatus::Completed);
+        let max_iterations = messages
+            .recv()
+            .await
+            .expect("max-iteration child operation message");
+        assert_eq!(max_iterations.payload.kind, "subagent.max_iterations");
+        assert_eq!(
+            max_iterations.payload.operation_id,
+            Some(operation_id)
+        );
+        assert_eq!(max_iterations.payload.source, source);
+        assert_eq!(max_iterations.payload.status, ActivityStatus::Failed);
 
+        assert_eq!(parent.request(0).thinking_level, Some(ThinkingLevel::High));
         let primary_request = primary.request(0);
         assert_eq!(primary_request.provider, "role-primary");
         assert_eq!(primary_request.model, "role-model");
-        assert_eq!(primary_request.thinking_level, Some(ThinkingLevel::Medium));
+        assert_eq!(primary_request.thinking_level, None);
         assert_eq!(primary_request.system_prompt.as_deref(), Some("Review changes carefully"));
         assert_eq!(primary_request.temperature, Some(0.75));
         assert_eq!(primary_request.max_tokens, Some(321));
@@ -3042,6 +3081,7 @@ async fn timed_out_subagent_keeps_completed_provider_observations() {
             .recv()
             .await
             .expect("child failure operation message");
+        assert_eq!(failure.payload.kind, "subagent.failed");
         assert_eq!(failure.payload.operation_id, Some(operation_id));
         assert_eq!(failure.payload.source, source);
         assert_eq!(failure.payload.status, ActivityStatus::Failed);
@@ -3206,6 +3246,7 @@ async fn child_failure_feedback_uses_post_completion_hook_status() {
         .await
         .expect("post-hook child failure diagnostic arrives")
         .expect("operation message receiver remains open");
+        assert_eq!(failure.payload.kind, "subagent.failed");
         assert_eq!(failure.payload.operation_id, Some(operation_id));
         assert_eq!(failure.payload.source, source);
         assert_eq!(failure.payload.status, ActivityStatus::Failed);
@@ -3402,6 +3443,7 @@ async fn dropping_started_child_during_completion_hook_settles_cancellation_feed
         .await
         .expect("lease-held cancellation diagnostic arrives")
         .expect("operation message receiver remains open");
+        assert_eq!(diagnostic.payload.kind, "subagent.cancelled");
         assert_eq!(diagnostic.payload.operation_id, Some(operation_id));
         assert_eq!(diagnostic.payload.source, source);
         assert_eq!(diagnostic.payload.status, ActivityStatus::Cancelled);

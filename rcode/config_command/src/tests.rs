@@ -8,9 +8,10 @@ use rcode_config_contract::{
 };
 use rcode_core::{ConfigDocument, ConfigResolutionContext};
 use rcode_protocol::{
-    command_input_policy, CommandHistory, CommandInputPolicy, CommandInvocation, CommandKind,
-    CommandOutput, CommandRegistry, CommandSpec, OperationContext, OperationId, OperationIdIssuer,
-    OperationSource, PresentationTarget, SegmentedCandidate, SharedCommand,
+    command_input_policy, CommandCompletionContext, CommandHistory, CommandInputPolicy,
+    CommandInvocation, CommandKind, CommandOutput, CommandRegistry, CommandSpec, OperationContext,
+    OperationId, OperationIdIssuer, OperationSource, PresentationTarget, SegmentBoundary,
+    SegmentedSource, SharedCommand,
 };
 use std::future::Future;
 use std::sync::{Arc, Mutex};
@@ -124,8 +125,8 @@ fn safe_completion_uses_verified_metadata_without_an_editor() {
 
     let paths = ConfigCompletionPaths::from_scope(&scope);
     assert_eq!(paths.paths().len(), 1);
-    assert_eq!(paths.paths()[0].value, "completion.\"quoted.key\"");
-    assert_eq!(paths.paths()[0].boundaries, vec![11]);
+    assert_eq!(paths.paths()[0].label, "completion.\"quoted.key\"");
+    assert_eq!(paths.paths()[0].description, "show the quoted setting");
 
     let loaded = block_on(safe_completion_paths(&scope));
     assert_eq!(loaded.paths(), paths.paths());
@@ -139,40 +140,97 @@ fn safe_completion_uses_verified_metadata_without_an_editor() {
 }
 
 #[test]
-fn path_completion_uses_shared_action_and_exact_leaf_or_branch_labels() {
-    let path = SegmentedCandidate {
-        value: "completion.nested.leaf".to_string(),
-        boundaries: vec![11, 18],
-    };
-    let paths: ConfigCompletionPaths = [(path, "show the verified nested leaf")]
-        .into_iter()
-        .collect();
+fn editor_completion_error_does_not_fall_back_to_verified_metadata() {
+    let scope = rcode_core::Scope::new_root(ConfigDocument::new());
+    scope.register_service(Arc::new(metadata_registry())).unwrap();
+    let editor = SaveEditor::new(OperationIdIssuer::new().issue().unwrap());
+    scope
+        .register_service::<dyn ConfigEditor>(Arc::new(editor))
+        .unwrap();
 
-    let input = "/config show completion.nested.";
-    let mut branch = completion_result("completion.nested.", ("/config show ".len(), input.len()));
-    paths.describe(input, &mut branch);
-    assert_eq!(branch.candidates[0].description, "browse nested settings");
-
-    let input = "/config show completion.nested.leaf";
-    let mut leaf = completion_result("completion.nested.leaf", ("/config show ".len(), input.len()));
-    paths.describe(input, &mut leaf);
-    assert_eq!(leaf.candidates[0].description, "show the verified nested leaf");
-
-    let input = "/config show completion.nested.other";
-    let mut unknown = completion_result("completion.nested.other", ("/config show ".len(), input.len()));
-    paths.describe(input, &mut unknown);
-    assert!(unknown.candidates[0].description.is_empty());
-
-    let input = "/config s";
-    let mut action = completion_result("show", ("/config ".len(), input.len()));
-    paths.describe(input, &mut action);
-    assert_eq!(action.candidates[0].description, "show safe configuration settings");
+    assert!(block_on(safe_completion_paths(&scope)).paths().is_empty());
 }
+
+#[test]
+fn segmented_completion_uses_owner_and_boundary_descriptions() {
+    let leaf = crate::completion::display_segmented_path(["completion", "nested", "leaf"]);
+    let action_field = crate::completion::display_segmented_path(["action"]);
+    let paths: ConfigCompletionPaths = [
+        (leaf, "show the verified nested leaf"),
+        (action_field, "show the action configuration field"),
+    ]
+    .into_iter()
+    .collect();
+
+    let branch = complete_config_paths("/config show completion.n", &paths).unwrap();
+    assert_eq!(
+        completion_candidate(&branch, "completion.nested.").description,
+        "browse nested settings"
+    );
+
+    let leaf = complete_config_paths("/config show completion.nested.l", &paths).unwrap();
+    assert_eq!(
+        completion_candidate(&leaf, "completion.nested.leaf").description,
+        "show the verified nested leaf"
+    );
+
+    let unknown = complete_config_paths("/config show completion.nested.other", &paths).unwrap();
+    assert!(unknown.candidates.is_empty());
+
+    let action_field = complete_config_paths("/config show a", &paths).unwrap();
+    assert_eq!(
+        completion_candidate(&action_field, "action").description,
+        "show the action configuration field"
+    );
+
+    let actions = complete_config_paths("/config s", &paths).unwrap();
+    assert_eq!(
+        completion_candidate(&actions, "show").description,
+        "show safe configuration settings"
+    );
+    assert_eq!(
+        completion_candidate(&actions, "status").description,
+        "show configuration status"
+    );
+    assert_eq!(
+        completion_candidate(&actions, "save").description,
+        "save accepted changes to the active configuration file"
+    );
+    let set = complete_config_paths("/config se", &paths).unwrap();
+    assert_eq!(
+        completion_candidate(&set, "set").description,
+        "set a temporary configuration override"
+    );
+    let unset = complete_config_paths("/config u", &paths).unwrap();
+    assert_eq!(
+        completion_candidate(&unset, "unset").description,
+        "remove a temporary configuration override"
+    );
+    let confirm = complete_config_paths("/config save c", &paths).unwrap();
+    assert_eq!(
+        completion_candidate(&confirm, "confirm").description,
+        "confirm saving changes to the active configuration file"
+    );
+}
+
 #[test]
 fn quoted_paths_keep_utf8_boundaries_and_escape_static_controls() {
     let candidate = crate::completion::display_segmented_path(["providers", "é.x", "api_key"]);
     assert_eq!(candidate.value, "providers.\"é.x\".api_key");
-    assert_eq!(candidate.boundaries, vec![10, 17]);
+    assert_eq!(
+        candidate.boundaries,
+        vec![
+            SegmentBoundary {
+                end: 10,
+                description: "browse nested settings",
+            },
+            SegmentBoundary {
+                end: 17,
+                description: "browse nested settings",
+            },
+        ]
+    );
+    assert_eq!(candidate.label, candidate.value);
     assert_eq!(candidate.value.get(..10), Some("providers."));
     assert_eq!(candidate.value.get(..17), Some("providers.\"é.x\"."));
     assert_eq!(
@@ -180,6 +238,8 @@ fn quoted_paths_keep_utf8_boundaries_and_escape_static_controls() {
         "providers.\"line\\n\\u001B[2J\""
     );
 }
+
+
 
 #[test]
 fn registry_snapshot_preserves_routes_and_adds_an_unclaimed_config_fallback() {
@@ -348,17 +408,34 @@ fn absent_editor_fallback_is_fixed_and_value_free() {
     assert_eq!(status.output.content, "Configuration editor is unavailable.");
 }
 
-fn completion_result(label: &str, replace_range: (usize, usize)) -> rcode_protocol::CompletionResult {
-    rcode_protocol::CompletionResult {
-        candidates: vec![rcode_protocol::CompletionCandidate {
-            insert_text: label.to_string(),
-            label: label.to_string(),
-            description: String::new(),
-            trailing_space: false,
-        }],
-        hint: String::new(),
-        replace_range: Some(replace_range),
-    }
+fn complete_config_paths(
+    input: &str,
+    paths: &ConfigCompletionPaths,
+) -> Option<rcode_protocol::CompletionResult> {
+    let spec = config_command_spec();
+    let sources = [SegmentedSource {
+        key: CONFIG_PATH_CANDIDATES,
+        candidates: paths.paths(),
+        list_separator: None,
+    }];
+    rcode_protocol::complete_input_with_sources(
+        input,
+        input.len(),
+        &[spec],
+        &CommandCompletionContext::default(),
+        &sources,
+    )
+}
+
+fn completion_candidate<'a>(
+    result: &'a rcode_protocol::CompletionResult,
+    label: &str,
+) -> &'a rcode_protocol::CompletionCandidate {
+    result
+        .candidates
+        .iter()
+        .find(|candidate| candidate.label == label)
+        .expect("completion candidate")
 }
 
 const FIELD: FieldKey = FieldKey::new("quoted");

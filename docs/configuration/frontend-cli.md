@@ -17,6 +17,7 @@ Shared TUI status-bar and turn-footer templates are configured in `[frontend]`; 
 | `show_tool_output` | Boolean; `true` | Shows tool start/completion notices and raw tool output chunks. Set it to `false` to reduce terminal noise. |
 | `enable_mouse_scroll` | Boolean; `false` | Enables mouse-wheel scrolling in the TUI when true: the wheel targets an open result overlay, or the transcript when no result is open. Hot-reloadable. |
 | `show_thinking` | Boolean; `false` | TUI-only display preference. When true, expands provider-supplied thinking text in the live and replayed transcript instead of one `thinking` hint per turn. Display-only and hot-reloadable; see [Thinking display](#thinking-display). |
+| `hidden_notifications` | Array of strings; `[]` | TUI-only exact, case-sensitive `operation.message.kind` IDs or a single trailing `*` prefix; bare `*` hides all kinds. Empty entries and embedded or repeated `*` are invalid. Hot-reloadable; retained rows are reprojected rather than removed. Plain output is unchanged. |
 | `divider_color` | String; `"dark_gray"` | TUI divider color used for both separators: one below the top status bar and one above the bottom status bar. |
 
 ## TUI keybindings
@@ -55,6 +56,8 @@ show_subagent_tree = true
 show_tool_output = true
 enable_mouse_scroll = false
 show_thinking = false
+
+hidden_notifications = []
 
 [frontend.cli.keybindings]
 submit = "enter"
@@ -146,6 +149,15 @@ Built-in footer values, lower bounds, and unknown-placeholder behavior are docum
 ## TUI prompt completion and history
 
 Command recognition and completion require an unquoted, unescaped literal `/` after any leading Unicode whitespace (`PROTO-API-08`). Typing `/` opens floating command completions and usage hints above the prompt; a prefix such as `/session sw ` shows matching completions. Press `Tab` to insert a completion, including known session IDs for `/session sw` and the explicit-target form of `/session rm`. Candidate labels may abbreviate IDs, but insertion always uses the full ID. `/session rm ` offers `confirm` for the focused-session form, and after an explicit ID it can offer the required final `confirm`. `/session ls` presents its result in the scrollable popup with full session IDs; Plain output also shows full IDs, for both `current` and `all` scopes. While the completion popup is open, `Up` and `Down` select candidates; `Esc` dismisses it. Use the `newline` binding to enter multi-line input (`Shift+Enter` by default, or `Enter` if `submit` is set to something other than `enter` or `return`). With the completion popup closed and no result overlay visible, `Up` and `Down` move between input lines before navigating input history; moving past the newest entry restores the unsent draft. While a result overlay is visible, its navigation keys do not navigate input history or move the transcript.
+
+### Model catalog and model-target completion
+
+`/model ls` shows enabled-provider model counts; `/model ls <provider>` lists one provider, and `/model ls --all` lists all enabled providers. These are session-independent reads of the committed catalog snapshot, so listing does not start provider discovery or require a focused session. TUI displays the result in a scrollable popup; Plain prints text.
+
+`/model refresh [<provider>]` explicitly refreshes one enabled provider or all enabled providers when omitted. It is session-independent and may make authenticated network requests through providers that support model discovery; the automatic-discovery defaults are described in [LLM provider configuration](/configuration/llm-providers#model-catalog-and-discovery). An admitted refresh has one global summary with kind `model.catalog.refresh`.
+
+TUI `Tab` completion uses the same pure catalog projection as daemon `command.complete`: it advances through provider, model, and level, using `provider/` and `model:` as intermediate stops without inserting a premature space. Repeated fallback completion replaces only the comma-separated item under the cursor. Completion reads the cached snapshot and performs no per-keystroke network request. Catalog rows are suggestions, not a whitelist; a manually entered valid target need not appear in the catalog. See [Agent runtime](/configuration/agent-runtime#model-target-syntax-and-levels) for the complete target syntax and thinking levels.
+
 For `/config show [path]`, `/config set <path> <raw TOML>`, and `/config unset <path>`, `Tab` advances through one owner-provided dotted path component at a time, including the following `.` when another component exists. Press `Tab` again to continue; `Up` and `Down` select among sibling suggestions. Completion uses the decoded path argument, so dots inside a quoted key are not component boundaries. Exact eligible leaf suggestions carry their owner's static purpose description; branch stops carry navigation help only. Descriptions are display metadata, not authorization, and completion never supplies values. For `set`, completion ends at the path; enter the raw TOML value after it normally.
 Quoting does not change decoded values: `/session rm "confirm" confirm` explicitly targets a session whose ID is `confirm`, while `/session rm confirm` targets the focused session (`AGT-API-09`).
 

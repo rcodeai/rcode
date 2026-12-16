@@ -1217,6 +1217,7 @@ async fn explicit_config_reloader_publishes_internal_success_and_failure_message
     let outcome = reloader.reload_now().await.expect("manual reload applies");
     assert_eq!(outcome.status, ConfigReloadStatus::Applied);
     let message = recv_event(&mut messages).await;
+    assert_eq!(message.payload.kind, "config.reload");
     assert_eq!(message.payload.operation_id, None);
     assert_eq!(message.payload.source, OperationSource::Internal);
     assert_eq!(message.payload.status, ActivityStatus::Succeeded);
@@ -1228,6 +1229,7 @@ async fn explicit_config_reloader_publishes_internal_success_and_failure_message
         .expect("unchanged manual reload succeeds");
     assert_eq!(outcome.status, ConfigReloadStatus::Unchanged);
     let message = recv_event(&mut messages).await;
+    assert_eq!(message.payload.kind, "config.reload");
     assert_eq!(message.payload.source, OperationSource::Internal);
     assert_eq!(message.payload.status, ActivityStatus::NoOp);
     assert!(message.payload.content.contains("version 2"));
@@ -1235,6 +1237,7 @@ async fn explicit_config_reloader_publishes_internal_success_and_failure_message
     write_file(&config_path, "[demo\nvalue = ");
     assert!(reloader.reload_now().await.is_err());
     let message = recv_event(&mut messages).await;
+    assert_eq!(message.payload.kind, "config.reload");
     assert_eq!(message.payload.operation_id, None);
     assert_eq!(message.payload.source, OperationSource::Internal);
     assert_eq!(message.payload.status, ActivityStatus::Failed);
@@ -1277,6 +1280,7 @@ async fn operation_reload_messages_are_safe_source_attributed_and_root_owned() {
         .expect("unchanged reload");
     assert_eq!(unchanged.outcome.status, ConfigReloadStatus::Unchanged);
     let message = recv_event(&mut messages).await;
+    assert_eq!(message.payload.kind, "config.reload");
     assert_eq!(message.payload.operation_id, Some(operation_id));
     assert_eq!(message.payload.source, source);
     assert_eq!(message.payload.status, ActivityStatus::NoOp);
@@ -1527,6 +1531,7 @@ async fn operation_reload_reports_observer_panic_as_non_attestable_failure() {
     assert_eq!(activity.payload.operation_id, operation_id);
     assert_eq!(activity.payload.status, ActivityStatus::Failed);
     let message = recv_event(&mut messages).await;
+    assert_eq!(message.payload.kind, "config.reload");
     assert_eq!(message.payload.operation_id, Some(operation_id.clone()));
     assert_eq!(message.payload.source, OperationSource::Internal);
     assert_eq!(message.payload.status, ActivityStatus::Failed);
@@ -1624,6 +1629,7 @@ async fn reload_command_transfers_its_root_context_to_loader_once() {
     assert_eq!(reloaded.payload.previous_version, 1);
     assert_eq!(reloaded.payload.new_version, 2);
     let message = recv_event(&mut messages).await;
+    assert_eq!(message.payload.kind, "config.reload");
     assert_eq!(message.payload.operation_id, Some(operation_id.clone()));
     assert_eq!(message.payload.source, source);
     assert_eq!(message.payload.status, ActivityStatus::Succeeded);
@@ -5165,6 +5171,7 @@ async fn editor_mutations_publish_safe_source_attributed_success_noop_and_failur
         .await;
     assert_edit_outcome(set.outcome, ConfigReloadStatus::Applied, 2);
     let message = recv_event(&mut messages).await;
+    assert_eq!(message.payload.kind, "config.set");
     assert_eq!(message.payload.source, source);
     assert_eq!(message.payload.status, ActivityStatus::Succeeded);
     assert!(message.payload.content.contains("version 2"));
@@ -5180,6 +5187,7 @@ async fn editor_mutations_publish_safe_source_attributed_success_noop_and_failur
         .await;
     assert_edit_outcome(no_op.outcome, ConfigReloadStatus::Unchanged, 2);
     let message = recv_event(&mut messages).await;
+    assert_eq!(message.payload.kind, "config.set");
     assert_eq!(message.payload.source, source);
     assert_eq!(message.payload.status, ActivityStatus::NoOp);
     assert!(message.payload.content.contains("version 2"));
@@ -5190,6 +5198,7 @@ async fn editor_mutations_publish_safe_source_attributed_success_noop_and_failur
         .await;
     assert_edit_outcome(unset.outcome, ConfigReloadStatus::Applied, 3);
     let message = recv_event(&mut messages).await;
+    assert_eq!(message.payload.kind, "config.unset");
     assert_eq!(message.payload.source, source);
     assert_eq!(message.payload.status, ActivityStatus::Succeeded);
     assert!(message.payload.content.contains("version 3"));
@@ -5203,6 +5212,7 @@ async fn editor_mutations_publish_safe_source_attributed_success_noop_and_failur
         .await;
     assert_edit_outcome(saved_set.outcome, ConfigReloadStatus::Applied, 4);
     let message = recv_event(&mut messages).await;
+    assert_eq!(message.payload.kind, "config.set");
     assert_eq!(message.payload.source, save_source);
     assert_eq!(message.payload.status, ActivityStatus::Succeeded);
     assert!(!message.payload.content.contains("private-save-value"));
@@ -5226,6 +5236,7 @@ async fn editor_mutations_publish_safe_source_attributed_success_noop_and_failur
         }
     ));
     let message = recv_event(&mut messages).await;
+    assert_eq!(message.payload.kind, "config.save");
     assert!(message.payload.operation_id.is_some());
     assert_eq!(message.payload.source, save_source);
     assert_eq!(message.payload.status, ActivityStatus::Succeeded);
@@ -5240,6 +5251,7 @@ async fn editor_mutations_publish_safe_source_attributed_success_noop_and_failur
         .await;
     assert!(failed.outcome.is_err());
     let message = recv_event(&mut messages).await;
+    assert_eq!(message.payload.kind, "config.set");
     assert_eq!(message.payload.source, source);
     assert_eq!(message.payload.status, ActivityStatus::Failed);
     assert_eq!(message.payload.content, "Configuration edit failed");

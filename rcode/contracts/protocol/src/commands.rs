@@ -2,7 +2,10 @@
 //!
 //! Spec: PROTO-API-08, PROTO-API-10, PROTO-API-12
 
-use crate::{OperationContext, OperationId, OperationSource, Presentation, SessionId};
+use crate::{
+    ModelCatalogSnapshot, OperationContext, OperationId, OperationSource, Presentation, SessionId,
+    ThinkingLevel,
+};
 use rcode_core::{CoreError, CoreResult, Scope};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -15,8 +18,20 @@ mod completion;
 mod lexer;
 mod parser;
 
-pub use completion::{complete_input, complete_input_with_segments};
+pub use completion::{
+    complete_input, complete_input_with_catalog, complete_input_with_segments,
+    complete_input_with_sources,
+};
 pub use parser::{classify_command_name, parse_command};
+
+/// One fixed choice and its completion description.
+///
+/// Spec: PROTO-API-08
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandChoice {
+    pub value: String,
+    pub description: String,
+}
 
 /// One argument accepted by a shared slash-command grammar.
 ///
@@ -29,9 +44,14 @@ pub enum CommandArgKind {
     /// One decoded token interpreted by the owner as a session identifier.
     SessionId,
     /// One token that must equal this case-sensitive literal.
-    Literal { value: String },
+    Literal {
+        value: String,
+        description: String,
+    },
     /// One token selected from these case-sensitive literal values.
-    Choice { values: Vec<String> },
+    Choice {
+        values: Vec<CommandChoice>,
+    },
     /// The remaining shell-like words as one decoded value, retaining whitespace
     /// between source words.
     FreeTextRemainder,
@@ -125,6 +145,7 @@ pub struct CommandOptionSpec {
     pub name: String,
     pub long: String,
     pub short: Option<char>,
+    pub description: String,
     pub arity: CommandOptionArity,
     #[serde(default)]
     pub repeatable: bool,
@@ -927,14 +948,143 @@ pub struct CommandCandidateValue {
     #[serde(default)]
     pub description: String,
 }
-/// A display-safe logical leaf with optional intermediate completion stops.
+/// A display-safe logical candidate with optional intermediate completion stops.
 ///
-/// Boundaries are UTF-8 byte offsets immediately after caller-defined separators.
+/// Boundaries are UTF-8 byte offsets after caller-defined separators. A final boundary at
+/// `value.len()` denotes a navigation-only stop, never a complete candidate.
+/// Spec: PROTO-API-08
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SegmentBoundary {
+    pub end: usize,
+    pub description: &'static str,
+}
+
+/// A display-safe logical candidate with optional intermediate completion stops.
+///
 /// Spec: PROTO-API-08
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SegmentedCandidate {
     pub value: String,
-    pub boundaries: Vec<usize>,
+    pub boundaries: Vec<SegmentBoundary>,
+    /// Display-only metadata for this safe candidate.
+    pub label: String,
+    pub description: String,
+}
+
+/// One descriptor-selected segmented completion source.
+///
+/// `list_separator` applies only to the matching grammar slot and preserves the other list items.
+/// Spec: PROTO-API-08
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SegmentedSource<'a> {
+    pub key: &'a str,
+    pub candidates: &'a [SegmentedCandidate],
+    pub list_separator: Option<char>,
+}
+
+/// Precomputed safe completion values projected from one model catalog snapshot.
+///
+/// Spec: PROTO-API-08
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ModelCatalogCompletionCandidates {
+    pub providers: Vec<CommandCandidateValue>,
+    pub specs: Vec<SegmentedCandidate>,
+    pub specs_csv: Vec<SegmentedCandidate>,
+}
+
+/// Projects safe model-catalog fields into the shared completion sources.
+///
+/// Providers without catalog rows receive only an intermediate `provider/` suggestion; model
+/// requests remain unrestricted and may still use manually entered model identifiers.
+/// Spec: PROTO-API-08
+pub fn model_catalog_completion_candidates(
+    snapshot: &ModelCatalogSnapshot,
+) -> ModelCatalogCompletionCandidates {
+    let mut candidates = ModelCatalogCompletionCandidates::default();
+    for provider in &snapshot.providers {
+        let provider_label = safe_display_text(&provider.provider_id);
+        candidates.providers.push(CommandCandidateValue {
+            value: provider.provider_id.clone(),
+            label: format!("{} ({})", provider_label, provider.state_name()),
+            description: format!(
+                "{} model(s); catalog {}",
+                provider.models.len(),
+                provider.state_name()
+            ),
+        });
+
+        if provider.models.is_empty() {
+            let value = format!("{}/", provider.provider_id);
+            candidates.specs.push(SegmentedCandidate {
+                boundaries: vec![SegmentBoundary {
+                    end: value.len(),
+                    description: "No known models; model names may be entered manually.",
+                }],
+                label: format!("{}/", provider_label),
+                description: format!(
+                    "No known models in the {} catalog; model names may be entered manually.",
+                    provider.state_name()
+                ),
+                value,
+            });
+            continue;
+        }
+
+        for model in &provider.models {
+            let display_name = safe_display_text(
+                model.display_name.as_deref().unwrap_or(model.id.as_str()),
+            );
+            let provider_id = safe_display_text(&provider.provider_id);
+            let model_id = safe_display_text(&model.id);
+            let mut levels = vec!["default", "auto"];
+            if let Some(advertised) = &model.thinking_levels {
+                for level in advertised {
+                    let level = thinking_level_name(*level);
+                    if !levels.contains(&level) {
+                        levels.push(level);
+                    }
+                }
+            }
+
+            for level in levels {
+                let value = format!("{}/{}:{}", provider.provider_id, model.id, level);
+                let provider_boundary = provider.provider_id.len() + 1;
+                let level_boundary = provider_boundary + model.id.len() + 1;
+                candidates.specs.push(SegmentedCandidate {
+                    value,
+                    boundaries: vec![
+                        SegmentBoundary {
+                            end: provider_boundary,
+                            description: "Choose a model",
+                        },
+                        SegmentBoundary {
+                            end: level_boundary,
+                            description: "Choose a thinking level",
+                        },
+                    ],
+                    label: format!("{} ({})", display_name, level),
+                    description: format!(
+                        "{}/{} · thinking level: {}",
+                        provider_id, model_id, level
+                    ),
+                });
+            }
+        }
+    }
+    candidates.specs_csv = candidates.specs.clone();
+    candidates
+}
+
+fn thinking_level_name(level: ThinkingLevel) -> &'static str {
+    match level {
+        ThinkingLevel::None => "none",
+        ThinkingLevel::Minimal => "minimal",
+        ThinkingLevel::Low => "low",
+        ThinkingLevel::Medium => "medium",
+        ThinkingLevel::High => "high",
+        ThinkingLevel::Xhigh => "xhigh",
+        ThinkingLevel::Max => "max",
+    }
 }
 
 

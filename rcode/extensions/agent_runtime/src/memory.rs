@@ -972,10 +972,10 @@ mod tests {
         let session_id = meta.session_id.clone();
         store.create_session(meta).await.expect("create session");
 
-        let primary = ModelSpec::parse("provider/main").expect("parse primary model");
+        let primary = ModelSpec::parse("provider/main:default").expect("parse primary model");
         let fallbacks = vec![
-            ModelSpec::parse("provider/fallback-a").expect("parse fallback model"),
-            ModelSpec::parse("provider/fallback-b").expect("parse fallback model"),
+            ModelSpec::parse("provider/fallback-a:default").expect("parse fallback model"),
+            ModelSpec::parse("provider/fallback-b:default").expect("parse fallback model"),
         ];
         let (primary_result, fallback_result) = tokio::join!(
             store.patch_session_model(
@@ -1880,7 +1880,7 @@ mod tests {
             .expect("append history");
 
         let mut metadata = std::collections::BTreeMap::new();
-        metadata.insert("model".to_string(), "provider/model".to_string());
+        metadata.insert("model".to_string(), "provider/model:default".to_string());
         let update_store = Arc::clone(&store);
         let update_session_id = session_id.clone();
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
@@ -1904,7 +1904,7 @@ mod tests {
             .expect("metadata update");
         assert_eq!(
             updated.metadata.get("model").map(String::as_str),
-            Some("provider/model")
+            Some("provider/model:default")
         );
         let mut expected = original;
         expected.metadata = updated.metadata.clone();

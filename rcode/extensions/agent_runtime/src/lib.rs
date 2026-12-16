@@ -309,7 +309,9 @@ mod tests {
     use rcode_core::{CheckpointParticipant, ConfigDocument, Extension, HookOutcome};
     use rcode_protocol::{
         hooks, AgentId, ContextMode, DialogMessage, FinishReason, LlmResponse, OperationContext,
-        OperationIdIssuer, OperationSource, SessionController, SessionMeta, SubagentSpec,
+        OperationIdIssuer, OperationSource, SessionController, SessionMeta, SubagentSpawner,
+        SubagentSpec, TokenUsage, ToolCallRequest, ToolCallResult, ToolExecutor,
+        TurnCompletionStatus, TurnId,
     };
     use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicUsize, Ordering};

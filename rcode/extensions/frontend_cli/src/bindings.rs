@@ -131,6 +131,18 @@ const DIVIDER_COLOR_FINAL: FactKey<String> =
     FactKey::new("frontend.cli.divider_color.final");
 const DIVIDER_COLOR_PRESENTATION: PresentationKey =
     PresentationKey::new("frontend.cli.divider_color", PATH_DIVIDER_COLOR);
+const FIELD_HIDDEN_NOTIFICATIONS: FieldKey = FieldKey::new("frontend.cli.hidden_notifications");
+const PATH_HIDDEN_NOTIFICATIONS: FieldPath =
+    FieldPath::new(&["frontend", "cli", "hidden_notifications"]);
+const HIDDEN_NOTIFICATIONS_DEFAULT: FactKey<Vec<String>> =
+    FactKey::new("frontend.cli.hidden_notifications.default");
+const HIDDEN_NOTIFICATIONS_FINAL: FactKey<Vec<String>> =
+    FactKey::new("frontend.cli.hidden_notifications.final");
+const HIDDEN_NOTIFICATIONS_PRESENTATION: PresentationKey = PresentationKey::new(
+    "frontend.cli.hidden_notifications",
+    PATH_HIDDEN_NOTIFICATIONS,
+);
+
 
 #[cfg(feature = "tui")]
 const FIELD_KEYBINDING_SUBMIT: FieldKey = FieldKey::new("frontend.cli.keybindings.submit");
@@ -345,6 +357,8 @@ impl CliBindings {
                 show_tool_output: *cli.get(&TOOL_OUTPUT_FINAL)?,
                 show_thinking: *cli.get(&SHOW_THINKING_FINAL)?,
                 divider_color: (*cli.get(&DIVIDER_COLOR_FINAL)?).clone(),
+                hidden_notifications: (*cli.get(&HIDDEN_NOTIFICATIONS_FINAL)?).clone(),
+
                 #[cfg(feature = "tui")]
                 keybindings: TuiKeybindings {
                     submit: (*cli.get(&KEYBINDING_SUBMIT_FINAL)?).clone(),
@@ -453,6 +467,16 @@ fn cli_declaration() -> OwnerDeclaration {
             safe,
             ordinary,
         ),
+        declared_field(
+            FIELD_HIDDEN_NOTIFICATIONS,
+            PATH_HIDDEN_NOTIFICATIONS,
+            HIDDEN_NOTIFICATIONS_DEFAULT.id(),
+            HIDDEN_NOTIFICATIONS_FINAL.id(),
+            FieldNull::Reject,
+            safe,
+            ordinary,
+        ),
+
     ];
     #[cfg(feature = "tui")]
     let fields = {
@@ -848,6 +872,33 @@ declare_string_facts!(
     "frontend.cli.divider_color",
     CliConfig::default().divider_color
 );
+fn default_hidden_notifications(
+    _: &Candidate<'_>,
+    _: &DeclaredInputs<'_>,
+) -> CoreResult<Vec<String>> {
+    Ok(CliConfig::default().hidden_notifications)
+}
+
+fn final_hidden_notifications(
+    candidate: &Candidate<'_>,
+    inputs: &DeclaredInputs<'_>,
+) -> CoreResult<Vec<String>> {
+    let default = inputs.get(&HIDDEN_NOTIFICATIONS_DEFAULT)?;
+    with_raw_field(candidate, &FIELD_HIDDEN_NOTIFICATIONS, |raw, _| match raw {
+        None => Ok((*default).clone()),
+        Some(Value::Array(values)) => values
+            .iter()
+            .map(|value| {
+                value
+                    .as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| invalid_field("frontend.cli.hidden_notifications"))
+            })
+            .collect(),
+        Some(_) => Err(invalid_field("frontend.cli.hidden_notifications")),
+    })
+}
+
 
 #[cfg(feature = "tui")]
 fn default_keybinding_submit(_: &Candidate<'_>, _: &DeclaredInputs<'_>) -> CoreResult<String> {
@@ -1014,6 +1065,16 @@ fn register_cli_facts(
     context: &ConfigResolutionContext,
 ) -> CoreResult<()> {
     register_fact_pair!(owner, context, PROMPT_DEFAULT, PROMPT_FINAL, FIELD_PROMPT, default_prompt, final_prompt);
+    register_fact_pair!(
+        owner,
+        context,
+        HIDDEN_NOTIFICATIONS_DEFAULT,
+        HIDDEN_NOTIFICATIONS_FINAL,
+        FIELD_HIDDEN_NOTIFICATIONS,
+        default_hidden_notifications,
+        final_hidden_notifications
+    );
+
     owner.register_fact(FactDeclaration::new(
         HISTORY_FILE_DEFAULT,
         owner_context(context),
@@ -1219,6 +1280,15 @@ fn register_shared_presentations(owner: &OwnerRegistration) -> CoreResult<()> {
 }
 
 fn register_cli_presentations(owner: &OwnerRegistration) -> CoreResult<()> {
+    register_presentation!(
+        owner,
+        HIDDEN_NOTIFICATIONS_PRESENTATION,
+        "hide matching global operation messages from the TUI by kind",
+        HIDDEN_NOTIFICATIONS_DEFAULT,
+        HIDDEN_NOTIFICATIONS_FINAL,
+        FIELD_HIDDEN_NOTIFICATIONS
+    );
+
     register_presentation!(
         owner,
         PROMPT_PRESENTATION,
@@ -1595,6 +1665,17 @@ fn present_cli_config(
             PATH_SHOW_THINKING,
             render_bool,
         )?;
+    } else if key == HIDDEN_NOTIFICATIONS_PRESENTATION {
+        register_presentation_row(
+            payload,
+            owner,
+            key,
+            &HIDDEN_NOTIFICATIONS_DEFAULT,
+            &HIDDEN_NOTIFICATIONS_FINAL,
+            PATH_HIDDEN_NOTIFICATIONS,
+            render_string_array,
+        )?;
+
     } else if key == DIVIDER_COLOR_PRESENTATION {
         register_presentation_row(
             payload,
@@ -1765,6 +1846,88 @@ mod tests {
             Disclosure::Known(value) => value.as_str().to_string(),
             Disclosure::Withheld => panic!("effective newline should be disclosed"),
         }
+    }
+
+    #[tokio::test]
+    async fn hidden_notifications_config_editor_path_projects_exact_metadata_and_values() {
+        let owner_scope = Scope::new_root(ConfigDocument::new());
+        let bindings = CliBindings::register(&owner_scope, &test_context())
+            .expect("CLI bindings register");
+        let graph = bindings.verify().expect("owner graph verifies");
+        let metadata = graph
+            .presentation_metadata_iter()
+            .find(|metadata| metadata.key() == &HIDDEN_NOTIFICATIONS_PRESENTATION)
+            .expect("hidden notifications presentation is registered")
+            .clone();
+
+        assert_eq!(
+            metadata.key().path().segments(),
+            PATH_HIDDEN_NOTIFICATIONS.segments()
+        );
+        assert_eq!(
+            metadata.description(),
+            "hide matching global operation messages from the TUI by kind"
+        );
+
+        let snapshot = scope_with_frontend(json!({
+            "cli": {
+                "hidden_notifications": ["session.create", "model.catalog.*"]
+            }
+        }))
+        .config();
+        let field_sources = metadata
+            .field_closure()
+            .iter()
+            .map(|field| FieldSourceEvidence {
+                path: *field.path(),
+                source: SourceFlags {
+                    file: true,
+                    ..SourceFlags::default()
+                },
+            })
+            .collect::<Vec<_>>();
+        let evidence = PresentationEvidence::from_exact_view(
+            Arc::clone(&snapshot),
+            EvidenceSet::new(
+                field_sources,
+                Some(PendingObservation::from_core_admission(
+                    Arc::clone(&snapshot),
+                    Vec::new(),
+                )),
+            ),
+        );
+        let input = PresentationInput::from_selected_view(
+            PresentationView::Effective,
+            Arc::clone(&snapshot),
+            evidence,
+        );
+        let request = PresentationRequest {
+            view: PresentationView::Effective,
+            metadata,
+        };
+        let batch = PresentationBatch::new(vec![(request, input)], graph)
+            .expect("effective request binds to graph");
+        let rows = batch
+            .dispatch(&owner_scope)
+            .await
+            .expect("hidden notification config projects safely");
+        let row = rows.first().expect("hidden notification row is projected");
+
+        assert!(matches!(
+            &row.default,
+            Disclosure::Known(Some(value)) if value.as_str() == "[]"
+        ));
+        assert!(matches!(
+            &row.effective,
+            Disclosure::Known(value)
+                if value.as_str() == r#"["session.create","model.catalog.*"]"#
+        ));
+        assert!(matches!(
+            &row.apply,
+            Disclosure::Known(ApplyTiming::Immediate)
+        ));
+        assert!(matches!(&row.pending, Disclosure::Known(false)));
+        assert!(matches!(&row.source, Disclosure::Known(source) if source.file));
     }
 
     #[tokio::test]

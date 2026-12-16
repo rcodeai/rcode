@@ -540,8 +540,8 @@ mod tests {
     fn tui_local_thinking_uses_the_selected_surface_over_a_restrictive_shared_alias() {
         use rcode_protocol::{
             CommandAlternative, CommandArgCardinality, CommandArgKind, CommandArgSpec,
-            CommandContext, CommandGrammar, CommandHistory, CommandInputPolicy, CommandInvocation,
-            CommandKind, CommandOutput, CommandSpec, SharedCommand,
+            CommandChoice, CommandContext, CommandGrammar, CommandHistory, CommandInputPolicy,
+            CommandInvocation, CommandKind, CommandOutput, CommandSpec, SharedCommand,
         };
 
         struct RestrictedThinkingAlias {
@@ -587,7 +587,10 @@ mod tests {
                             arguments: vec![CommandArgSpec {
                                 name: "mode".to_string(),
                                 kind: CommandArgKind::Choice {
-                                    values: vec!["off".to_string()],
+                                    values: vec![CommandChoice {
+                                        value: "off".to_string(),
+                                        description: "hide provider thinking in the TUI".to_string(),
+                                    }],
                                 },
                                 cardinality: CommandArgCardinality::Required,
                                 candidate_source: None,

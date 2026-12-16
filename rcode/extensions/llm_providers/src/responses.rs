@@ -12,7 +12,8 @@ use crate::schema::{
 };
 use crate::sse::{stream_response, Assembled, AssembledDelta, SseAssembler, SseEvent};
 use crate::transport::{
-    AuthStyle, DiagnosticPolicy, ObservedHttpClient, RedirectMode, WireClient,
+    AuthStyle, BuiltinModelDiscovery, DiagnosticPolicy, DiscoveryCredential, ObservedHttpClient,
+    RedirectMode, WireClient, parse_openai_model_list,
 };
 use crate::{external, now_ms};
 use rcode_core::{CoreResult, Scope};
@@ -23,6 +24,7 @@ use rcode_protocol::{
     PromptCacheStrategy, PromptCacheStreamApproval, PromptCacheStreamCandidate,
     ProviderContinuation, Role, ThinkingLevel, TokenMeasurements, TokenUsage, ToolCallRequest,
     PROVIDER_CONTINUATION_KEY, TOOL_RESULT_IS_ERROR_KEY,
+    ProviderModelInfo,
 };
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -267,6 +269,12 @@ impl LlmProvider for ResponsesProvider {
     fn id(&self) -> &str {
         self.wire.provider_id()
     }
+    // Spec: PROTO-API-05, LLM-API-05.
+    async fn list_models(&self, scope: &Scope) -> CoreResult<Option<Vec<ProviderModelInfo>>> {
+        let credential = <Self as BuiltinModelDiscovery>::resolve_credential(self)?;
+        <Self as BuiltinModelDiscovery>::list_models_with_credential(self, scope, &credential)
+            .await
+    }
 
     fn native_continuation(&self) -> Option<&NativeContinuationCapability> {
         self.continuation.as_ref()
@@ -307,6 +315,28 @@ impl LlmProvider for ResponsesProvider {
         Ok(LlmPromptCacheStream { stream, candidate })
     }
 }
+#[async_trait::async_trait]
+impl BuiltinModelDiscovery for ResponsesProvider {
+    fn resolve_credential(&self) -> CoreResult<DiscoveryCredential> {
+        self.wire.resolve_model_listing_credential()
+    }
+
+    async fn list_models_with_credential(
+        &self,
+        scope: &Scope,
+        credential: &DiscoveryCredential,
+    ) -> CoreResult<Option<Vec<ProviderModelInfo>>> {
+        let bytes = self
+            .wire
+            .get_model_listing_page(scope, None, credential)
+            .await?;
+        let models = parse_openai_model_list(self.wire.provider_id(), &bytes)?;
+        self.wire
+            .validate_discovered_models(&models, credential)?;
+        Ok(Some(models))
+    }
+}
+
 
 #[derive(Clone)]
 struct ContinuationContext {
@@ -3545,5 +3575,68 @@ mod indexed_state_tests {
                 .content,
             "AB"
         );
+    }
+}
+#[cfg(test)]
+mod model_listing_tests {
+    use super::*;
+    use crate::config::ApiKeySource;
+    use crate::transport::model_listing_test_support;
+    use rcode_core::ConfigDocument;
+    use rcode_protocol::LlmProvider;
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn responses_dialects_list_models_without_inferred_capabilities() {
+        for (provider_id, dialect) in [
+            ("openai", ResponsesDialect::Openai),
+            ("deepseek_responses", ResponsesDialect::Deepseek),
+        ] {
+            let (base_url, server) = model_listing_test_support::model_server(vec![
+                r#"{"object":"list","data":[{"id":"responses-model","created":123,"owned_by":"vendor"}]}"#
+                    .to_string(),
+            ])
+            .await;
+            let provider = ResponsesProvider::with_client(
+                ObservedHttpClient::build(crate::USER_AGENT).expect("build test HTTP client"),
+                provider_id,
+                ProviderSettings {
+                    base_url: format!("{base_url}?tenant=responses"),
+                    api_key: Some(ApiKeySource::Secret(secrecy::SecretString::from(
+                        "local-responses-key".to_string(),
+                    ))),
+                    default_timeout_ms: Some(1_000),
+                    default_max_retries: Some(0),
+                    ..ProviderSettings::default()
+                },
+                dialect,
+                Arc::new(crate::config::SystemEnv),
+                None,
+            )
+            .expect("build Responses provider");
+            let scope = Scope::new_root(ConfigDocument::new());
+            let models = provider
+                .list_models(&scope)
+                .await
+                .expect("list Responses models")
+                .expect("listing is supported");
+
+            assert_eq!(models.len(), 1);
+            assert_eq!(models[0].id, "responses-model");
+            assert_eq!(models[0].context_window, None);
+            assert_eq!(models[0].max_output_tokens, None);
+            assert_eq!(models[0].thinking_levels, None);
+            assert_eq!(models[0].vision, None);
+            assert_eq!(models[0].tool_calling, None);
+
+            let requests = server.await.expect("join local model server");
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].method, "GET");
+            assert_eq!(requests[0].target, "/v1/models?tenant=responses");
+            assert_eq!(
+                requests[0].headers.get("authorization").map(String::as_str),
+                Some("Bearer local-responses-key")
+            );
+        }
     }
 }

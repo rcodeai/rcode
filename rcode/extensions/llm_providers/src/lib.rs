@@ -12,6 +12,7 @@
 #[cfg(feature = "anthropic")]
 mod anthropic;
 mod config;
+mod catalog;
 mod config_bindings;
 #[cfg(feature = "openai-compat")]
 mod openai;
@@ -37,6 +38,7 @@ pub use openai::OpenAiCompatProvider;
 #[cfg(any(feature = "openai", feature = "openai-compat"))]
 pub use responses::{ResponsesDialect, ResponsesProvider};
 
+use catalog::{BuiltinDiscoveryHandle, CatalogProducer, CatalogProviderBinding};
 use config::validate_config;
 use rcode_config_contract::{BindingRegistry, OwnerRegistration};
 use rcode_core::{
@@ -44,7 +46,7 @@ use rcode_core::{
     CoreResult, Extension, HookOutcome, QuiescePhase, Scope, ScopeFilter, HOOK_CONFIG_VALIDATE,
     TOPIC_CONFIG_RELOADED,
 };
-use rcode_protocol::{ConfiguredProviderOwner, LlmProvider, ProviderRegistry};
+use rcode_protocol::{ConfiguredProviderOwner, LlmProvider, ModelCatalogProducer, ProviderRegistry};
 use secrecy::SecretString;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -65,7 +67,12 @@ type ProviderFactory = fn(
     ProviderSettings,
     Arc<dyn EnvSource>,
     Option<PromptCacheConfig>,
-) -> CoreResult<Arc<dyn LlmProvider>>;
+) -> CoreResult<BuiltProvider>;
+
+struct BuiltProvider {
+    provider: Arc<dyn LlmProvider>,
+    discovery: Option<BuiltinDiscoveryHandle>,
+}
 
 #[derive(Clone, Copy)]
 enum EndpointRequirement {
@@ -232,6 +239,7 @@ struct ProviderRuntime {
     client: Mutex<Option<ProviderHttpClient>>,
     bindings: Mutex<Option<(Arc<BindingRegistry>, OwnerRegistration)>>,
     configured_owner: Mutex<Option<ConfiguredProviderOwner>>,
+    catalog: Mutex<Option<Arc<CatalogProducer>>>,
     applied_config_version: Mutex<Option<u64>>,
 }
 
@@ -256,6 +264,15 @@ impl LlmProvidersExtension {
         scope.service::<ProviderRuntime>().ok_or_else(|| {
             CoreError::Config("llm_providers: provider owner is not initialized".to_string())
         })
+    }
+
+    fn catalog(runtime: &ProviderRuntime) -> CoreResult<Arc<CatalogProducer>> {
+        Self::lock(&runtime.catalog)
+            .as_ref()
+            .map(Arc::clone)
+            .ok_or_else(|| {
+                CoreError::Config("llm_providers: model catalog owner is not initialized".to_string())
+            })
     }
 
     fn provider_config(
@@ -289,7 +306,7 @@ impl LlmProvidersExtension {
         &self,
         runtime: &ProviderRuntime,
         config: &LlmProvidersConfig,
-    ) -> CoreResult<Vec<Arc<dyn LlmProvider>>> {
+    ) -> CoreResult<Vec<BuiltProvider>> {
         if config.providers.is_empty() {
             return Ok(Vec::new());
         }
@@ -308,7 +325,7 @@ impl LlmProvidersExtension {
         client: &ProviderHttpClient,
         provider_id: &str,
         entry: &ProviderEntryConfig,
-    ) -> CoreResult<Arc<dyn LlmProvider>> {
+    ) -> CoreResult<BuiltProvider> {
         let descriptor = provider_kind_descriptor(&entry.kind).ok_or_else(|| {
             CoreError::Config(format!(
                 "provider '{provider_id}': unsupported kind '{}'",
@@ -348,11 +365,34 @@ impl LlmProvidersExtension {
                 )
             })?;
         }
-        let providers = self.build_plan(runtime, config)?;
-        let owner = Self::lock(&runtime.configured_owner);
-        let owner = owner.as_ref().ok_or_else(configured_owner_missing)?;
-        owner.replace_all(providers)
+        let built = self.build_plan(runtime, config)?;
+        let catalog_bindings = built
+            .iter()
+            .map(|built| {
+                let entry = config
+                    .providers
+                    .get(built.provider.id())
+                    .expect("built provider came from configuration");
+                CatalogProviderBinding::new(
+                    Arc::clone(&built.provider),
+                    built.discovery.clone(),
+                    entry,
+                )
+            })
+            .collect();
+        let providers = built
+            .into_iter()
+            .map(|built| built.provider)
+            .collect();
+        {
+            let owner = Self::lock(&runtime.configured_owner);
+            let owner = owner.as_ref().ok_or_else(configured_owner_missing)?;
+            owner.replace_all(providers)?;
+        }
+        Self::catalog(runtime)?.bind(catalog_bindings);
+        Ok(())
     }
+
 
     fn refresh(&self, scope: &Scope) -> CoreResult<()> {
         let runtime = Self::runtime(scope)?;
@@ -455,15 +495,18 @@ fn build_openai_provider(
     settings: ProviderSettings,
     env: Arc<dyn EnvSource>,
     prompt_cache: Option<PromptCacheConfig>,
-) -> CoreResult<Arc<dyn LlmProvider>> {
-    Ok(Arc::new(ResponsesProvider::with_client(
+) -> CoreResult<BuiltProvider> {
+    let concrete = Arc::new(ResponsesProvider::with_client(
         client,
         provider_id,
         settings,
         ResponsesDialect::Openai,
         env,
         prompt_cache,
-    )?))
+    )?);
+    let discovery: BuiltinDiscoveryHandle = concrete.clone();
+    let provider: Arc<dyn LlmProvider> = concrete;
+    Ok(BuiltProvider { provider, discovery: Some(discovery) })
 }
 
 #[cfg(feature = "anthropic")]
@@ -473,14 +516,17 @@ fn build_anthropic_provider(
     settings: ProviderSettings,
     env: Arc<dyn EnvSource>,
     prompt_cache: Option<PromptCacheConfig>,
-) -> CoreResult<Arc<dyn LlmProvider>> {
-    Ok(Arc::new(AnthropicProvider::with_client(
+) -> CoreResult<BuiltProvider> {
+    let concrete = Arc::new(AnthropicProvider::with_client(
         client,
         provider_id,
         settings,
         env,
         prompt_cache,
-    )?))
+    )?);
+    let discovery: BuiltinDiscoveryHandle = concrete.clone();
+    let provider: Arc<dyn LlmProvider> = concrete;
+    Ok(BuiltProvider { provider, discovery: Some(discovery) })
 }
 
 #[cfg(feature = "openai-compat")]
@@ -490,14 +536,17 @@ fn build_openai_compat_provider(
     settings: ProviderSettings,
     env: Arc<dyn EnvSource>,
     prompt_cache: Option<PromptCacheConfig>,
-) -> CoreResult<Arc<dyn LlmProvider>> {
-    Ok(Arc::new(OpenAiCompatProvider::with_client(
+) -> CoreResult<BuiltProvider> {
+    let concrete = Arc::new(OpenAiCompatProvider::with_client(
         client,
         provider_id,
         settings,
         env,
         prompt_cache,
-    )?))
+    )?);
+    let discovery: BuiltinDiscoveryHandle = concrete.clone();
+    let provider: Arc<dyn LlmProvider> = concrete;
+    Ok(BuiltProvider { provider, discovery: Some(discovery) })
 }
 
 #[cfg(feature = "openai-compat")]
@@ -507,15 +556,18 @@ fn build_deepseek_responses_provider(
     settings: ProviderSettings,
     env: Arc<dyn EnvSource>,
     prompt_cache: Option<PromptCacheConfig>,
-) -> CoreResult<Arc<dyn LlmProvider>> {
-    Ok(Arc::new(ResponsesProvider::with_client(
+) -> CoreResult<BuiltProvider> {
+    let concrete = Arc::new(ResponsesProvider::with_client(
         client,
         provider_id,
         settings,
         ResponsesDialect::Deepseek,
         env,
         prompt_cache,
-    )?))
+    )?);
+    let discovery: BuiltinDiscoveryHandle = concrete.clone();
+    let provider: Arc<dyn LlmProvider> = concrete;
+    Ok(BuiltProvider { provider, discovery: Some(discovery) })
 }
 #[async_trait::async_trait]
 impl Extension for LlmProvidersExtension {
@@ -535,8 +587,22 @@ impl Extension for LlmProvidersExtension {
         CheckpointParticipation::Stateless
     }
 
-    async fn quiesce(&self, _scope: &Scope, _phase: QuiescePhase) -> CoreResult<()> {
-        Ok(())
+    async fn quiesce(&self, scope: &Scope, phase: QuiescePhase) -> CoreResult<()> {
+        let Some(runtime) = scope.service::<ProviderRuntime>() else {
+            return Ok(());
+        };
+        let catalog = Self::catalog(&runtime)?;
+        match phase {
+            QuiescePhase::StopIngress => {
+                catalog.stop_automatic();
+                Ok(())
+            }
+            QuiescePhase::DrainProducers => {
+                catalog.seal_and_drain().await;
+                Ok(())
+            }
+            QuiescePhase::DrainObservers => self.refresh(scope),
+        }
     }
 
     async fn init(&self, scope: &Scope) -> CoreResult<()> {
@@ -544,6 +610,13 @@ impl Extension for LlmProvidersExtension {
         let (bindings, binding_owner) = config_bindings::register(scope)?;
         let registry = scope.get_or_init_service(|| Arc::new(ProviderRegistry::new(scope)));
         let configured_owner = registry.claim_configured_owner()?;
+        let catalog = Arc::new(CatalogProducer::new(
+            scope.clone(),
+            Arc::clone(&registry),
+        ));
+        let producer: Arc<dyn ModelCatalogProducer> = catalog.clone();
+        configured_owner.install_catalog(Arc::downgrade(&producer))?;
+        *Self::lock(&runtime.catalog) = Some(catalog);
         *Self::lock(&runtime.configured_owner) = Some(configured_owner);
         *Self::lock(&runtime.bindings) =
             Some((Arc::clone(&bindings), binding_owner.clone()));
@@ -565,29 +638,43 @@ impl Extension for LlmProvidersExtension {
     }
 
     async fn run(&self, scope: Scope) -> CoreResult<()> {
+        let runtime = Self::runtime(&scope)?;
+        let catalog = Self::catalog(&runtime)?;
         let mut receiver = scope
             .event_bus()
             .subscribe(&TOPIC_CONFIG_RELOADED, ScopeFilter::All)?;
-        if let Err(error) = self.refresh(&scope) {
-            tracing::warn!(
+        match self.refresh(&scope) {
+            Ok(()) => catalog.schedule_automatic(&scope),
+            Err(error) => tracing::warn!(
                 %error,
                 "llm_providers: failed to reconcile providers after run started"
-            );
+            ),
         }
         loop {
-            match scope
-                .cancellation()
-                .run_until_cancelled(receiver.recv())
-                .await
-            {
-                None | Some(None) => return Ok(()),
-                Some(Some(_event)) => {
-                    if let Err(error) = self.refresh(&scope) {
-                        tracing::warn!(
+            let deadline = catalog.next_automatic_deadline();
+            tokio::select! {
+                _ = scope.cancellation().cancelled() => return Ok(()),
+                _ = scope.shutdown_signal().cancelled() => {
+                    catalog.stop_automatic();
+                    return Ok(());
+                }
+                _ = async {
+                    if let Some(deadline) = deadline {
+                        tokio::time::sleep_until(deadline).await;
+                    } else {
+                        futures_util::future::pending::<()>().await;
+                    }
+                } => catalog.schedule_automatic(&scope),
+                _ = catalog.wait_schedule_changed() => catalog.schedule_automatic(&scope),
+                event = receiver.recv() => match event {
+                    None => return Ok(()),
+                    Some(_) => match self.refresh(&scope) {
+                        Ok(()) => catalog.schedule_automatic(&scope),
+                        Err(error) => tracing::warn!(
                             %error,
                             "llm_providers: failed to refresh providers after config reload"
-                        );
-                    }
+                        ),
+                    },
                 }
             }
         }
@@ -597,11 +684,18 @@ impl Extension for LlmProvidersExtension {
         let Some(runtime) = scope.service::<ProviderRuntime>() else {
             return Ok(());
         };
-        let owner = Self::lock(&runtime.configured_owner);
-        match owner.as_ref() {
-            Some(owner) => owner.replace_all(Vec::new()),
-            None => Ok(()),
-        }
+        let catalog = Self::catalog(&runtime)?;
+        catalog.stop_automatic();
+        catalog.seal_and_drain().await;
+        let result = {
+            let owner = Self::lock(&runtime.configured_owner);
+            match owner.as_ref() {
+                Some(owner) => owner.replace_all(Vec::new()),
+                None => Ok(()),
+            }
+        };
+        *Self::lock(&runtime.catalog) = None;
+        result
     }
 }
 
@@ -703,6 +797,8 @@ mod tests {
             chat_protocol: None,
             native_context_scope: None,
             prompt_cache: None,
+            auto_discover: None,
+            models: Vec::new(),
             base_url: None,
             api_key_env: None,
             api_key: None,

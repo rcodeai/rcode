@@ -2160,3 +2160,133 @@ async fn jsonl_restore_rejects_memory_payload() {
         "Memory payload with active JSONL backend",
     ).await;
 }
+
+#[tokio::test]
+async fn memory_checkpoint_rejects_legacy_model_metadata() {
+    let capture = setup(memory_document(None)).await;
+    let legacy_session = SessionId::new("legacy-model-capture");
+    let mut legacy_meta = rich_meta(&legacy_session, 100);
+    legacy_meta
+        .metadata
+        .insert("model".to_string(), "legacy-provider/legacy-model".to_string());
+    create_session(&capture.store, legacy_meta.clone()).await;
+    assert_checkpoint_error(
+        must_complete(participant(&capture).capture(&capture.scope)).await,
+        "capture of legacy model metadata",
+    );
+    assert_eq!(
+        must_complete(capture.store.list_sessions())
+            .await
+            .expect("list after rejected capture"),
+        vec![legacy_meta],
+        "failed capture does not rewrite stored metadata"
+    );
+
+    let source = setup(memory_document(None)).await;
+    let session = SessionId::new("legacy-model-restore");
+    create_session(&source.store, rich_meta(&session, 200)).await;
+    let baseline = capture_payload(&source).await;
+
+    let restored = setup(memory_document(None)).await;
+    let existing = rich_meta(&SessionId::new("preexisting-before-model-restore"), 300);
+    create_session(&restored.store, existing.clone()).await;
+    let before = must_complete(restored.store.list_sessions())
+        .await
+        .expect("list before rejected restore");
+
+    let mut legacy_v2: Value = serde_json::from_slice(&baseline).expect("v2 checkpoint payload");
+    legacy_v2["sessions"][0]["meta"]["metadata"]["model"] =
+        json!("legacy-provider/legacy-model");
+    assert_checkpoint_error(
+        must_complete(participant(&restored).prepare_restore(
+            &restored.scope,
+            2,
+            &serde_json::to_vec(&legacy_v2).expect("serialize legacy v2 payload"),
+        ))
+        .await,
+        "v2 restore with suffixless primary model",
+    );
+
+    let mut legacy_v1 = serde_json::from_value::<Value>(json!(legacy_v2))
+        .expect("clone legacy v2 payload");
+    for snapshot in legacy_v1["sessions"].as_array_mut().expect("session array") {
+        let snapshot = snapshot.as_object_mut().expect("session object");
+        snapshot.remove("turn_metrics");
+        snapshot.remove("child_conversations");
+        let metadata = snapshot["meta"]
+            .as_object_mut()
+            .expect("session metadata object");
+        metadata.remove("directory");
+        metadata["metadata"]["model"] = Value::Null;
+        metadata["metadata"]
+            .as_object_mut()
+            .expect("reserved metadata map")
+            .remove("model");
+        metadata["metadata"]["model_fallbacks"] =
+            json!("legacy-provider/legacy-fallback");
+    }
+    assert_checkpoint_error(
+        must_complete(participant(&restored).prepare_restore(
+            &restored.scope,
+            1,
+            &serde_json::to_vec(&legacy_v1).expect("serialize legacy v1 payload"),
+        ))
+        .await,
+        "v1 restore with suffixless fallback model",
+    );
+    assert_eq!(
+        must_complete(restored.store.list_sessions())
+            .await
+            .expect("list after rejected restores"),
+        before,
+        "failed restore preflight never applies checkpoint metadata"
+    );
+}
+
+#[tokio::test]
+async fn jsonl_checkpoint_rejects_legacy_model_metadata_without_file_mutation() {
+    let jsonl = setup_jsonl().await;
+    let session = SessionId::new("jsonl-legacy-model-checkpoint");
+    let meta = rich_meta(&session, 100);
+    create_session(&jsonl.harness.store, meta.clone()).await;
+    let controller = Arc::new(MockController::new(vec![meta.clone()]));
+    register_controller(&jsonl.harness, Arc::clone(&controller));
+    let payload = capture_payload(&jsonl.harness).await;
+    let metadata_path = managed_path(jsonl.data_dir(), &session, "meta.json");
+
+    let mut legacy_payload: Value = serde_json::from_slice(&payload).expect("v2 payload");
+    legacy_payload["sessions"][0]["meta"]["metadata"]["model"] =
+        json!("legacy-provider/legacy-model");
+    let metadata_before = std::fs::read(&metadata_path).expect("read JSONL metadata");
+    assert_prepare_checkpoint_error(
+        &jsonl.harness,
+        &serde_json::to_vec(&legacy_payload).expect("serialize legacy model payload"),
+        "restore with suffixless model metadata",
+    )
+    .await;
+    assert_eq!(
+        std::fs::read(&metadata_path).expect("read metadata after rejected restore"),
+        metadata_before,
+        "rejected JSONL restore preflight is read-only"
+    );
+
+    let mut invalid_metadata = meta.metadata.clone();
+    invalid_metadata.insert("model".to_string(), "legacy-provider/legacy-model".to_string());
+    let invalid_meta = jsonl
+        .harness
+        .store
+        .update_session_metadata(&session, invalid_metadata)
+        .await
+        .expect("write legacy session metadata fixture");
+    controller.set(vec![invalid_meta]);
+    let metadata_before_capture = std::fs::read(&metadata_path).expect("read legacy metadata");
+    assert_checkpoint_error(
+        must_complete(participant(&jsonl.harness).capture(&jsonl.harness.scope)).await,
+        "JSONL capture with suffixless model metadata",
+    );
+    assert_eq!(
+        std::fs::read(&metadata_path).expect("read metadata after rejected capture"),
+        metadata_before_capture,
+        "rejected JSONL capture never rewrites persisted metadata"
+    );
+}

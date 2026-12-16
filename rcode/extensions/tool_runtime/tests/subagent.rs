@@ -327,6 +327,30 @@ async fn spawn_custom_subagent_parses_model_and_forwards_overrides() {
         "string"
     );
     assert_eq!(schema["properties"]["context_mode"]["default"], json!("isolated"));
+    let model_parameter = definition
+        .parameters
+        .iter()
+        .find(|parameter| parameter.name == "model")
+        .expect("model parameter");
+    assert!(model_parameter
+        .description
+        .contains("provider/model:thinking_level"));
+    assert!(model_parameter.description.contains("suffix required"));
+    assert!(model_parameter.description.contains("openai/gpt-4.1:high"));
+    assert!(model_parameter.description.contains("openai/gpt-4.1:default"));
+    assert!(model_parameter.description.contains("openai/gpt-4.1:auto"));
+    assert_eq!(
+        schema["properties"]["model"]["pattern"],
+        json!(r"^\s*[^/\s]+/[^\s]+:(?:none|minimal|low|medium|high|xhigh|max|default|auto)\s*$")
+    );
+    assert_eq!(
+        schema["properties"]["model"]["examples"],
+        json!([
+            "openai/gpt-4.1:high",
+            "openai/gpt-4.1:default",
+            "openai/gpt-4.1:auto"
+        ])
+    );
     let result = execute(
         &caller,
         vec![call(
@@ -390,6 +414,9 @@ async fn spawn_custom_subagent_parses_model_and_forwards_overrides() {
         .clone()
         .expect("spawner invoked");
     assert_eq!(defaulted_spec.context_mode, ContextMode::Isolated);
+    assert!(defaulted_spec.provider_override.is_none());
+    assert!(defaulted_spec.model_override.is_none());
+    assert!(defaulted_spec.thinking_level.is_none());
 
     let invalid_model = execute(
         &caller,
@@ -403,7 +430,7 @@ async fn spawn_custom_subagent_parses_model_and_forwards_overrides() {
     assert!(invalid_model[0].is_error);
     assert!(invalid_model[0]
         .output
-        .contains("invalid model specification"));
+        .contains("invalid tool arguments"));
 
     let invalid_max_iterations = execute(
         &caller,
@@ -429,6 +456,69 @@ async fn spawn_custom_subagent_parses_model_and_forwards_overrides() {
     .await;
     assert!(invalid_resume_id[0].is_error);
     assert!(invalid_resume_id[0].output.contains("invalid tool arguments"));
+}
+
+/// Spec: TOOL-ACC-12
+#[tokio::test]
+async fn custom_subagent_default_thinking_aliases_clear_inheritance_and_preserve_raw_ids() {
+    let (_temp, root, spawner, _extension) = setup_with_custom(4_096, true).await;
+    let caller = caller(&root);
+
+    let suffixless = execute(
+        &caller,
+        vec![call(
+            "suffixless-model",
+            "spawn_custom_subagent",
+            json!({ "task": "invalid model", "model": "openai/gpt-4.1" }),
+        )],
+    )
+    .await;
+    assert!(suffixless[0].is_error);
+    assert!(suffixless[0]
+        .output
+        .contains("invalid tool arguments"));
+    assert!(spawner.last_spec.lock().expect("last spec lock").is_none());
+
+    let raw_model_id = "gpt-4.1:preview/legacy";
+    let raw_resume_id = "resume/raw:child";
+    for suffix in ["default", "auto", "none"] {
+        let model = format!("openai/{raw_model_id}:{suffix}");
+        let result = execute(
+            &caller,
+            vec![call(
+                suffix,
+                "spawn_custom_subagent",
+                json!({
+                    "task": "delegate with an explicit model",
+                    "model": model,
+                    "resume_agent_id": raw_resume_id
+                }),
+            )],
+        )
+        .await;
+        assert!(!result[0].is_error, "{}", result[0].output);
+
+        let spec = spawner
+            .last_spec
+            .lock()
+            .expect("last spec lock")
+            .clone()
+            .expect("spawner invoked");
+        assert_eq!(spec.provider_override.as_deref(), Some("openai"));
+        assert_eq!(spec.model_override.as_deref(), Some(raw_model_id));
+        assert_eq!(
+            spec.thinking_level,
+            if suffix == "none" {
+                Some(ThinkingLevel::None)
+            } else {
+                None
+            }
+        );
+        assert_eq!(
+            spec.resume_agent_id.as_ref().map(|id| id.0.as_str()),
+            Some(raw_resume_id)
+        );
+    }
 }
 
 #[tokio::test]

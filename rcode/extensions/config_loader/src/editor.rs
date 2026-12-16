@@ -5,7 +5,10 @@ use rcode_config_contract::{
     EditorStatus, Inspection, SaveConfirmation, SaveOutcome, SafePathCandidate,
 };
 use rcode_core::{CoreError, CoreResult, Scope};
-use rcode_protocol::{topics, ActivityStatus, OperationContext, OperationIdIssuer, OperationSource};
+use rcode_protocol::{
+    operation_message_kinds, topics, ActivityStatus, OperationContext, OperationIdIssuer,
+    OperationSource,
+};
 use std::future::Future;
 use std::sync::{Arc, Weak};
 use tokio::sync::OwnedMutexGuard;
@@ -191,7 +194,8 @@ fn save_message(result: &Result<SaveOutcome, EditorError>, scope: &Scope) -> Str
 async fn settle_action<T, F, C, M>(
     scope: Scope,
     operation: OperationContext,
-    kind: &'static str,
+    activity_kind: &'static str,
+    message_kind: &'static str,
     permit: ReloadPermit,
     transaction: OwnedMutexGuard<()>,
     work: F,
@@ -219,8 +223,14 @@ where
     let content = summarize(&result, &scope);
     drop(transaction);
     if let Some(completion) = operation.take_completion() {
-        let (message, event) =
-            completion.into_message_and_event(kind.to_string(), status, None, content);
+        // CFG-API-04, CFG-API-09, PROTO-API-12: message kind is independent of activity kind.
+        let (message, event) = completion.into_message_and_event(
+            activity_kind.to_string(),
+            status,
+            None,
+            message_kind,
+            content,
+        );
         super::publish_operation_message(&scope, message).await;
         if scope
             .event_bus()
@@ -246,7 +256,8 @@ where
 async fn detached_action<T, F, C, M>(
     scope: Scope,
     operation: OperationContext,
-    kind: &'static str,
+    activity_kind: &'static str,
+    message_kind: &'static str,
     permit: ReloadPermit,
     transaction: OwnedMutexGuard<()>,
     work: F,
@@ -262,7 +273,15 @@ where
     let operation_id = operation.operation_id().clone();
     let outcome = match tokio::spawn(async move {
         settle_action(
-            scope, operation, kind, permit, transaction, work, classify, summarize,
+            scope,
+            operation,
+            activity_kind,
+            message_kind,
+            permit,
+            transaction,
+            work,
+            classify,
+            summarize,
         )
         .await
     })
@@ -322,6 +341,7 @@ async fn detached_save_plan(
                     scope,
                     operation,
                     "config.save",
+                    operation_message_kinds::CONFIG_SAVE,
                     permit,
                     transaction,
                     async move {
@@ -407,6 +427,7 @@ impl ConfigEditor for EditorService {
                 scope,
                 operation,
                 "config.edit",
+                operation_message_kinds::CONFIG_SET,
                 permit,
                 transaction,
                 async move {
@@ -450,6 +471,7 @@ impl ConfigEditor for EditorService {
                 scope,
                 operation,
                 "config.edit",
+                operation_message_kinds::CONFIG_UNSET,
                 permit,
                 transaction,
                 async move {
@@ -488,6 +510,7 @@ impl ConfigEditor for EditorService {
                     scope,
                     operation,
                     "config.save",
+                    operation_message_kinds::CONFIG_SAVE,
                     permit,
                     transaction,
                     async move {
@@ -709,6 +732,7 @@ mod tests {
             scope.clone(),
             operation,
             "config.edit",
+            super::operation_message_kinds::CONFIG_SET,
             permit,
             transaction,
             async {
@@ -767,6 +791,7 @@ mod tests {
             scope,
             operation,
             "config.edit",
+            super::operation_message_kinds::CONFIG_SET,
             permit,
             transaction,
             async move {
@@ -811,6 +836,7 @@ mod tests {
             scope,
             operation,
             "config.edit",
+            super::operation_message_kinds::CONFIG_SET,
             permit,
             transaction,
             async move {
@@ -863,6 +889,7 @@ mod tests {
             scope,
             operation,
             "config.edit",
+            super::operation_message_kinds::CONFIG_SET,
             permit,
             transaction,
             async {

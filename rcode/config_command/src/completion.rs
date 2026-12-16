@@ -2,36 +2,30 @@ use crate::config_command_spec;
 use rcode_config_contract::{BindingRegistry, ConfigEditor, PresentationMetadata, SafePathCandidate};
 use rcode_core::Scope;
 use rcode_protocol::{
-    classify_command_name, parse_command, CommandHistory, CommandInvocation, CompletionResult,
-    SegmentedCandidate,
+    classify_command_name, parse_command, CommandHistory, CommandInvocation, SegmentedCandidate,
+    SegmentBoundary,
 };
 use std::fmt::Write as _;
 
 /// Context key used by Protocol's segmented `/config` path completion.
 pub const CONFIG_PATH_CANDIDATES: &str = "config_paths";
 
-/// Verified owner-declared completion leaves and their static purpose text.
+/// Verified owner-declared completion leaves.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ConfigCompletionPaths {
     paths: Vec<SegmentedCandidate>,
-    descriptions: Vec<&'static str>,
 }
 
 impl std::iter::FromIterator<(SegmentedCandidate, &'static str)> for ConfigCompletionPaths {
     fn from_iter<T: IntoIterator<Item = (SegmentedCandidate, &'static str)>>(iter: T) -> Self {
         let iter = iter.into_iter();
         let (lower, upper) = iter.size_hint();
-        let capacity = upper.unwrap_or(lower);
-        let mut paths = Vec::with_capacity(capacity);
-        let mut descriptions = Vec::with_capacity(capacity);
-        for (path, description) in iter {
+        let mut paths = Vec::with_capacity(upper.unwrap_or(lower));
+        for (mut path, description) in iter {
+            path.description = description.to_string();
             paths.push(path);
-            descriptions.push(description);
         }
-        Self {
-            paths,
-            descriptions,
-        }
+        Self { paths }
     }
 }
 
@@ -52,33 +46,7 @@ impl ConfigCompletionPaths {
         &self.paths
     }
 
-    /// Refines Protocol candidates with the matching action, leaf, or branch description.
-    pub fn describe(&self, input: &str, result: &mut CompletionResult) {
-        let Some((start, _)) = result.replace_range else {
-            return;
-        };
-        let Some(prefix) = input.get(..start) else {
-            return;
-        };
-        let Some(slot) = completion_slot(input, prefix) else {
-            return;
-        };
 
-        for candidate in &mut result.candidates {
-            let description = match slot {
-                CompletionSlot::Action => action_description(&candidate.label),
-                CompletionSlot::SaveConfirmation if candidate.label == "confirm" => {
-                    Some("confirm saving changes to the active configuration file")
-                }
-                CompletionSlot::SaveConfirmation => None,
-                CompletionSlot::Path => self.description_for_path_label(&candidate.label),
-            };
-            if let Some(description) = description {
-                candidate.description.clear();
-                candidate.description.push_str(description);
-            }
-        }
-    }
 
     /// Restricts the Protocol-selected history policy for paths without exact owner attestation.
     pub fn history(&self, input: &str, eligibility: CommandHistory) -> CommandHistory {
@@ -104,19 +72,7 @@ impl ConfigCompletionPaths {
         eligibility
     }
 
-    fn description_for_path_label(&self, label: &str) -> Option<&'static str> {
-        if let Some(index) = self.paths.iter().position(|path| path.value == label) {
-            return self.descriptions.get(index).copied();
-        }
-        self.paths
-            .iter()
-            .any(|path| {
-                path.boundaries
-                    .iter()
-                    .any(|boundary| path.value.get(..*boundary) == Some(label))
-            })
-            .then_some("browse nested settings")
-    }
+
 }
 
 /// Collects owner-declared path candidates, failing closed on editor errors.
@@ -156,42 +112,7 @@ fn paths_from_metadata<'a>(
         .collect()
 }
 
-fn completion_slot(input: &str, prefix: &str) -> Option<CompletionSlot> {
-    let command = classify_command_name(input)?;
-    if command.ambiguous || command.decoded_name != "/config" {
-        return None;
-    }
-    let spec = config_command_spec();
-    let invocation = parse_command(prefix, std::slice::from_ref(&spec)).ok();
-    Some(match invocation {
-        Some(invocation) if invocation.arguments.is_empty() => CompletionSlot::Action,
-        Some(invocation)
-            if invocation.arguments.len() == 1
-                && argument(&invocation, "action").is_some_and(|argument| argument.value == "save") =>
-        {
-            CompletionSlot::SaveConfirmation
-        }
-        _ => CompletionSlot::Path,
-    })
-}
 
-#[derive(Clone, Copy)]
-enum CompletionSlot {
-    Action,
-    SaveConfirmation,
-    Path,
-}
-
-fn action_description(label: &str) -> Option<&'static str> {
-    match label {
-        "show" => Some("show safe configuration settings"),
-        "status" => Some("show configuration status"),
-        "set" => Some("set a temporary configuration override"),
-        "unset" => Some("remove a temporary configuration override"),
-        "save" => Some("save accepted changes to the active configuration file"),
-        _ => None,
-    }
-}
 
 
 fn argument<'a>(
@@ -224,12 +145,21 @@ where
     for segment in segments {
         if !first {
             value.push('.');
-            boundaries.push(value.len());
+            boundaries.push(SegmentBoundary {
+                end: value.len(),
+                description: "browse nested settings",
+            });
         }
         append_toml_key(&mut value, segment.as_ref());
         first = false;
     }
-    SegmentedCandidate { value, boundaries }
+    let label = value.clone();
+    SegmentedCandidate {
+        value,
+        boundaries,
+        label,
+        description: String::new(),
+    }
 }
 
 pub(super) fn display_path<I, S>(segments: I) -> String

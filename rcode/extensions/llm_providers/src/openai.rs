@@ -8,7 +8,10 @@ use crate::schema::{
     validate_tool_call_ids,
 };
 use crate::sse::{stream_response, Assembled, AssembledDelta, SseAssembler, SseEvent};
-use crate::transport::{AuthStyle, ObservedHttpClient, RedirectMode, WireClient};
+use crate::transport::{
+    AuthStyle, BuiltinModelDiscovery, DiscoveryCredential, ObservedHttpClient, RedirectMode,
+    WireClient, parse_openai_model_list,
+};
 use crate::{external, now_ms};
 use rcode_core::{CoreResult, Scope};
 use rcode_protocol::{
@@ -17,6 +20,7 @@ use rcode_protocol::{
     NativeContinuationDialect, PromptCacheCandidate, PromptCacheContext,
     PromptCacheStreamCandidate, PromptCacheStrategy, ProviderContinuation, Role, ThinkingLevel,
     TokenMeasurements, TokenUsage, ToolCallRequest, PROVIDER_CONTINUATION_KEY,
+    ProviderModelInfo,
     TOOL_RESULT_IS_ERROR_KEY,
 };
 use serde::Deserialize;
@@ -215,6 +219,12 @@ impl LlmProvider for OpenAiCompatProvider {
     fn id(&self) -> &str {
         self.wire.provider_id()
     }
+    // Spec: PROTO-API-05, LLM-API-05.
+    async fn list_models(&self, scope: &Scope) -> CoreResult<Option<Vec<ProviderModelInfo>>> {
+        let credential = <Self as BuiltinModelDiscovery>::resolve_credential(self)?;
+        <Self as BuiltinModelDiscovery>::list_models_with_credential(self, scope, &credential)
+            .await
+    }
 
     fn native_continuation(&self) -> Option<&NativeContinuationCapability> {
         self.native_continuation.as_ref()
@@ -266,6 +276,28 @@ impl LlmProvider for OpenAiCompatProvider {
         Ok(LlmPromptCacheStream { stream, candidate })
     }
 }
+#[async_trait::async_trait]
+impl BuiltinModelDiscovery for OpenAiCompatProvider {
+    fn resolve_credential(&self) -> CoreResult<DiscoveryCredential> {
+        self.wire.resolve_model_listing_credential()
+    }
+
+    async fn list_models_with_credential(
+        &self,
+        scope: &Scope,
+        credential: &DiscoveryCredential,
+    ) -> CoreResult<Option<Vec<ProviderModelInfo>>> {
+        let bytes = self
+            .wire
+            .get_model_listing_page(scope, None, credential)
+            .await?;
+        let models = parse_openai_model_list(self.wire.provider_id(), &bytes)?;
+        self.wire
+            .validate_discovered_models(&models, credential)?;
+        Ok(Some(models))
+    }
+}
+
 
 struct PreparedRequest {
     body: Value,
@@ -1509,5 +1541,154 @@ mod tests {
             assembler.calls.get(&1).expect("string tool call accumulator").arguments,
             r#"{"y":2}"#
         );
+    }
+}
+#[cfg(test)]
+mod model_listing_tests {
+    use super::*;
+    use crate::config::ApiKeySource;
+    use crate::transport::model_listing_test_support;
+    use rcode_core::ConfigDocument;
+    use rcode_protocol::LlmProvider;
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn openai_compat_lists_models_from_the_configured_base_path() {
+        let (base_url, server) = model_listing_test_support::model_server(vec![
+            r#"{"data":[{"id":"chat-model","context_window":128000,"vision":true,"tool_calling":true}]}"#
+                .to_string(),
+        ])
+        .await;
+        let provider = OpenAiCompatProvider::with_client(
+            ObservedHttpClient::build(crate::USER_AGENT).expect("build test HTTP client"),
+            "openai_compat",
+            ProviderSettings {
+                base_url: format!("{base_url}?tenant=chat"),
+                api_key: Some(ApiKeySource::Secret(secrecy::SecretString::from(
+                    "local-chat-key".to_string(),
+                ))),
+                default_timeout_ms: Some(1_000),
+                default_max_retries: Some(0),
+                extra_headers: HashMap::from([(
+                    "x-route-label".to_string(),
+                    "chat-test".to_string(),
+                )]),
+                ..ProviderSettings::default()
+            },
+            Arc::new(crate::config::SystemEnv),
+            None,
+        )
+        .expect("build Chat Completions provider");
+        let scope = Scope::new_root(ConfigDocument::new());
+        let models = provider
+            .list_models(&scope)
+            .await
+            .expect("list Chat Completions models")
+            .expect("listing is supported");
+
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].id, "chat-model");
+        assert_eq!(models[0].context_window, None);
+        assert_eq!(models[0].vision, None);
+        assert_eq!(models[0].tool_calling, None);
+
+        let requests = server.await.expect("join local model server");
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, "GET");
+        assert_eq!(requests[0].target, "/v1/models?tenant=chat");
+        assert_eq!(
+            requests[0].headers.get("authorization").map(String::as_str),
+            Some("Bearer local-chat-key")
+        );
+        assert_eq!(
+            requests[0]
+                .headers
+                .get("x-route-label")
+                .map(String::as_str),
+            Some("chat-test")
+        );
+    }
+
+    #[tokio::test]
+    async fn openai_model_listing_rejects_reflected_credentials_and_headers() {
+        let (base_url, server) = model_listing_test_support::model_server(vec![
+            r#"{"data":[{"id":"prefix-local-chat-key-suffix"}]}"#.to_string(),
+            r#"{"data":[{"id":"prefix-chat-test-suffix"}]}"#.to_string(),
+        ])
+        .await;
+        let provider = OpenAiCompatProvider::with_client(
+            ObservedHttpClient::build(crate::USER_AGENT).expect("build test HTTP client"),
+            "openai_compat",
+            ProviderSettings {
+                base_url,
+                api_key: Some(ApiKeySource::Secret(secrecy::SecretString::from(
+                    "local-chat-key".to_string(),
+                ))),
+                default_timeout_ms: Some(1_000),
+                default_max_retries: Some(0),
+                extra_headers: HashMap::from([(
+                    "x-route-label".to_string(),
+                    "chat-test".to_string(),
+                )]),
+                ..ProviderSettings::default()
+            },
+            Arc::new(crate::config::SystemEnv),
+            None,
+        )
+        .expect("build Chat Completions provider");
+        let scope = Scope::new_root(ConfigDocument::new());
+        let credential_error = provider
+            .list_models(&scope)
+            .await
+            .expect_err("reflected credential must fail");
+        assert!(!credential_error.to_string().contains("local-chat-key"));
+        let header_error = provider
+            .list_models(&scope)
+            .await
+            .expect_err("reflected configured header must fail");
+        assert!(!header_error.to_string().contains("chat-test"));
+
+        let requests = server.await.expect("join local model server");
+        assert_eq!(requests.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn openai_model_listing_distinguishes_empty_from_malformed() {
+        let (base_url, server) = model_listing_test_support::model_server(vec![
+            r#"{"data":[]}"#.to_string(),
+            r#"{"unexpected":[]}"#.to_string(),
+        ])
+        .await;
+        let provider = OpenAiCompatProvider::with_client(
+            ObservedHttpClient::build(crate::USER_AGENT).expect("build test HTTP client"),
+            "openai_compat",
+            ProviderSettings {
+                base_url,
+                api_key: Some(ApiKeySource::Secret(secrecy::SecretString::from(
+                    "local-chat-key".to_string(),
+                ))),
+                default_timeout_ms: Some(1_000),
+                default_max_retries: Some(0),
+                ..ProviderSettings::default()
+            },
+            Arc::new(crate::config::SystemEnv),
+            None,
+        )
+        .expect("build Chat Completions provider");
+        let scope = Scope::new_root(ConfigDocument::new());
+        let models = provider
+            .list_models(&scope)
+            .await
+            .expect("empty listing succeeds")
+            .expect("built-in listing is supported");
+        assert!(models.is_empty());
+        assert!(provider
+            .list_models(&scope)
+            .await
+            .is_err());
+
+        let requests = server.await.expect("join local model server");
+        assert_eq!(requests.len(), 2);
     }
 }

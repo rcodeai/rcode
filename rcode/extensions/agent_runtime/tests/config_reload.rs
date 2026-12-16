@@ -294,7 +294,7 @@ async fn fallback_models_validation_accepts_valid_and_rejects_invalid_specs() {
 
         let active_version = harness.root.config().version();
         let mut invalid = valid.clone();
-        invalid.fallback_models = vec!["model-without-provider".to_string()];
+        invalid.fallback_models = vec!["openai/gpt-4o".to_string()];
         let error = harness
             .root
             .config_store()
@@ -303,7 +303,11 @@ async fn fallback_models_validation_accepts_valid_and_rejects_invalid_specs() {
             .expect_err("invalid fallback model specs must be rejected");
         match error {
             CoreError::ConfigReloadRejected { reason } => {
-                assert!(reason.contains("model specification"), "unexpected reason: {reason}");
+                assert_eq!(
+                    reason,
+                    "agent_runtime configuration is invalid",
+                    "unexpected rejection reason: {reason}"
+                );
             }
             other => panic!("unexpected error: {other:?}"),
         }
@@ -384,7 +388,7 @@ async fn subagent_role_configuration_is_validated_on_reload() {
                 "reviewer",
                 serde_json::json!({
                     "description": "Reviews code changes",
-                    "model": "model-without-provider",
+                    "model": "openai/gpt-4o",
                 }),
                 "model specification",
             ),
@@ -392,7 +396,7 @@ async fn subagent_role_configuration_is_validated_on_reload() {
                 "reviewer",
                 serde_json::json!({
                     "description": "Reviews code changes",
-                    "fallback_models": ["invalid-fallback"],
+                    "fallback_models": ["anthropic/claude-3-7-sonnet"],
                 }),
                 "model specification",
             ),
@@ -405,7 +409,7 @@ async fn subagent_role_configuration_is_validated_on_reload() {
                 "max_iterations",
             ),
         ];
-        for (name, role, expected_reason) in invalid_roles {
+        for (name, role, case) in invalid_roles {
             let error = harness
                 .root
                 .config_store()
@@ -414,9 +418,10 @@ async fn subagent_role_configuration_is_validated_on_reload() {
                 .expect_err("invalid subagent role configuration must be rejected");
             match error {
                 CoreError::ConfigReloadRejected { reason } => {
-                    assert!(
-                        reason.contains(expected_reason),
-                        "unexpected rejection reason: {reason}"
+                    assert_eq!(
+                        reason,
+                        "agent_runtime configuration is invalid",
+                        "{case}: unexpected rejection reason: {reason}"
                     );
                 }
                 other => panic!("unexpected error: {other:?}"),

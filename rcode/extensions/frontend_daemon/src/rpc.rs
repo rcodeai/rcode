@@ -16,12 +16,13 @@ use rcode_core::{
     TOPIC_CONFIG_RESTART_REQUIRED,
 };
 use rcode_protocol::{
-    classify_command_name, complete_input, complete_input_with_segments, topics,
-    ActivityCompletedEvent, CommandCaller, CommandCompletionContext, CommandContext, CommandKind,
-    CommandRegistry, FrontendPresentationEvent, LlmResponseChunkEvent,
-    LlmResponseCompletedEvent, MetricsReader, ModelFieldPatch, ModelSpec, OperationContext,
-    OperationMessage, OperationSource,
-    OperationId, OperationIdIssuer, OperationReloader, OperationResult, RegisteredCommand,
+    classify_command_name, complete_input_with_catalog, operation_message_kinds, topics,
+    ActivityCompletionPermit, ActivityCompletedEvent, ActivityStatus, CommandCaller,
+    CommandCompletionContext, CommandContext, CommandKind, CommandRegistry,
+    FrontendPresentationEvent, LlmResponseChunkEvent, LlmResponseCompletedEvent, MetricsReader,
+    ModelCatalogSnapshot, ModelCatalogUpdatedEvent, ModelFieldPatch, ModelSpec, OperationContext,
+    OperationId, OperationIdIssuer, OperationMessage, OperationReloader, OperationResult,
+    OperationSource, ProviderModelInfo, ProviderRegistry, RegisteredCommand, SegmentedSource,
     SessionController, SessionCreatedEvent, SessionDeletedEvent, SessionId,
     SessionMetadataUpdatedEvent, SessionModelPatch, SessionStore, StatusBarRegistry,
     StatusBarUpdatedEvent, SubagentCompletedEvent, SubagentSpawnedEvent, ToolCallCompletedEvent,
@@ -239,7 +240,7 @@ where
     let state = Arc::new(ConnectionState::new(outbound.clone(), control_tx, source));
     inner.register_connection(&state);
     let mut forwarder = tokio::spawn(forward_events(
-        Arc::clone(&state), subscriptions, control_rx, root_scope, ingress.clone(),
+        Arc::clone(&state), subscriptions, control_rx, root_scope.clone(), ingress.clone(),
     ));
     let writer_outbound = outbound.clone();
     let writer_scope = scope.clone();
@@ -364,6 +365,7 @@ where
                     #[cfg(test)]
                     let handler_dispatch_gate = inner.handler_dispatch_gate();
                     let handler_state = Arc::clone(&state);
+                    let request_root_scope = root_scope.clone();
                     let request_scope = scope.fork();
                     let notification_barrier = if request.id.is_some()
                         && matches!(request.method.as_str(),
@@ -383,6 +385,7 @@ where
                             request,
                             handler_state,
                             request_scope,
+                            request_root_scope,
                             work,
                             notification_barrier,
                             preview_generation,
@@ -481,6 +484,7 @@ async fn handle_request(
     request: RpcRequest,
     state: Arc<ConnectionState>,
     scope: Scope,
+    root_scope: Scope,
     work: AdmittedWork,
     notification_barrier: Option<crate::outbound::NotificationBarrier>,
     preview_generation: Option<u64>,
@@ -495,6 +499,7 @@ async fn handle_request(
         request,
         &state,
         &scope,
+        &root_scope,
         preview_generation,
         &delivery,
         command_execution,
@@ -658,6 +663,160 @@ fn operation_context(scope: &Scope, source: OperationSource) -> Result<(Operatio
 fn operation_result_value<T: Serialize>(value: &OperationResult<T>) -> Result<Value, RpcError> {
     serde_json::to_value(value).map_err(|_| RpcError::internal())
 }
+#[derive(Serialize)]
+struct ProviderCatalogSummary<'a> {
+    provider_id: &'a str,
+    state: &'static str,
+    model_count: usize,
+}
+
+#[derive(Serialize)]
+struct ProviderCatalogSummaryList<'a> {
+    providers: Vec<ProviderCatalogSummary<'a>>,
+}
+
+fn provider_catalog_summary(snapshot: &ModelCatalogSnapshot) -> ProviderCatalogSummaryList<'_> {
+    ProviderCatalogSummaryList {
+        providers: snapshot
+            .providers
+            .iter()
+            .map(|provider| ProviderCatalogSummary {
+                provider_id: &provider.provider_id,
+                state: provider.state_name(),
+                model_count: provider.models.len(),
+            })
+            .collect(),
+    }
+}
+
+#[derive(Serialize)]
+struct ProviderCatalogModels<'a> {
+    provider_id: &'a str,
+    state: &'static str,
+    models: &'a [ProviderModelInfo],
+}
+
+#[derive(Serialize)]
+struct ProviderCatalogModelsList<'a> {
+    providers: Vec<ProviderCatalogModels<'a>>,
+}
+
+fn provider_catalog_models<'a>(
+    snapshot: &'a ModelCatalogSnapshot,
+    selected_provider: Option<&str>,
+) -> ProviderCatalogModelsList<'a> {
+    ProviderCatalogModelsList {
+        providers: snapshot
+            .providers
+            .iter()
+            .filter(|provider| {
+                selected_provider.map_or(true, |selected| provider.provider_id == selected)
+            })
+            .map(|provider| ProviderCatalogModels {
+                provider_id: &provider.provider_id,
+                state: provider.state_name(),
+                models: &provider.models,
+            })
+            .collect(),
+    }
+}
+
+fn model_catalog_snapshot(scope: &Scope) -> ModelCatalogSnapshot {
+    scope
+        .service::<ProviderRegistry>()
+        .map_or_else(ModelCatalogSnapshot::default, |registry| {
+            registry.model_catalog_snapshot()
+        })
+}
+
+async fn model_catalog_refresh(
+    scope: &Scope,
+    root_scope: &Scope,
+    source: OperationSource,
+    params: Value,
+) -> Result<Value, RpcError> {
+    let ModelProviderParams { provider } = fixed_params(params)?;
+    let registry = scope.service::<ProviderRegistry>();
+    let current = registry.as_ref().map_or_else(ModelCatalogSnapshot::default, |registry| {
+        registry.model_catalog_snapshot()
+    });
+    if provider.as_ref().is_some_and(|provider_id| {
+        !current.providers.iter().any(|provider| provider.provider_id == *provider_id)
+    }) {
+        return Err(RpcError::invalid_params());
+    }
+
+    let (operation_id, operation) = operation_context(scope, source)?;
+    let completion = operation.take_completion();
+    let refreshed = match registry {
+        Some(registry) => registry.refresh_model_catalog(root_scope, provider.as_deref()).await,
+        None => Ok(ModelCatalogSnapshot::default()),
+    };
+    let (status, content) = match &refreshed {
+        Ok(snapshot) => snapshot.refresh_summary(),
+        Err(CoreError::Cancelled) => (
+            ActivityStatus::Cancelled,
+            "Model catalog refresh cancelled.".to_string(),
+        ),
+        Err(_) => (
+            ActivityStatus::Failed,
+            "Model catalog refresh failed.".to_string(),
+        ),
+    };
+    if let Some(completion) = completion {
+        publish_model_catalog_refresh_completion(
+            root_scope,
+            source,
+            &operation_id,
+            completion,
+            status,
+            content,
+        )
+        .await;
+    }
+
+    match refreshed {
+        Ok(snapshot) => operation_result_value(&OperationResult {
+            operation_id,
+            outcome: provider_catalog_summary(&snapshot),
+        }),
+        Err(error) => Err(action_error(&operation_id, error)),
+    }
+}
+
+async fn publish_model_catalog_refresh_completion(
+    root_scope: &Scope,
+    source: OperationSource,
+    operation_id: &OperationId,
+    completion: ActivityCompletionPermit,
+    status: ActivityStatus,
+    content: String,
+) {
+    let (message, event) = completion.into_message_and_event(
+        operation_message_kinds::MODEL_CATALOG_REFRESH.to_string(),
+        status,
+        None,
+        operation_message_kinds::MODEL_CATALOG_REFRESH,
+        content,
+    );
+    if let Err(error) = root_scope
+        .event_bus()
+        .publish(
+            &topics::ACTIVITY_COMPLETED,
+            root_scope,
+            source.to_string(),
+            Some(operation_id.as_str().to_owned()),
+            event,
+        )
+        .await
+    {
+        tracing::warn!(%error, "daemon model catalog refresh activity publication failed");
+    }
+    if let Err(error) = message.publish(root_scope).await {
+        tracing::warn!(%error, "daemon model catalog refresh message publication failed");
+    }
+}
+
 fn action_error(operation_id: &OperationId, _error: CoreError) -> RpcError { RpcError::operation_failed(Some(operation_id)) }
 
 #[derive(Deserialize)]
@@ -697,6 +856,12 @@ struct CommandExecutionRequest {
 struct CompleteParams { input: String, #[serde(default)] cursor: Option<usize>, #[serde(default)] session_id: Option<SessionId> }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct ModelProviderParams {
+    #[serde(default)]
+    provider: Option<String>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct MetricsParams { session_id: SessionId, #[serde(default)] after_record_id: Option<String>, #[serde(default)] limit: Option<usize> }
 
 fn deserialize_double_option<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
@@ -716,7 +881,7 @@ enum SelectorScope { Session(SessionId), Global }
 #[derive(Clone)]
 struct Selector { scope: SelectorScope, events: Vec<EventName> }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum EventName { Created, Closed, Deleted, MetadataUpdated, TurnStarted, TurnCompleted, TurnChunk, TurnCallCompleted, Tool, Subagent, Activity, OperationMessage, ConfigReloaded, ConfigReloadFailed, ConfigRestartRequired, StatusUpdated, FrontendPresentation }
+enum EventName { Created, Closed, Deleted, MetadataUpdated, TurnStarted, TurnCompleted, TurnChunk, TurnCallCompleted, Tool, Subagent, Activity, OperationMessage, ConfigReloaded, ConfigReloadFailed, ConfigRestartRequired, StatusUpdated, FrontendPresentation, ModelsUpdated }
 impl EventName {
     fn as_str(self) -> &'static str { match self {
         Self::Created => "session.created", Self::Closed => "session.closed", Self::Deleted => "session.deleted",
@@ -726,6 +891,7 @@ impl EventName {
         Self::Activity => "activity.completed", Self::OperationMessage => "operation.message", Self::ConfigReloaded => "config.reloaded",
         Self::ConfigReloadFailed => "config.reload.failed", Self::ConfigRestartRequired => "config.restart_required",
         Self::StatusUpdated => "status.updated", Self::FrontendPresentation => "frontend.presentation",
+        Self::ModelsUpdated => "models.updated",
     } }
     fn parse(name: &str, global: bool) -> Option<Self> {
         let event = match name {
@@ -737,10 +903,11 @@ impl EventName {
             "config.reloaded" => Self::ConfigReloaded, "config.reload.failed" => Self::ConfigReloadFailed,
             "config.restart_required" => Self::ConfigRestartRequired, "status.updated" => Self::StatusUpdated,
             "frontend.presentation" => Self::FrontendPresentation,
+            "models.updated" => Self::ModelsUpdated,
             _ => return None,
         };
-        if global && !matches!(event, Self::Activity | Self::OperationMessage | Self::ConfigReloaded | Self::ConfigReloadFailed | Self::ConfigRestartRequired | Self::StatusUpdated) { return None; }
-        if !global && matches!(event, Self::ConfigReloaded | Self::ConfigReloadFailed | Self::ConfigRestartRequired | Self::OperationMessage) { return None; }
+        if global && !matches!(event, Self::Activity | Self::OperationMessage | Self::ConfigReloaded | Self::ConfigReloadFailed | Self::ConfigRestartRequired | Self::StatusUpdated | Self::ModelsUpdated) { return None; }
+        if !global && matches!(event, Self::ConfigReloaded | Self::ConfigReloadFailed | Self::ConfigRestartRequired | Self::OperationMessage | Self::ModelsUpdated) { return None; }
         Some(event)
     }
 }
@@ -777,6 +944,7 @@ async fn dispatch(
     request: RpcRequest,
     state: &ConnectionState,
     scope: &Scope,
+    root_scope: &Scope,
     preview_generation: Option<u64>,
     delivery: &RequestDelivery,
     command_execution: Option<CommandExecutionRequest>,
@@ -892,6 +1060,18 @@ async fn dispatch(
                 Err(error) => Err(action_error(&operation_id, error)),
             }
         }
+"provider.list" => {
+    strict_empty(params)?;
+    let snapshot = model_catalog_snapshot(scope);
+    serde_json::to_value(provider_catalog_summary(&snapshot)).map_err(|_| RpcError::internal())
+}
+"model.list" => {
+    let ModelProviderParams { provider } = fixed_params(params)?;
+    let snapshot = model_catalog_snapshot(scope);
+    serde_json::to_value(provider_catalog_models(&snapshot, provider.as_deref()))
+        .map_err(|_| RpcError::internal())
+}
+"model.refresh" => model_catalog_refresh(scope, root_scope, state.source, params).await,
         "turn.submit" => {
             let SubmitParams { session_id, input } = fixed_params(params)?;
             let controller = session_controller(scope)?;
@@ -1005,7 +1185,7 @@ async fn command_complete(
     } else if let Some(store) = scope.service::<dyn SessionStore>() {
         store.list_sessions().await.map_err(|_| RpcError::internal())?
     } else { Vec::new() };
-    let context = CommandCompletionContext {
+    let mut context = CommandCompletionContext {
         session_id: session_id.clone(),
         sessions: sessions.into_iter().map(|session| rcode_protocol::CompletionSession {
             focused: session_id.as_ref() == Some(&session.session_id),
@@ -1016,6 +1196,12 @@ async fn command_complete(
         }).collect(),
         ..CommandCompletionContext::default()
     };
+    let snapshot = model_catalog_snapshot(scope);
+    let mut catalog = rcode_protocol::model_catalog_completion_candidates(&snapshot);
+    context.contextual_candidates.insert(
+        "model.providers".to_string(),
+        std::mem::take(&mut catalog.providers),
+    );
     let cursor = cursor.unwrap_or(input.len());
     let has_caller_command = classify_command_name(&input)
         .filter(|classification| !classification.ambiguous)
@@ -1023,20 +1209,22 @@ async fn command_complete(
         .is_some_and(|command| matches!(command, RegisteredCommand::Caller(_)));
     let completion = if has_caller_command {
         let paths = rcode_config_command::safe_completion_paths(scope).await;
-        let mut completion = complete_input_with_segments(
+        let config_sources = [SegmentedSource {
+            key: rcode_config_command::CONFIG_PATH_CANDIDATES,
+            candidates: paths.paths(),
+            list_separator: None,
+        }];
+        let completion = complete_input_with_catalog(
             &input,
             cursor,
             &specs,
             &context,
-            rcode_config_command::CONFIG_PATH_CANDIDATES,
-            paths.paths(),
+            &config_sources,
+            &catalog,
         );
-        if let Some(completion) = completion.as_mut() {
-            paths.describe(&input, completion);
-        }
         completion
     } else {
-        complete_input(&input, cursor, &specs, &context)
+        complete_input_with_catalog(&input, cursor, &specs, &context, &[], &catalog)
     };
     serde_json::to_value(completion).map_err(|_| RpcError::internal())
 }
@@ -1225,6 +1413,7 @@ struct ConnectionSubscriptions {
     config_reloaded: EventReceiver<ConfigReloadedEvent>,
     config_reload_failed: EventReceiver<ConfigReloadFailedEvent>,
     config_restart_required: EventReceiver<ConfigRestartRequiredEvent>,
+    models_updated: EventReceiver<ModelCatalogUpdatedEvent>,
 }
 impl ConnectionSubscriptions {
     fn subscribe(bus: &EventBus) -> CoreResult<Self> {
@@ -1248,6 +1437,7 @@ impl ConnectionSubscriptions {
             config_reloaded: bus.subscribe_observer(&TOPIC_CONFIG_RELOADED, ScopeFilter::All)?,
             config_reload_failed: bus.subscribe_observer(&TOPIC_CONFIG_RELOAD_FAILED, ScopeFilter::All)?,
             config_restart_required: bus.subscribe_observer(&TOPIC_CONFIG_RESTART_REQUIRED, ScopeFilter::All)?,
+            models_updated: bus.subscribe_observer(&topics::MODELS_UPDATED, ScopeFilter::All)?,
         })
     }
 }
@@ -1272,10 +1462,56 @@ enum BusEvent {
     ConfigReloaded(EventEnvelope<ConfigReloadedEvent>),
     ConfigReloadFailed(EventEnvelope<ConfigReloadFailedEvent>),
     ConfigRestartRequired(EventEnvelope<ConfigRestartRequiredEvent>),
+    ModelsUpdated(EventEnvelope<ModelCatalogUpdatedEvent>),
 }
 enum ForwardAction {
     Event(BusEvent),
     Control(ForwardControl),
+}
+
+// Spec: DMN-API-03 / PROTO-API-05 / PROTO-API-12. Recheck the finite catalog-observer snapshot
+// before forwarding a refresh summary; this never waits for a missing update.
+async fn handle_ordered_bus_event(
+    state: &ConnectionState,
+    scope: &Scope,
+    subs: &mut ConnectionSubscriptions,
+    event: BusEvent,
+    sessions: &mut HashMap<SessionId, SessionRoutes>,
+    globals: &HashMap<EventName, GlobalRoute>,
+    watches: &mut HashMap<(Bar, SessionId), StatusWatch>,
+    seen: &mut HashSet<u64>,
+    seen_order: &mut VecDeque<u64>,
+) {
+    if let BusEvent::OperationMessage(message) = &event {
+        if message.payload.kind == rcode_protocol::operation_message_kinds::MODEL_CATALOG_REFRESH {
+            if let Some(updates) = subs.models_updated.drain_observer_snapshot() {
+                for update in updates {
+                    handle_bus_event(
+                        state,
+                        scope,
+                        BusEvent::ModelsUpdated(update),
+                        sessions,
+                        globals,
+                        watches,
+                        seen,
+                        seen_order,
+                    )
+                    .await;
+                }
+            }
+        }
+    }
+    handle_bus_event(
+        state,
+        scope,
+        event,
+        sessions,
+        globals,
+        watches,
+        seen,
+        seen_order,
+    )
+    .await;
 }
 
 async fn forward_events(
@@ -1314,6 +1550,7 @@ async fn forward_events(
             event = subs.status_updated.recv() => event.map(|event| ForwardAction::Event(BusEvent::Status(event))),
             event = subs.frontend_presentation.recv() => event.map(|event| ForwardAction::Event(BusEvent::Presentation(event))),
             event = subs.activity_completed.recv() => event.map(|event| ForwardAction::Event(BusEvent::Activity(event))),
+            event = subs.models_updated.recv() => event.map(|event| ForwardAction::Event(BusEvent::ModelsUpdated(event))),
             event = subs.operation_message.recv() => event.map(|event| ForwardAction::Event(BusEvent::OperationMessage(event))),
             event = subs.config_reloaded.recv() => event.map(|event| ForwardAction::Event(BusEvent::ConfigReloaded(event))),
             event = subs.config_reload_failed.recv() => event.map(|event| ForwardAction::Event(BusEvent::ConfigReloadFailed(event))),
@@ -1321,7 +1558,7 @@ async fn forward_events(
         };
         match action {
             Some(ForwardAction::Event(event)) => {
-                handle_bus_event(&state, &scope, event, &mut sessions, &globals, &mut watches, &mut seen, &mut seen_order).await;
+                handle_ordered_bus_event(&state, &scope, &mut subs, event, &mut sessions, &globals, &mut watches, &mut seen, &mut seen_order).await;
             }
             Some(ForwardAction::Control(control)) => match control {
                 ForwardControl::EventSelector { selector, subscribe, id, ack } => {
@@ -1564,10 +1801,12 @@ async fn handle_bus_event(
             let p = event.payload.as_ref();
             (event.id, event.scope_id, event.scope_lineage.to_vec(), EventName::Activity, p.session_id.clone(), json!({"operation_id":p.operation_id,"kind":p.kind,"status":p.status}), p.session_id.is_none(), false)
         }
+        // Spec: DMN-API-03 / PROTO-API-12.
         BusEvent::OperationMessage(event) => {
             let message = event.payload.as_ref();
             let mut payload = json!({
                 "source_id": message.source.to_string(),
+                "kind": message.kind,
                 "status": message.status,
                 "content": message.content,
             });
@@ -1581,6 +1820,24 @@ async fn handle_bus_event(
                 EventName::OperationMessage,
                 None,
                 payload,
+                true,
+                false,
+            )
+        }
+        // Spec: DMN-API-03 / PROTO-API-05.
+        BusEvent::ModelsUpdated(event) => {
+            let update = event.payload.as_ref();
+            (
+                event.id,
+                event.scope_id,
+                event.scope_lineage.to_vec(),
+                EventName::ModelsUpdated,
+                None,
+                json!({
+                    "provider_id": update.provider_id,
+                    "generation": update.generation,
+                    "count": update.count,
+                }),
                 true,
                 false,
             )
@@ -1830,7 +2087,7 @@ async fn drain_queued(
         ($receiver:expr, $variant:ident) => {
             if let Some(events) = $receiver.drain_observer_snapshot() {
                 for event in events {
-                    handle_bus_event(state, scope, BusEvent::$variant(event), sessions, globals, watches, seen, seen_order).await;
+                    handle_ordered_bus_event(state, scope, subs, BusEvent::$variant(event), sessions, globals, watches, seen, seen_order).await;
                 }
             }
         };
@@ -1849,6 +2106,7 @@ async fn drain_queued(
     drain!(subs.subagent_completed, SubagentCompleted);
     drain!(subs.status_updated, Status);
     drain!(subs.activity_completed, Activity);
+    drain!(subs.models_updated, ModelsUpdated);
     drain!(subs.operation_message, OperationMessage);
     drain!(subs.config_reloaded, ConfigReloaded);
     drain!(subs.config_reload_failed, ConfigReloadFailed);
@@ -1967,4 +2225,74 @@ mod tests {
         assert!(seen_order.is_empty());
         assert!(outbound.pending_notification_routes().is_empty());
     }
+    #[tokio::test]
+    async fn queued_catalog_update_is_rechecked_before_selected_refresh_notice() {
+        let root = Scope::new_root(rcode_core::ConfigDocument::new());
+        let mut subscriptions =
+            ConnectionSubscriptions::subscribe(root.event_bus()).expect("subscribe observers");
+        let update_id = root
+            .event_bus()
+            .publish(
+                &topics::MODELS_UPDATED,
+                &root,
+                "catalog_test",
+                None,
+                ModelCatalogUpdatedEvent {
+                    provider_id: "provider-instance".to_string(),
+                    generation: 1,
+                    count: 1,
+                },
+            )
+            .await
+            .expect("publish catalog update");
+        let notice_id = root
+            .event_bus()
+            .publish(
+                &topics::OPERATION_MESSAGE,
+                &root,
+                "internal",
+                None,
+                OperationMessage::background(
+                    OperationSource::Internal,
+                    rcode_protocol::ActivityStatus::Succeeded,
+                    rcode_protocol::operation_message_kinds::MODEL_CATALOG_REFRESH,
+                    "catalog refresh completed".to_string(),
+                ),
+            )
+            .await
+            .expect("publish refresh notice");
+        let notice = subscriptions
+            .operation_message
+            .recv()
+            .await
+            .expect("receive selected refresh notice");
+
+        let outbound = OutboundQueue::new();
+        let (controls, _control_rx) = mpsc::channel(1);
+        let state = ConnectionState::new(outbound, controls, OperationSource::Internal);
+        let mut sessions = HashMap::new();
+        let globals = HashMap::new();
+        let mut watches = HashMap::new();
+        let mut seen = HashSet::new();
+        let mut seen_order = VecDeque::new();
+
+        handle_ordered_bus_event(
+            &state,
+            &root,
+            &mut subscriptions,
+            BusEvent::OperationMessage(notice),
+            &mut sessions,
+            &globals,
+            &mut watches,
+            &mut seen,
+            &mut seen_order,
+        )
+        .await;
+
+        assert_eq!(
+            seen_order.into_iter().collect::<Vec<_>>(),
+            vec![update_id, notice_id]
+        );
+    }
+
 }

@@ -17,11 +17,16 @@ use rcode_frontend_cli::TuiKeybindings;
 use rcode_protocol::hooks;
 use rcode_protocol::topics;
 use rcode_protocol::{
+    operation_message_kinds,
     session_metadata_keys, ActivityStatus, AgentId, CommandArgSpec, CommandAlternative,
     CommandContext, CommandFeedback, CommandGrammar, CommandInputPolicy,
-    CommandInvocation, CommandOutput, CommandRegistry, CommandSpec, CompletionCandidate,
-    CompletionResult, ContextMode, FrontendOutputDisplayEvent, FrontendOutputHookPayload,
+    CommandInvocation, CommandOutput, CommandRegistry, CommandSpec, ContextMode,
+    FrontendOutputDisplayEvent, FrontendOutputHookPayload,
     ModelFieldPatch, ModelSpec, OperationContext, OperationId, OperationIdIssuer,
+    LlmEventStream, LlmProvider, LlmRequest, LlmResponse, ModelCatalogProducer,
+    ModelCatalogSnapshot, ModelCatalogStatus, ModelCatalogUpdatedEvent, ProviderModelCatalog,
+    ProviderModelInfo, ProviderRegistry,
+
     OperationMessage, OperationResult, OperationReloader, OperationSource, ReloadTerminalStatus,
     SafeReloadFailure, SessionCloseOutcome, SessionClosedEvent, SessionController,
     SessionCreatedEvent, SessionDeleteOutcome, SessionDeleteStatus, SessionDeletedEvent,
@@ -179,6 +184,7 @@ async fn complete_test_operation(
     scope: &Scope,
     operation: OperationContext,
     kind: &str,
+    message_kind: Option<&'static str>,
     status: ActivityStatus,
     session_id: Option<SessionId>,
 ) -> CoreResult<()> {
@@ -222,8 +228,16 @@ async fn complete_test_operation(
             _ => None,
         };
         if let Some(summary) = summary {
+            let message_kind =
+                message_kind.expect("message-worthy test operations need an explicit kind");
             let (message, event) =
-                permit.into_message_and_event(kind.to_string(), status, session_id, summary);
+                permit.into_message_and_event(
+                    kind.to_string(),
+                    status,
+                    session_id,
+                    message_kind,
+                    summary,
+                );
             message.publish(scope).await?;
             scope
                 .event_bus()
@@ -236,6 +250,7 @@ async fn complete_test_operation(
                 )
                 .await?;
         } else {
+            debug_assert!(message_kind.is_none());
             scope
                 .event_bus()
                 .publish(
@@ -426,6 +441,7 @@ impl SessionController for MockController {
             &self.scope,
             operation,
             "session.create",
+            Some(operation_message_kinds::SESSION_CREATE),
             ActivityStatus::Succeeded,
             Some(meta.session_id.clone()),
         )
@@ -486,6 +502,7 @@ impl SessionController for MockController {
                     &self.scope,
                     operation,
                     "session.attach",
+                    None,
                     ActivityStatus::Succeeded,
                     Some(session_id.clone()),
                 )
@@ -500,6 +517,7 @@ impl SessionController for MockController {
                     &self.scope,
                     operation,
                     "session.attach",
+                    None,
                     ActivityStatus::Failed,
                     Some(session_id.clone()),
                 )
@@ -546,6 +564,7 @@ impl SessionController for MockController {
             &self.scope,
             operation,
             "session.close",
+            Some(operation_message_kinds::SESSION_CLOSE),
             if closed {
                 ActivityStatus::Succeeded
             } else {
@@ -609,6 +628,7 @@ impl SessionController for MockController {
             &self.scope,
             operation,
             "session.delete",
+            Some(operation_message_kinds::SESSION_DELETE),
             match status {
                 SessionDeleteStatus::Deleted => ActivityStatus::Succeeded,
                 SessionDeleteStatus::NotFound => ActivityStatus::NoOp,
@@ -669,6 +689,7 @@ impl SessionController for MockController {
             &self.scope,
             operation,
             "session.update_model",
+            Some(operation_message_kinds::SESSION_MODEL_UPDATE),
             if changed {
                 ActivityStatus::Succeeded
             } else {
@@ -734,6 +755,7 @@ impl SessionController for MockController {
                     &self.scope,
                     operation,
                     "session.update_model",
+                    Some(operation_message_kinds::SESSION_MODEL_UPDATE),
                     status,
                     Some(session_id.clone()),
                 )
@@ -760,6 +782,7 @@ impl SessionController for MockController {
             &self.scope,
             operation,
             "session.update_model",
+            Some(operation_message_kinds::SESSION_MODEL_UPDATE),
             if outcome.changed {
                 ActivityStatus::Succeeded
             } else {
@@ -790,6 +813,7 @@ impl SessionController for MockController {
             &self.scope,
             operation,
             "turn.cancel",
+            None,
             ActivityStatus::Succeeded,
             Some(session_id.clone()),
         )
@@ -834,6 +858,7 @@ impl SessionController for MockController {
             &self.scope,
             operation,
             "turn.submit",
+            None,
             ActivityStatus::Succeeded,
             Some(session_id.clone()),
         )
@@ -1007,6 +1032,7 @@ impl SharedCommand for NewSessionCommand {
                 scope,
                 operation,
                 "session.create",
+                Some(operation_message_kinds::SESSION_CREATE),
                 ActivityStatus::Failed,
                 None,
             )
@@ -1033,6 +1059,7 @@ impl SharedCommand for NewSessionCommand {
                     scope,
                     operation,
                     "session.create",
+                    Some(operation_message_kinds::SESSION_CREATE),
                     ActivityStatus::Succeeded,
                     Some(created.outcome.session_id.clone()),
                 )
@@ -1044,6 +1071,7 @@ impl SharedCommand for NewSessionCommand {
                     scope,
                     operation,
                     "session.create",
+                    Some(operation_message_kinds::SESSION_CREATE),
                     ActivityStatus::Failed,
                     None,
                 )
@@ -1181,6 +1209,7 @@ impl SharedCommand for RegisteredDirectReloadCommand {
             scope,
             operation,
             "test.direct_reload",
+            None,
             ActivityStatus::Succeeded,
             None,
         )
@@ -1269,6 +1298,7 @@ impl OperationReloader for MockReloader {
                     &self.scope,
                     operation,
                     "config.reload",
+                    Some(operation_message_kinds::CONFIG_RELOAD),
                     ActivityStatus::Failed,
                     None,
                 )
@@ -1292,6 +1322,7 @@ impl OperationReloader for MockReloader {
             &self.scope,
             operation,
             "config.reload",
+            Some(operation_message_kinds::CONFIG_RELOAD),
             activity,
             None,
         )
@@ -1517,6 +1548,7 @@ impl ConfigEditor for MockConfigEditor {
                 &self.scope,
                 operation,
                 "config.set",
+                Some(operation_message_kinds::CONFIG_SET),
                 ActivityStatus::Succeeded,
                 None,
             )
@@ -1545,6 +1577,7 @@ impl ConfigEditor for MockConfigEditor {
                 &self.scope,
                 operation,
                 "config.unset",
+                Some(operation_message_kinds::CONFIG_UNSET),
                 ActivityStatus::Succeeded,
                 None,
             )
@@ -1585,6 +1618,7 @@ impl ConfigEditor for MockConfigEditor {
                         &self.scope,
                         operation,
                         "config.save",
+                        Some(operation_message_kinds::CONFIG_SAVE),
                         ActivityStatus::Succeeded,
                         None,
                     )
@@ -2029,6 +2063,277 @@ async fn builtin_commands_use_registered_services_without_panicking() {
     assert!(controller.cancelled_calls().is_empty());
 }
 
+struct CliCatalogProvider;
+
+#[async_trait]
+impl LlmProvider for CliCatalogProvider {
+    fn id(&self) -> &str {
+        "test-provider"
+    }
+
+    async fn complete(&self, _scope: &Scope, _request: &LlmRequest) -> CoreResult<LlmResponse> {
+        Err(CoreError::External {
+            extension: "frontend_cli_test".to_string(),
+            message: "catalog fixture does not complete requests".to_string(),
+        })
+    }
+
+    async fn stream(&self, _scope: &Scope, _request: &LlmRequest) -> CoreResult<LlmEventStream> {
+        Err(CoreError::External {
+            extension: "frontend_cli_test".to_string(),
+            message: "catalog fixture does not stream requests".to_string(),
+        })
+    }
+}
+
+fn cli_catalog_snapshot(model_id: &str, generation: u64) -> ModelCatalogSnapshot {
+    ModelCatalogSnapshot {
+        providers: vec![ProviderModelCatalog {
+            provider_id: "test-provider".to_string(),
+            status: ModelCatalogStatus::Available,
+            generation: Some(generation),
+            models: vec![ProviderModelInfo {
+                id: model_id.to_string(),
+                display_name: Some(model_id.to_string()),
+                context_window: Some(8_192),
+                max_output_tokens: None,
+                thinking_levels: None,
+                vision: None,
+                tool_calling: None,
+            }],
+            refreshed_at_ms: Some(generation),
+        }],
+    }
+}
+
+struct CliCatalogProducer {
+    snapshot: Mutex<ModelCatalogSnapshot>,
+    entered: Arc<Notify>,
+    release: Arc<Notify>,
+    cancel_refresh: bool,
+    registry: Arc<ProviderRegistry>,
+}
+
+#[async_trait]
+impl ModelCatalogProducer for CliCatalogProducer {
+    fn snapshot(&self) -> ModelCatalogSnapshot {
+        self.snapshot.lock().expect("catalog snapshot lock").clone()
+    }
+
+    async fn refresh(
+        &self,
+        scope: &Scope,
+        provider_id: Option<&str>,
+    ) -> CoreResult<ModelCatalogSnapshot> {
+        assert_eq!(provider_id, Some("test-provider"));
+        self.entered.notify_one();
+        self.release.notified().await;
+        if self.cancel_refresh {
+            return Err(CoreError::Cancelled);
+        }
+
+        let snapshot = cli_catalog_snapshot("updated-model", 2);
+        *self.snapshot.lock().expect("catalog snapshot lock") = snapshot.clone();
+        scope
+            .event_bus()
+            .publish(
+                &topics::MODELS_UPDATED,
+                scope,
+                "frontend_cli_test",
+                None,
+                ModelCatalogUpdatedEvent {
+                    provider_id: "test-provider".to_string(),
+                    generation: 2,
+                    count: 1,
+                },
+            )
+            .await?;
+        self.registry.notify_model_catalog_changed();
+        Ok(snapshot)
+    }
+}
+
+fn install_cli_catalog_fixture(scope: &Scope, cancel_refresh: bool) -> Arc<CliCatalogProducer> {
+    let registry = scope.get_or_init_service::<ProviderRegistry, _>(|| {
+        Arc::new(ProviderRegistry::new(scope))
+    });
+    let owner = registry
+        .claim_configured_owner()
+        .expect("claim catalog fixture provider owner");
+    let provider: Arc<dyn LlmProvider> = Arc::new(CliCatalogProvider);
+    owner
+        .replace_all(vec![provider])
+        .expect("install catalog fixture provider");
+    let producer = Arc::new(CliCatalogProducer {
+        snapshot: Mutex::new(cli_catalog_snapshot("listed-model", 1)),
+        entered: Arc::new(Notify::new()),
+        release: Arc::new(Notify::new()),
+        cancel_refresh,
+        registry: Arc::clone(&registry),
+    });
+    let producer_handle: Arc<dyn ModelCatalogProducer> = producer.clone();
+    owner
+        .install_catalog(Arc::downgrade(&producer_handle))
+        .expect("install catalog fixture producer");
+    producer
+}
+
+#[tokio::test]
+async fn plain_model_catalog_fallback_lists_and_refreshes_without_focus() {
+    let scope = scope_with(&CliConfig::default());
+    let producer = install_cli_catalog_fixture(&scope, false);
+    let mut messages = scope
+        .event_bus()
+        .subscribe(&topics::OPERATION_MESSAGE, ScopeFilter::All)
+        .expect("operation message topic subscribes");
+    let mut activities = scope
+        .event_bus()
+        .subscribe(&topics::ACTIVITY_COMPLETED, ScopeFilter::All)
+        .expect("activity completion topic subscribes");
+    let (io, mut terminal) = TerminalHarness::new();
+    let (extension, handle) = start(&scope, io).await;
+    terminal.wait_for(PROMPT).await;
+
+    terminal.send_line("/model ls --all").await;
+    terminal.wait_for("listed-model").await;
+    assert!(terminal.output.contains("test-provider"), "{}", terminal.output);
+
+    terminal
+        .send_line("/model refresh unknown-provider")
+        .await;
+    terminal
+        .wait_for("No enabled model provider matches the requested name.")
+        .await;
+    for _ in 0..3 {
+        tokio::select! {
+            biased;
+            _ = messages.recv() => panic!("invalid provider refresh published an operation message"),
+            _ = activities.recv() => panic!("invalid provider refresh published an activity"),
+            _ = tokio::task::yield_now() => {}
+        }
+    }
+
+    terminal.send_line("/model refresh test-provider").await;
+    tokio::time::timeout(WAIT, producer.entered.notified())
+        .await
+        .expect("catalog refresh reaches its gate");
+    tokio::time::timeout(WAIT, extension.quiesce(&scope, QuiescePhase::StopIngress))
+        .await
+        .expect("StopIngress does not wait for an admitted catalog refresh")
+        .expect("StopIngress succeeds");
+    let mut drain = Box::pin(extension.quiesce(&scope, QuiescePhase::DrainProducers));
+    assert_future_pending(&mut drain, "DrainProducers").await;
+    producer.release.notify_one();
+    tokio::time::timeout(WAIT, drain)
+        .await
+        .expect("DrainProducers joins the catalog refresh")
+        .expect("DrainProducers succeeds");
+
+    let summary = "Model catalog refresh: 1 succeeded, 0 failed, 0 stale, 0 unsupported, 0 manual-only, 0 loading; model rows: 1.";
+    terminal
+        .wait_for(&format!("[you · CLI] {summary}"))
+        .await;
+    let message = tokio::time::timeout(WAIT, messages.recv())
+        .await
+        .expect("catalog operation message publishes")
+        .expect("operation message subscriber stays open");
+    let activity = tokio::time::timeout(WAIT, activities.recv())
+        .await
+        .expect("catalog activity publishes")
+        .expect("activity subscriber stays open");
+    assert_eq!(message.payload.kind, operation_message_kinds::MODEL_CATALOG_REFRESH);
+    assert_eq!(message.payload.status, ActivityStatus::Succeeded);
+    assert_eq!(message.payload.content, summary);
+    assert_eq!(message.payload.source.kind(), "plain");
+    assert_eq!(
+        activity.payload.operation_id,
+        message
+            .payload
+            .operation_id
+            .clone()
+            .expect("catalog message carries its operation ID")
+    );
+    assert_eq!(activity.payload.kind, "model.catalog.refresh");
+    assert_eq!(activity.payload.status, ActivityStatus::Succeeded);
+    assert!(activity.payload.session_id.is_none());
+    for _ in 0..3 {
+        tokio::select! {
+            biased;
+            _ = messages.recv() => panic!("catalog refresh published more than one operation message"),
+            _ = activities.recv() => panic!("catalog refresh published more than one activity"),
+            _ = tokio::task::yield_now() => {}
+        }
+    }
+    assert_eq!(
+        terminal
+            .output
+            .matches("[you · CLI] Model catalog refresh:")
+            .count(),
+        1,
+        "{}",
+        terminal.output
+    );
+
+    scope.cancel();
+    finish_run(handle).await;
+    extension.shutdown(&scope).await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn plain_model_catalog_fallback_reports_cancelled_refresh_safely() {
+    let scope = scope_with(&CliConfig::default());
+    let producer = install_cli_catalog_fixture(&scope, true);
+    let mut messages = scope
+        .event_bus()
+        .subscribe(&topics::OPERATION_MESSAGE, ScopeFilter::All)
+        .expect("operation message topic subscribes");
+    let mut activities = scope
+        .event_bus()
+        .subscribe(&topics::ACTIVITY_COMPLETED, ScopeFilter::All)
+        .expect("activity completion topic subscribes");
+    let (io, mut terminal) = TerminalHarness::new();
+    let (extension, handle) = start(&scope, io).await;
+    terminal.wait_for(PROMPT).await;
+
+    terminal.send_line("/model refresh test-provider").await;
+    tokio::time::timeout(WAIT, producer.entered.notified())
+        .await
+        .expect("catalog refresh reaches its gate");
+    producer.release.notify_one();
+
+    let summary = "Model catalog refresh cancelled.";
+    terminal
+        .wait_for(&format!("[you · CLI] {summary}"))
+        .await;
+    let message = tokio::time::timeout(WAIT, messages.recv())
+        .await
+        .expect("cancelled catalog operation message publishes")
+        .expect("operation message subscriber stays open");
+    let activity = tokio::time::timeout(WAIT, activities.recv())
+        .await
+        .expect("cancelled catalog activity publishes")
+        .expect("activity subscriber stays open");
+    assert_eq!(message.payload.kind, operation_message_kinds::MODEL_CATALOG_REFRESH);
+    assert_eq!(message.payload.status, ActivityStatus::Cancelled);
+    assert_eq!(message.payload.content, summary);
+    assert_eq!(message.payload.source.kind(), "plain");
+    assert_eq!(
+        activity.payload.operation_id,
+        message
+            .payload
+            .operation_id
+            .clone()
+            .expect("catalog message carries its operation ID")
+    );
+    assert_eq!(activity.payload.kind, "model.catalog.refresh");
+    assert_eq!(activity.payload.status, ActivityStatus::Cancelled);
+    assert!(activity.payload.session_id.is_none());
+
+    scope.cancel();
+    finish_run(handle).await;
+    extension.shutdown(&scope).await.expect("shutdown");
+}
+
 #[tokio::test]
 async fn fallback_new_publishes_the_matching_operation_id_and_directory() {
     let scope = scope_with(&CliConfig::default());
@@ -2069,6 +2374,7 @@ async fn fallback_new_publishes_the_matching_operation_id_and_directory() {
         .expect("fallback creation carries its operation ID");
     assert_eq!(message.payload.operation_id.as_ref(), Some(&operation_id));
     assert_eq!(message.payload.status, ActivityStatus::Succeeded);
+    assert_eq!(message.payload.kind, operation_message_kinds::SESSION_CREATE);
     assert_eq!(message.payload.content, "created session s-1");
     assert_eq!(message.payload.source.kind(), "plain");
     assert_eq!(controller.created_operation_ids(), vec![operation_id]);
@@ -2105,6 +2411,7 @@ async fn operation_messages_format_client_and_automated_sources_without_deduplic
         .expect("creation message publishes")
         .expect("operation message subscriber stays open");
     assert_eq!(own_message.payload.status, ActivityStatus::Succeeded);
+    assert_eq!(own_message.payload.kind, operation_message_kinds::SESSION_CREATE);
     assert_eq!(own_message.payload.content, "created session s-1");
     assert_eq!(own_message.payload.source.kind(), "plain");
 
@@ -2122,7 +2429,12 @@ async fn operation_messages_format_client_and_automated_sources_without_deduplic
         "safe watcher result",
     ];
     for (source, content) in sources.into_iter().zip(content) {
-        OperationMessage::background(source, ActivityStatus::Succeeded, content.to_string())
+        OperationMessage::background(
+            source,
+            ActivityStatus::Succeeded,
+            operation_message_kinds::CONFIG_RELOAD,
+            content.to_string(),
+        )
             .publish(&scope)
             .await
             .expect("background operation message publishes");
@@ -2142,6 +2454,7 @@ async fn operation_messages_format_client_and_automated_sources_without_deduplic
         assert_eq!(event.payload.source, source);
         assert_eq!(event.payload.operation_id, None);
         assert_eq!(event.payload.status, ActivityStatus::Succeeded);
+        assert_eq!(event.payload.kind, operation_message_kinds::CONFIG_RELOAD);
         assert_eq!(event.payload.content, content);
     }
 
@@ -2374,21 +2687,22 @@ async fn config_history_import_uses_verified_paths_and_current_descriptions() {
 
     let paths = rcode_config_command::safe_completion_paths(&scope).await;
     let input = "/config show frontend.cli.prompt";
-    let mut completion = CompletionResult {
-        candidates: vec![CompletionCandidate {
-            insert_text: "frontend.cli.prompt".to_string(),
-            label: "frontend.cli.prompt".to_string(),
-            description: String::new(),
-            trailing_space: false,
-        }],
-        hint: String::new(),
-        replace_range: Some((13, input.len())),
-    };
-    paths.describe(input, &mut completion);
-    assert_eq!(
-        completion.candidates[0].description,
-        "format the CLI input prompt"
-    );
+    let completion = rcode_protocol::complete_input_with_segments(
+        input,
+        input.len(),
+        &[rcode_config_command::config_command_spec()],
+        &rcode_protocol::CommandCompletionContext::default(),
+        rcode_config_command::CONFIG_PATH_CANDIDATES,
+        paths.paths(),
+        None,
+    )
+    .expect("Protocol completes the verified config path");
+    let candidate = completion
+        .candidates
+        .iter()
+        .find(|candidate| candidate.label == "frontend.cli.prompt")
+        .expect("Protocol suggests the verified config path");
+    assert_eq!(candidate.description, "format the CLI input prompt");
 
     terminal.send_line("/exit").await;
     finish_run(handle).await;
@@ -2701,6 +3015,7 @@ async fn local_session_delete_requires_confirmation_and_uses_root_operation() {
             .expect("operation message subscriber stays open");
         assert_eq!(message.payload.operation_id.as_ref(), Some(&operation_id));
         assert_eq!(message.payload.status, ActivityStatus::Succeeded);
+        assert_eq!(message.payload.kind, operation_message_kinds::SESSION_DELETE);
         assert_eq!(message.payload.content, "session deleted");
         assert_eq!(message.payload.source.kind(), "plain");
         assert_eq!(
@@ -2780,6 +3095,7 @@ async fn known_session_delete_skips_unrelated_store_listing_failure() {
         .expect("operation message subscriber stays open");
     assert_eq!(message.payload.operation_id.as_ref(), Some(&operation_id));
     assert_eq!(message.payload.status, ActivityStatus::Succeeded);
+    assert_eq!(message.payload.kind, operation_message_kinds::SESSION_DELETE);
     assert_eq!(message.payload.content, "session deleted");
     assert_eq!(message.payload.source.kind(), "plain");
     assert_eq!(event.payload.session_id, session.session_id.clone());
@@ -3200,13 +3516,13 @@ async fn model_command_displays_and_updates_session_overrides() {
     for line in [
         "/new model",
         "/model",
-        "/model openai/gpt-4.1:high openai/o3 anthropic/claude-sonnet-4",
+        "/model openai/gpt-4.1:high openai/o3:default anthropic/claude-sonnet-4:default",
         "/model",
-        "/model fallbacks anthropic/claude-sonnet-4,openai/o3",
+        "/model fallbacks anthropic/claude-sonnet-4:default,openai/o3:default",
         "/model",
         "/model fallbacks clear",
         "/model",
-        "/model openai/gpt-4.1",
+        "/model openai/gpt-4.1:default",
         "/model",
         "/model reset",
         "/model",
@@ -3222,11 +3538,11 @@ async fn model_command_displays_and_updates_session_overrides() {
     assert!(output.contains("inherits global agent_runtime defaults"), "{output}");
     assert!(output.contains("model override: openai/gpt-4.1:high"), "{output}");
     assert!(
-        output.contains("model_fallbacks override: openai/o3,anthropic/claude-sonnet-4"),
+        output.contains("model_fallbacks override: openai/o3:default,anthropic/claude-sonnet-4:default"),
         "{output}"
     );
     assert!(
-        output.contains("model_fallbacks override: anthropic/claude-sonnet-4,openai/o3"),
+        output.contains("model_fallbacks override: anthropic/claude-sonnet-4:default,openai/o3:default"),
         "{output}"
     );
     assert_eq!(output.matches("[you · CLI] model settings updated").count(), 5, "{output}");
@@ -3270,8 +3586,8 @@ async fn model_command_rejects_invalid_specs_without_updating_metadata() {
     for line in [
         "/new model",
         "/model not-a-model",
-        "/model openai/gpt-4.1 not-a-model",
-        "/model fallbacks openai/o3,not-a-model",
+        "/model openai/gpt-4.1:default not-a-model",
+        "/model fallbacks openai/o3:default,not-a-model",
         "/exit",
     ] {
         terminal.send_line(line).await;
@@ -3294,6 +3610,10 @@ async fn model_command_rejects_invalid_specs_without_updating_metadata() {
 async fn model_command_reports_missing_focus_and_controller() {
     let config = CliConfig::default();
     let scope = scope_with(&config);
+    let mut operation_messages = scope
+        .event_bus()
+        .subscribe(&topics::OPERATION_MESSAGE, ScopeFilter::All)
+        .expect("operation message topic subscribes");
     let (io, mut terminal) = TerminalHarness::new();
     let (extension, handle) = start(&scope, io).await;
     terminal.wait_for(PROMPT).await;
@@ -3304,12 +3624,12 @@ async fn model_command_reports_missing_focus_and_controller() {
     let mut metadata = BTreeMap::new();
     metadata.insert(
         session_metadata_keys::MODEL.to_string(),
-        "openai/gpt-4.1".to_string(),
+        "openai/gpt-4.1:default".to_string(),
     );
     publish(
         &scope,
-        &topics::SESSION_METADATA_UPDATED,
-        SessionMetadataUpdatedEvent {
+        &topics::SESSION_CREATED,
+        SessionCreatedEvent {
             meta: SessionMeta {
                 session_id: SessionId::new("s-unmanaged"),
                 title: Some("external".to_string()),
@@ -3319,16 +3639,27 @@ async fn model_command_reports_missing_focus_and_controller() {
                 metadata,
                 extra: serde_json::Map::new(),
             },
+            scope_id: scope.id(),
             operation_id: None,
         },
     )
     .await;
+    terminal.send_line("/session sw s-unmanaged").await;
+    terminal.wait_for("focused session s-unmanaged").await;
     terminal.send_line("/model").await;
     terminal
-        .wait_for("session s-unmanaged model override: openai/gpt-4.1")
+        .wait_for("session s-unmanaged model override: openai/gpt-4.1:default")
         .await;
-    terminal.send_line("/model anthropic/claude-sonnet-4").await;
+    terminal.send_line("/model anthropic/claude-sonnet-4:default").await;
     terminal.wait_for("session controller unavailable").await;
+    let message = tokio::time::timeout(WAIT, operation_messages.recv())
+        .await
+        .expect("model operation message publishes")
+        .expect("operation message channel stays open");
+    assert_eq!(
+        message.payload.kind,
+        operation_message_kinds::SESSION_MODEL_UPDATE
+    );
     terminal.send_line("/exit").await;
 
     finish_run(handle).await;
@@ -3354,7 +3685,7 @@ async fn metadata_update_events_refresh_the_focused_session_model() {
                 .expect("primary model spec parses"),
         ),
         fallbacks: ModelFieldPatch::Set(
-            ModelSpec::parse_list("openai/o3").expect("fallback model specs parse"),
+            ModelSpec::parse_list("openai/o3:default").expect("fallback model specs parse"),
         ),
     };
     let updated = controller
@@ -3366,7 +3697,7 @@ async fn metadata_update_events_refresh_the_focused_session_model() {
     terminal
         .wait_for("model override: anthropic/claude-sonnet-4:low")
         .await;
-    terminal.wait_for("model_fallbacks override: openai/o3").await;
+    terminal.wait_for("model_fallbacks override: openai/o3:default").await;
     terminal.send_line("/exit").await;
 
     finish_run(handle).await;
@@ -5958,6 +6289,7 @@ impl OperationReloader for GatedReloader {
             &self.scope,
             operation,
             "config.reload",
+            Some(operation_message_kinds::CONFIG_RELOAD),
             ActivityStatus::NoOp,
             None,
         )

@@ -149,6 +149,7 @@ async fn registered_create_command_publishes_one_source_attributed_safe_summary(
             Some(operation_id.clone())
         );
         let message = messages.recv().await.expect("registered creation message");
+        assert_eq!(message.payload.kind, "session.create");
         assert_eq!(message.scope_id, harness.root.id());
         assert_eq!(message.payload.operation_id, Some(operation_id));
         assert_eq!(message.payload.source, source);
@@ -215,7 +216,7 @@ async fn model_command_inspects_and_updates_session_metadata() {
             .await;
         assert!(malformed_model.is_err());
 
-        let configured = common::execute_command(&registry, &harness.root, &context, "/model \"openai/gpt-4.1:high\" \"anthropic/claude-sonnet-4\" openai/o3")
+        let configured = common::execute_command(&registry, &harness.root, &context, "/model \"openai/gpt-4.1:high\" \"anthropic/claude-sonnet-4:default\" openai/o3:default")
             .await
             .expect("/model sets the primary and fallback models");
         assert_eq!(
@@ -242,7 +243,7 @@ async fn model_command_inspects_and_updates_session_metadata() {
                 .metadata
                 .get(session_metadata_keys::MODEL_FALLBACKS)
                 .map(String::as_str),
-            Some("anthropic/claude-sonnet-4,openai/o3")
+            Some("anthropic/claude-sonnet-4:default,openai/o3:default")
         );
         assert_eq!(current.metadata.get("custom").map(String::as_str), Some("preserved"));
 
@@ -252,19 +253,28 @@ async fn model_command_inspects_and_updates_session_metadata() {
         assert!(inspected.content.contains("model override: openai/gpt-4.1:high"));
         assert!(inspected
             .content
-            .contains("model_fallbacks override: anthropic/claude-sonnet-4,openai/o3"));
+            .contains("model_fallbacks override: anthropic/claude-sonnet-4:default,openai/o3:default"));
 
-        let fallbacks = common::execute_command(&registry, &harness.root, &context, "/model fallbacks openai/o3:low,anthropic/claude-3")
+        let fallbacks = common::execute_command(&registry, &harness.root, &context, "/model fallbacks openai/o3:low,anthropic/claude-3:default")
             .await
             .expect("/model fallbacks replaces the fallback list");
         assert_eq!(
             fallbacks.content,
             format!("updated model fallbacks for session {}", session.session_id.0)
         );
-        let invalid = common::execute_command(&registry, &harness.root, &context, "/model fallbacks invalid")
+        let invalid = common::execute_command(&registry, &harness.root, &context, "/model fallbacks openai/invalid-model")
             .await
             .expect("invalid fallback syntax returns an error output");
         assert!(invalid.is_error);
+        let invalid_primary = common::execute_command(
+            &registry,
+            &harness.root,
+            &context,
+            "/model openai/gpt-4.1",
+        )
+        .await
+        .expect("suffixless primary returns an error output");
+        assert!(invalid_primary.is_error);
         let current = harness
             .controller
             .list_active_sessions()
@@ -276,9 +286,16 @@ async fn model_command_inspects_and_updates_session_metadata() {
         assert_eq!(
             current
                 .metadata
+                .get(session_metadata_keys::MODEL)
+                .map(String::as_str),
+            Some("openai/gpt-4.1:high")
+        );
+        assert_eq!(
+            current
+                .metadata
                 .get(session_metadata_keys::MODEL_FALLBACKS)
                 .map(String::as_str),
-            Some("openai/o3:low,anthropic/claude-3")
+            Some("openai/o3:low,anthropic/claude-3:default")
         );
 
         let cleared = common::execute_command(&registry, &harness.root, &context, "/model fallbacks clear")
@@ -288,7 +305,7 @@ async fn model_command_inspects_and_updates_session_metadata() {
             cleared.content,
             format!("cleared model fallbacks for session {}", session.session_id.0)
         );
-        let configured = common::execute_command(&registry, &harness.root, &context, "/model anthropic/claude-3 openai/o3")
+        let configured = common::execute_command(&registry, &harness.root, &context, "/model anthropic/claude-3:default openai/o3:default")
             .await
             .expect("/model can set model overrides before reset");
         assert!(!configured.is_error);
@@ -323,6 +340,218 @@ async fn model_command_inspects_and_updates_session_metadata() {
         assert_eq!(no_session.content, "no session is focused");
 
         harness.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn model_catalog_commands_are_sessionless_and_publish_one_root_refresh_summary() {
+    within(async {
+        let harness = Harness::start(&AgentRuntimeConfig::default(), |_root, providers, _tools| {
+            let provider = common::FakeProvider::new(
+                "catalog-provider",
+                Arc::new(|_, _, _| Box::pin(async { panic!("catalog commands must not call providers") })),
+            );
+            providers.declare_provider(common::as_provider(provider));
+        })
+        .await;
+        let registry = harness
+            .root
+            .require_service::<CommandRegistry>()
+            .expect("agent command registry");
+        let fork = harness.root.fork();
+        let mut messages = harness.subscribe(&topics::OPERATION_MESSAGE);
+        let mut activities = harness.subscribe(&topics::ACTIVITY_COMPLETED);
+
+        let listed = common::execute_command(
+            &registry,
+            &fork,
+            &CommandContext::default(),
+            "/model ls catalog-provider",
+        )
+        .await
+        .expect("catalog query works without a focused session");
+        assert!(!listed.is_error);
+        assert!(listed.content.contains("catalog-provider"));
+
+        let unknown_provider = common::execute_command(
+            &registry,
+            &fork,
+            &CommandContext::default(),
+            "/model ls private-unconfigured-provider",
+        )
+        .await
+        .expect("unknown provider is a user-facing query error");
+        assert!(unknown_provider.is_error);
+        tokio::select! {
+            biased;
+            _ = messages.recv() => panic!("catalog queries must not publish operation messages"),
+            _ = activities.recv() => panic!("catalog queries must not publish activity completions"),
+            _ = tokio::task::yield_now() => {}
+        }
+
+        let (expected_status, expected_summary) =
+            harness.providers.model_catalog_snapshot().refresh_summary();
+        let source = rcode_protocol::OperationSource::cli(false);
+        let (operation, operation_id) = common::operation_context_with_id();
+        let refreshed = common::execute_command_with_operation(
+            &fork,
+            &registry,
+            Some(operation.with_source(source.clone())),
+            &CommandContext::default(),
+            "/model refresh catalog-provider",
+        )
+        .await
+        .expect("explicit refresh works without a focused session");
+        assert_eq!(refreshed.content, expected_summary);
+        assert!(!refreshed.is_error);
+
+        let message = messages.recv().await.expect("one global refresh message");
+        assert_eq!(message.scope_id, harness.root.id());
+        assert_eq!(message.payload.kind, "model.catalog.refresh");
+        assert_eq!(message.payload.operation_id, Some(operation_id.clone()));
+        assert_eq!(message.payload.source, source);
+        assert_eq!(message.payload.status, expected_status);
+        assert_eq!(message.payload.content, expected_summary);
+
+        let activity = activities.recv().await.expect("one refresh activity");
+        assert_eq!(activity.scope_id, harness.root.id());
+        assert_eq!(activity.payload.kind, "model.catalog.refresh");
+        assert_eq!(activity.payload.operation_id, operation_id);
+        assert_eq!(activity.payload.session_id, None);
+        assert_eq!(activity.payload.status, expected_status);
+        tokio::select! {
+            biased;
+            _ = messages.recv() => panic!("one refresh must publish only one operation message"),
+            _ = activities.recv() => panic!("one refresh must publish only one activity completion"),
+            _ = tokio::task::yield_now() => {}
+        }
+
+        let (operation, operation_id) = common::operation_context_with_id();
+        let failed = common::execute_command_with_operation(
+            &fork,
+            &registry,
+            Some(operation.with_source(source.clone())),
+            &CommandContext::default(),
+            "/model refresh private-unconfigured-provider",
+        )
+        .await;
+        assert!(failed.is_err());
+        let failed_message = messages.recv().await.expect("failed refresh message");
+        assert_eq!(failed_message.scope_id, harness.root.id());
+        assert_eq!(failed_message.payload.operation_id, Some(operation_id.clone()));
+        assert_eq!(failed_message.payload.kind, "model.catalog.refresh");
+        assert_eq!(failed_message.payload.status, rcode_protocol::ActivityStatus::Failed);
+        assert_eq!(
+            failed_message.payload.content,
+            "Model catalog refresh failed."
+        );
+        assert!(!failed_message
+            .payload
+            .content
+            .contains("private-unconfigured-provider"));
+        let failed_activity = activities.recv().await.expect("failed refresh activity");
+        assert_eq!(failed_activity.scope_id, harness.root.id());
+        assert_eq!(failed_activity.payload.operation_id, operation_id);
+        assert_eq!(failed_activity.payload.session_id, None);
+        assert_eq!(
+            failed_activity.payload.status,
+            rcode_protocol::ActivityStatus::Failed
+        );
+        tokio::select! {
+            biased;
+            _ = messages.recv() => panic!("failed refresh must not publish duplicate messages"),
+            _ = activities.recv() => panic!("failed refresh must not publish duplicate activities"),
+            _ = tokio::task::yield_now() => {}
+        }
+
+        harness.stop().await;
+    })
+    .await;
+}
+
+struct CancelledModelCatalogProducer;
+
+#[async_trait]
+impl rcode_protocol::ModelCatalogProducer for CancelledModelCatalogProducer {
+    fn snapshot(&self) -> rcode_protocol::ModelCatalogSnapshot {
+        rcode_protocol::ModelCatalogSnapshot::default()
+    }
+
+    async fn refresh(
+        &self,
+        _scope: &rcode_core::Scope,
+        _provider_id: Option<&str>,
+    ) -> CoreResult<rcode_protocol::ModelCatalogSnapshot> {
+        Err(CoreError::Cancelled)
+    }
+}
+
+#[tokio::test]
+async fn model_catalog_refresh_cancellation_reports_cancelled_at_root() {
+    within(async {
+        let producer = Arc::new(CancelledModelCatalogProducer);
+        let producer_for_setup = Arc::clone(&producer);
+        let harness = Harness::start(
+            &AgentRuntimeConfig::default(),
+            move |root, _providers, _tools| {
+                let registry = root.get_or_init_service::<rcode_protocol::ProviderRegistry, _>(|| {
+                    Arc::new(rcode_protocol::ProviderRegistry::new(root))
+                });
+                let owner = registry
+                    .claim_configured_owner()
+                    .expect("configured catalog producer owner");
+                let producer: Arc<dyn rcode_protocol::ModelCatalogProducer> = producer_for_setup;
+                owner
+                    .install_catalog(Arc::downgrade(&producer))
+                    .expect("install test catalog producer");
+            },
+        )
+        .await;
+        let registry = harness
+            .root
+            .require_service::<CommandRegistry>()
+            .expect("agent command registry");
+        let fork = harness.root.fork();
+        let mut messages = harness.subscribe(&topics::OPERATION_MESSAGE);
+        let mut activities = harness.subscribe(&topics::ACTIVITY_COMPLETED);
+        let source = rcode_protocol::OperationSource::cli(false);
+        let (operation, operation_id) = common::operation_context_with_id();
+        let result = common::execute_command_with_operation(
+            &fork,
+            &registry,
+            Some(operation.with_source(source)),
+            &CommandContext::default(),
+            "/model refresh",
+        )
+        .await;
+        assert!(matches!(result, Err(CoreError::Cancelled)));
+
+        let message = messages.recv().await.expect("cancelled refresh message");
+        assert_eq!(message.scope_id, harness.root.id());
+        assert_eq!(message.payload.operation_id, Some(operation_id.clone()));
+        assert_eq!(message.payload.status, rcode_protocol::ActivityStatus::Cancelled);
+        assert_eq!(
+            message.payload.content,
+            "Model catalog refresh cancelled."
+        );
+        let activity = activities.recv().await.expect("cancelled refresh activity");
+        assert_eq!(activity.scope_id, harness.root.id());
+        assert_eq!(activity.payload.operation_id, operation_id);
+        assert_eq!(
+            activity.payload.status,
+            rcode_protocol::ActivityStatus::Cancelled
+        );
+        assert_eq!(activity.payload.session_id, None);
+        tokio::select! {
+            biased;
+            _ = messages.recv() => panic!("cancelled refresh must not publish duplicate messages"),
+            _ = activities.recv() => panic!("cancelled refresh must not publish duplicate activities"),
+            _ = tokio::task::yield_now() => {}
+        }
+
+        harness.stop().await;
+        drop(producer);
     })
     .await;
 }
@@ -723,6 +952,7 @@ async fn confirmed_delete_reports_partial_status_without_erasing_history() {
             .recv()
             .await
             .expect("partial deletion operation message");
+        assert_eq!(partial_message.payload.kind, "session.delete");
         assert_eq!(
             partial_message.payload.operation_id,
             Some(operation_id.clone())
@@ -778,6 +1008,7 @@ async fn confirmed_delete_reports_partial_status_without_erasing_history() {
             .recv()
             .await
             .expect("stored partial deletion operation message");
+        assert_eq!(stored_message.payload.kind, "session.delete");
         assert_eq!(
             stored_message.payload.operation_id,
             Some(operation_id.clone())
@@ -1471,7 +1702,16 @@ async fn command_kind_controls_operation_completion_ownership() {
             .require_service::<CommandRegistry>()
             .expect("command registry");
         let context = command_context(&session.session_id);
+        common::execute_command(
+            &registry,
+            &harness.root,
+            &context,
+            "/model openai/gpt-4.1:high",
+        )
+        .await
+        .expect("seed model override before reset");
         let mut activity = harness.subscribe(&topics::ACTIVITY_COMPLETED);
+        let mut messages = harness.subscribe(&topics::OPERATION_MESSAGE);
 
         let query = registry.prepare("/model").expect("prepare model query");
         assert_eq!(query.kind(), rcode_protocol::CommandKind::Query);
@@ -1483,6 +1723,7 @@ async fn command_kind_controls_operation_completion_ownership() {
         tokio::select! {
             biased;
             _ = activity.recv() => panic!("query emitted activity completion"),
+            _ = messages.recv() => panic!("query emitted operation message"),
             _ = tokio::task::yield_now() => {}
         }
 
@@ -1495,15 +1736,23 @@ async fn command_kind_controls_operation_completion_ownership() {
             .expect("execute model action");
         assert!(!output.is_error);
         let completion = activity.recv().await.expect("action completion");
-        assert_eq!(completion.payload.operation_id, operation_id);
+        assert_eq!(completion.payload.operation_id, operation_id.clone());
         assert_eq!(completion.payload.kind, "session.update_model");
         assert_eq!(
             completion.payload.session_id,
             Some(session.session_id.clone())
         );
+        let receipt = messages.recv().await.expect("model update operation message");
+        assert_eq!(receipt.payload.kind, "session.model.update");
+        assert_eq!(receipt.payload.operation_id, Some(operation_id));
+        assert_eq!(
+            receipt.payload.status,
+            rcode_protocol::ActivityStatus::Succeeded
+        );
         tokio::select! {
             biased;
             _ = activity.recv() => panic!("one action emitted multiple completions"),
+            _ = messages.recv() => panic!("one action emitted multiple operation messages"),
             _ = tokio::task::yield_now() => {}
         }
         harness.stop().await;

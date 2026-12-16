@@ -24,6 +24,9 @@ use rcode_protocol::{
     CommandKind, CommandOutput, CommandRegistry, CommandSpec, ContextMode, DialogMessage,
     FinishReason, FrontendPresentationEvent, LlmEventStream, LlmProvider, LlmRequest, LlmResponse,
     LlmResponseChunkEvent, LlmResponseCompletedEvent, LiveSessionStatus, MetricsReader,
+    ModelCatalogUpdatedEvent,
+    ModelCatalogProducer, ModelCatalogSnapshot, ModelCatalogStatus, ProviderModelCatalog,
+    ProviderModelInfo,
     ModelFieldPatch, OperationContext, OperationId, OperationIdIssuer, OperationReloader,
     OperationResult, PluginProviderOwner, Presentation, ProviderRegistry, SessionCloseOutcome,
     SessionClosedEvent, SessionController, SessionCreatedEvent, SessionDeleteOutcome,
@@ -1091,6 +1094,7 @@ impl CallerFixtureCommand {
                                 name: "action".to_string(),
                                 kind: CommandArgKind::Literal {
                                     value: action.to_string(),
+                                    description: format!("Run the {action} config fixture action"),
                                 },
                                 cardinality: CommandArgCardinality::Required,
                                 candidate_source: None,
@@ -2616,6 +2620,7 @@ async fn command_rpc_classifies_queries_and_actions_from_parsed_arguments() {
                                     name: "confirmation".to_string(),
                                     kind: CommandArgKind::Literal {
                                         value: "confirm".to_string(),
+                                        description: "Confirm a drop action".to_string(),
                                     },
                                     cardinality: CommandArgCardinality::Required,
                                     candidate_source: None,
@@ -2629,6 +2634,7 @@ async fn command_rpc_classifies_queries_and_actions_from_parsed_arguments() {
                                 name: "intent".to_string(),
                                 kind: CommandArgKind::Literal {
                                     value: "confirm".to_string(),
+                                    description: "Confirm a drop action".to_string(),
                                 },
                                 cardinality: CommandArgCardinality::Required,
                                 candidate_source: None,
@@ -2684,6 +2690,14 @@ async fn command_rpc_classifies_queries_and_actions_from_parsed_arguments() {
             "candidate_source": { "kind": "sessions" },
         })
     );
+    assert_eq!(
+        drop_spec["grammar"]["alternatives"][0]["arguments"][1]["kind"],
+        json!({
+            "kind": "literal",
+            "value": "confirm",
+            "description": "Confirm a drop action",
+        })
+    );
     assert!(drop_spec.get("takes_argument").is_none());
     assert!(drop_spec.get("arg_kind").is_none());
     assert!(specs.iter().any(|spec| spec["name"].as_str() == Some("/help")));
@@ -2712,9 +2726,11 @@ async fn command_rpc_classifies_queries_and_actions_from_parsed_arguments() {
     let candidates = completion["result"]["candidates"]
         .as_array()
         .expect("completion candidates");
-    assert!(candidates
+    let confirmation = candidates
         .iter()
-        .any(|candidate| candidate["insert_text"] == json!("confirm")));
+        .find(|candidate| candidate["insert_text"] == json!("confirm"))
+        .expect("literal completion candidate");
+    assert_eq!(confirmation["description"], json!("Confirm a drop action"));
     assert!(candidates
         .iter()
         .any(|candidate| candidate["insert_text"] == json!(session_id)));
@@ -2949,6 +2965,7 @@ async fn accepted_streams_share_command_discovery_completion_help_and_execution(
                             name: "intent".to_string(),
                             kind: CommandArgKind::Literal {
                                 value: "confirm".to_string(),
+                                description: "Confirm this probe".to_string(),
                             },
                             cardinality: CommandArgCardinality::Required,
                             candidate_source: None,
@@ -3275,7 +3292,7 @@ async fn session_update_model_sets_clears_and_preserves_metadata() {
             json!({
                 "session_id": session_id.as_str(),
                 "model": "provider/model:high",
-                "fallbacks": ["backup/first:low", "backup/second"]
+                "fallbacks": ["backup/first:low", "backup/second:default"]
             }),
         )
         .await;
@@ -3285,7 +3302,7 @@ async fn session_update_model_sets_clears_and_preserves_metadata() {
     assert_eq!(set["result"]["outcome"]["metadata"]["model"], json!("provider/model:high"));
     assert_eq!(
         set["result"]["outcome"]["metadata"]["model_fallbacks"],
-        json!("backup/first:low,backup/second")
+        json!("backup/first:low,backup/second:default")
     );
     assert_eq!(set["result"]["outcome"]["metadata"]["client"], json!("models"));
 
@@ -3303,7 +3320,7 @@ async fn session_update_model_sets_clears_and_preserves_metadata() {
     );
     assert_eq!(
         model_only["result"]["outcome"]["metadata"]["model_fallbacks"],
-        json!("backup/first:low,backup/second")
+        json!("backup/first:low,backup/second:default")
     );
 
     let fallbacks_only_id = client
@@ -3311,7 +3328,7 @@ async fn session_update_model_sets_clears_and_preserves_metadata() {
             "session.update_model",
             json!({
                 "session_id": session_id.as_str(),
-                "fallbacks": ["backup/third"]
+                "fallbacks": ["backup/third:default"]
             }),
         )
         .await;
@@ -3323,7 +3340,7 @@ async fn session_update_model_sets_clears_and_preserves_metadata() {
     );
     assert_eq!(
         fallbacks_only["result"]["outcome"]["metadata"]["model_fallbacks"],
-        json!("backup/third")
+        json!("backup/third:default")
     );
 
     let clear_id = client
@@ -3348,7 +3365,7 @@ async fn session_update_model_sets_clears_and_preserves_metadata() {
             "session.update_model",
             json!({
                 "session_id": session_id.as_str(),
-                "fallbacks": ["backup/fourth"]
+                "fallbacks": ["backup/fourth:default"]
             }),
         )
         .await;
@@ -3356,7 +3373,7 @@ async fn session_update_model_sets_clears_and_preserves_metadata() {
     assert!(operation_ids.insert(assert_operation_envelope(&set_fallbacks).to_string()));
     assert_eq!(
         set_fallbacks["result"]["outcome"]["metadata"]["model_fallbacks"],
-        json!("backup/fourth")
+        json!("backup/fourth:default")
     );
     let clear_empty_fallbacks_id = client
         .send_request(
@@ -3415,7 +3432,7 @@ async fn session_update_model_rejects_invalid_specs() {
             "session.update_model",
             json!({
                 "session_id": session_id.as_str(),
-                "fallbacks": ["backup/valid", "invalid-fallback"]
+                "fallbacks": ["backup/valid:default", "invalid-fallback"]
             }),
         )
         .await;
@@ -9260,6 +9277,572 @@ async fn status_updates_are_scoped_and_not_replayed() {
     scope.request_shutdown();
     finish_run(run_task).await.expect("graceful daemon shutdown");
 }
+
+// Spec: DMN-API-03 / PROTO-API-05 / PROTO-API-12.
+struct RpcCatalogProvider {
+    id: String,
+}
+
+#[async_trait::async_trait]
+impl LlmProvider for RpcCatalogProvider {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    async fn complete(&self, _scope: &Scope, _request: &LlmRequest) -> CoreResult<LlmResponse> {
+        Err(CoreError::External {
+            extension: "daemon_catalog_test".to_string(),
+            message: "completion is unused by the catalog RPC fixture".to_string(),
+        })
+    }
+
+    async fn stream(&self, _scope: &Scope, _request: &LlmRequest) -> CoreResult<LlmEventStream> {
+        Err(CoreError::External {
+            extension: "daemon_catalog_test".to_string(),
+            message: "streaming is unused by the catalog RPC fixture".to_string(),
+        })
+    }
+}
+
+struct RpcCatalogProducer {
+    snapshot: Mutex<ModelCatalogSnapshot>,
+    refreshes: Mutex<Vec<Option<String>>>,
+    cancel_next: Mutex<bool>,
+}
+
+impl RpcCatalogProducer {
+    fn new() -> Self {
+        Self {
+            snapshot: Mutex::new(ModelCatalogSnapshot {
+                providers: vec![
+                    ProviderModelCatalog {
+                        provider_id: "provider-a".to_string(),
+                        status: ModelCatalogStatus::ManualOnly,
+                        generation: None,
+                        models: vec![rpc_catalog_model("manual-model", "Manual Model")],
+                        refreshed_at_ms: None,
+                    },
+                    ProviderModelCatalog {
+                        provider_id: "provider-b".to_string(),
+                        status: ModelCatalogStatus::Failed,
+                        generation: None,
+                        models: Vec::new(),
+                        refreshed_at_ms: None,
+                    },
+                ],
+            }),
+            refreshes: Mutex::new(Vec::new()),
+            cancel_next: Mutex::new(false),
+        }
+    }
+
+    fn refreshes(&self) -> Vec<Option<String>> {
+        lock_or_recover(&self.refreshes).clone()
+    }
+    fn cancel_next_refresh(&self) {
+        *lock_or_recover(&self.cancel_next) = true;
+    }
+}
+
+fn rpc_catalog_model(id: &str, display_name: &str) -> ProviderModelInfo {
+    ProviderModelInfo {
+        id: id.to_string(),
+        display_name: Some(display_name.to_string()),
+        context_window: Some(16_384),
+        max_output_tokens: None,
+        thinking_levels: None,
+        vision: None,
+        tool_calling: None,
+    }
+}
+
+#[async_trait::async_trait]
+impl ModelCatalogProducer for RpcCatalogProducer {
+    fn snapshot(&self) -> ModelCatalogSnapshot {
+        lock_or_recover(&self.snapshot).clone()
+    }
+
+    async fn refresh(
+        &self,
+        scope: &Scope,
+        provider_id: Option<&str>,
+    ) -> CoreResult<ModelCatalogSnapshot> {
+        lock_or_recover(&self.refreshes).push(provider_id.map(str::to_string));
+        assert_eq!(provider_id, Some("provider-b"));
+        let cancel_next = {
+            let mut cancel_next = lock_or_recover(&self.cancel_next);
+            std::mem::replace(&mut *cancel_next, false)
+        };
+        if cancel_next {
+            return Err(CoreError::Cancelled);
+        }
+        let (snapshot, update) = {
+            let mut snapshot = lock_or_recover(&self.snapshot);
+            let provider = snapshot
+                .providers
+                .iter_mut()
+                .find(|provider| provider.provider_id == "provider-b")
+                .expect("refresh fixture provider");
+            provider.status = ModelCatalogStatus::Available;
+            provider.generation = Some(3);
+            provider.models = vec![rpc_catalog_model("remote-model", "Remote Model")];
+            provider.refreshed_at_ms = Some(1);
+            let update = ModelCatalogUpdatedEvent {
+                provider_id: provider.provider_id.clone(),
+                generation: 3,
+                count: 1,
+            };
+            (snapshot.clone(), update)
+        };
+        scope
+            .event_bus()
+            .publish(
+                &topics::MODELS_UPDATED,
+                scope,
+                "daemon_catalog_test",
+                None,
+                update,
+            )
+            .await?;
+        Ok(snapshot)
+    }
+}
+
+fn install_rpc_catalog_fixture(scope: &Scope) -> Arc<RpcCatalogProducer> {
+    let registry = scope.get_or_init_service::<ProviderRegistry, _>(|| {
+        Arc::new(ProviderRegistry::new(scope))
+    });
+    let owner = registry
+        .claim_configured_owner()
+        .expect("claim catalog fixture provider owner");
+    let providers: Vec<Arc<dyn LlmProvider>> = ["provider-a", "provider-b"]
+        .into_iter()
+        .map(|id| Arc::new(RpcCatalogProvider { id: id.to_string() }) as Arc<dyn LlmProvider>)
+        .collect();
+    owner
+        .replace_all(providers)
+        .expect("install catalog fixture providers");
+    let producer = Arc::new(RpcCatalogProducer::new());
+    let producer_handle: Arc<dyn ModelCatalogProducer> = producer.clone();
+    owner
+        .install_catalog(Arc::downgrade(&producer_handle))
+        .expect("install catalog fixture producer");
+    producer
+}
+
+// Spec: DMN-ACC-20.
+#[tokio::test]
+async fn catalog_rpcs_project_safe_rows_refresh_one_provider_and_publish_once() {
+    let config = DaemonConfig {
+        transport: DaemonTransport::TcpLoopback { port: 0 },
+        ..DaemonConfig::default()
+    };
+    let scope = Scope::new_root(document(&config));
+    let producer = install_rpc_catalog_fixture(&scope);
+    let extension = Arc::new(FrontendDaemonExtension::new());
+    initialize_daemon(&extension, &scope).await;
+    let addr = tcp_endpoint(extension.as_ref());
+    let run_task = spawn_run(&extension, &scope);
+    let mut client = tcp_client(addr).await;
+
+    let provider_list_id = client.send_request("provider.list", json!({})).await;
+    let (provider_list, notifications) = client.read_until_response(provider_list_id).await;
+    assert!(notifications.is_empty());
+    assert_eq!(
+        provider_list["result"],
+        json!({
+            "providers": [
+                {"provider_id": "provider-a", "state": "manual_only", "model_count": 1},
+                {"provider_id": "provider-b", "state": "failed", "model_count": 0}
+            ]
+        })
+    );
+
+    let model_list_id = client.send_request("model.list", json!({})).await;
+    let (model_list, notifications) = client.read_until_response(model_list_id).await;
+    assert!(notifications.is_empty());
+    assert_eq!(
+        model_list["result"],
+        json!({
+            "providers": [
+                {
+                    "provider_id": "provider-a",
+                    "state": "manual_only",
+                    "models": [{
+                        "id": "manual-model",
+                        "display_name": "Manual Model",
+                        "context_window": 16384
+                    }]
+                },
+                {"provider_id": "provider-b", "state": "failed", "models": []}
+            ]
+        })
+    );
+
+    let selected_model_list_id = client
+        .send_request("model.list", json!({"provider": "provider-a"}))
+        .await;
+    let (selected_model_list, notifications) =
+        client.read_until_response(selected_model_list_id).await;
+    assert!(notifications.is_empty());
+    assert_eq!(
+        selected_model_list["result"]["providers"],
+        json!([{
+            "provider_id": "provider-a",
+            "state": "manual_only",
+            "models": [{
+                "id": "manual-model",
+                "display_name": "Manual Model",
+                "context_window": 16384
+            }]
+        }])
+    );
+
+    let (subscription, notifications) = client
+        .subscribe_global_events(&["models.updated", "operation.message"])
+        .await;
+    assert!(subscription.get("error").is_none(), "{subscription}");
+    assert!(notifications.is_empty());
+    let source_id = subscription["result"]["source_id"]
+        .as_str()
+        .expect("operation.message subscription returns its trusted source ID")
+        .to_string();
+    assert!(source_id.starts_with("rpc:"));
+
+    let (repeat_subscription, notifications) = client
+        .subscribe_global_events(&["models.updated", "operation.message"])
+        .await;
+    assert!(repeat_subscription.get("error").is_none(), "{repeat_subscription}");
+    assert!(notifications.is_empty(), "an idempotent subscription does not replay");
+    assert_eq!(repeat_subscription["result"]["source_id"], json!(source_id));
+
+    let refresh_id = client
+        .send_request("model.refresh", json!({"provider": "provider-b"}))
+        .await;
+    let (refresh, mut notifications) = client.read_until_response(refresh_id).await;
+    assert!(refresh.get("error").is_none(), "{refresh}");
+    let operation_id = refresh["result"]["operation_id"]
+        .as_str()
+        .expect("model.refresh is an admitted action")
+        .to_string();
+    assert_eq!(
+        refresh["result"]["outcome"]["providers"],
+        json!([{
+            "provider_id": "provider-b",
+            "state": "ready",
+            "model_count": 1
+        }])
+    );
+    assert_eq!(producer.refreshes(), vec![Some("provider-b".to_string())]);
+
+    extension
+        .quiesce(&scope, QuiescePhase::DrainObservers)
+        .await
+        .expect("drain catalog update and refresh summary");
+    while notifications.len() < 2 {
+        notifications.push(client.read_next_frame().await);
+    }
+    assert_eq!(notifications.len(), 2, "one refresh yields one update and one summary");
+    assert_eq!(notifications[0]["method"], "models.updated");
+    assert_eq!(
+        notifications[0]["params"],
+        json!({
+            "provider_id": "provider-b",
+            "generation": 3,
+            "count": 1
+        })
+    );
+    assert_eq!(notifications[1]["method"], "operation.message");
+    let message = notifications[1]["params"]
+        .as_object()
+        .expect("refresh message params object");
+    let mut message_keys = message.keys().map(String::as_str).collect::<Vec<_>>();
+    message_keys.sort_unstable();
+    assert_eq!(
+        message_keys,
+        ["content", "kind", "operation_id", "source_id", "status"]
+    );
+    assert_eq!(message["operation_id"], json!(operation_id));
+    assert_eq!(message["source_id"], json!(source_id));
+    assert_eq!(message["kind"], json!("model.catalog.refresh"));
+    assert_eq!(message["status"], json!("succeeded"));
+    let content = message["content"]
+        .as_str()
+        .expect("safe aggregate refresh summary");
+    assert!(content.contains("1 succeeded"));
+    assert!(!content.contains("provider-b"));
+    assert!(!content.contains("remote-model"));
+    assert!(notifications
+        .iter()
+        .all(|notification| notification["params"].get("session_id").is_none()));
+    producer.cancel_next_refresh();
+    let cancelled_id = client
+        .send_request("model.refresh", json!({"provider": "provider-b"}))
+        .await;
+    let (cancelled, mut cancelled_notifications) =
+        client.read_until_response(cancelled_id).await;
+    assert!(cancelled["error"].is_object(), "{cancelled}");
+    let cancelled_operation_id = cancelled["error"]["data"]["operation_id"]
+        .as_str()
+        .expect("cancelled model refresh retains its operation ID")
+        .to_string();
+    extension
+        .quiesce(&scope, QuiescePhase::DrainObservers)
+        .await
+        .expect("drain cancelled refresh summary");
+    while cancelled_notifications.is_empty() {
+        cancelled_notifications.push(client.read_next_frame().await);
+    }
+    assert_eq!(
+        cancelled_notifications.len(),
+        1,
+        "cancellation publishes one aggregate summary and no catalog update"
+    );
+    let cancelled_message = &cancelled_notifications[0];
+    assert_eq!(cancelled_message["method"], "operation.message");
+    let cancelled_params = &cancelled_message["params"];
+    assert_eq!(
+        cancelled_params["operation_id"].as_str(),
+        Some(cancelled_operation_id.as_str())
+    );
+    assert_eq!(cancelled_params["source_id"], json!(source_id));
+    assert_eq!(cancelled_params["kind"], json!("model.catalog.refresh"));
+    assert_eq!(cancelled_params["status"], json!("cancelled"));
+    assert_eq!(
+        cancelled_params["content"],
+        json!("Model catalog refresh cancelled.")
+    );
+    assert!(cancelled_params.get("session_id").is_none());
+    assert_eq!(
+        producer.refreshes(),
+        vec![Some("provider-b".to_string()), Some("provider-b".to_string())]
+    );
+
+    scope.request_shutdown();
+    finish_run(run_task)
+        .await
+        .expect("graceful daemon shutdown");
+}
+
+
+// Spec: DMN-API-03 / PROTO-API-03.
+#[tokio::test]
+async fn models_updated_requires_explicit_global_subscription_and_root_scope() {
+    let config = DaemonConfig {
+        transport: DaemonTransport::TcpLoopback { port: 0 },
+        ..DaemonConfig::default()
+    };
+    let scope = Scope::new_root(document(&config));
+    let extension = Arc::new(FrontendDaemonExtension::new());
+    initialize_daemon(&extension, &scope).await;
+    let addr = tcp_endpoint(extension.as_ref());
+    let run_task = spawn_run(&extension, &scope);
+    let mut subscribed = tcp_client(addr).await;
+    let mut unsubscribed = tcp_client(addr).await;
+
+    scope
+        .event_bus()
+        .publish(
+            &topics::MODELS_UPDATED,
+            &scope,
+            "catalog_test",
+            None,
+            ModelCatalogUpdatedEvent {
+                provider_id: "provider-instance".to_string(),
+                generation: 1,
+                count: 2,
+            },
+        )
+        .await
+        .expect("publish model update before subscription");
+    extension
+        .quiesce(&scope, QuiescePhase::DrainObservers)
+        .await
+        .expect("drain pre-subscription model update");
+    for client in [&mut subscribed, &mut unsubscribed] {
+        let id = client.send_request("health", json!({})).await;
+        let (_, notifications) = client.read_until_response(id).await;
+        assert!(notifications.is_empty(), "model updates require explicit subscriptions");
+    }
+
+    let (subscription, notifications) = subscribed
+        .subscribe_global_events(&["models.updated"])
+        .await;
+    assert!(subscription.get("error").is_none(), "{subscription}");
+    assert_eq!(subscription["result"]["scope"], json!({ "global": true }));
+    assert_eq!(subscription["result"]["events"], json!(["models.updated"]));
+    assert!(notifications.is_empty(), "subscriptions do not replay model updates");
+
+    let (repeat_subscription, notifications) = subscribed
+        .subscribe_global_events(&["models.updated"])
+        .await;
+    assert!(repeat_subscription.get("error").is_none(), "{repeat_subscription}");
+    assert!(
+        notifications.is_empty(),
+        "an idempotent repeat does not replay already observed model updates"
+    );
+
+    let invalid_session_id = subscribed
+        .send_request(
+            "events.subscribe",
+            json!({
+                "session_id": "private-session-id",
+                "events": ["models.updated"]
+            }),
+        )
+        .await;
+    let (invalid_session, _) = subscribed.read_until_response(invalid_session_id).await;
+    assert_fixed_error(&invalid_session, -32602, "Invalid params");
+
+    scope
+        .event_bus()
+        .publish(
+            &topics::MODELS_UPDATED,
+            &scope,
+            "catalog_test",
+            None,
+            ModelCatalogUpdatedEvent {
+                provider_id: "provider-instance".to_string(),
+                generation: 2,
+                count: 3,
+            },
+        )
+        .await
+        .expect("publish root-scoped model update");
+    extension
+        .quiesce(&scope, QuiescePhase::DrainObservers)
+        .await
+        .expect("drain root-scoped model update");
+    let notification = subscribed.read_next_frame().await;
+    assert_eq!(notification["method"], "models.updated");
+    assert_eq!(
+        notification["params"],
+        json!({
+            "provider_id": "provider-instance",
+            "generation": 2,
+            "count": 3
+        })
+    );
+
+    let id = unsubscribed.send_request("health", json!({})).await;
+    let (_, notifications) = unsubscribed.read_until_response(id).await;
+    assert!(
+        notifications.is_empty(),
+        "unsubscribed clients do not receive global model updates"
+    );
+
+    let child_scope = scope.fork();
+    child_scope
+        .event_bus()
+        .publish(
+            &topics::MODELS_UPDATED,
+            &child_scope,
+            "catalog_test",
+            None,
+            ModelCatalogUpdatedEvent {
+                provider_id: "provider-instance".to_string(),
+                generation: 3,
+                count: 4,
+            },
+        )
+        .await
+        .expect("publish non-root model update");
+    extension
+        .quiesce(&scope, QuiescePhase::DrainObservers)
+        .await
+        .expect("drain non-root model update");
+    let id = subscribed.send_request("health", json!({})).await;
+    let (_, notifications) = subscribed.read_until_response(id).await;
+    assert!(
+        notifications.is_empty(),
+        "global model updates require root-scoped publication"
+    );
+    let id = unsubscribed.send_request("health", json!({})).await;
+    let (_, notifications) = unsubscribed.read_until_response(id).await;
+    assert!(notifications.is_empty());
+
+    scope.request_shutdown();
+    finish_run(run_task)
+        .await
+        .expect("graceful daemon shutdown");
+}
+
+// Spec: DMN-API-03 / PROTO-API-12.
+#[tokio::test]
+async fn queued_model_updates_precede_refresh_messages_on_poll_and_drain() {
+    let config = DaemonConfig {
+        transport: DaemonTransport::TcpLoopback { port: 0 },
+        ..DaemonConfig::default()
+    };
+    let scope = Scope::new_root(document(&config));
+    let extension = Arc::new(FrontendDaemonExtension::new());
+    initialize_daemon(&extension, &scope).await;
+    let addr = tcp_endpoint(extension.as_ref());
+    let run_task = spawn_run(&extension, &scope);
+    let mut client = tcp_client(addr).await;
+    let (subscription, notifications) = client
+        .subscribe_global_events(&["models.updated", "operation.message"])
+        .await;
+    assert!(subscription.get("error").is_none(), "{subscription}");
+    assert!(notifications.is_empty());
+
+    for (generation, drain_observers) in [(1_u64, false), (2, true)] {
+        scope
+            .event_bus()
+            .publish(
+                &topics::MODELS_UPDATED,
+                &scope,
+                "catalog_test",
+                None,
+                ModelCatalogUpdatedEvent {
+                    provider_id: format!("provider-{generation}"),
+                    generation,
+                    count: 1,
+                },
+            )
+            .await
+            .expect("publish committed catalog update");
+        scope
+            .event_bus()
+            .publish(
+                &topics::OPERATION_MESSAGE,
+                &scope,
+                "internal",
+                None,
+                rcode_protocol::OperationMessage::background(
+                    rcode_protocol::OperationSource::Internal,
+                    rcode_protocol::ActivityStatus::Succeeded,
+                    rcode_protocol::operation_message_kinds::MODEL_CATALOG_REFRESH,
+                    "catalog refresh completed".to_string(),
+                ),
+            )
+            .await
+            .expect("publish later refresh summary");
+
+        if drain_observers {
+            extension
+                .quiesce(&scope, QuiescePhase::DrainObservers)
+                .await
+                .expect("drain queued catalog events");
+        }
+        let update = client.read_next_frame().await;
+        let summary = client.read_next_frame().await;
+        assert_eq!(update["method"], "models.updated");
+        assert_eq!(update["params"]["generation"], json!(generation));
+        assert_eq!(summary["method"], "operation.message");
+        assert_eq!(
+            summary["params"]["kind"],
+            json!("model.catalog.refresh")
+        );
+    }
+
+    scope.request_shutdown();
+    finish_run(run_task)
+        .await
+        .expect("graceful daemon shutdown");
+}
+
+
 
 #[tokio::test]
 async fn status_refreshes_forward_only_actual_selected_events() {

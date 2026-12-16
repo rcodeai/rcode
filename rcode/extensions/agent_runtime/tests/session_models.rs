@@ -179,7 +179,7 @@ async fn metadata_updates_validate_sync_publish_and_apply_to_subsequent_turns() 
         let mut updated_events = harness.subscribe(&topics::SESSION_METADATA_UPDATED);
 
         let mut invalid_model = BTreeMap::new();
-        invalid_model.insert("model".to_string(), "invalid-model-spec".to_string());
+        invalid_model.insert("model".to_string(), "selected/selected-model".to_string());
         let error = harness
             .controller.update_session_metadata(common::operation_context(), &initial.session_id, invalid_model)
             .await
@@ -187,7 +187,7 @@ async fn metadata_updates_validate_sync_publish_and_apply_to_subsequent_turns() 
         assert!(matches!(error, CoreError::Config(_)));
 
         let mut invalid_fallbacks = BTreeMap::new();
-        invalid_fallbacks.insert("model_fallbacks".to_string(), "invalid-fallback".to_string());
+        invalid_fallbacks.insert("model_fallbacks".to_string(), "backup/backup-model".to_string());
         let error = harness
             .controller.update_session_metadata(common::operation_context(), &initial.session_id, invalid_fallbacks)
             .await
@@ -471,7 +471,7 @@ async fn pre_stream_failure_uses_fallback_but_mid_stream_failure_stops_routing()
         assert_eq!(fallback.request(0).model, "fallback-model");
 
         let mut metadata = BTreeMap::new();
-        metadata.insert("model".to_string(), "mid-stream/mid-model".to_string());
+        metadata.insert("model".to_string(), "mid-stream/mid-model:default".to_string());
         metadata.insert(
             "model_fallbacks".to_string(),
             "fallback/fallback-model:low".to_string(),

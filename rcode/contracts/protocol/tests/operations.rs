@@ -1,7 +1,8 @@
-use rcode_core::Scope;
+use rcode_core::{DeliveryMode, Scope};
 use rcode_protocol::{
-    ActivityStatus, OperationContext, OperationId, OperationIdIssuer, OperationMessage,
-    OperationSource, ReloadTerminalEvent, ReloadTerminalObserver, ReloadTerminalStatus, SessionId,
+    operation_message_kinds, topics, ActivityStatus, ModelCatalogUpdatedEvent, OperationContext,
+    OperationId, OperationIdIssuer, OperationMessage, OperationSource, ReloadTerminalEvent,
+    ReloadTerminalObserver, ReloadTerminalStatus, SessionId,
 };
 use serde_json::Map;
 use std::collections::HashSet;
@@ -65,12 +66,82 @@ fn operation_sources_have_unique_instance_ids_and_stable_kinds() {
     let background = OperationMessage::background(
         OperationSource::Watcher,
         ActivityStatus::Succeeded,
+        operation_message_kinds::CONFIG_RELOAD,
         "Configuration reloaded".to_string(),
     );
     assert_eq!(background.operation_id, None);
     assert_eq!(background.source, OperationSource::Watcher);
     assert_eq!(background.status, ActivityStatus::Succeeded);
+    assert_eq!(background.kind, operation_message_kinds::CONFIG_RELOAD);
     assert_eq!(background.content, "Configuration reloaded");
+}
+
+#[test]
+fn operation_message_kind_ids_are_stable() {
+    assert_eq!(
+        [
+            operation_message_kinds::SESSION_CREATE,
+            operation_message_kinds::SESSION_CLOSE,
+            operation_message_kinds::SESSION_DELETE,
+            operation_message_kinds::SESSION_MODEL_UPDATE,
+            operation_message_kinds::CONFIG_RELOAD,
+            operation_message_kinds::CONFIG_SET,
+            operation_message_kinds::CONFIG_UNSET,
+            operation_message_kinds::CONFIG_SAVE,
+            operation_message_kinds::SUBAGENT_FAILED,
+            operation_message_kinds::SUBAGENT_CANCELLED,
+            operation_message_kinds::SUBAGENT_MAX_ITERATIONS,
+            operation_message_kinds::MODEL_CATALOG_REFRESH,
+        ],
+        [
+            "session.create",
+            "session.close",
+            "session.delete",
+            "session.model.update",
+            "config.reload",
+            "config.set",
+            "config.unset",
+            "config.save",
+            "subagent.failed",
+            "subagent.cancelled",
+            "subagent.max_iterations",
+            "model.catalog.refresh",
+        ]
+    );
+}
+
+#[test]
+fn model_catalog_update_topic_has_a_strict_typed_broadcast_payload() {
+    let topic: &rcode_core::EventTopic<ModelCatalogUpdatedEvent> = &topics::MODELS_UPDATED;
+    assert_eq!(topic.name(), "models.updated");
+    assert_eq!(topic.delivery(), DeliveryMode::Broadcast);
+
+    let event = ModelCatalogUpdatedEvent {
+        provider_id: "configured-provider".to_string(),
+        generation: 42,
+        count: 3,
+    };
+    let encoded = serde_json::to_value(&event).expect("catalog update must serialize");
+    assert_eq!(
+        encoded,
+        serde_json::json!({
+            "provider_id": "configured-provider",
+            "generation": 42,
+            "count": 3,
+        })
+    );
+    assert_eq!(
+        serde_json::from_value::<ModelCatalogUpdatedEvent>(encoded)
+            .expect("catalog update must deserialize"),
+        event
+    );
+    assert!(serde_json::from_value::<ModelCatalogUpdatedEvent>(serde_json::json!({
+        "provider_id": "configured-provider",
+        "generation": 42,
+        "count": 3,
+        "operation_id": null,
+    }))
+    .is_err());
 }
 
 #[test]
@@ -126,12 +197,14 @@ fn source_and_completion_authority_flow_to_the_primary_message() {
             "session.close".to_string(),
             ActivityStatus::Succeeded,
             Some(session_id.clone()),
+            operation_message_kinds::SESSION_CLOSE,
             "Closed session session-1".to_string(),
         );
 
     assert_eq!(message.operation_id, Some(operation_id.clone()));
     assert_eq!(message.source, source);
     assert_eq!(message.status, ActivityStatus::Succeeded);
+    assert_eq!(message.kind, operation_message_kinds::SESSION_CLOSE);
     assert_eq!(message.content, "Closed session session-1");
     assert_eq!(event.operation_id, operation_id);
     assert_eq!(event.kind, "session.close");

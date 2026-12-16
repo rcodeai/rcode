@@ -555,10 +555,11 @@ pub struct ModelSpec {
 }
 
 impl ModelSpec {
-    /// Parses a `<provider>/<model>[:<thinking_level>]` model target.
+    /// Parses a complete `<provider>/<model>:<thinking_level>` model target.
     ///
     /// A colon in the model portion always introduces a thinking-level suffix. An empty or
-    /// unrecognized suffix is rejected rather than treated as part of the model ID.
+    /// unrecognized suffix is rejected rather than treated as part of the model ID. `default` and
+    /// `auto` both select the provider's default thinking behavior.
     pub fn parse(raw: &str) -> CoreResult<Self> {
         let raw = raw.trim();
         if raw.is_empty() {
@@ -579,9 +580,12 @@ impl ModelSpec {
             return Err(invalid_model_spec(raw, "model must not be empty"));
         }
 
-        let (model, thinking_level) = match rest.rsplit_once(':') {
-            Some((model, raw_level)) => (model, Some(raw_level.parse()?)),
-            None => (rest, None),
+        let Some((model, raw_level)) = rest.rsplit_once(':') else {
+            return Err(invalid_model_spec(raw, "expected a ':<thinking_level>' suffix"));
+        };
+        let thinking_level = match raw_level {
+            "default" | "auto" => None,
+            _ => Some(raw_level.parse()?),
         };
         if model.is_empty() {
             return Err(invalid_model_spec(raw, "model must not be empty"));
@@ -629,11 +633,11 @@ fn invalid_model_spec(raw: &str, reason: &str) -> CoreError {
 
 impl std::fmt::Display for ModelSpec {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "{}/{}", self.provider, self.model)?;
-        if let Some(thinking_level) = self.thinking_level {
-            write!(formatter, ":{thinking_level}")?;
+        write!(formatter, "{}/{}:", self.provider, self.model)?;
+        match self.thinking_level {
+            Some(thinking_level) => write!(formatter, "{thinking_level}"),
+            None => formatter.write_str("default"),
         }
-        Ok(())
     }
 }
 

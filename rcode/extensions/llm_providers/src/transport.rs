@@ -3,13 +3,17 @@
 //! Spec: LLM-API-03, LLM-EXC-03, LLM-ACC-03
 
 mod redaction;
+mod model_listing;
+pub(crate) use model_listing::{list_anthropic_models, parse_openai_model_list};
+#[cfg(test)]
+pub(crate) use model_listing::test_support as model_listing_test_support;
 
 use crate::config::{ApiKeySource, EnvSource, PromptCacheConfig, ProviderSettings};
 use crate::{external, now_ms};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT};
-use reqwest::{Client, Response, StatusCode, Url};
+use reqwest::{Client, Method, Response, StatusCode, Url};
 use rcode_core::{CoreError, CoreResult, Scope};
-use rcode_protocol::{LlmRequest, PromptCacheBinding};
+use rcode_protocol::{LlmRequest, PromptCacheBinding, ProviderModelInfo};
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -18,6 +22,21 @@ use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// One request-scoped credential pinned to a catalog refresh (`LLM-API-05`).
+pub(crate) struct DiscoveryCredential(pub(crate) Option<SecretString>);
+
+/// Private adapter handle for catalog-owned refreshes (`PROTO-API-05`, `LLM-API-05`).
+#[async_trait::async_trait]
+pub(crate) trait BuiltinModelDiscovery: Send + Sync {
+    fn resolve_credential(&self) -> CoreResult<DiscoveryCredential>;
+
+    async fn list_models_with_credential(
+        &self,
+        scope: &Scope,
+        credential: &DiscoveryCredential,
+    ) -> CoreResult<Option<Vec<ProviderModelInfo>>>;
+}
 
 /// Authentication header style used by a provider (`LLM-API-03`).
 #[allow(dead_code)]
@@ -95,6 +114,7 @@ impl WireFailure {
 }
 
 const ERROR_BODY_LIMIT: usize = 8 * 1024;
+const MODEL_LISTING_RESPONSE_LIMIT: usize = 4 * 1024 * 1024;
 const ERROR_BODY_PROBE_TIMEOUT: Duration = Duration::from_millis(100);
 const PROMPT_CACHE_BINDING_DOMAIN: &[u8] = b"rcode-llm-providers\0prompt-cache-binding\0";
 const PROMPT_CACHE_AFFINITY_BINDING_DOMAIN: &[u8] =
@@ -131,8 +151,10 @@ impl ObservedHttpClient {
 /// HTTP client shared by one concrete provider adapter.
 pub(crate) struct WireClient {
     client: ObservedHttpClient,
+    discovery_client: Client,
     redirect_disabled_client: Option<Client>,
     endpoint: Url,
+    models_endpoint: Url,
     base_route_is_canonical: bool,
     cache_route_verified: bool,
     provider_id: String,
@@ -197,6 +219,9 @@ impl WireClient {
     ) -> CoreResult<Self> {
         let (endpoint, base_route_is_canonical) =
             endpoint_url(&provider_id, &settings.base_url, path)?;
+        let (models_endpoint, _) =
+            endpoint_url(&provider_id, &settings.base_url, &["models"])?;
+        let discovery_client = new_redirect_disabled_client()?;
         let mut headers =
             HeaderMap::with_capacity(default_headers.len() + settings.extra_headers.len());
         for (name, value) in default_headers {
@@ -229,8 +254,10 @@ impl WireClient {
         }
         Ok(Self {
             client,
+            discovery_client,
             redirect_disabled_client: None,
             endpoint,
+            models_endpoint,
             base_route_is_canonical,
             cache_route_verified: false,
             provider_id,
@@ -247,6 +274,118 @@ impl WireClient {
 
     pub(crate) fn provider_id(&self) -> &str {
         &self.provider_id
+    }
+    /// Resolves one request-scoped credential for catalog identity and all discovery traffic.
+    pub(crate) fn resolve_model_listing_credential(&self) -> CoreResult<DiscoveryCredential> {
+        let credential = match self.api_key.as_ref() {
+            Some(source) => Some(SecretString::from(source.resolve(self.env.as_ref()).ok_or_else(
+                || {
+                    let env_name = source.env_name().unwrap_or("<unknown>");
+                    external(format!(
+                        "provider '{}' API key environment variable '{env_name}' is not set",
+                        self.provider_id
+                    ))
+                },
+            )?)),
+            None => None,
+        };
+        Ok(DiscoveryCredential(credential))
+    }
+
+    pub(super) fn model_listing_timeout_ms(&self) -> Option<u64> {
+        self.default_timeout_ms.filter(|timeout_ms| *timeout_ms > 0)
+    }
+
+    /// Performs one authenticated relative model-list request (`LLM-API-03`, `LLM-API-05`, `PROTO-API-05`).
+    pub(crate) async fn get_model_listing_page(
+        &self,
+        scope: &Scope,
+        after_id: Option<&str>,
+        credential: &DiscoveryCredential,
+    ) -> CoreResult<Vec<u8>> {
+        let mut endpoint = self.models_endpoint.clone();
+        if let Some(after_id) = after_id {
+            endpoint
+                .query_pairs_mut()
+                .append_pair("after_id", after_id);
+        }
+        let timeout_ms = self.model_listing_timeout_ms();
+        let max_retries = self.default_max_retries.unwrap_or(0);
+        let result = self
+            .with_deadline("model listing", timeout_ms, async {
+                let mut retries = 0;
+                loop {
+                    match self
+                        .attempt_model_listing_page(scope, &endpoint, credential)
+                        .await
+                    {
+                        Ok(body) => return Ok(Ok(body)),
+                        Err(failure) if failure.retryable && retries < max_retries => {
+                            retries += 1;
+                            self.log_retry(retries, max_retries);
+                            self.backoff(scope, retries - 1).await?;
+                        }
+                        Err(failure) => return Ok(Err(failure)),
+                    }
+                }
+            })
+            .await?;
+        match result {
+            Ok(body) => Ok(body),
+            Err(failure) => Err(failure.error),
+        }
+    }
+    pub(crate) fn validate_discovered_models(
+        &self,
+        models: &[ProviderModelInfo],
+        credential: &DiscoveryCredential,
+    ) -> CoreResult<()> {
+        let authorization_value = credential.0.as_ref().and_then(|secret| match self.auth {
+            AuthStyle::Bearer => Some(format!("Bearer {}", secret.expose_secret())),
+            AuthStyle::XApiKey => None,
+        });
+        let url_sensitive_values = configured_url_sensitive_values(&self.models_endpoint);
+        for model in models {
+            let contains_sensitive_value = |field: &str| {
+                credential.0.as_ref().is_some_and(|secret| {
+                    let secret = secret.expose_secret();
+                    !secret.is_empty() && field.contains(secret)
+                }) || authorization_value
+                    .as_deref()
+                    .is_some_and(|value| !value.is_empty() && field.contains(value))
+                    || self.headers.values().any(|value| {
+                        value
+                            .to_str()
+                            .ok()
+                            .is_some_and(|value| !value.is_empty() && field.contains(value))
+                    })
+                    || url_sensitive_values.iter().any(|value| {
+                        let value = value.as_ref();
+                        !value.is_empty() && field.contains(value)
+                    })
+            };
+            if contains_sensitive_value(&model.id)
+                || model
+                    .display_name
+                    .as_deref()
+                    .is_some_and(contains_sensitive_value)
+            {
+                return Err(external(format!(
+                    "provider '{}' returned a model listing containing a configured sensitive value",
+                    self.provider_id
+                )));
+            }
+        }
+        Ok(())
+    }
+
+
+    pub(super) async fn with_model_listing_deadline<T, F>(&self, future: F) -> CoreResult<T>
+    where
+        F: Future<Output = CoreResult<T>>,
+    {
+        self.with_deadline("model listing", self.model_listing_timeout_ms(), future)
+            .await
     }
     /// Retains the validated cache policy and creates the no-redirect client only for an exact
     /// first-party route with an unambiguous effective identity and direct route.
@@ -297,7 +436,7 @@ impl WireClient {
             _ => false,
         };
         self.redirect_disabled_client = if needs_redirect_client && route_is_supported {
-            Some(new_redirect_disabled_client()?)
+            Some(self.discovery_client.clone())
         } else {
             None
         };
@@ -581,18 +720,42 @@ impl WireClient {
         capture_dispatch_at: bool,
     ) -> Result<(Response, Option<Instant>), WireFailure> {
         let (request, credential) = self
-            .request(body, redirect_mode)
+            .request(
+                Method::POST,
+                &self.endpoint,
+                Some(body),
+                redirect_mode,
+                true,
+                None,
+            )
             .map_err(WireFailure::fatal)?;
-        let request = request.header(ACCEPT, accept);
+        self.attempt_request(
+            scope,
+            request.header(ACCEPT, accept),
+            credential,
+            operation,
+            redirect_mode,
+            capture_dispatch_at,
+            true,
+        )
+        .await
+    }
+
+    async fn attempt_request(
+        &self,
+        scope: &Scope,
+        request: reqwest::RequestBuilder,
+        credential: Option<SecretString>,
+        operation: &'static str,
+        redirect_mode: RedirectMode,
+        capture_dispatch_at: bool,
+        allow_diagnostics: bool,
+    ) -> Result<(Response, Option<Instant>), WireFailure> {
         let redirect_epoch_before = match redirect_mode {
             RedirectMode::Normal => Some(self.client.redirect_epoch.load(Ordering::SeqCst)),
             RedirectMode::Disabled => None,
         };
-        let dispatched_at = if capture_dispatch_at {
-            Some(Instant::now())
-        } else {
-            None
-        };
+        let dispatched_at = capture_dispatch_at.then(Instant::now);
         let mut response = cancel_or(scope, request.send())
             .await?
             .map_err(|error| self.network_failure(error))?;
@@ -608,24 +771,101 @@ impl WireClient {
             .insert(ResponseRedirectProvenance { redirect_free });
         let status = response.status();
         if !status.is_success() {
-            return Err(self.status_failure(status, response, operation, credential));
+            return Err(self.status_failure(
+                status,
+                response,
+                operation,
+                credential,
+                allow_diagnostics,
+            ));
         }
         Ok((response, dispatched_at))
     }
+
+    async fn attempt_model_listing_page(
+        &self,
+        scope: &Scope,
+        endpoint: &Url,
+        credential: &DiscoveryCredential,
+    ) -> Result<Vec<u8>, WireFailure> {
+        let (request, _) = self
+            .request(
+                Method::GET,
+                endpoint,
+                None,
+                RedirectMode::Disabled,
+                false,
+                Some(credential),
+            )
+            .map_err(WireFailure::fatal)?;
+        let (mut response, _) = self
+            .attempt_request(
+                scope,
+                request.header(ACCEPT, "application/json"),
+                None,
+                "model listing",
+                RedirectMode::Disabled,
+                false,
+                false,
+            )
+            .await?;
+        if response
+            .content_length()
+            .is_some_and(|length| length > MODEL_LISTING_RESPONSE_LIMIT as u64)
+        {
+            return Err(WireFailure::fatal(external(format!(
+                "provider '{}' returned an oversized model listing response",
+                self.provider_id
+            ))));
+        }
+        let capacity = response
+            .content_length()
+            .unwrap_or(0)
+            .min(MODEL_LISTING_RESPONSE_LIMIT as u64) as usize;
+        let mut body = Vec::with_capacity(capacity);
+        loop {
+            match cancel_or(scope, response.chunk()).await? {
+                Ok(Some(chunk)) => {
+                    if chunk.len() > MODEL_LISTING_RESPONSE_LIMIT - body.len() {
+                        return Err(WireFailure::fatal(external(format!(
+                            "provider '{}' returned an oversized model listing response",
+                            self.provider_id
+                        ))));
+                    }
+                    body.extend_from_slice(&chunk);
+                }
+                Ok(None) => return Ok(body),
+                Err(error) => return Err(self.network_failure(error)),
+            }
+        }
+    }
     fn request(
         &self,
-        body: &Value,
+        method: Method,
+        endpoint: &Url,
+        body: Option<&Value>,
         redirect_mode: RedirectMode,
+        capture_credential: bool,
+        pinned_credential: Option<&DiscoveryCredential>,
     ) -> CoreResult<(reqwest::RequestBuilder, Option<SecretString>)> {
-        let client = match redirect_mode {
-            RedirectMode::Normal => &self.client.client,
-            RedirectMode::Disabled => self
-                .redirect_disabled_client
-                .as_ref()
-                .ok_or_else(|| external("redirect-disabled provider client is unavailable"))?,
+        let client = if pinned_credential.is_some() {
+            &self.discovery_client
+        } else {
+            match redirect_mode {
+                RedirectMode::Normal => &self.client.client,
+                RedirectMode::Disabled => self
+                    .redirect_disabled_client
+                    .as_ref()
+                    .ok_or_else(|| external("redirect-disabled provider client is unavailable"))?,
+            }
         };
         let mut headers = self.headers.clone();
-        let diagnostic_credential = if let Some(source) = &self.api_key {
+        let mut diagnostic_credential = None;
+        if let Some(pinned_credential) = pinned_credential {
+            if let Some(credential) = &pinned_credential.0 {
+                self.set_auth_header(&mut headers, credential.expose_secret())?;
+            }
+        } else if let Some(source) = &self.api_key {
             let resolved = source.resolve(self.env.as_ref()).ok_or_else(|| {
                 let env_name = source.env_name().unwrap_or("<unknown>");
                 external(format!(
@@ -633,46 +873,41 @@ impl WireClient {
                     self.provider_id
                 ))
             })?;
-            let (header_value, credential) = if self.diagnostic_policy
-                == DiagnosticPolicy::OpenaiResponses
-            {
+            let capture_credential = capture_credential
+                && self.diagnostic_policy == DiagnosticPolicy::OpenaiResponses;
+            if capture_credential {
                 let credential = SecretString::from(resolved);
-                let header_value = match self.auth {
-                    AuthStyle::Bearer => format!("Bearer {}", credential.expose_secret()),
-                    AuthStyle::XApiKey => credential.expose_secret().to_owned(),
-                };
-                (header_value, Some(credential))
+                self.set_auth_header(&mut headers, credential.expose_secret())?;
+                diagnostic_credential = Some(credential);
             } else {
-                let header_value = match self.auth {
-                    AuthStyle::Bearer => format!("Bearer {resolved}"),
-                    AuthStyle::XApiKey => resolved,
-                };
-                (header_value, None)
-            };
-            let name = match self.auth {
-                AuthStyle::Bearer => HeaderName::from_static("authorization"),
-                AuthStyle::XApiKey => HeaderName::from_static("x-api-key"),
-            };
-            headers.insert(
-                name,
-                HeaderValue::from_str(&header_value).map_err(|_| {
-                    external(format!(
-                        "provider '{}': API key is not a valid header value",
-                        self.provider_id
-                    ))
-                })?,
-            );
-            credential
-        } else {
-            None
+                self.set_auth_header(&mut headers, &resolved)?;
+            }
+        }
+        let mut request = client
+            .request(method, endpoint.clone())
+            .headers(headers);
+        if let Some(body) = body {
+            request = request.json(body);
+        }
+        Ok((request, diagnostic_credential))
+    }
+    fn set_auth_header(&self, headers: &mut HeaderMap, credential: &str) -> CoreResult<()> {
+        let value = match self.auth {
+            AuthStyle::Bearer => HeaderValue::from_str(&format!("Bearer {credential}")),
+            AuthStyle::XApiKey => HeaderValue::from_str(credential),
+        }
+        .map_err(|_| {
+            external(format!(
+                "provider '{}': API key is not a valid header value",
+                self.provider_id
+            ))
+        })?;
+        let name = match self.auth {
+            AuthStyle::Bearer => HeaderName::from_static("authorization"),
+            AuthStyle::XApiKey => HeaderName::from_static("x-api-key"),
         };
-        Ok((
-            client
-                .post(self.endpoint.clone())
-                .headers(headers)
-                .json(body),
-            diagnostic_credential,
-        ))
+        headers.insert(name, value);
+        Ok(())
     }
 
     fn status_failure(
@@ -681,13 +916,15 @@ impl WireClient {
         response: Response,
         operation: &'static str,
         credential: Option<SecretString>,
+        allow_diagnostics: bool,
     ) -> WireFailure {
         // 408 request timeout, 429 rate limit, and 5xx are transient (`LLM-API-03`).
         let retryable = status == StatusCode::TOO_MANY_REQUESTS
             || status == StatusCode::REQUEST_TIMEOUT
             || status.is_server_error();
         let error = self.status_error(status, operation, None, None);
-        let diagnostic_response = if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
+        let diagnostic_response = if allow_diagnostics
+            && matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
         {
             Some(DiagnosticResponse {
                 status,
@@ -1200,6 +1437,101 @@ fn raw_url_authority_has_userinfo(base_url: &str) -> bool {
         .unwrap_or(after_scheme.len());
     after_scheme[..authority_end].contains('@')
 }
+fn configured_url_sensitive_values(url: &Url) -> Vec<std::borrow::Cow<'_, str>> {
+    let mut values = Vec::new();
+    for value in [url.username(), url.password().unwrap_or_default()] {
+        if value.is_empty() {
+            continue;
+        }
+        values.push(std::borrow::Cow::Borrowed(value));
+        let decoded = decode_url_userinfo(value);
+        if decoded.as_ref() != value {
+            values.push(decoded);
+        }
+    }
+    for (name, value) in url.query_pairs() {
+        if is_sensitive_url_query_name(name.as_ref()) && !value.is_empty() {
+            values.push(value);
+        }
+    }
+    values
+}
+
+fn decode_url_userinfo(value: &str) -> std::borrow::Cow<'_, str> {
+    let bytes = value.as_bytes();
+    if !bytes.contains(&b'%') {
+        return std::borrow::Cow::Borrowed(value);
+    }
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            if let (Some(high), Some(low)) = (
+                percent_hex_value(bytes[index + 1]),
+                percent_hex_value(bytes[index + 2]),
+            ) {
+                decoded.push((high << 4) | low);
+                index += 3;
+                continue;
+            }
+        }
+        decoded.push(bytes[index]);
+        index += 1;
+    }
+    match String::from_utf8(decoded) {
+        Ok(decoded) => std::borrow::Cow::Owned(decoded),
+        Err(_) => std::borrow::Cow::Borrowed(value),
+    }
+}
+
+fn percent_hex_value(value: u8) -> Option<u8> {
+    match value {
+        b'0'..=b'9' => Some(value - b'0'),
+        b'a'..=b'f' => Some(value - b'a' + 10),
+        b'A'..=b'F' => Some(value - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn is_sensitive_url_query_name(name: &str) -> bool {
+    let normalized: String = name
+        .chars()
+        .filter(|character| character.is_ascii_alphanumeric())
+        .map(|character| character.to_ascii_lowercase())
+        .collect();
+    matches!(
+        normalized.as_str(),
+        "key"
+            | "apikey"
+            | "xapikey"
+            | "accesskey"
+            | "secret"
+            | "secretkey"
+            | "clientsecret"
+            | "apisecret"
+            | "privatekey"
+            | "subscriptionkey"
+            | "servicekey"
+            | "token"
+            | "apitoken"
+            | "accesstoken"
+            | "refreshtoken"
+            | "idtoken"
+            | "authtoken"
+            | "auth"
+            | "authorization"
+            | "password"
+            | "passwd"
+            | "pwd"
+            | "credential"
+            | "credentials"
+            | "signature"
+            | "sig"
+            | "sessiontoken"
+            | "jwt"
+    )
+}
+
 
 
 fn has_url_userinfo(endpoint: &Url) -> bool {
@@ -2247,4 +2579,306 @@ mod prompt_cache_implicit_binding_tests {
             binding_for("https://api.deepseek.com/")
         );
     }
+}
+#[cfg(test)]
+mod model_listing_tests {
+    use super::*;
+    use crate::config::{ApiKeySource, EnvSource};
+    use rcode_core::{ConfigDocument, CoreError};
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+    use tokio::sync::oneshot;
+
+    struct TestEnv;
+
+    impl EnvSource for TestEnv {
+        fn get(&self, name: &str) -> Option<String> {
+            (name == "MODEL_LISTING_KEY").then(|| "local-listing-key".to_string())
+        }
+    }
+
+    fn wire(base_url: String, timeout_ms: Option<u64>) -> WireClient {
+        WireClient::new(
+            ObservedHttpClient::build(crate::USER_AGENT).expect("build test HTTP client"),
+            "listing-provider".to_string(),
+            ProviderSettings {
+                base_url,
+                api_key: Some(ApiKeySource::Env("MODEL_LISTING_KEY".to_string())),
+                default_timeout_ms: timeout_ms,
+                default_max_retries: Some(0),
+                extra_headers: HashMap::from([("x-route-label".to_string(), "local".to_string())]),
+                ..ProviderSettings::default()
+            },
+            &["chat", "completions"],
+            &[("anthropic-version", "2023-06-01")],
+            AuthStyle::Bearer,
+            Arc::new(TestEnv),
+        )
+        .expect("build listing wire client")
+    }
+
+    #[tokio::test]
+    async fn model_listing_get_preserves_base_path_query_auth_and_headers() {
+        let (base_url, server) = model_listing_test_support::model_server(vec![
+            r#"{"data":[]}"#.to_string(),
+        ])
+        .await;
+        let wire = wire(format!("{base_url}?tenant=local"), Some(1_000));
+        let scope = Scope::new_root(ConfigDocument::new());
+        let credential = wire
+            .resolve_model_listing_credential()
+            .expect("resolve test credential");
+        let body = wire
+            .get_model_listing_page(&scope, Some("cursor /&value"), &credential)
+            .await
+            .expect("fetch model listing page");
+        assert_eq!(body, br#"{"data":[]}"#);
+
+        let requests = server.await.expect("join local model server");
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, "GET");
+        assert_eq!(
+            requests[0].target,
+            "/v1/models?tenant=local&after_id=cursor+%2F%26value"
+        );
+        assert_eq!(
+            requests[0].headers.get("authorization").map(String::as_str),
+            Some("Bearer local-listing-key")
+        );
+        assert_eq!(
+            requests[0]
+                .headers
+                .get("anthropic-version")
+                .map(String::as_str),
+            Some("2023-06-01")
+        );
+        assert_eq!(
+            requests[0]
+                .headers
+                .get("x-route-label")
+                .map(String::as_str),
+            Some("local")
+        );
+    }
+
+    #[tokio::test]
+    async fn model_listing_rejects_url_credentials_without_filtering_public_query_values() {
+        let (base_url, server) = model_listing_test_support::model_server(vec![
+            r#"{"data":[{"id":"x","display_name":"safe"}]}"#.to_string(),
+            r#"{"data":[{"id":"model-url-user/name"}]}"#.to_string(),
+            r#"{"data":[{"id":"public","display_name":"model-url:secret"}]}"#.to_string(),
+            r#"{"data":[{"id":"model-query/secret"}]}"#.to_string(),
+        ])
+        .await;
+        let base_url = base_url.replacen(
+            "http://",
+            "http://url-user%2Fname:url%3Asecret@",
+            1,
+        );
+        let base_url = format!("{base_url}?api_key=query%2Fsecret&tenant=x");
+        let wire = wire(base_url, Some(1_000));
+        let scope = Scope::new_root(ConfigDocument::new());
+        let credential = wire
+            .resolve_model_listing_credential()
+            .expect("resolve test credential");
+
+        for index in 0..4 {
+            let bytes = wire
+                .get_model_listing_page(&scope, None, &credential)
+                .await
+                .expect("fetch local model listing");
+            let response: serde_json::Value =
+                serde_json::from_slice(&bytes).expect("parse local model response");
+            let model: ProviderModelInfo =
+                serde_json::from_value(response["data"][0].clone())
+                    .expect("parse allowlisted model fields");
+            let validation =
+                wire.validate_discovered_models(std::slice::from_ref(&model), &credential);
+            if index == 0 {
+                validation.expect("short nonsecret query value is allowed in model IDs");
+            } else {
+                let error = validation.expect_err("URL credential reflection must fail");
+                for sensitive in ["url-user/name", "url:secret", "query/secret"] {
+                    assert!(!error.to_string().contains(sensitive));
+                }
+            }
+        }
+
+        let requests = server.await.expect("join local model server");
+        assert_eq!(requests.len(), 4);
+        for request in requests {
+            assert_eq!(
+                request.target,
+                "/v1/models?api_key=query%2Fsecret&tenant=x"
+            );
+        }
+    }
+    #[tokio::test]
+    async fn model_listing_does_not_follow_redirects() {
+        let (base_url, server) = model_listing_test_support::model_server_with_status(vec![(
+            302,
+            r#"{"data":[]}"#.to_string(),
+        )])
+        .await;
+        let wire = wire(base_url, Some(1_000));
+        let scope = Scope::new_root(ConfigDocument::new());
+        let credential = wire
+            .resolve_model_listing_credential()
+            .expect("resolve test credential");
+        let error = wire
+            .get_model_listing_page(&scope, None, &credential)
+            .await
+            .expect_err("redirect response must be rejected");
+        assert!(error.to_string().contains("302"));
+
+        let requests = server.await.expect("join local redirect server");
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, "GET");
+    }
+
+
+    async fn stalled_server() -> (
+        String,
+        oneshot::Receiver<()>,
+        oneshot::Sender<()>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback listener");
+        let address = listener.local_addr().expect("read loopback address");
+        let (accepted_tx, accepted_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept model request");
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.expect("read request line");
+            loop {
+                let mut header = String::new();
+                reader
+                    .read_line(&mut header)
+                    .await
+                    .expect("read request header");
+                if header.trim().is_empty() {
+                    break;
+                }
+            }
+            let _ = accepted_tx.send(());
+            let _ = release_rx.await;
+        });
+        (
+            format!("http://{address}/v1"),
+            accepted_rx,
+            release_tx,
+            server,
+        )
+    }
+
+    #[tokio::test]
+    async fn model_listing_timeout_bounds_the_http_operation() {
+        let (base_url, mut accepted, release, server) = stalled_server().await;
+        let wire = wire(base_url, Some(50));
+        let scope = Scope::new_root(ConfigDocument::new());
+        let credential = wire
+            .resolve_model_listing_credential()
+            .expect("resolve test credential");
+        let mut request = Box::pin(wire.get_model_listing_page(&scope, None, &credential));
+        tokio::select! {
+            result = &mut request => panic!("listing unexpectedly completed: {result:?}"),
+            _ = &mut accepted => {}
+        }
+        assert!(matches!(
+            request.await,
+            Err(CoreError::Timeout { timeout_ms: 50, .. })
+        ));
+        let _ = release.send(());
+        server.await.expect("join stalled model server");
+    }
+
+    #[tokio::test]
+    async fn model_listing_cancellation_aborts_the_http_operation() {
+        let (base_url, mut accepted, release, server) = stalled_server().await;
+        let wire = wire(base_url, None);
+        let scope = Scope::new_root(ConfigDocument::new());
+        let credential = wire
+            .resolve_model_listing_credential()
+            .expect("resolve test credential");
+        let mut request = Box::pin(wire.get_model_listing_page(&scope, None, &credential));
+        tokio::select! {
+            result = &mut request => panic!("listing unexpectedly completed: {result:?}"),
+            _ = &mut accepted => {}
+        }
+        scope.cancel();
+        assert!(matches!(request.await, Err(CoreError::Cancelled)));
+        let _ = release.send(());
+        server.await.expect("join stalled model server");
+    }
+    #[tokio::test]
+    async fn model_listing_http_errors_do_not_echo_provider_bodies() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback listener");
+        let address = listener.local_addr().expect("read loopback address");
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept model request");
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.expect("read request line");
+            loop {
+                let mut header = String::new();
+                reader
+                    .read_line(&mut header)
+                    .await
+                    .expect("read request header");
+                if header.trim().is_empty() {
+                    break;
+                }
+            }
+            let mut stream = reader.into_inner();
+            let body = br#"{"error":{"message":"untrusted upstream detail"}}"#;
+            let response = format!(
+                "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            stream
+                .write_all(response.as_bytes())
+                .await
+                .expect("write error headers");
+            stream.write_all(body).await.expect("write error body");
+            stream.shutdown().await.expect("close error response");
+        });
+        let wire = WireClient::with_diagnostic_policy(
+            ObservedHttpClient::build(crate::USER_AGENT).expect("build test HTTP client"),
+            "openai".to_string(),
+            ProviderSettings {
+                base_url: format!("http://{address}/v1"),
+                api_key: Some(ApiKeySource::Env("MODEL_LISTING_KEY".to_string())),
+                default_timeout_ms: Some(1_000),
+                default_max_retries: Some(0),
+                ..ProviderSettings::default()
+            },
+            &["responses"],
+            &[],
+            AuthStyle::Bearer,
+            DiagnosticPolicy::OpenaiResponses,
+            Arc::new(TestEnv),
+        )
+        .expect("build Responses listing wire client");
+        let scope = Scope::new_root(ConfigDocument::new());
+        let credential = wire
+            .resolve_model_listing_credential()
+            .expect("resolve test credential");
+        let error = wire
+            .get_model_listing_page(&scope, None, &credential)
+            .await
+            .expect_err("unauthorized listing must fail");
+        assert!(error.to_string().contains("401"));
+        assert!(!error.to_string().contains("untrusted upstream detail"));
+        assert!(!error.to_string().contains("local-listing-key"));
+        server.await.expect("join error response server");
+    }
+
 }

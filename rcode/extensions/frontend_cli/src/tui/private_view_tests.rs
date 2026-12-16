@@ -171,7 +171,18 @@ fn config_completion_actions_confirm_and_safe_description_are_rendered() {
     let config_paths = [(
         rcode_protocol::SegmentedCandidate {
             value: "frontend.cli.enable_mouse_scroll".to_string(),
-            boundaries: vec![9, 13],
+            boundaries: vec![
+                rcode_protocol::SegmentBoundary {
+                    end: 9,
+                    description: "browse nested settings",
+                },
+                rcode_protocol::SegmentBoundary {
+                    end: 13,
+                    description: "browse nested settings",
+                },
+            ],
+            label: "frontend.cli.enable_mouse_scroll".to_string(),
+            description: "enable mouse-wheel scrolling".to_string(),
         },
         "enable mouse-wheel scrolling",
     )]
@@ -189,6 +200,7 @@ fn config_completion_actions_confirm_and_safe_description_are_rendered() {
         config: &resolved,
         command_specs: &command_specs,
         config_paths: &config_paths,
+        model_catalog: std::sync::Arc::new(Default::default()),
         sessions: &[],
         preferred_session_directory: None,
         history: &[],
@@ -217,6 +229,44 @@ fn config_completion_actions_confirm_and_safe_description_are_rendered() {
     surface.model.cursor = surface.model.input.chars().count();
     let description = rendered(&draw_rows(&mut surface));
     assert!(description.contains("enable mouse-wheel scrolling"));
+}
+
+#[test]
+fn fallback_command_descriptions_render_in_completion_popup() {
+    let config = CliConfig::default();
+    let (mut surface, _) = test_surface(&config, 100, 20);
+    surface.model.completion_specs = crate::commands::completion_specs(None, true);
+
+    surface.model.input = "/model ".to_string();
+    surface.model.cursor = surface.model.input.chars().count();
+    let model_actions = rendered(&draw_rows(&mut surface));
+    for (action, description) in [
+        ("ls", "List providers or browse their models"),
+        ("refresh", "Refresh the model catalog"),
+        ("fallbacks", "Set or clear fallback models"),
+        ("reset", "Restore the default model and fallbacks"),
+    ] {
+        assert!(
+            model_actions.contains(&format!("{action} — {description}")),
+            "the /model {action} purpose is rendered"
+        );
+    }
+
+    surface.model.input = "/model ls --".to_string();
+    surface.model.cursor = surface.model.input.chars().count();
+    let all_providers = rendered(&draw_rows(&mut surface));
+    assert!(all_providers.contains("--all — Show models from all providers"));
+
+    surface.model.input = "/model fallbacks cl".to_string();
+    surface.model.cursor = surface.model.input.chars().count();
+    let clear_fallbacks = rendered(&draw_rows(&mut surface));
+    assert!(clear_fallbacks.contains("clear — Clear fallback model overrides"));
+
+    surface.model.input = "/thinking ".to_string();
+    surface.model.cursor = surface.model.input.chars().count();
+    let thinking_modes = rendered(&draw_rows(&mut surface));
+    assert!(thinking_modes.contains("on — show provider thinking in the TUI"));
+    assert!(thinking_modes.contains("off — hide provider thinking in the TUI"));
 }
 
 async fn process_inputs(
@@ -780,9 +830,14 @@ async fn operation_receipts_remain_global_and_distinct_while_private_overlay_is_
 
     for _ in 0..2 {
         surface
-            .write(OutputKind::Notice, receipt, false)
+            .write_operation(
+                OutputKind::Notice,
+                receipt,
+                false,
+                "session.model.update",
+            )
             .await
-            .expect("writes an operation receipt");
+            .expect("writes a typed operation receipt");
     }
 
     assert!(surface.model.private_feedback.is_some());
@@ -854,17 +909,27 @@ async fn operation_messages_preserve_manual_reading_and_session_isolation() {
         transcript_reading::TranscriptReading::Manual(_)
     ));
 
-    for (kind, text) in [
-        (OutputKind::Notice, "[you · TUI] config reloaded: v1 -> v2"),
-        (OutputKind::Notice, "[RPC #2] config reloaded: v2 -> v3"),
-        (OutputKind::Error, "[file watcher] config reload failed"),
+    for (kind, text, notification_kind) in [
+        (OutputKind::Notice, "[you · TUI] config reloaded: v1 -> v2", "config.reload"),
+        (OutputKind::Notice, "[RPC #2] config reloaded: v2 -> v3", "config.reload"),
+        (OutputKind::Error, "[file watcher] config reload failed", "config.reload"),
     ] {
         surface
-            .write(kind, text, false)
+            .write_operation(kind, text, false, notification_kind)
             .await
-            .expect("writes a global operation message");
+            .expect("writes a typed global operation message");
         assert!(surface.model.private_feedback.is_none());
     }
+    let operation_lines = surface
+        .model
+        .lines
+        .iter()
+        .filter(|line| line.text.contains("config reload"))
+        .collect::<Vec<_>>();
+    assert_eq!(operation_lines.len(), 3);
+    assert!(operation_lines
+        .iter()
+        .all(|line| line.notification_kind == Some("config.reload")));
     assert_eq!(surface.model.reading, reading);
     assert_eq!(draw_rows(&mut surface), manually_read);
 
@@ -1339,4 +1404,287 @@ async fn private_scrolling_does_not_move_or_record_background_transcript() {
     let after = draw_rows(&mut surface);
     assert_eq!(baseline, after);
     assert!(!rendered(&after).contains("PRIVATE-ONLY"));
+}
+#[tokio::test]
+async fn notification_filter_hot_reprojects_transcript_and_open_overlay() {
+    let config = CliConfig::default();
+    let (mut surface, _sender) = test_surface(&config, 80, 16);
+    surface
+        .write(OutputKind::Content, "BEFORE-NOTIFICATION", false)
+        .await
+        .expect("writes transcript before notification");
+    surface
+        .write_operation(
+            OutputKind::Notice,
+            "HIDDEN-TRANSCRIPT-NOTIFICATION",
+            false,
+            "config.reload",
+        )
+        .await
+        .expect("writes typed notification");
+    surface
+        .write(OutputKind::Content, "AFTER-NOTIFICATION", false)
+        .await
+        .expect("writes transcript after notification");
+
+    let mut filtered = config.clone();
+    filtered.hidden_notifications = vec!["config.*".to_string()];
+    surface
+        .model
+        .set_config(&filtered, &SharedFrontendTemplates::default(), false);
+    let transcript = surface
+        .model
+        .transcript_visual_lines(80)
+        .into_iter()
+        .map(|line| {
+            line.spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        transcript,
+        vec!["BEFORE-NOTIFICATION", "AFTER-NOTIFICATION"],
+        "filtering removes the notification and its generated spacer"
+    );
+    assert!(surface.model.lines.iter().any(|line| {
+        line.text == "HIDDEN-TRANSCRIPT-NOTIFICATION"
+            && line.notification_kind == Some("config.reload")
+    }));
+
+    let transcript_screen = rendered(&draw_rows(&mut surface));
+    assert!(!transcript_screen.contains("HIDDEN-TRANSCRIPT-NOTIFICATION"));
+    assert!(transcript_screen.contains("BEFORE-NOTIFICATION"));
+    assert!(transcript_screen.contains("AFTER-NOTIFICATION"));
+    write_popup(
+        &mut surface,
+        long_unicode_output("FILTER-OVERLAY", 24).text,
+    )
+    .await;
+    surface
+        .write_operation(
+            OutputKind::Notice,
+            "HIDDEN-OVERLAY-NOTIFICATION",
+            false,
+            "config.set",
+        )
+        .await
+        .expect("writes hidden typed notification below overlay");
+    surface
+        .write_operation(
+            OutputKind::Notice,
+            "VISIBLE-OVERLAY-NOTIFICATION",
+            false,
+            "session.create",
+        )
+        .await
+        .expect("writes visible typed notification below overlay");
+    let rows = draw_rows(&mut surface);
+    assert!(rendered(&rows).contains("FILTER-OVERLAY"));
+    assert!(!rendered(&rows).contains("HIDDEN-OVERLAY-NOTIFICATION"));
+    assert_eq!(
+        surface
+            .model
+            .private_feedback
+            .as_ref()
+            .expect("overlay stays open")
+            .operation_messages
+            .len(),
+        2,
+        "filtered overlay messages remain retained"
+    );
+    let feedback = surface.model.private_feedback.as_mut().expect("overlay stays open");
+    feedback.navigate(ScrollMotion::First);
+    let reading_anchor = feedback.current_anchor();
+
+    surface
+        .model
+        .set_config(&config, &SharedFrontendTemplates::default(), false);
+    let rows = draw_rows(&mut surface);
+    let feedback = surface.model.private_feedback.as_ref().expect("overlay stays open");
+    assert!(matches!(
+        (feedback.current_anchor(), reading_anchor),
+        (Some(current), Some(reading))
+            if current.source == reading.source && current.byte == reading.byte
+    ));
+    assert!(rendered(&rows).contains("FILTER-OVERLAY"));
+    assert_eq!(
+        process_inputs_again(&mut surface, vec![key(KeyCode::End, KeyModifiers::NONE)]).await,
+        None
+    );
+    let overlay_tail = rendered(&draw_rows(&mut surface));
+    assert!(overlay_tail.contains("HIDDEN-OVERLAY-NOTIFICATION"));
+    assert!(overlay_tail.contains("VISIBLE-OVERLAY-NOTIFICATION"));
+}
+#[tokio::test]
+async fn hidden_top_notification_restores_the_requested_transcript_anchor() {
+    let config = CliConfig::default();
+    let (mut surface, _sender) = test_surface(&config, 80, 16);
+    surface
+        .write(OutputKind::Content, "TRANSCRIPT-PREFIX", false)
+        .await
+        .expect("writes transcript prefix");
+    surface
+        .write_operation(
+            OutputKind::Notice,
+            "TOP-ANCHOR-NOTIFICATION",
+            false,
+            "config.reload",
+        )
+        .await
+        .expect("writes typed top notification");
+    let transcript = (0..36)
+        .map(|line| format!("TRANSCRIPT-ROW-{line:02}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    surface
+        .write(OutputKind::Content, &transcript, false)
+        .await
+        .expect("writes transcript rows below notification");
+    let _ = draw_rows(&mut surface);
+
+    let notice = surface
+        .model
+        .lines
+        .iter()
+        .find(|line| line.text == "TOP-ANCHOR-NOTIFICATION")
+        .expect("retains the top notification");
+    let requested = transcript_reading::TranscriptAnchor {
+        block: notice.block.expect("notification has a transcript block"),
+        source_line: notice.source_line,
+        visual_row: 0,
+    };
+    let (_, _, _, target_index, _) = surface.model.transcript_visual_projection(
+        80,
+        None,
+        Some(requested),
+        None,
+    );
+    let target_index = target_index.expect("notification appears in the transcript projection");
+    assert!(surface.model.scroll_transcript(ScrollMotion::First));
+    for _ in 0..target_index {
+        assert!(surface.model.scroll_transcript(ScrollMotion::LineDown));
+    }
+    assert_eq!(
+        surface.model.reading,
+        transcript_reading::TranscriptReading::Manual(requested)
+    );
+    assert!(rendered(&draw_rows(&mut surface)).contains("TOP-ANCHOR-NOTIFICATION"));
+
+    let mut filtered = config.clone();
+    filtered.hidden_notifications = vec!["config.*".to_string()];
+    surface
+        .model
+        .set_config(&filtered, &SharedFrontendTemplates::default(), false);
+    let hidden = rendered(&draw_rows(&mut surface));
+    assert!(!hidden.contains("TOP-ANCHOR-NOTIFICATION"));
+    assert_eq!(
+        surface.model.reading,
+        transcript_reading::TranscriptReading::Manual(requested),
+        "hiding the requested top row keeps its anchor pending"
+    );
+
+    surface
+        .model
+        .set_config(&config, &SharedFrontendTemplates::default(), false);
+    let restored = rendered(&draw_rows(&mut surface));
+    assert!(restored.contains("TOP-ANCHOR-NOTIFICATION"));
+    assert_eq!(
+        surface.model.reading,
+        transcript_reading::TranscriptReading::Manual(requested),
+        "unhiding restores the original manual anchor"
+    );
+}
+
+#[tokio::test]
+async fn hidden_notifications_restore_private_popup_anchor_after_end_clamp() {
+    let config = CliConfig::default();
+    let (mut surface, _sender) = test_surface(&config, 80, 20);
+    write_popup(
+        &mut surface,
+        long_unicode_output("END-CLAMP-RESULT", 40).text,
+    )
+    .await;
+    let _ = draw_rows(&mut surface);
+    for index in 0..24 {
+        surface
+            .write_operation(
+                OutputKind::Notice,
+                &format!("END-CLAMP-NOTIFICATION-{index:02}"),
+                false,
+                "config.reload",
+            )
+            .await
+            .expect("writes typed notification below popup result");
+    }
+    let _ = draw_rows(&mut surface);
+
+    let requested = {
+        let feedback = surface
+            .model
+            .private_feedback
+            .as_mut()
+            .expect("private popup stays open");
+        let result_end = feedback
+            .rows
+            .iter()
+            .rposition(|row| row.source == PrivateFeedbackSource::Result)
+            .expect("popup result has projected rows");
+        let hidden_max = result_end
+            .saturating_add(1)
+            .saturating_sub(feedback.height);
+        let target = result_end.saturating_sub(1);
+        assert!(
+            target > hidden_max,
+            "selected result anchor will be clamped when notifications are hidden"
+        );
+        assert!(
+            target <= visual_scroll_max(feedback.rows.len(), feedback.height),
+            "notifications keep the result anchor within the current scroll range"
+        );
+        while feedback.scroll < target {
+            assert!(feedback.navigate(ScrollMotion::LineDown));
+        }
+        let anchor = feedback.current_anchor().expect("result anchor is visible");
+        assert!(matches!(anchor.source, PrivateFeedbackSource::Result));
+        anchor
+    };
+
+    surface
+        .write_operation(
+            OutputKind::Notice,
+            "END-CLAMP-NOTIFICATION-LATEST",
+            false,
+            "config.reload",
+        )
+        .await
+        .expect("captures popup anchor before projection changes");
+    let mut filtered = config.clone();
+    filtered.hidden_notifications = vec!["config.*".to_string()];
+    surface
+        .model
+        .set_config(&filtered, &SharedFrontendTemplates::default(), false);
+    let _ = draw_rows(&mut surface);
+    let feedback = surface
+        .model
+        .private_feedback
+        .as_ref()
+        .expect("private popup stays open after filtering");
+    assert!(feedback.pending_anchor == Some(requested));
+    assert!(
+        feedback.current_anchor() != Some(requested),
+        "hiding below-result rows clamps the visible top without replacing the request"
+    );
+
+    surface
+        .model
+        .set_config(&config, &SharedFrontendTemplates::default(), false);
+    let _ = draw_rows(&mut surface);
+    let feedback = surface
+        .model
+        .private_feedback
+        .as_ref()
+        .expect("private popup stays open after restoring notifications");
+    assert!(feedback.current_anchor() == Some(requested));
 }

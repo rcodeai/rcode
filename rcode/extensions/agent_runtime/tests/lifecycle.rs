@@ -503,6 +503,7 @@ async fn create_session_events_are_correlated_to_the_root_operation() {
         assert_eq!(completion.payload.kind, "session.create");
         let message = messages.recv().await.expect("session creation message");
         assert_eq!(message.scope_id, harness.root.id());
+        assert_eq!(message.payload.kind, "session.create");
         assert_eq!(
             message.payload.operation_id,
             Some(operation_id.clone())
@@ -538,6 +539,38 @@ async fn create_session_events_are_correlated_to_the_root_operation() {
         let second_completion = activity.recv().await.expect("second activity completion");
         assert_eq!(second_completion.payload.operation_id, second_operation_id);
         assert_eq!(second_completion.payload.kind, "session.create");
+
+        let second_message = messages
+            .recv()
+            .await
+            .expect("second session creation message");
+        assert_eq!(second_message.payload.kind, "session.create");
+        assert_eq!(
+            second_message.payload.operation_id,
+            Some(second_operation_id.clone())
+        );
+
+        let (close_operation, close_operation_id) = common::operation_context_with_id();
+        let closed = harness
+            .controller
+            .close_session(
+                close_operation,
+                &second_result.outcome.session_id,
+                "test close".to_string(),
+            )
+            .await
+            .expect("close second session");
+        assert_eq!(closed.operation_id, close_operation_id.clone());
+        let close_completion = activity.recv().await.expect("close activity completion");
+        assert_eq!(close_completion.payload.kind, "session.close");
+        assert_eq!(close_completion.payload.operation_id, close_operation_id.clone());
+        let close_message = messages.recv().await.expect("session close operation message");
+        assert_eq!(close_message.payload.kind, "session.close");
+        assert_eq!(
+            close_message.payload.operation_id,
+            Some(close_operation_id)
+        );
+        assert_eq!(close_message.payload.status, ActivityStatus::Succeeded);
         harness.stop().await;
     })
     .await;
@@ -864,6 +897,75 @@ async fn attach_session_admits_a_stored_session_via_a_standalone_leased_read() {
             _ = tokio::task::yield_now() => {}
         }
 
+        harness.stop().await;
+    })
+    .await;
+}
+
+/// Spec: AGT-API-03, PROTO-API-01, PROTO-API-06
+#[tokio::test]
+async fn attach_rejects_suffixless_reserved_model_metadata_before_activation() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "fake".to_string(),
+            ..AgentRuntimeConfig::default()
+        };
+        let store = MemoryStore::new();
+        let harness = Harness::start(&config, |root, _providers, _tools| {
+            root.register_service::<dyn SessionStore>(as_store(Arc::clone(&store)))
+                .unwrap();
+        })
+        .await;
+        let mut created = harness.subscribe(&topics::SESSION_CREATED);
+
+        for (session_id, key, value) in [
+            (
+                "suffixless-primary",
+                session_metadata_keys::MODEL,
+                "legacy/model",
+            ),
+            (
+                "suffixless-fallback",
+                session_metadata_keys::MODEL_FALLBACKS,
+                "legacy/model",
+            ),
+        ] {
+            let mut invalid = stored_meta(session_id);
+            invalid.metadata.insert(key.to_string(), value.to_string());
+            store
+                .create_session(invalid.clone())
+                .await
+                .expect("store legacy session metadata");
+
+            let error = harness
+                .controller
+                .attach_session(common::operation_context(), &invalid.session_id)
+                .await
+                .expect_err("suffixless reserved model metadata must reject attachment");
+            assert!(
+                matches!(error, CoreError::Config(_)),
+                "unexpected attach error: {error:?}"
+            );
+            assert!(harness
+                .controller
+                .list_active_sessions()
+                .await
+                .unwrap()
+                .is_empty());
+            assert!(harness
+                .controller
+                .read_live_session_status(&invalid.session_id, false)
+                .await
+                .unwrap()
+                .is_none());
+            assert!(store.list_sessions().await.unwrap().contains(&invalid));
+        }
+
+        tokio::select! {
+            biased;
+            _ = created.recv() => panic!("rejected legacy metadata emitted session.created"),
+            _ = tokio::task::yield_now() => {}
+        }
         harness.stop().await;
     })
     .await;
@@ -1211,7 +1313,7 @@ async fn status_providers_reflect_live_session_context_and_completion() {
         );
         assert_eq!(
             background_items.get("model").map(String::as_str),
-            Some("fake/default-model")
+            Some("fake/default-model:default")
         );
 
         let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
@@ -1430,21 +1532,6 @@ async fn live_session_status_reports_typed_snapshots_and_busy_transitions() {
             .outcome;
         let background = harness
             .controller.create_session(common::operation_context(), None, Vec::new(), BTreeMap::new(), None).await.unwrap().outcome;
-        let mut invalid = stored_meta("invalid-primary-model");
-        invalid.metadata.insert(
-            session_metadata_keys::MODEL.to_string(),
-            "not-a-valid-model".to_string(),
-        );
-        store.create_session(invalid.clone()).await.unwrap();
-        harness
-            .controller.attach_session(common::operation_context(), &invalid.session_id).await.expect("attach stored metadata with an invalid primary model").outcome;
-        let invalid_status = harness
-            .controller
-            .read_live_session_status(&invalid.session_id, false)
-            .await
-            .unwrap()
-            .expect("invalid-model live status");
-        assert!(invalid_status.primary_model.is_none());
 
         let loads_before_status = store.load_session_calls();
         let acquisitions_before_status = store.internal_lease_acquisitions();
@@ -1481,7 +1568,7 @@ async fn live_session_status_reports_typed_snapshots_and_busy_transitions() {
             .expect("background live status");
         assert_eq!(
             background_idle.primary_model,
-            Some(ModelSpec::parse("fake/default-model").unwrap())
+            Some(ModelSpec::parse("fake/default-model:default").unwrap())
         );
         assert!(!background_idle.busy);
         assert!(!background_idle.turn_active);

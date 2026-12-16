@@ -24,6 +24,7 @@ use crate::{
     BackendStore, ExtensionInner, StoreBackend, SESSION_STORE_CHECKPOINT_SCHEMA_VERSION,
 };
 use async_trait::async_trait;
+use crate::common::model_metadata_is_valid;
 use rcode_core::{CheckpointParticipant, CoreError, CoreResult, PreparedRestore, Scope};
 use rcode_protocol::{
     AgentId, ChildConversation, DialogMessage, SessionController, SessionId, SessionLease,
@@ -747,9 +748,12 @@ fn validate_payload<S: SnapshotView>(
             ));
         }
         previous_session = Some(session_id.0.as_str());
-
         validate_agents(snapshot)?;
         validate_child_conversations(snapshot)?;
+
+        if !model_metadata_is_valid(snapshot.meta()) {
+            return Err(checkpoint_error("session model metadata is invalid"));
+        }
         if let Some(turn_metrics) = snapshot.turn_metrics() {
             validate_turn_metrics(turn_metrics, &mut record_ids)?;
         }

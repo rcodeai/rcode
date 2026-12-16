@@ -2131,6 +2131,8 @@ fn deepseek_cache_config(base_url: &str, provider_id: &str) -> ConfigDocument {
                 scope: "deepseek-cache-test".to_string(),
                 explicit_writes: true,
             }),
+            auto_discover: None,
+            models: Vec::new(),
             base_url: Some(base_url.to_string()),
             api_key_env: None,
             api_key: None,

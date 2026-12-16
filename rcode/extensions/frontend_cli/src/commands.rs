@@ -6,8 +6,8 @@ use rcode_command_contract::{model_command_spec, new_command_spec, reload_comman
 use rcode_command_contract::new_session_arguments;
 use rcode_protocol::{
     parse_command, CommandArgCardinality, CommandArgKind, CommandArgSpec, CommandAlternative,
-    CommandCandidateSource, CommandGrammar, CommandInputPolicy,
-    CommandInvocation, CommandRegistry, CommandSpec,
+    CommandCandidateSource, CommandChoice, CommandGrammar, CommandInputPolicy, CommandInvocation,
+    CommandRegistry, CommandSpec,
 };
 use std::collections::HashSet;
 
@@ -48,30 +48,32 @@ impl CommandView {
 pub(crate) fn command_view(registry: Option<&CommandRegistry>, tui: bool) -> CommandView {
     let mut specs = local_command_specs(tui);
     let mut registered_spellings = HashSet::new();
-    match registry.map(CommandRegistry::specs) {
-        Some(shared_specs) => {
-            for mut shared in shared_specs {
-                let mut original_names = vec![shared.name.clone()];
-                original_names.append(&mut shared.aliases);
-                let visible_names = original_names
-                    .iter()
-                    .filter(|name| !conflicts_with_name(name, &specs))
-                    .cloned()
-                    .collect::<Vec<_>>();
-                let Some(effective_name) = visible_names.first() else {
-                    continue;
-                };
-                shared.usage = effective_usage(&shared.usage, &original_names, &visible_names);
-                shared.name = effective_name.clone();
-                shared.aliases = visible_names.iter().skip(1).cloned().collect();
-                registered_spellings.extend(visible_names);
-                specs.push(shared);
-            }
+    if let Some(registry) = registry {
+        let mut shared_specs = registry.specs();
+        shared_specs.sort_by(|left, right| left.name.cmp(&right.name));
+        for mut shared in shared_specs {
+            let mut original_names = vec![shared.name.clone()];
+            original_names.append(&mut shared.aliases);
+            let visible_names = original_names
+                .iter()
+                .filter(|name| !conflicts_with_name(name, &specs))
+                .cloned()
+                .collect::<Vec<_>>();
+            let Some(effective_name) = visible_names.first() else {
+                continue;
+            };
+            shared.usage = effective_usage(&shared.usage, &original_names, &visible_names);
+            shared.name = effective_name.clone();
+            shared.aliases = visible_names.iter().skip(1).cloned().collect();
+            registered_spellings.extend(visible_names);
+            specs.push(shared);
         }
-        None => {
-            specs.extend(fallback_command_specs());
-            registered_spellings.insert("/config".to_string());
+        if !registered_spellings.contains("/model") && !conflicts_with_name("/model", &specs) {
+            specs.push(model_command_spec());
         }
+    } else {
+        specs.extend(fallback_command_specs());
+        registered_spellings.insert("/config".to_string());
     }
     if !specs.iter().any(|spec| {
         spec.name == "/config" || spec.aliases.iter().any(|alias| alias == "/config")
@@ -85,10 +87,13 @@ pub(crate) fn command_view(registry: Option<&CommandRegistry>, tui: bool) -> Com
     }
 }
 
+
 /// Builds the single grammar source used by command parsing and TUI completion.
 ///
 /// Installed registry descriptors are authoritative for shared commands. Minimal local
-/// implementations are advertised only when no registry is installed.
+/// implementations are advertised only when no registry is installed; `/model` is also
+/// advertised when an installed registry does not claim that spelling.
+
 pub(crate) fn completion_specs(
     registry: Option<&CommandRegistry>,
     tui: bool,
@@ -288,7 +293,16 @@ fn local_command_specs(tui: bool) -> Vec<CommandSpec> {
                 vec![argument(
                     "mode",
                     CommandArgKind::Choice {
-                        values: vec!["on".to_string(), "off".to_string()],
+                        values: vec![
+                            CommandChoice {
+                                value: "on".to_string(),
+                                description: "show provider thinking in the TUI".to_string(),
+                            },
+                            CommandChoice {
+                                value: "off".to_string(),
+                                description: "hide provider thinking in the TUI".to_string(),
+                            },
+                        ],
                     },
                     CommandArgCardinality::Required,
                 )],
@@ -349,25 +363,37 @@ fn session_command_spec() -> CommandSpec {
         "/session {sw <session_id> | ls [current|all] | rm [<session_id>] confirm | rm}",
         "switch, list, or delete sessions",
         vec![
-            vec![session_action("sw"), session_id_argument()],
-            vec![session_action("ls")],
-            vec![session_action("ls"), session_scope_argument()],
             vec![
-                session_action("rm"),
+                session_action("sw", "switch to a session"),
+                session_id_argument(),
+            ],
+            vec![session_action("ls", "list sessions")],
+            vec![
+                session_action("ls", "list sessions"),
+                session_scope_argument(),
+            ],
+            vec![
+                session_action("rm", "delete a session with confirmation"),
                 session_id_argument(),
                 confirmation_argument(),
             ],
-            vec![session_action("rm"), confirmation_argument()],
-            vec![session_action("rm")],
+            vec![
+                session_action("rm", "delete a session with confirmation"),
+                confirmation_argument(),
+            ],
+            vec![session_action("rm", "delete a session with confirmation")],
         ],
     )
 }
 
-fn session_action(action: &str) -> CommandArgSpec {
+fn session_action(action: &str, description: &str) -> CommandArgSpec {
     argument(
         "action",
         CommandArgKind::Choice {
-            values: vec![action.to_string()],
+            values: vec![CommandChoice {
+                value: action.to_string(),
+                description: description.to_string(),
+            }],
         },
         CommandArgCardinality::Required,
     )
@@ -377,7 +403,16 @@ fn session_scope_argument() -> CommandArgSpec {
     argument(
         "scope",
         CommandArgKind::Choice {
-            values: vec!["current".to_string(), "all".to_string()],
+            values: vec![
+                CommandChoice {
+                    value: "current".to_string(),
+                    description: "list current sessions in the preferred directory".to_string(),
+                },
+                CommandChoice {
+                    value: "all".to_string(),
+                    description: "list all sessions across all directories".to_string(),
+                },
+            ],
         },
         CommandArgCardinality::Required,
     )
@@ -387,7 +422,10 @@ fn confirmation_argument() -> CommandArgSpec {
     argument(
         "confirm",
         CommandArgKind::Choice {
-            values: vec!["confirm".to_string()],
+            values: vec![CommandChoice {
+                value: "confirm".to_string(),
+                description: "confirm deletion".to_string(),
+            }],
         },
         CommandArgCardinality::Required,
     )
@@ -675,8 +713,13 @@ mod tests {
         assert_eq!(reset.arguments[0].name, "action");
         assert_eq!(reset.arguments[0].value, "reset");
 
-        let fallbacks =
-            invocation(parse("/model fallbacks openai/o3,anthropic/claude-3", &specs).unwrap());
+        let fallbacks = invocation(
+            parse(
+                "/model fallbacks openai/o3:default,anthropic/claude-3:default",
+                &specs,
+            )
+            .unwrap(),
+        );
         assert_eq!(
             fallbacks
                 .arguments
@@ -686,9 +729,10 @@ mod tests {
             vec!["action", "fallback_specs"]
         );
 
+
         let primary = invocation(
             parse(
-                "/model openai/gpt-4.1 openai/o3 anthropic/claude-3",
+                "/model openai/gpt-4.1:default openai/o3:default anthropic/claude-3:default",
                 &specs,
             )
             .unwrap(),
@@ -940,7 +984,8 @@ mod tests {
     }
 
     #[test]
-    fn fallback_specs_are_used_only_without_a_registry() {
+
+    fn model_fallback_is_advertised_when_registry_does_not_claim_it() {
         let fallback = completion_specs(None, false);
         for name in ["/config", "/new", "/session", "/model", "/reload"] {
             assert!(
@@ -954,23 +999,32 @@ mod tests {
         assert!(installed.iter().any(|spec| spec.name == "/help"));
         assert!(installed.iter().any(|spec| spec.name == "/config"));
         assert!(installed.iter().any(|spec| spec.name == "/session"));
-        for name in ["/new", "/model", "/reload"] {
+        assert!(installed.iter().any(|spec| spec.name == "/model"));
+        for name in ["/new", "/reload"] {
             assert!(
                 !installed.iter().any(|spec| spec.name == name),
-                "real registries must not widen with {name}"
+                "registered frontends must not widen with {name}"
             );
         }
+        assert!(parse("/model ls --all", &installed).is_ok());
         assert!(parse("/new title", &installed).is_err());
     }
 
     #[test]
+
     fn local_model_fallback_uses_decoded_typed_arguments() {
         let specs = fallback_specs();
-        let model = invocation(parse("/model openai/gpt-4.1:high openai/o3", &specs).unwrap());
-        assert_eq!(model.arguments.iter().map(|arg| arg.value.as_str()).collect::<Vec<_>>(), [
-            "openai/gpt-4.1:high",
-            "openai/o3",
-        ]);
+        let model = invocation(
+            parse(
+                "/model openai/gpt-4.1:high openai/o3:default",
+                &specs,
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            model.arguments.iter().map(|arg| arg.value.as_str()).collect::<Vec<_>>(),
+            ["openai/gpt-4.1:high", "openai/o3:default"],
+        );
 
         let switch = invocation(parse("/session sw \"session-2\"", &specs).unwrap());
         assert_eq!(switch.arguments.len(), 2);
@@ -980,6 +1034,66 @@ mod tests {
         assert_eq!(switch.arguments[1].value, "session-2");
     }
 
+    #[test]
+    fn local_choices_are_described_by_protocol_completion() {
+        fn suggestions(specs: &[CommandSpec], input: &str) -> Vec<(String, String)> {
+            rcode_protocol::complete_input(
+                input,
+                input.len(),
+                specs,
+                &rcode_protocol::CommandCompletionContext::default(),
+            )
+            .expect("local command input has completion")
+            .candidates
+            .into_iter()
+            .map(|candidate| (candidate.label, candidate.description))
+            .collect()
+        }
+
+        let specs = local_command_specs(true);
+        assert_eq!(
+            suggestions(&specs, "/session "),
+            vec![
+                ("sw".to_string(), "switch to a session".to_string()),
+                ("ls".to_string(), "list sessions".to_string()),
+                (
+                    "rm".to_string(),
+                    "delete a session with confirmation".to_string(),
+                ),
+            ],
+        );
+        assert_eq!(
+            suggestions(&specs, "/session ls "),
+            vec![
+                (
+                    "current".to_string(),
+                    "list current sessions in the preferred directory".to_string(),
+                ),
+                (
+                    "all".to_string(),
+                    "list all sessions across all directories".to_string(),
+                ),
+            ],
+        );
+        assert_eq!(
+            suggestions(&specs, "/session rm "),
+            vec![("confirm".to_string(), "confirm deletion".to_string())],
+        );
+        assert_eq!(
+            suggestions(&specs, "/thinking "),
+            vec![
+                (
+                    "on".to_string(),
+                    "show provider thinking in the TUI".to_string(),
+                ),
+                (
+                    "off".to_string(),
+                    "hide provider thinking in the TUI".to_string(),
+                ),
+            ],
+        );
+    }
+
     #[cfg(feature = "tui")]
     #[test]
     fn config_completion_does_not_offer_raw_toml_values() {
@@ -987,6 +1101,8 @@ mod tests {
         let candidates = [rcode_protocol::SegmentedCandidate {
             value: "setting".to_string(),
             boundaries: Vec::new(),
+            label: "setting".to_string(),
+            description: "configuration path".to_string(),
         }];
         let input = "/config set setting \"raw value\"";
         let result = rcode_protocol::complete_input_with_segments(
@@ -996,6 +1112,7 @@ mod tests {
             &rcode_protocol::CommandCompletionContext::default(),
             CONFIG_PATH_CANDIDATES,
             &candidates,
+            None,
         )
         .expect("the parsed value slot remains a completion context");
         assert!(result.candidates.is_empty());

@@ -3,6 +3,7 @@ use crate::config::SharedFrontendTemplates;
 use async_trait::async_trait;
 use rcode_core::{ConfigDocument, ScopeFilter};
 use rcode_protocol::{
+    operation_message_kinds,
     ActivityStatus, AgentId, CommandFeedback, CommandInvocation, CommandKind, CommandOutput, CommandSpec,
     DialogMessage, FrontendPresentationEvent, LiveSessionStatus, ModelFieldPatch,
     OperationContext, OperationId, OperationIdIssuer, OperationResult, OperationSource, SessionCloseOutcome,
@@ -14,7 +15,12 @@ use rcode_protocol::{
     TurnCancelOutcome,
     TurnMetricsRecord, TurnMetricsSummary, TurnMetricsTotals, TurnMetricsView,
     LlmResponseChunkEvent, PresentationTarget,
+    LlmEventStream, LlmProvider, LlmRequest, LlmResponse, ModelCatalogProducer,
+    ModelCatalogSnapshot, ModelCatalogStatus, ProviderModelCatalog, ProviderModelInfo,
+    ProviderRegistry,
+
 };
+
 use serde_json::{json, Map, Value};
 use rcode_config_contract::{
     EditOutcome, EditorError, EditorFuture, EditorMutationFuture, EditorReply, EditorStatus,
@@ -91,6 +97,7 @@ async fn complete_test_operation(
     scope: &Scope,
     operation: OperationContext,
     kind: &str,
+    message_kind: Option<&'static str>,
     status: ActivityStatus,
     session_id: Option<SessionId>,
 ) -> CoreResult<()> {
@@ -121,8 +128,16 @@ async fn complete_test_operation(
             _ => None,
         };
         if let Some(summary) = summary {
+            let message_kind =
+                message_kind.expect("message-worthy test operations need an explicit kind");
             let (message, event) =
-                permit.into_message_and_event(kind.to_string(), status, session_id, summary);
+                permit.into_message_and_event(
+                    kind.to_string(),
+                    status,
+                    session_id,
+                    message_kind,
+                    summary,
+                );
             message.publish(scope).await?;
             scope
                 .event_bus()
@@ -135,6 +150,7 @@ async fn complete_test_operation(
                 )
                 .await?;
         } else {
+            debug_assert!(message_kind.is_none());
             scope
                 .event_bus()
                 .publish(
@@ -268,6 +284,7 @@ impl SessionController for TestController {
             &self.scope,
             operation,
             "session.create",
+            Some(operation_message_kinds::SESSION_CREATE),
             ActivityStatus::Succeeded,
             Some(created_meta.session_id.clone()),
         )
@@ -326,6 +343,7 @@ impl SessionController for TestController {
                     &self.scope,
                     operation,
                     "session.attach",
+                    None,
                     ActivityStatus::Succeeded,
                     Some(session_id.clone()),
                 )
@@ -340,6 +358,7 @@ impl SessionController for TestController {
                     &self.scope,
                     operation,
                     "session.attach",
+                    None,
                     ActivityStatus::Failed,
                     Some(session_id.clone()),
                 )
@@ -387,6 +406,7 @@ impl SessionController for TestController {
             &self.scope,
             operation,
             "session.close",
+            Some(operation_message_kinds::SESSION_CLOSE),
             if closed {
                 ActivityStatus::Succeeded
             } else {
@@ -463,6 +483,7 @@ impl SessionController for TestController {
             &self.scope,
             operation,
             "session.delete",
+            Some(operation_message_kinds::SESSION_DELETE),
             match status {
                 SessionDeleteStatus::Deleted => ActivityStatus::Succeeded,
                 SessionDeleteStatus::NotFound => ActivityStatus::NoOp,
@@ -519,6 +540,7 @@ impl SessionController for TestController {
             &self.scope,
             operation,
             "session.update_model",
+            Some(operation_message_kinds::SESSION_MODEL_UPDATE),
             if changed {
                 ActivityStatus::Succeeded
             } else {
@@ -570,6 +592,7 @@ impl SessionController for TestController {
             &self.scope,
             operation,
             "session.update_model",
+            Some(operation_message_kinds::SESSION_MODEL_UPDATE),
             if outcome.changed {
                 ActivityStatus::Succeeded
             } else {
@@ -617,6 +640,7 @@ impl SessionController for TestController {
             &self.scope,
             operation,
             "turn.cancel",
+            None,
             ActivityStatus::NoOp,
             Some(session_id.clone()),
         )
@@ -639,6 +663,7 @@ impl SessionController for TestController {
             &self.scope,
             operation,
             "turn.submit",
+            None,
             ActivityStatus::Failed,
             Some(session_id.clone()),
         )
@@ -806,6 +831,8 @@ struct ViewSnapshot {
     status: BTreeMap<String, String>,
     top_status_bar: Vec<String>,
     bottom_status_bar: Vec<String>,
+    model_spec_candidates: Vec<String>,
+
     sync_count: usize,
 }
 
@@ -824,6 +851,7 @@ struct SurfaceLog {
     preview_generations: Vec<Option<u64>>,
     prompt_explicit_at_seed: Vec<bool>,
     timeline: Vec<String>,
+    catalog_syncs: Vec<(usize, Vec<String>)>,
     sync_count: usize,
 }
 
@@ -968,8 +996,17 @@ impl Surface for TestSurface {
 
     fn sync(&mut self, view: &UiView<'_>) -> CoreResult<()> {
         self.prompt_explicit = view.prompt_explicit;
+        let model_spec_candidates = view
+            .model_catalog
+            .specs
+            .iter()
+            .map(|candidate| candidate.value.clone())
+            .collect::<Vec<_>>();
         let sync_count = {
             let mut log = self.log.lock().expect("surface lock");
+            let timeline_index = log.timeline.len();
+            log.catalog_syncs
+                .push((timeline_index, model_spec_candidates.clone()));
             log.sync_count += 1;
             log.timeline.push(format!(
                 "sync:{}",
@@ -985,6 +1022,7 @@ impl Surface for TestSurface {
             top_status_bar: view.config.shared.top_status_bar.clone(),
             bottom_status_bar: view.config.shared.status_bar.clone(),
             sync_count,
+            model_spec_candidates,
         });
         Ok(())
     }
@@ -1678,6 +1716,7 @@ impl SharedCommand for TestNewCommand {
                     scope,
                     operation,
                     "session.create",
+                    Some(operation_message_kinds::SESSION_CREATE),
                     ActivityStatus::Succeeded,
                     Some(created.outcome.session_id.clone()),
                 )
@@ -1688,6 +1727,7 @@ impl SharedCommand for TestNewCommand {
                     scope,
                     operation,
                     "session.create",
+                    Some(operation_message_kinds::SESSION_CREATE),
                     ActivityStatus::Failed,
                     None,
                 )
@@ -2260,6 +2300,7 @@ async fn registered_new_focus_is_displayed_persisted_and_submits_to_created_sess
         .expect("creation event channel is open");
     assert_eq!(receipt.payload.source.kind(), local_operation_source_kind());
     assert_eq!(receipt.payload.status, ActivityStatus::Succeeded);
+    assert_eq!(receipt.payload.kind, operation_message_kinds::SESSION_CREATE);
     assert_eq!(
         receipt.payload.content,
         "created session session-created-1"
@@ -2412,6 +2453,7 @@ async fn registered_new_receipt_does_not_focus_without_a_matching_creation_event
             .expect("operation message channel is open");
         assert_eq!(receipt.payload.source.kind(), local_operation_source_kind());
         assert_eq!(receipt.payload.status, ActivityStatus::Succeeded);
+        assert_eq!(receipt.payload.kind, operation_message_kinds::SESSION_CREATE);
         assert_eq!(
             receipt.payload.content,
             "created session session-created-1"
@@ -2490,6 +2532,7 @@ async fn local_delete_receipts_are_owner_driven_and_partial_failure_preserves_hi
         .expect("operation message channel is open");
     assert_eq!(receipt.payload.source.kind(), local_operation_source_kind());
     assert_eq!(receipt.payload.status, ActivityStatus::Succeeded);
+    assert_eq!(receipt.payload.kind, operation_message_kinds::SESSION_DELETE);
     assert_eq!(receipt.payload.content, "session deleted");
     assert!(receipt.payload.operation_id.is_some());
     assert_eq!(
@@ -2584,6 +2627,7 @@ async fn local_delete_receipts_are_owner_driven_and_partial_failure_preserves_hi
         .expect("closed event channel is open");
     assert_eq!(receipt.payload.source.kind(), local_operation_source_kind());
     assert_eq!(receipt.payload.status, ActivityStatus::Partial);
+    assert_eq!(receipt.payload.kind, operation_message_kinds::SESSION_DELETE);
     assert_eq!(
         receipt.payload.content,
         "session closed, but stored data could not be deleted"
@@ -5171,4 +5215,406 @@ async fn session_listings_show_full_ids_on_tui_surface() {
     assert!(log.presentation_outputs.iter().any(|(output, presented)| {
         *presented && output.contains(&session_id)
     }));
+}
+struct FocusCatalogProvider {
+    id: &'static str,
+}
+
+#[async_trait]
+impl LlmProvider for FocusCatalogProvider {
+    fn id(&self) -> &str {
+        self.id
+    }
+
+    async fn complete(&self, _scope: &Scope, _request: &LlmRequest) -> CoreResult<LlmResponse> {
+        Err(CoreError::External {
+            extension: "frontend_cli_focus_test".to_string(),
+            message: "catalog fixture does not complete requests".to_string(),
+        })
+    }
+
+    async fn stream(&self, _scope: &Scope, _request: &LlmRequest) -> CoreResult<LlmEventStream> {
+        Err(CoreError::External {
+            extension: "frontend_cli_focus_test".to_string(),
+            message: "catalog fixture does not stream requests".to_string(),
+        })
+    }
+}
+
+fn focus_catalog_provider(
+    provider_id: &str,
+    model_id: &str,
+    status: ModelCatalogStatus,
+    generation: Option<u64>,
+) -> ProviderModelCatalog {
+    ProviderModelCatalog {
+        provider_id: provider_id.to_string(),
+        status,
+        generation,
+        models: vec![ProviderModelInfo {
+            id: model_id.to_string(),
+            display_name: Some(model_id.to_string()),
+            context_window: Some(8_192),
+            max_output_tokens: None,
+            thinking_levels: None,
+            vision: None,
+            tool_calling: None,
+        }],
+        refreshed_at_ms: generation,
+    }
+}
+
+fn focus_catalog_snapshot(
+    focus_model: &str,
+    focus_status: ModelCatalogStatus,
+    focus_generation: Option<u64>,
+    second_model: &str,
+) -> ModelCatalogSnapshot {
+    ModelCatalogSnapshot {
+        providers: vec![
+            focus_catalog_provider(
+                "focus-provider",
+                focus_model,
+                focus_status,
+                focus_generation,
+            ),
+            focus_catalog_provider(
+                "second-provider",
+                second_model,
+                ModelCatalogStatus::Available,
+                Some(1),
+            ),
+        ],
+    }
+}
+
+struct FocusCatalogProducer {
+    snapshot: Mutex<ModelCatalogSnapshot>,
+    next_snapshot: Mutex<Option<ModelCatalogSnapshot>>,
+    registry: Arc<ProviderRegistry>,
+    refreshes: Mutex<Vec<Option<String>>>,
+}
+
+impl FocusCatalogProducer {
+    fn replace_snapshot(&self, snapshot: ModelCatalogSnapshot) {
+        *self.snapshot.lock().expect("catalog snapshot lock") = snapshot;
+    }
+
+    fn set_next_snapshot(&self, snapshot: ModelCatalogSnapshot) {
+        *self.next_snapshot.lock().expect("next catalog snapshot lock") = Some(snapshot);
+    }
+
+    fn refreshes(&self) -> Vec<Option<String>> {
+        self.refreshes
+            .lock()
+            .expect("catalog refresh log lock")
+            .clone()
+    }
+}
+
+#[async_trait]
+impl ModelCatalogProducer for FocusCatalogProducer {
+    fn snapshot(&self) -> ModelCatalogSnapshot {
+        let snapshot = self.snapshot.lock().expect("catalog snapshot lock").clone();
+        if let Some(next_snapshot) = self
+            .next_snapshot
+            .lock()
+            .expect("next catalog snapshot lock")
+            .take()
+        {
+            self.replace_snapshot(next_snapshot);
+            self.registry.notify_model_catalog_changed();
+        }
+        snapshot
+    }
+
+    async fn refresh(
+        &self,
+        scope: &Scope,
+        provider_id: Option<&str>,
+    ) -> CoreResult<ModelCatalogSnapshot> {
+        assert_eq!(provider_id, Some("focus-provider"));
+        self.refreshes
+            .lock()
+            .expect("catalog refresh log lock")
+            .push(provider_id.map(str::to_string));
+        let snapshot = focus_catalog_snapshot(
+            "refreshed-model",
+            ModelCatalogStatus::Available,
+            Some(2),
+            "second-model",
+        );
+        self.replace_snapshot(snapshot.clone());
+        scope
+            .event_bus()
+            .publish(
+                &rcode_protocol::topics::MODELS_UPDATED,
+                scope,
+                "frontend_cli_focus_test",
+                None,
+                rcode_protocol::ModelCatalogUpdatedEvent {
+                    provider_id: "focus-provider".to_string(),
+                    generation: 2,
+                    count: 1,
+                },
+            )
+            .await?;
+        self.registry.notify_model_catalog_changed();
+        Ok(ModelCatalogSnapshot {
+            providers: snapshot
+                .providers
+                .into_iter()
+                .filter(|provider| provider.provider_id.as_str() == "focus-provider")
+                .collect(),
+        })
+    }
+}
+
+fn install_focus_catalog(scope: &Scope) -> Arc<FocusCatalogProducer> {
+    let registry = scope.get_or_init_service::<ProviderRegistry, _>(|| {
+        Arc::new(ProviderRegistry::new(scope))
+    });
+    let owner = registry
+        .claim_configured_owner()
+        .expect("claim focus catalog provider owner");
+    let providers: Vec<Arc<dyn LlmProvider>> = ["focus-provider", "second-provider"]
+        .into_iter()
+        .map(|id| Arc::new(FocusCatalogProvider { id }) as Arc<dyn LlmProvider>)
+        .collect();
+    owner
+        .replace_all(providers)
+        .expect("install focus catalog providers");
+    let producer = Arc::new(FocusCatalogProducer {
+        snapshot: Mutex::new(focus_catalog_snapshot(
+            "initial-model",
+            ModelCatalogStatus::Available,
+            Some(1),
+            "second-model",
+        )),
+        next_snapshot: Mutex::new(None),
+        registry: Arc::clone(&registry),
+        refreshes: Mutex::new(Vec::new()),
+    });
+    let producer_handle: Arc<dyn ModelCatalogProducer> = producer.clone();
+    owner
+        .install_catalog(Arc::downgrade(&producer_handle))
+        .expect("install focus catalog producer");
+    producer
+}
+
+#[tokio::test]
+async fn catalog_watch_rebuilds_manual_only_models_and_targeted_refresh_keeps_other_provider() {
+    let directory = tempfile::tempdir().expect("local state directory");
+    let config = CliConfig {
+        local_state_dir: directory.path().to_path_buf(),
+        ..CliConfig::default()
+    };
+    let scope = Scope::new_root(frontend_config_document(
+        &config,
+        &SharedFrontendTemplates::default(),
+    ));
+    let producer = install_focus_catalog(&scope);
+    producer.set_next_snapshot(focus_catalog_snapshot(
+        "manual-only-model",
+        ModelCatalogStatus::ManualOnly,
+        None,
+        "second-model",
+    ));
+    let mut messages = scope
+        .event_bus()
+        .subscribe(
+            &rcode_protocol::topics::OPERATION_MESSAGE,
+            ScopeFilter::All,
+        )
+        .expect("operation message subscription");
+    let state = Arc::new(Mutex::new(CliState::default()));
+    let log = Arc::new(Mutex::new(SurfaceLog::default()));
+    let (input, input_rx) = mpsc::unbounded_channel();
+    let (views_tx, mut views) = mpsc::unbounded_channel();
+    let events = EventStreams::subscribe(&scope).expect("event subscriptions");
+    let ui = Ui::new(
+        scope.clone(),
+        state,
+        Arc::new(DrainControl::new()),
+        Box::new(TestSurface {
+            input: input_rx,
+            views: views_tx,
+            log: Arc::clone(&log),
+            prompt_explicit: false,
+            status_bar: true,
+            retained_replay_record_ids: None,
+        }),
+        events,
+        Arc::new(ConfigResolutionContext::new(None)),
+    );
+    let task = tokio::spawn(ui.run());
+    let initial = tokio::time::timeout(WAIT, views.recv())
+        .await
+        .expect("initial TUI view arrives")
+        .expect("surface remains open");
+    assert!(initial
+        .model_spec_candidates
+        .contains(&"focus-provider/initial-model:default".to_string()));
+    assert!(initial
+        .model_spec_candidates
+        .contains(&"second-provider/second-model:default".to_string()));
+
+    let manual_only = tokio::time::timeout(WAIT, async {
+        loop {
+            let view = views.recv().await.expect("surface remains open");
+            if view
+                .model_spec_candidates
+                .contains(&"focus-provider/manual-only-model:default".to_string())
+            {
+                break view;
+            }
+        }
+    })
+    .await
+    .expect("manual-only catalog invalidation wakes the TUI");
+    assert!(!manual_only
+        .model_spec_candidates
+        .contains(&"focus-provider/initial-model:default".to_string()));
+    assert!(manual_only
+        .model_spec_candidates
+        .contains(&"second-provider/second-model:default".to_string()));
+
+    input
+        .send(InputEvent::Line(
+            "/model refresh focus-provider".to_string(),
+        ))
+        .expect("surface accepts targeted refresh");
+    input
+        .send(InputEvent::Line("/exit".to_string()))
+        .expect("surface accepts exit");
+    let message = tokio::time::timeout(WAIT, messages.recv())
+        .await
+        .expect("targeted refresh publishes its operation message")
+        .expect("operation message subscription stays open");
+    assert_eq!(message.payload.kind, operation_message_kinds::MODEL_CATALOG_REFRESH);
+    assert_eq!(message.payload.status, ActivityStatus::Succeeded);
+    assert_eq!(
+        message.payload.content,
+        "Model catalog refresh: 1 succeeded, 0 failed, 0 stale, 0 unsupported, 0 manual-only, 0 loading; model rows: 1."
+    );
+    assert_eq!(message.payload.source.kind(), "tui");
+    tokio::time::timeout(WAIT, task)
+        .await
+        .expect("TUI exits")
+        .expect("TUI task joins")
+        .expect("TUI run succeeds");
+
+    assert_eq!(
+        producer.refreshes(),
+        vec![Some("focus-provider".to_string())]
+    );
+    let refreshed = "focus-provider/refreshed-model:default";
+    let other = "second-provider/second-model:default";
+    let log = log.lock().expect("surface lock");
+    let operation_receipt = local_operation_receipt(&message.payload.content);
+    let operation_write = log
+        .timeline
+        .iter()
+        .position(|entry| entry == &format!("write:{operation_receipt}"))
+        .expect("operation message reaches the TUI surface");
+    assert!(log.catalog_syncs.iter().any(|(index, candidates)| {
+        *index < operation_write
+            && candidates.iter().any(|candidate| candidate == refreshed)
+            && candidates.iter().any(|candidate| candidate == other)
+    }));
+}
+
+#[tokio::test]
+async fn models_updated_reloads_tui_model_candidates_from_registry_snapshot() {
+    let directory = tempfile::tempdir().expect("local state directory");
+    let config = CliConfig {
+        local_state_dir: directory.path().to_path_buf(),
+        ..CliConfig::default()
+    };
+    let scope = Scope::new_root(frontend_config_document(
+        &config,
+        &SharedFrontendTemplates::default(),
+    ));
+    let producer = install_focus_catalog(&scope);
+    let state = Arc::new(Mutex::new(CliState::default()));
+    let log = Arc::new(Mutex::new(SurfaceLog::default()));
+    let (input, input_rx) = mpsc::unbounded_channel();
+    let (views_tx, mut views) = mpsc::unbounded_channel();
+    let events = EventStreams::subscribe(&scope).expect("event subscriptions");
+    let ui = Ui::new(
+        scope.clone(),
+        state,
+        Arc::new(DrainControl::new()),
+        Box::new(TestSurface {
+            input: input_rx,
+            views: views_tx,
+            log,
+            prompt_explicit: false,
+            status_bar: true,
+            retained_replay_record_ids: None,
+        }),
+        events,
+        Arc::new(ConfigResolutionContext::new(None)),
+    );
+    let task = tokio::spawn(ui.run());
+    let initial = tokio::time::timeout(WAIT, views.recv())
+        .await
+        .expect("initial TUI view arrives")
+        .expect("surface remains open");
+    assert!(initial
+        .model_spec_candidates
+        .contains(&"focus-provider/initial-model:default".to_string()));
+    assert!(initial
+        .model_spec_candidates
+        .contains(&"second-provider/second-model:default".to_string()));
+
+    producer.replace_snapshot(focus_catalog_snapshot(
+        "updated-model",
+        ModelCatalogStatus::Available,
+        Some(2),
+        "second-model",
+    ));
+    scope
+        .event_bus()
+        .publish(
+            &rcode_protocol::topics::MODELS_UPDATED,
+            &scope,
+            "frontend_cli_focus_test",
+            None,
+            rcode_protocol::ModelCatalogUpdatedEvent {
+                provider_id: "focus-provider".to_string(),
+                generation: 2,
+                count: 1,
+            },
+        )
+        .await
+        .expect("catalog update publishes");
+    let updated = tokio::time::timeout(WAIT, async {
+        loop {
+            let view = views.recv().await.expect("surface remains open");
+            if view
+                .model_spec_candidates
+                .contains(&"focus-provider/updated-model:default".to_string())
+            {
+                break view;
+            }
+        }
+    })
+    .await
+    .expect("TUI receives the refreshed catalog projection");
+    assert!(!updated
+        .model_spec_candidates
+        .contains(&"focus-provider/initial-model:default".to_string()));
+    assert!(updated
+        .model_spec_candidates
+        .contains(&"second-provider/second-model:default".to_string()));
+
+    input
+        .send(InputEvent::Line("/exit".to_string()))
+        .expect("surface accepts exit");
+    tokio::time::timeout(WAIT, task)
+        .await
+        .expect("TUI exits")
+        .expect("TUI task joins")
+        .expect("TUI run succeeds");
 }

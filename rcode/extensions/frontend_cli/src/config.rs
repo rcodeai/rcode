@@ -248,6 +248,8 @@ pub struct CliConfig {
     pub enable_mouse_scroll: bool,
     /// Renders subagent spawn/completion notices for the focused session.
     pub show_subagent_tree: bool,
+    /// Default empty; TUI-only filters for global operation messages; Plain output is unchanged (`CLI-API-02`).
+    pub hidden_notifications: Vec<String>,
     /// Renders tool start/completion notices and raw tool output chunks.
     pub show_tool_output: bool,
     /// Expands retained provider thinking in TUI mode (`CLI-API-07`).
@@ -268,6 +270,7 @@ impl Default for CliConfig {
             enable_syntax_highlighting: true,
             enable_mouse_scroll: false,
             show_subagent_tree: true,
+            hidden_notifications: Vec::new(),
             show_tool_output: true,
             show_thinking: false,
             divider_color: "dark_gray".to_string(),
@@ -322,6 +325,23 @@ impl Default for ResolvedFrontendConfig {
 
 
 impl CliConfig {
+    /// Returns whether an exact kind or trailing-`*` prefix matches (`CLI-API-02`).
+    pub fn hides_notification(&self, kind: &str) -> bool {
+        self.hidden_notifications.iter().any(|pattern| {
+            pattern
+                .strip_suffix('*')
+                .map_or(kind == pattern.as_str(), |prefix| kind.starts_with(prefix))
+        })
+    }
+
+    fn valid_hidden_notification_pattern(pattern: &str) -> bool {
+        if pattern.is_empty() {
+            return false;
+        }
+        let wildcard_count = pattern.matches('*').count();
+        wildcard_count == 0 || (wildcard_count == 1 && pattern.ends_with('*'))
+    }
+
     /// Validates a merged configuration section before it may become active (`CLI-API-02`).
     pub(crate) fn validate(&self) -> Result<(), String> {
         if let Some(path) = &self.history_file {
@@ -332,6 +352,17 @@ impl CliConfig {
         if self.local_state_dir.as_os_str().is_empty() {
             return Err("frontend.cli.local_state_dir must not be empty".to_string());
         }
+        if self
+            .hidden_notifications
+            .iter()
+            .any(|pattern| !Self::valid_hidden_notification_pattern(pattern))
+        {
+            return Err(
+                "frontend.cli.hidden_notifications entries must be non-empty exact kinds or use one trailing '*'"
+                    .to_string(),
+            );
+        }
+
         if parse_tui_color(&self.divider_color).is_none() {
             return Err(
                 "frontend.cli.divider_color must be a supported named color or #RRGGBB"
@@ -442,6 +473,59 @@ mod tests {
         home: Option<&str>,
     ) -> Result<ResolvedFrontendConfig, ConfigReadError> {
         read_section(Some(&raw), &context(home))
+    }
+
+    #[test]
+    fn hidden_notification_filters_default_and_match_exact_prefix_case_sensitively() {
+        let defaults =
+            read_section(None, &context(Some("/home/user"))).expect("defaults resolve");
+        assert!(defaults.cli.hidden_notifications.is_empty());
+        assert!(!defaults.cli.hides_notification("session.create"));
+
+        let configured = read(
+            json!({
+                "hidden_notifications": ["session.create", "model.catalog.*"]
+            }),
+            Some("/home/user"),
+        )
+        .expect("exact and prefix filters are valid");
+        assert!(configured.cli.hides_notification("session.create"));
+        assert!(!configured
+            .cli
+            .hides_notification("session.create.extra"));
+        assert!(configured
+            .cli
+            .hides_notification("model.catalog.refresh"));
+        assert!(!configured
+            .cli
+            .hides_notification("Model.catalog.refresh"));
+        assert!(!configured
+            .cli
+            .hides_notification("model.catalogue.refresh"));
+
+        let all = read(json!({ "hidden_notifications": ["*"] }), Some("/home/user"))
+            .expect("bare wildcard is valid");
+        assert!(all.cli.hides_notification("session.create"));
+
+        let serialized =
+            serde_json::to_value(CliConfig::default()).expect("CLI config serializes");
+        assert_eq!(serialized["hidden_notifications"], json!([]));
+    }
+
+    #[test]
+    fn hidden_notification_filters_reject_empty_and_invalid_wildcards() {
+        for pattern in ["", "*foo", "foo*bar", "foo**", "**", "foo*bar*"] {
+            let error = read(
+                json!({ "hidden_notifications": [pattern] }),
+                Some("/home/user"),
+            )
+            .expect_err("invalid filter rejects");
+            assert!(matches!(error, ConfigReadError::Validation(_)));
+            assert_eq!(
+                error.to_string(),
+                "frontend.cli.hidden_notifications entries must be non-empty exact kinds or use one trailing '*'"
+            );
+        }
     }
 
     // CLI-ACC-03, CLI-ACC-19: omitted enables language-token styling; false remains an opt-out.

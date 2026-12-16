@@ -35,7 +35,7 @@ For an admitted editor mutation, forward the active caller's trusted `source_id`
 
 ### `CCM-API-04`: Completion
 
-Expose `ConfigCompletionPaths`, `safe_completion_paths(&Scope)` and display-only action/field descriptions for Protocol completion. Use `ConfigEditor::complete_path` or, when the service is absent, verified `BindingRegistry` metadata (`CQC-API-02/03`). Fail closed on service errors. Only exact eligible leaves receive their owner's static purpose text; branch stops carry navigation help only. Preserve quoted keys, UTF-8 ranges, spacing and one-component navigation. No value completion, field-name-based editor authorization or inferred schema. The same grammar and annotation apply in CLI and daemon.
+Expose `ConfigCompletionPaths` and `safe_completion_paths(&Scope)` with descriptions attached directly to the segmented sources for Protocol completion. The shared descriptor owns action and confirmation descriptions (`CMD-API-01`). Use `ConfigEditor::complete_path` or, when the service is absent, verified `BindingRegistry` metadata (`CQC-API-02/03`). Fail closed on service errors. Only exact eligible leaves receive their owner's static purpose text; branch stops carry navigation help only. Preserve quoted keys, UTF-8 ranges, spacing and one-component navigation. No value completion, field-name-based editor authorization, description lookup by rendered label or inferred schema. The same grammar and sources apply in CLI and daemon.
 
 ## What It MUST NOT Do
 

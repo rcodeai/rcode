@@ -14,7 +14,7 @@
 - **Typed `StateKey<T>` Constants, `ArtifactStore`, & `AgentMailbox` (`PROTO-API-02`)**: Canonical domain state keys matching `CTR-API-03`, thread-safe `ArtifactStore` for `ContextMode::SharedWorkspace` subagents, and bounded per-agent `AgentMailbox`.
 - **Typed `EventTopic<T>`, `HookKey<P>`, & Canonical Payloads (`PROTO-API-03`)**: Canonical compile-time typed topic/hook constants and payload structs matching `CTR-EVT-02` and `CTR-HOOK-02`.
 - **Tool Contract, Registry, & `ToolExecutor` (`PROTO-API-04`)**: Structured JSON `ParameterSchema`, `ToolDefinition`, async `Tool` trait taking the caller-captured `&WorkspacePolicy`, and thread-safe `ToolRegistry` with generic registry-lifetime name reservations, per-registration visibility, and offline Draft 2020-12 validation of executable definitions; `ToolExecutor` executes tool batches under the caller's `&Scope`.
-- **LLM Provider Contract & Registry (`PROTO-API-05`)**: `LlmRequest`, response/stream DTOs, optional out-of-band prompt-cache methods, async `LlmProvider`, and a root-bound `ProviderRegistry` with startup plugin reservations and a separately claimed configured-provider owner; unrestricted registration, upsert, and removal are not exposed.
+- **LLM Provider Contract & Registry (`PROTO-API-05`)**: `LlmRequest`, response/stream DTOs, optional out-of-band prompt-cache and model-discovery methods, async `LlmProvider`, and a root-bound `ProviderRegistry` with startup plugin reservations, a separately claimed configured-provider owner, and the shared catalog snapshot/refresh contract; unrestricted registration, upsert, and removal are not exposed.
 - **Session Store, Session Lease, Session Controller, & Subagent Spawner Traits (`PROTO-API-06`)**: Async `SessionStore`, `SessionLease`, `SessionController`, and `SubagentSpawner` traits so storage backends, frontends, and tools/user extensions never couple to `rcode-agent-runtime` or `rcode-session-store`. A shared multiwriter backend exposes per-session exclusive leases through a session-bound `SessionLease` handle, including optional per-agent prompt-cache operations, durable paired request-output metrics, and raw historical stream-output metrics, distinguishes passive stored-session listings from process-local active listings, admits already-stored sessions through explicit attach, and adds passive stored-session discovery plus an immediate typed snapshot for process-local live status without acquiring a store lease or attaching.
 - **Read-Only Metrics Contract (`PROTO-API-07`)**: `AgentMetrics` DTO and read-only `MetricsReader` service trait so frontends and user extensions can query live observability metrics without depending on `rcode-observability`.
 - **Shared Command Registry & Completion (`PROTO-API-08`)**: Serializable grammar-bearing `CommandSpec` descriptors, a shared strict lexer/parser producing `CommandInvocation`, thread-safe `CommandRegistry` (pre-registering only `/help`), and pure tolerant `complete_input` over the same grammar and explicit caller-provided context. Execution and completion share literal/optional/alternative/repeated/raw argument forms and UTF-8 byte spans; no command-specific grammar is hardcoded in Protocol.
@@ -258,7 +258,7 @@ pub enum ThinkingLevel {
     Max,
 }
 
-/// Canonical `<provider>/<model>[:<thinking_level>]` model target (`PROTO-API-01`).
+/// Canonical complete `provider/model:thinking_level` model target (`PROTO-API-01`), distinct from the split provider request DTO.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelSpec {
     pub provider: String,
@@ -342,6 +342,8 @@ impl WorkspacePolicy {
 }
 ```
 
+`ModelSpec::parse` accepts only complete `provider/model:level` strings: it splits on the first `/` and the last `:`, requires nonempty provider, model, and suffix, and rejects suffixless inputs. `parse_list` applies that same rule to each existing comma-separated entry; `format_list` always writes the suffix, using `default` for an unspecified level. `default` and `auto` are accepted suffix aliases for unspecified upstream thinking and are canonicalized as `default`; `none` remains the explicit `ThinkingLevel::None`, and all other accepted suffixes are the existing `ThinkingLevel` snake_case values. No provider/model whitelist is inferred from catalog contents. This strict parser applies to role and fallback strings, command and RPC inputs, stored `SessionMeta` metadata, and checkpoint-restored model strings; old suffixless values are invalid and receive no migration fallback. The typed `LlmRequest` fields and serde contract remain unchanged: provider and model stay separate, and `thinking_level: Option<ThinkingLevel>` distinguishes omitted/default (`None`) from explicit `Some(ThinkingLevel::None)`. `default_provider` and `default_model` remain separate configuration fields. An explicitly selected subagent model whose suffix is `default`/`auto` clears inherited thinking rather than inheriting the parent's level.
+
 Reserved `DialogMessage.extra` metadata (`PROTO-API-01`): `tool_result_is_error` is the reserved boolean on `Role::Tool` messages. `DialogMessage::tool_result` always writes `ToolCallResult::is_error` as a JSON boolean, including `false`; on older stored tool messages where the key is absent, readers MUST interpret the result as success (`false`). A present non-boolean value is malformed and MUST NOT be truthiness-coerced. Preserve unrelated `extra` entries. `PROVIDER_CONTINUATION_KEY` is reserved for an assistant-only version-1 `ProviderContinuation` envelope (`PROTO-API-05`), independent of `THINKING_DISPLAY_KEY`; it does not change the existing display-only thinking semantics. Unknown, older, or malformed continuation values remain readable as message metadata but are never replayable; the exact envelope and prefix rules are specified under `PROTO-API-05`.
 
 Outcome-unknown tool messages (`PROTO-API-01`): `TOOL_RESULT_OUTCOME_KEY` is reserved for `Role::Tool`, and its only defined value is the string `TOOL_RESULT_OUTCOME_UNKNOWN` (`"outcome_unknown"`). `DialogMessage::tool_outcome_unknown` sets `tool_call_id = Some(call_id)`, leaves `tool_calls` empty, sets `TOOL_RESULT_IS_ERROR_KEY` to JSON `true`, and sets this outcome marker. Its content states that no outcome was observed and side effects may have occurred; it carries no raw call/result values and does not construct a `ToolCallResult`. Preserve unrelated `extra` entries. The marker is valid only in this exact error-result shape and when paired with its corresponding assistant call (`PROTO-API-05`).
@@ -403,6 +405,8 @@ pub mod keys {
 ```
 
 - **`PROTO-API-03` (Typed `EventTopic<T>`, `HookKey<P>`, & Payloads)**: Mirrors `CTR-EVT-02` and `CTR-HOOK-02` with compile-time payload binding. `SessionDeletedEvent` and `topics::SESSION_DELETED` mirror the canonical `session.deleted` registration in `CTR-EVT-02`; `OperationMessage` and `topics::OPERATION_MESSAGE` mirror the root/global `operation.message` registration. `StatusBarUpdatedEvent` and its topic shape remain unchanged; exact scoped attach/activity invalidations and the root/global `live_session_count` invalidation follow `CTR-EVT-02`.
+
+`ModelCatalogUpdatedEvent` and `topics::MODELS_UPDATED` mirror the root/global `models.updated` registration in `CTR-EVT-02`; the event is distinct from `OperationMessage` and carries no operation correlation.
 
 The `llm.response.chunk` and `llm.response.completed` payloads carry the optional `llm_call_id` identity for one actual provider-method invocation. Every answer-text chunk and its accepted completion from the same invocation use the same ID; distinct invocations within one root or child execution use distinct IDs. An ID is meaningful only with the existing payload `session_id`, `agent_id`, and `turn_id` plus the exact existing `Turn Scope` (`EventEnvelope.scope_id`) and its `EventEnvelope.scope_lineage`; it is execution-scoped, not globally unique, and equal bare integers from different executions do not correlate. A completion synthesized without a provider-method invocation has no ID. The field does not alter the envelope, topic delivery, or any other event or response DTO.
 
@@ -640,6 +644,8 @@ pub struct ActivityCompletedEvent {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OperationMessage {
     pub operation_id: Option<OperationId>,
+    /// Required, stable producer-supplied identifier from the closed `PROTO-API-12` list.
+    pub kind: &'static str,
     pub source: OperationSource,
     pub status: ActivityStatus,
     pub content: String,
@@ -732,6 +738,16 @@ pub struct StatusBarUpdatedEvent {
     pub key: Option<String>,
 }
 
+/// Public metadata-only update for one committed provider model catalog.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelCatalogUpdatedEvent {
+    /// Configured provider instance ID, not the adapter kind.
+    pub provider_id: String,
+    pub generation: u64,
+    pub count: u64,
+}
+
 pub mod topics {
     use super::*;
     pub const SESSION_CREATED: EventTopic<SessionCreatedEvent> = EventTopic::new("session.created", DeliveryMode::Reliable);
@@ -759,6 +775,7 @@ pub mod topics {
     pub const STATUS_BAR_UPDATED: EventTopic<StatusBarUpdatedEvent> = EventTopic::new("status_bar.updated", DeliveryMode::Broadcast);
     pub const ACTIVITY_COMPLETED: EventTopic<ActivityCompletedEvent> = EventTopic::new("activity.completed", DeliveryMode::Broadcast);
     pub const OPERATION_MESSAGE: EventTopic<OperationMessage> = EventTopic::new("operation.message", DeliveryMode::Broadcast);
+    pub const MODELS_UPDATED: EventTopic<ModelCatalogUpdatedEvent> = EventTopic::new("models.updated", DeliveryMode::Broadcast);
 }
 
 pub mod hooks {
@@ -777,7 +794,9 @@ pub mod hooks {
 }
 ```
 
-Operation-message semantics (`PROTO-API-03`, `PROTO-API-12`): `operation.message` is one typed, root/global Protocol `Broadcast`, with public payload `{ operation_id?, source_id, status, content }` and no session-routing key. `source_id` is required, stable, opaque trusted origin-instance provenance: examples include `plain:<instance>`, `tui:<instance>`, and `rpc:<connection>` for active clients, and `internal`, `watcher`, `signal`, `tool:<opaque-instance>`, or `agent:<opaque-instance>` when applicable. Trusted ingress/composition assigns it; untrusted request fields, command arguments, and metadata MUST NOT supply or replace it. It never contains a raw `AgentId` or other raw actor ID. Daemon subscription acknowledgement exposes the subscribing connection's own `source_id`; clients may compare locally, but Protocol/EventBus and daemon do not compute `is_self`, compare viewers, or add viewer pronouns. The ID is descriptive only: it grants no origin authorization and is not used to deduplicate, coalesce, or retry messages.
+
+`models.updated` is published under the root `Scope` after a successful per-provider catalog snapshot is committed and readable through `ProviderRegistry`; `generation` identifies that committed snapshot and `count` is its model-row count. Publish no event for failed, cancelled, stale, or superseded discovery. It carries no model IDs, endpoint, headers, credentials, or operation ID; daemon and other consumers receive it only through their existing explicit global event selection, never by matching `provider_id` to a session.
+Operation-message semantics (`PROTO-API-03`, `PROTO-API-12`): `operation.message` is one typed, root/global Protocol `Broadcast`, with exact public projection `{ operation_id?, source_id, kind, status, content }` and no session-routing key. `kind` is required, a stable producer-supplied built-in ID from the single canonical list in `PROTO-API-12`, and is never user-controlled. `source_id` is required, stable, opaque trusted origin-instance provenance: examples include `plain:<instance>`, `tui:<instance>`, and `rpc:<connection>` for active clients, and `internal`, `watcher`, `signal`, `tool:<opaque-instance>`, or `agent:<opaque-instance>` when applicable. Trusted ingress/composition assigns it; untrusted request fields, command arguments, and metadata MUST NOT supply or replace it. It never contains a raw `AgentId` or other raw actor ID. Daemon subscription acknowledgement exposes the subscribing connection's own `source_id`; clients may compare locally, but Protocol/EventBus and daemon do not compute `is_self`, compare viewers, or add viewer pronouns. The ID is descriptive only: it grants no origin authorization and is not used to deduplicate, coalesce, or retry messages.
 
 The outer operation owner creates at most one concise, neutral, actionable `message` from its safe typed outcome, naming the safe target and result and including relevant counts, versions, or status when applicable. It excludes private input or values, prompts, raw tool output, raw errors, capabilities, and raw actor IDs; source-specific identity does not change the message contract. The message is independent of actual lifecycle/business events, value-free `activity.completed`, and direct results: none is converted into, suppressed by, or used to duplicate the message. For child/tool execution, the producer owns any safe diagnostic once; it does not republish or reuse model-facing child status as a second user notice. Existing `SubagentResult`, `SubagentCompletedEvent`, tool results supplied to the model, turn answers, and LLM answer-suppression behavior remain unchanged.
 
@@ -1006,6 +1025,61 @@ pub type LlmEventStream = std::pin::Pin<
     Box<dyn futures_core::Stream<Item = rcode_core::CoreResult<LlmStreamEvent>> + Send>,
 >;
 
+/// One allowlisted, safe model description returned by a provider or supplied as a manual row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderModelInfo {
+    /// Exact nonempty provider model identifier; catalog presence is not an inference whitelist.
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_levels: Option<Vec<ThinkingLevel>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vision: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_calling: Option<bool>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelCatalogStatus {
+    Loading,
+    Unsupported,
+    Failed,
+    Stale,
+    Available,
+    ManualOnly,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderModelCatalog {
+    /// Exact configured provider instance ID.
+    pub provider_id: String,
+    pub status: ModelCatalogStatus,
+    /// `None` means no committed catalog generation exists yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<u64>,
+    /// An empty list with `Available` is a successful empty discovery result.
+    pub models: Vec<ProviderModelInfo>,
+    /// Unix milliseconds of the last successful refresh for this instance.
+    pub refreshed_at_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelCatalogSnapshot {
+    /// Enabled provider instances, sorted by exact `provider_id`.
+    pub providers: Vec<ProviderModelCatalog>,
+}
+
+
+
 
 /// Versioned opaque cache-routing identity; `digest` is 64 lowercase hexadecimal SHA-256 digits.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1199,6 +1273,24 @@ pub trait LlmProvider: Send + Sync {
     ) -> rcode_core::CoreResult<LlmPromptCacheStream> {
         Ok(LlmPromptCacheStream { stream: self.stream(scope, req).await?, candidate: None })
     }
+    /// Optional remote model discovery. `None` means unsupported; `Some(vec![])` is a successful empty result.
+    async fn list_models(
+        &self,
+        scope: &Scope,
+    ) -> rcode_core::CoreResult<Option<Vec<ProviderModelInfo>>> {
+        Ok(None)
+    }
+}
+
+/// Optional owner for process-wide catalog snapshots and asynchronous refreshes.
+#[async_trait::async_trait]
+pub trait ModelCatalogProducer: Send + Sync {
+    fn snapshot(&self) -> ModelCatalogSnapshot;
+    async fn refresh(
+        &self,
+        scope: &Scope,
+        provider_id: Option<&str>,
+    ) -> rcode_core::CoreResult<ModelCatalogSnapshot>;
 }
 
 pub struct ProviderRegistry { /* Arc<ProviderRegistryInner>; captures the root ConfigStore */ }
@@ -1222,6 +1314,20 @@ impl ProviderRegistry {
     pub fn get(&self, id: &str) -> Option<std::sync::Arc<dyn LlmProvider>>;
     /// Returns enabled provider IDs only, sorted ascending.
     pub fn list(&self) -> Vec<String>;
+    /// Returns one coherent snapshot of enabled provider instance IDs and provider handles.
+    pub fn enabled_providers(&self) -> Vec<(String, std::sync::Arc<dyn LlmProvider>)>;
+    /// Synchronously commit only while this exact provider instance is enabled.
+    /// The closure cannot await, perform I/O, reenter this registry or publish events.
+    pub fn with_current_provider<R>(&self, id: &str, expected: &std::sync::Arc<dyn LlmProvider>, f: impl FnOnce() -> R) -> Option<R>;
+    /// Returns the coherent process-wide catalog snapshot without I/O.
+    pub fn model_catalog_snapshot(&self) -> ModelCatalogSnapshot;
+    /// Refreshes one enabled provider instance, or all enabled instances when `provider_id` is `None`.
+    /// Delegates to the installed producer; the supplied scope is used only for cancellation and is never retained.
+    pub async fn refresh_model_catalog(
+        &self,
+        scope: &Scope,
+        provider_id: Option<&str>,
+    ) -> rcode_core::CoreResult<ModelCatalogSnapshot>;
 }
 
 impl PluginProviderOwner {
@@ -1242,9 +1348,18 @@ impl ConfiguredProviderOwner {
         &self,
         providers: Vec<std::sync::Arc<dyn LlmProvider>>,
     ) -> rcode_core::CoreResult<()>;
+    /// Installs the single catalog producer through this configured-provider owner; the owner retains its strong handle.
+    pub fn install_catalog(
+        &self,
+        producer: std::sync::Weak<dyn ModelCatalogProducer>,
+    ) -> rcode_core::CoreResult<()>;
 }
 
 `ProviderRegistry::new` MUST be called exactly once for the composition on its root `Scope`; it captures a clone of `root.config_store()` and retains no `Scope`. Register the resulting `Arc<ProviderRegistry>` only in root `Services`. Child scopes inherit that service and MUST NOT construct or shadow a registry. A standalone composition constructs its registry from its actual root scope, so the declaration cutoff is bound to that root's own `ConfigStore`. The registry and its opaque owner handles use only `std`; handles retain a `Weak` reference to private registry state, avoiding an ownership cycle. No registry mutation accepts a replacement `Scope` or `ConfigStore`.
+
+The `ProviderRegistry` snapshot, refresh and local revision watch are the sole shared root-service surface for catalog consumers. Snapshot and refresh delegate to the optional producer installed through `ConfiguredProviderOwner::install_catalog` and Protocol performs no discovery or provider I/O. `rcode-llm-providers` owns the asynchronous producer and is the sole policy owner for automatic discovery (`LLM-API-05`); Protocol MUST NOT infer eligibility from provider IDs, adapter kinds, URLs, or credentials. `auto_discover` governs background automatic enrollment only and never gates an explicit refresh of an enabled provider that supports `LlmProvider::list_models`. An uncomposed root still reports enabled plugin provider IDs as `Unsupported`. Snapshot/refresh results MUST NOT expose rows for a disabled or replaced provider instance. Catalog data is process-local, session-independent, and never checkpointed; completion consumes only a pure projection of an existing snapshot.
+
+`ProviderRegistry::watch_model_catalog(&self, wake: &Arc<dyn Fn() + Send + Sync>)` registers a process-local, weak invalidation callback using only `std`. Retaining the callback keeps the subscription live; dropping it unsubscribes. Registry membership, instance or producer changes signal watchers after mutation. The installed producer calls `ProviderRegistry::notify_model_catalog_changed()` after publishing changes to its visible projection, including manual-only reconciliation and observed identity invalidation. Callbacks run outside locks, must be nonblocking and only schedule a reread. Signals carry no data, may coalesce, and create no bus event, RPC subscription or operation. Consumers subscribe before the initial full read and consume pending signals before rebuilding, so that mutations racing a read remain pending. A targeted action result is never an authoritative full snapshot.
 
 Plugin IDs are nonempty, exact strings with no normalization. Each plugin declares its ID only during `Extension::init`, through `declare_plugin`; the declaration permanently reserves the ID in the disabled state, and duplicate IDs fail even if the earlier reservation is disabled or its capability was dropped. It also fails if that ID is already present in the configured-provider set. While holding the registry write lock, `declare_plugin` checks the captured root store's `is_startup_frozen()`: a frozen store rejects the declaration, and a successful check is the declaration's linearization point. Core exposes the frozen state, not an exact init-phase capability, so init-only timing remains a trusted extension obligation; the registry does not claim to distinguish an out-of-init call made before freeze. No observer, validator mutation, or new Core lifecycle API is used. Dropping a capability or disabling its provider never frees its ID.
 
@@ -1851,6 +1966,7 @@ pub struct CommandOptionSpec {
     pub name: String,
     pub long: String,
     pub short: Option<char>,
+    pub description: String,
     pub arity: CommandOptionArity,
     #[serde(default)]
     pub repeatable: bool,
@@ -1871,6 +1987,12 @@ pub struct CommandArgSpec {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandChoice {
+    pub value: String,
+    pub description: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum CommandArgKind {
     /// One decoded shell-like token.
@@ -1878,9 +2000,9 @@ pub enum CommandArgKind {
     /// One decoded token interpreted by the owner as a session identifier.
     SessionId,
     /// One token that must equal this case-sensitive literal.
-    Literal { value: String },
+    Literal { value: String, description: String },
     /// One token selected from these case-sensitive literal values.
-    Choice { values: Vec<String> },
+    Choice { values: Vec<CommandChoice> },
     /// The remaining shell-like words as one decoded value, retaining whitespace
     /// between source words.
     FreeTextRemainder,
@@ -2129,11 +2251,33 @@ pub fn complete_input(
     context: &CommandCompletionContext,
 ) -> Option<CompletionResult>;
 
+/// Local navigation metadata, not a serialized command descriptor.
+pub struct SegmentBoundary {
+    pub end: usize,
+    pub description: &'static str,
+}
+
 /// A display-safe logical leaf with optional intermediate completion stops.
 pub struct SegmentedCandidate {
     pub value: String,
-    pub boundaries: Vec<usize>,
+    /// Strictly increasing UTF-8 byte offsets after caller-defined separators.
+    pub boundaries: Vec<SegmentBoundary>,
+    /// Display-only metadata for this supplied safe candidate.
+    pub label: String,
+    pub description: String,
 }
+
+/// Safe, precomputed sets matching the distinct catalog candidate sources declared by command grammar.
+pub struct ModelCatalogCompletionCandidates {
+    pub providers: Vec<CommandCandidateValue>,
+    pub specs: Vec<SegmentedCandidate>,
+    pub specs_csv: Vec<SegmentedCandidate>,
+}
+
+/// Purely projects a preloaded catalog snapshot; it performs no lookup or provider I/O.
+pub fn model_catalog_completion_candidates(
+    snapshot: &ModelCatalogSnapshot,
+) -> ModelCatalogCompletionCandidates;
 
 pub fn complete_input_with_segments(
     input: &str,
@@ -2142,6 +2286,8 @@ pub fn complete_input_with_segments(
     context: &CommandCompletionContext,
     source: &str,
     candidates: &[SegmentedCandidate],
+    // Optional delimiter declared by the active grammar for a repeated embedded list.
+    list_separator: Option<char>,
 ) -> Option<CompletionResult>;
 ```
 
@@ -2149,7 +2295,11 @@ Input policy (`PROTO-API-08`): command descriptors declare submission echo and h
 
 `command_input_policy` is pure and nonexecuting. Use the same raw slash recognition, verb decoding and aliases as `PROTO-API-10`, and the same first successful alternative as strict parsing. Apply its effective policy even if subsequent domain validation or execution fails. For a recognized command with invalid arguments, use the most restrictive history and echo settings across the command and its alternatives; for an ambiguous verb include every matching canonical name or alias. `None` is more restrictive than `Process`, which is more restrictive than `Persistent`; any suppressed echo wins. Ordinary prompts and inputs without a matching descriptor use the default. Resolving policy neither admits an action nor invokes a handler, authorizes input, changes parser diagnostics or returns user text. It does not change the policy-free lexical classifier.
 
-Command descriptor and registration semantics (`PROTO-API-08`): `CommandSpec` is a required, serializable grammar-bearing descriptor; there is no coarse `takes_argument`/`arg_kind` mode and no legacy unparsed-argument execution path. A grammar contains one or more complete alternatives; an empty argument list explicitly describes a no-argument form. Alternatives are considered in declaration order: strict parsing selects the first complete match subject to the reserved-keyword rule below, and tolerant completion uses the first alternative whose input prefix can still become a complete match under the same rule. Within an alternative, optional and repeated arguments consume the longest match that still permits the remaining arguments to match. At a grammar position, an exact `Literal` or `Choice` value is reserved against a generic `Token` in sibling alternatives; selecting that keyword branch and then finding an invalid suffix does not fall back to the generic `Token` branch. `SessionId` is a distinct typed branch and may accept the same text when its complete alternative matches. Each argument has a stable non-empty name, kind, cardinality, and optional completion source. Repeated values appear as repeated `CommandArgument` entries. A free-text remainder decodes shell-like segments into one value while retaining whitespace between words; a raw remainder is the exact embedded-syntax source slice. Either remainder is final in its alternative and appears at most once. Literal and choice values are non-empty and unique; argument names within an alternative are unique. Completion sources are valid only for token-valued arguments. Registration rejects malformed command/alias names, malformed descriptors, duplicate names/aliases, and any alias colliding with a canonical name. Command and literal matching is case-sensitive. Names and aliases are one ASCII command token: `/` followed by one or more ASCII letters, digits, `_`, or `-`. `specs()` returns canonical descriptors in deterministic name order.
+Command descriptor and registration semantics (`PROTO-API-08`): `CommandSpec` is a required, serializable grammar-bearing descriptor; there is no coarse `takes_argument`/`arg_kind` mode and no legacy unparsed-argument execution path. A grammar contains one or more complete alternatives; an empty argument list explicitly describes a no-argument form. Strict parsing selects the first complete match in declaration order subject to the reserved-keyword rule below. Tolerant completion merges compatible candidates from viable alternatives in declaration order, retaining the first candidate for an equivalent insertion in the active range. Within an alternative, optional and repeated arguments consume the longest match that still permits the remaining arguments to match. At a grammar position, an exact `Literal` or `Choice` value is reserved against a generic `Token` in sibling alternatives; selecting that keyword branch and then finding an invalid suffix does not fall back to the generic `Token` branch. `SessionId` is a distinct typed branch and may accept the same text when its complete alternative matches. Each argument has a stable non-empty name, kind, cardinality, and optional completion source. Repeated values appear as repeated `CommandArgument` entries. A free-text remainder decodes shell-like segments into one value while retaining whitespace between words; a raw remainder is the exact embedded-syntax source slice. Either remainder is final in its alternative and appears at most once. Literal and choice values are non-empty and unique by value, independently of descriptions; argument names within an alternative are unique. Completion sources are valid only for token-valued arguments. Registration rejects malformed command/alias names, malformed descriptors, duplicate names/aliases, and any alias colliding with a canonical name. Command and literal matching is case-sensitive. Names and aliases are one ASCII command token: `/` followed by one or more ASCII letters, digits, `_`, or `-`. `specs()` returns canonical descriptors in deterministic name order.
+
+All suggested command parts must explain their purpose. Command names and aliases use `summary`; every literal (including subcommands and confirmation tokens), individual choice and named option requires its own description, including fixed option values. Short and long spellings share one description. Both registration paths reject missing, blank or control-bearing static descriptions and summaries before installing the command. No default or legacy string-only choice decoding is provided. Descriptions are display-only and never affect recognition, ordering, policy, or insertion.
+
+Contextual and segmented sources supply nonblank, safe descriptions for the candidates they expose. Each intermediate stop uses its own navigation description, never an arbitrary descendant's description. Ignore undescribed dynamic suggestions before deduplication. Session titles that are absent or blank use a safe session description. Do not infer descriptions from the input or invent candidates for free text or private values.
 
 **Named options**: An alternative may declare optional long `--name` and one-character short `-n` spellings for a flag or a single required separate token value. Canonical names, long spellings, and short aliases are unique within the alternative and do not collide with its positional names. Reject remainder kinds for option values. Only raw, unquoted and unescaped option prefixes are recognized. A standalone `--` ends option recognition and is not a positional word. Numeric negative tokens remain positional unless consumed as values. Unknown options, grouped/attached spellings, missing values and duplicate non-repeatable names (including mixed aliases) reject the alternative. A quoted or escaped option-like word is ordinary data. An explicit terminator allows leading-hyphen text. Alternatives with no options retain their previous behavior.
 
@@ -2166,11 +2316,15 @@ Named-option completion recognizes the same tolerant positions and limits: unuse
 
 Session candidates preserve input ordering, match full ID prefixes and title prefixes case-insensitively, and insert the complete escaped ID. Display can show a shortened ID and the recorded directory (middle elision for long names). Pure shared session label helpers are used for popup rows and completion text; display names are inert and never used for path or session lookup.
 
-`complete_input_with_segments` is a pure, opt-in variant of `complete_input`. Only for the specified `Context` source, use the supplied safe leaves instead of the flat context entry. Boundaries are strictly increasing UTF-8 byte offsets inside the decoded leaf, immediately after each caller-defined separator; ignore invalid leaves rather than cutting a character or guessing separators. For each leaf matching the decoded prefix, offer only the prefix ending at its first boundary strictly past the cursor's decoded prefix, or the complete leaf if none remains. Deduplicate identical intermediate stops in source order. Each intermediate stop is a complete logical token for encoding and replacement purposes, but never appends a space or exposes a deeper label. A leaf uses ordinary grammar-derived spacing. A leaf and a continuation sharing its stem are distinct choices. No other completion sources, wire DTOs, or execution rules change.
+`complete_input_with_segments` is a pure, opt-in variant of `complete_input`. It uses supplied safe leaves only when the active grammar selects the matching `Context { key }` source; all segment boundaries are caller-defined UTF-8 byte offsets within decoded leaves. The generic engine does not know model syntax, commands, argument names, or domain separators. When `list_separator` is set by the caller from the active grammar, completion replaces only the list item containing the cursor and preserves every neighboring item and separator. Invalid leaves are ignored rather than cutting a character or guessing boundaries; the ordinary grammar-derived spacing rule still applies only to complete argument slots.
 
-Cursor and `replace_range` values are UTF-8 byte offsets. An out-of-range cursor clamps to input length; an offset within a code point moves backward to its start. The replacement range covers the complete current command/argument token, including quote and escape syntax and any suffix after the cursor; outside bytes remain unchanged. `CompletionCandidate::insert_text` is a full lexical encoding of the candidate's logical value for that slot, not raw candidate text. Replacing the range and strictly reparsing must yield that same decoded logical value and argument slot; for incomplete commands, the same strict parser must recover the inserted slot value once any other required arguments are supplied. Any `trailing_space` is appended outside the encoded token. Completion labels, descriptions, hints, and parser errors MUST NOT echo input text.
+Cursor and `replace_range` values are UTF-8 byte offsets. An out-of-range cursor clamps to input length; an offset within a code point moves backward to its start. Ordinary completion replaces the complete current command/argument token, including quote and escape syntax and any suffix after the cursor; list-aware segmented completion replaces only the current embedded item while preserving all other source bytes. `CompletionCandidate::insert_text` is a full lexical encoding of the candidate's logical value for that slot, not raw candidate text. Replacing the selected range and strictly reparsing must yield the same decoded logical value and argument slot, including the enclosing CSV list; `trailing_space` is appended outside the encoded token only for a complete grammar slot. Completion labels, descriptions, hints, and parser errors MUST NOT echo input text.
 
 The schema supports fixed literals/choices, optional and repeated positions, session-ID suggestions, caller-supplied contextual candidates, decoded free-text remainder, and opaque raw remainder without a command-specific completer or a new service. Existing root `Services` ownership of `CommandRegistry`, daemon `command.list`/`command.complete`/`command.execute`, and their existing request/output DTOs remain the integration path; no Core/bus API or command RPC is added. This API handles registered slash-command input only; ordinary prompts, independent `execute_command` argv, and daemon non-command RPCs are unchanged. Protocol specifies these reusable forms, not built-in command syntax: runtime forms and safety semantics are owned by `AGT-API-09`, `AGT-ACC-17`, and `AGT-ACC-26`; `/reload` by `CFG-API-01` and `CFG-ACC-17`; and frontend-local forms by `CLI-API-03`, `CLI-API-06`, `CLI-API-08`, and `CLI-ACC-13`.
+
+Protocol owns the pure `model_catalog_completion_candidates` projection over a preloaded root `ProviderRegistry` snapshot. The command grammar declares three distinct `Context` keys: `model.providers` returns enabled-provider candidates; `model.specs` and `model.specs.csv` provide segmented complete `provider/model:level` targets, with a comma separator only for the latter. Offer `auto`, `default` and safe known `thinking_levels`; derive labels and descriptions only from safe catalog fields. The shared engine selects by descriptor source. TUI and daemon use this projection directly, without per-key provider requests, changed daemon completion schemas, command-name branches, or model-ID inference. Catalog entries remain suggestions, never a parsing or inference allowlist. Existing `/config` completion behavior and grammar are unchanged.
+
+A shared, pure `complete_input_with_sources` entry point accepts flat contextual candidates and multiple borrowed segmented sources (source key, leaves, optional list separator) in the same grammar traversal. It chooses by the active descriptor argument, not the command spelling. Existing single-source completion delegates to the same logic. `ProviderModelCatalog` exposes a common safe status projection, and `ModelCatalogSnapshot` supplies the aggregate refresh status and count-only summary for action owners; neither publishes events.
 
 Caller-bound commands (`PROTO-API-08`): both registration paths share validation, deterministic listing and collision rules. A `CallerCommand` prepares as `CommandKind::Caller`. Only `execute_caller` accepts that route; it consumes the prepared invocation exactly once and borrows an exclusive per-origin `CommandCaller`, never serialized, supplied by a trusted ingress rather than request parameters. Ordinary `execute` and caller-bound execution reject the wrong route without invocation. Caller-bound handlers classify their specific parsed form and let the actual owner admit any mutation. Their optional returned ID is the owner-issued correlation, never new completion authority. A handler uses its own private typed continuation, replacing or taking it once; dropping a caller discards all continuations.
 
@@ -2410,6 +2564,22 @@ impl OperationIdIssuer {
     pub fn issue(&self) -> rcode_core::CoreResult<OperationId>;
 }
 
+/// The one canonical closed set of operation-message kind identifiers (`PROTO-API-12`).
+pub mod operation_message_kinds {
+    pub const SESSION_CREATE: &'static str = "session.create";
+    pub const SESSION_CLOSE: &'static str = "session.close";
+    pub const SESSION_DELETE: &'static str = "session.delete";
+    pub const SESSION_MODEL_UPDATE: &'static str = "session.model.update";
+    pub const CONFIG_RELOAD: &'static str = "config.reload";
+    pub const CONFIG_SET: &'static str = "config.set";
+    pub const CONFIG_UNSET: &'static str = "config.unset";
+    pub const CONFIG_SAVE: &'static str = "config.save";
+    pub const SUBAGENT_FAILED: &'static str = "subagent.failed";
+    pub const SUBAGENT_CANCELLED: &'static str = "subagent.cancelled";
+    pub const SUBAGENT_MAX_ITERATIONS: &'static str = "subagent.max_iterations";
+    pub const MODEL_CATALOG_REFRESH: &'static str = "model.catalog.refresh";
+}
+
 /// Non-serializable typed terminal result, delivered only on the initiating operation's private route.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReloadTerminalStatus {
@@ -2548,6 +2718,8 @@ pub struct SessionDeleteOutcome {
 }
 ```
 
+Operation-message construction preserves the existing status and trusted `OperationSource` attribution. `OperationMessage::background` and `ActivityCompletionPermit::into_message_and_event` take the required `kind: &'static str` immediately before `content`; the latter retains the permit's operation identity and returns the corresponding activity event and one message.
+
 `OperationId` is an opaque, non-credential correlation value issued by the one process-wide `OperationIdIssuer` in root `Services`, shared by every trusted frontend and concurrent connection. IDs are non-reused, not derived from JSON-RPC, session, turn, or event-envelope IDs, and are issued only for actions after command parsing/classification and before action admission/execution; rejected parse/classification has no action ID. A standalone query has no operation ID or context; a nested query inherits the outer ID through `nested()` without a completion permit. Each admitted outer action has exactly one issuer ID; nested actions never mint another. First-session-prompt creation and the ensuing turn submission are separate outer actions with distinct IDs.
 
 `OperationContext::new` creates the one root context, including its non-clone completion permit. For direct actions, trusted ingress passes that root context and its trusted `source_id` to exactly one owner; event-driven submission consumers create the sole root from the already-issued frontend ID and source identity after admission. `CommandKind::Action` handlers retain the root permit and source identity and pass only `nested()` contexts to delegated services; the registry and Agent wrappers never consume or publish on their behalf. The `/reload` handler transfers its root context to `OperationReloader`, which consumes the permit only when it is root. Standalone command queries receive no context; nested queries receive `nested()` and never a completion permit. Parse/classification rejection has no ID or completion; rejected action admission has a correlated error but no completion. The actual root owner consumes the permit and makes one `topics::ACTIVITY_COMPLETED` publication attempt for every admitted action terminal outcome, including no-op, failure, and cancellation. For the message-worthy actions specified below, that same outer owner makes one `topics::OPERATION_MESSAGE` publication attempt from the trusted source identity before returning the terminal direct result; neither nested delegates nor result/event consumers make another attempt. Both are independent best-effort `Broadcast` attempts and do not wait for listeners. The activity event uses the actual owner's scope; the operation message uses the root/global scope and contains no session-routing key. A failed message attempt does not rewrite the typed result; required `Reliable` lifecycle publications follow the ordered rules below.
@@ -2557,6 +2729,25 @@ pub struct SessionDeleteOutcome {
 The typed `OperationSource` on contexts, caller state and submitted turns is trusted ingress metadata; nested operations and children preserve it. `OperationMessage.source` projects to exactly one neutral identifier (`source_id`). Actual watcher, signal and internal reloads without operation context use the same publisher with no operation ID. A failed, cancelled or exhausted child gets one summary from its execution owner; `ToolCallCompletedEvent` carries internal `ToolFeedback` (`Standard` or `Delegated`) so delegated diagnostics do not also present the model body. Neither this marker nor the internal turn source changes existing wire payloads.
 
 Message-worthy operations (`PROTO-API-12`, `CTR-EVT-03`) are admitted session create, close, delete, or model-mutation actions and admitted configuration reloads; each has exactly one `operation.message` attempt by its actual outer action owner, independent of the separate activity completion and actual lifecycle/config events. A caller-bound ConfigEditor action emits one per admitted mutation, including no-ops and failures; reads, previews, confirmation prompts, `NoEntries`, and other non-actions use only their private direct result. The same rule applies to CLI fallback paths. Summaries report only safe target/result facts and relevant counts, versions, or status; admitted no-op/partial/failure outcomes use safe status rather than raw diagnostics. Direct queries, previews, pre-admission errors, and parse/classification rejection never publish a message. A message is not evidence of state; consumers rely on the authoritative state/event or direct result as before.
+
+`OperationMessage.kind` is required and uses this one canonical set of case-sensitive stable built-in IDs. `operation_message_kinds` exports the corresponding constants; producers MUST NOT substitute command text or invent an ID from user input:
+
+| Constant | `kind` | Producer/owner |
+| :--- | :--- | :--- |
+| `SESSION_CREATE` | `session.create` | Session action owner (controller, command or fallback) |
+| `SESSION_CLOSE` | `session.close` | Session action owner (controller, command or fallback) |
+| `SESSION_DELETE` | `session.delete` | Session action owner (controller, command or fallback) |
+| `SESSION_MODEL_UPDATE` | `session.model.update` | Session action owner (controller, command or fallback) |
+| `CONFIG_RELOAD` | `config.reload` | `OperationReloader` outer owner |
+| `CONFIG_SET` | `config.set` | `ConfigEditor`/Loader outer owner |
+| `CONFIG_UNSET` | `config.unset` | `ConfigEditor`/Loader outer owner |
+| `CONFIG_SAVE` | `config.save` | `ConfigEditor`/Loader outer owner |
+| `SUBAGENT_FAILED` | `subagent.failed` | `agent_runtime` execution owner |
+| `SUBAGENT_CANCELLED` | `subagent.cancelled` | `agent_runtime` execution owner |
+| `SUBAGENT_MAX_ITERATIONS` | `subagent.max_iterations` | `agent_runtime` execution owner |
+| `MODEL_CATALOG_REFRESH` | `model.catalog.refresh` | Actual outer refresh-action owner; `llm_providers` for autonomous loads |
+
+An autonomous catalog-load summary uses `kind = operation_message_kinds::MODEL_CATALOG_REFRESH`, `source_id = "internal"`, and no `operation_id`, once per provider load; an admitted explicit refresh uses the same kind, the caller's trusted source, and one aggregate summary for the action. A successful per-provider snapshot is committed and its `models.updated` attempt precedes that summary. Failed, cancelled, stale, or superseded discovery never emits `models.updated`; summary content MUST remain safe and must not echo untrusted provider/model text.
 
 For all `operation.message` producers, a safe target is a generic target description unless its public label is known to be owner-generated. Neither successful lookup nor sanitizing, truncating or recognizing the shape of a caller-assigned ID establishes that provenance. This restriction applies to summaries, not the structured identifiers of private results or lifecycle events.
 
@@ -2613,11 +2804,12 @@ The shared caller-bound `/config` handler (`CCM-API-01..03`) dispatches parsed i
   - Persisted `ThinkingDisplay` round-trips as assistant message metadata without changing answer content or unrelated metadata; older messages without the key remain readable.
   - Supported native dialect tags and opaque payloads round-trip through assistant messages and completed events. Missing, malformed, future, or unknown continuation envelopes do not prevent message reads but never enable replay. A legacy `dyn LlmProvider` has no continuation capability by default.
 - **`PROTO-ACC-02`**: `cargo check -p rcode-protocol` succeeds with zero direct dependencies on `tokio`, HTTP/TLS, I/O, or extension crates.
-- **`PROTO-ACC-03`**: Unit tests verify all `keys::*`, `topics::*`, and `hooks::*` constant names, delivery modes, and error policies match `contracts.spec.md` (`CTR-API-03`, `CTR-EVT-02`, `CTR-HOOK-02`), including `topics::SESSION_DELETED` as the `Reliable` `session.deleted` topic, `topics::ACTIVITY_COMPLETED` as the `Broadcast` `activity.completed` topic, and `topics::OPERATION_MESSAGE` as the root/global `Broadcast` `operation.message` topic. `OperationMessage` has exactly its public optional `operation_id`, `source`, `status` and safe `content` fields and no session-routing key. `ActivityCompletedEvent` carries an optional internal session-routing ID that is not serialized; its envelope uses the actual action-owner scope, session-targeted actions are not global, and only genuinely sessionless completions have `session_id: None`. Optional lifecycle `operation_id` fields round-trip and default to absent without changing their existing scopes or payload fields.
+- **`PROTO-ACC-03`**: Unit tests verify all `keys::*`, `topics::*`, and `hooks::*` constant names, delivery modes, and error policies match `contracts.spec.md` (`CTR-API-03`, `CTR-EVT-02`, `CTR-HOOK-02`), including `topics::SESSION_DELETED` as the `Reliable` `session.deleted` topic, `topics::ACTIVITY_COMPLETED` as the `Broadcast` `activity.completed` topic, and `topics::OPERATION_MESSAGE` and `topics::MODELS_UPDATED` as root/global `Broadcast` topics. `OperationMessage` has exactly its public optional `operation_id`, required `kind: &'static str`, `source`, `status`, and safe `content` fields and no session-routing key; its public projection is `{ operation_id?, source_id, kind, status, content }`, and each kind maps to the sole canonical list in `PROTO-API-12`. `ModelCatalogUpdatedEvent` has exactly `provider_id`, `generation`, and `count`, is root/global, and rejects unknown fields. `ActivityCompletedEvent` carries an optional internal session-routing ID that is not serialized; its envelope uses the actual action-owner scope, session-targeted actions are not global, and only genuinely sessionless completions have `session_id: None`. Optional lifecycle `operation_id` fields round-trip and default to absent without changing their existing scopes or payload fields.
 
 - **`PROTO-ACC-04`**: Unit tests verify `ToolRegistry` (including duplicate rejection and allowlist filtering), `ProviderRegistry` root binding and owner semantics, `ArtifactStore`, `AgentMailbox` bounded FIFO overflow/drain (including the `AgentMailbox::new(0)` edge: zero capacity stays bounded, drops every incoming message, and `push` returns `true` for overflow), and `WorkspacePolicy::narrow` monotonic narrowing guarantees, including ordered multi-level ancestor-chain derivation (parent chain followed by the parent's root), isolation from `requested.ancestor_roots`, and explicit `.` preservation when the parent root is empty or `.`.
   - Constructing a registry from each real root binds it to that root's `ConfigStore`; a child cannot replace the root service. Plugin declarations succeed before freeze, fail after freeze, and remain init-only by caller obligation; exact duplicate IDs fail even after disable or capability drop. A successful reservation is initially absent from `get`/`list`, and disabling or dropping its owner never frees it. Foreign IDs and provider-ID mismatches cannot mutate another reservation.
   - Only one configured-provider owner can be claimed during startup. `validate_ids` is read-only, rejects duplicates and collisions with enabled or disabled plugin reservations, and leaves all providers unchanged. `replace_all` repeats the complete checks while holding the write lock; a conflicting batch leaves the old configured set unchanged, and concurrent readers observe only the old or new complete configured set. Configured updates cannot overwrite or remove plugin providers. `get` and sorted `list` include enabled providers only.
+  - `ModelCatalogProducer` exposes the specified synchronous snapshot and asynchronous refresh handoff; only `ConfiguredProviderOwner::install_catalog` installs it, the owner retains the strong producer handle, and registry methods delegate without retaining a caller `Scope`. With no producer installed, enabled plugin IDs remain visible as `Unsupported`; disabling or replacing an instance prevents its stale catalog result from being surfaced. Catalog DTOs and `ModelCatalogUpdatedEvent` reject unknown fields.
 - **`PROTO-ACC-05`**: Deterministic tests verify `ToolDefinition::validate` and `normalize_arguments`, plus `ToolRegistry` reservation/visibility semantics. Schema cases cover forced Draft 2020-12, valid fragment-only `$ref`/`$dynamicRef`, rejection of non-fragment refs, another `$schema`, and unknown required vocabularies; format stays annotation-only, and no case requires network or filesystem access. Invalid root shape, property/type/required metadata mismatch, duplicate/empty names, malformed schemas, invalid defaults, and unknown keys without explicit permission return value-free errors. Required-before-default is preserved, omitted optional defaults are injected and validated, and supplied values plus injected defaults satisfy recursive object/array, enum, and other schema constraints. `register` and `register_reserved` reject invalid definitions without adding callable tools or changing reservations. Hidden registrations remain absent from `get`/`list`/`definitions` while `is_registered` stays `true`; reservation-only names report `is_reserved == true`/`is_registered == false`; `set_visibility` requires the owning reservation and a callable registration. A dynamic tool that changes its current name or schema is revalidated on each lookup: invalid or name-mismatched versions are absent from `get`/`list`/`definitions`, while valid versions expose the exact current schema. `get_with_definition` returns the exact single validated snapshot used for an invocation; the executor normalizes against it without a second definition read. An `Arc<dyn Tool>` returned before hiding remains usable while future lookups return `None`; `list`/`definitions` order stays deterministic (ascending tool name).
 - **`PROTO-ACC-06`**: Deterministic batch-visibility tests verify `set_visibility_batch` validate-all-before-commit: a batch containing one foreign/reservation-only reservation or a duplicate name is rejected and leaves every name's visibility unchanged; a valid multi-name batch switching a set of reserved tools from one visibility map to another applies as one atomic transition. Concurrent reader threads started behind a `std::sync::Barrier` repeatedly call `list`/`definitions`/`get` while the batch commits; every observed `list`/`definitions` result restricted to the batch names is exactly the old visibility map or exactly the new one (never mixed), each single-name `get` observes old or new, and an `Arc<dyn Tool>` obtained before the commit remains usable. Synchronization uses only barriers/oneshot-style gates, with no sleeps.
 - **`PROTO-ACC-07`**: Deterministic mock-based tests verify the session lease surface: `dyn SessionStore` and `dyn SessionLease` are object-safe and usable behind `Arc`; `lease_session` returns a handle whose `session_id` equals the acquired ID; `append_message`/`load_messages`/`fork_messages` take no session ID and operate only on that bound session; an explicit `release` is idempotent, and operations after release return the identity-populated `CoreError::External` without writing; cloning the `Arc` does not acquire a second lease; `SessionController::load_session_messages` defaults to returning an empty vector; and `cargo check -p rcode-protocol` still shows no direct `tokio`, filesystem, or `uuid` dependency (`PROTO-ACC-02`).
@@ -2626,8 +2818,10 @@ The shared caller-bound `/config` handler (`CCM-API-01..03`) dispatches parsed i
 - **`PROTO-ACC-08`**: Deterministic mock-based tests verify passive-listing semantics under concurrent deletion (`PROTO-API-06`, `PROTO-INV-04`): `list_sessions` acquires no lease, so a call completes while another caller holds a session lease, and the listing is non-atomic by contract. When the store reports `NotFound` for an entry enumerated before its metadata is read (simulating another cooperating process deleting that session mid-listing), the listing skips that entry and returns the remaining metadata in ascending `SessionId` order; when the store reports any non-`NotFound` failure for an entry — permission, malformed metadata, corruption, or another I/O error — the `list_sessions` call fails with that propagated error instead of silently dropping the entry; and a store whose namespace root is absent (enumeration reports `NotFound` for the root itself) still returns `Ok` with an empty list, preserving the initial empty-root semantics rather than treating the root as a vanished entry.
 - **`PROTO-ACC-09`**: Deterministic tests verify the grammar-bearing `CommandSpec` and argument/completion DTO JSON round-trips; registration rejects malformed command/alias syntax, duplicate/colliding names and aliases, and malformed descriptors; canonical-name and alias resolution produce a one-shot `PreparedCommand`. `prepare` and `execute` preserve the same parsed invocation, classification, ordered alternatives, reserved-literal precedence, and handler dispatch. Tests cover required/optional/alternative/repeated arguments, exact case-sensitive literals/choices, free-text whitespace and quote decoding, raw-remainder byte preservation, UTF-8 spans, and rejection of unknown/excess/missing/incomplete/malformed input before operation admission. The shared lexer still treats concatenated segments, single-quoted content, unquoted escapes, double-quote escapes (`\"`, `\\`, preserving unknown backslashes), and empty quoted tokens exactly as specified without shell expansion/operators/comments. Tolerant completion uses the same grammar but never authorizes a value rejected by strict preparation. Candidate sources, cursor clamping/UTF-8 boundaries, full-token replacement ranges, safe insertion escaping, and value-free diagnostics/hints retain their existing behavior.
   - Exercise flags before, among and after positional words with ordered spans and positional indices; aliases, missing and duplicate values, quoted/escaped literals, terminator, negative values, untouched raw tails, restrictive policy, and named-option completion with suffix and Unicode ranges.
+  - Verify required descriptions survive descriptor serialization and completion, including aliases, each choice, long and short options, option values and intermediate stops. Reject invalid static metadata in both registration paths; test ordering, collisions and source isolation with repeated spellings in different slots.
   - Exercise the shared namespace, route mismatch rejection, one-shot typed caller state, legacy JSON omission, typed presentation round trips, inert brace/control characters and the explicit session-only event.
   - Slash-dispatch tests verify that leading Unicode whitespace followed by a raw `/` enables strict parsing and tolerant completion, while a quoted or escaped initial slash does not: strict parsing rejects those inputs before handler invocation and `complete_input` returns `None`. This source-based recognition rule does not change shell-like argument decoding, UTF-8 byte spans or cursor behavior, or the existing no-expansion, no-operator, and no-comment rules.
+  - Model catalog completion tests use a preloaded snapshot and verify the separate grammar-selected provider, single-target, and embedded-CSV candidate sets; segmented replacement preserves other list items and separators, and strict parsing recovers the same logical value. Completion performs no provider I/O, does not make catalog rows an inference allowlist, and leaves existing `/config` completion unchanged.
   - Verify that opt-in segmented sources advance one boundary at a time, including a unique leaf, shared prefixes, a leaf alongside a branch, embedded separators, Unicode, quotes, existing suffixes and malformed offsets. Verify intermediate versus final spacing and unchanged ordinary completion for all other sources.
   - Verify default DTO omission and round trips, command/alternative inheritance and overrides, aliases, strict alternative order, malformed input, ambiguous prefixes, quoted or escaped leading slashes, opaque raw remainders and independent history/echo decisions.
 

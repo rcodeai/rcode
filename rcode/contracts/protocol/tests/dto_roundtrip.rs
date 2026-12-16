@@ -216,18 +216,38 @@ fn thinking_levels_and_model_specs_use_canonical_strings() {
     assert_eq!(parsed.to_string(), "openai/gpt-4.1:high");
     assert_roundtrip(parsed.clone());
 
+    let default_model = ModelSpec::parse("openai/gpt-4.1:default").expect("parse default level");
+    assert_eq!(default_model.thinking_level, None);
+    assert_eq!(default_model.to_string(), "openai/gpt-4.1:default");
+
+    let auto_model = ModelSpec::parse("openai/gpt-4.1:auto").expect("parse auto level");
+    assert_eq!(auto_model.thinking_level, None);
+    assert_eq!(auto_model.to_string(), "openai/gpt-4.1:default");
+
+    let explicit_none = ModelSpec::parse("openai/gpt-4.1:none").expect("parse explicit none");
+    assert_eq!(explicit_none.thinking_level, Some(ThinkingLevel::None));
+    assert_eq!(explicit_none.to_string(), "openai/gpt-4.1:none");
+
     let tagged_model = ModelSpec::parse("ollama/llama3:8b:low").expect("parse tagged model");
     assert_eq!(tagged_model.model, "llama3:8b");
     assert_eq!(tagged_model.thinking_level, Some(ThinkingLevel::Low));
+    assert_eq!(tagged_model.to_string(), "ollama/llama3:8b:low");
+
+    let slash_model =
+        ModelSpec::parse("openai/organization/gpt-4.1:medium").expect("parse slash model ID");
+    assert_eq!(slash_model.model, "organization/gpt-4.1");
+    assert_eq!(slash_model.thinking_level, Some(ThinkingLevel::Medium));
+    assert_eq!(slash_model.to_string(), "openai/organization/gpt-4.1:medium");
 
     for raw in [
         "",
         " ",
         "openai",
-        "/model",
+        "/model:high",
         "openai/",
-        "open ai/model",
-        "openai/gpt 4.1",
+        "open ai/model:high",
+        "openai/gpt 4.1:high",
+        "openai/gpt-4.1",
         "openai/gpt-4.1:bogus",
         "openai/gpt-4.1:",
         "ollama/llama3:latest",
@@ -238,15 +258,21 @@ fn thinking_levels_and_model_specs_use_canonical_strings() {
         ), "invalid model target should be rejected: {raw:?}");
     }
 
-    let models = ModelSpec::parse_list(" openai/gpt-4.1:high,anthropic/claude-sonnet-4 ")
-        .expect("parse model list");
+    let models = ModelSpec::parse_list(
+        " openai/gpt-4.1:high,anthropic/claude-sonnet-4:auto,ollama/llama3:8b:low,openai/org/gpt-4.1:none ",
+    )
+    .expect("parse model list");
     assert_eq!(
         ModelSpec::format_list(&models),
-        "openai/gpt-4.1:high,anthropic/claude-sonnet-4"
+        "openai/gpt-4.1:high,anthropic/claude-sonnet-4:default,ollama/llama3:8b:low,openai/org/gpt-4.1:none"
     );
     assert!(ModelSpec::parse_list(" \t\n").expect("empty model list").is_empty());
     assert!(matches!(
-        ModelSpec::parse_list("openai/gpt-4.1,,anthropic/claude-sonnet-4"),
+        ModelSpec::parse_list("openai/gpt-4.1:high,,anthropic/claude-sonnet-4:default"),
+        Err(rcode_core::CoreError::Config(_))
+    ));
+    assert!(matches!(
+        ModelSpec::parse_list("openai/gpt-4.1:high,anthropic/claude-sonnet-4"),
         Err(rcode_core::CoreError::Config(_))
     ));
 }
@@ -255,7 +281,7 @@ fn thinking_levels_and_model_specs_use_canonical_strings() {
 fn session_model_config_roundtrips_and_maps_metadata() {
     let config = SessionModelConfig {
         primary: Some(ModelSpec::parse("openai/o3:high").expect("parse primary")),
-        fallbacks: ModelSpec::parse_list("anthropic/claude-sonnet-4,ollama/llama3:8b:low")
+        fallbacks: ModelSpec::parse_list("anthropic/claude-sonnet-4:auto,ollama/llama3:8b:low")
             .expect("parse fallbacks"),
     };
     assert_roundtrip(config.clone());
@@ -264,17 +290,44 @@ fn session_model_config_roundtrips_and_maps_metadata() {
     metadata.insert(session_metadata_keys::MODEL.to_string(), "openai/o3:high".to_string());
     metadata.insert(
         session_metadata_keys::MODEL_FALLBACKS.to_string(),
-        "anthropic/claude-sonnet-4,ollama/llama3:8b:low".to_string(),
+        "anthropic/claude-sonnet-4:default,ollama/llama3:8b:low".to_string(),
     );
     metadata.insert("origin".to_string(), "test".to_string());
     assert_eq!(SessionModelConfig::from_metadata(&metadata).expect("read model metadata"), config);
 
     let mut applied = BTreeMap::new();
     config.apply_to_metadata(&mut applied);
-    assert_eq!(applied.get(session_metadata_keys::MODEL).map(String::as_str), Some("openai/o3:high"));
+    assert_eq!(
+        applied.get(session_metadata_keys::MODEL).map(String::as_str),
+        Some("openai/o3:high")
+    );
     assert_eq!(
         applied.get(session_metadata_keys::MODEL_FALLBACKS).map(String::as_str),
-        Some("anthropic/claude-sonnet-4,ollama/llama3:8b:low")
+        Some("anthropic/claude-sonnet-4:default,ollama/llama3:8b:low")
+    );
+
+    let mut aliases = BTreeMap::new();
+    aliases.insert(session_metadata_keys::MODEL.to_string(), "openai/o3:auto".to_string());
+    aliases.insert(
+        session_metadata_keys::MODEL_FALLBACKS.to_string(),
+        "anthropic/claude-sonnet-4:default".to_string(),
+    );
+    let alias_config = SessionModelConfig::from_metadata(&aliases).expect("read aliases");
+    assert!(alias_config.primary.is_some());
+    assert_eq!(
+        alias_config.primary.as_ref().expect("primary model").thinking_level,
+        None
+    );
+    assert_eq!(alias_config.fallbacks[0].thinking_level, None);
+    let mut canonical = BTreeMap::new();
+    alias_config.apply_to_metadata(&mut canonical);
+    assert_eq!(
+        canonical.get(session_metadata_keys::MODEL).map(String::as_str),
+        Some("openai/o3:default")
+    );
+    assert_eq!(
+        canonical.get(session_metadata_keys::MODEL_FALLBACKS).map(String::as_str),
+        Some("anthropic/claude-sonnet-4:default")
     );
 
     let mut blank_primary = BTreeMap::new();
@@ -284,11 +337,27 @@ fn session_model_config_roundtrips_and_maps_metadata() {
         Err(rcode_core::CoreError::Config(_))
     ));
 
+    for (key, raw) in [
+        (session_metadata_keys::MODEL, "openai/o3"),
+        (session_metadata_keys::MODEL_FALLBACKS, "anthropic/model"),
+        (
+            session_metadata_keys::MODEL_FALLBACKS,
+            "anthropic/model:high,openai/o3",
+        ),
+    ] {
+        let mut reserved_metadata = BTreeMap::new();
+        reserved_metadata.insert(key.to_string(), raw.to_string());
+        assert!(matches!(
+            SessionModelConfig::from_metadata(&reserved_metadata),
+            Err(rcode_core::CoreError::Config(_))
+        ), "invalid reserved model metadata should be rejected: {raw:?}");
+    }
+
     let mut clearable = BTreeMap::new();
-    clearable.insert(session_metadata_keys::MODEL.to_string(), "openai/o3".to_string());
+    clearable.insert(session_metadata_keys::MODEL.to_string(), "openai/o3:default".to_string());
     clearable.insert(
         session_metadata_keys::MODEL_FALLBACKS.to_string(),
-        "anthropic/model".to_string(),
+        "anthropic/model:default".to_string(),
     );
     clearable.insert("origin".to_string(), "test".to_string());
     SessionModelConfig { primary: None, fallbacks: Vec::new() }.apply_to_metadata(&mut clearable);
@@ -1157,6 +1226,14 @@ fn tool_llm_subagent_and_metrics_dtos_roundtrip() {
     assert_eq!(encoded["thinking_level"], json!("high"));
     let decoded: LlmRequest = serde_json::from_value(encoded).expect("deserialize");
     assert_eq!(decoded.thinking_level, Some(ThinkingLevel::High));
+    let with_explicit_none = LlmRequest {
+        thinking_level: Some(ThinkingLevel::None),
+        ..request.clone()
+    };
+    let encoded = serde_json::to_value(&with_explicit_none).expect("serialize explicit none");
+    assert_eq!(encoded["thinking_level"], json!("none"));
+    let decoded: LlmRequest = serde_json::from_value(encoded).expect("deserialize explicit none");
+    assert_eq!(decoded.thinking_level, Some(ThinkingLevel::None));
 
     assert_roundtrip(LlmResponse {
         message: DialogMessage::assistant("answer", Vec::new(), 2),

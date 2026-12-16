@@ -117,6 +117,31 @@ The estimated rate uses positive normalized provider-reported output-token count
 
 A footer item containing recognized turn-metric placeholders is omitted when none of those placeholders has a value. The whole footer is omitted unless at least one recognized turn metric is available; once one is available, literal-only items may appear. Unknown footer placeholders substitute nothing. Nonempty rendered footer items are joined by ` · `.
 
+## Operation-message notifications
+
+`operation.message` is a root/global event with a required, stable `kind`. It is separate from `activity.completed`, direct results, and the events that establish application state (`PROTO-API-03`, `PROTO-API-12`). The complete canonical kind list is:
+
+| `kind` |
+| --- |
+| `session.create` |
+| `session.close` |
+| `session.delete` |
+| `session.model.update` |
+| `config.reload` |
+| `config.set` |
+| `config.unset` |
+| `config.save` |
+| `subagent.failed` |
+| `subagent.cancelled` |
+| `subagent.max_iterations` |
+| `model.catalog.refresh` |
+
+In TUI builds, `[frontend.cli].hidden_notifications` filters these messages from the visible transcript and any open result overlay. Each entry is either an exact, case-sensitive kind ID or a single trailing `*` prefix; bare `*` matches every kind. Empty entries and embedded or repeated `*` are invalid. The setting defaults to `[]` and is hot-reloadable: changes reproject retained rows and messages under an open overlay without deleting or re-emitting them, or moving the manual reading position.
+
+This filter changes only TUI presentation. It does not change event subscriptions or producer delivery. Plain CLI output is unaffected, and daemon delivery is unaffected; daemon clients receive global notifications only when they explicitly subscribe to the corresponding event.
+
+For catalog discovery, a successful provider result is merged into and committed to the safe snapshot before `models.updated` is published. For an admitted explicit refresh, the single aggregate `operation.message` with kind `model.catalog.refresh` follows the selected providers' successful `models.updated` publication attempts. An automatic successful provider load likewise publishes its per-provider update before its summary. Failed, cancelled, stale, or superseded discovery does not publish `models.updated`; an admitted explicit refresh still has one terminal summary. These are publisher-attempt ordering rules, not a replay or cross-topic delivery guarantee. `models.updated` is only a wake-up hint; read the catalog again to get model rows.
+
 ## TUI providers, daemon status APIs, and prompt distinction
 
 The top and bottom status bars are rendered in TUI builds. The plain line-oriented CLI does not render the status bars or per-turn footer. TUI bars can also use dynamic keys registered by extensions through the root `StatusBarRegistry`; callbacks are synchronous, receive the current `Scope` and optional focused `SessionId`, and must not perform I/O. Extensions publish `STATUS_BAR_UPDATED` when a provider value changes. See [Status bar providers](/developer/extensions#status-bar-providers).
