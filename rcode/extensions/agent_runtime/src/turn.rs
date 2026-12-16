@@ -27,7 +27,8 @@ use rcode_protocol::{
     LlmProvider, LlmRequest, LlmRequestHookPayload, LlmRequestSentEvent, LlmResponse,
     LlmResponseChunkEvent, LlmResponseCompletedEvent, LlmResponseHookPayload, LlmStreamEvent,
     LlmThinkingChunkEvent, ModelSpec, NativeContinuationCapability, NativeContinuationDialect,
-    OperationId, ProviderContinuation, ProviderRegistry, Role, SessionLease, SessionModelConfig,
+    OperationId, OperationSource, ProviderContinuation, ProviderRegistry, Role,
+    SessionLease, SessionModelConfig,
     ThinkingDisplay, TurnDisplayAnchor, PromptCacheCandidate, PromptCacheContext,
     TokenUsage, ToolCallRequest, ToolCallResult, ToolDefinition, ToolExecutor, ToolRegistry,
     TurnCompleteHookPayload, TurnCompletionStatus, TurnId, TurnInputHookPayload, TurnMetricsView,
@@ -172,7 +173,10 @@ enum LeaseAcquisition {
     Failed(String),
 }
 /// Immutable, turn-local correlation inherited by nested subagent scopes.
-pub(crate) struct TurnOperationContext(pub(crate) Option<OperationId>);
+pub(crate) struct TurnOperationContext {
+    pub(crate) operation_id: Option<OperationId>,
+    pub(crate) source: OperationSource,
+}
 
 
 /// Clears the active-turn pointer before its completion event and on every early exit.
@@ -594,9 +598,10 @@ impl RuntimeCore {
         operation_id: Option<&OperationId>,
     ) -> rcode_protocol::TurnCompletedEvent {
         let turn_scope = session.agent_scope.fork_pinned();
-        if let Err(error) = turn_scope.register_service(Arc::new(TurnOperationContext(
-            operation_id.cloned(),
-        ))) {
+        if let Err(error) = turn_scope.register_service(Arc::new(TurnOperationContext {
+            operation_id: operation_id.cloned(),
+            source: job.source,
+        })) {
             return self
                 .fail_session_turn(session, job, operation_id, error.to_string())
                 .await;
@@ -704,7 +709,7 @@ impl RuntimeCore {
                                     TurnOutcome::failed("session worker panicked")
                                 }
                             };
-                            if let Err(error) = settlement.settle_all().await {
+                            if let Err(error) = settlement.settle_all(&self.root).await {
                                 apply_settlement_failure(
                                     &mut outcome.status,
                                     &mut outcome.final_content,
@@ -767,7 +772,7 @@ impl RuntimeCore {
 
 
         if let Some(settlement) = settlement {
-            if let Err(error) = settlement.settle_all().await {
+            if let Err(error) = settlement.settle_all(&self.root).await {
                 apply_settlement_failure(
                     &mut payload.event.status,
                     &mut payload.event.final_content,

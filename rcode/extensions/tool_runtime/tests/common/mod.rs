@@ -12,7 +12,7 @@ use rcode_core::{
     CoreError, CoreResult, Extension, HookOutcome, Scope, ScopeId, HOOK_CONFIG_VALIDATE,
 };
 use rcode_protocol::{
-    keys, AgentContextState, AgentId, ContextMode, ParamType, ParameterSpec, SessionId,
+    keys, AgentContextState, AgentId, ContextMode, ParamType, ParameterSpec, SessionId, SessionMeta,
     SubagentResult, SubagentRoleInfo, SubagentSpec, SubagentSpawner, TokenUsage, Tool,
     ToolCallRequest, ToolCallResult, ToolDefinition, ToolExecutor, ToolRegistry,
     TurnCompletionStatus, TurnId, TurnState, WorkspacePolicy,
@@ -230,6 +230,26 @@ pub fn caller_with_policy(root: &Scope, policy: WorkspacePolicy) -> Scope {
     caller
 }
 
+pub fn caller_with_session_directory(
+    root: &Scope,
+    directory: Option<PathBuf>,
+) -> Scope {
+    let caller = caller(root);
+    caller.set_local(
+        &keys::SESSION_META,
+        SessionMeta {
+            session_id: SessionId::new("session-1"),
+            title: None,
+            directory,
+            created_at_ms: 1,
+            tags: Vec::new(),
+            metadata: Default::default(),
+            extra: Map::new(),
+        },
+    );
+    caller
+}
+
 pub fn policy(
     ancestor_roots: Vec<PathBuf>,
     workspace_root: PathBuf,
@@ -239,6 +259,7 @@ pub fn policy(
 ) -> WorkspacePolicy {
     WorkspacePolicy {
         ancestor_roots: ancestor_roots.into(),
+        base_directory: None,
         workspace_root,
         default_timeout_ms,
         max_output_bytes,
@@ -391,6 +412,7 @@ pub struct SpawnerMock {
     pub last_spec: Mutex<Option<SubagentSpec>>,
     pub roles: Mutex<Vec<SubagentRoleInfo>>,
     pub result: Mutex<Option<SubagentResult>>,
+    pub failure: Mutex<Option<String>>,
     pub started: Option<Arc<tokio::sync::Notify>>,
     pub release: Option<Arc<tokio::sync::Notify>>,
 }
@@ -411,6 +433,12 @@ impl SubagentSpawner for SpawnerMock {
         }
         if let Some(release) = &self.release {
             release.notified().await;
+        }
+        if let Some(message) = self.failure.lock().unwrap().take() {
+            return Err(CoreError::External {
+                extension: "test-subagent".to_string(),
+                message,
+            });
         }
         let preset = self.result.lock().unwrap().clone();
         Ok(preset.unwrap_or_else(|| SubagentResult {

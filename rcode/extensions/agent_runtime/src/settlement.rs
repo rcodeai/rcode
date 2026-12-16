@@ -3,7 +3,9 @@
 use crate::execution_metrics::ExecutionMetrics;
 use crate::util::{lock_or_recover, now_ms};
 use rcode_core::{CoreError, CoreResult, Scope, ScopeId};
-use rcode_protocol::{AgentId, DialogMessage, SessionLease, ToolCallRequest, ToolCallResult};
+use rcode_protocol::{
+    AgentId, DialogMessage, OperationMessage, SessionLease, ToolCallRequest, ToolCallResult,
+};
 use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
@@ -63,10 +65,31 @@ struct ToolBatchEntry {
     wakeup: Notify,
 }
 
-/// Inherited registry whose owned append futures outlive any nested caller that started them.
+enum ChildDiagnosticState {
+    Running,
+    Ready(Option<OperationMessage>),
+    Abandoned,
+    Settling,
+    Settled,
+}
+
+struct ChildDiagnosticEntry {
+    scope_lineage: Arc<[ScopeId]>,
+    cancellation_message: OperationMessage,
+    state: Mutex<ChildDiagnosticState>,
+}
+
+pub(crate) struct ChildDiagnostic {
+    registry: Arc<SettlementRegistry>,
+    entry: Arc<ChildDiagnosticEntry>,
+}
+
+
+/// Inherited registry whose owned append futures and child feedback outlive nested callers.
 pub(crate) struct SettlementRegistry {
     entries: Mutex<Vec<Arc<ToolBatchEntry>>>,
     appends: Mutex<Vec<Arc<StandaloneAppendEntry>>>,
+    child_diagnostics: Mutex<Vec<Arc<ChildDiagnosticEntry>>>,
 }
 
 /// Handle for the current turn-loop tool batch.
@@ -80,6 +103,7 @@ impl SettlementRegistry {
         Arc::new(Self {
             entries: Mutex::new(Vec::new()),
             appends: Mutex::new(Vec::new()),
+            child_diagnostics: Mutex::new(Vec::new()),
         })
     }
 
@@ -161,9 +185,30 @@ impl SettlementRegistry {
             entry,
         })
     }
+    pub(crate) fn enroll_child_diagnostic(
+        self: &Arc<Self>,
+        child_scope: &Scope,
+        cancellation_message: OperationMessage,
+    ) -> ChildDiagnostic {
+        let entry = Arc::new(ChildDiagnosticEntry {
+            // Exclude the child's own Turn Scope so its pre-hook settlement leaves this entry
+            // pending; ancestor scope-tree settlement still includes it.
+            scope_lineage: child_scope.lineage(),
+            cancellation_message,
+            state: Mutex::new(ChildDiagnosticState::Running),
+        });
+        lock_or_recover(&self.child_diagnostics).push(Arc::clone(&entry));
+        ChildDiagnostic {
+            registry: Arc::clone(self),
+            entry,
+        }
+    }
 
-    pub(crate) async fn settle_all(&self) -> CoreResult<()> {
-        self.settle_matching(|_| true, |_| true).await
+
+    pub(crate) async fn settle_all(&self, root_scope: &Scope) -> CoreResult<()> {
+        let result = self.settle_matching(|_| true, |_| true).await;
+        self.settle_child_diagnostics(|_| true, root_scope).await;
+        result
     }
 
     pub(crate) async fn settle_agent(&self, agent_id: &AgentId) -> CoreResult<()> {
@@ -174,13 +219,24 @@ impl SettlementRegistry {
         .await
     }
 
-    pub(crate) async fn settle_scope_tree(&self, scope: &Scope) -> CoreResult<()> {
+    pub(crate) async fn settle_scope_tree(
+        &self,
+        scope: &Scope,
+        root_scope: &Scope,
+    ) -> CoreResult<()> {
         let scope_id = scope.id();
-        self.settle_matching(
+        let result = self
+            .settle_matching(
+                |entry| entry.scope_lineage.contains(&scope_id),
+                |entry| entry.scope_lineage.contains(&scope_id),
+            )
+            .await;
+        self.settle_child_diagnostics(
             |entry| entry.scope_lineage.contains(&scope_id),
-            |entry| entry.scope_lineage.contains(&scope_id),
+            root_scope,
         )
-        .await
+        .await;
+        result
     }
 
     async fn settle_matching(
@@ -230,7 +286,76 @@ impl SettlementRegistry {
     fn remove_append(&self, entry: &Arc<StandaloneAppendEntry>) {
         lock_or_recover(&self.appends).retain(|candidate| !Arc::ptr_eq(candidate, entry));
     }
+    async fn settle_child_diagnostics(
+        &self,
+        matches_child: impl Fn(&ChildDiagnosticEntry) -> bool + Send,
+        root_scope: &Scope,
+    ) {
+        let entries = lock_or_recover(&self.child_diagnostics)
+            .iter()
+            .filter(|entry| matches_child(entry))
+            .cloned()
+            .collect::<Vec<_>>();
+        for entry in entries {
+            self.settle_child_diagnostic_entry(&entry, root_scope).await;
+        }
+    }
+
+    async fn settle_child_diagnostic_entry(
+        &self,
+        entry: &Arc<ChildDiagnosticEntry>,
+        root_scope: &Scope,
+    ) {
+        let message = {
+            let mut state = lock_or_recover(&entry.state);
+            let message = match &*state {
+                ChildDiagnosticState::Running
+                | ChildDiagnosticState::Settling
+                | ChildDiagnosticState::Settled => return,
+                ChildDiagnosticState::Ready(message) => message.clone(),
+                ChildDiagnosticState::Abandoned => Some(entry.cancellation_message.clone()),
+            };
+            *state = ChildDiagnosticState::Settling;
+            message
+        };
+        if let Some(message) = message {
+            if let Err(error) = message.publish(root_scope).await {
+                tracing::warn!(%error, "failed to publish child operation message");
+            }
+        }
+        *lock_or_recover(&entry.state) = ChildDiagnosticState::Settled;
+        self.remove_child_diagnostic(entry);
+    }
+
+    fn remove_child_diagnostic(&self, entry: &Arc<ChildDiagnosticEntry>) {
+        lock_or_recover(&self.child_diagnostics).retain(|candidate| !Arc::ptr_eq(candidate, entry));
+    }
 }
+
+impl ChildDiagnostic {
+    pub(crate) fn complete(&self, message: Option<OperationMessage>) {
+        let mut state = lock_or_recover(&self.entry.state);
+        if matches!(*state, ChildDiagnosticState::Running) {
+            *state = ChildDiagnosticState::Ready(message);
+        }
+    }
+
+    pub(crate) async fn settle(&self, root_scope: &Scope) {
+        self.registry
+            .settle_child_diagnostic_entry(&self.entry, root_scope)
+            .await;
+    }
+}
+
+impl Drop for ChildDiagnostic {
+    fn drop(&mut self) {
+        let mut state = lock_or_recover(&self.entry.state);
+        if matches!(*state, ChildDiagnosticState::Running) {
+            *state = ChildDiagnosticState::Abandoned;
+        }
+    }
+}
+
 
 
 impl ToolBatch {

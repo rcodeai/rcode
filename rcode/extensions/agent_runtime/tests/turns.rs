@@ -792,6 +792,7 @@ async fn multi_iteration_tool_loop_preserves_batch_and_history_order() {
         let store = MemoryStore::new();
         let policy = WorkspacePolicy {
             ancestor_roots: Arc::from(vec![PathBuf::from("sandbox-outer")]),
+            base_directory: None,
             workspace_root: PathBuf::from("sandbox-outer/project"),
             default_timeout_ms: 5_000,
             max_output_bytes: 4_096,

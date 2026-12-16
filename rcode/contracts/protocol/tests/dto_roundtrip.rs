@@ -59,6 +59,7 @@ fn sample_meta() -> SessionMeta {
     SessionMeta {
         session_id: SessionId::new("session-1"),
         title: Some("Protocol tests".to_string()),
+        directory: Some(PathBuf::from("/workspace/session")),
         created_at_ms: 1_700_000_000_000,
         tags: vec!["test".to_string(), "protocol".to_string()],
         metadata,
@@ -559,6 +560,7 @@ fn session_agent_and_turn_state_roundtrip() {
 
     assert_roundtrip(WorkspacePolicy {
         ancestor_roots: Arc::from(vec![PathBuf::from("/"), PathBuf::from("/workspace")]),
+        base_directory: Some(PathBuf::from("/workspace/session")),
         workspace_root: PathBuf::from("/workspace/project"),
         default_timeout_ms: 30_000,
         max_output_bytes: 65_536,
@@ -567,9 +569,48 @@ fn session_agent_and_turn_state_roundtrip() {
 }
 
 #[test]
+fn session_meta_directory_is_optional_and_legacy_json_decodes() {
+    let mut without_directory = sample_meta();
+    without_directory.directory = None;
+    let without_directory_json =
+        serde_json::to_value(&without_directory).expect("session metadata serializes");
+    assert!(
+        without_directory_json.get("directory").is_none(),
+        "an absent directory is omitted"
+    );
+    assert_eq!(
+        serde_json::from_value::<SessionMeta>(without_directory_json.clone())
+            .expect("session metadata without a directory deserializes"),
+        without_directory
+    );
+
+    let mut legacy_json = without_directory_json;
+    legacy_json
+        .as_object_mut()
+        .expect("session metadata is a JSON object")
+        .remove("directory");
+    assert_eq!(
+        serde_json::from_value::<SessionMeta>(legacy_json)
+            .expect("legacy session metadata without a directory deserializes"),
+        without_directory
+    );
+
+    let with_directory = sample_meta();
+    let with_directory_json =
+        serde_json::to_value(&with_directory).expect("session metadata serializes");
+    assert_eq!(with_directory_json["directory"], json!("/workspace/session"));
+    assert_eq!(
+        serde_json::from_value::<SessionMeta>(with_directory_json)
+            .expect("session metadata with a directory deserializes"),
+        with_directory
+    );
+}
+
+#[test]
 fn workspace_policy_ancestor_roots_are_a_required_root_first_json_array() {
     let policy = WorkspacePolicy {
         ancestor_roots: Arc::from(vec![PathBuf::from("/"), PathBuf::from("/workspace")]),
+        base_directory: Some(PathBuf::from("/workspace/session")),
         workspace_root: PathBuf::from("/workspace/project"),
         default_timeout_ms: 1_000,
         max_output_bytes: 4_096,
@@ -578,6 +619,7 @@ fn workspace_policy_ancestor_roots_are_a_required_root_first_json_array() {
 
     let encoded = serde_json::to_value(&policy).expect("WorkspacePolicy must serialize");
     assert_eq!(encoded["ancestor_roots"], json!(["/", "/workspace"]));
+    assert_eq!(encoded["base_directory"], json!("/workspace/session"));
 
     let decoded: WorkspacePolicy =
         serde_json::from_value(encoded).expect("WorkspacePolicy must deserialize");
@@ -585,6 +627,7 @@ fn workspace_policy_ancestor_roots_are_a_required_root_first_json_array() {
 
     let root_policy = WorkspacePolicy {
         ancestor_roots: Arc::from(Vec::new()),
+        base_directory: None,
         workspace_root: PathBuf::from("."),
         default_timeout_ms: 1_000,
         max_output_bytes: 4_096,
@@ -592,6 +635,10 @@ fn workspace_policy_ancestor_roots_are_a_required_root_first_json_array() {
     };
     let root_json = serde_json::to_value(&root_policy).expect("root policy serializes");
     assert_eq!(root_json["ancestor_roots"], json!([]));
+    assert!(
+        root_json.get("base_directory").is_none(),
+        "an absent base directory is omitted"
+    );
     assert_eq!(
         serde_json::from_value::<WorkspacePolicy>(root_json).expect("root policy deserializes"),
         root_policy
@@ -599,6 +646,7 @@ fn workspace_policy_ancestor_roots_are_a_required_root_first_json_array() {
 
     let dot_policy = WorkspacePolicy {
         ancestor_roots: Arc::from(vec![PathBuf::from(".")]),
+        base_directory: None,
         workspace_root: PathBuf::from("nested/work"),
         default_timeout_ms: 1_000,
         max_output_bytes: 4_096,
@@ -681,6 +729,7 @@ fn all_event_payloads_roundtrip() {
             turn_id: turn_id.clone(),
             input: "summarize the repository".to_string(),
             source_frontend: "frontend_cli".to_string(),
+            source: OperationSource::Internal,
             operation_id: Some(operation_id.clone()),
         },
         Some(operation_id),
@@ -822,6 +871,7 @@ fn all_event_payloads_roundtrip() {
         turn_id: turn_id.clone(),
         result: sample_result(),
         duration_ms: 12,
+        feedback: ToolFeedback::Standard,
     });
     assert_roundtrip(ToolBatchCompletedEvent {
         session_id: session_id.clone(),
@@ -1026,6 +1076,7 @@ fn empty_extension_slots_are_omitted_and_present_slots_roundtrip() {
     let bare_meta = SessionMeta {
         session_id: SessionId::new("session-2"),
         title: None,
+        directory: None,
         created_at_ms: 5,
         tags: Vec::new(),
         metadata: BTreeMap::new(),
@@ -1035,6 +1086,7 @@ fn empty_extension_slots_are_omitted_and_present_slots_roundtrip() {
     assert!(bare_json.get("tags").is_none());
     assert!(bare_json.get("metadata").is_none());
     assert!(bare_json.get("extra").is_none());
+    assert!(bare_json.get("directory").is_none());
     assert_roundtrip(bare_meta);
 }
 

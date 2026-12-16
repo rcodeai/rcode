@@ -21,6 +21,7 @@ use rcode_protocol::{
     LlmRequestSentEvent, LlmResponseCompletedEvent, SessionClosedEvent, SessionCreatedEvent,
     SessionId, SessionMeta, SubagentCompletedEvent, SubagentSpawnedEvent, TokenUsage,
     ToolCallCompletedEvent, ToolCallResult, TurnCompletedEvent, TurnCompletionStatus, TurnId,
+    ToolFeedback,
     TurnStartedEvent,
 };
 use rcode_config_contract::{
@@ -320,6 +321,7 @@ async fn publish_tool_completed(
                 turn_id: turn_id.clone(),
                 result: tool_result("gate-tool", false),
                 duration_ms,
+                feedback: ToolFeedback::Standard,
             },
         )
         .await
@@ -625,6 +627,7 @@ async fn observed_events_are_queryable_through_the_metrics_reader_service() {
                 session_id: session_id.clone(),
                 title: Some("test".to_string()),
                 created_at_ms: 1,
+                directory: None,
                 tags: Vec::new(),
                 metadata: std::collections::BTreeMap::new(),
                 extra: serde_json::Map::new(),
@@ -736,6 +739,7 @@ async fn observed_events_are_queryable_through_the_metrics_reader_service() {
             turn_id: turn_id.clone(),
             result: tool_result("call-1", false),
             duration_ms: 12,
+            feedback: ToolFeedback::Standard,
         },
     )
     .await
@@ -752,6 +756,7 @@ async fn observed_events_are_queryable_through_the_metrics_reader_service() {
             turn_id: turn_id.clone(),
             result: tool_result("call-2", true),
             duration_ms: 1_200,
+            feedback: ToolFeedback::Standard,
         },
     )
     .await
@@ -1639,6 +1644,7 @@ async fn session_close_keeps_metrics_queryable_and_clears_the_agent_tree() {
                     session_id: session_id.clone(),
                     title: None,
                     created_at_ms: 1,
+                    directory: None,
                     tags: Vec::new(),
                     metadata: std::collections::BTreeMap::new(),
                     extra: serde_json::Map::new(),
@@ -1851,6 +1857,7 @@ async fn publish_session_created(root: &Scope, session_id: &SessionId) {
                     session_id: session_id.clone(),
                     title: Some("checkpoint".to_string()),
                     created_at_ms: 1,
+                    directory: None,
                     tags: Vec::new(),
                     metadata: std::collections::BTreeMap::new(),
                     extra: serde_json::Map::new(),

@@ -5,7 +5,6 @@
 use crate::codec::{read_frame_with_epoch, EpochReader, FrameRead};
 use crate::outbound::OutboundQueue;
 use crate::status_api::{self, Bar};
-use crate::transport::ConnectionOrigin;
 use crate::{
     lock_or_recover, next_turn_id, AdmittedWork, DaemonInner, IngressAdmissionFailure, IngressGate,
     MonotonicClock, SOURCE_FRONTEND,
@@ -21,6 +20,7 @@ use rcode_protocol::{
     ActivityCompletedEvent, CommandCaller, CommandCompletionContext, CommandContext, CommandKind,
     CommandRegistry, FrontendPresentationEvent, LlmResponseChunkEvent,
     LlmResponseCompletedEvent, MetricsReader, ModelFieldPatch, ModelSpec, OperationContext,
+    OperationMessage, OperationSource,
     OperationId, OperationIdIssuer, OperationReloader, OperationResult, RegisteredCommand,
     SessionController, SessionCreatedEvent, SessionDeletedEvent, SessionId,
     SessionMetadataUpdatedEvent, SessionModelPatch, SessionStore, StatusBarRegistry,
@@ -61,6 +61,7 @@ pub(crate) struct ConnectionState {
     outbound: OutboundQueue,
     controls: mpsc::Sender<ForwardControl>,
     caller: Arc<CallerConnection>,
+    source: OperationSource,
 }
 
 #[derive(Default)]
@@ -80,9 +81,9 @@ struct CallerConnection {
 }
 
 impl CallerConnection {
-    fn new() -> Self {
+    fn new(source: OperationSource) -> Self {
         Self {
-            command_caller: AsyncMutex::new(CommandCaller::default()),
+            command_caller: AsyncMutex::new(CommandCaller::with_source(source)),
             preview: Mutex::new(PreviewGeneration {
                 next: Some(1),
                 ..PreviewGeneration::default()
@@ -192,8 +193,8 @@ impl RequestDelivery {
 }
 
 impl ConnectionState {
-    fn new(outbound: OutboundQueue, controls: mpsc::Sender<ForwardControl>) -> Self {
-        Self { outbound, controls, caller: Arc::new(CallerConnection::new()) }
+    fn new(outbound: OutboundQueue, controls: mpsc::Sender<ForwardControl>, source: OperationSource) -> Self {
+        Self { outbound, controls, caller: Arc::new(CallerConnection::new(source)), source }
     }
 }
 
@@ -204,13 +205,12 @@ pub(crate) async fn serve_connection<R, W>(
     reader: R,
     writer: W,
     setup_work: AdmittedWork,
-    origin: ConnectionOrigin,
 ) -> CoreResult<()>
 where
     R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin + Send + 'static,
 {
-    serve_connection_with_root(inner, scope.clone(), scope, reader, writer, setup_work, origin).await
+    serve_connection_with_root(inner, scope.clone(), scope, reader, writer, setup_work).await
 }
 
 /// Serves one NDJSON stream. Owner tasks are deliberately detached from peer lifetime.
@@ -221,7 +221,6 @@ pub(crate) async fn serve_connection_with_root<R, W>(
     reader: R,
     writer: W,
     setup_work: AdmittedWork,
-    origin: ConnectionOrigin,
 ) -> CoreResult<()>
 where
     R: AsyncRead + Unpin + Send + 'static,
@@ -236,7 +235,8 @@ where
     let subscriptions = ConnectionSubscriptions::subscribe(scope.event_bus())?;
     let outbound = OutboundQueue::new();
     let (control_tx, control_rx) = mpsc::channel(FORWARD_CONTROL_CAPACITY);
-    let state = Arc::new(ConnectionState::new(outbound.clone(), control_tx));
+    let source = OperationSource::rpc();
+    let state = Arc::new(ConnectionState::new(outbound.clone(), control_tx, source));
     inner.register_connection(&state);
     let mut forwarder = tokio::spawn(forward_events(
         Arc::clone(&state), subscriptions, control_rx, root_scope, ingress.clone(),
@@ -334,7 +334,7 @@ where
                         drop(work);
                         continue;
                     };
-                    let command_execution = if request.method == "command.execute" && request.id.is_some() {
+                    let command_execution = if request.method == "command.execute" {
                         let params_value = std::mem::replace(
                             &mut request.params,
                             Value::Object(serde_json::Map::new()),
@@ -342,16 +342,22 @@ where
                         let params = fixed_params::<ExecuteParams>(params_value);
                         let mut registry = None;
                         let mut caller_ticket = None;
+                        let mut caller_bound = false;
                         if let Ok(params) = &params {
-                            let effective = effective_command_registry(&scope, origin);
+                            let effective = effective_command_registry(&scope);
                             if let Ok(registry) = &effective {
-                                if input_targets_caller(registry, &params.input) {
+                                caller_bound = input_targets_caller(registry, &params.input);
+                                if caller_bound && request.id.is_some() {
                                     caller_ticket = Some(state.caller.reserve_ticket());
                                 }
                             }
                             registry = Some(effective);
                         }
-                        Some(CommandExecutionRequest { params, registry, caller_ticket })
+                        if request.id.is_none() && caller_bound {
+                            None
+                        } else {
+                            Some(CommandExecutionRequest { params, registry, caller_ticket })
+                        }
                     } else {
                         None
                     };
@@ -378,7 +384,6 @@ where
                             handler_state,
                             request_scope,
                             work,
-                            origin,
                             notification_barrier,
                             preview_generation,
                             command_execution,
@@ -477,7 +482,6 @@ async fn handle_request(
     state: Arc<ConnectionState>,
     scope: Scope,
     work: AdmittedWork,
-    origin: ConnectionOrigin,
     notification_barrier: Option<crate::outbound::NotificationBarrier>,
     preview_generation: Option<u64>,
     command_execution: Option<CommandExecutionRequest>,
@@ -491,7 +495,6 @@ async fn handle_request(
         request,
         &state,
         &scope,
-        origin,
         preview_generation,
         &delivery,
         command_execution,
@@ -644,23 +647,13 @@ fn strict_empty(params: Value) -> Result<(), RpcError> {
     if params.as_object().is_some_and(|object| object.is_empty()) { Ok(()) } else { Err(RpcError::invalid_params()) }
 }
 
-fn require_official_local(origin: ConnectionOrigin, method: &str) -> Result<(), RpcError> {
-    if is_local_only(method) && !origin.allows_local_status() { Err(RpcError::operation_failed(None)) } else { Ok(()) }
-}
-fn is_local_only(method: &str) -> bool {
-    matches!(method,
-        "session.stored.list" | "session.attach" | "turn.metrics.list" | "status.turn.get" |
-        "status.top.get" | "status.top.watch" | "status.top.unwatch" |
-        "status.bottom.get" | "status.bottom.watch" | "status.bottom.unwatch" |
-        "events.subscribe" | "events.unsubscribe")
-}
 
 fn operation_issuer(scope: &Scope) -> Result<Arc<OperationIdIssuer>, RpcError> {
     scope.service::<OperationIdIssuer>().ok_or_else(RpcError::internal)
 }
-fn operation_context(scope: &Scope) -> Result<(OperationId, OperationContext), RpcError> {
+fn operation_context(scope: &Scope, source: OperationSource) -> Result<(OperationId, OperationContext), RpcError> {
     let id = operation_issuer(scope)?.issue().map_err(|_| RpcError::internal())?;
-    Ok((id.clone(), OperationContext::new(id)))
+    Ok((id.clone(), OperationContext::new(id).with_source(source)))
 }
 fn operation_result_value<T: Serialize>(value: &OperationResult<T>) -> Result<Value, RpcError> {
     serde_json::to_value(value).map_err(|_| RpcError::internal())
@@ -678,7 +671,7 @@ struct SessionParams { session_id: SessionId }
 struct TurnStatusParams { session_id: SessionId, record_id: String }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct CreateParams { #[serde(default)] title: Option<String>, #[serde(default)] metadata: BTreeMap<String, String> }
+struct CreateParams { #[serde(default)] title: Option<String>, #[serde(default)] metadata: BTreeMap<String, String>, #[serde(default)] directory: Option<String> }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CloseParams { session_id: SessionId, #[serde(default)] reason: Option<String> }
@@ -723,14 +716,14 @@ enum SelectorScope { Session(SessionId), Global }
 #[derive(Clone)]
 struct Selector { scope: SelectorScope, events: Vec<EventName> }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum EventName { Created, Closed, Deleted, MetadataUpdated, TurnStarted, TurnCompleted, TurnChunk, TurnCallCompleted, Tool, Subagent, Activity, ConfigReloaded, ConfigReloadFailed, ConfigRestartRequired, StatusUpdated, FrontendPresentation }
+enum EventName { Created, Closed, Deleted, MetadataUpdated, TurnStarted, TurnCompleted, TurnChunk, TurnCallCompleted, Tool, Subagent, Activity, OperationMessage, ConfigReloaded, ConfigReloadFailed, ConfigRestartRequired, StatusUpdated, FrontendPresentation }
 impl EventName {
     fn as_str(self) -> &'static str { match self {
         Self::Created => "session.created", Self::Closed => "session.closed", Self::Deleted => "session.deleted",
         Self::MetadataUpdated => "session.metadata_updated", Self::TurnStarted => "session.turn.started",
         Self::TurnCompleted => "session.turn.completed", Self::TurnChunk => "turn.chunk",
         Self::TurnCallCompleted => "turn.call.completed", Self::Tool => "tool.event", Self::Subagent => "subagent.event",
-        Self::Activity => "activity.completed", Self::ConfigReloaded => "config.reloaded",
+        Self::Activity => "activity.completed", Self::OperationMessage => "operation.message", Self::ConfigReloaded => "config.reloaded",
         Self::ConfigReloadFailed => "config.reload.failed", Self::ConfigRestartRequired => "config.restart_required",
         Self::StatusUpdated => "status.updated", Self::FrontendPresentation => "frontend.presentation",
     } }
@@ -740,14 +733,14 @@ impl EventName {
             "session.metadata_updated" => Self::MetadataUpdated, "session.turn.started" => Self::TurnStarted,
             "session.turn.completed" => Self::TurnCompleted, "turn.chunk" => Self::TurnChunk,
             "turn.call.completed" => Self::TurnCallCompleted, "tool.event" => Self::Tool,
-            "subagent.event" => Self::Subagent, "activity.completed" => Self::Activity,
+            "subagent.event" => Self::Subagent, "activity.completed" => Self::Activity, "operation.message" => Self::OperationMessage,
             "config.reloaded" => Self::ConfigReloaded, "config.reload.failed" => Self::ConfigReloadFailed,
             "config.restart_required" => Self::ConfigRestartRequired, "status.updated" => Self::StatusUpdated,
             "frontend.presentation" => Self::FrontendPresentation,
             _ => return None,
         };
-        if global && !matches!(event, Self::Activity | Self::ConfigReloaded | Self::ConfigReloadFailed | Self::ConfigRestartRequired | Self::StatusUpdated) { return None; }
-        if !global && matches!(event, Self::ConfigReloaded | Self::ConfigReloadFailed | Self::ConfigRestartRequired) { return None; }
+        if global && !matches!(event, Self::Activity | Self::OperationMessage | Self::ConfigReloaded | Self::ConfigReloadFailed | Self::ConfigRestartRequired | Self::StatusUpdated) { return None; }
+        if !global && matches!(event, Self::ConfigReloaded | Self::ConfigReloadFailed | Self::ConfigRestartRequired | Self::OperationMessage) { return None; }
         Some(event)
     }
 }
@@ -784,18 +777,15 @@ async fn dispatch(
     request: RpcRequest,
     state: &ConnectionState,
     scope: &Scope,
-    origin: ConnectionOrigin,
     preview_generation: Option<u64>,
     delivery: &RequestDelivery,
     command_execution: Option<CommandExecutionRequest>,
 ) -> Result<Value, RpcError> {
     let RpcRequest { id, method, params } = request;
-    // Provenance is checked before control-notification elision, params, liveness, or services.
-    require_official_local(origin, &method)?;
     if id.is_none() && matches!(method.as_str(),
         "events.subscribe" | "events.unsubscribe" |
         "status.top.watch" | "status.bottom.watch" | "status.top.unwatch" | "status.bottom.unwatch" |
-        "command.list" | "command.complete" | "command.execute") {
+        "command.list" | "command.complete") {
         return Ok(Value::Null);
     }
 
@@ -819,8 +809,14 @@ async fn dispatch(
         "session.create" => {
             let params: CreateParams = fixed_params(params)?;
             let controller = session_controller(scope)?;
-            let (operation_id, operation) = operation_context(scope)?;
-            match controller.create_session(operation, params.title, Vec::new(), params.metadata).await {
+            let (operation_id, operation) = operation_context(scope, state.source)?;
+            match controller.create_session(
+                operation,
+                params.title,
+                Vec::new(),
+                params.metadata,
+                params.directory.map(std::path::PathBuf::from),
+            ).await {
                 Ok(result) => operation_result_value(&result),
                 Err(error) => Err(action_error(&operation_id, error)),
             }
@@ -843,7 +839,7 @@ async fn dispatch(
         "session.attach" => {
             let SessionParams { session_id } = fixed_params(params)?;
             let controller = session_controller(scope)?;
-            let (operation_id, operation) = operation_context(scope)?;
+            let (operation_id, operation) = operation_context(scope, state.source)?;
             match controller.attach_session(operation, &session_id).await {
                 Ok(result) => {
                     let outcome = status_api::project_attached_session(&result.outcome);
@@ -855,7 +851,7 @@ async fn dispatch(
         "session.close" => {
             let CloseParams { session_id, reason } = fixed_params(params)?;
             let controller = session_controller(scope)?;
-            let (operation_id, operation) = operation_context(scope)?;
+            let (operation_id, operation) = operation_context(scope, state.source)?;
             match controller.close_session(operation, &session_id, reason.unwrap_or_default()).await {
                 Ok(result) => operation_result_value(&result),
                 Err(error) => Err(action_error(&operation_id, error)),
@@ -865,7 +861,7 @@ async fn dispatch(
             let DeleteParams { session_id, confirm } = fixed_params(params)?;
             if !confirm { return Err(RpcError::invalid_params()); }
             let controller = session_controller(scope)?;
-            let (operation_id, operation) = operation_context(scope)?;
+            let (operation_id, operation) = operation_context(scope, state.source)?;
             match controller.delete_session_confirmed(operation, &session_id).await {
                 Ok(result) => operation_result_value(&result),
                 Err(error) => Err(action_error(&operation_id, error)),
@@ -887,7 +883,7 @@ async fn dispatch(
                 }
             };
             let controller = session_controller(scope)?;
-            let (operation_id, operation) = operation_context(scope)?;
+            let (operation_id, operation) = operation_context(scope, state.source)?;
             match controller.patch_session_model(operation, &session_id, SessionModelPatch { primary, fallbacks }).await {
                 Ok(result) => {
                     let result = OperationResult { operation_id: result.operation_id, outcome: result.outcome.meta };
@@ -899,7 +895,7 @@ async fn dispatch(
         "turn.submit" => {
             let SubmitParams { session_id, input } = fixed_params(params)?;
             let controller = session_controller(scope)?;
-            let (operation_id, operation) = operation_context(scope)?;
+            let (operation_id, operation) = operation_context(scope, state.source)?;
             let turn_id = next_turn_id();
             match controller.submit_turn_and_wait(operation, &session_id, turn_id, input, SOURCE_FRONTEND.to_string()).await {
                 Ok(result) => operation_result_value(&result),
@@ -909,7 +905,7 @@ async fn dispatch(
         "turn.cancel" => {
             let CancelParams { session_id, turn_id } = fixed_params(params)?;
             let controller = session_controller(scope)?;
-            let (operation_id, operation) = operation_context(scope)?;
+            let (operation_id, operation) = operation_context(scope, state.source)?;
             match controller.cancel_turn(operation, &session_id, turn_id.as_ref()).await {
                 Ok(result) => operation_result_value(&result),
                 Err(error) => Err(action_error(&operation_id, error)),
@@ -940,39 +936,28 @@ async fn dispatch(
         }
         "command.list" => {
             strict_empty(params)?;
-            let registry = effective_command_registry(scope, origin)?;
-            let specs = if scope.service::<CommandRegistry>().is_none() {
-                if origin.allows_local_status() {
-                    let config_name = rcode_config_command::config_command_spec().name;
-                    registry
-                        .specs()
-                        .into_iter()
-                        .filter(|spec| spec.name.as_str() == config_name.as_str())
-                        .collect()
-                } else {
-                    Vec::new()
-                }
-            } else {
-                registry.specs()
-            };
+            let registry = effective_command_registry(scope)?;
+            let specs = registry.specs();
             serde_json::to_value(specs).map_err(|_| RpcError::internal())
         }
-        "command.complete" => command_complete(scope, params, origin).await,
+        "command.complete" => command_complete(scope, params).await,
         "command.execute" => {
+            let Some(command_execution) = command_execution else {
+                return if id.is_none() { Ok(Value::Null) } else { Err(RpcError::internal()) };
+            };
             command_execute(
                 scope,
                 state,
-                origin,
                 preview_generation,
                 delivery,
-                command_execution.ok_or_else(RpcError::internal)?,
+                command_execution,
             )
             .await
         }
         "config.reload" => {
             strict_empty(params)?;
             let reloader = scope.service::<dyn OperationReloader>().ok_or_else(RpcError::internal)?;
-            let (operation_id, operation) = operation_context(scope)?;
+            let (operation_id, operation) = operation_context(scope, state.source)?;
             match reloader.reload_operation(operation).await {
                 Ok(result) => operation_result_value(&result),
                 Err(error) => Err(action_error(&operation_id, error)),
@@ -1002,36 +987,19 @@ fn session_controller(scope: &Scope) -> Result<Arc<dyn SessionController>, RpcEr
     scope.service::<dyn SessionController>().ok_or_else(RpcError::internal)
 }
 
-fn effective_command_registry(
-    scope: &Scope,
-    origin: ConnectionOrigin,
-) -> Result<CommandRegistry, RpcError> {
+fn effective_command_registry(scope: &Scope) -> Result<CommandRegistry, RpcError> {
     let registry = scope.service::<CommandRegistry>();
-    rcode_config_command::command_registry(registry.as_deref(), origin.allows_local_status())
+    rcode_config_command::command_registry(registry.as_deref())
         .map_err(|_| RpcError::internal())
 }
 
 async fn command_complete(
     scope: &Scope,
     params: Value,
-    origin: ConnectionOrigin,
 ) -> Result<Value, RpcError> {
     let CompleteParams { input, cursor, session_id } = fixed_params(params)?;
-    let registry = effective_command_registry(scope, origin)?;
-    let specs = if scope.service::<CommandRegistry>().is_none() {
-        if origin.allows_local_status() {
-            let config_name = rcode_config_command::config_command_spec().name;
-            registry
-                .specs()
-                .into_iter()
-                .filter(|spec| spec.name.as_str() == config_name.as_str())
-                .collect()
-        } else {
-            Vec::new()
-        }
-    } else {
-        registry.specs()
-    };
+    let registry = effective_command_registry(scope)?;
+    let specs = registry.specs();
     let sessions = if let Some(controller) = scope.service::<dyn SessionController>() {
         controller.list_active_sessions().await.map_err(|_| RpcError::internal())?
     } else if let Some(store) = scope.service::<dyn SessionStore>() {
@@ -1043,6 +1011,7 @@ async fn command_complete(
             focused: session_id.as_ref() == Some(&session.session_id),
             id: session.session_id,
             title: session.title,
+            directory: session.directory,
             busy: false,
         }).collect(),
         ..CommandCompletionContext::default()
@@ -1079,20 +1048,10 @@ fn input_targets_caller(registry: &CommandRegistry, input: &str) -> bool {
         .is_some_and(|command| matches!(command, RegisteredCommand::Caller(_)))
 }
 
-fn input_targets_config_command(input: &str) -> bool {
-    let spec = rcode_config_command::config_command_spec();
-    classify_command_name(input)
-        .filter(|classification| !classification.ambiguous)
-        .is_some_and(|classification| {
-            classification.decoded_name.as_str() == spec.name.as_str()
-                || spec.aliases.iter().any(|alias| alias == &classification.decoded_name)
-        })
-}
 
 async fn command_execute(
     scope: &Scope,
     state: &ConnectionState,
-    origin: ConnectionOrigin,
     preview_generation: Option<u64>,
     delivery: &RequestDelivery,
     execution: CommandExecutionRequest,
@@ -1102,9 +1061,6 @@ async fn command_execute(
     let service_registry = scope.service::<CommandRegistry>();
     let targets_caller = input_targets_caller(&registry, &input);
     if service_registry.is_none() && !targets_caller {
-        if !origin.allows_local_status() && input_targets_config_command(&input) {
-            return Err(RpcError::operation_failed(None));
-        }
         return Err(RpcError::internal());
     }
     let caller_turn = match execution.caller_ticket {
@@ -1131,7 +1087,7 @@ async fn command_execute(
             serde_json::to_value(output).map_err(|_| RpcError::internal())
         }
         CommandKind::Action => {
-            let (operation_id, operation) = operation_context(scope)?;
+            let (operation_id, operation) = operation_context(scope, state.source)?;
             match registry.execute(scope, Some(operation), &context, prepared).await {
                 Ok(outcome) => {
                     let result = OperationResult { operation_id, outcome };
@@ -1265,6 +1221,7 @@ struct ConnectionSubscriptions {
     status_updated: EventReceiver<StatusBarUpdatedEvent>,
     frontend_presentation: EventReceiver<FrontendPresentationEvent>,
     activity_completed: EventReceiver<ActivityCompletedEvent>,
+    operation_message: EventReceiver<OperationMessage>,
     config_reloaded: EventReceiver<ConfigReloadedEvent>,
     config_reload_failed: EventReceiver<ConfigReloadFailedEvent>,
     config_restart_required: EventReceiver<ConfigRestartRequiredEvent>,
@@ -1287,6 +1244,7 @@ impl ConnectionSubscriptions {
             status_updated: bus.subscribe_observer(&topics::STATUS_BAR_UPDATED, ScopeFilter::All)?,
             frontend_presentation: bus.subscribe_observer(&topics::FRONTEND_PRESENTATION, ScopeFilter::All)?,
             activity_completed: bus.subscribe_observer(&topics::ACTIVITY_COMPLETED, ScopeFilter::All)?,
+            operation_message: bus.subscribe_observer(&topics::OPERATION_MESSAGE, ScopeFilter::All)?,
             config_reloaded: bus.subscribe_observer(&TOPIC_CONFIG_RELOADED, ScopeFilter::All)?,
             config_reload_failed: bus.subscribe_observer(&TOPIC_CONFIG_RELOAD_FAILED, ScopeFilter::All)?,
             config_restart_required: bus.subscribe_observer(&TOPIC_CONFIG_RESTART_REQUIRED, ScopeFilter::All)?,
@@ -1310,6 +1268,7 @@ enum BusEvent {
     Status(EventEnvelope<StatusBarUpdatedEvent>),
     Presentation(EventEnvelope<FrontendPresentationEvent>),
     Activity(EventEnvelope<ActivityCompletedEvent>),
+    OperationMessage(EventEnvelope<OperationMessage>),
     ConfigReloaded(EventEnvelope<ConfigReloadedEvent>),
     ConfigReloadFailed(EventEnvelope<ConfigReloadFailedEvent>),
     ConfigRestartRequired(EventEnvelope<ConfigRestartRequiredEvent>),
@@ -1355,6 +1314,7 @@ async fn forward_events(
             event = subs.status_updated.recv() => event.map(|event| ForwardAction::Event(BusEvent::Status(event))),
             event = subs.frontend_presentation.recv() => event.map(|event| ForwardAction::Event(BusEvent::Presentation(event))),
             event = subs.activity_completed.recv() => event.map(|event| ForwardAction::Event(BusEvent::Activity(event))),
+            event = subs.operation_message.recv() => event.map(|event| ForwardAction::Event(BusEvent::OperationMessage(event))),
             event = subs.config_reloaded.recv() => event.map(|event| ForwardAction::Event(BusEvent::ConfigReloaded(event))),
             event = subs.config_reload_failed.recv() => event.map(|event| ForwardAction::Event(BusEvent::ConfigReloadFailed(event))),
             event = subs.config_restart_required.recv() => event.map(|event| ForwardAction::Event(BusEvent::ConfigRestartRequired(event))),
@@ -1474,7 +1434,11 @@ async fn install_selector(
             }
         }
     }
-    Ok(selector_value(selector))
+    let mut acknowledgement = selector_value(selector);
+    if selector.events.contains(&EventName::OperationMessage) {
+        acknowledgement["source_id"] = json!(state.source.to_string());
+    }
+    Ok(acknowledgement)
 }
 
 async fn publish_fence(scope: &Scope) -> CoreResult<u64> {
@@ -1599,6 +1563,27 @@ async fn handle_bus_event(
         BusEvent::Activity(event) => {
             let p = event.payload.as_ref();
             (event.id, event.scope_id, event.scope_lineage.to_vec(), EventName::Activity, p.session_id.clone(), json!({"operation_id":p.operation_id,"kind":p.kind,"status":p.status}), p.session_id.is_none(), false)
+        }
+        BusEvent::OperationMessage(event) => {
+            let message = event.payload.as_ref();
+            let mut payload = json!({
+                "source_id": message.source.to_string(),
+                "status": message.status,
+                "content": message.content,
+            });
+            if let Some(operation_id) = &message.operation_id {
+                payload["operation_id"] = json!(operation_id);
+            }
+            (
+                event.id,
+                event.scope_id,
+                event.scope_lineage.to_vec(),
+                EventName::OperationMessage,
+                None,
+                payload,
+                true,
+                false,
+            )
         }
         BusEvent::ConfigReloaded(event) => {
             let payload = event.payload.as_ref();
@@ -1864,6 +1849,7 @@ async fn drain_queued(
     drain!(subs.subagent_completed, SubagentCompleted);
     drain!(subs.status_updated, Status);
     drain!(subs.activity_completed, Activity);
+    drain!(subs.operation_message, OperationMessage);
     drain!(subs.config_reloaded, ConfigReloaded);
     drain!(subs.config_reload_failed, ConfigReloadFailed);
     drain!(subs.config_restart_required, ConfigRestartRequired);
@@ -1937,7 +1923,7 @@ mod tests {
         let session_scope = root.fork();
         let outbound = OutboundQueue::new();
         let (controls, _control_rx) = mpsc::channel(1);
-        let state = ConnectionState::new(outbound.clone(), controls);
+        let state = ConnectionState::new(outbound.clone(), controls, OperationSource::rpc());
         let mut sessions = HashMap::<SessionId, SessionRoutes>::new();
         let globals = HashMap::<EventName, GlobalRoute>::new();
         let mut watches = HashMap::<(Bar, SessionId), StatusWatch>::new();

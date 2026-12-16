@@ -2,8 +2,8 @@
 
 use rcode_core::{ConfigDocument, ConfigPath, Scope};
 use rcode_protocol::{
-    CommandContext, CommandKind, CommandRegistry, OperationContext, OperationIdIssuer,
-    StatusBarRegistry,
+    CommandContext, CommandKind, CommandRegistry, CommandTerminal, OperationContext,
+    OperationIdIssuer, StatusBarRegistry,
 };
 use serde_json::json;
 
@@ -58,6 +58,7 @@ async fn reload_command_triggers_reload_and_formats_pending_restart_paths() {
     );
     let prepared = registry.prepare("/reload").expect("prepare reload command");
     assert_eq!(prepared.kind(), CommandKind::Action);
+    assert_eq!(prepared.terminal(), CommandTerminal::Reload);
     let operation_id = OperationIdIssuer::new()
         .issue()
         .expect("issue reload operation ID");

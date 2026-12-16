@@ -1,10 +1,9 @@
 //! Local slash-command parsing (`CLI-ACC-01`).
 
 use rcode_core::CoreResult;
-use rcode_command_contract::{
-    close_command_spec, model_command_spec, new_command_spec, reload_command_spec,
-    sessions_command_spec,
-};
+use rcode_command_contract::{model_command_spec, new_command_spec, reload_command_spec};
+#[cfg(test)]
+use rcode_command_contract::new_session_arguments;
 use rcode_protocol::{
     parse_command, CommandArgCardinality, CommandArgKind, CommandArgSpec, CommandAlternative,
     CommandCandidateSource, CommandGrammar, CommandInputPolicy,
@@ -51,9 +50,6 @@ pub(crate) fn command_view(registry: Option<&CommandRegistry>, tui: bool) -> Com
     let mut registered_spellings = HashSet::new();
     match registry.map(CommandRegistry::specs) {
         Some(shared_specs) => {
-            let has_close = shared_specs.iter().any(|spec| {
-                spec.name == "/close" || spec.aliases.iter().any(|alias| alias == "/close")
-            });
             for mut shared in shared_specs {
                 let mut original_names = vec![shared.name.clone()];
                 original_names.append(&mut shared.aliases);
@@ -70,9 +66,6 @@ pub(crate) fn command_view(registry: Option<&CommandRegistry>, tui: bool) -> Com
                 shared.aliases = visible_names.iter().skip(1).cloned().collect();
                 registered_spellings.extend(visible_names);
                 specs.push(shared);
-            }
-            if !has_close {
-                specs.push(close_command_spec());
             }
         }
         None => {
@@ -95,8 +88,7 @@ pub(crate) fn command_view(registry: Option<&CommandRegistry>, tui: bool) -> Com
 /// Builds the single grammar source used by command parsing and TUI completion.
 ///
 /// Installed registry descriptors are authoritative for shared commands. Minimal local
-/// implementations are advertised only when no registry is installed; `/close` remains a
-/// parsed, explicitly unavailable command when an installed registry omits its handler.
+/// implementations are advertised only when no registry is installed.
 pub(crate) fn completion_specs(
     registry: Option<&CommandRegistry>,
     tui: bool,
@@ -276,13 +268,7 @@ fn conflicts_with_name(name: &str, existing: &[CommandSpec]) -> bool {
 
 fn local_command_specs(tui: bool) -> Vec<CommandSpec> {
     let mut specs = vec![
-        command_spec(
-            "/switch",
-            &[],
-            "/switch <id>",
-            "focus another session",
-            vec![vec![session_id_argument()]],
-        ),
+        session_command_spec(),
         command_spec(
             "/exit",
             &["/q"],
@@ -326,8 +312,6 @@ fn fallback_command_specs() -> Vec<CommandSpec> {
         ),
         rcode_config_command::config_command_spec(),
         new_command_spec(),
-        sessions_command_spec(),
-        close_command_spec(),
         model_command_spec(),
         reload_command_spec(),
     ]
@@ -350,6 +334,7 @@ fn command_spec(
                 .into_iter()
                 .map(|arguments| CommandAlternative {
                     arguments,
+                    options: Vec::new(),
                     input_policy: None,
                 })
                 .collect(),
@@ -357,6 +342,57 @@ fn command_spec(
         input_policy: CommandInputPolicy::default(),
     }
 }
+fn session_command_spec() -> CommandSpec {
+    command_spec(
+        "/session",
+        &[],
+        "/session {sw <session_id> | ls [current|all] | rm [<session_id>] confirm | rm}",
+        "switch, list, or delete sessions",
+        vec![
+            vec![session_action("sw"), session_id_argument()],
+            vec![session_action("ls")],
+            vec![session_action("ls"), session_scope_argument()],
+            vec![
+                session_action("rm"),
+                session_id_argument(),
+                confirmation_argument(),
+            ],
+            vec![session_action("rm"), confirmation_argument()],
+            vec![session_action("rm")],
+        ],
+    )
+}
+
+fn session_action(action: &str) -> CommandArgSpec {
+    argument(
+        "action",
+        CommandArgKind::Choice {
+            values: vec![action.to_string()],
+        },
+        CommandArgCardinality::Required,
+    )
+}
+
+fn session_scope_argument() -> CommandArgSpec {
+    argument(
+        "scope",
+        CommandArgKind::Choice {
+            values: vec!["current".to_string(), "all".to_string()],
+        },
+        CommandArgCardinality::Required,
+    )
+}
+
+fn confirmation_argument() -> CommandArgSpec {
+    argument(
+        "confirm",
+        CommandArgKind::Choice {
+            values: vec!["confirm".to_string()],
+        },
+        CommandArgCardinality::Required,
+    )
+}
+
 
 
 fn argument(
@@ -466,20 +502,20 @@ mod tests {
     #[test]
     fn effective_view_keeps_unshadowed_aliases_and_surface_precedence() {
         let registry = CommandRegistry::new();
-        let mut shared_switch = command_spec(
-            "/switch",
+        let mut shared_session = command_spec(
+            "/session",
             &["/quiet", "/alternate", "/q"],
-            "/switch, /q",
-            "shared switch",
+            "/session, /q",
+            "shared session",
             vec![Vec::new()],
         );
-        shared_switch.input_policy = CommandInputPolicy {
+        shared_session.input_policy = CommandInputPolicy {
             history: CommandHistory::Process,
             echo: false,
         };
         registry
             .register(std::sync::Arc::new(RegisteredTestCommand {
-                spec: shared_switch,
+                spec: shared_session,
             }))
             .unwrap();
         registry
@@ -498,7 +534,7 @@ mod tests {
         let switch = plain
             .specs()
             .iter()
-            .find(|spec| spec.summary == "shared switch")
+            .find(|spec| spec.summary == "shared session")
             .unwrap();
         assert_eq!(switch.name, "/quiet");
         assert_eq!(switch.aliases, vec!["/alternate".to_string()]);
@@ -515,11 +551,11 @@ mod tests {
         );
         assert!(plain.is_registered_spelling("/quiet"));
         assert!(plain.is_registered_spelling("/alternate"));
-        assert!(!plain.is_registered_spelling("/switch"));
+        assert!(!plain.is_registered_spelling("/session"));
         assert!(!plain.is_registered_spelling("/q"));
-        assert_eq!(registry.get("/quiet").unwrap().spec().name, "/switch");
+        assert_eq!(registry.get("/quiet").unwrap().spec().name, "/session");
         assert!(surface_help_specs(plain.specs())
-            .contains("/quiet (aliases: /alternate) — shared switch"));
+            .contains("/quiet (aliases: /alternate) — shared session"));
         assert!(plain.is_registered_spelling("/thinking"));
         assert!(plain.is_registered_spelling("/thinky"));
 
@@ -566,7 +602,11 @@ mod tests {
         assert!(fallback.contains(
             "/config [show [path] | status | set <path> <raw TOML> | unset <path> | save [confirm]] — inspect or edit configuration"
         ));
-        assert!(fallback.contains("/new [title] — create a new session"));
+        assert!(fallback.contains("/new [--dir <directory>] [title] — create a new session"));
+        assert!(fallback.contains("/session "));
+        assert!(!fallback.contains("/sessions"));
+        assert!(!fallback.contains("/switch"));
+        assert!(!fallback.contains("/close"));
         assert!(!fallback.contains("/thinking"));
 
         let fallback_tui = surface_help_specs(command_view(None, true).specs());
@@ -606,8 +646,7 @@ mod tests {
         let specs = fallback_specs();
         let canonical_specs = [
             new_command_spec(),
-            sessions_command_spec(),
-            close_command_spec(),
+
             model_command_spec(),
             reload_command_spec(),
         ];
@@ -618,12 +657,16 @@ mod tests {
             );
         }
 
-        let new = invocation(parse("/new alpha beta", &specs).unwrap());
+        let new = invocation(parse("/new alpha beta --dir /tmp/chats", &specs).unwrap());
         assert_eq!(new.arguments[0].name, "title");
         assert_eq!(new.arguments[0].value, "alpha beta");
-        assert!(invocation(parse("/sessions", &specs).unwrap())
+        let (title, directory) = new_session_arguments(&new);
+        assert_eq!(title.as_deref(), Some("alpha beta"));
+        assert_eq!(directory, Some(std::path::PathBuf::from("/tmp/chats")));
+        assert!(invocation(parse("/session ls", &specs).unwrap())
             .arguments
-            .is_empty());
+            .iter()
+            .any(|argument| argument.name == "action" && argument.value == "ls"));
         assert!(invocation(parse("/reload", &specs).unwrap())
             .arguments
             .is_empty());
@@ -676,31 +719,28 @@ mod tests {
             vec!["fallbacks"]
         );
 
-        let close_input = "/close session-";
-        let close_context = rcode_protocol::CommandCompletionContext {
+        let session_input = "/session sw session-";
+        let session_context = rcode_protocol::CommandCompletionContext {
             sessions: vec![rcode_protocol::CompletionSession {
                 id: rcode_protocol::SessionId("session-2".to_string()),
                 title: None,
+                directory: None,
                 focused: false,
                 busy: false,
             }],
             ..Default::default()
         };
-        let close_completion = rcode_protocol::complete_input(
-            close_input,
-            close_input.len(),
+        let session_completion = rcode_protocol::complete_input(
+            session_input,
+            session_input.len(),
             &specs,
-            &close_context,
+            &session_context,
         )
         .unwrap();
-        assert_eq!(
-            close_completion
-                .candidates
-                .iter()
-                .map(|candidate| candidate.label.as_str())
-                .collect::<Vec<_>>(),
-            vec!["session-2"]
-        );
+        let candidate = session_completion.candidates.first().unwrap();
+        assert_eq!(candidate.label, "session-2 — unknown");
+        assert_eq!(candidate.description, "session");
+        assert_eq!(candidate.insert_text, "session-2");
     }
 
     fn invocation(command: Command) -> CommandInvocation {
@@ -713,11 +753,14 @@ mod tests {
     #[test]
     fn parses_commands_through_the_protocol_grammar() {
         let specs = fallback_specs();
-        assert_eq!(parse("/exit", &specs).unwrap(), Command::Invocation(CommandInvocation {
-            command_name: "/exit".to_string(),
-            arguments: Vec::new(),
-        }));
-        assert_eq!(invocation(parse("/q", &specs).unwrap()).command_name, "/exit");
+        assert_eq!(
+            parse("/exit", &specs).unwrap(),
+            Command::Invocation(CommandInvocation {
+                command_name: "/exit".to_string(),
+                arguments: Vec::new(),
+                options: Vec::new(),
+            })
+        );
         assert_eq!(
             invocation(parse("/new my chat", &specs).unwrap()).arguments[0].value,
             "my chat"
@@ -849,43 +892,57 @@ mod tests {
             "/config unset",
             "/config save maybe",
             "/config show \"unfinished",
-            "/switch",
-            "/switch session-2 extra",
-            "/new \"unfinished",
-            "/new trailing\\",
-            "/close confirm session-2",
-            "/close session-2",
-            "/close session-2 confirm extra",
+            "/session",
+            "/session sw",
+            "/session ls invalid",
+            "/session rm session-2",
+            "/session rm session-2 confirm extra",
+            "/session rm confirm session-2",
+            "/switch session-2",
+            "/sessions",
+            "/close confirm",
         ] {
             assert!(parse(line, &specs).is_err(), "{line}");
         }
-        assert_eq!(
-            parse("/close confirm session-2", &specs).unwrap_err().to_string(),
-            parse("/close session-2 confirm extra", &specs)
-                .unwrap_err()
-                .to_string()
-        );
     }
 
     #[test]
-    fn close_grammar_accepts_only_focused_or_explicit_targets() {
+    fn session_grammar_accepts_only_supported_actions_and_targets() {
         let specs = fallback_specs();
-        let focused = invocation(parse("/close confirm", &specs).unwrap());
-        assert_eq!(focused.command_name, "/close");
-        assert_eq!(focused.arguments[0].name, "confirm");
-        assert_eq!(focused.arguments[0].value, "confirm");
+        let focused = invocation(parse("/session rm confirm", &specs).unwrap());
+        assert_eq!(focused.command_name, "/session");
+        assert_eq!(focused.arguments[0].name, "action");
+        assert_eq!(focused.arguments[0].value, "rm");
+        assert_eq!(focused.arguments[1].name, "confirm");
+        assert_eq!(focused.arguments[1].value, "confirm");
 
-        let explicit = invocation(parse("/close session-2 confirm", &specs).unwrap());
-        assert_eq!(explicit.arguments[0].name, "session_id");
-        assert_eq!(explicit.arguments[0].value, "session-2");
-        assert_eq!(explicit.arguments[1].name, "confirm");
-        assert_eq!(explicit.arguments[1].value, "confirm");
+        let explicit = invocation(parse("/session rm session-2 confirm", &specs).unwrap());
+        assert_eq!(explicit.arguments[0].value, "rm");
+        assert_eq!(explicit.arguments[1].name, "session_id");
+        assert_eq!(explicit.arguments[1].value, "session-2");
+        assert_eq!(explicit.arguments[2].name, "confirm");
+        assert_eq!(explicit.arguments[2].value, "confirm");
+
+        let ids = specs
+            .iter()
+            .find(|spec| spec.name == "/session")
+            .unwrap()
+            .grammar
+            .alternatives
+            .iter()
+            .flat_map(|alternative| &alternative.arguments)
+            .filter(|argument| argument.name == "session_id")
+            .collect::<Vec<_>>();
+        assert_eq!(ids.len(), 2);
+        assert!(ids.iter().all(|argument| {
+            argument.candidate_source == Some(CommandCandidateSource::Sessions)
+        }));
     }
 
     #[test]
     fn fallback_specs_are_used_only_without_a_registry() {
         let fallback = completion_specs(None, false);
-        for name in ["/config", "/new", "/sessions", "/model", "/reload"] {
+        for name in ["/config", "/new", "/session", "/model", "/reload"] {
             assert!(
                 fallback.iter().any(|spec| spec.name == name),
                 "missing fallback completion for {name}"
@@ -896,7 +953,8 @@ mod tests {
         let installed = completion_specs(Some(&registry), false);
         assert!(installed.iter().any(|spec| spec.name == "/help"));
         assert!(installed.iter().any(|spec| spec.name == "/config"));
-        for name in ["/new", "/sessions", "/model", "/reload"] {
+        assert!(installed.iter().any(|spec| spec.name == "/session"));
+        for name in ["/new", "/model", "/reload"] {
             assert!(
                 !installed.iter().any(|spec| spec.name == name),
                 "real registries must not widen with {name}"
@@ -914,10 +972,12 @@ mod tests {
             "openai/o3",
         ]);
 
-        let switch = invocation(parse("/switch \"session-2\"", &specs).unwrap());
-        assert_eq!(switch.arguments.len(), 1);
-        assert_eq!(switch.arguments[0].name, "session_id");
-        assert_eq!(switch.arguments[0].value, "session-2");
+        let switch = invocation(parse("/session sw \"session-2\"", &specs).unwrap());
+        assert_eq!(switch.arguments.len(), 2);
+        assert_eq!(switch.arguments[0].name, "action");
+        assert_eq!(switch.arguments[0].value, "sw");
+        assert_eq!(switch.arguments[1].name, "session_id");
+        assert_eq!(switch.arguments[1].value, "session-2");
     }
 
     #[cfg(feature = "tui")]

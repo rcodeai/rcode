@@ -6,10 +6,12 @@ mod provider_test_support;
 mod unix {
     use super::provider_test_support::{MockServer, Reply};
     use serde_json::{json, Value};
+    use std::net::SocketAddr;
     use std::path::{Path, PathBuf};
     use std::process::Stdio;
     use std::time::Duration;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
+    use tokio::net::TcpStream;
     use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
     const RESPONSE_TIMEOUT: Duration = Duration::from_secs(20);
@@ -87,7 +89,7 @@ mod unix {
             frame
         }
 
-        async fn request(&mut self, request: &[u8], expected_id: u64) -> Value {
+        async fn request_any(&mut self, request: &[u8], expected_id: u64) -> Value {
             self.stdin.write_all(request).await.expect("write JSON-RPC request");
             self.stdin.write_all(b"\n").await.expect("terminate JSON-RPC request");
             self.stdin.flush().await.expect("flush JSON-RPC request");
@@ -95,8 +97,6 @@ mod unix {
             loop {
                 let frame = self.read_frame().await;
                 if frame.get("id").and_then(Value::as_u64) == Some(expected_id) {
-                    assert!(frame.get("error").is_none(), "JSON-RPC error response: {frame}");
-                    assert!(frame.get("result").is_some(), "missing JSON-RPC result: {frame}");
                     return frame;
                 }
                 assert!(
@@ -108,6 +108,13 @@ mod unix {
                     "unexpected JSON-RPC notification: {frame}"
                 );
             }
+        }
+
+        async fn request(&mut self, request: &[u8], expected_id: u64) -> Value {
+            let frame = self.request_any(request, expected_id).await;
+            assert!(frame.get("error").is_none(), "JSON-RPC error response: {frame}");
+            assert!(frame.get("result").is_some(), "missing JSON-RPC result: {frame}");
+            frame
         }
 
         async fn notifications_since(
@@ -217,6 +224,539 @@ mod unix {
         }
     }
 
+    struct TcpDaemon {
+        child: Child,
+    }
+
+    impl TcpDaemon {
+        async fn spawn(home: &Path, tmpdir: &Path, config: &Path) -> Self {
+            let mut command = daemon_command(home, tmpdir, Some(config), &[]);
+            command
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            let child = command.spawn().expect("spawn TCP daemon");
+            Self { child }
+        }
+
+        async fn terminate(mut self) {
+            let pid = self.child.id().expect("daemon process is still running").to_string();
+            let shutdown_deadline = tokio::time::Instant::now() + SHUTDOWN_TIMEOUT;
+            let mut signal_command = Command::new("/bin/kill");
+            signal_command
+                .env_clear()
+                .args(["-TERM", pid.as_str()])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
+            let signal_output = tokio::time::timeout(RESPONSE_TIMEOUT, signal_command.output())
+                .await
+                .expect("signal command did not exit within the timeout")
+                .expect("wait for signal command");
+            assert!(
+                signal_output.status.success(),
+                "kill -TERM failed for daemon pid {pid}: {}",
+                String::from_utf8_lossy(&signal_output.stderr)
+            );
+
+            let status = tokio::time::timeout_at(shutdown_deadline, self.child.wait())
+                .await
+                .expect("daemon did not shut down")
+                .expect("wait for daemon");
+            assert_eq!(status.code(), Some(0), "daemon exited with {status}");
+        }
+    }
+
+    struct TcpJsonRpcClient {
+        reader: BufReader<tokio::net::tcp::OwnedReadHalf>,
+        writer: tokio::net::tcp::OwnedWriteHalf,
+    }
+
+    impl TcpJsonRpcClient {
+        async fn connect(addr: SocketAddr) -> Self {
+            let stream = tokio::time::timeout(RESPONSE_TIMEOUT, async {
+                loop {
+                    if let Ok(stream) = TcpStream::connect(addr).await {
+                        return stream;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("timed out waiting for the TCP daemon listener");
+            let (reader, writer) = stream.into_split();
+            Self {
+                reader: BufReader::new(reader),
+                writer,
+            }
+        }
+
+        async fn request(
+            &mut self,
+            id: u64,
+            method: &str,
+            params: Value,
+        ) -> (Value, Vec<Value>) {
+            let request = serde_json::to_vec(&json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": method,
+                "params": params,
+            }))
+            .expect("encode JSON-RPC request");
+            self.writer.write_all(&request).await.expect("write JSON-RPC request");
+            self.writer.write_all(b"\n").await.expect("terminate JSON-RPC request");
+            self.writer.flush().await.expect("flush JSON-RPC request");
+
+            let mut notifications = Vec::new();
+            loop {
+                let frame = self.read_frame().await;
+                if frame.get("id").and_then(Value::as_u64) == Some(id) {
+                    assert!(frame.get("error").is_none(), "JSON-RPC error response: {frame}");
+                    assert!(frame.get("result").is_some(), "missing JSON-RPC result: {frame}");
+                    return (frame, notifications);
+                }
+                assert!(
+                    frame.get("id").is_none(),
+                    "unexpected JSON-RPC response before id {id}: {frame}"
+                );
+                notifications.push(frame);
+            }
+        }
+
+        async fn read_frame(&mut self) -> Value {
+            let mut line = String::new();
+            let bytes = tokio::time::timeout(RESPONSE_TIMEOUT, self.reader.read_line(&mut line))
+                .await
+                .expect("timed out waiting for JSON-RPC frame")
+                .expect("read daemon TCP stream");
+            assert_ne!(bytes, 0, "daemon closed the TCP connection");
+            parse_jsonrpc_line(&line)
+        }
+
+        async fn next_notification(&mut self) -> Value {
+            let frame = self.read_frame().await;
+            assert!(frame.get("id").is_none(), "unexpected JSON-RPC response: {frame}");
+            assert!(
+                frame.get("method").and_then(Value::as_str).is_some(),
+                "invalid JSON-RPC notification: {frame}"
+            );
+            frame
+        }
+
+        async fn operation_message(
+            &mut self,
+            mut notifications: Vec<Value>,
+            operation_id: &str,
+        ) -> Value {
+            while notifications.is_empty() {
+                notifications.push(self.next_notification().await);
+            }
+            assert_eq!(notifications.len(), 1, "{notifications:?}");
+            let notification = notifications.pop().expect("one operation.message notification");
+            assert_eq!(notification["method"].as_str(), Some("operation.message"));
+            assert_eq!(
+                notification["params"]["operation_id"].as_str(),
+                Some(operation_id)
+            );
+            notification
+        }
+    }
+
+    fn write_tcp_config(path: &Path, log_file: &Path, port: u16) {
+        write_config_with_transport(
+            path,
+            log_file,
+            &format!("type = \"tcp_loopback\", port = {port}"),
+        );
+    }
+
+    fn assert_operation_message(
+        notification: &Value,
+        operation_id: &str,
+        source_id: &str,
+        private_title: &str,
+    ) {
+        assert_eq!(notification["method"].as_str(), Some("operation.message"));
+        let params = notification["params"]
+            .as_object()
+            .expect("operation.message params object");
+        let mut keys = params.keys().map(String::as_str).collect::<Vec<_>>();
+        keys.sort_unstable();
+        assert_eq!(keys, ["content", "operation_id", "source_id", "status"]);
+        assert_eq!(params["operation_id"].as_str(), Some(operation_id));
+        assert_eq!(params["source_id"].as_str(), Some(source_id));
+        assert_eq!(params["status"].as_str(), Some("succeeded"));
+
+        let content = params["content"]
+            .as_str()
+            .expect("operation.message safe content");
+        assert!(!content.contains(private_title));
+        let lower = content.to_ascii_lowercase();
+        for pronoun in [
+            "i", "me", "my", "mine", "we", "us", "our", "you", "your", "yours",
+            "yourself", "self", "viewer", "is_self",
+        ] {
+            assert!(
+                !lower
+                    .split(|character: char| !character.is_ascii_alphanumeric() && character != '_')
+                    .any(|word| word == pronoun),
+                "server message contains viewer-relative wording: {content}"
+            );
+        }
+    }
+
+
+    // DMN-API-03 / PROTO-API-03 / PROTO-API-12: global operation messages preserve owner source.
+    #[tokio::test]
+    async fn global_operation_messages_keep_rpc_source_and_typed_results_explicit() {
+        let temp = tempfile::tempdir().expect("create isolated operation-message directory");
+        let home = temp.path().join("home");
+        let tmpdir = temp.path().join("tmp");
+        std::fs::create_dir_all(&home).expect("create temporary HOME");
+        std::fs::create_dir_all(&tmpdir).expect("create temporary TMPDIR");
+        let config = temp.path().join("rcode.toml");
+        let log_file = temp.path().join("observability.log");
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0))
+            .expect("reserve ephemeral loopback port");
+        let port = listener.local_addr().expect("read ephemeral TCP port").port();
+        drop(listener);
+        write_tcp_config(&config, &log_file, port);
+
+        let provider = MockServer::start(vec![provider_reply("auto-created turn reply")]).await;
+        let base_url = serde_json::to_string(&format!("{}/v1", provider.base_url()))
+            .expect("serialize loopback provider URL for TOML");
+        append_config(
+            &config,
+            &format!(
+                "\n[agent_runtime]\nauto_create_session = true\n\
+                 [llm_providers.providers.openai]\nkind = \"openai_compat\"\nbase_url = {base_url}\n"
+            ),
+        );
+
+
+        let daemon = TcpDaemon::spawn(&home, &tmpdir, &config).await;
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        let mut first = TcpJsonRpcClient::connect(addr).await;
+        let mut second = TcpJsonRpcClient::connect(addr).await;
+
+        let (unsubscribed_create, create_notifications) = first
+            .request(
+                1,
+                "session.create",
+                json!({"title": "before explicit subscription", "metadata": {}}),
+            )
+            .await;
+        assert_eq!(unsubscribed_create["id"], json!(1));
+        assert!(create_notifications.is_empty(), "actions do not enroll connections");
+        let (unsubscribed_health, health_notifications) =
+            second.request(1, "health", json!({})).await;
+        assert_eq!(unsubscribed_health["id"], json!(1));
+        assert!(health_notifications.is_empty(), "unsubscribed connections receive no events");
+
+        let subscribe_params = json!({"global": true, "events": ["operation.message"]});
+        let (first_subscription, first_notifications) = first
+            .request(2, "events.subscribe", subscribe_params.clone())
+            .await;
+        assert!(first_notifications.is_empty(), "subscriptions do not replay earlier events");
+        let first_source_id = first_subscription["result"]["source_id"]
+            .as_str()
+            .expect("operation.message subscription returns its connection source_id")
+            .to_owned();
+        assert!(first_source_id.starts_with("rpc:"));
+
+        let (repeated_subscription, repeated_notifications) = first
+            .request(3, "events.subscribe", subscribe_params.clone())
+            .await;
+        assert!(repeated_notifications.is_empty());
+        assert_eq!(
+            repeated_subscription["result"]["source_id"].as_str(),
+            Some(first_source_id.as_str()),
+            "a connection keeps the same source_id across subscriptions"
+        );
+
+        let (second_subscription, second_notifications) =
+            second.request(2, "events.subscribe", subscribe_params).await;
+        assert!(second_notifications.is_empty(), "subscriptions do not replay earlier events");
+        let second_source_id = second_subscription["result"]["source_id"]
+            .as_str()
+            .expect("operation.message subscription returns its connection source_id")
+            .to_owned();
+        assert!(second_source_id.starts_with("rpc:"));
+        assert_ne!(first_source_id, second_source_id);
+
+        let private_title = "private operation result title";
+        let (created, first_notifications) = first
+            .request(
+                4,
+                "session.create",
+                json!({"title": private_title, "metadata": {"custom": "preserved"}}),
+            )
+            .await;
+        assert_eq!(created["id"], json!(4), "the initiating JSON-RPC ID is preserved");
+        let result = &created["result"];
+        let operation_id = result["operation_id"]
+            .as_str()
+            .expect("session.create retains its typed operation envelope");
+        assert!(!operation_id.is_empty());
+        let outcome = &result["outcome"];
+        let session_id = outcome["session_id"]
+            .as_str()
+            .expect("typed SessionMeta result retains session_id");
+        assert!(!session_id.is_empty());
+        assert_eq!(outcome["title"].as_str(), Some(private_title));
+        assert_eq!(outcome["metadata"]["custom"].as_str(), Some("preserved"));
+
+        let first_message = first
+            .operation_message(first_notifications, operation_id)
+            .await;
+        let second_message = second.operation_message(Vec::new(), operation_id).await;
+        assert_eq!(
+            first_message, second_message,
+            "all subscribers receive the same neutral operation source"
+        );
+        assert_operation_message(
+            &first_message,
+            operation_id,
+            &first_source_id,
+            private_title,
+        );
+
+        let new_title = "command private title marker";
+        let new_input = format!("/new \"{new_title}\"");
+        let (new_action, new_notifications) = first
+            .request(5, "command.execute", json!({"input": new_input}))
+            .await;
+        assert_eq!(new_action["id"], json!(5));
+        let new_result = &new_action["result"];
+        let new_operation_id = new_result["operation_id"]
+            .as_str()
+            .expect("/new action retains its operation envelope");
+        assert_ne!(new_operation_id, operation_id);
+        assert_eq!(new_result["outcome"]["is_error"], json!(false));
+        assert!(
+            new_result["outcome"]["content"].as_str().is_some(),
+            "/new keeps its typed CommandOutput result"
+        );
+        let first_new_message = first
+            .operation_message(new_notifications, new_operation_id)
+            .await;
+        let second_new_message = second
+            .operation_message(Vec::new(), new_operation_id)
+            .await;
+        assert_eq!(first_new_message, second_new_message);
+        assert_operation_message(
+            &first_new_message,
+            new_operation_id,
+            &first_source_id,
+            new_title,
+        );
+
+        let (listed, list_notifications) = first.request(6, "session.list", json!({})).await;
+        assert!(list_notifications.is_empty());
+        let command_session_id = listed["result"]
+            .as_array()
+            .expect("session.list returns typed session metadata")
+            .iter()
+            .find(|session| session["title"].as_str() == Some(new_title))
+            .and_then(|session| session["session_id"].as_str())
+            .expect("/new creates a session with its requested title")
+            .to_owned();
+
+        let model_input = "/model \"openai/gpt-4.1:high\" \"anthropic/claude-sonnet-4\" openai/o3";
+        let (model_action, model_notifications) = first
+            .request(
+                7,
+                "command.execute",
+                json!({"input": model_input, "session_id": command_session_id}),
+            )
+            .await;
+        assert_eq!(model_action["id"], json!(7));
+        let model_result = &model_action["result"];
+        let model_operation_id = model_result["operation_id"]
+            .as_str()
+            .expect("/model action retains its operation envelope");
+        assert_ne!(model_operation_id, new_operation_id);
+        assert_eq!(model_result["outcome"]["is_error"], json!(false));
+        assert!(
+            model_result["outcome"]["content"].as_str().is_some(),
+            "/model keeps its typed CommandOutput result"
+        );
+        let first_model_message = first
+            .operation_message(model_notifications, model_operation_id)
+            .await;
+        let second_model_message = second
+            .operation_message(Vec::new(), model_operation_id)
+            .await;
+        assert_eq!(first_model_message, second_model_message);
+        assert_operation_message(
+            &first_model_message,
+            model_operation_id,
+            &first_source_id,
+            model_input,
+        );
+
+        let (modeled_sessions, modeled_notifications) =
+            first.request(8, "session.list", json!({})).await;
+        assert!(modeled_notifications.is_empty());
+        let modeled_session = modeled_sessions["result"]
+            .as_array()
+            .expect("session.list returns typed session metadata")
+            .iter()
+            .find(|session| session["session_id"].as_str() == Some(command_session_id.as_str()))
+            .expect("model action leaves its session live");
+        assert_eq!(
+            modeled_session["metadata"]["model"].as_str(),
+            Some("openai/gpt-4.1:high")
+        );
+        assert_eq!(
+            modeled_session["metadata"]["model_fallbacks"].as_str(),
+            Some("anthropic/claude-sonnet-4,openai/o3")
+        );
+
+        let unknown_session_id = "unknown-session-private-target";
+        let private_reason = "private-close-reason-marker";
+        let (unknown_close, close_notifications) = first
+            .request(
+                9,
+                "session.close",
+                json!({"session_id": unknown_session_id, "reason": private_reason}),
+            )
+            .await;
+        assert_eq!(unknown_close["id"], json!(9));
+        let close_result = &unknown_close["result"];
+        let close_operation_id = close_result["operation_id"]
+            .as_str()
+            .expect("unknown session.close retains its operation envelope");
+        assert_eq!(close_result["outcome"]["closed"], json!(false));
+        let first_close_message = first
+            .operation_message(close_notifications, close_operation_id)
+            .await;
+        let second_close_message = second
+            .operation_message(Vec::new(), close_operation_id)
+            .await;
+        assert_eq!(first_close_message, second_close_message);
+        let close_params = first_close_message["params"]
+            .as_object()
+            .expect("unknown close operation.message params");
+        let mut close_keys = close_params.keys().map(String::as_str).collect::<Vec<_>>();
+        close_keys.sort_unstable();
+        assert_eq!(close_keys, ["content", "operation_id", "source_id", "status"]);
+        assert_eq!(
+            close_params["operation_id"].as_str(),
+            Some(close_operation_id)
+        );
+        assert_eq!(close_params["source_id"].as_str(), Some(first_source_id.as_str()));
+        assert_eq!(close_params["status"].as_str(), Some("no_op"));
+        let close_content = close_params["content"]
+            .as_str()
+            .expect("safe target-free unknown-close summary");
+        for private_value in [
+            unknown_session_id,
+            private_reason,
+            private_title,
+            new_title,
+        ] {
+            assert!(
+                !close_content.contains(private_value),
+                "unknown-close summary leaked private value {private_value:?}: {close_content}"
+            );
+        }
+
+        let auto_created_marker = "private7";
+        let (turn, turn_notifications) = first
+            .request(
+                10,
+                "turn.submit",
+                json!({
+                    "session_id": auto_created_marker,
+                    "input": "Answer briefly."
+                }),
+            )
+            .await;
+        assert_eq!(turn["id"], json!(10));
+        assert!(turn_notifications.is_empty(), "turn.submit does not publish operation.message");
+        let turn_result = &turn["result"];
+        let turn_operation_id = turn_result["operation_id"]
+            .as_str()
+            .expect("turn.submit retains its typed operation envelope");
+        let turn_outcome = &turn_result["outcome"];
+        assert_eq!(turn_outcome["operation_id"].as_str(), Some(turn_operation_id));
+        assert_eq!(turn_outcome["session_id"].as_str(), Some(auto_created_marker));
+        assert_eq!(turn_outcome["status"].as_str(), Some("completed"));
+        assert_eq!(
+            turn_outcome["final_content"].as_str(),
+            Some("auto-created turn reply")
+        );
+
+        let (successful_close, close_notifications) = first
+            .request(
+                11,
+                "session.close",
+                json!({"session_id": auto_created_marker}),
+            )
+            .await;
+        assert_eq!(successful_close["id"], json!(11));
+        let close_result = &successful_close["result"];
+        let close_operation_id = close_result["operation_id"]
+            .as_str()
+            .expect("successful session.close retains its operation envelope");
+        assert_eq!(close_result["outcome"]["closed"], json!(true));
+        let first_successful_close_message = first
+            .operation_message(close_notifications, close_operation_id)
+            .await;
+        let second_successful_close_message = second
+            .operation_message(Vec::new(), close_operation_id)
+            .await;
+        assert_eq!(
+            first_successful_close_message,
+            second_successful_close_message
+        );
+        let successful_close_params = first_successful_close_message["params"]
+            .as_object()
+            .expect("successful close operation.message params");
+        assert_eq!(
+            successful_close_params["operation_id"].as_str(),
+            Some(close_operation_id)
+        );
+        assert_eq!(
+            successful_close_params["source_id"].as_str(),
+            Some(first_source_id.as_str())
+        );
+        assert_eq!(
+            successful_close_params["status"].as_str(),
+            Some("succeeded")
+        );
+        let successful_close_content = successful_close_params["content"]
+            .as_str()
+            .expect("successful close summary");
+        assert!(!successful_close_content.is_empty());
+        let second_successful_close_content = second_successful_close_message["params"]["content"]
+            .as_str()
+            .expect("second subscriber receives the successful close summary");
+        for (recipient, content) in [
+            ("first", successful_close_content),
+            ("second", second_successful_close_content),
+        ] {
+            assert!(
+                !content.contains(auto_created_marker),
+                "successful close summary leaked the caller-supplied session ID to {recipient}: {content}"
+            );
+        }
+
+
+
+        let (_, first_late_notifications) = first.request(12, "health", json!({})).await;
+        let (_, second_late_notifications) = second.request(3, "health", json!({})).await;
+        assert!(first_late_notifications.is_empty());
+        assert!(second_late_notifications.is_empty());
+        drop(first);
+        drop(second);
+        daemon.terminate().await;
+    }
+
+
     fn parse_jsonrpc_line(line: &str) -> Value {
         let frame: Value = serde_json::from_str(line)
             .unwrap_or_else(|error| panic!("non-JSON line on daemon stdout ({error}): {line}"));
@@ -249,6 +789,10 @@ mod unix {
     }
 
     fn write_config(path: &Path, log_file: &Path) {
+        write_config_with_transport(path, log_file, "type = \"stdio_ndjson\"");
+    }
+
+    fn write_config_with_transport(path: &Path, log_file: &Path, transport: &str) {
         let log_file = serde_json::to_string(&log_file.to_string_lossy())
             .expect("serialize log file path for TOML");
         std::fs::write(
@@ -256,7 +800,7 @@ mod unix {
             format!(
                 concat!(
                     "[frontend.daemon]\n",
-                    "transport = {{ type = \"stdio_ndjson\" }}\n",
+                    "transport = {{ {transport} }}\n",
                     "max_connections = 64\n",
                     "max_frame_bytes = 1048576\n",
                     "max_requests_per_second = 20\n",
@@ -269,7 +813,8 @@ mod unix {
                     "[observability]\n",
                     "log_file = {}\n"
                 ),
-                log_file
+                log_file,
+                transport = transport
             ),
         )
         .expect("write temporary daemon config");
@@ -722,6 +1267,215 @@ mod unix {
         assert_eq!(reload["result"]["status"].as_str(), Some("Unchanged"), "{reload}");
         let jsonl_stdout = jsonl.terminate("-TERM").await;
         assert_response_ids(&jsonl_stdout, &[1, 2, 3]);
+    }
+
+    #[tokio::test]
+    async fn session_creation_direct_rpc_and_shared_new_command_preserve_directories() {
+        let temp = tempfile::tempdir().expect("create isolated session-directory fixture");
+        let home = temp.path().join("home");
+        let tmpdir = temp.path().join("tmp");
+        std::fs::create_dir_all(&home).expect("create temporary HOME");
+        std::fs::create_dir_all(&tmpdir).expect("create temporary TMPDIR");
+        let config = temp.path().join("rcode.toml");
+        let log_file = temp.path().join("observability.log");
+        write_config(&config, &log_file);
+
+        let rpc_directory = tmpdir.join("explicit rpc directory");
+        let long_directory = tmpdir.join("long command directory");
+        let short_directory = tmpdir.join("short command directory");
+        for directory in [&rpc_directory, &long_directory, &short_directory] {
+            std::fs::create_dir_all(directory).expect("create requested session directory");
+        }
+        let rpc_directory_resolved =
+            std::fs::canonicalize(&rpc_directory).expect("canonicalize RPC session directory");
+        let long_directory_resolved =
+            std::fs::canonicalize(&long_directory).expect("canonicalize long command directory");
+        let short_directory_resolved =
+            std::fs::canonicalize(&short_directory).expect("canonicalize short command directory");
+        let default_directory =
+            std::fs::canonicalize(&tmpdir).expect("canonicalize daemon working directory");
+        let directory_text = |directory: &Path| {
+            directory
+                .to_str()
+                .expect("session directory is UTF-8")
+                .to_owned()
+        };
+        let encode_request = |id: u64, method: &str, params: Value| {
+            serde_json::to_vec(&json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": method,
+                "params": params
+            }))
+            .expect("encode JSON-RPC request")
+        };
+
+        let mut daemon = StdioDaemon::spawn(&home, &tmpdir, Some(&config), &[]).await;
+
+        let default_request =
+            encode_request(1, "session.create", json!({ "title": "RPC default", "metadata": {} }));
+        let default = daemon.request(&default_request, 1).await;
+        let default_operation = assert_operation_envelope(&default).to_owned();
+        let default_session_id = default["result"]["outcome"]["session_id"]
+            .as_str()
+            .expect("default session.create outcome includes session_id")
+            .to_owned();
+        let explicit_request = encode_request(
+            2,
+            "session.create",
+            json!({
+                "title": "RPC explicit",
+                "metadata": {},
+                "directory": directory_text(&rpc_directory)
+            }),
+        );
+        let explicit = daemon.request(&explicit_request, 2).await;
+        let explicit_operation = assert_operation_envelope(&explicit).to_owned();
+        let explicit_session_id = explicit["result"]["outcome"]["session_id"]
+            .as_str()
+            .expect("explicit session.create outcome includes session_id")
+            .to_owned();
+
+        let long_input = format!(
+            "/new --dir \"{}\" \"long title\"",
+            directory_text(&long_directory)
+        );
+        let long_request =
+            encode_request(3, "command.execute", json!({ "input": long_input }));
+        let long = daemon.request(&long_request, 3).await;
+        let long_operation = assert_operation_envelope(&long).to_owned();
+        assert_eq!(long["result"]["outcome"]["is_error"], json!(false));
+
+        let short_input = format!(
+            "/new \"short title\" -d \"{}\"",
+            directory_text(&short_directory)
+        );
+        let short_request =
+            encode_request(4, "command.execute", json!({ "input": short_input }));
+        let short = daemon.request(&short_request, 4).await;
+        let short_operation = assert_operation_envelope(&short).to_owned();
+        assert_eq!(short["result"]["outcome"]["is_error"], json!(false));
+
+        let owner_ids = vec![
+            default_operation,
+            explicit_operation,
+            long_operation,
+            short_operation,
+        ];
+        for index in 0..owner_ids.len() {
+            assert!(
+                owner_ids[index + 1..].iter().all(|operation_id| {
+                    operation_id != &owner_ids[index]
+                }),
+                "each session action returns its own operation ID"
+            );
+        }
+
+        let missing_directory = tmpdir.join("missing session directory");
+        let invalid_request = encode_request(
+            5,
+            "session.create",
+            json!({
+                "title": "invalid directory",
+                "metadata": {},
+                "directory": directory_text(&missing_directory)
+            }),
+        );
+        let invalid = daemon.request_any(&invalid_request, 5).await;
+        assert_eq!(invalid["error"]["code"], json!(-32000));
+        assert_eq!(invalid["error"]["message"], json!("Operation failed"));
+        let invalid_operation = invalid["error"]["data"]["operation_id"]
+            .as_str()
+            .expect("invalid session.create retains its owner operation ID");
+        assert!(
+            owner_ids
+                .iter()
+                .all(|operation_id| operation_id != invalid_operation)
+        );
+
+        let listed = daemon
+            .request(
+                &encode_request(6, "session.list", json!({})),
+                6,
+            )
+            .await;
+        let sessions = listed["result"]
+            .as_array()
+            .expect("session.list returns active sessions");
+        assert_eq!(sessions.len(), 4, "invalid directory creates no live session");
+        let long_session_id = sessions
+            .iter()
+            .find(|session| session["title"] == json!("long title"))
+            .and_then(|session| session["session_id"].as_str())
+            .expect("/new --dir session appears in session.list")
+            .to_owned();
+        let short_session_id = sessions
+            .iter()
+            .find(|session| session["title"] == json!("short title"))
+            .and_then(|session| session["session_id"].as_str())
+            .expect("/new -d session appears in session.list")
+            .to_owned();
+        let expected = [
+            (
+                default_session_id.as_str(),
+                "RPC default",
+                default_directory.as_path(),
+            ),
+            (
+                explicit_session_id.as_str(),
+                "RPC explicit",
+                rpc_directory_resolved.as_path(),
+            ),
+            (
+                long_session_id.as_str(),
+                "long title",
+                long_directory_resolved.as_path(),
+            ),
+            (
+                short_session_id.as_str(),
+                "short title",
+                short_directory_resolved.as_path(),
+            ),
+        ];
+        for (session_id, title, directory) in expected {
+            let session = sessions
+                .iter()
+                .find(|session| session["session_id"].as_str() == Some(session_id))
+                .expect("created session is listed");
+            let directory = directory_text(directory);
+            assert_eq!(session["title"].as_str(), Some(title));
+            assert_eq!(session["directory"].as_str(), Some(directory.as_str()));
+
+            let meta_path = home
+                .join(".rcode")
+                .join("local")
+                .join("sessions")
+                .join(session_id)
+                .join("data")
+                .join("meta.json");
+            let meta: Value = serde_json::from_slice(
+                &std::fs::read(&meta_path).expect("read persisted session metadata"),
+            )
+            .expect("parse persisted session metadata");
+            assert_eq!(meta["directory"].as_str(), Some(directory.as_str()));
+        }
+
+        let session_store = home.join(".rcode").join("local").join("sessions");
+        let stored_directories = std::fs::read_dir(&session_store)
+            .expect("read session store")
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+            .count();
+        assert_eq!(stored_directories, 4, "invalid directory creates no store entry");
+        assert!(owner_ids.iter().all(|operation_id| !operation_id.is_empty()));
+
+        let stdout = daemon.terminate("-TERM").await;
+        let response_ids = stdout
+            .iter()
+            .map(|line| parse_jsonrpc_line(line))
+            .filter_map(|frame| frame.get("id").and_then(Value::as_u64))
+            .collect::<Vec<_>>();
+        assert_eq!(response_ids, vec![1, 2, 3, 4, 5, 6]);
     }
 
     // DMN-API-03 / PROTO-API-12: direct action results and explicit activity routes are independent.

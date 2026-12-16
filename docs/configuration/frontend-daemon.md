@@ -89,4 +89,4 @@ Each schedule requires `id` (string), `session_id` (string), `interval_secs` (in
 
 For daemon startup instructions, JSON-RPC methods, and client examples, see the [daemon preset guide](/presets/daemon). The [configuration overview](/configuration/) explains environment overrides and reload behavior.
 
-The shared `/config` command is also available through daemon `command.list`, `command.complete`, and `command.execute` when the connection has official local transport provenance. It is a caller-bound command, not a separate editor RPC; see the [daemon protocol guide](/presets/daemon) for transport permissions, private presentations, and confirmation behavior.
+The shared `/config` command is available through daemon `command.list`, `command.complete`, and `command.execute` on every accepted stream, whether configured or injected. It is a caller-bound command, not a separate editor RPC; the daemon does not authenticate peers, so expose its endpoints only to processes you trust. Save confirmation remains private to the invoking connection; see the [daemon preset guide](/presets/daemon) for presentations and confirmation behavior.

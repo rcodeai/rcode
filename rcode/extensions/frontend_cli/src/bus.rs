@@ -1,12 +1,13 @@
 //! Scoped event subscriptions consumed by the interactive frontend (`CLI-API-03`).
 
 use rcode_core::{
-    ConfigReloadFailedEvent, ConfigReloadedEvent, CoreError, CoreResult, DeliveryMode,
+    ConfigReloadedEvent, CoreError, CoreResult, DeliveryMode,
     EventEnvelope, EventReceiver, EventTopic, Scope, ScopeFilter, ScopeId,
 };
 use rcode_protocol::topics;
 use rcode_protocol::{
     ActivityCompletedEvent, FrontendOutputDisplayEvent, FrontendPresentationEvent, LlmErrorEvent, LlmResponseChunkEvent,
+    OperationMessage,
     LlmResponseCompletedEvent, SessionClosedEvent, SessionCreatedEvent, SessionDeletedEvent,
     SessionMetadataUpdatedEvent, SessionMeta, StatusBarUpdatedEvent, SubagentCompletedEvent,
     SubagentSpawnedEvent, ToolCallCompletedEvent, ToolCallStartedEvent, ToolOutputChunkEvent,
@@ -42,8 +43,8 @@ pub(crate) enum BusEvent {
     SubagentCompleted(Arc<SubagentCompletedEvent>),
     OutputDisplay(Arc<FrontendOutputDisplayEvent>, String),
     FrontendPresentation(Arc<FrontendPresentationEvent>),
-    ConfigReloaded(Arc<ConfigReloadedEvent>),
-    ConfigReloadFailed,
+    ConfigReloaded,
+    OperationMessage(Arc<OperationMessage>),
 }
 
 impl BusEvent {
@@ -69,9 +70,9 @@ impl BusEvent {
             | Self::SessionClosed(_)
             | Self::SessionDeleted(_)
             | Self::ActivityCompleted(_)
+            | Self::OperationMessage(_)
             | Self::FrontendPresentation(_)
-            | Self::ConfigReloaded(_)
-            | Self::ConfigReloadFailed => None,
+            | Self::ConfigReloaded => None,
         }
     }
 }
@@ -381,6 +382,50 @@ fn partition_child_answer_events(
     *events = unrelated;
 }
 
+fn order_child_answers_before_terminals(
+    mut events: Vec<SequencedBusEvent>,
+) -> Vec<SequencedBusEvent> {
+    events.sort_by_key(|event| event.id);
+    let mut terminal_index = 0;
+    while terminal_index < events.len() {
+        if !is_scoped_child_terminal(&events[terminal_index]) {
+            terminal_index += 1;
+            continue;
+        }
+        let BusEvent::SubagentCompleted(payload) = &events[terminal_index].event else {
+            unreachable!("scoped child terminals are subagent completions");
+        };
+        let session_id = payload.session_id.clone();
+        let child_agent_id = payload.child_agent_id.clone();
+        let child_scope = events[terminal_index].scope_id;
+        let mut child_answers = Vec::new();
+        let mut index = 0;
+        while index < events.len() {
+            if index != terminal_index
+                && is_child_answer_event(
+                    &events[index],
+                    &session_id,
+                    &child_agent_id,
+                    child_scope,
+                )
+            {
+                let event = events.remove(index);
+                if index < terminal_index {
+                    terminal_index -= 1;
+                }
+                child_answers.push(event);
+            } else {
+                index += 1;
+            }
+        }
+        child_answers.sort_by_key(|event| event.id);
+        let child_answer_count = child_answers.len();
+        events.splice(terminal_index..terminal_index, child_answers);
+        terminal_index += child_answer_count + 1;
+    }
+    events
+}
+
 fn is_scoped_child_terminal(event: &SequencedBusEvent) -> bool {
     matches!(&event.event, BusEvent::SubagentCompleted(_))
         && event.scope_lineage.last().copied() == Some(event.scope_id)
@@ -404,6 +449,7 @@ struct DomainStreams {
     turn_started: EventReceiver<TurnStartedEvent>,
     turn_completed: EventReceiver<TurnCompletedEvent>,
     activity_completed: EventReceiver<ActivityCompletedEvent>,
+    operation_message: EventReceiver<OperationMessage>,
     status_bar_updated: EventReceiver<rcode_protocol::StatusBarUpdatedEvent>,
     llm_chunk: EventReceiver<LlmResponseChunkEvent>,
     llm_completed: EventReceiver<LlmResponseCompletedEvent>,
@@ -416,7 +462,6 @@ struct DomainStreams {
     output_display: EventReceiver<FrontendOutputDisplayEvent>,
     frontend_presentation: EventReceiver<FrontendPresentationEvent>,
     config_reloaded: EventReceiver<ConfigReloadedEvent>,
-    config_reload_failed: EventReceiver<ConfigReloadFailedEvent>,
     lifecycle_heads: LifecycleHeads,
 }
 /// Pre-subscribed receivers for every topic the frontend renders (`CLI-API-01`).
@@ -429,6 +474,7 @@ pub(crate) struct EventStreams {
     pending_child_terminal: Option<SequencedBusEvent>,
     child_answer_prefix: VecDeque<SequencedBusEvent>,
     staged_child_answers: StagedAnswerEvents,
+    pending_ready_events: VecDeque<SequencedBusEvent>,
 }
 
 impl EventStreams {
@@ -447,29 +493,120 @@ impl EventStreams {
             pending_child_terminal: None,
             child_answer_prefix: VecDeque::new(),
             staged_child_answers: StagedAnswerEvents::default(),
+            pending_ready_events: VecDeque::new(),
         })
     }
-    /// Drains every ready reliable lifecycle receiver in event order, including staged TUI heads.
-    pub(crate) async fn try_next_lifecycle(
+    /// Drains a finite, envelope-ordered snapshot through the latest ready operation message.
+    pub(crate) async fn drain_operation_messages(
         &mut self,
-    ) -> CoreResult<Option<SequencedBusEvent>> {
-        #[cfg(feature = "tui")]
-        {
-            self.domain.fill_lifecycle_heads().await;
-            self.domain.lifecycle_heads.transfer_to(&mut self.heads);
-            if let Some(event) = self.heads.pop_min_lifecycle() {
-                return Ok(Some(event));
+    ) -> CoreResult<Vec<SequencedBusEvent>> {
+        let messages = self.domain.operation_message.drain_observer_snapshot()
+            .expect("operation.message uses broadcast delivery");
+        let Some(cutoff) = messages.iter().map(|envelope| envelope.id).max() else {
+            return Ok(Vec::new());
+        };
+
+        let mut ready = messages
+            .into_iter()
+            .map(|envelope| {
+                sequence_event(envelope, |payload, _, _| BusEvent::OperationMessage(payload))
+            })
+            .collect::<Vec<_>>();
+        let mut pending = Vec::new();
+        while let Some(event) = self.pending_ready_events.pop_front() {
+            if event.id <= cutoff {
+                ready.push(event);
+            } else {
+                pending.push(event);
             }
         }
-        self.domain.try_next_lifecycle().await
-    }
-    /// Drains ready value-free activity completions at an admitted operation boundary.
-    pub(crate) async fn try_next_activity_completed(
-        &mut self,
-    ) -> Option<SequencedBusEvent> {
-        self.domain.try_next_activity_completed().await
-    }
+        while let Some(event) = self.next_pending_child_delivery() {
+            if event.id <= cutoff {
+                ready.push(event);
+            } else {
+                pending.push(event);
+            }
+        }
+        while let Some(event) = self.domain.lifecycle_heads.pop_min() {
+            if event.id <= cutoff {
+                ready.push(event);
+            } else {
+                pending.push(event);
+            }
+        }
+        #[cfg(feature = "tui")]
+        {
+            while let Some(event) = self.heads.pop_min() {
+                if event.id <= cutoff {
+                    ready.push(event);
+                } else {
+                    pending.push(event);
+                }
+            }
+            while let Some(event) = self.staged_child_answers.chunks.pop_front() {
+                if event.id <= cutoff {
+                    ready.push(event);
+                } else {
+                    pending.push(event);
+                }
+            }
+            while let Some(event) = self.staged_child_answers.completed.pop_front() {
+                if event.id <= cutoff {
+                    ready.push(event);
+                } else {
+                    pending.push(event);
+                }
+            }
+            while let Some(event) = self.staged_child_answers.thinking.pop_front() {
+                if event.id <= cutoff {
+                    ready.push(event);
+                } else {
+                    pending.push(event);
+                }
+            }
+        }
+        #[cfg(not(feature = "tui"))]
+        {
+            while let Some(event) = self.staged_child_answers.chunks.pop_front() {
+                if event.id <= cutoff {
+                    ready.push(event);
+                } else {
+                    pending.push(event);
+                }
+            }
+            while let Some(event) = self.staged_child_answers.completed.pop_front() {
+                if event.id <= cutoff {
+                    ready.push(event);
+                } else {
+                    pending.push(event);
+                }
+            }
+        }
 
+        let incomplete = self.domain.drain_ready_before(cutoff, &mut ready, &mut pending).await;
+        #[cfg(feature = "tui")]
+        let incomplete = {
+            let lagged_before = self.llm_thinking.lagged_count();
+            append_ready_through(
+                &mut self.llm_thinking,
+                cutoff,
+                &mut ready,
+                &mut pending,
+                |payload, _, _| BusEvent::LlmThinking(payload),
+            )
+            .await;
+            incomplete || self.llm_thinking.lagged_count() > lagged_before
+        };
+        for event in &mut ready {
+            if is_scoped_child_terminal(event) {
+                event.transcript_snapshot_lagged |= incomplete;
+            }
+        }
+        ready = order_child_answers_before_terminals(ready);
+        pending.sort_by_key(|event| event.id);
+        self.pending_ready_events.extend(pending);
+        Ok(ready)
+    }
 
     /// Awaits the next event across all subscribed topics.
     ///
@@ -479,6 +616,13 @@ impl EventStreams {
     pub(crate) async fn next(&mut self) -> CoreResult<Option<SequencedBusEvent>> {
         loop {
             if let Some(event) = self.next_pending_child_delivery() {
+                return Ok(Some(event));
+            }
+            if let Some(event) = self.pending_ready_events.pop_front() {
+                if is_scoped_child_terminal(&event) {
+                    self.stage_child_terminal(event);
+                    continue;
+                }
                 return Ok(Some(event));
             }
             let event = self
@@ -507,6 +651,13 @@ impl EventStreams {
     pub(crate) async fn next(&mut self) -> CoreResult<Option<SequencedBusEvent>> {
         loop {
             if let Some(event) = self.next_pending_child_delivery() {
+                return Ok(Some(event));
+            }
+            if let Some(event) = self.pending_ready_events.pop_front() {
+                if is_scoped_child_terminal(&event) {
+                    self.stage_child_terminal(event);
+                    continue;
+                }
                 return Ok(Some(event));
             }
             if !self.heads.is_empty() {
@@ -543,6 +694,26 @@ impl EventStreams {
             self.fill_heads().await;
             return Ok(Some(self.heads.pop_min().expect("an acquired transcript head is queued")));
         }
+    }
+    /// Drains every ready reliable lifecycle receiver in event order, including staged TUI heads.
+    pub(crate) async fn try_next_lifecycle(
+        &mut self,
+    ) -> CoreResult<Option<SequencedBusEvent>> {
+        #[cfg(feature = "tui")]
+        {
+            self.domain.fill_lifecycle_heads().await;
+            self.domain.lifecycle_heads.transfer_to(&mut self.heads);
+            if let Some(event) = self.heads.pop_min_lifecycle() {
+                return Ok(Some(event));
+            }
+        }
+        self.domain.try_next_lifecycle().await
+    }
+    /// Drains ready value-free activity completions at an admitted operation boundary.
+    pub(crate) async fn try_next_activity_completed(
+        &mut self,
+    ) -> Option<SequencedBusEvent> {
+        self.domain.try_next_activity_completed().await
     }
     fn next_pending_child_delivery(&mut self) -> Option<SequencedBusEvent> {
         self.child_answer_prefix
@@ -686,6 +857,11 @@ impl DomainStreams {
     /// Subscribes to required non-thinking topics (`CLI-API-01`).
     fn subscribe(scope: &Scope) -> CoreResult<Self> {
         let bus = scope.event_bus();
+        let root_scope_id = scope
+            .lineage()
+            .first()
+            .copied()
+            .expect("scope lineage contains a root");
         Ok(Self {
             session_created: bus.subscribe(&topics::SESSION_CREATED, ScopeFilter::All)?,
             session_closed: bus.subscribe(&topics::SESSION_CLOSED, ScopeFilter::All)?,
@@ -697,6 +873,10 @@ impl DomainStreams {
             )?,
             turn_completed: bus.subscribe(&topics::SESSION_TURN_COMPLETED, ScopeFilter::All)?,
             activity_completed: bus.subscribe(&topics::ACTIVITY_COMPLETED, ScopeFilter::All)?,
+            operation_message: bus.subscribe(
+                &topics::OPERATION_MESSAGE,
+                ScopeFilter::Exact(root_scope_id),
+            )?,
             status_bar_updated: bus.subscribe(&topics::STATUS_BAR_UPDATED, ScopeFilter::All)?,
             llm_chunk: bus.subscribe(&topics::LLM_RESPONSE_CHUNK, ScopeFilter::All)?,
             llm_completed: bus.subscribe(&topics::LLM_RESPONSE_COMPLETED, ScopeFilter::All)?,
@@ -711,8 +891,6 @@ impl DomainStreams {
             frontend_presentation: bus
                 .subscribe(&topics::FRONTEND_PRESENTATION, ScopeFilter::All)?,
             config_reloaded: bus.subscribe(&rcode_core::TOPIC_CONFIG_RELOADED, ScopeFilter::All)?,
-            config_reload_failed: bus
-                .subscribe(&rcode_core::TOPIC_CONFIG_RELOAD_FAILED, ScopeFilter::All)?,
             lifecycle_heads: LifecycleHeads::default(),
         })
     }
@@ -849,14 +1027,16 @@ impl DomainStreams {
                 .ok_or_else(|| closed("frontend.presentation")),
             envelope = self.config_reloaded.recv() => envelope
                 .map(|envelope| {
-                    sequence_event(envelope, |payload, _, _| BusEvent::ConfigReloaded(payload))
+                    sequence_event(envelope, |_, _, _| BusEvent::ConfigReloaded)
                 })
                 .ok_or_else(|| closed("config.reloaded")),
-            envelope = self.config_reload_failed.recv() => envelope
+            envelope = self.operation_message.recv() => envelope
                 .map(|envelope| {
-                    sequence_event(envelope, |_, _, _| BusEvent::ConfigReloadFailed)
+                    sequence_event(envelope, |payload, _, _| {
+                        BusEvent::OperationMessage(payload)
+                    })
                 })
-                .ok_or_else(|| closed("config.reload.failed")),
+                .ok_or_else(|| closed("operation.message")),
         }?;
         let is_lifecycle = matches!(
             &event.event,
@@ -883,6 +1063,169 @@ impl DomainStreams {
         try_recv(&mut self.activity_completed).await.map(|envelope| {
             sequence_event(envelope, |payload, _, _| BusEvent::ActivityCompleted(payload))
         })
+    }
+    async fn drain_ready_before(
+        &mut self,
+        cutoff: u64,
+        ready: &mut Vec<SequencedBusEvent>,
+        pending: &mut Vec<SequencedBusEvent>,
+    ) -> bool {
+        let chunk_lagged_before = self.llm_chunk.lagged_count();
+        let completed_lagged_before = self.llm_completed.lagged_count();
+        append_ready_through(
+            &mut self.session_created,
+            cutoff,
+            ready,
+            pending,
+            |payload, _, _| BusEvent::SessionCreated(payload),
+        )
+        .await;
+        append_ready_through(
+            &mut self.session_closed,
+            cutoff,
+            ready,
+            pending,
+            |payload, _, _| BusEvent::SessionClosed(payload),
+        )
+        .await;
+        append_ready_through(
+            &mut self.session_deleted,
+            cutoff,
+            ready,
+            pending,
+            |payload, _, _| BusEvent::SessionDeleted(payload),
+        )
+        .await;
+        append_ready_through(
+            &mut self.session_metadata_updated,
+            cutoff,
+            ready,
+            pending,
+            |payload, _, _| BusEvent::SessionMetadataUpdated(payload.meta.clone()),
+        )
+        .await;
+        append_ready_through(
+            &mut self.turn_started,
+            cutoff,
+            ready,
+            pending,
+            |payload, _, _| BusEvent::TurnStarted(payload),
+        )
+        .await;
+        append_ready_through(
+            &mut self.turn_completed,
+            cutoff,
+            ready,
+            pending,
+            |payload, _, _| BusEvent::TurnCompleted(payload),
+        )
+        .await;
+        append_ready_through(
+            &mut self.activity_completed,
+            cutoff,
+            ready,
+            pending,
+            |payload, _, _| BusEvent::ActivityCompleted(payload),
+        )
+        .await;
+        append_ready_through(
+            &mut self.status_bar_updated,
+            cutoff,
+            ready,
+            pending,
+            |payload, scope_id, _| BusEvent::StatusBarUpdated { payload, scope_id },
+        )
+        .await;
+        append_ready_through(
+            &mut self.llm_chunk,
+            cutoff,
+            ready,
+            pending,
+            |payload, _, _| BusEvent::LlmChunk(payload),
+        )
+        .await;
+        append_ready_through(
+            &mut self.llm_completed,
+            cutoff,
+            ready,
+            pending,
+            |payload, _, _| BusEvent::LlmCompleted(payload),
+        )
+        .await;
+        append_ready_through(
+            &mut self.llm_error,
+            cutoff,
+            ready,
+            pending,
+            |payload, _, _| BusEvent::LlmError(payload),
+        )
+        .await;
+        append_ready_through(
+            &mut self.tool_started,
+            cutoff,
+            ready,
+            pending,
+            |payload, _, _| BusEvent::ToolStarted(payload),
+        )
+        .await;
+        append_ready_through(
+            &mut self.tool_output,
+            cutoff,
+            ready,
+            pending,
+            |payload, _, _| BusEvent::ToolOutput(payload),
+        )
+        .await;
+        append_ready_through(
+            &mut self.tool_completed,
+            cutoff,
+            ready,
+            pending,
+            |payload, _, _| BusEvent::ToolCompleted(payload),
+        )
+        .await;
+        append_ready_through(
+            &mut self.subagent_spawned,
+            cutoff,
+            ready,
+            pending,
+            |payload, _, _| BusEvent::SubagentSpawned(payload),
+        )
+        .await;
+        append_ready_through(
+            &mut self.subagent_completed,
+            cutoff,
+            ready,
+            pending,
+            |payload, _, _| BusEvent::SubagentCompleted(payload),
+        )
+        .await;
+        append_ready_through(
+            &mut self.output_display,
+            cutoff,
+            ready,
+            pending,
+            |payload, _, source| BusEvent::OutputDisplay(payload, source),
+        )
+        .await;
+        append_ready_through(
+            &mut self.frontend_presentation,
+            cutoff,
+            ready,
+            pending,
+            |payload, _, _| BusEvent::FrontendPresentation(payload),
+        )
+        .await;
+        append_ready_through(
+            &mut self.config_reloaded,
+            cutoff,
+            ready,
+            pending,
+            |_, _, _| BusEvent::ConfigReloaded,
+        )
+        .await;
+        self.llm_chunk.lagged_count() > chunk_lagged_before
+            || self.llm_completed.lagged_count() > completed_lagged_before
     }
 
     async fn fill_lifecycle_heads(&mut self) {
@@ -922,6 +1265,28 @@ async fn try_recv<T: Send + Sync + 'static>(
     }
 }
 
+async fn append_ready_through<T, F>(
+    receiver: &mut EventReceiver<T>,
+    cutoff: u64,
+    ready: &mut Vec<SequencedBusEvent>,
+    pending: &mut Vec<SequencedBusEvent>,
+    make_event: F,
+)
+where
+    T: Send + Sync + 'static,
+    F: Fn(Arc<T>, ScopeId, String) -> BusEvent + Copy,
+{
+    while let Some(envelope) = try_recv(receiver).await {
+        let event = sequence_event(envelope, make_event);
+        if event.id <= cutoff {
+            ready.push(event);
+        } else {
+            pending.push(event);
+            break;
+        }
+    }
+}
+
 fn closed(topic: &str) -> CoreError {
     CoreError::External {
         extension: crate::EXTENSION_NAME.to_string(),
@@ -935,9 +1300,10 @@ mod tests {
     use rcode_core::{ConfigDocument, EventTopic};
     use rcode_protocol::topics;
     use rcode_protocol::{
-        AgentId, DialogMessage, FinishReason, LlmResponseChunkEvent, LlmResponseCompletedEvent,
-        SessionId, SubagentCompletedEvent, TokenUsage, ToolOutputChunkEvent, TurnCompletionStatus,
-        TurnId, TurnStartedEvent,
+        ActivityStatus, AgentId, DialogMessage, FinishReason, LlmResponseChunkEvent,
+        LlmResponseCompletedEvent, OperationMessage, OperationSource, SessionId,
+        SessionMetadataUpdatedEvent, SubagentCompletedEvent, TokenUsage, ToolOutputChunkEvent,
+        TurnCompletionStatus, TurnId, TurnStartedEvent,
     };
 
     fn session() -> SessionId {
@@ -1059,10 +1425,95 @@ mod tests {
             BusEvent::ToolOutput(event) => format!("tool:{}", event.chunk),
             BusEvent::TurnStarted(_) => "turn.started".to_string(),
             BusEvent::TurnCompleted(_) => "turn.completed".to_string(),
+            BusEvent::SessionMetadataUpdated(meta) => {
+                format!("metadata:{}", meta.session_id.0)
+            }
+            BusEvent::ConfigReloaded => "config.reloaded".to_string(),
             BusEvent::SubagentCompleted(event) => format!("subagent:{}", event.child_agent_id.0),
+            BusEvent::OperationMessage(message) => format!("operation:{}", message.content),
             _ => "unexpected".to_string(),
         }
     }
+    #[tokio::test]
+    async fn operation_message_snapshot_delivers_preceding_state_and_child_events_first() {
+        let (scope, mut events) = streams();
+        let child_scope = scope.fork();
+        let child_turn_scope = child_scope.fork();
+        publish(
+            &scope,
+            &topics::SESSION_METADATA_UPDATED,
+            SessionMetadataUpdatedEvent {
+                meta: SessionMeta {
+                    session_id: session(),
+                    title: Some("updated".to_string()),
+                    directory: None,
+                    created_at_ms: 1,
+                    tags: Vec::new(),
+                    metadata: Default::default(),
+                    extra: Default::default(),
+                },
+                operation_id: None,
+            },
+        )
+        .await;
+        publish(
+            &scope,
+            &rcode_core::TOPIC_CONFIG_RELOADED,
+            ConfigReloadedEvent {
+                previous_version: 1,
+                new_version: 2,
+                changed_sections: Vec::new(),
+            },
+        )
+        .await;
+        publish(
+            &child_scope,
+            &topics::AGENT_SUBAGENT_COMPLETED,
+            SubagentCompletedEvent {
+                session_id: session(),
+                parent_agent_id: AgentId::new("parent"),
+                child_agent_id: agent(),
+                status: TurnCompletionStatus::Completed,
+                output: "done".to_string(),
+                total_usage: TokenUsage::default(),
+                turn_metrics: None,
+                operation_id: None,
+            },
+        )
+        .await;
+        publish(&child_turn_scope, &topics::LLM_RESPONSE_CHUNK, chunk("child-answer")).await;
+        publish(
+            &scope,
+            &topics::OPERATION_MESSAGE,
+            OperationMessage::background(
+                OperationSource::Internal,
+                ActivityStatus::Succeeded,
+                "done".to_string(),
+            ),
+        )
+        .await;
+        publish(&scope, &topics::SESSION_TURN_STARTED, started()).await;
+
+        let ready = events
+            .drain_operation_messages()
+            .await
+            .expect("snapshot is drained");
+        assert_eq!(
+            ready.into_iter().map(|event| label(event.event)).collect::<Vec<_>>(),
+            vec![
+                "metadata:session-1",
+                "config.reloaded",
+                "chunk:child-answer",
+                "subagent:agent-1",
+                "operation:done",
+            ]
+        );
+        assert!(matches!(
+            events.next().await.expect("stream remains open").expect("later event").event,
+            BusEvent::TurnStarted(_)
+        ));
+    }
+
 
     async fn take(events: &mut EventStreams, count: usize) -> Vec<String> {
         let mut labels = Vec::with_capacity(count);
@@ -1154,6 +1605,7 @@ mod tests {
                 meta: SessionMeta {
                     session_id,
                     title: Some("new generation".to_string()),
+                    directory: None,
                     created_at_ms: 1,
                     tags: Vec::new(),
                     metadata: Default::default(),

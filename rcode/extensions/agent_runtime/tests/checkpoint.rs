@@ -22,6 +22,7 @@ use rcode_protocol::{
     hooks, keys, topics, AgentContextState, AgentId, AgentMailboxMessage, ArtifactEntry,
     ArtifactStore, ContextMode, PromptCacheBinding, PromptCacheCandidate, PromptCacheStrategy,
     Role, SessionController, SessionId, SessionMeta, SessionLease, SessionStore, SubagentSpawner,
+    OperationSource,
     TokenMeasurements, ToolRegistry, TurnCompletionStatus, TurnId,
     TurnSubmittedEvent,
 };
@@ -147,6 +148,7 @@ async fn submit(root: &Scope, session_id: &SessionId, turn: &str, input: &str) {
                 turn_id: TurnId::new(turn),
                 input: input.to_string(),
                 source_frontend: "test".to_string(),
+                source: OperationSource::Internal,
                 operation_id: Some(operation_id),
             },
         )
@@ -191,7 +193,7 @@ async fn participation_is_structural_and_capture_requires_completed_quiescence()
             .quiesce(&root, QuiescePhase::StopIngress)
             .await
             .expect("stop ingress");
-        let admitted = controller.create_session(common::operation_context(), Some("admitted".to_string()), Vec::new(), BTreeMap::new()).await.expect("create after StopIngress must remain admitted").outcome;
+        let admitted = controller.create_session(common::operation_context(), Some("admitted".to_string()), Vec::new(), BTreeMap::new(), None).await.expect("create after StopIngress must remain admitted").outcome;
         assert!(
             matches!(
                 controller
@@ -222,7 +224,7 @@ async fn participation_is_structural_and_capture_requires_completed_quiescence()
             .quiesce(&root, QuiescePhase::DrainProducers)
             .await
             .expect("drain producers");
-        let second = controller.create_session(common::operation_context(), Some("admitted-during-drain".to_string()), Vec::new(), BTreeMap::new()).await.expect("create during DrainProducers must remain admitted").outcome;
+        let second = controller.create_session(common::operation_context(), Some("admitted-during-drain".to_string()), Vec::new(), BTreeMap::new(), None).await.expect("create during DrainProducers must remain admitted").outcome;
 
         // `DrainObservers` installs the durable seal first; later controller calls are cancelled.
         extension
@@ -230,7 +232,7 @@ async fn participation_is_structural_and_capture_requires_completed_quiescence()
             .await
             .expect("drain observers");
         for error in [
-            controller.create_session(common::operation_context(), None, Vec::new(), BTreeMap::new())
+            controller.create_session(common::operation_context(), None, Vec::new(), BTreeMap::new(), None)
                 .await
                 .expect_err("create after the final seal"),
             controller.attach_session(common::operation_context(), &SessionId::new("missing"))
@@ -376,7 +378,7 @@ async fn stop_ingress_keeps_admission_open_and_drain_producers_drains_late_work(
         // `StopIngress` returns promptly and seals nothing.
         harness.quiesce(QuiescePhase::StopIngress).await;
         let late_session = harness
-            .controller.create_session(common::operation_context(), Some("late-session".to_string()), Vec::new(), BTreeMap::new()).await.expect("create after StopIngress must remain admitted").outcome;
+            .controller.create_session(common::operation_context(), Some("late-session".to_string()), Vec::new(), BTreeMap::new(), None).await.expect("create after StopIngress must remain admitted").outcome;
         assert!(
             matches!(
                 harness
@@ -498,7 +500,7 @@ async fn stop_ingress_keeps_admission_open_and_drain_producers_drains_late_work(
         harness.quiesce(QuiescePhase::DrainObservers).await;
         for error in [
             harness
-                .controller.create_session(common::operation_context(), None, Vec::new(), BTreeMap::new())
+                .controller.create_session(common::operation_context(), None, Vec::new(), BTreeMap::new(), None)
                 .await
                 .expect_err("create after the final seal"),
             harness
@@ -721,7 +723,7 @@ async fn drain_producers_fences_a_queued_trusted_publication_before_declaring_qu
         harness.quiesce(QuiescePhase::DrainObservers).await;
         for error in [
             harness
-                .controller.create_session(common::operation_context(), None, Vec::new(), BTreeMap::new())
+                .controller.create_session(common::operation_context(), None, Vec::new(), BTreeMap::new(), None)
                 .await
                 .expect_err("create after the final seal"),
             harness
@@ -805,6 +807,7 @@ async fn pre_seal_controller_calls_settle_and_post_seal_calls_are_cancelled() {
         let stored = SessionMeta {
             session_id: SessionId::new("attached-late"),
             title: Some("stored title".to_string()),
+            directory: None,
             created_at_ms: 7,
             tags: vec!["stored".to_string()],
             metadata: BTreeMap::from([("origin".to_string(), "other-process".to_string())]),
@@ -818,7 +821,7 @@ async fn pre_seal_controller_calls_settle_and_post_seal_calls_are_cancelled() {
             .controller.attach_session(common::operation_context(), &stored.session_id).await.expect("attach after StopIngress is admitted").outcome;
         assert_eq!(attached, stored);
         let created = harness
-            .controller.create_session(common::operation_context(), Some("created-late".to_string()), Vec::new(), BTreeMap::new()).await.expect("create after StopIngress is admitted").outcome;
+            .controller.create_session(common::operation_context(), Some("created-late".to_string()), Vec::new(), BTreeMap::new(), None).await.expect("create after StopIngress is admitted").outcome;
 
         // `cancel_turn` admitted in the window is user intent and settles normally.
         assert!(harness
@@ -844,7 +847,7 @@ async fn pre_seal_controller_calls_settle_and_post_seal_calls_are_cancelled() {
         harness.quiesce(QuiescePhase::DrainObservers).await;
         for error in [
             harness
-                .controller.create_session(common::operation_context(), None, Vec::new(), BTreeMap::new())
+                .controller.create_session(common::operation_context(), None, Vec::new(), BTreeMap::new(), None)
                 .await
                 .expect_err("create after the final seal"),
             harness
@@ -1037,7 +1040,7 @@ async fn drain_producers_waits_for_a_subagent_spawned_after_stop_ingress() {
         assert!(matches!(
             harness
                 .controller
-                .create_session(common::operation_context(), None, Vec::new(), BTreeMap::new())
+                .create_session(common::operation_context(), None, Vec::new(), BTreeMap::new(), None)
                 .await
                 .expect_err("create after the final seal"),
             CoreError::Cancelled
@@ -1150,11 +1153,11 @@ async fn external_round_trip_restores_ids_mailboxes_artifacts_and_current_config
             .expect("completed subscription");
         let run = tokio::spawn(async move { engine.run().await });
 
-        let live_a = controller.create_session(common::operation_context(), Some("alpha".to_string()), vec!["tag".to_string()], BTreeMap::new()).await.expect("live alpha").outcome;
+        let live_a = controller.create_session(common::operation_context(), Some("alpha".to_string()), vec!["tag".to_string()], BTreeMap::new(), None).await.expect("live alpha").outcome;
         created.recv().await.expect("alpha created event");
-        let live_b = controller.create_session(common::operation_context(), Some("beta".to_string()), Vec::new(), BTreeMap::new()).await.expect("live beta").outcome;
+        let live_b = controller.create_session(common::operation_context(), Some("beta".to_string()), Vec::new(), BTreeMap::new(), None).await.expect("live beta").outcome;
         created.recv().await.expect("beta created event");
-        let stored_only = controller.create_session(common::operation_context(), Some("closed".to_string()), Vec::new(), BTreeMap::new()).await.expect("stored-only candidate").outcome;
+        let stored_only = controller.create_session(common::operation_context(), Some("closed".to_string()), Vec::new(), BTreeMap::new(), None).await.expect("stored-only candidate").outcome;
         created.recv().await.expect("closed candidate created event");
 
         submit(&root, &live_a.session_id, "turn-a", "hello-a").await;
@@ -1312,7 +1315,7 @@ async fn external_round_trip_restores_ids_mailboxes_artifacts_and_current_config
         );
         assert_no_event(&mut created2).await;
 
-        match controller2.create_session(common::operation_context(), None, Vec::new(), BTreeMap::new())
+        match controller2.create_session(common::operation_context(), None, Vec::new(), BTreeMap::new(), None)
             .await
             .expect_err("current max_concurrent_sessions must govern new creates")
         {
@@ -1452,9 +1455,9 @@ async fn fallback_round_trip_restores_complete_store_and_stored_only_sessions() 
 
         let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
         let live = harness
-            .controller.create_session(common::operation_context(), Some("live-title".to_string()), vec!["tag".to_string()], BTreeMap::new()).await.expect("live session").outcome;
+            .controller.create_session(common::operation_context(), Some("live-title".to_string()), vec!["tag".to_string()], BTreeMap::new(), None).await.expect("live session").outcome;
         let stored_only = harness
-            .controller.create_session(common::operation_context(), Some("stored-title".to_string()), Vec::new(), BTreeMap::new()).await.expect("stored-only session").outcome;
+            .controller.create_session(common::operation_context(), Some("stored-title".to_string()), Vec::new(), BTreeMap::new(), None).await.expect("stored-only session").outcome;
 
         submit(&harness.root, &live.session_id, "live-turn", "live-question").await;
         let completion =
@@ -2395,7 +2398,7 @@ async fn forced_shutdown_skips_checkpoint_preparation() {
             .require_service::<dyn SessionController>()
             .expect("controller");
         let run = tokio::spawn(async move { engine.run().await });
-        let session = controller.create_session(common::operation_context(), None, Vec::new(), BTreeMap::new()).await.expect("create session").outcome;
+        let session = controller.create_session(common::operation_context(), None, Vec::new(), BTreeMap::new(), None).await.expect("create session").outcome;
 
         root.request_forced_shutdown();
         run.await
@@ -2463,7 +2466,7 @@ async fn graceful_shutdown_waits_for_an_active_nested_subagent_before_commit() {
             .expect("spawner");
         let run = tokio::spawn(async move { engine.run().await });
 
-        let session = controller.create_session(common::operation_context(), Some("nested-drain".to_string()), Vec::new(), BTreeMap::new()).await.expect("session").outcome;
+        let session = controller.create_session(common::operation_context(), Some("nested-drain".to_string()), Vec::new(), BTreeMap::new(), None).await.expect("session").outcome;
         let lease = store
             .lease_session(&session.session_id)
             .await
@@ -2653,7 +2656,7 @@ async fn drain_observers_waits_for_an_in_flight_admitted_lifecycle_call() {
         let entered = store.create_entered();
         let controller = Arc::clone(&harness.controller);
         let create = tokio::spawn(async move {
-            controller.create_session(common::operation_context(), Some("in-flight-created".to_string()), Vec::new(), BTreeMap::new())
+            controller.create_session(common::operation_context(), Some("in-flight-created".to_string()), Vec::new(), BTreeMap::new(), None)
                 .await
         });
         entered.wait().await;
@@ -2683,7 +2686,7 @@ async fn drain_observers_waits_for_an_in_flight_admitted_lifecycle_call() {
         assert!(matches!(
             harness
                 .controller
-                .create_session(common::operation_context(), None, Vec::new(), BTreeMap::new())
+                .create_session(common::operation_context(), None, Vec::new(), BTreeMap::new(), None)
                 .await
                 .expect_err("create after the final seal"),
             CoreError::Cancelled
@@ -2770,7 +2773,7 @@ async fn drain_producers_waits_for_a_controller_call_admitted_during_the_phase()
         let create_entered = store.create_entered();
         let controller = Arc::clone(&harness.controller);
         let create = tokio::spawn(async move {
-            controller.create_session(common::operation_context(), Some("during-drain".to_string()), Vec::new(), BTreeMap::new())
+            controller.create_session(common::operation_context(), Some("during-drain".to_string()), Vec::new(), BTreeMap::new(), None)
                 .await
         });
         create_entered.wait().await;
@@ -2798,7 +2801,7 @@ async fn drain_producers_waits_for_a_controller_call_admitted_during_the_phase()
         harness.quiesce(QuiescePhase::DrainObservers).await;
         for error in [
             harness
-                .controller.create_session(common::operation_context(), None, Vec::new(), BTreeMap::new())
+                .controller.create_session(common::operation_context(), None, Vec::new(), BTreeMap::new(), None)
                 .await
                 .expect_err("create after the final seal"),
             harness
@@ -2904,7 +2907,7 @@ async fn prompt_cache_fallback_checkpoint_restores_without_cache_records() {
         let controller = root
             .require_service::<dyn SessionController>()
             .expect("session controller");
-        let session = controller.create_session(common::operation_context(), None, Vec::new(), BTreeMap::new()).await.expect("create fallback session").outcome;
+        let session = controller.create_session(common::operation_context(), None, Vec::new(), BTreeMap::new(), None).await.expect("create fallback session").outcome;
         let mut completed = root
             .event_bus()
             .subscribe(&topics::SESSION_TURN_COMPLETED, ScopeFilter::All)

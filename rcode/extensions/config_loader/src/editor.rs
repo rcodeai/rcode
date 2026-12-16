@@ -5,7 +5,7 @@ use rcode_config_contract::{
     EditorStatus, Inspection, SaveConfirmation, SaveOutcome, SafePathCandidate,
 };
 use rcode_core::{CoreError, CoreResult, Scope};
-use rcode_protocol::{topics, ActivityStatus, OperationContext, OperationIdIssuer};
+use rcode_protocol::{topics, ActivityStatus, OperationContext, OperationIdIssuer, OperationSource};
 use std::future::Future;
 use std::sync::{Arc, Weak};
 use tokio::sync::OwnedMutexGuard;
@@ -72,12 +72,15 @@ async fn enter_editor(
     Ok((permit, transaction))
 }
 
-fn issue_operation(scope: &Scope) -> Result<OperationContext, EditorError> {
+fn issue_operation(
+    scope: &Scope,
+    source: OperationSource,
+) -> Result<OperationContext, EditorError> {
     scope
         .require_service::<OperationIdIssuer>()
         .map_err(|_| EditorError::SaveFailed)?
         .issue()
-        .map(OperationContext::new)
+        .map(|id| OperationContext::new(id).with_source(source))
         .map_err(|_| EditorError::SaveFailed)
 }
 fn unadmitted<T>(outcome: Result<T, EditorError>) -> EditorReply<T> {
@@ -137,9 +140,55 @@ fn save_activity_status(result: &Result<SaveOutcome, EditorError>) -> ActivitySt
         Err(_) => ActivityStatus::Failed,
     }
 }
+fn editor_failure_summary(action: &str, error: &EditorError) -> String {
+    match error {
+        EditorError::Cancelled => format!("Configuration {action} cancelled"),
+        EditorError::TerminalObserverPanic { .. } => {
+            format!("Configuration {action} failed; commit status unknown")
+        }
+        _ => format!("Configuration {action} failed"),
+    }
+}
+
+fn edit_message(result: &Result<EditOutcome, EditorError>, _scope: &Scope) -> String {
+    match result {
+        Ok(outcome) => {
+            let result = match outcome.reload.status {
+                super::ConfigReloadStatus::Applied => "applied",
+                super::ConfigReloadStatus::Partial => "partially applied",
+                super::ConfigReloadStatus::Unchanged => "unchanged",
+            };
+            format!(
+                "Configuration edit {result}; version {}; {} restart-required paths pending",
+                outcome.reload.version,
+                outcome.reload.pending_paths.len()
+            )
+        }
+        Err(error) => editor_failure_summary("edit", error),
+    }
+}
+
+fn save_message(result: &Result<SaveOutcome, EditorError>, scope: &Scope) -> String {
+    let version = scope.config().version();
+    match result {
+        Ok(SaveOutcome::Saved {
+            entry_count,
+            saved_but_masked,
+        }) => format!(
+            "Configuration save succeeded; {entry_count} entries saved, {saved_but_masked} remain masked; effective version {version}"
+        ),
+        Ok(SaveOutcome::NoEntries) => {
+            format!("Configuration save unchanged; 0 entries; effective version {version}")
+        }
+        Ok(SaveOutcome::ConfirmationRequired { .. }) => {
+            format!("Configuration save requires confirmation; effective version {version}")
+        }
+        Err(error) => editor_failure_summary("save", error),
+    }
+}
 
 /// Runs an admitted inner operation under its single outer completion authority.
-async fn settle_action<T, F, C>(
+async fn settle_action<T, F, C, M>(
     scope: Scope,
     operation: OperationContext,
     kind: &'static str,
@@ -147,11 +196,13 @@ async fn settle_action<T, F, C>(
     transaction: OwnedMutexGuard<()>,
     work: F,
     classify: C,
+    summarize: M,
 ) -> Result<T, EditorError>
 where
     T: Send + 'static,
     F: Future<Output = Result<T, EditorError>> + Send + 'static,
     C: FnOnce(&Result<T, EditorError>) -> ActivityStatus + Send + 'static,
+    M: FnOnce(&Result<T, EditorError>, &Scope) -> String + Send + 'static,
 {
     let worker_scope = scope.clone();
     let guarded_work = async move {
@@ -165,9 +216,12 @@ where
         Err(_) => Err(EditorError::SaveFailed),
     };
     let status = classify(&result);
+    let content = summarize(&result, &scope);
     drop(transaction);
     if let Some(completion) = operation.take_completion() {
-        let event = completion.into_event(kind.to_string(), status, None);
+        let (message, event) =
+            completion.into_message_and_event(kind.to_string(), status, None, content);
+        super::publish_operation_message(&scope, message).await;
         if scope
             .event_bus()
             .publish(
@@ -189,7 +243,7 @@ where
 
 /// Detaches the owner task before awaiting admitted work, so dropping the caller cannot release
 /// Loader's guards or completion authority.
-async fn detached_action<T, F, C>(
+async fn detached_action<T, F, C, M>(
     scope: Scope,
     operation: OperationContext,
     kind: &'static str,
@@ -197,15 +251,20 @@ async fn detached_action<T, F, C>(
     transaction: OwnedMutexGuard<()>,
     work: F,
     classify: C,
+    summarize: M,
 ) -> EditorReply<T>
 where
     T: Send + 'static,
     F: Future<Output = Result<T, EditorError>> + Send + 'static,
     C: FnOnce(&Result<T, EditorError>) -> ActivityStatus + Send + 'static,
+    M: FnOnce(&Result<T, EditorError>, &Scope) -> String + Send + 'static,
 {
     let operation_id = operation.operation_id().clone();
     let outcome = match tokio::spawn(async move {
-        settle_action(scope, operation, kind, permit, transaction, work, classify).await
+        settle_action(
+            scope, operation, kind, permit, transaction, work, classify, summarize,
+        )
+        .await
     })
     .await
     {
@@ -225,6 +284,7 @@ async fn detached_save_plan(
     scope: Scope,
     permit: ReloadPermit,
     transaction: OwnedMutexGuard<()>,
+    source: OperationSource,
 ) -> EditorReply<SaveOutcome> {
     let result = tokio::spawn(async move {
         let plan_core = Arc::clone(&core);
@@ -252,7 +312,7 @@ async fn detached_save_plan(
                 unadmitted(Ok(outcome))
             }
             transaction::SaveDisposition::Ready(plan) => {
-                let operation = match issue_operation(&scope) {
+                let operation = match issue_operation(&scope, source) {
                     Ok(operation) => operation,
                     Err(error) => return unadmitted(Err(error)),
                 };
@@ -273,6 +333,7 @@ async fn detached_save_plan(
                             .await
                     },
                     save_activity_status,
+                    save_message,
                 )
                 .await
             }
@@ -317,6 +378,7 @@ impl ConfigEditor for EditorService {
         &'a self,
         path: String,
         raw_toml_value: String,
+        source: OperationSource,
     ) -> EditorMutationFuture<'a, EditOutcome> {
         Box::pin(async move {
             let (core, scope) = match self.core_and_scope() {
@@ -335,7 +397,7 @@ impl ConfigEditor for EditorService {
                 Ok(value) => value,
                 Err(error) => return unadmitted(Err(error)),
             };
-            let operation = match issue_operation(&scope) {
+            let operation = match issue_operation(&scope, source) {
                 Ok(operation) => operation,
                 Err(error) => return unadmitted(Err(error)),
             };
@@ -354,12 +416,17 @@ impl ConfigEditor for EditorService {
                         .await
                 },
                 edit_activity_status,
+                edit_message,
             )
             .await
         })
     }
 
-    fn unset<'a>(&'a self, path: String) -> EditorMutationFuture<'a, EditOutcome> {
+    fn unset<'a>(
+        &'a self,
+        path: String,
+        source: OperationSource,
+    ) -> EditorMutationFuture<'a, EditOutcome> {
         Box::pin(async move {
             let (core, scope) = match self.core_and_scope() {
                 Ok(result) => result,
@@ -373,7 +440,7 @@ impl ConfigEditor for EditorService {
                 Ok(path) => path,
                 Err(error) => return unadmitted(Err(error)),
             };
-            let operation = match issue_operation(&scope) {
+            let operation = match issue_operation(&scope, source) {
                 Ok(operation) => operation,
                 Err(error) => return unadmitted(Err(error)),
             };
@@ -390,6 +457,7 @@ impl ConfigEditor for EditorService {
                     worker_core.update_editor(&worker_scope, path, None).await
                 },
                 edit_activity_status,
+                edit_message,
             )
             .await
         })
@@ -398,6 +466,7 @@ impl ConfigEditor for EditorService {
     fn save<'a>(
         &'a self,
         confirmation: Option<SaveConfirmation>,
+        source: OperationSource,
     ) -> EditorMutationFuture<'a, SaveOutcome> {
         Box::pin(async move {
             let (core, scope) = match self.core_and_scope() {
@@ -409,7 +478,7 @@ impl ConfigEditor for EditorService {
                 Err(error) => return unadmitted(Err(error)),
             };
             if let Some(confirmation) = confirmation {
-                let operation = match issue_operation(&scope) {
+                let operation = match issue_operation(&scope, source) {
                     Ok(operation) => operation,
                     Err(error) => return unadmitted(Err(error)),
                 };
@@ -431,11 +500,12 @@ impl ConfigEditor for EditorService {
                             .await
                     },
                     save_activity_status,
+                    save_message,
                 )
                 .await;
             }
 
-            detached_save_plan(core, scope, permit, transaction).await
+            detached_save_plan(core, scope, permit, transaction, source).await
         })
     }
 }
@@ -449,7 +519,9 @@ mod tests {
     use rcode_core::{
         ConfigDocument, ConfigReloadOutcome, ConfigReloadStatus, Scope, ScopeFilter,
     };
-    use rcode_protocol::{topics, ActivityStatus, OperationContext, OperationIdIssuer};
+    use rcode_protocol::{
+        topics, ActivityStatus, OperationContext, OperationIdIssuer, OperationSource,
+    };
     use std::sync::Arc;
 
     #[test]
@@ -515,6 +587,7 @@ mod tests {
             .set(
                 "foo.bar".to_string(),
                 r#"{ nested = ["!command"] }"#.to_string(),
+                OperationSource::Internal,
             )
             .await;
         assert!(reply.operation_id.is_none());
@@ -648,6 +721,7 @@ mod tests {
                 })
             },
             super::edit_activity_status,
+            super::edit_message,
         )
         .await;
         assert!(result.outcome.is_ok());
@@ -700,6 +774,7 @@ mod tests {
                 Ok::<(), EditorError>(())
             },
             |_| ActivityStatus::Succeeded,
+            |_, _| "Configuration edit succeeded".to_string(),
         )
         .await;
         assert!(result.outcome.is_ok());
@@ -746,6 +821,7 @@ mod tests {
                 Ok::<(), EditorError>(())
             },
             |_| ActivityStatus::Succeeded,
+            |_, _| "Configuration edit succeeded".to_string(),
         ));
         started_receiver
             .await
@@ -795,6 +871,7 @@ mod tests {
                 panic_work()
             },
             |_| ActivityStatus::Failed,
+            |_, _| "Configuration edit failed".to_string(),
         )
         .await;
         assert_eq!(result.outcome, Err(EditorError::SaveFailed));

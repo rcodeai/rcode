@@ -28,6 +28,7 @@ fn policy_with_ancestry(
 ) -> WorkspacePolicy {
     WorkspacePolicy {
         ancestor_roots: roots(ancestor_roots),
+        base_directory: None,
         workspace_root: PathBuf::from(root),
         default_timeout_ms,
         max_output_bytes,
@@ -254,21 +255,28 @@ fn narrow_derives_root_first_ancestor_chain_from_the_parent_only() {
 }
 
 #[test]
-fn narrow_ignores_requested_ancestry() {
-    let parent = policy_with_ancestry(&["/trusted"], "/workspace", 1_000, 1_000, &[]);
-    let requested = policy_with_ancestry(
+fn narrow_ignores_requested_ancestry_and_base_directory() {
+    let mut parent = policy_with_ancestry(&["/trusted"], "/workspace", 1_000, 1_000, &[]);
+    parent.base_directory = Some(PathBuf::from("/trusted/session"));
+    let mut requested = policy_with_ancestry(
         &["/etc", "/", "/workspace/project"],
         "/workspace/project",
         1_000,
         1_000,
         &[],
     );
+    requested.base_directory = Some(PathBuf::from("/untrusted/request"));
 
     let narrowed = parent.narrow(&requested).expect("narrowing succeeds");
     assert_eq!(
         chain(&narrowed),
         vec![PathBuf::from("/trusted"), PathBuf::from("/workspace")],
         "the child chain must extend only the trusted parent chain"
+    );
+    assert_eq!(
+        narrowed.base_directory,
+        parent.base_directory,
+        "the requested base directory must not replace the trusted parent base"
     );
 }
 

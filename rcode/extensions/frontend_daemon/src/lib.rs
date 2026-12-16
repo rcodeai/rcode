@@ -748,7 +748,6 @@ impl FrontendDaemonExtension {
             reader,
             writer,
             setup_work,
-            crate::transport::ConnectionOrigin::Stdio,
         )
         .await
     }

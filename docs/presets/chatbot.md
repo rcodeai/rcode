@@ -53,41 +53,68 @@ The chatbot preset already supplies the JSONL session-store defaults (`backend =
 | Command | Action |
 | --- | --- |
 | `/help` | Show the command list. |
-| `/config`<br>`/config show [path]`<br>`/config status`<br>`/config set <path> <raw TOML>`<br>`/config unset <path>`<br>`/config save [confirm]` | Shared caller-bound command available in the Plain/TUI chatbot and, on authorized daemon connections, through `command.list`, `command.complete`, and `command.execute`. Inspects only owner-approved values, reports value-free status, manages a temporary overlay, and saves that overlay to the selected TOML file; saving may require confirmation. Bare `/config` is shorthand for `/config show`. See [CLI frontend configuration](/configuration/frontend-cli#tui-prompt-completion-and-history) for TUI feedback and path completion, and the [daemon guide](/presets/daemon) for remote command access. |
-| `/new [title]` | Create a session with an optional title and focus it. |
-| `/sessions` | List known sessions and show which one is focused. |
-| `/switch <id>` | Focus a known session by its ID. |
-| `/close`<br>`/close confirm`<br>`/close <id> confirm` | Bare `/close` prints a warning. `/close confirm` deletes the focused session; `/close <id> confirm` deletes exactly the session with that ID. The `confirm` literal is case-sensitive. Quoting does not change the decoded value: `/close "confirm"` is still the focused-session form; `/close "confirm" confirm` targets the session whose ID is `confirm`. |
+| `/config`<br>`/config show [path]`<br>`/config status`<br>`/config set <path> <raw TOML>`<br>`/config unset <path>`<br>`/config save [confirm]` | Shared caller-bound command available in the chatbot and through daemon `command.list`, `command.complete`, and `command.execute` on every accepted connection. It inspects only owner-approved values, reports value-free status, manages a temporary overlay, and saves that overlay to the selected TOML file; saving may require confirmation. Bare `/config` is shorthand for `/config show`. See [CLI frontend configuration](/configuration/frontend-cli#tui-prompt-completion-and-history) for TUI feedback and path completion, and the [daemon guide](/presets/daemon) for remote command access. |
+| `/new [--dir <directory>] [title]` | Create and focus a session. `--dir` (or `-d`) selects an existing directory to record with the session; relative paths use the process working directory, and omission defaults to it. The stored directory is canonical and absolute. |
+| `/session ls [current\|all]` | List sessions in the preferred directory by default (`current`), or list all known sessions grouped by recorded directory. In TUI mode the result opens in a scrollable popup; plain mode prints it. |
+| `/session sw <id>` | Focus a known session by its exact ID; stored-only sessions are attached when selected. A successful switch updates the preferred directory. |
+| `/session rm [id] confirm` | Delete the focused session with `/session rm confirm`, or the exact explicit ID with `/session rm <id> confirm`. The final `confirm` is required and case-sensitive; bare `/session rm` only prints a warning. |
 | `/model`<br>`/model <provider/model[:level]> [fallbacks...]`<br>`/model fallbacks <list\|clear>`<br>`/model reset` | Show the focused session's model overrides; set its primary model with optional ordered fallbacks (omitting them uses configured fallbacks); change or clear only its fallback list; or reset both overrides to inherit `agent_runtime` defaults (`CLI-API-06`). |
 | `/reload` | Reload configuration from disk and environment variables. |
 | `/exit`, `/q` | Request a graceful exit; `/q` is an alias for `/exit`. |
+
+`/session` is CLI-local and is not part of daemon shared command APIs; daemon clients use the separate direct session JSON-RPC methods.
+
+### Operation feedback
+
+For covered actions, Plain and TUI render each safe `operation.message` as a global notice, with the source label computed locally:
+
+```text
+[you · TUI] Created session sess-1
+[RPC #2] Closed session sess-1
+[file watcher] Configuration reloaded: Applied (version 8)
+```
+
+The labels are client-side presentation; every subscriber receives the same event. The CLI compares `source_id` locally only to label its own source, never to authorize, filter, or deduplicate messages. Keep each message as a separate notice. Summaries omit private input, configuration values, and raw errors (`CTR-EVT-02/03`, `PROTO-API-03/12`, `CLI-API-03`).
+
+An operation notice and `activity.completed` describe an outcome, not state. For example, `/new` does not establish session state or focus: the CLI updates those only after accepting the matching authoritative `session.created` event. A direct operation result is independent and is not printed as a second action notice. Queries, previews, and pre-admission feedback remain private/direct (`CTR-EVT-03`, `PROTO-API-08/12`).
+
+
+### Session selection and directories
+
+The preferred directory is initialized from the first focused session's recorded directory; if there is no focused session or its directory is unknown (as with a legacy session), the CLI startup working directory is used. A successful local `/session sw` changes the preference to the selected session's recorded directory, or back to the startup working directory when it has none. Automatic fallback focus after deletion does not change the preference.
+
+`/session ls` and `/session ls current` show known live and stored sessions in the preferred directory; `/session ls all` shows all known live and stored sessions grouped by recorded directory, with unknown-directory sessions kept separate. Both scopes show full session IDs in both Plain output and the TUI popup. Listing is passive and does not attach stored sessions. Only session-completion labels may abbreviate IDs; selecting a completion inserts the full session ID, which remains the exact identity to use.
 
 ### Command input syntax
 
 After any leading Unicode whitespace, a line starts a slash command only when its source begins with an unquoted, unescaped literal `/` (`PROTO-API-08`). Quoting or escaping the slash does not invoke a command. Commands accept one line. Arguments are separated by Unicode whitespace outside quotes; adjacent unquoted, single-quoted, and double-quoted segments form one token. Single-quoted text is literal. Outside quotes, a backslash escapes the next character. Inside double quotes, `\"` and `\\` escape a quote and a backslash; a backslash before another character is kept literally. Empty quotes make an empty argument, while an unfinished quote or trailing escape is an error.
 
-The parser does not run a shell or perform variable, command, wildcard, pipe, redirect, or comment processing. For example, `$HOME` remains literal text. Extra arguments are rejected rather than ignored; a command accepts additional arguments only where its listed grammar allows them. `/new` treats the remaining text as one title, including unquoted multiword titles, and `/model` accepts the optional fallback arguments shown above.
+The parser does not run a shell or perform variable, command, wildcard, pipe, redirect, or comment processing. For example, `$HOME` remains literal text. Extra arguments are rejected rather than ignored; a command accepts additional arguments only where its listed grammar allows them. `/new` accepts a multiword title and at most one `--dir <directory>` (or `-d <directory>`) option before or after the title. Quote or escape paths containing whitespace. An unquoted standalone `--` ends option parsing for `/new`, so following option-looking text is part of the title. `/model` accepts the optional fallback arguments shown above.
 
 ```text
 /new Sprint notes
-/new "Sprint notes"
-/new 'Sprint $HOME'
-/new "Sprint \"notes\""
-  /close confirm
-/close "confirm"
-/close confirm
-/close sess-1 confirm
-/close "confirm" confirm
+/new --dir ./work Sprint notes
+/new Sprint notes --dir ./work
+/new -d "./work notes" "Sprint notes"
+/new -- --dir is part of the title
+/session ls
+/session ls current
+/session ls all
+/session sw sess-1
+/session rm
+/session rm confirm
+/session rm sess-1 confirm
+/session rm "confirm" confirm
 ```
 
-For `/close`, the explicit session ID must be followed by `confirm`; an invalid explicit target is never replaced with the focused session. The older `/close confirm <id>` order is not accepted.
+`/session rm` without an argument only warns. `/session rm confirm` targets the focused session; with an explicit ID, the exact ID must precede the final case-sensitive `confirm`. `/session rm "confirm" confirm` therefore targets a session whose ID is `confirm`. An invalid explicit target is never replaced with the focused session, and confirmation prefixes or alternate argument orders are not accepted.
 When a live session is closed, `session.closed` reports only that live-state change; it does not confirm stored-data deletion. If deletion then fails, no `session.deleted` event is published. A stored-only session can be deleted without `session.closed`. The CLI changes known-session state, cached metadata, transcript, and focus only from accepted owner-published lifecycle events; `/new` focuses only on the `session.created` event correlated to that invocation. Returned IDs, `CommandOutput.content`, `is_error`, `extra`, direct results/errors, and publication receipts are inert informational data, not lifecycle evidence or triggers for follow-up actions. Plain text may still be displayed as inert output (`AGT-API-09`, `CLI-API-03`).
 
 ### Shared `/config` command
 
 The chatbot and daemon use the same `/config` command and grammar. The daemon does not add a separate configuration-editor JSON-RPC method: use its shared command APIs. A displayed value is available only when its owner has approved that exact path for safe presentation; status is value-free, and `/config show` is not a raw configuration dump.
 
-Accepted edits form one process-wide overlay above environment values, not a per-session or per-connection draft. A daemon caller with access to an official loopback-TCP listener, Unix socket, or stdio connection can edit this overlay and save the whole accepted batch, including changes made by other callers. These transport checks establish server-side transport provenance, not peer authentication; any process able to connect to the endpoint or drive the streams has that access.
+Accepted edits form one process-wide overlay above environment values, not a per-session or per-connection draft. Every accepted daemon connection, whether from a configured listener or an injected stream, can use the shared command and save the complete accepted batch, including changes made by other callers. The daemon does not authenticate peers; expose its endpoints only to processes you trust.
 
 `/config set` rejects newly supplied executable `!command` values. Existing executable string sources are still resolved during startup and reload, and may be resolved again while a `set` or `unset` candidate is built. Inspection and saving do not run the resolver; saving writes the accepted overlay to the active selected TOML file but does not reload it.
 
@@ -141,7 +168,7 @@ The TUI keybindings are available only when the binary is built with `--features
 
 ### Prompt completion and history
 
-The TUI provides floating slash-command completions and usage hints above the prompt. Type `/` to browse commands, then press `Tab` to complete the selected candidate; after `/switch ` or `/close `, `Tab` can complete a known session ID. `/close ` also offers `confirm` for the focused-session form, and after an explicit ID it can complete the required `confirm` literal. While the popup is open, `Up` / `Down` selects candidates and `Esc` dismisses it. Use `Shift+Enter` (`newline`) to enter multi-line prompts. With the popup closed, `Up` / `Down` first move between input lines, then navigate input history and restore an unsent draft when moving past the newest entry. Each session has its own transcript, and focusing or switching sessions loads its persisted history; `PageUp` / `PageDown` browse the focused session's transcript.
+The TUI provides floating slash-command completions and usage hints above the prompt. Type `/` to browse commands, then press `Tab` to complete the selected candidate; after `/session sw ` or `/session rm `, `Tab` can complete a known session ID, and `/session rm ` offers the focused-session `confirm` form. After an explicit ID, completion can offer the required final `confirm`. Session IDs may be shortened in candidate labels, but the inserted ID is always complete. `/session ls` opens its result in the scrollable popup. While the popup is open, `Up` / `Down` selects candidates and `Esc` dismisses it. Use `Shift+Enter` (`newline`) to enter multi-line prompts. With the popup closed, `Up` / `Down` first move between input lines, then navigate input history and restore an unsent draft when moving past the newest entry. Each session has its own transcript, and focusing or switching sessions loads its persisted history; `PageUp` / `PageDown` browse the focused session's transcript.
 
 Input history is separate from each session's stored conversation transcript. In both CLI modes, ordinary prompts and commands default to persistent history and submitted-input echo; `history_file` stores only inputs eligible for persistent history. `/config` inputs are never echoed. Valid `/config`, `/config show` without a path, `/config status`, and pathless `/config save` or `/config save confirm` forms may enter both histories. A path-bearing `/config show <path>` or `/config unset <path>` form is persistent only when its decoded path is an exact verified safe field; otherwise it is process-only. `/config set`, including its raw TOML value, and malformed or ambiguous editor input are process-only. Process-only inputs remain recallable during the process but are excluded from history files and checkpoints, so a sensitive live or recalled draft may still be visible to someone viewing the terminal. Terminal and operating-system echo, scrollback, and history are outside rcode's control. See [CLI input history and privacy](/configuration/frontend-cli#cli-input-history-and-privacy) for import, recovery, and `/config save` details.
 

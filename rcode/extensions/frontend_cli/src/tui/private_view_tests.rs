@@ -190,6 +190,7 @@ fn config_completion_actions_confirm_and_safe_description_are_rendered() {
         command_specs: &command_specs,
         config_paths: &config_paths,
         sessions: &[],
+        preferred_session_directory: None,
         history: &[],
         focused: None,
         show_thinking: false,
@@ -624,14 +625,6 @@ async fn inline_notices_coalesce_by_kind_and_preserve_private_reading_position()
 
     for _ in 0..8 {
         surface
-            .write_private_notice(PrivateNoticeKind::ReloadFailure, "RELOAD-FAILURE")
-            .await
-            .expect("writes reload failure notice");
-        surface
-            .write_private_notice(PrivateNoticeKind::ReloadSuccess, "RELOAD-SUCCESS")
-            .await
-            .expect("writes reload success notice");
-        surface
             .write_private_notice(PrivateNoticeKind::HistoryFailure, "HISTORY-FAILURE")
             .await
             .expect("writes history failure notice");
@@ -646,11 +639,9 @@ async fn inline_notices_coalesce_by_kind_and_preserve_private_reading_position()
         None
     );
     let end_screen = rendered(&draw_rows(&mut surface));
-    for notice in ["RELOAD-FAILURE", "RELOAD-SUCCESS", "HISTORY-FAILURE"] {
-        assert_eq!(end_screen.matches(notice).count(), 1);
-    }
+    assert_eq!(end_screen.matches("HISTORY-FAILURE").count(), 1);
     let result_end = end_screen.find("END-23").expect("private result tail remains");
-    let notice = end_screen.find("RELOAD-FAILURE").expect("notice is inline below result");
+    let notice = end_screen.find("HISTORY-FAILURE").expect("notice is inline below result");
     assert!(result_end < notice);
 
     assert_eq!(
@@ -659,7 +650,7 @@ async fn inline_notices_coalesce_by_kind_and_preserve_private_reading_position()
     );
     let after_close = draw_rows(&mut surface);
     assert_eq!(baseline, after_close);
-    assert!(!rendered(&after_close).contains("RELOAD-FAILURE"));
+    assert!(!rendered(&after_close).contains("HISTORY-FAILURE"));
 
     surface
         .write_private_notice(PrivateNoticeKind::HistoryFailure, "HISTORY-FAILURE")
@@ -762,7 +753,77 @@ async fn typed_messages_and_popups_keep_their_explicit_routes() {
 }
 
 #[tokio::test]
-async fn independent_reload_rows_preserve_manual_reading_and_session_isolation() {
+async fn operation_receipts_remain_global_and_distinct_while_private_overlay_is_open() {
+    let config = CliConfig::default();
+    let (mut surface, _sender) = test_surface(&config, 80, 16);
+    surface
+        .write(OutputKind::Content, "BACKGROUND-OPERATION-TRANSCRIPT", false)
+        .await
+        .expect("writes the background transcript");
+    write_popup(
+        &mut surface,
+        long_unicode_output("PRIVATE-OPERATION-OVERLAY", 24).text,
+    )
+    .await;
+    assert_eq!(
+        process_inputs_again(
+            &mut surface,
+            key_events(KeyCode::Down, KeyModifiers::NONE, 5),
+        )
+        .await,
+        None
+    );
+    let before_scroll = private_scroll(&surface);
+    let before_cursor = surface.model.cursor;
+    let rows_before_receipts = draw_rows(&mut surface);
+    let receipt = "[you · TUI] session settings updated";
+
+    for _ in 0..2 {
+        surface
+            .write(OutputKind::Notice, receipt, false)
+            .await
+            .expect("writes an operation receipt");
+    }
+
+    assert!(surface.model.private_feedback.is_some());
+    assert_eq!(private_scroll(&surface), before_scroll);
+    assert_eq!(surface.model.cursor, before_cursor);
+    assert_eq!(draw_rows(&mut surface), rows_before_receipts);
+    assert_eq!(
+        surface
+            .model
+            .lines
+            .iter()
+            .filter(|line| line.text == receipt)
+            .count(),
+        2
+    );
+
+    assert_eq!(
+        process_inputs_again(&mut surface, vec![key(KeyCode::End, KeyModifiers::NONE)]).await,
+        None
+    );
+    let end_screen = rendered(&draw_rows(&mut surface));
+    let result_end = end_screen
+        .find("END-23")
+        .expect("the private result tail remains visible");
+    let first_receipt = end_screen
+        .find(receipt)
+        .expect("operation receipts appear below the private result");
+    assert!(result_end < first_receipt);
+    assert_eq!(end_screen.matches(receipt).count(), 2);
+    assert_eq!(surface.model.cursor, before_cursor);
+
+    assert_eq!(
+        process_inputs_again(&mut surface, vec![key(KeyCode::Esc, KeyModifiers::NONE)]).await,
+        None
+    );
+    assert!(surface.model.private_feedback.is_none());
+    assert_eq!(rendered(&draw_rows(&mut surface)).matches(receipt).count(), 2);
+}
+
+#[tokio::test]
+async fn operation_messages_preserve_manual_reading_and_session_isolation() {
     let config = CliConfig::default();
     let (mut surface, _sender) = test_surface(&config, 44, 16);
     let focused = SessionId::new("private-row-focused");
@@ -794,23 +855,14 @@ async fn independent_reload_rows_preserve_manual_reading_and_session_isolation()
     ));
 
     for (kind, text) in [
-        (
-            PrivateNoticeKind::ReloadSuccess,
-            "config reloaded: v1 -> v2; Configuration overrides are present.",
-        ),
-        (
-            PrivateNoticeKind::ReloadSuccess,
-            "config reloaded: v2 -> v3",
-        ),
-        (
-            PrivateNoticeKind::ReloadFailure,
-            "config reload failed; Configuration overrides are present.",
-        ),
+        (OutputKind::Notice, "[you · TUI] config reloaded: v1 -> v2"),
+        (OutputKind::Notice, "[RPC #2] config reloaded: v2 -> v3"),
+        (OutputKind::Error, "[file watcher] config reload failed"),
     ] {
         surface
-            .write_private_notice(kind, text)
+            .write(kind, text, false)
             .await
-            .expect("writes an independent reload row");
+            .expect("writes a global operation message");
         assert!(surface.model.private_feedback.is_none());
     }
     assert_eq!(surface.model.reading, reading);
@@ -818,10 +870,9 @@ async fn independent_reload_rows_preserve_manual_reading_and_session_isolation()
 
     surface.model.focus_session(Some(&parked));
     let parked_screen = rendered(&draw_rows(&mut surface));
-    assert!(!parked_screen.contains("config reloaded: v1 -> v2"));
-    assert!(!parked_screen.contains("config reloaded: v2 -> v3"));
-    assert!(!parked_screen.contains("config reload failed"));
-    assert!(!parked_screen.contains("Configuration overrides are present."));
+    assert!(!parked_screen.contains("[you · TUI] config reloaded: v1 -> v2"));
+    assert!(!parked_screen.contains("[RPC #2] config reloaded: v2 -> v3"));
+    assert!(!parked_screen.contains("[file watcher] config reload failed"));
     surface.model.focus_session(Some(&focused));
     assert_eq!(surface.model.reading, reading);
     assert_eq!(draw_rows(&mut surface), manually_read);
@@ -836,37 +887,23 @@ async fn independent_reload_rows_preserve_manual_reading_and_session_isolation()
     );
     let tail = rendered(&draw_rows(&mut surface));
     for notice in [
-        "config reloaded: v1 -> v2",
-        "config reloaded: v2 -> v3",
-        "config reload failed",
+        "[you · TUI] config reloaded: v1 -> v2",
+        "[RPC #2] config reloaded: v2 -> v3",
+        "[file watcher] config reload failed",
     ] {
         assert_eq!(tail.matches(notice).count(), 1);
     }
-    let normalized_tail = tail.split_whitespace().collect::<Vec<_>>().join(" ");
-    assert_eq!(
-        normalized_tail
-            .matches("Configuration overrides are present.")
-            .count(),
-        2
-    );
     assert!(!tail.contains("Any other input closes"));
+    for notice in [
+        "[you · TUI] config reloaded: v1 -> v2",
+        "[RPC #2] config reloaded: v2 -> v3",
+        "[file watcher] config reload failed",
+    ] {
+        assert!(surface.model.lines.iter().any(|line| line.text == notice));
+    }
     assert!(surface.model.lines.iter().any(|line| {
-        line.text.contains("Configuration overrides are present.")
-            && line.formatted.as_ref().is_some_and(|formatted| {
-                formatted
-                    .spans
-                    .iter()
-                    .any(|span| span.style.fg == Some(Color::Cyan))
-            })
-    }));
-    assert!(surface.model.lines.iter().any(|line| {
-        line.text.contains("config reload failed")
-            && line.formatted.as_ref().is_some_and(|formatted| {
-                formatted.spans.iter().any(|span| {
-                    span.style.fg == Some(Color::Red)
-                        && span.style.add_modifier.contains(Modifier::BOLD)
-                })
-            })
+        line.text == "[file watcher] config reload failed"
+            && line.kind.style().fg == Some(Color::Red)
     }));
 }
 

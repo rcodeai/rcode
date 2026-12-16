@@ -13,7 +13,7 @@ use crate::config::{read_section, CONFIG_NAMESPACE};
 use crate::history::History;
 #[cfg(feature = "tui")]
 use crate::local_state::LocalState;
-use crate::state::{lock, new_turn_id, session_label, CliState};
+use crate::state::{lock, new_turn_id, CliState};
 #[cfg(feature = "tui")]
 use crate::status::project_tui_status;
 use crate::surface::{
@@ -34,21 +34,19 @@ use rcode_protocol::TurnMetricsView;
 use rcode_protocol::StatusBarRegistry;
 use rcode_protocol::topics;
 use rcode_protocol::{
-    command_input_policy, classify_command_name, session_metadata_keys, ActivityCompletedEvent,
-    ActivityStatus, AgentId, CallerCommandResult, CommandCaller, CommandContext, CommandHistory,
-    CommandInvocation, CommandKind,
-    CommandOutput, CommandRegistry, FrontendOutputDisplayEvent, FrontendOutputHookPayload,
-    ModelFieldPatch, ModelSpec, OperationContext, OperationId, OperationIdIssuer,
-    OperationReloader, PreparedCommand, Presentation, ReloadTerminalEvent, ReloadTerminalObserver,
-    ReloadTerminalStatus, SafeReloadFailure, SessionController, SessionId, SessionModelPatch,
-    SessionStore, TurnCompletionStatus, TurnId, TurnSubmittedEvent,
+    command_input_policy, classify_command_name, session_directory_label, session_metadata_keys,
+    ActivityStatus, AgentId, CallerCommandResult,
+    CommandCaller, CommandContext, CommandHistory, CommandInvocation, CommandKind, CommandOutput,
+    CommandRegistry, FrontendOutputDisplayEvent, FrontendOutputHookPayload, ModelFieldPatch,
+    ModelSpec, OperationContext, OperationId, OperationIdIssuer, OperationReloader,
+    PreparedCommand, Presentation, ReloadTerminalEvent, ReloadTerminalObserver,
+    ReloadTerminalStatus, SafeReloadFailure, SessionController, SessionId,
+    SessionMeta, SessionModelPatch, SessionStore, TurnCompletionStatus, TurnId, TurnSubmittedEvent,
 };
+use rcode_protocol::{CommandFeedback, OperationSource};
 #[cfg(feature = "tui")]
 use rcode_protocol::TurnMetricsSummary;
-#[cfg(test)]
-use rcode_protocol::SessionMeta;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-#[cfg(feature = "tui")]
 use std::path::PathBuf;
 use std::future::Future;
 #[cfg(feature = "tui")]
@@ -432,8 +430,10 @@ impl ReloadTerminalObserver for ReloadTerminalSlot {
 pub(crate) struct Ui {
     scope: Scope,
     operation_issuer: Arc<OperationIdIssuer>,
+    operation_source: OperationSource,
     state: Arc<Mutex<CliState>>,
     control: Arc<DrainControl>,
+    startup_directory: Option<PathBuf>,
     resolution: Arc<ConfigResolutionContext>,
     command_registry: Arc<CommandRegistry>,
     surface: Box<dyn Surface>,
@@ -441,6 +441,7 @@ pub(crate) struct Ui {
     config_rx: watch::Receiver<Arc<ConfigSnapshot>>,
     config_watch_open: bool,
     config_version: u64,
+    history_failure_generation: u64,
     #[cfg(feature = "tui")]
     parsed_config_snapshot: Arc<ConfigSnapshot>,
     config_paths: ConfigCompletionPaths,
@@ -558,8 +559,18 @@ impl Ui {
             scope.get_or_init_service(|| Arc::new(OperationIdIssuer::new()));
         let config_rx = scope.config_store().subscribe();
         let config_snapshot = scope.config();
+        let startup_directory = std::env::current_dir().ok().map(|directory| {
+            directory.canonicalize().unwrap_or(directory)
+        });
+        {
+            let mut state = lock(&state);
+            if state.preferred_session_directory.is_none() {
+                state.preferred_session_directory = startup_directory.clone();
+            }
+        }
         let config_version = config_snapshot.version();
         let tui = Self::active_surface_is_tui(surface.as_ref());
+        let operation_source = OperationSource::cli(tui);
         let command_registry = scope
             .service::<CommandRegistry>()
             .unwrap_or_else(|| Arc::new(CommandRegistry::new()));
@@ -573,7 +584,9 @@ impl Ui {
         Self {
             scope,
             state,
+            startup_directory,
             operation_issuer,
+            operation_source,
             control,
             resolution,
             surface,
@@ -581,11 +594,12 @@ impl Ui {
             config_rx,
             config_watch_open: true,
             config_version,
+            history_failure_generation: 0,
             #[cfg(feature = "tui")]
             parsed_config_snapshot: config_snapshot,
             config_paths: ConfigCompletionPaths::default(),
             command_registry,
-            command_caller: CommandCaller::default(),
+            command_caller: CommandCaller::with_source(operation_source),
             save_confirmation_generation: None,
             next_save_confirmation_generation: Some(1),
             command_view,
@@ -780,59 +794,7 @@ impl Ui {
                 Step::ConfigChanged(false) => self.config_watch_open = false,
                 Step::Event(result) => {
                     let Some(sequenced) = result? else { break };
-                    let activity_completed =
-                        matches!(&sequenced.event, BusEvent::ActivityCompleted(_));
-                    #[cfg(feature = "tui")]
-                    let event = &sequenced.event;
-                    #[cfg(feature = "tui")]
-                    let focus_may_change = matches!(
-                        event,
-                        BusEvent::SessionCreated(_)
-                            | BusEvent::SessionClosed(_)
-                            | BusEvent::SessionDeleted(_)
-                            | BusEvent::SessionMetadataUpdated(_)
-                    );
-                    #[cfg(feature = "tui")]
-                    let config_may_change = matches!(
-                        event,
-                        BusEvent::ConfigReloaded(_) | BusEvent::ConfigReloadFailed
-                    );
-                    #[cfg(feature = "tui")]
-                    let root_scope_id = self
-                        .scope
-                        .lineage()
-                        .first()
-                        .cloned()
-                        .expect("scope lineage contains a root");
-                    #[cfg(feature = "tui")]
-                    let refresh_live_session_count = matches!(
-                        event,
-                        BusEvent::StatusBarUpdated { payload, scope_id }
-                            if scope_id == &root_scope_id
-                                && payload.session_id.is_none()
-                                && payload.key.as_deref() == Some("live_session_count")
-                    );
-                    let wrote = self
-                        .handle_enveloped_event(sequenced)
-                        .await?;
-                    #[cfg(feature = "tui")]
-                    {
-                        if config_may_change {
-                            self.configure_local_state().await?;
-                        }
-                        if focus_may_change {
-                            self.record_focus_change().await?;
-                        }
-                        if refresh_live_session_count {
-                            self.refresh_live_session_count();
-                        }
-                    }
-                    if wrote && !self.focused_stream_open() && self.focused_is_idle() {
-                        self.show_prompt().await?;
-                    }
-                    if !activity_completed {
-                        self.sync()?;
-                    }
+                    self.handle_event_from_loop(sequenced).await?;
                 }
                 Step::Input(result) => {
                     let Some(input) = result? else {
@@ -929,7 +891,8 @@ impl Ui {
         };
         let mut first_active = None;
         let mut list_error = None;
-        if let Some(controller) = self.scope.service::<dyn SessionController>() {
+        let controller = self.scope.service::<dyn SessionController>();
+        if let Some(controller) = controller.as_ref() {
             match controller.list_active_sessions().await {
                 Ok(sessions) => {
                     for meta in sessions {
@@ -949,8 +912,15 @@ impl Ui {
             }
         }
         if include_stored {
-            if let Some(store) = self.scope.service::<dyn SessionStore>() {
-                match store.list_sessions().await {
+            let stored_sessions = if let Some(store) = self.scope.service::<dyn SessionStore>() {
+                Some(store.list_sessions().await)
+            } else if let Some(controller) = controller.as_ref() {
+                Some(controller.list_stored_sessions().await)
+            } else {
+                None
+            };
+            if let Some(result) = stored_sessions {
+                match result {
                     Ok(sessions) => {
                         for meta in sessions {
                             let session_id = meta.session_id.clone();
@@ -1058,8 +1028,35 @@ impl Ui {
 
     async fn seed_and_commit_focus(&mut self, session_id: &SessionId) -> CoreResult<()> {
         self.seed_session_history(session_id).await?;
-        self.commit_focus(Some(session_id.clone()))?;
+        let preference_changed = self.set_preferred_session_directory(session_id, true);
+        let focus_changed = self.commit_focus(Some(session_id.clone()))?;
+        if preference_changed && !focus_changed {
+            self.sync()?;
+        }
         Ok(())
+    }
+
+    fn set_preferred_session_directory(
+        &self,
+        session_id: &SessionId,
+        only_if_uninitialized: bool,
+    ) -> bool {
+        let fallback = self.startup_directory.clone();
+        let mut state = lock(&self.state);
+        if only_if_uninitialized && state.session_directory_preference_initialized {
+            return false;
+        }
+        let directory = state
+            .sessions
+            .iter()
+            .find(|meta| &meta.session_id == session_id)
+            .and_then(|meta| meta.directory.clone())
+            .or(fallback);
+        let changed = state.preferred_session_directory != directory
+            || !state.session_directory_preference_initialized;
+        state.preferred_session_directory = directory;
+        state.session_directory_preference_initialized = true;
+        changed
     }
 
     fn commit_focus(&mut self, focused: Option<SessionId>) -> CoreResult<bool> {
@@ -1196,7 +1193,6 @@ impl Ui {
         let root_registry = self.scope.service::<CommandRegistry>();
         self.command_registry = Arc::new(rcode_config_command::command_registry(
             root_registry.as_deref(),
-            true,
         )?);
         let visible_registry = root_registry
             .as_ref()
@@ -1363,6 +1359,7 @@ impl Ui {
     }
 
     async fn history_load_failure(&mut self) -> CoreResult<()> {
+        self.history_failure_generation = self.history_failure_generation.wrapping_add(1);
         self.write_local_message(LocalMessage::PrivateNotice {
             kind: PrivateNoticeKind::HistoryFailure,
             text: "history file could not be loaded; history persistence disabled",
@@ -1372,6 +1369,7 @@ impl Ui {
     }
 
     async fn history_save_failure(&mut self) -> CoreResult<()> {
+        self.history_failure_generation = self.history_failure_generation.wrapping_add(1);
         self.write_local_message(LocalMessage::PrivateNotice {
             kind: PrivateNoticeKind::HistoryFailure,
             text: "history file could not be saved; history persistence disabled",
@@ -1600,6 +1598,7 @@ impl Ui {
             config: &state.config,
             command_specs: self.command_view.specs(),
             sessions: &[],
+            preferred_session_directory: state.preferred_session_directory.as_deref(),
             history: &[],
             focused: None,
             #[cfg(feature = "tui")]
@@ -1658,6 +1657,7 @@ impl Ui {
             config: &state.config,
             command_specs: self.command_view.specs(),
             sessions: &state.sessions,
+            preferred_session_directory: state.preferred_session_directory.as_deref(),
             history: state.history.entries(),
             focused: state.focused.as_ref(),
             #[cfg(feature = "tui")]
@@ -3555,8 +3555,7 @@ impl Ui {
             BusEvent::SessionCreated(payload) => {
                 let meta = payload.meta.clone();
                 let session_id = meta.session_id.clone();
-                let title = meta.title.clone();
-                let is_new = lock(&self.state).upsert_session_with_focus(meta, false);
+                lock(&self.state).upsert_session_with_focus(meta, false);
                 self.stored_only_sessions.remove(&session_id);
                 let correlated = matches!(
                     (&payload.operation_id, &self.pending_focus_operation),
@@ -3569,16 +3568,7 @@ impl Ui {
                     }
                     self.seed_and_commit_focus(&session_id).await?;
                 }
-                if !is_new {
-                    return Ok(false);
-                }
-                let text = match title {
-                    Some(title) if !title.is_empty() => {
-                        format!("created session {} ({title})", session_id.0)
-                    }
-                    _ => format!("created session {}", session_id.0),
-                };
-                self.notice(&text).await
+                Ok(false)
             }
             BusEvent::SessionClosed(payload) => {
                 let session_id = payload.session_id.clone();
@@ -3638,22 +3628,7 @@ impl Ui {
                 if !known {
                     return Ok(false);
                 }
-                let text = format!("session {} closed ({})", session_id.0, payload.reason);
-                if self.surface.isolates_session_transcripts() {
-                    let wrote = self
-                        .render_event_content(
-                            OutputKind::Notice,
-                            Some(session_id),
-                            text,
-                            false,
-                        )
-                        .await?;
-                    Ok(focus_was_closed && wrote)
-                } else if focus_was_closed {
-                    self.notice(&text).await
-                } else {
-                    Ok(false)
-                }
+                Ok(false)
             }
             BusEvent::SessionDeleted(payload) => {
                 let session_id = payload.session_id.clone();
@@ -3705,11 +3680,8 @@ impl Ui {
                 self.surface.forget_session(&session_id).await?;
                 if focus_was_deleted {
                     self.focus_surviving_session(&session_id).await?;
-                    self.notice(&format!("session {} deleted", session_id.0)).await?;
-                    Ok(true)
-                } else {
-                    Ok(false)
                 }
+                Ok(false)
             }
             BusEvent::TurnCompleted(payload) => {
                 let session_id = payload.session_id.clone();
@@ -4294,7 +4266,9 @@ impl Ui {
                     return Ok(false);
                 }
                 let show = self.show_tool_output();
-                if !show && !payload.result.is_error {
+                let delegated =
+                    matches!(&payload.feedback, rcode_protocol::ToolFeedback::Delegated);
+                if delegated || (!show && !payload.result.is_error) {
                     self.finish_stream_for(Some(&payload.session_id)).await?;
                     self.finish_tool_output(
                         &payload.session_id, &payload.turn_id, &stream_id,
@@ -4377,6 +4351,14 @@ impl Ui {
                     )
                     .await?;
                 }
+                if matches!(
+                    payload.status,
+                    TurnCompletionStatus::Failed
+                        | TurnCompletionStatus::Cancelled
+                        | TurnCompletionStatus::MaxIterationsReached
+                ) {
+                    return Ok(false);
+                }
                 let focused = self.is_focused(&payload.session_id);
                 if (!focused && !self.surface.isolates_session_transcripts())
                     || !self.show_subagent_tree()
@@ -4424,37 +4406,120 @@ impl Ui {
             }
             BusEvent::FrontendPresentation(_) => Ok(false),
             BusEvent::ActivityCompleted(_) => Ok(false),
-            BusEvent::ConfigReloaded(payload) => {
+            BusEvent::OperationMessage(payload) => {
+                self.render_operation_message(payload.as_ref()).await
+            }
+            BusEvent::ConfigReloaded => {
                 self.apply_config()?;
                 self.refresh_command_view()?;
                 self.refresh_config_paths().await;
                 self.apply_history_change().await?;
-                let text = format!(
-                    "config reloaded: v{} -> v{}",
-                    payload.previous_version, payload.new_version
-                );
-                self.write_local_message(LocalMessage::PrivateNotice {
-                    kind: PrivateNoticeKind::ReloadSuccess,
-                    text: &text,
-                    include_config_override_hint: true,
-                })
-                .await?;
-                Ok(true)
+                Ok(false)
             }
-            BusEvent::ConfigReloadFailed => {
-                // A rejected candidate leaves the effective snapshot unchanged; never retry
-                // history persistence from an automatic event.
-                self.apply_config()?;
-                self.refresh_command_view()?;
-                self.refresh_config_paths().await;
-                self.write_local_message(LocalMessage::PrivateNotice {
-                    kind: PrivateNoticeKind::ReloadFailure,
-                    text: "config reload failed",
-                    include_config_override_hint: true,
-                })
-                .await?;
-                Ok(true)
+        }
+    }
+    async fn handle_event_from_loop(
+        &mut self,
+        sequenced: SequencedBusEvent,
+    ) -> CoreResult<()> {
+        let activity_completed = matches!(&sequenced.event, BusEvent::ActivityCompleted(_));
+        #[cfg(feature = "tui")]
+        let event = &sequenced.event;
+        #[cfg(feature = "tui")]
+        let focus_may_change = matches!(
+            event,
+            BusEvent::SessionCreated(_)
+                | BusEvent::SessionClosed(_)
+                | BusEvent::SessionDeleted(_)
+                | BusEvent::SessionMetadataUpdated(_)
+        );
+        #[cfg(feature = "tui")]
+        let config_may_change = matches!(event, BusEvent::ConfigReloaded);
+        #[cfg(feature = "tui")]
+        let root_scope_id = self
+            .scope
+            .lineage()
+            .first()
+            .cloned()
+            .expect("scope lineage contains a root");
+        #[cfg(feature = "tui")]
+        let refresh_live_session_count = matches!(
+            event,
+            BusEvent::StatusBarUpdated { payload, scope_id }
+                if scope_id == &root_scope_id
+                    && payload.session_id.is_none()
+                    && payload.key.as_deref() == Some("live_session_count")
+        );
+        let wrote = self.handle_enveloped_event(sequenced).await?;
+        #[cfg(feature = "tui")]
+        {
+            if config_may_change {
+                self.configure_local_state().await?;
             }
+            if focus_may_change {
+                self.record_focus_change().await?;
+            }
+            if refresh_live_session_count {
+                self.refresh_live_session_count();
+            }
+        }
+        if wrote && !self.focused_stream_open() && self.focused_is_idle() {
+            self.show_prompt().await?;
+        }
+        if !activity_completed {
+            self.sync()?;
+        }
+        Ok(())
+    }
+
+
+    async fn drain_operation_messages(&mut self) -> CoreResult<()> {
+        for event in self.events.drain_operation_messages().await? {
+            self.handle_event_from_loop(event).await?;
+        }
+        Ok(())
+    }
+
+
+    async fn render_operation_message(
+        &mut self,
+        message: &rcode_protocol::OperationMessage,
+    ) -> CoreResult<bool> {
+        let content = format!(
+            "{} {}",
+            self.operation_message_source_label(message.source),
+            message.content
+        );
+        let kind = match message.status {
+            ActivityStatus::Failed | ActivityStatus::Cancelled => OutputKind::Error,
+            ActivityStatus::Succeeded | ActivityStatus::NoOp | ActivityStatus::Partial => {
+                OutputKind::Notice
+            }
+        };
+        self.finish_stream().await?;
+        self.surface.write(kind, &content, false).await?;
+        Ok(true)
+    }
+
+    fn operation_message_source_label(
+        &self,
+        source: rcode_protocol::OperationSource,
+    ) -> String {
+        if source == self.operation_source {
+            return match source.kind() {
+                "tui" => "[you · TUI]".to_string(),
+                _ => "[you · CLI]".to_string(),
+            };
+        }
+        let source_id = source.to_string();
+        let identity = source_id.split_once(':').map(|(_, id)| id).unwrap_or("");
+        match source.kind() {
+            "tui" => format!("[TUI #{identity}]"),
+            "plain" => format!("[CLI #{identity}]"),
+            "rpc" => format!("[RPC #{identity}]"),
+            "watcher" => "[file watcher]".to_string(),
+            "signal" => "[signal]".to_string(),
+            _ => "[internal]".to_string(),
         }
     }
 
@@ -4522,8 +4587,9 @@ impl Ui {
                 });
             };
             self.active_operations.insert(operation_id.clone());
-            let future =
-                controller.attach_session(OperationContext::new(operation_id.clone()), target);
+            let operation =
+                OperationContext::new(operation_id.clone()).with_source(self.operation_source);
+            let future = controller.attach_session(operation, target);
             let result = self.await_with_events(future).await;
             self.active_operations.remove(&operation_id);
             drop(permit);
@@ -4666,7 +4732,7 @@ impl Ui {
         if let Some(classification) = command_name.as_ref() {
             let is_cli_local = matches!(
                 classification.decoded_name.as_str(),
-                "/switch" | "/exit" | "/q"
+                "/session" | "/exit" | "/q"
             ) || (tui && classification.decoded_name == "/thinking");
             if !classification.ambiguous
                 && !is_cli_local
@@ -4758,12 +4824,16 @@ impl Ui {
 
     fn cli_command_kind(invocation: &CommandInvocation) -> CommandKind {
         match invocation.command_name.as_str() {
-            "/help" | "/sessions" => CommandKind::Query,
-            "/close" if invocation.arguments.is_empty() => CommandKind::Query,
+            "/help" => CommandKind::Query,
+            "/session" => match command_argument(invocation, "action") {
+                Some("sw") => CommandKind::Action,
+                Some("rm") if command_argument(invocation, "confirm").is_some() => {
+                    CommandKind::Action
+                }
+                _ => CommandKind::Query,
+            },
             "/model" if invocation.arguments.is_empty() => CommandKind::Query,
-            "/switch" | "/exit" | "/thinking" | "/new" | "/reload" | "/close" | "/model" => {
-                CommandKind::Action
-            }
+            "/exit" | "/thinking" | "/new" | "/reload" | "/model" => CommandKind::Action,
             _ => CommandKind::Query,
         }
     }
@@ -4786,7 +4856,7 @@ impl Ui {
         #[cfg(feature = "tui")]
         let config_may_change = matches!(
             event,
-            BusEvent::ConfigReloaded(_) | BusEvent::ConfigReloadFailed
+            BusEvent::ConfigReloaded
         );
         #[cfg(feature = "tui")]
         let root_scope_id = self
@@ -4989,24 +5059,28 @@ impl Ui {
         let (result, service_error) = self
             .await_private_caller(registry, prepared, context)
             .await;
-        let (output, command_error) = match result {
-            Ok(result) => (result.output, None),
+        self.drain_operation_boundary().await?;
+        let (output, admitted, command_error) = match result {
+            Ok(result) => (result.output, result.operation_id.is_some(), None),
             Err(error) => (
                 CommandOutput::presented(
                     Presentation::message(CONFIG_SYNTAX_ERROR),
                     true,
                 ),
+                false,
                 Some(error),
             ),
         };
-        if let Err(error) = self
-            .write_local_message(LocalMessage::PrivateCommand(output))
-            .await
-        {
-            rcode_config_command::discard_confirmation(&mut self.command_caller);
-            self.save_confirmation_generation = None;
-            self.surface.set_input_preview_generation(None);
-            return Err(error);
+        if !admitted {
+            if let Err(error) = self
+                .write_local_message(LocalMessage::PrivateCommand(output))
+                .await
+            {
+                rcode_config_command::discard_confirmation(&mut self.command_caller);
+                self.save_confirmation_generation = None;
+                self.surface.set_input_preview_generation(None);
+                return Err(error);
+            }
         }
         let pending_confirmation = command_error.is_none()
             && rcode_config_command::has_pending_confirmation(&mut self.command_caller);
@@ -5042,13 +5116,15 @@ impl Ui {
         registry: Arc<CommandRegistry>,
         help_text: Option<String>,
     ) -> CoreResult<LineOutcome> {
+        let feedback = prepared.feedback();
         let kind = prepared.kind();
         if kind == CommandKind::Caller {
             return self
                 .dispatch_caller_command(registry, prepared)
                 .await;
         }
-        let reload_action = name == "/reload" && kind == CommandKind::Action;
+        let reload_action =
+            prepared.terminal() == rcode_protocol::CommandTerminal::Reload;
         let (terminal_rx, reload_observer) = if reload_action {
             let (sender, receiver) = oneshot::channel();
             let observer: Arc<dyn ReloadTerminalObserver> =
@@ -5064,25 +5140,25 @@ impl Ui {
         };
         let operation = match (operation_id.as_ref(), reload_observer) {
             (Some(operation_id), Some(observer)) => Some(
-                OperationContext::with_reload_terminal_observer(operation_id.clone(), observer),
+                OperationContext::with_reload_terminal_observer(operation_id.clone(), observer)
+                    .with_source(self.operation_source),
             ),
-            (Some(operation_id), None) => Some(OperationContext::new(operation_id.clone())),
+            (Some(operation_id), None) => Some(
+                OperationContext::new(operation_id.clone()).with_source(self.operation_source),
+            ),
             (None, _) => None,
         };
         let Some(permit) = self.control.try_admit() else {
             self.finish_command().await?;
             return Ok(LineOutcome::Continue);
         };
+        let operation_message_feedback =
+            kind == CommandKind::Action && feedback == CommandFeedback::OperationMessage;
+        let history_failure_generation = self.history_failure_generation;
         if let Some(operation_id) = operation_id.as_ref() {
             self.active_operations.insert(operation_id.clone());
             if name == "/new" {
                 self.pending_focus_operation = Some(operation_id.clone());
-            }
-        }
-        if name == "/sessions" {
-            if let Err(error) = self.refresh_sessions(true, false).await {
-                self.notice(&format!("failed to list sessions: {error}"))
-                    .await?;
             }
         }
 
@@ -5092,7 +5168,7 @@ impl Ui {
         };
         let scope = self.scope.clone();
         let execution = registry.execute(&scope, operation, &context, prepared);
-        let (execution_result, reload_terminal) = if reload_action {
+        let execution_result = if reload_action {
             let operation_id = operation_id
                 .as_ref()
                 .expect("reload action has an operation identity");
@@ -5104,16 +5180,15 @@ impl Ui {
                 )
                 .await
             {
-                Ok((result, terminal)) => (
-                    self.apply_reload_terminal_history()
+                Ok((result, _terminal)) => {
+                    self.apply_reload_terminal_history(history_failure_generation)
                         .await
-                        .map(|()| result),
-                    Some(terminal),
-                ),
-                Err(error) => (Err(error), None),
+                        .map(|()| result)
+                }
+                Err(error) => Err(error),
             }
         } else {
-            (self.await_with_events(execution).await, None)
+            self.await_with_events(execution).await
         };
         if let Some(operation_id) = operation_id.as_ref() {
             self.active_operations.remove(operation_id);
@@ -5123,49 +5198,219 @@ impl Ui {
         }
         drop(permit);
         let result = execution_result?;
-        if reload_action {
-            let _result = result;
-            let terminal = reload_terminal.expect("reload action reserved its terminal route");
-            let text = format_reload_terminal(&terminal);
-            self.write_local_message(LocalMessage::PrivateNotice {
-                kind: reload_notice_kind(terminal.status),
-                text: &text,
-                include_config_override_hint: true,
-            })
-            .await?;
-            self.finish_command().await?;
-            return Ok(LineOutcome::Continue);
-        }
-        match result {
-            Ok(output) => {
-                let output = if name == "/help" && !output.is_error {
-                    let mut output = output;
-                    output.content =
-                        help_text.expect("help output uses the ingress descriptor snapshot");
-                    output
-                } else {
-                    output
-                };
-                if output.presentation.is_some() {
-                    self.finish_stream().await?;
-                    self.surface.write_presentation(None, &output).await?;
-                } else if output.is_error {
-                    self.write_local_message(LocalMessage::ObservableNotice {
-                        kind: OutputKind::Error,
-                        session_id: None,
-                        text: &output.content,
-                    })
-                    .await?;
-                } else {
-                    self.notice(&output.content).await?;
+        if !operation_message_feedback {
+            match result {
+                Ok(output) => {
+                    let output = if name == "/help" && !output.is_error {
+                        let mut output = output;
+                        output.content =
+                            help_text.expect("help output uses the ingress descriptor snapshot");
+                        output
+                    } else {
+                        output
+                    };
+                    if output.presentation.is_some() {
+                        self.finish_stream().await?;
+                        self.surface.write_presentation(None, &output).await?;
+                    } else if output.is_error {
+                        self.write_local_message(LocalMessage::ObservableNotice {
+                            kind: OutputKind::Error,
+                            session_id: None,
+                            text: &output.content,
+                        })
+                        .await?;
+                    } else {
+                        self.notice(&output.content).await?;
+                    }
                 }
-            }
-            Err(error) => {
-                self.notice(&error.to_string()).await?;
+                Err(error) => {
+                    self.notice(&error.to_string()).await?;
+                }
             }
         }
         self.finish_command().await?;
         Ok(LineOutcome::Continue)
+    }
+    async fn dispatch_session_command(
+        &mut self,
+        invocation: CommandInvocation,
+        kind: CommandKind,
+    ) -> CoreResult<LineOutcome> {
+        match command_argument(&invocation, "action") {
+            Some("ls") => {
+                let all = command_argument(&invocation, "scope") == Some("all");
+                self.list_sessions(all).await?;
+            }
+            Some("sw") => {
+                debug_assert_eq!(kind, CommandKind::Action);
+                let target = SessionId::new(
+                    command_argument(&invocation, "session_id")
+                        .expect("/session sw requires an exact session_id"),
+                );
+                let Some(permit) = self.control.try_admit() else {
+                    self.finish_command().await?;
+                    return Ok(LineOutcome::Continue);
+                };
+                let operation_id = self.issue_operation_id()?;
+                self.active_operations.insert(operation_id.clone());
+                let result = self
+                    .switch_session(
+                        target,
+                        OperationContext::new(operation_id.clone())
+                            .with_source(self.operation_source),
+                    )
+                    .await;
+                self.active_operations.remove(&operation_id);
+                drop(permit);
+                result?;
+                self.refresh_command_view()?;
+            }
+            Some("rm") if command_argument(&invocation, "confirm").is_none() => {
+                self.write_session_message(
+                    "warning: /session rm [<session_id>] confirm deletes session data; use /session rm confirm for the focused session",
+                    false,
+                )
+                .await?;
+            }
+            Some("rm") => {
+                debug_assert_eq!(kind, CommandKind::Action);
+                let target = command_argument(&invocation, "session_id")
+                    .map(SessionId::new)
+                    .or_else(|| lock(&self.state).focused.clone());
+                let Some(target) = target else {
+                    self.write_session_message("no focused session to delete", true)
+                        .await?;
+                    return Ok(LineOutcome::Continue);
+                };
+                self.delete_session(target).await?;
+            }
+            _ => unreachable!("the /session grammar restricts supported actions"),
+        }
+        Ok(LineOutcome::Continue)
+    }
+
+    async fn write_session_message(&mut self, text: &str, is_error: bool) -> CoreResult<()> {
+        self.write_local_message(LocalMessage::PrivateCommand(CommandOutput::presented(
+            Presentation::message(text),
+            is_error,
+        )))
+        .await?;
+        self.finish_command().await
+    }
+
+    async fn delete_session(&mut self, target: SessionId) -> CoreResult<()> {
+        if !self.is_known_session(&target) {
+            if self.refresh_sessions(true, false).await.is_err()
+                && !self.is_known_session(&target)
+            {
+                self.write_session_message("failed to refresh the session list", true)
+                    .await?;
+                return Ok(());
+            }
+        }
+        if !self.is_known_session(&target) {
+            self.write_session_message("unknown session (use /session ls all)", true)
+                .await?;
+            return Ok(());
+        }
+        let operation_id = self.issue_operation_id()?;
+        let Some(permit) = self.control.try_admit() else {
+            self.finish_command().await?;
+            return Ok(());
+        };
+        let operation =
+            OperationContext::new(operation_id.clone()).with_source(self.operation_source);
+        self.active_operations.insert(operation_id.clone());
+        let Some(controller) = self.scope.service::<dyn SessionController>() else {
+            let message =
+                "session deletion failed: session controller unavailable".to_string();
+            self.complete_cli_operation_with_message(
+                operation,
+                "session.delete",
+                ActivityStatus::Failed,
+                Some(target.clone()),
+                message,
+            )
+            .await?;
+            drop(permit);
+            return self.finish_command().await;
+        };
+        let future = controller.delete_session_confirmed(operation, &target);
+        let result = self.await_with_events(future).await;
+        self.active_operations.remove(&operation_id);
+        drop(permit);
+        let _result = result?;
+        self.finish_command().await
+    }
+
+    fn session_listing_presentation(
+        state: &CliState,
+        all: bool,
+    ) -> Option<Presentation> {
+        let mut groups = BTreeMap::<Option<PathBuf>, Vec<&SessionMeta>>::new();
+        if all {
+            for meta in &state.sessions {
+                groups
+                    .entry(meta.directory.clone())
+                    .or_default()
+                    .push(meta);
+            }
+        } else {
+            let preferred = state.preferred_session_directory.as_ref()?;
+            let sessions = state
+                .sessions
+                .iter()
+                .filter(|meta| meta.directory.as_ref() == Some(preferred))
+                .collect::<Vec<_>>();
+            if !sessions.is_empty() {
+                groups.insert(Some(preferred.clone()), sessions);
+            }
+        }
+        if groups.is_empty() {
+            return None;
+        }
+
+        let mut presentation = Presentation::popup("Sessions");
+        for (directory, mut sessions) in groups {
+            sessions.sort_by(|left, right| left.session_id.0.cmp(&right.session_id.0));
+            presentation.template.push('\n');
+            presentation.push_literal(&session_directory_label(directory.as_deref()));
+            presentation.template.push(':');
+            for meta in sessions {
+                presentation.template.push('\n');
+                presentation.push_literal(if state.focused.as_ref() == Some(&meta.session_id) {
+                    "* "
+                } else {
+                    "  "
+                });
+                presentation.push_literal(&meta.session_id.0);
+                if let Some(title) = meta.title.as_deref().filter(|title| !title.is_empty()) {
+                    presentation.push_literal(" — ");
+                    presentation.push_literal(title);
+                }
+            }
+        }
+        Some(presentation)
+    }
+
+    async fn list_sessions(&mut self, all: bool) -> CoreResult<()> {
+        if self.refresh_sessions(true, false).await.is_err() {
+            tracing::debug!("unable to refresh sessions for local listing");
+        }
+        let rendered = Self::session_listing_presentation(&lock(&self.state), all);
+        let (presentation, is_error) = match rendered {
+            Some(presentation) => (presentation, false),
+            None if all => (Presentation::popup("no known sessions"), false),
+            None => (
+                Presentation::popup("no sessions in the preferred directory"),
+                false,
+            ),
+        };
+        self.write_local_message(LocalMessage::PrivateCommand(CommandOutput::presented(
+            presentation, is_error,
+        )))
+        .await?;
+        self.finish_command().await
     }
 
     async fn dispatch_command(
@@ -5173,6 +5418,9 @@ impl Ui {
         invocation: CommandInvocation,
         kind: CommandKind,
     ) -> CoreResult<LineOutcome> {
+        if invocation.command_name == "/session" {
+            return self.dispatch_session_command(invocation, kind).await;
+        }
         let name = invocation.command_name.as_str();
         let reload_action = name == "/reload" && kind == CommandKind::Action;
         let (terminal_rx, reload_observer) = if reload_action {
@@ -5190,9 +5438,12 @@ impl Ui {
         };
         let operation = match (operation_id.as_ref(), reload_observer) {
             (Some(operation_id), Some(observer)) => Some(
-                OperationContext::with_reload_terminal_observer(operation_id.clone(), observer),
+                OperationContext::with_reload_terminal_observer(operation_id.clone(), observer)
+                    .with_source(self.operation_source),
             ),
-            (Some(operation_id), None) => Some(OperationContext::new(operation_id.clone())),
+            (Some(operation_id), None) => Some(
+                OperationContext::new(operation_id.clone()).with_source(self.operation_source),
+            ),
             (None, _) => None,
         };
         let Some(permit) = self.control.try_admit() else {
@@ -5217,17 +5468,6 @@ impl Ui {
         }
 
         let result = match name {
-            "/switch" => {
-                let session_id = SessionId::new(
-                    command_argument(&invocation, "session_id")
-                        .expect("the /switch grammar requires one session_id"),
-                );
-                self.switch_session(
-                    session_id,
-                    operation.expect("/switch is classified as an action"),
-                )
-                .await
-            }
             #[cfg(feature = "tui")]
             "/thinking" => {
                 let mode = command_argument(&invocation, "mode").map(str::to_string);
@@ -5249,28 +5489,14 @@ impl Ui {
                 self.finish_command().await
             }
             "/new" => {
-                let title = command_argument(&invocation, "title").map(str::to_string);
+                let (title, directory) =
+                    rcode_command_contract::new_session_arguments(&invocation);
                 self.create_session(
                     title,
+                    directory,
                     operation.expect("/new is classified as an action"),
                 )
                 .await
-            }
-            "/sessions" => self.list_sessions().await,
-            "/close" => {
-                let confirmed = !invocation.arguments.is_empty();
-                self.close_unavailable(confirmed).await?;
-                if kind == CommandKind::Action {
-                    let session_id = lock(&self.state).focused.clone();
-                    self.complete_cli_operation(
-                        operation.expect("confirmed /close is classified as an action"),
-                        "session.close",
-                        ActivityStatus::NoOp,
-                        session_id,
-                    )
-                    .await?;
-                }
-                Ok(())
             }
             "/model" => self.update_model(&invocation, operation).await,
             "/reload" => {
@@ -5294,7 +5520,7 @@ impl Ui {
         }
         drop(permit);
         result?;
-        if matches!(name, "/switch" | "/reload") {
+        if name == "/reload" {
             self.refresh_command_view()?;
         }
         Ok(LineOutcome::Continue)
@@ -5345,13 +5571,24 @@ impl Ui {
         kind: &str,
         status: ActivityStatus,
         session_id: Option<SessionId>,
+        message_content: Option<String>,
     ) -> CoreResult<()> {
         let Some(permit) = operation.take_completion() else {
             return Ok(());
         };
-        let event: ActivityCompletedEvent =
-            permit.into_event(kind.to_string(), status, session_id);
-        self.scope
+        let (event, message) = match message_content {
+            Some(content) => {
+                let (message, event) =
+                    permit.into_message_and_event(kind.to_string(), status, session_id, content);
+                (event, Some(message))
+            }
+            None => (
+                permit.into_event(kind.to_string(), status, session_id),
+                None,
+            ),
+        };
+        let completion = self
+            .scope
             .event_bus()
             .publish(
                 &topics::ACTIVITY_COMPLETED,
@@ -5360,7 +5597,14 @@ impl Ui {
                 None,
                 event,
             )
-            .await?;
+            .await;
+        let message_result = if let Some(message) = message {
+            message.publish(&self.scope).await
+        } else {
+            Ok(())
+        };
+        completion?;
+        message_result?;
         Ok(())
     }
     async fn complete_cli_operation(
@@ -5370,10 +5614,34 @@ impl Ui {
         status: ActivityStatus,
         session_id: Option<SessionId>,
     ) -> CoreResult<()> {
+        self.complete_cli_operation_inner(operation, kind, status, session_id, None)
+            .await
+    }
+
+    async fn complete_cli_operation_with_message(
+        &mut self,
+        operation: OperationContext,
+        kind: &str,
+        status: ActivityStatus,
+        session_id: Option<SessionId>,
+        content: String,
+    ) -> CoreResult<()> {
+        self.complete_cli_operation_inner(operation, kind, status, session_id, Some(content))
+            .await
+    }
+
+    async fn complete_cli_operation_inner(
+        &mut self,
+        operation: OperationContext,
+        kind: &str,
+        status: ActivityStatus,
+        session_id: Option<SessionId>,
+        message_content: Option<String>,
+    ) -> CoreResult<()> {
         let operation_id = operation.operation_id().clone();
         self.active_operations.insert(operation_id.clone());
         let published = self
-            .publish_cli_completion(operation, kind, status, session_id)
+            .publish_cli_completion(operation, kind, status, session_id, message_content)
             .await;
         if published.is_ok() {
             let drained = self.drain_operation_boundary().await;
@@ -5395,8 +5663,9 @@ impl Ui {
                 self.handle_lifecycle_event_during_command(event).await?;
                 continue;
             }
-            return Ok(());
+            break;
         }
+        self.drain_operation_messages().await
     }
 
     async fn await_with_events<F, T>(&mut self, future: F) -> CoreResult<CoreResult<T>>
@@ -5462,12 +5731,18 @@ impl Ui {
         Ok((result.expect("reload operation result was observed"), terminal.expect("reload terminal was observed")))
     }
 
-    async fn apply_reload_terminal_history(&mut self) -> CoreResult<()> {
+    async fn apply_reload_terminal_history(
+        &mut self,
+        history_failure_generation: u64,
+    ) -> CoreResult<()> {
         self.apply_config()?;
         self.refresh_command_view()?;
         self.refresh_config_paths().await;
         let history_change_failure = self.apply_history_change_admitted();
         self.report_history_failure(history_change_failure).await?;
+        if self.history_failure_generation != history_failure_generation {
+            return Ok(());
+        }
         let history_recovery_failure = self.retry_history_after_reload_admitted();
         self.report_history_failure(history_recovery_failure).await
     }
@@ -5500,6 +5775,7 @@ impl Ui {
             turn_id: turn_id.clone(),
             input,
             source_frontend: FRONTEND_SOURCE.to_string(),
+            source: self.operation_source,
             operation_id: Some(operation_id.clone()),
         };
         #[cfg(test)]
@@ -5546,23 +5822,25 @@ impl Ui {
         };
         self.active_operations.insert(operation_id.clone());
         let Some(controller) = self.scope.service::<dyn SessionController>() else {
-            self.complete_cli_operation(
-                OperationContext::new(operation_id.clone()),
+            self.complete_cli_operation_with_message(
+                OperationContext::new(operation_id.clone())
+                    .with_source(self.operation_source),
                 "session.create",
                 ActivityStatus::Failed,
                 None,
+                "session creation failed: session controller unavailable".to_string(),
             )
             .await?;
             drop(permit);
-            self.notice("no active session; use /new").await?;
             return Ok(None);
         };
         self.pending_focus_operation = Some(operation_id.clone());
         let future = controller.create_session(
-            OperationContext::new(operation_id.clone()),
+            OperationContext::new(operation_id.clone()).with_source(self.operation_source),
             None,
             Vec::new(),
             BTreeMap::new(),
+            None,
         );
         let result = self.await_with_events(future).await;
         self.active_operations.remove(&operation_id);
@@ -5570,11 +5848,7 @@ impl Ui {
             self.pending_focus_operation = None;
         }
         drop(permit);
-        let direct_result = result?;
-        if let Err(error) = direct_result {
-            self.notice(&format!("failed to create session: {error}"))
-                .await?;
-        }
+        let _direct_result = result?;
         Ok(lock(&self.state).focused.clone())
     }
 
@@ -5585,6 +5859,7 @@ impl Ui {
         terminal_rx: oneshot::Receiver<ReloadTerminalEvent>,
     ) -> CoreResult<()> {
         let operation_id = operation.operation_id().clone();
+        let history_failure_generation = self.history_failure_generation;
         self.active_operations.insert(operation_id.clone());
         let Some(reloader) = self.scope.service::<dyn OperationReloader>() else {
             operation.notify_reload_terminal(
@@ -5596,110 +5871,65 @@ impl Ui {
                 "config.reload",
                 ActivityStatus::Failed,
                 None,
+                Some("configuration reload failed: service unavailable".to_string()),
             )
             .await?;
-            let (_, terminal) = self
+            let (_, _terminal) = self
                 .await_reload_with_events(
                     async { Ok::<(), CoreError>(()) },
                     terminal_rx,
                     &operation_id,
                 )
                 .await?;
-            self.apply_reload_terminal_history().await?;
+            self.apply_reload_terminal_history(history_failure_generation)
+                .await?;
             self.active_operations.remove(&operation_id);
-            let text = format_reload_terminal(&terminal);
-            self.write_local_message(LocalMessage::PrivateNotice {
-                kind: reload_notice_kind(terminal.status),
-                text: &text,
-                include_config_override_hint: true,
-            })
-            .await?;
             return self.finish_command().await;
         };
         let future = reloader.reload_operation(operation);
-        let (_, terminal) = self
+        let (_, _terminal) = self
             .await_reload_with_events(future, terminal_rx, &operation_id)
             .await?;
-        self.apply_reload_terminal_history().await?;
+        self.apply_reload_terminal_history(history_failure_generation)
+            .await?;
         self.active_operations.remove(&operation_id);
-        let text = format_reload_terminal(&terminal);
-        self.write_local_message(LocalMessage::PrivateNotice {
-            kind: reload_notice_kind(terminal.status),
-            text: &text,
-            include_config_override_hint: true,
-        })
-        .await?;
         self.finish_command().await
     }
 
     async fn create_session(
         &mut self,
         title: Option<String>,
+        directory: Option<PathBuf>,
         operation: OperationContext,
     ) -> CoreResult<()> {
         let operation_id = operation.operation_id().clone();
         self.active_operations.insert(operation_id.clone());
         self.pending_focus_operation = Some(operation_id.clone());
         let Some(controller) = self.scope.service::<dyn SessionController>() else {
-            self.complete_cli_operation(
+            self.complete_cli_operation_with_message(
                 operation,
                 "session.create",
                 ActivityStatus::Failed,
                 None,
+                "session creation failed: session controller unavailable".to_string(),
             )
             .await?;
             if self.pending_focus_operation.as_ref() == Some(&operation_id) {
                 self.pending_focus_operation = None;
             }
-            self.notice("session controller unavailable").await?;
             return self.finish_command().await;
         };
-        let future = controller.create_session(operation, title, Vec::new(), BTreeMap::new());
+        let future =
+            controller.create_session(operation, title, Vec::new(), BTreeMap::new(), directory);
         let result = self.await_with_events(future).await;
         self.active_operations.remove(&operation_id);
         if self.pending_focus_operation.as_ref() == Some(&operation_id) {
             self.pending_focus_operation = None;
         }
-        if let Err(error) = result? {
-            self.notice(&format!("failed to create session: {error}"))
-                .await?;
-        }
+        let _result = result?;
         self.finish_command().await
     }
 
-    async fn list_sessions(&mut self) -> CoreResult<()> {
-        if let Err(error) = self.refresh_sessions(true, false).await {
-            self.notice(&format!("failed to list sessions: {error}"))
-                .await?;
-        }
-        let rendered = {
-            let state = lock(&self.state);
-            if state.sessions.is_empty() {
-                None
-            } else {
-                let mut text = String::from("sessions:");
-                for meta in &state.sessions {
-                    let marker = if state.focused.as_ref() == Some(&meta.session_id) {
-                        '*'
-                    } else {
-                        ' '
-                    };
-                    text.push('\n');
-                    text.push_str(&format!("{marker} {}", session_label(meta)));
-                }
-                Some(text)
-            }
-        };
-        match rendered {
-            Some(text) => {
-                self.notice(&text).await?;
-            }
-            None => {
-                self.notice("no active sessions.").await?;
-            }
-        }
-        self.finish_command().await
-    }
 
     async fn switch_session(
         &mut self,
@@ -5715,7 +5945,9 @@ impl Ui {
                     .await?;
             }
         }
-        if self.stored_only_sessions.contains(&target) || !self.is_known_session(&target) {
+        let attach_required =
+            self.stored_only_sessions.contains(&target) || !self.is_known_session(&target);
+        if attach_required {
             if let Some(controller) = self.scope.service::<dyn SessionController>() {
                 let operation = operation.take().expect("switch action retains its operation");
                 let operation_id = operation.operation_id().clone();
@@ -5727,11 +5959,13 @@ impl Ui {
                     attach_failed = true;
                 }
                 self.refresh_sessions(false, false).await?;
+            } else if self.is_known_session(&target) {
+                attach_failed = true;
             }
         }
-        let focused = if self.is_known_session(&target)
-            && !self.stored_only_sessions.contains(&target)
-        {
+        let focus_attempted = self.is_known_session(&target)
+            && !self.stored_only_sessions.contains(&target);
+        let focused = if focus_attempted {
             self.focus_session_target(&target).await?
         } else {
             false
@@ -5750,12 +5984,15 @@ impl Ui {
             .await?;
         }
         if focused {
+            if self.set_preferred_session_directory(&target, false) {
+                self.sync()?;
+            }
             self.notice(&format!("focused session {session_id}")).await?;
         } else if attach_failed {
             self.notice(&format!("failed to focus session {session_id}"))
                 .await?;
-        } else {
-            self.notice(&format!("unknown session: {session_id} (use /sessions)"))
+        } else if !focus_attempted {
+            self.notice(&format!("unknown session: {session_id} (use /session ls)"))
                 .await?;
         }
         self.finish_command().await
@@ -5789,15 +6026,17 @@ impl Ui {
         };
         let Some(session) = session else {
             if let Some(operation) = operation.take() {
-                self.complete_cli_operation(
+                self.complete_cli_operation_with_message(
                     operation,
                     "session.update_model",
                     ActivityStatus::NoOp,
                     None,
+                    "session model update skipped: no session is focused".to_string(),
                 )
                 .await?;
+            } else {
+                self.notice("no session is focused").await?;
             }
-            self.notice("no session is focused").await?;
             self.finish_command().await?;
             return Ok(());
         };
@@ -5828,42 +6067,41 @@ impl Ui {
             primary: ModelFieldPatch::Preserve,
             fallbacks: ModelFieldPatch::Preserve,
         };
-        let confirmation = match (arguments[0].name.as_str(), arguments[0].value.as_str()) {
+        match (arguments[0].name.as_str(), arguments[0].value.as_str()) {
             ("action", "reset") => {
                 patch.primary = ModelFieldPatch::Clear;
                 patch.fallbacks = ModelFieldPatch::Clear;
-                format!(
-                    "reset model overrides for session {}; inheriting global agent_runtime defaults",
-                    session.session_id.0
-                )
             }
             ("action", "fallbacks") => {
                 let raw_fallbacks = command_argument(invocation, "fallback_specs")
                     .expect("the /model fallbacks grammar requires fallback_specs");
                 if raw_fallbacks == "clear" {
                     patch.fallbacks = ModelFieldPatch::Clear;
-                    format!("cleared model fallbacks for session {}", session.session_id.0)
                 } else {
                     let fallback_specs = match ModelSpec::parse_list(raw_fallbacks) {
                         Ok(specs) => specs,
                         Err(error) => {
                             if let Some(operation) = operation.take() {
-                                self.complete_cli_operation(
+                                let message =
+                                    "session model update failed: invalid model specification"
+                                        .to_string();
+                                self.complete_cli_operation_with_message(
                                     operation,
                                     "session.update_model",
                                     ActivityStatus::Failed,
                                     Some(session.session_id.clone()),
+                                    message,
                                 )
                                 .await?;
+                            } else {
+                                self.notice(&format!("invalid model specification: {error}"))
+                                    .await?;
                             }
-                            self.notice(&format!("invalid model specification: {error}"))
-                                .await?;
                             self.finish_command().await?;
                             return Ok(());
                         }
                     };
                     patch.fallbacks = ModelFieldPatch::Set(fallback_specs);
-                    format!("updated model fallbacks for session {}", session.session_id.0)
                 }
             }
             ("model", primary_raw) => {
@@ -5871,16 +6109,21 @@ impl Ui {
                     Ok(spec) => spec,
                     Err(error) => {
                         if let Some(operation) = operation.take() {
-                            self.complete_cli_operation(
+                            let message =
+                                "session model update failed: invalid model specification"
+                                    .to_string();
+                            self.complete_cli_operation_with_message(
                                 operation,
                                 "session.update_model",
                                 ActivityStatus::Failed,
                                 Some(session.session_id.clone()),
+                                message,
                             )
                             .await?;
+                        } else {
+                            self.notice(&format!("invalid model specification: {error}"))
+                                .await?;
                         }
-                        self.notice(&format!("invalid model specification: {error}"))
-                            .await?;
                         self.finish_command().await?;
                         return Ok(());
                     }
@@ -5891,16 +6134,21 @@ impl Ui {
                         Ok(spec) => fallback_specs.push(spec),
                         Err(error) => {
                             if let Some(operation) = operation.take() {
-                                self.complete_cli_operation(
+                                let message =
+                                    "session model update failed: invalid model specification"
+                                        .to_string();
+                                self.complete_cli_operation_with_message(
                                     operation,
                                     "session.update_model",
                                     ActivityStatus::Failed,
                                     Some(session.session_id.clone()),
+                                    message,
                                 )
                                 .await?;
+                            } else {
+                                self.notice(&format!("invalid model specification: {error}"))
+                                    .await?;
                             }
-                            self.notice(&format!("invalid model specification: {error}"))
-                                .await?;
                             self.finish_command().await?;
                             return Ok(());
                         }
@@ -5912,7 +6160,6 @@ impl Ui {
                 } else {
                     ModelFieldPatch::Set(fallback_specs)
                 };
-                format!("updated model configuration for session {}", session.session_id.0)
             }
             _ => unreachable!("the local /model grammar names all accepted argument forms"),
         };
@@ -5924,30 +6171,21 @@ impl Ui {
             return Ok(());
         };
         let Some(controller) = self.scope.service::<dyn SessionController>() else {
-            self.complete_cli_operation(
+            let message =
+                "session model update failed: session controller unavailable".to_string();
+            self.complete_cli_operation_with_message(
                 operation,
                 "session.update_model",
                 ActivityStatus::Failed,
                 Some(session.session_id.clone()),
+                message,
             )
             .await?;
-            self.notice("session controller unavailable").await?;
             return self.finish_command().await;
         };
         let future =
             controller.patch_session_model(operation, &session.session_id, patch);
-        match self.await_with_events(future).await? {
-            Ok(_) => {
-                self.notice(&confirmation).await?;
-            }
-            Err(error) => {
-                self.notice(&format!(
-                    "failed to update model for session {}: {error}",
-                    session.session_id.0
-                ))
-                .await?;
-            }
-        }
+        let _result = self.await_with_events(future).await?;
         self.finish_command().await
     }
 
@@ -5987,18 +6225,9 @@ impl Ui {
         self.finish_command().await
     }
 
-    async fn close_unavailable(&mut self, has_arguments: bool) -> CoreResult<()> {
-        let message = if !has_arguments {
-            "warning: /close [<id>] confirm closes the session and deletes its data; shared /close command unavailable"
-        } else {
-            "shared /close command unavailable; usage: /close [<id>] confirm"
-        };
-        self.notice(message).await?;
-        self.finish_command().await
-    }
 
 
-    /// Activates an available survivor through the same attach and history path as `/switch`.
+    /// Activates an available survivor through the same attach and history path as `/session sw`.
     async fn focus_surviving_session(&mut self, excluded: &SessionId) -> CoreResult<()> {
         let candidates = {
             let state = lock(&self.state);
@@ -6035,30 +6264,6 @@ fn command_argument<'invocation>(
 }
 
 
-fn reload_notice_kind(status: ReloadTerminalStatus) -> PrivateNoticeKind {
-    match status {
-        ReloadTerminalStatus::Failed(_) => PrivateNoticeKind::ReloadFailure,
-        ReloadTerminalStatus::Applied
-        | ReloadTerminalStatus::Partial
-        | ReloadTerminalStatus::Unchanged => PrivateNoticeKind::ReloadSuccess,
-    }
-}
-
-
-fn format_reload_terminal(terminal: &ReloadTerminalEvent) -> String {
-    let mut text = match terminal.status {
-        ReloadTerminalStatus::Applied => "config reloaded: Applied".to_string(),
-        ReloadTerminalStatus::Partial => "config reloaded: Partial".to_string(),
-        ReloadTerminalStatus::Unchanged => "config reloaded: Unchanged".to_string(),
-        ReloadTerminalStatus::Failed(_) => "config reload failed".to_string(),
-    };
-    if !matches!(terminal.status, ReloadTerminalStatus::Failed(_)) {
-        if let Some(version) = terminal.version {
-            text.push_str(&format!(" (version {version})"));
-        }
-    }
-    text
-}
 
 /// Publishes completed user-visible output so observers mirror the terminal (`CLI-API-01`).
 ///
@@ -6382,6 +6587,7 @@ mod transcript_isolation_tests {
             _title: Option<String>,
             _tags: Vec<String>,
             _metadata: BTreeMap<String, String>,
+            _directory: Option<PathBuf>,
         ) -> CoreResult<rcode_protocol::OperationResult<SessionMeta>> {
             Err(CoreError::External {
                 extension: "frontend_cli_test".to_string(),
@@ -6497,6 +6703,7 @@ mod transcript_isolation_tests {
             title: Some(id.to_string()),
             created_at_ms: 1,
             tags: Vec::new(),
+            directory: None,
             metadata: BTreeMap::new(),
             extra: serde_json::Map::new(),
         }
@@ -7318,6 +7525,7 @@ mod transcript_isolation_tests {
                 truncated: false,
             },
             duration_ms: 1,
+            feedback: rcode_protocol::ToolFeedback::Standard,
         }));
 
         ui.handle_sequenced_event(10, start()).await.expect("first call starts");
@@ -9837,6 +10045,7 @@ mod thinking_tests {
             title: None,
             created_at_ms: 1,
             tags: Vec::new(),
+            directory: None,
             metadata: BTreeMap::new(),
             extra: serde_json::Map::new(),
         };

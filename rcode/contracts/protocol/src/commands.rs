@@ -2,11 +2,12 @@
 //!
 //! Spec: PROTO-API-08, PROTO-API-10, PROTO-API-12
 
-use crate::{OperationContext, OperationId, Presentation, SessionId};
+use crate::{OperationContext, OperationId, OperationSource, Presentation, SessionId};
 use rcode_core::{CoreError, CoreResult, Scope};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::any::{Any, TypeId};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
 
@@ -110,8 +111,35 @@ impl Default for CommandInputPolicy {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommandAlternative {
     pub arguments: Vec<CommandArgSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<CommandOptionSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_policy: Option<CommandInputPolicy>,
+}
+
+/// One named option accepted by a command alternative.
+///
+/// Spec: PROTO-API-08
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandOptionSpec {
+    pub name: String,
+    pub long: String,
+    pub short: Option<char>,
+    pub arity: CommandOptionArity,
+    #[serde(default)]
+    pub repeatable: bool,
+}
+
+/// Whether a named option consumes a separate token value.
+///
+/// Spec: PROTO-API-08
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CommandOptionArity {
+    Flag,
+    Value {
+        kind: CommandArgKind,
+        candidate_source: Option<CommandCandidateSource>,
+    },
 }
 
 /// Complete shared argument grammar for a command.
@@ -284,6 +312,20 @@ pub struct CommandInvocation {
     /// Always the canonical command name, even when the input used an alias.
     pub command_name: String,
     pub arguments: Vec<CommandArgument>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<CommandOptionOccurrence>,
+}
+
+/// One parsed named-option occurrence and its original source ranges.
+///
+/// Spec: PROTO-API-08
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandOptionOccurrence {
+    pub name: String,
+    pub value: Option<String>,
+    pub option_span: CommandByteSpan,
+    pub value_span: Option<CommandByteSpan>,
+    pub preceding_positional_count: usize,
 }
 
 /// Result of executing a shared or caller-bound command.
@@ -322,6 +364,20 @@ pub enum CommandKind {
     Caller,
 }
 
+/// How an action's terminal feedback is delivered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandFeedback {
+    Direct,
+    OperationMessage,
+}
+
+/// Terminal behavior associated with a prepared command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandTerminal {
+    None,
+    Reload,
+}
+
 /// Strictly parsed handler invocation classified before action admission.
 ///
 /// This value is intentionally neither `Clone` nor serializable, so a handler and its prepared
@@ -333,6 +389,30 @@ pub struct PreparedCommand {
 }
 
 impl PreparedCommand {
+    /// Returns the feedback route for an action; queries and caller-bound commands are direct.
+    pub fn feedback(&self) -> CommandFeedback {
+        if self.kind != CommandKind::Action {
+            return CommandFeedback::Direct;
+        }
+
+        match &self.handler {
+            RegisteredCommand::Shared(command) => command.feedback(),
+            RegisteredCommand::Caller(_) => CommandFeedback::Direct,
+        }
+    }
+
+    /// Returns terminal behavior for an action, independent of its feedback route.
+    pub fn terminal(&self) -> CommandTerminal {
+        if self.kind != CommandKind::Action {
+            return CommandTerminal::None;
+        }
+
+        match &self.handler {
+            RegisteredCommand::Shared(command) => command.terminal(&self.invocation),
+            RegisteredCommand::Caller(_) => CommandTerminal::None,
+        }
+    }
+
     /// Returns the command's pre-admission classification.
     pub fn kind(&self) -> CommandKind {
         self.kind
@@ -347,6 +427,16 @@ pub trait SharedCommand: Send + Sync {
     fn spec(&self) -> &CommandSpec;
     /// Purely classifies the complete parsed invocation before operation admission.
     fn kind(&self, invocation: &CommandInvocation) -> CommandKind;
+
+    /// Returns how an action's terminal feedback is delivered.
+    fn feedback(&self) -> CommandFeedback {
+        CommandFeedback::Direct
+    }
+
+    /// Returns terminal behavior associated with a parsed invocation.
+    fn terminal(&self, _invocation: &CommandInvocation) -> CommandTerminal {
+        CommandTerminal::None
+    }
 
     async fn execute(
         &self,
@@ -388,9 +478,21 @@ pub trait CallerCommand: Send + Sync {
 #[derive(Default)]
 pub struct CommandCaller {
     values: HashMap<TypeId, Box<dyn Any + Send + Sync>>,
+    source: OperationSource,
 }
 
 impl CommandCaller {
+    pub fn with_source(source: OperationSource) -> Self {
+        Self {
+            source,
+            ..Self::default()
+        }
+    }
+
+    pub fn source(&self) -> OperationSource {
+        self.source
+    }
+
     pub fn insert<T: Send + Sync + 'static>(&mut self, value: T) {
         self.values.insert(TypeId::of::<T>(), Box::new(value));
     }
@@ -475,6 +577,7 @@ impl Default for CommandRegistry {
             grammar: CommandGrammar {
                 alternatives: vec![CommandAlternative {
                     arguments: Vec::new(),
+                    options: Vec::new(),
                     input_policy: None,
                 }],
             },
@@ -556,18 +659,16 @@ impl CommandRegistry {
         entries.commands.get(canonical_name).cloned()
     }
 
-    /// Builds an independent registry containing only commands authorized for this view.
+    /// Builds an independent registry containing all commands at this instant.
     ///
-    /// The view's `/help` is bound to its own visible specifications.
-    pub fn view(&self, include_callers: bool) -> Self {
-        let view = Self::default();
+    /// The snapshot's `/help` is bound to its own command specifications.
+    pub fn snapshot(&self) -> Self {
+        let snapshot = Self::default();
         let source = self.inner.read();
-        let mut destination = view.inner.write();
+        let mut destination = snapshot.inner.write();
         for command in source.commands.values() {
             let spec = command.spec();
-            if spec.name == "/help"
-                || (!include_callers && matches!(command, RegisteredCommand::Caller(_)))
-            {
+            if spec.name == "/help" {
                 continue;
             }
             destination.names.insert(spec.name.clone(), spec.name.clone());
@@ -582,7 +683,7 @@ impl CommandRegistry {
         }
         drop(destination);
         drop(source);
-        view
+        snapshot
     }
 
     /// Returns command specifications in deterministic canonical-name order.
@@ -747,10 +848,72 @@ pub struct CompletionSession {
     pub id: SessionId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directory: Option<std::path::PathBuf>,
     #[serde(default)]
     pub focused: bool,
     #[serde(default)]
     pub busy: bool,
+}
+
+/// Returns a terminal-safe abbreviated session identifier for display only.
+pub fn short_session_id(id: &SessionId) -> String {
+    let display = safe_display_text(&id.0);
+    middle_ellipsize(display.as_ref(), 16)
+}
+
+/// Returns a terminal-safe display label for a session directory.
+pub fn session_directory_label(directory: Option<&std::path::Path>) -> String {
+    let Some(directory) = directory else {
+        return "unknown".to_string();
+    };
+    let path = directory.to_string_lossy();
+    let display = safe_display_text(path.as_ref());
+    middle_ellipsize(display.as_ref(), 48)
+}
+
+fn safe_display_text(value: &str) -> Cow<'_, str> {
+    let Some((first_control, _)) = value
+        .char_indices()
+        .find(|(_, character)| character.is_control())
+    else {
+        return Cow::Borrowed(value);
+    };
+    let mut display = String::with_capacity(value.len());
+    display.push_str(&value[..first_control]);
+    for character in value[first_control..].chars() {
+        if character.is_control() {
+            display.extend(character.escape_default());
+        } else {
+            display.push(character);
+        }
+    }
+    Cow::Owned(display)
+}
+
+fn middle_ellipsize(value: &str, max_chars: usize) -> String {
+    let char_count = value.chars().count();
+    if char_count <= max_chars {
+        return value.to_string();
+    }
+    let head_count = max_chars / 2;
+    let tail_count = max_chars - head_count;
+    let head_end = value
+        .char_indices()
+        .nth(head_count)
+        .map_or(value.len(), |(index, _)| index);
+    let tail_start = value
+        .char_indices()
+        .rev()
+        .nth(tail_count - 1)
+        .map_or(value.len(), |(index, _)| index);
+    let mut display = String::with_capacity(
+        head_end + '…'.len_utf8() + value.len() - tail_start,
+    );
+    display.push_str(&value[..head_end]);
+    display.push('…');
+    display.push_str(&value[tail_start..]);
+    display
 }
 
 /// One logical value supplied for argument completion.

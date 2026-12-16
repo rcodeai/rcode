@@ -9,6 +9,7 @@ use rcode_protocol::{SessionReplay, TurnDisplayAnchor, TurnMetricsView};
 use std::collections::{HashMap, HashSet};
 #[cfg(feature = "tui")]
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::Arc;
 
  
@@ -42,8 +43,6 @@ pub(crate) enum OutputKind {
 /// Category for local private feedback routed to a result overlay when supported.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PrivateNoticeKind {
-    ReloadSuccess,
-    ReloadFailure,
     HistoryFailure,
 }
 
@@ -76,6 +75,7 @@ pub(crate) struct UiView<'a> {
     pub(crate) config_paths: &'a rcode_config_command::ConfigCompletionPaths,
 
     pub(crate) sessions: &'a [SessionMeta],
+    pub(crate) preferred_session_directory: Option<&'a Path>,
     pub(crate) history: &'a [Arc<str>],
     pub(crate) focused: Option<&'a SessionId>,
     #[cfg(feature = "tui")]

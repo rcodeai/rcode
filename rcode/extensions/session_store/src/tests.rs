@@ -270,6 +270,7 @@ fn rich_meta(session_id: &SessionId, created_at_ms: u64) -> SessionMeta {
         session_id: session_id.clone(),
         title: Some(format!("session {}", session_id.0)),
         created_at_ms,
+        directory: None,
         tags: vec!["alpha".to_string(), "beta".to_string()],
         metadata: BTreeMap::from([
             ("owner".to_string(), "tester".to_string()),
@@ -321,6 +322,7 @@ impl SessionController for SnapshotSessionController {
         _title: Option<String>,
         _tags: Vec<String>,
         _metadata: BTreeMap<String, String>,
+        _directory: Option<PathBuf>,
     ) -> CoreResult<OperationResult<SessionMeta>> {
         Err(snapshot_controller_error())
     }
@@ -6427,16 +6429,27 @@ fn test_model(raw: &str) -> ModelSpec {
 async fn exercise_session_model_patch_contract(
     store: &dyn SessionStore,
     session: SessionId,
+    directory: Option<PathBuf>,
 ) -> SessionMeta {
     let initial_primary = test_model("initial/primary");
     let initial_fallbacks = vec![test_model("initial/fallback")];
     let mut initial_meta = rich_meta(&session, 700);
+    initial_meta.directory = directory;
     SessionModelConfig {
         primary: Some(initial_primary),
         fallbacks: initial_fallbacks,
     }
     .apply_to_metadata(&mut initial_meta.metadata);
     store.create_session(initial_meta.clone()).await.expect("create model-patch session");
+
+    let mut updated_metadata = initial_meta.metadata.clone();
+    updated_metadata.insert("metadata_update".to_string(), "preserved".to_string());
+    initial_meta.metadata = updated_metadata.clone();
+    let updated = store
+        .update_session_metadata(&session, updated_metadata)
+        .await
+        .expect("update model-patch metadata");
+    assert_eq!(updated, initial_meta, "metadata update preserves the directory");
 
     let updated_primary = test_model("updated/primary");
     let first = store
@@ -6525,7 +6538,8 @@ async fn exercise_session_model_patch_contract(
 async fn memory_session_model_patches_preserve_disjoint_fields_and_noops() {
     let harness = setup(memory_config()).await;
     let session = SessionId::new("memory-model-patch");
-    let expected = exercise_session_model_patch_contract(&*harness.store, session.clone()).await;
+    let expected =
+        exercise_session_model_patch_contract(&*harness.store, session.clone(), None).await;
     assert_eq!(
         harness.store.load_session(&session).await.expect("load patched metadata"),
         expected
@@ -6537,13 +6551,22 @@ async fn jsonl_session_model_patches_preserve_disjoint_fields_and_noops() {
     let temp = tempfile::tempdir().expect("temp dir");
     let session = SessionId::new("jsonl-model-patch");
     let harness = setup(jsonl_config(temp.path())).await;
-    let expected = exercise_session_model_patch_contract(&*harness.store, session.clone()).await;
+    let expected =
+        exercise_session_model_patch_contract(&*harness.store, session.clone(), None).await;
 
     let metadata_path = temp
         .path()
         .join("sessions")
         .join(session.0.as_str())
         .join("meta.json");
+    let stored_meta: Value = serde_json::from_slice(
+        &std::fs::read(&metadata_path).expect("read legacy metadata"),
+    )
+    .expect("decode legacy metadata");
+    assert!(
+        stored_meta.get("directory").is_none(),
+        "legacy metadata remains without a directory field"
+    );
     let before_noop = std::fs::read(&metadata_path).expect("read metadata before no-op");
     let noop = harness
         .store
@@ -6563,6 +6586,46 @@ async fn jsonl_session_model_patches_preserve_disjoint_fields_and_noops() {
         before_noop,
         "a no-op patch leaves committed metadata bytes unchanged"
     );
+
+    drop(harness);
+    let reopened = setup(jsonl_config(temp.path())).await;
+    assert_eq!(
+        reopened.store.load_session(&session).await.expect("load reopened metadata"),
+        expected
+    );
+}
+
+#[tokio::test]
+async fn memory_session_directory_survives_metadata_and_model_updates() {
+    let harness = setup(memory_config()).await;
+    let session = SessionId::new("memory-recorded-directory");
+    let directory = PathBuf::from("/session-workspaces/memory-recorded-directory");
+    let expected = exercise_session_model_patch_contract(
+        &*harness.store,
+        session.clone(),
+        Some(directory.clone()),
+    )
+    .await;
+    assert_eq!(expected.directory, Some(directory));
+    assert_eq!(
+        harness.store.load_session(&session).await.expect("load metadata"),
+        expected
+    );
+}
+
+#[tokio::test]
+async fn jsonl_session_directory_survives_metadata_and_model_updates() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let session = SessionId::new("jsonl-recorded-directory");
+    let directory = PathBuf::from("/session-workspaces/jsonl-recorded-directory");
+    let harness = setup(jsonl_config(temp.path())).await;
+    let expected = exercise_session_model_patch_contract(
+        &*harness.store,
+        session.clone(),
+        Some(directory.clone()),
+    )
+    .await;
+    assert_eq!(expected.directory, Some(directory));
 
     drop(harness);
     let reopened = setup(jsonl_config(temp.path())).await;

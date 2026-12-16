@@ -15,7 +15,8 @@ use rcode_core::{CoreError, CoreResult, EventTopic, HookOutcome, Scope};
 use rcode_protocol::{
     hooks, keys, topics, AgentId, SessionId, Tool, ToolBatchCompletedEvent, ToolBatchRequestedEvent,
     ToolCallCompletedEvent, ToolCallRequest, ToolCallResult, ToolCallStartedEvent,
-    ToolErrorHookPayload, ToolExecuteHookPayload, ToolExecutor, ToolRegistry, ToolResultHookPayload,
+    ToolErrorHookPayload, ToolExecuteHookPayload, ToolExecutor, ToolFeedback, ToolRegistry,
+    ToolResultHookPayload,
     TurnId,
 };
 use serde_json::Value;
@@ -72,7 +73,11 @@ enum ExecutionOutcome {
 
 pub(crate) enum SubagentToolOutcome {
     Output(String),
-    ChildFailure { body: String, diagnostic: CoreError },
+    ChildFailure {
+        body: String,
+        diagnostic: CoreError,
+        feedback: ToolFeedback,
+    },
 }
 
 impl SubagentToolOutcome {
@@ -293,7 +298,13 @@ impl ToolRuntimeExecutor {
                         truncated: false,
                     }
                 });
-                self.publish_completed(scope, caller, result.clone(), started)
+                self.publish_completed(
+                    scope,
+                    caller,
+                    result.clone(),
+                    started,
+                    ToolFeedback::Standard,
+                )
                     .await;
                 return result;
             }
@@ -345,7 +356,7 @@ impl ToolRuntimeExecutor {
         .await;
 
         // Effective inherited policy; every built-in tool re-checks its own boundaries too.
-        let workspace_policy = match scope.get_inherited(&keys::WORKSPACE_POLICY) {
+        let mut workspace_policy = match scope.get_inherited(&keys::WORKSPACE_POLICY) {
             Ok(Some(effective)) => effective,
             Ok(None) => {
                 return self
@@ -372,6 +383,28 @@ impl ToolRuntimeExecutor {
                     .await;
             }
         };
+
+        if workspace_policy.base_directory.is_none() {
+            match scope.get_inherited(&keys::SESSION_META) {
+                Ok(Some(session_meta)) => {
+                    workspace_policy.base_directory = session_meta.directory;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    return self
+                        .reject_post_capture(
+                            scope,
+                            caller,
+                            &call.id,
+                            &call.name,
+                            format!("failed to read session metadata: {error}"),
+                            started,
+                            workspace_policy.max_output_bytes,
+                        )
+                        .await;
+                }
+            }
+        }
 
         if let Err(error) = policy::resolve_boundaries(&workspace_policy).await {
             return self
@@ -439,9 +472,13 @@ impl ToolRuntimeExecutor {
         let output = match executed {
             Ok(ExecutionOutcome::Output(output))
             | Ok(ExecutionOutcome::Subagent(SubagentToolOutcome::Output(output))) => output,
-            Ok(ExecutionOutcome::Subagent(SubagentToolOutcome::ChildFailure { body, .. })) => {
+            Ok(ExecutionOutcome::Subagent(SubagentToolOutcome::ChildFailure {
+                body,
+                feedback,
+                ..
+            })) => {
                 return self
-                    .reject_post_capture(
+                    .reject_post_capture_with_feedback(
                         scope,
                         caller,
                         &call.id,
@@ -449,6 +486,7 @@ impl ToolRuntimeExecutor {
                         body,
                         started,
                         workspace_policy.max_output_bytes,
+                        feedback,
                     )
                     .await;
             }
@@ -504,7 +542,13 @@ impl ToolRuntimeExecutor {
 
         // Re-apply the cap so a post-processing hook can never expand output past policy.
         let result = output::cap_result(after.result, workspace_policy.max_output_bytes);
-        self.publish_completed(scope, caller, result.clone(), started)
+        self.publish_completed(
+            scope,
+            caller,
+            result.clone(),
+            started,
+            ToolFeedback::Standard,
+        )
             .await;
         result
     }
@@ -537,6 +581,7 @@ impl ToolRuntimeExecutor {
             message,
             started,
             max_output_bytes,
+            ToolFeedback::Standard,
         )
         .await
     }
@@ -565,6 +610,30 @@ impl ToolRuntimeExecutor {
             message,
             started,
             Some(max_output_bytes),
+            ToolFeedback::Standard,
+        )
+        .await
+    }
+    async fn reject_post_capture_with_feedback(
+        &self,
+        scope: &Scope,
+        caller: &CallerContext,
+        call_id: &str,
+        tool_name: &str,
+        message: String,
+        started: Instant,
+        max_output_bytes: usize,
+        feedback: ToolFeedback,
+    ) -> ToolCallResult {
+        self.reject_with_cap(
+            scope,
+            caller,
+            call_id,
+            tool_name,
+            message,
+            started,
+            Some(max_output_bytes),
+            feedback,
         )
         .await
     }
@@ -581,6 +650,7 @@ impl ToolRuntimeExecutor {
         message: String,
         started: Instant,
         max_output_bytes: Option<usize>,
+        feedback: ToolFeedback,
     ) -> ToolCallResult {
         // TOOL-API-04 / TOOL-ACC-04: error results are tool output too. Apply the effective
         // output cap and report truncation accurately instead of letting an error bypass it.
@@ -597,7 +667,7 @@ impl ToolRuntimeExecutor {
             is_error: true,
             truncated,
         };
-        self.publish_completed(scope, caller, result.clone(), started)
+        self.publish_completed(scope, caller, result.clone(), started, feedback)
             .await;
         result
     }
@@ -633,6 +703,7 @@ impl ToolRuntimeExecutor {
         caller: &CallerContext,
         result: ToolCallResult,
         started: Instant,
+        feedback: ToolFeedback,
     ) {
         let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         self.publish(
@@ -644,6 +715,7 @@ impl ToolRuntimeExecutor {
                 turn_id: caller.turn_id.clone(),
                 result,
                 duration_ms,
+                feedback,
             },
         )
         .await;

@@ -43,6 +43,7 @@ fn new_scope() -> Scope {
 fn workspace_policy() -> WorkspacePolicy {
     WorkspacePolicy {
         ancestor_roots: Vec::new().into(),
+        base_directory: None,
         workspace_root: std::path::PathBuf::from("."),
         default_timeout_ms: 30_000,
         max_output_bytes: 65_536,
@@ -62,6 +63,7 @@ fn meta(session_id: &SessionId) -> SessionMeta {
     SessionMeta {
         session_id: session_id.clone(),
         title: Some("contracts".to_string()),
+        directory: None,
         created_at_ms: 1,
         tags: Vec::new(),
         metadata: BTreeMap::new(),
@@ -670,6 +672,7 @@ impl SessionController for RecordingController {
         title: Option<String>,
         tags: Vec<String>,
         metadata: BTreeMap<String, String>,
+        directory: Option<std::path::PathBuf>,
     ) -> CoreResult<OperationResult<SessionMeta>> {
         *self.created.lock().expect("created lock") += 1;
         Ok(operation_result(
@@ -677,6 +680,7 @@ impl SessionController for RecordingController {
             SessionMeta {
                 session_id: SessionId::new("session-created"),
                 title,
+                directory,
                 created_at_ms: 1,
                 tags,
                 metadata,

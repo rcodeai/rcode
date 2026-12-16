@@ -2,8 +2,8 @@ use super::lexer::{encode_word, next_word, raw_initial_slash_start, Word, WordMo
 use super::parser::{self, validate_spec};
 use super::{
     CommandArgCardinality, CommandArgKind, CommandAlternative, CommandCandidateSource,
-    CommandCompletionContext, CommandSpec, CompletionCandidate, CompletionResult,
-    SegmentedCandidate,
+    CommandCompletionContext, CommandOptionArity, CommandSpec, CompletionCandidate,
+    CompletionResult, SegmentedCandidate,
 };
 use std::borrow::Cow;
 use std::collections::HashSet;
@@ -155,6 +155,81 @@ fn complete_input_inner(
     let mut has_viable_match = false;
     let mut probe = String::with_capacity(input.len());
     for (alternative_index, alternative) in spec.grammar.alternatives.iter().enumerate() {
+        let option_scan =
+            parser::scan_option_words(prefix, &complete_words, &alternative.options);
+        let positional_words: Cow<'_, [Word<'_>]> = if alternative.options.is_empty() {
+            Cow::Borrowed(complete_words.as_slice())
+        } else {
+            Cow::Owned(
+                option_scan
+                    .positional_indices
+                    .iter()
+                    .map(|index| complete_words[*index].clone())
+                    .collect(),
+            )
+        };
+        let empty_active = ActiveToken {
+            prefix: Cow::Borrowed(""),
+            range: cursor..cursor,
+        };
+        let raw_probe_active = active.as_ref().unwrap_or(&empty_active);
+        let raw_probe_states = complete_sequence(
+            input,
+            arguments_start,
+            input_before_slot,
+            prefix_value,
+            spec,
+            alternative_index,
+            alternative,
+            positional_words.as_ref(),
+            0,
+            Some(raw_probe_active),
+        );
+        let raw_start = raw_remainder_slot_start(
+            input,
+            arguments_start,
+            alternative,
+            positional_words.as_ref(),
+            &raw_probe_states,
+        );
+        let pending_span = option_scan
+            .pending_value
+            .map(|pending| pending.option_span);
+        let invalid_option = option_scan.issue_spans.iter().any(|issue| {
+            if raw_start.is_some_and(|raw_start| issue.start >= raw_start) {
+                return false;
+            }
+            pending_span != Some(*issue)
+        });
+        if invalid_option {
+            continue;
+        }
+
+        let raw_slot = raw_probe_states.iter().any(|state| {
+            matches!(
+                state,
+                CompletionState::Slot { argument_index, .. }
+                    if matches!(
+                        &alternative.arguments[*argument_index].kind,
+                        CommandArgKind::RawRemainder
+                    )
+            )
+        });
+        let option_value_slot = option_scan.pending_value.filter(|_| {
+            !raw_slot
+                && active.as_ref().map_or(true, |token| {
+                    !is_active_option_prefix(input, cursor, token)
+                })
+        });
+        let option_name_prefix = active
+            .as_ref()
+            .is_some_and(|token| is_active_option_prefix(input, cursor, token));
+        let option_name_slot = !alternative.options.is_empty()
+            && !raw_slot
+            && !option_scan.options_ended
+            && option_scan.pending_value.is_none()
+            && (active.is_none() || option_name_prefix);
+
         let states = complete_sequence(
             input,
             arguments_start,
@@ -163,11 +238,162 @@ fn complete_input_inner(
             spec,
             alternative_index,
             alternative,
-            &complete_words,
+            positional_words.as_ref(),
             0,
             active.as_ref(),
         );
         has_viable_match |= !states.is_empty();
+
+        if let Some(pending) = option_value_slot {
+            let option = &alternative.options[pending.option_index];
+            if let CommandOptionArity::Value {
+                kind,
+                candidate_source,
+            } = &option.arity
+            {
+                has_viable_match = true;
+                let argument = super::CommandArgSpec {
+                    name: option.name.clone(),
+                    kind: kind.clone(),
+                    cardinality: CommandArgCardinality::Required,
+                    candidate_source: candidate_source.clone(),
+                };
+                let range = active
+                    .as_ref()
+                    .map_or(cursor..cursor, |token| token.range.clone());
+                if slot_range
+                    .as_ref()
+                    .is_some_and(|existing| existing != &range)
+                {
+                    continue;
+                }
+                if slot_range.is_none() {
+                    slot_range = Some(range.clone());
+                }
+                for logical in argument_candidates(
+                    &argument,
+                    context,
+                    prefix_value,
+                    segmented_source,
+                ) {
+                    let insert_text = encode_option_value(&logical.value).into_owned();
+                    let trailing_space = !logical.intermediate
+                        && !has_following_whitespace(input, range.end);
+                    if !option_candidate_reparses(
+                        input,
+                        &range,
+                        &insert_text,
+                        trailing_space,
+                        spec,
+                        alternative_index,
+                        &option.name,
+                        Some(logical.value.as_ref()),
+                        &mut probe,
+                    ) {
+                        continue;
+                    }
+                    if replacement_range.is_none() {
+                        replacement_range = Some(range.clone());
+                    }
+                    if candidates
+                        .iter()
+                        .zip(&intermediate_candidates)
+                        .any(|(existing, existing_intermediate)| {
+                            existing.insert_text == insert_text
+                                && existing.trailing_space == trailing_space
+                                && *existing_intermediate == logical.intermediate
+                        })
+                    {
+                        continue;
+                    }
+                    candidates.push(CompletionCandidate {
+                        insert_text,
+                        label: logical.label.into_owned(),
+                        description: logical.description.into_owned(),
+                        trailing_space,
+                    });
+                    intermediate_candidates.push(logical.intermediate);
+                }
+            }
+        }
+
+        if option_name_slot {
+            has_viable_match = true;
+            let range = active
+                .as_ref()
+                .map_or(cursor..cursor, |token| token.range.clone());
+            if slot_range
+                .as_ref()
+                .is_some_and(|existing| existing != &range)
+            {
+                continue;
+            }
+            if slot_range.is_none() {
+                slot_range = Some(range.clone());
+            }
+            for option in &alternative.options {
+                if !option.repeatable
+                    && option_scan
+                        .occurrences
+                        .iter()
+                        .any(|occurrence| occurrence.name == option.name)
+                {
+                    continue;
+                }
+                let long = format!("--{}", option.long);
+                let mut spellings = vec![long];
+                if let Some(short) = option.short {
+                    spellings.push(format!("-{short}"));
+                }
+                for insert_text in spellings {
+                    if !insert_text.starts_with(prefix_value) {
+                        continue;
+                    }
+                    let trailing_space = !has_following_whitespace(input, range.end);
+                    if !option_candidate_reparses(
+                        input,
+                        &range,
+                        &insert_text,
+                        trailing_space,
+                        spec,
+                        alternative_index,
+                        &option.name,
+                        None,
+                        &mut probe,
+                    ) {
+                        continue;
+                    }
+                    if replacement_range.is_none() {
+                        replacement_range = Some(range.clone());
+                    }
+                    if candidates
+                        .iter()
+                        .zip(&intermediate_candidates)
+                        .any(|(existing, existing_intermediate)| {
+                            existing.insert_text == insert_text
+                                && existing.trailing_space == trailing_space
+                                && !*existing_intermediate
+                        })
+                    {
+                        continue;
+                    }
+                    candidates.push(CompletionCandidate {
+                        label: insert_text.clone(),
+                        insert_text,
+                        description: String::new(),
+                        trailing_space,
+                    });
+                    intermediate_candidates.push(false);
+                }
+            }
+        }
+
+        if option_value_slot.is_some()
+            || (option_name_prefix
+                && (option_name_slot || option_scan.pending_value.is_some()))
+        {
+            continue;
+        }
         for state in states {
             let CompletionState::Slot {
                 argument_index,
@@ -180,7 +406,7 @@ fn complete_input_inner(
             let range = argument_range(
                 input,
                 cursor,
-                &complete_words,
+                positional_words.as_ref(),
                 word_index,
                 active.as_ref(),
                 argument,
@@ -196,7 +422,11 @@ fn complete_input_inner(
             }
 
             for logical in argument_candidates(argument, context, prefix_value, segmented_source) {
-                let insert_text = encode_word(&logical.value).into_owned();
+                let insert_text = if alternative.options.is_empty() {
+                    encode_word(&logical.value).into_owned()
+                } else {
+                    encode_option_value(&logical.value).into_owned()
+                };
                 let trailing_space = !logical.intermediate
                     && needs_trailing_space(argument, argument_index, alternative)
                     && !has_following_whitespace(input, range.end);
@@ -245,6 +475,76 @@ fn complete_input_inner(
         hint: command_hint(spec),
         replace_range: replacement_range.map(|range| (range.start, range.end)),
     })
+}
+
+fn is_active_option_prefix(input: &str, cursor: usize, token: &ActiveToken<'_>) -> bool {
+    let Some(raw) = input.get(token.range.start..cursor) else {
+        return false;
+    };
+    if raw != token.prefix.as_ref() {
+        return false;
+    }
+    if raw == "-" || raw.starts_with("--") {
+        return true;
+    }
+    raw.strip_prefix('-')
+        .and_then(|suffix| suffix.chars().next())
+        .is_some_and(|character| !character.is_ascii_digit())
+}
+
+fn encode_option_value(value: &str) -> Cow<'_, str> {
+    let encoded = encode_word(value);
+    if !value.starts_with('-') || encoded.starts_with('"') {
+        return encoded;
+    }
+
+    let mut quoted = String::with_capacity(value.len().saturating_add(2));
+    quoted.push('"');
+    for character in value.chars() {
+        if matches!(character, '"' | '\\') {
+            quoted.push('\\');
+        }
+        quoted.push(character);
+    }
+    quoted.push('"');
+    Cow::Owned(quoted)
+}
+
+fn raw_remainder_slot_start(
+    input: &str,
+    arguments_start: usize,
+    alternative: &CommandAlternative,
+    words: &[Word<'_>],
+    states: &[CompletionState],
+) -> Option<usize> {
+    for state in states {
+        let CompletionState::Slot {
+            argument_index,
+            word_index,
+        } = state
+        else {
+            continue;
+        };
+        if !matches!(
+            &alternative.arguments.get(*argument_index)?.kind,
+            CommandArgKind::RawRemainder
+        ) {
+            continue;
+        }
+        let from = word_index
+            .checked_sub(1)
+            .and_then(|index| words.get(index))
+            .map_or(arguments_start, |word| word.span.end);
+        return Some(
+            input[from..]
+                .char_indices()
+                .find_map(|(offset, character)| {
+                    (!character.is_whitespace()).then_some(from + offset)
+                })
+                .unwrap_or(input.len()),
+        );
+    }
+    None
 }
 
 fn complete_sequence(
@@ -607,6 +907,40 @@ fn argument_candidate_reparses(
     })
 }
 
+fn option_candidate_reparses(
+    input: &str,
+    range: &Range<usize>,
+    insert_text: &str,
+    trailing_space: bool,
+    spec: &CommandSpec,
+    intended_alternative: usize,
+    intended_option: &str,
+    intended_value: Option<&str>,
+    scratch: &mut String,
+) -> bool {
+    let inserted_range = write_candidate_input(input, range, insert_text, trailing_space, scratch);
+    let parsed = parser::parse_strict_for_completion(scratch, spec)
+        .or_else(|| parser::parse_prefix_for_completion(scratch, spec));
+    parsed.is_some_and(|parsed| {
+        parsed.alternative_index == intended_alternative
+            && parsed.options.iter().any(|option| {
+                option.name == intended_option
+                    && (match intended_value {
+                        Some(value) => {
+                            option.value.as_deref() == Some(value)
+                                && option.value_span.is_some_and(|span| {
+                                    span.start == inserted_range.start
+                                        && span.end == inserted_range.end
+                                })
+                        }
+                        None => {
+                            option.option_span.start == inserted_range.start
+                                && option.option_span.end == inserted_range.end
+                        }
+                    })
+            })
+    })
+}
 fn command_candidate_reparses(
     input: &str,
     range: &Range<usize>,
@@ -672,12 +1006,16 @@ fn argument_candidates<'a>(
                         starts_with_case_insensitive(title, prefix)
                     })
                 {
-                    let mut label = session.id.0.clone();
+                    let mut label = super::short_session_id(&session.id);
                     if let Some(title) = &session.title {
                         label.push_str(" (");
-                        label.push_str(title);
+                        label.push_str(super::safe_display_text(title).as_ref());
                         label.push(')');
                     }
+                    label.push_str(" — ");
+                    label.push_str(&super::session_directory_label(
+                        session.directory.as_deref(),
+                    ));
                     if session.focused {
                         label.push_str(" [*]");
                     }
@@ -689,10 +1027,10 @@ fn argument_candidates<'a>(
                         LogicalCandidate {
                             value: Cow::Borrowed(&session.id.0),
                             label: Cow::Owned(label),
-                            description: session
-                                .title
-                                .as_deref()
-                                .map_or_else(|| Cow::Borrowed("session"), Cow::Borrowed),
+                            description: session.title.as_deref().map_or_else(
+                                || Cow::Borrowed("session"),
+                                |title| super::safe_display_text(title),
+                            ),
                             intermediate: false,
                         },
                         &argument.kind,

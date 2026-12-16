@@ -30,8 +30,9 @@ use rcode_protocol::{
     SessionDeleteStatus, SessionDeletedEvent, SessionId, SessionMeta, SessionMetadataUpdatedEvent,
     SessionModelConfig, SessionModelPatch, SharedCommand, StatusBarItemProvider, StatusBarRegistry,
     StatusBarUpdatedEvent, StoreModelPatchOutcome, SubagentCompletedEvent, SubagentSpawnedEvent,
-    TokenUsage, ToolCallCompletedEvent, ToolCallRequest, ToolCallResult, ToolCallStartedEvent,
-    ToolOutputChunkEvent, TurnCancelOutcome, TurnCompletedEvent, TurnCompletionStatus, TurnId,
+    TokenUsage, ToolCallCompletedEvent, ToolCallRequest, ToolCallResult, ToolFeedback,
+    ToolCallStartedEvent, ToolOutputChunkEvent, TurnCancelOutcome, TurnCompletedEvent,
+    TurnCompletionStatus, TurnId,
     TurnMetricCount, TurnMetricsPage, TurnMetricsRecord, TurnMetricsTotals, TurnMetricsView,
     TurnStartedEvent, TurnRequestOutputMetrics, TurnStreamOutputMetrics,
 };
@@ -43,6 +44,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
+use std::path::PathBuf;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::sync::Semaphore;
@@ -408,8 +410,8 @@ async fn creator_client(
 }
 
 
-/// Starts one injected stdio-shaped connection with the official stdio provenance.
-async fn official_stdio_client(
+/// Starts one injected stdio-shaped connection.
+async fn injected_stdio_client(
     extension: &Arc<FrontendDaemonExtension>,
     scope: &Scope,
 ) -> (
@@ -424,51 +426,11 @@ async fn official_stdio_client(
         .inner
         .ingress()
         .try_admit()
-        .expect("admit test stdio connection");
+        .expect("admit test connection");
     let serve_scope = scope.clone();
     let serve_task = spawn_gracefully(extension, scope, async move {
-        crate::rpc::serve_connection(
-            inner,
-            serve_scope,
-            server_reader,
-            server_writer,
-            setup_work,
-            crate::transport::ConnectionOrigin::Stdio,
-        )
-        .await
-    });
-    let (client_reader, client_writer) = tokio::io::split(client_stream);
-    (JsonClient::new(client_reader, client_writer), serve_task)
-}
-
-/// Starts one injected stdio-shaped connection with deliberately untrusted provenance.
-async fn unknown_stdio_client(
-    extension: &Arc<FrontendDaemonExtension>,
-    scope: &Scope,
-) -> (
-    DuplexJsonClient,
-    tokio::task::JoinHandle<CoreResult<()>>,
-) {
-    ensure_operation_id_issuer(scope);
-    let (client_stream, server_stream) = tokio::io::duplex(1 << 16);
-    let (server_reader, server_writer) = tokio::io::split(server_stream);
-    let inner = Arc::clone(&extension.inner);
-    let setup_work = extension
-        .inner
-        .ingress()
-        .try_admit()
-        .expect("admit test unknown connection");
-    let serve_scope = scope.clone();
-    let serve_task = spawn_gracefully(extension, scope, async move {
-        crate::rpc::serve_connection(
-            inner,
-            serve_scope,
-            server_reader,
-            server_writer,
-            setup_work,
-            crate::transport::ConnectionOrigin::Unknown,
-        )
-        .await
+        crate::rpc::serve_connection(inner, serve_scope, server_reader, server_writer, setup_work)
+            .await
     });
     let (client_reader, client_writer) = tokio::io::split(client_stream);
     (JsonClient::new(client_reader, client_writer), serve_task)
@@ -500,7 +462,6 @@ async fn gated_stdio_client(
             server_reader,
             TestGatedWriter::new(server_writer, gate),
             setup_work,
-            crate::transport::ConnectionOrigin::Stdio,
         )
         .await
     });
@@ -598,6 +559,7 @@ impl SessionController for MockController {
         title: Option<String>,
         tags: Vec<String>,
         metadata: BTreeMap<String, String>,
+        directory: Option<PathBuf>,
     ) -> CoreResult<OperationResult<SessionMeta>> {
         let operation_id = operation.operation_id().clone();
         let meta = SessionMeta {
@@ -609,6 +571,7 @@ impl SessionController for MockController {
             created_at_ms: 1,
             tags,
             metadata,
+            directory,
             extra: serde_json::Map::new(),
         };
         let session_scope = self.scope.fork();
@@ -1132,6 +1095,7 @@ impl CallerFixtureCommand {
                                 cardinality: CommandArgCardinality::Required,
                                 candidate_source: None,
                             }],
+                            options: Vec::new(),
                             input_policy: None,
                         })
                         .collect(),
@@ -1443,6 +1407,7 @@ async fn publish_mock_turn_events(
                 truncated: false,
             },
             duration_ms: 1,
+            feedback: ToolFeedback::Standard,
         }
     );
     publish!(
@@ -1978,6 +1943,7 @@ fn session_meta(session_id: &str) -> SessionMeta {
         created_at_ms: 1,
         tags: Vec::new(),
         metadata: BTreeMap::new(),
+        directory: None,
         extra: serde_json::Map::new(),
     }
 }
@@ -2347,7 +2313,7 @@ async fn stdio_ndjson_rpc_methods_return_typed_operation_outcomes() {
     initialize_daemon(&extension, &scope).await;
     assert_eq!(extension.bound_endpoint(), Some(BoundEndpoint::Stdio));
     let run_task = spawn_run(&extension, &scope);
-    let (mut client, serve_task) = official_stdio_client(&extension, &scope).await;
+    let (mut client, serve_task) = injected_stdio_client(&extension, &scope).await;
 
     let health = client.health().await;
     assert_eq!(health["result"]["status"].as_str(), Some("ok"));
@@ -2487,6 +2453,75 @@ async fn stdio_ndjson_rpc_methods_return_typed_operation_outcomes() {
 }
 
 #[tokio::test]
+async fn session_create_rpc_passes_optional_directory_and_owner_operation_id() {
+    let scope = Scope::new_root(document(&creator_config()));
+    let controller = Arc::new(MockController::new(&scope));
+    scope
+        .register_service::<dyn SessionController>(controller.clone())
+        .expect("register session controller");
+    let (mut client, serve_task) = creator_client(&scope).await;
+    let explicit_directory = tempfile::tempdir().expect("create explicit session directory");
+    let explicit_directory_wire = explicit_directory
+        .path()
+        .to_str()
+        .expect("temporary directory path is UTF-8")
+        .to_string();
+
+    let explicit_id = client
+        .send_request(
+            "session.create",
+            json!({
+                "title": "explicit directory",
+                "metadata": { "client": "rpc-test" },
+                "directory": explicit_directory_wire
+            }),
+        )
+        .await;
+    let (explicit, explicit_notifications) = client.read_until_response(explicit_id).await;
+    let explicit_operation = assert_operation_envelope(&explicit).to_string();
+    assert!(!explicit_operation.is_empty());
+    assert!(explicit_notifications.is_empty());
+    assert_eq!(
+        explicit["result"]["outcome"]["directory"],
+        json!(explicit_directory_wire)
+    );
+    assert_eq!(
+        controller.sessions()[0].directory.as_deref(),
+        Some(explicit_directory.path())
+    );
+
+    let default_id = client
+        .send_request(
+            "session.create",
+            json!({ "title": "default directory", "metadata": {} }),
+        )
+        .await;
+    let (default, default_notifications) = client.read_until_response(default_id).await;
+    let default_operation = assert_operation_envelope(&default).to_string();
+    assert_ne!(explicit_operation, default_operation);
+    assert!(default_notifications.is_empty());
+    assert!(default["result"]["outcome"].get("directory").is_none());
+    assert!(controller.sessions()[1].directory.is_none());
+
+    let invalid_id = client
+        .send_request(
+            "session.create",
+            json!({ "title": "invalid directory", "directory": 42 }),
+        )
+        .await;
+    let (invalid, invalid_notifications) = client.read_until_response(invalid_id).await;
+    assert_fixed_error(&invalid, -32602, "Invalid params");
+    assert!(invalid["error"].get("data").is_none());
+    assert!(invalid_notifications.is_empty());
+    assert_eq!(controller.sessions().len(), 2);
+
+    scope.request_shutdown();
+    finish_run(serve_task)
+        .await
+        .expect("session creation RPC connection shutdown");
+}
+
+#[tokio::test]
 async fn status_get_returns_key_order_and_filters_empty_rendered_values() {
     let scope = Scope::new_root(document(&creator_config()));
     let registry = Arc::new(StatusBarRegistry::new());
@@ -2586,6 +2621,7 @@ async fn command_rpc_classifies_queries_and_actions_from_parsed_arguments() {
                                     candidate_source: None,
                                 },
                             ],
+                            options: Vec::new(),
                             input_policy: None,
                         },
                         CommandAlternative {
@@ -2597,6 +2633,7 @@ async fn command_rpc_classifies_queries_and_actions_from_parsed_arguments() {
                                 cardinality: CommandArgCardinality::Required,
                                 candidate_source: None,
                             }],
+                            options: Vec::new(),
                             input_policy: None,
                         },
                     ],
@@ -2613,7 +2650,7 @@ async fn command_rpc_classifies_queries_and_actions_from_parsed_arguments() {
         .expect("register command registry");
     let extension = Arc::new(FrontendDaemonExtension::new());
     initialize_daemon(&extension, &scope).await;
-    let (mut client, serve_task) = official_stdio_client(&extension, &scope).await;
+    let (mut client, serve_task) = injected_stdio_client(&extension, &scope).await;
     let session_id = client.create_session("café").await;
     let (subscribe, subscribe_notes) = client
         .subscribe_session_events(&session_id, &["activity.completed", "session.deleted"])
@@ -2651,6 +2688,19 @@ async fn command_rpc_classifies_queries_and_actions_from_parsed_arguments() {
     assert!(drop_spec.get("arg_kind").is_none());
     assert!(specs.iter().any(|spec| spec["name"].as_str() == Some("/help")));
     assert!(specs.iter().any(|spec| spec["name"] == json!("/config")));
+    for retired in ["/sessions", "/switch", "/close", "/session"] {
+        let is_registered = specs.iter().any(|spec| {
+            spec["name"].as_str() == Some(retired)
+                || spec["aliases"]
+                    .as_array()
+                    .is_some_and(|aliases| {
+                        aliases
+                            .iter()
+                            .any(|alias| alias.as_str() == Some(retired))
+                    })
+        });
+        assert!(!is_registered, "{retired} must not be a daemon shared command");
+    }
 
     let completion_id = client
         .send_request(
@@ -2771,99 +2821,243 @@ async fn command_rpc_classifies_queries_and_actions_from_parsed_arguments() {
         .expect("stdio connection shutdown");
 }
 
-// Spec: DMN-ACC-14.
 #[tokio::test]
-async fn command_rpc_handles_missing_registry() {
+async fn idless_ordinary_action_command_runs_once_without_response() {
     let config = DaemonConfig {
         transport: DaemonTransport::StdioNdjson,
         ..DaemonConfig::default()
     };
     let scope = Scope::new_root(document(&config));
+    let controller = Arc::new(MockController::new(&scope));
+    scope
+        .register_service::<dyn SessionController>(controller.clone())
+        .expect("register session controller");
+    let calls = Arc::new(AtomicU64::new(0));
+    let contexts = Arc::new(Mutex::new(Vec::new()));
+    let registry = Arc::new(CommandRegistry::new());
+    registry
+        .register(Arc::new(SessionContextCommand {
+            spec: CommandSpec {
+                name: "/action".to_string(),
+                aliases: Vec::new(),
+                usage: "/action <target>".to_string(),
+                summary: "notification action fixture".to_string(),
+                grammar: CommandGrammar {
+                    alternatives: vec![CommandAlternative {
+                        arguments: vec![CommandArgSpec {
+                            name: "target".to_string(),
+                            kind: CommandArgKind::SessionId,
+                            cardinality: CommandArgCardinality::Required,
+                            candidate_source: Some(CommandCandidateSource::Sessions),
+                        }],
+                        options: Vec::new(),
+                        input_policy: None,
+                    }],
+                },
+                input_policy: Default::default(),
+            },
+            calls: Arc::clone(&calls),
+            contexts: Arc::clone(&contexts),
+            controller,
+        }))
+        .expect("register notification action fixture");
+    scope
+        .register_service::<CommandRegistry>(registry)
+        .expect("register command registry");
     let extension = Arc::new(FrontendDaemonExtension::new());
     initialize_daemon(&extension, &scope).await;
-    let (mut trusted, trusted_task) = official_stdio_client(&extension, &scope).await;
-    let (mut untrusted, untrusted_task) = unknown_stdio_client(&extension, &scope).await;
-
-    let list_id = trusted.send_request("command.list", json!({})).await;
-    let (list, _) = trusted.read_until_response(list_id).await;
-    let trusted_specs = list["result"].as_array().expect("trusted command list");
-    assert_eq!(trusted_specs.len(), 1);
-    assert_eq!(trusted_specs[0]["name"], json!("/config"));
-
-    let complete_id = trusted
-        .send_request("command.complete", json!({ "input": "/" }))
+    let (mut client, serve_task) = injected_stdio_client(&extension, &scope).await;
+    let session_id = client.create_session("idless action").await;
+    let (subscribe, subscribe_notes) = client
+        .subscribe_session_events(&session_id, &["activity.completed"])
         .await;
-    let (complete, _) = trusted.read_until_response(complete_id).await;
-    let trusted_candidates = complete["result"]["candidates"]
-        .as_array()
-        .expect("trusted completion candidates");
-    assert_eq!(trusted_candidates.len(), 1);
-    assert_eq!(trusted_candidates[0]["insert_text"], json!("/config"));
-
-    let help_id = trusted
-        .send_request("command.execute", json!({ "input": "/help" }))
-        .await;
-    let (help, _) = trusted.read_until_response(help_id).await;
-    assert_fixed_error(&help, -32603, "Internal error");
-    let unknown_id = trusted
-        .send_request("command.execute", json!({ "input": "/not-registered" }))
-        .await;
-    let (unknown, _) = trusted.read_until_response(unknown_id).await;
-    assert_fixed_error(&unknown, -32603, "Internal error");
-
-    let show_id = trusted
-        .send_request("command.execute", json!({ "input": "/config show" }))
-        .await;
-    let (show, _) = trusted.read_until_response(show_id).await;
-    assert!(show["result"].get("operation_id").is_none());
-    assert_eq!(show["result"]["presentation"]["target"], json!("message"));
-    assert_eq!(show["result"]["is_error"], json!(true));
     assert_eq!(
-        show["result"]["content"],
-        json!("No safely presentable settings.")
+        subscribe["result"]["scope"],
+        json!({ "session_id": session_id })
     );
+    assert!(subscribe_notes.is_empty());
 
-    let status_id = trusted
-        .send_request("command.execute", json!({ "input": "/config status" }))
+    client
+        .write_frame(&json!({
+            "jsonrpc": "2.0",
+            "method": "command.execute",
+            "params": {
+                "input": format!("/action \"{session_id}\""),
+                "session_id": session_id
+            }
+        }))
         .await;
-    let (status, _) = trusted.read_until_response(status_id).await;
-    assert!(status["result"].get("operation_id").is_none());
-    assert_eq!(status["result"]["presentation"]["target"], json!("message"));
-    assert_eq!(status["result"]["is_error"], json!(true));
-    assert_eq!(
-        status["result"]["content"],
-        json!("Configuration editor is unavailable.")
+    let activity = client.read_next_frame().await;
+    assert_notification_header(&activity, "activity.completed");
+    let activity_operation = activity["params"]["operation_id"]
+        .as_str()
+        .expect("notification action publishes its owner operation");
+    assert_eq!(activity["params"]["kind"], json!("test.action"));
+    assert_eq!(activity["params"]["status"], json!("succeeded"));
+    assert!(activity["params"].get("session_id").is_none());
+
+    let recorded_contexts = lock_or_recover(&contexts).clone();
+    assert_eq!(recorded_contexts.len(), 1);
+    let (recorded_operation, is_completion_owner) = recorded_contexts[0]
+        .clone()
+        .expect("ordinary action receives one owner operation context");
+    assert_eq!(recorded_operation, activity_operation);
+    assert!(is_completion_owner);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    let health_id = client.send_request("health", json!({})).await;
+    let (health, notifications) = client.read_until_response(health_id).await;
+    assert_eq!(health["result"]["status"], json!("ok"));
+    assert!(
+        notifications.is_empty(),
+        "the notification action has no direct JSON-RPC response or duplicate activity"
     );
-
-    let untrusted_list_id = untrusted.send_request("command.list", json!({})).await;
-    let (untrusted_list, _) = untrusted.read_until_response(untrusted_list_id).await;
-    assert_eq!(untrusted_list["result"], json!([]));
-
-    let untrusted_complete_id = untrusted
-        .send_request("command.complete", json!({ "input": "/" }))
-        .await;
-    let (untrusted_complete, _) = untrusted.read_until_response(untrusted_complete_id).await;
-    assert_eq!(untrusted_complete["result"]["candidates"], json!([]));
-
-    let untrusted_help_id = untrusted
-        .send_request("command.execute", json!({ "input": "/help" }))
-        .await;
-    let (untrusted_help, _) = untrusted.read_until_response(untrusted_help_id).await;
-    assert_fixed_error(&untrusted_help, -32603, "Internal error");
-
-    let denied_id = untrusted
-        .send_request("command.execute", json!({ "input": "/config show" }))
-        .await;
-    let (denied, _) = untrusted.read_until_response(denied_id).await;
-    assert_fixed_error(&denied, -32000, "Operation failed");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(lock_or_recover(&contexts).len(), 1);
 
     scope.request_shutdown();
-    finish_run(trusted_task)
+    finish_run(serve_task)
         .await
-        .expect("trusted stdio connection shutdown");
-    finish_run(untrusted_task)
+        .expect("notification action connection shutdown");
+}
+
+// Spec: DMN-ACC-14.
+#[tokio::test]
+async fn accepted_streams_share_command_discovery_completion_help_and_execution() {
+    let config = DaemonConfig {
+        transport: DaemonTransport::StdioNdjson,
+        ..DaemonConfig::default()
+    };
+    let scope = Scope::new_root(document(&config));
+    let controller = Arc::new(MockController::new(&scope));
+    scope
+        .register_service::<dyn SessionController>(controller.clone())
+        .expect("register session controller");
+    let calls = Arc::new(AtomicU64::new(0));
+    let contexts = Arc::new(Mutex::new(Vec::new()));
+    let registry = Arc::new(CommandRegistry::new());
+    registry
+        .register(Arc::new(SessionContextCommand {
+            spec: CommandSpec {
+                name: "/probe".to_string(),
+                aliases: Vec::new(),
+                usage: "/probe confirm".to_string(),
+                summary: "accepted-stream query fixture".to_string(),
+                grammar: CommandGrammar {
+                    alternatives: vec![CommandAlternative {
+                        arguments: vec![CommandArgSpec {
+                            name: "intent".to_string(),
+                            kind: CommandArgKind::Literal {
+                                value: "confirm".to_string(),
+                            },
+                            cardinality: CommandArgCardinality::Required,
+                            candidate_source: None,
+                        }],
+                        options: Vec::new(),
+                        input_policy: None,
+                    }],
+                },
+                input_policy: Default::default(),
+            },
+            calls: Arc::clone(&calls),
+            contexts: Arc::clone(&contexts),
+            controller,
+        }))
+        .expect("register shared query fixture");
+    scope
+        .register_service::<CommandRegistry>(registry)
+        .expect("register command registry");
+    let extension = Arc::new(FrontendDaemonExtension::new());
+    initialize_daemon(&extension, &scope).await;
+    let (mut first, first_task) = injected_stdio_client(&extension, &scope).await;
+    let (mut second, second_task) = injected_stdio_client(&extension, &scope).await;
+
+    let first_list_id = first.send_request("command.list", json!({})).await;
+    let (first_list, _) = first.read_until_response(first_list_id).await;
+    let second_list_id = second.send_request("command.list", json!({})).await;
+    let (second_list, _) = second.read_until_response(second_list_id).await;
+    assert_eq!(first_list["result"], second_list["result"]);
+    let specs = first_list["result"].as_array().expect("command list");
+    assert!(specs.iter().any(|spec| spec["name"] == json!("/probe")));
+    assert!(specs.iter().any(|spec| spec["name"] == json!("/config")));
+    for retired in ["/sessions", "/switch", "/close", "/session"] {
+        let is_registered = specs.iter().any(|spec| {
+            spec["name"].as_str() == Some(retired)
+                || spec["aliases"]
+                    .as_array()
+                    .is_some_and(|aliases| {
+                        aliases
+                            .iter()
+                            .any(|alias| alias.as_str() == Some(retired))
+                    })
+        });
+        assert!(!is_registered, "{retired} must not be a daemon shared command");
+    }
+
+    let first_complete_id = first
+        .send_request("command.complete", json!({ "input": "/" }))
+        .await;
+    let (first_complete, _) = first.read_until_response(first_complete_id).await;
+    let second_complete_id = second
+        .send_request("command.complete", json!({ "input": "/" }))
+        .await;
+    let (second_complete, _) = second.read_until_response(second_complete_id).await;
+    assert_eq!(first_complete["result"], second_complete["result"]);
+    let candidates = first_complete["result"]["candidates"]
+        .as_array()
+        .expect("command completion candidates");
+    assert!(candidates
+        .iter()
+        .any(|candidate| candidate["insert_text"] == json!("/probe")));
+    assert!(candidates
+        .iter()
+        .any(|candidate| candidate["insert_text"] == json!("/config")));
+
+    let first_help_id = first
+        .send_request("command.execute", json!({ "input": "/help" }))
+        .await;
+    let (first_help, first_help_notes) = first.read_until_response(first_help_id).await;
+    let second_help_id = second
+        .send_request("command.execute", json!({ "input": "/help" }))
+        .await;
+    let (second_help, second_help_notes) = second.read_until_response(second_help_id).await;
+    assert_eq!(first_help["result"], second_help["result"]);
+    assert!(first_help["result"].get("operation_id").is_none());
+    assert!(first_help["result"]["content"]
+        .as_str()
+        .expect("help content")
+        .contains("/probe"));
+    assert!(first_help_notes.is_empty());
+    assert!(second_help_notes.is_empty());
+
+    let first_execute_id = first
+        .send_request("command.execute", json!({ "input": "/probe confirm" }))
+        .await;
+    let (first_execute, first_execute_notes) =
+        first.read_until_response(first_execute_id).await;
+    let second_execute_id = second
+        .send_request("command.execute", json!({ "input": "/probe confirm" }))
+        .await;
+    let (second_execute, second_execute_notes) =
+        second.read_until_response(second_execute_id).await;
+    assert_eq!(first_execute["result"], second_execute["result"]);
+    assert!(first_execute["result"].get("operation_id").is_none());
+    assert_eq!(
+        first_execute["result"]["content"],
+        json!("context=; args=confirm")
+    );
+    assert!(first_execute_notes.is_empty());
+    assert!(second_execute_notes.is_empty());
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(lock_or_recover(&contexts).as_slice(), &[None, None]);
+
+    scope.request_shutdown();
+    finish_run(first_task)
         .await
-        .expect("untrusted connection shutdown");
+        .expect("first accepted command connection shutdown");
+    finish_run(second_task)
+        .await
+        .expect("second accepted command connection shutdown");
 }
 
 // Spec: DMN-ACC-14 / PROTO-API-08 / CCM-ACC-02.
@@ -2888,9 +3082,9 @@ async fn caller_commands_are_private_and_keep_confirmation_per_connection() {
         .expect("register command registry");
     let extension = Arc::new(FrontendDaemonExtension::new());
     initialize_daemon(&extension, &scope).await;
-    let (mut trusted, trusted_task) = official_stdio_client(&extension, &scope).await;
-    let (mut second, second_task) = official_stdio_client(&extension, &scope).await;
-    let (mut untrusted, untrusted_task) = unknown_stdio_client(&extension, &scope).await;
+    let (mut trusted, trusted_task) = injected_stdio_client(&extension, &scope).await;
+    let (mut second, second_task) = injected_stdio_client(&extension, &scope).await;
+    let (mut other, other_task) = injected_stdio_client(&extension, &scope).await;
 
     let (activity_scope, activity_notes) = trusted
         .subscribe_global_events(&["activity.completed"])
@@ -2925,41 +3119,31 @@ async fn caller_commands_are_private_and_keep_confirmation_per_connection() {
     assert!(help_content.contains("private caller-bound fixture"));
     assert!(!help_content.contains("/cfg"));
 
-    let unknown_list_id = untrusted.send_request("command.list", json!({})).await;
-    let (unknown_list, _) = untrusted.read_until_response(unknown_list_id).await;
-    assert!(!unknown_list["result"]
-        .as_array()
-        .expect("untrusted command list")
-        .iter()
-        .any(|spec| spec["name"] == json!("/config") || spec["aliases"] == json!(["/cfg"])));
+    let other_list_id = other.send_request("command.list", json!({})).await;
+    let (other_list, _) = other.read_until_response(other_list_id).await;
+    assert_eq!(other_list["result"], list["result"]);
 
-    let unknown_complete_id = untrusted
+    let other_complete_id = other
         .send_request("command.complete", json!({ "input": "/" }))
         .await;
-    let (unknown_complete, _) = untrusted.read_until_response(unknown_complete_id).await;
-    assert!(!unknown_complete["result"]["candidates"]
-        .as_array()
-        .expect("untrusted completion candidates")
-        .iter()
-        .any(|candidate| candidate["insert_text"] == json!("/config")
-            || candidate["insert_text"] == json!("/cfg")));
+    let (other_complete, _) = other.read_until_response(other_complete_id).await;
+    assert_eq!(other_complete["result"], complete["result"]);
 
-    let unknown_help_id = untrusted
+    let other_help_id = other
         .send_request("command.execute", json!({ "input": "/help" }))
         .await;
-    let (unknown_help, _) = untrusted.read_until_response(unknown_help_id).await;
-    let unknown_help_content = unknown_help["result"]["content"]
-        .as_str()
-        .expect("untrusted help content");
-    assert!(!unknown_help_content.contains("/config"));
-    assert!(!unknown_help_content.contains("/cfg"));
+    let (other_help, _) = other.read_until_response(other_help_id).await;
+    assert_eq!(other_help["result"]["content"].as_str(), Some(help_content));
 
     for input in ["/config popup", "/cfg message"] {
-        let denied_id = untrusted
+        let id = other
             .send_request("command.execute", json!({ "input": input }))
             .await;
-        let (denied, _) = untrusted.read_until_response(denied_id).await;
-        assert_fixed_error(&denied, -32000, "Operation failed");
+        let (result, notifications) = other.read_until_response(id).await;
+        assert!(result["result"].get("operation_id").is_none());
+        assert!(!result["result"]["is_error"].as_bool().unwrap_or(false));
+        assert!(result["result"]["presentation"].is_object());
+        assert!(notifications.is_empty());
     }
 
     let popup_id = trusted
@@ -3043,19 +3227,19 @@ async fn caller_commands_are_private_and_keep_confirmation_per_connection() {
     assert!(health_notes.is_empty());
     assert_eq!(lock_or_recover(&calls).len(), calls_before_idless);
 
-    let unknown_idless_calls = lock_or_recover(&calls).len();
-    untrusted
+    let other_idless_calls = lock_or_recover(&calls).len();
+    other
         .write_frame(&json!({
             "jsonrpc": "2.0",
             "method": "command.execute",
             "params": { "input": "/cfg mutate" }
         }))
         .await;
-    let health_id = untrusted.send_request("health", json!({})).await;
-    let (health, health_notes) = untrusted.read_until_response(health_id).await;
+    let health_id = other.send_request("health", json!({})).await;
+    let (health, health_notes) = other.read_until_response(health_id).await;
     assert_eq!(health["result"]["status"], json!("ok"));
     assert!(health_notes.is_empty());
-    assert_eq!(lock_or_recover(&calls).len(), unknown_idless_calls);
+    assert_eq!(lock_or_recover(&calls).len(), other_idless_calls);
 
     scope.request_shutdown();
     finish_run(trusted_task)
@@ -3064,9 +3248,9 @@ async fn caller_commands_are_private_and_keep_confirmation_per_connection() {
     finish_run(second_task)
         .await
         .expect("second trusted connection shutdown");
-    finish_run(untrusted_task)
+    finish_run(other_task)
         .await
-        .expect("untrusted connection shutdown");
+        .expect("third accepted connection shutdown");
 }
 
 // Spec: DMN-ACC-13.
@@ -4765,8 +4949,8 @@ async fn frontend_presentation_is_exact_live_session_scoped_and_unsubscribable()
         .expect("register session controller");
     let extension = Arc::new(FrontendDaemonExtension::new());
     initialize_daemon(&extension, &scope).await;
-    let (mut client, serve_task) = official_stdio_client(&extension, &scope).await;
-    let (mut untrusted, untrusted_task) = unknown_stdio_client(&extension, &scope).await;
+    let (mut client, serve_task) = injected_stdio_client(&extension, &scope).await;
+    let (mut second, second_task) = injected_stdio_client(&extension, &scope).await;
     let session_id = client.create_session("presentation-target").await;
     let other_session_id = client.create_session("presentation-other").await;
     let session_scope = controller
@@ -4781,18 +4965,6 @@ async fn frontend_presentation_is_exact_live_session_scoped_and_unsubscribable()
         .await;
     assert_fixed_error(&global, -32602, "Invalid params");
 
-    let denied_subscribe_id = untrusted
-        .send_request(
-            "events.subscribe",
-            json!({
-                "session_id": session_id,
-                "events": ["frontend.presentation"]
-            }),
-        )
-        .await;
-    let (denied_subscribe, _) = untrusted.read_until_response(denied_subscribe_id).await;
-    assert_fixed_error(&denied_subscribe, -32000, "Operation failed");
-
     let (subscribe, subscribe_notes) = client
         .subscribe_session_events(&session_id, &["frontend.presentation"])
         .await;
@@ -4804,6 +4976,11 @@ async fn frontend_presentation_is_exact_live_session_scoped_and_unsubscribable()
         })
     );
     assert!(subscribe_notes.is_empty());
+    let (second_subscribe, second_subscribe_notes) = second
+        .subscribe_session_events(&session_id, &["frontend.presentation"])
+        .await;
+    assert_eq!(second_subscribe["result"], subscribe["result"]);
+    assert!(second_subscribe_notes.is_empty());
 
     for (source, payload_session, template) in [
         (&other_scope, session_id.as_str(), "other-scope-payload-spoof"),
@@ -4847,19 +5024,20 @@ async fn frontend_presentation_is_exact_live_session_scoped_and_unsubscribable()
         .await
         .expect("drain presentation events");
 
-    let notification = client.read_next_frame().await;
-    assert_eq!(notification["method"], json!("frontend.presentation"));
-    assert_eq!(
-        notification["params"],
-        json!({
-            "session_id": session_id,
-            "presentation": {
-                "target": "popup",
-                "template": "selected-session {literal}"
-            },
-            "content": expected_content
-        })
-    );
+    for notification in [client.read_next_frame().await, second.read_next_frame().await] {
+        assert_eq!(notification["method"], json!("frontend.presentation"));
+        assert_eq!(
+            notification["params"],
+            json!({
+                "session_id": session_id,
+                "presentation": {
+                    "target": "popup",
+                    "template": "selected-session {literal}"
+                },
+                "content": expected_content
+            })
+        );
+    }
 
     let (unsubscribe, unsubscribe_notes) = client
         .unsubscribe_session_events(&session_id, &["frontend.presentation"])
@@ -4891,20 +5069,26 @@ async fn frontend_presentation_is_exact_live_session_scoped_and_unsubscribable()
         .quiesce(&scope, QuiescePhase::DrainObservers)
         .await
         .expect("drain post-unsubscribe event");
-    let health_id = client.send_request("health", json!({})).await;
-    let (health, health_notes) = client.read_until_response(health_id).await;
-    assert_eq!(health["result"]["status"], json!("ok"));
-    assert!(health_notes
-        .iter()
-        .all(|frame| frame["method"] != json!("frontend.presentation")));
+    let client_health_id = client.send_request("health", json!({})).await;
+    let (client_health, client_notes) = client.read_until_response(client_health_id).await;
+    assert_eq!(client_health["result"]["status"], json!("ok"));
+    assert!(client_notes.is_empty());
+    let second_health_id = second.send_request("health", json!({})).await;
+    let (second_health, second_notes) = second.read_until_response(second_health_id).await;
+    assert_eq!(second_health["result"]["status"], json!("ok"));
+    assert_eq!(second_notes.len(), 1);
+    assert_eq!(
+        second_notes[0]["params"]["presentation"]["template"],
+        json!("after-unsubscribe")
+    );
 
     scope.request_shutdown();
     finish_run(serve_task)
         .await
-        .expect("presentation stdio connection shutdown");
-    finish_run(untrusted_task)
+        .expect("first accepted presentation connection shutdown");
+    finish_run(second_task)
         .await
-        .expect("untrusted presentation connection shutdown");
+        .expect("second accepted presentation connection shutdown");
 }
 
 #[tokio::test]
@@ -5425,6 +5609,7 @@ impl SessionController for ApiTestController {
         title: Option<String>,
         tags: Vec<String>,
         metadata: BTreeMap<String, String>,
+        directory: Option<PathBuf>,
     ) -> CoreResult<OperationResult<SessionMeta>> {
         let operation_id = operation.operation_id().clone();
         lock_or_recover(&self.calls).create_calls += 1;
@@ -5438,6 +5623,7 @@ impl SessionController for ApiTestController {
             created_at_ms: 1,
             tags,
             metadata,
+            directory,
             extra: serde_json::Map::new(),
         };
         self.add_live(
@@ -6415,7 +6601,7 @@ async fn turn_metrics_list_discards_a_page_when_the_live_scope_is_replaced() {
 }
 
 #[tokio::test]
-async fn turn_metrics_list_accepts_official_stdio_provenance() {
+async fn turn_metrics_list_is_available_over_injected_stdio() {
     let config = api_test_config();
     let scope = Scope::new_root(document(&config));
     let session_id = "stdio-metrics-session";
@@ -6433,7 +6619,7 @@ async fn turn_metrics_list_accepts_official_stdio_provenance() {
         .expect("register session controller");
     let extension = Arc::new(FrontendDaemonExtension::new());
     initialize_daemon(&extension, &scope).await;
-    let (mut client, serve_task) = official_stdio_client(&extension, &scope).await;
+    let (mut client, serve_task) = injected_stdio_client(&extension, &scope).await;
 
     let id = client
         .send_request("turn.metrics.list", json!({ "session_id": session_id }))
@@ -6496,7 +6682,7 @@ async fn turn_metrics_list_accepts_official_stdio_provenance() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn turn_metrics_list_accepts_official_unix_socket_provenance() {
+async fn turn_metrics_list_is_available_over_unix_socket() {
     let directory = tempfile::tempdir().expect("unique tempdir");
     let path = directory.path().join("rcode-daemon.sock");
     let config = DaemonConfig {
@@ -7912,134 +8098,361 @@ async fn status_turn_get_rejects_oversized_serialized_results() {
 }
 
 #[tokio::test]
-async fn unknown_injected_transport_denies_local_methods_and_idless_attach() {
-    let scope = Scope::new_root(document(&creator_config()));
-    let controller = Arc::new(ApiTestController::new(scope.id(), vec![session_meta("stored-secret")]));
+async fn accepted_streams_share_session_status_and_event_rpc_access() {
+    let config = api_test_config();
+    let frontend = json!({
+        "top_status_bar": ["{session}"],
+        "status_bar": ["{session}"]
+    });
+    let scope = Scope::new_root(api_test_document(&config, frontend));
+    let session_id = "private-session-id";
+    let session_scope = scope.fork();
+    let meta = session_meta(session_id);
+    let mut stored = session_meta("stored-secret");
+    stored.title = Some("safe stored title".to_string());
+    let controller = Arc::new(ApiTestController::new(scope.id(), vec![stored]));
+    controller.add_live(
+        meta.clone(),
+        api_live_status(&meta, session_scope.id(), false, false, Some(0)),
+        None,
+    );
+    controller.set_turn_metrics_records(
+        session_id,
+        Some(vec![api_measured_turn_metrics_record(
+            "private-record-id",
+            None,
+            "agent-private",
+            "turn-private",
+        )]),
+    );
     scope
         .register_service::<dyn SessionController>(controller.clone())
         .expect("register session controller");
     let extension = Arc::new(FrontendDaemonExtension::new());
     initialize_daemon(&extension, &scope).await;
-    let (mut client, run_task) = unknown_stdio_client(&extension, &scope).await;
-    let methods = [
-        ("session.stored.list", json!({})),
-        ("session.attach", json!({ "session_id": "private-session-id" })),
-        ("status.top.get", json!({ "session_id": "private-session-id" })),
-        ("turn.metrics.list", json!({ "session_id": "private-session-id" })),
-        (
-            "status.turn.get",
-            json!({
-                "session_id": "private-session-id",
-                "record_id": "private-record-id"
-            }),
-        ),
-        ("status.bottom.get", json!({ "session_id": "private-session-id" })),
-        ("status.top.watch", json!({ "session_id": "private-session-id" })),
-        ("status.bottom.watch", json!({ "session_id": "private-session-id" })),
-        ("status.top.unwatch", json!({ "session_id": "private-session-id" })),
-        ("status.bottom.unwatch", json!({ "session_id": "private-session-id" })),
-    ];
-    for (method, params) in methods {
-        let id = client.send_request(method, params).await;
-        let (response, notifications) = client.read_until_response(id).await;
-        assert!(response.get("error").is_some(), "{method} must be denied");
-        let diagnostic = response["error"].to_string();
-        assert!(!diagnostic.contains("private-session-id"));
-        assert!(!diagnostic.contains("stored-secret"));
-        assert!(notifications.is_empty());
+    let (mut first, first_task) = injected_stdio_client(&extension, &scope).await;
+    let (mut second, second_task) = injected_stdio_client(&extension, &scope).await;
+
+    let first_list_id = first.send_request("session.list", json!({})).await;
+    let (first_list, first_list_notes) = first.read_until_response(first_list_id).await;
+    let second_list_id = second.send_request("session.list", json!({})).await;
+    let (second_list, second_list_notes) = second.read_until_response(second_list_id).await;
+    assert_eq!(first_list["result"], second_list["result"]);
+    assert!(first_list["result"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|session| session["session_id"] == json!(session_id)));
+    assert!(first_list_notes.is_empty());
+    assert!(second_list_notes.is_empty());
+
+    let first_stored_id = first.send_request("session.stored.list", json!({})).await;
+    let (first_stored, _) = first.read_until_response(first_stored_id).await;
+    let second_stored_id = second.send_request("session.stored.list", json!({})).await;
+    let (second_stored, _) = second.read_until_response(second_stored_id).await;
+    assert_eq!(first_stored["result"], second_stored["result"]);
+    assert_eq!(
+        first_stored["result"],
+        json!([{ "session_id": "stored-secret", "title": "safe stored title" }])
+    );
+
+    let first_attach_id = first
+        .send_request("session.attach", json!({ "session_id": "stored-secret" }))
+        .await;
+    let (first_attach, first_attach_notes) = first.read_until_response(first_attach_id).await;
+    let first_attach_operation = assert_operation_envelope(&first_attach).to_string();
+    let second_attach_id = second
+        .send_request("session.attach", json!({ "session_id": "stored-secret" }))
+        .await;
+    let (second_attach, second_attach_notes) =
+        second.read_until_response(second_attach_id).await;
+    let second_attach_operation = assert_operation_envelope(&second_attach).to_string();
+    assert_ne!(first_attach_operation, second_attach_operation);
+    assert_eq!(
+        first_attach["result"]["outcome"],
+        second_attach["result"]["outcome"]
+    );
+    assert!(first_attach_notes.is_empty());
+    assert!(second_attach_notes.is_empty());
+
+    let first_top_id = first
+        .send_request("status.top.get", json!({ "session_id": session_id }))
+        .await;
+    let (first_top, first_top_notes) = first.read_until_response(first_top_id).await;
+    let second_top_id = second
+        .send_request("status.top.get", json!({ "session_id": session_id }))
+        .await;
+    let (second_top, second_top_notes) = second.read_until_response(second_top_id).await;
+    assert!(first_top.get("error").is_none(), "{first_top}");
+    assert!(second_top.get("error").is_none(), "{second_top}");
+    assert_eq!(first_top["result"], second_top["result"]);
+    assert!(first_top_notes.is_empty());
+    assert!(second_top_notes.is_empty());
+
+    let first_bottom_id = first
+        .send_request("status.bottom.get", json!({ "session_id": session_id }))
+        .await;
+    let (first_bottom, first_bottom_notes) =
+        first.read_until_response(first_bottom_id).await;
+    let second_bottom_id = second
+        .send_request("status.bottom.get", json!({ "session_id": session_id }))
+        .await;
+    let (second_bottom, second_bottom_notes) =
+        second.read_until_response(second_bottom_id).await;
+    assert!(first_bottom.get("error").is_none(), "{first_bottom}");
+    assert!(second_bottom.get("error").is_none(), "{second_bottom}");
+    assert_eq!(first_bottom["result"], second_bottom["result"]);
+    assert!(first_bottom_notes.is_empty());
+    assert!(second_bottom_notes.is_empty());
+
+    let first_metrics_id = first
+        .send_request("turn.metrics.list", json!({ "session_id": session_id }))
+        .await;
+    let (first_metrics, first_metrics_notes) =
+        first.read_until_response(first_metrics_id).await;
+    let second_metrics_id = second
+        .send_request("turn.metrics.list", json!({ "session_id": session_id }))
+        .await;
+    let (second_metrics, second_metrics_notes) =
+        second.read_until_response(second_metrics_id).await;
+    assert!(first_metrics.get("error").is_none(), "{first_metrics}");
+    assert!(second_metrics.get("error").is_none(), "{second_metrics}");
+    assert_eq!(
+        first_metrics["result"]["records"][0]["record_id"],
+        json!("private-record-id")
+    );
+    assert_eq!(first_metrics["result"], second_metrics["result"]);
+    assert!(first_metrics_notes.is_empty());
+    assert!(second_metrics_notes.is_empty());
+
+    let turn_status_params = json!({
+        "session_id": session_id,
+        "record_id": "private-record-id"
+    });
+    let first_turn_status_id = first
+        .send_request("status.turn.get", turn_status_params.clone())
+        .await;
+    let (first_turn_status, first_turn_status_notes) =
+        first.read_until_response(first_turn_status_id).await;
+    let second_turn_status_id = second
+        .send_request("status.turn.get", turn_status_params)
+        .await;
+    let (second_turn_status, second_turn_status_notes) =
+        second.read_until_response(second_turn_status_id).await;
+    assert!(
+        first_turn_status.get("error").is_none(),
+        "{first_turn_status}"
+    );
+    assert!(
+        second_turn_status.get("error").is_none(),
+        "{second_turn_status}"
+    );
+    assert_eq!(first_turn_status["result"], second_turn_status["result"]);
+    assert!(first_turn_status_notes.is_empty());
+    assert!(second_turn_status_notes.is_empty());
+    for (watch_method, unwatch_method) in [
+        ("status.top.watch", "status.top.unwatch"),
+        ("status.bottom.watch", "status.bottom.unwatch"),
+    ] {
+        for client in [&mut first, &mut second] {
+            let watch_id = client
+                .send_request(watch_method, json!({ "session_id": session_id }))
+                .await;
+            let (watch, notifications) = client.read_until_response(watch_id).await;
+            assert_eq!(watch["result"], json!({ "watching": true }));
+            assert!(notifications.is_empty());
+        }
+        for client in [&mut first, &mut second] {
+            let unwatch_id = client
+                .send_request(unwatch_method, json!({ "session_id": session_id }))
+                .await;
+            let (unwatch, notifications) = client.read_until_response(unwatch_id).await;
+            assert_eq!(unwatch["result"], json!({ "watching": false }));
+            assert!(notifications.is_empty());
+        }
     }
-    let malformed_metrics = client
+
+    let calls_before_idless = controller.calls();
+    first
+        .write_frame(&json!({
+            "jsonrpc": "2.0",
+            "method": "session.attach",
+            "params": { "session_id": "stored-secret" }
+        }))
+        .await;
+    first
+        .write_frame(&json!({
+            "jsonrpc": "2.0",
+            "method": "turn.metrics.list",
+            "params": { "session_id": session_id }
+        }))
+        .await;
+    first
+        .write_frame(&json!({
+            "jsonrpc": "2.0",
+            "method": "status.turn.get",
+            "params": {
+                "session_id": session_id,
+                "record_id": "private-record-id"
+            }
+        }))
+        .await;
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let calls = controller.calls();
+            if calls.attach_calls.len() == calls_before_idless.attach_calls.len() + 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("ID-less business action must still reach its owner");
+    assert_eq!(
+        controller.calls().attach_calls.last().map(String::as_str),
+        Some("stored-secret")
+    );
+    let first_health_id = first.send_request("health", json!({})).await;
+    let (first_health, first_health_notes) = first.read_until_response(first_health_id).await;
+    assert_eq!(first_health["result"]["status"], json!("ok"));
+    assert!(first_health_notes.is_empty());
+    let second_health_id = second.send_request("health", json!({})).await;
+    let (second_health, second_health_notes) = second.read_until_response(second_health_id).await;
+    assert_eq!(second_health["result"]["status"], json!("ok"));
+    assert!(second_health_notes.is_empty());
+
+
+
+    let (first_subscription, first_subscription_notes) = first
+        .subscribe_session_events(&session_id, &["session.metadata_updated"])
+        .await;
+    let (second_subscription, second_subscription_notes) = second
+        .subscribe_session_events(&session_id, &["session.metadata_updated"])
+        .await;
+    assert!(
+        first_subscription.get("error").is_none(),
+        "{first_subscription}"
+    );
+    assert!(
+        second_subscription.get("error").is_none(),
+        "{second_subscription}"
+    );
+    assert_eq!(
+        first_subscription["result"],
+        second_subscription["result"]
+    );
+    assert_eq!(
+        first_subscription["result"]["scope"],
+        json!({ "session_id": session_id })
+    );
+    assert_eq!(
+        first_subscription["result"]["events"],
+        json!(["session.metadata_updated"])
+    );
+    assert!(first_subscription_notes.is_empty());
+    assert!(second_subscription_notes.is_empty());
+    let (first_global, _) = first.subscribe_global_events(&["activity.completed"]).await;
+    let (second_global, _) = second.subscribe_global_events(&["activity.completed"]).await;
+    assert!(first_global.get("error").is_none(), "{first_global}");
+    assert!(second_global.get("error").is_none(), "{second_global}");
+    assert_eq!(first_global["result"], second_global["result"]);
+    assert_eq!(first_global["result"]["scope"], json!({ "global": true }));
+
+    second
+        .write_frame(&json!({
+            "jsonrpc": "2.0",
+            "method": "events.unsubscribe",
+            "params": {
+                "session_id": session_id,
+                "events": ["session.metadata_updated"]
+            }
+        }))
+        .await;
+
+    let spoof_operation = scope
+        .service::<OperationIdIssuer>()
+        .expect("operation ID issuer")
+        .issue()
+        .expect("issue fixture event operation ID");
+    let foreign_scope = scope.fork();
+    for source in [&scope, &foreign_scope] {
+        source
+            .event_bus()
+            .publish(
+                &topics::SESSION_METADATA_UPDATED,
+                source,
+                "accepted_stream_access_test",
+                None,
+                SessionMetadataUpdatedEvent {
+                    meta: meta.clone(),
+                    operation_id: Some(spoof_operation.clone()),
+                },
+            )
+            .await
+            .expect("publish matching-payload event from an ineligible scope");
+    }
+    session_scope
+        .event_bus()
+        .publish(
+            &topics::SESSION_METADATA_UPDATED,
+            &session_scope,
+            "accepted_stream_access_test",
+            None,
+            SessionMetadataUpdatedEvent {
+                meta,
+                operation_id: None,
+            },
+        )
+        .await
+        .expect("publish exact-scope session metadata event");
+    extension
+        .quiesce(&scope, QuiescePhase::DrainObservers)
+        .await
+        .expect("drain selected metadata events");
+    for client in [&mut first, &mut second] {
+        let notification = client.read_next_frame().await;
+        assert_session_notification(
+            &notification,
+            "session.metadata_updated",
+            session_id,
+        );
+        assert!(notification["params"].get("operation_id").is_none());
+    }
+
+    let malformed_metrics_id = first
         .send_request(
             "turn.metrics.list",
             json!({ "session_id": ["private-session-id"] }),
         )
         .await;
-    let (malformed_error, notifications) = client.read_until_response(malformed_metrics).await;
-    assert!(notifications.is_empty());
-    assert_fixed_error(
-        &malformed_error,
-        -32000,
-        "Operation failed",
-    );
-    assert!(!malformed_error.to_string().contains("private-session-id"));
-
-    let malformed_turn_status = client
+    let (malformed_metrics, _) = first.read_until_response(malformed_metrics_id).await;
+    assert_fixed_error(&malformed_metrics, -32602, "Invalid params");
+    assert!(!malformed_metrics.to_string().contains(session_id));
+    let malformed_turn_status_id = first
         .send_request(
             "status.turn.get",
             json!({
-                "session_id": "private-session-id",
+                "session_id": session_id,
                 "record_id": ["private-record-id"]
             }),
         )
         .await;
-    let (malformed_turn_error, notifications) =
-        client.read_until_response(malformed_turn_status).await;
-    assert!(notifications.is_empty());
-    assert_fixed_error(
-        &malformed_turn_error,
-        -32000,
-        "Operation failed",
-    );
-    let first = client
-        .send_request(
-            "status.top.get",
-            json!({ "session_id": "first-private-id" }),
-        )
-        .await;
-    let (first_error, _) = client.read_until_response(first).await;
-    let second = client
-        .send_request(
-            "status.top.get",
-            json!({ "session_id": "second-private-id" }),
-        )
-        .await;
-    let (second_error, _) = client.read_until_response(second).await;
-    assert_eq!(first_error["error"], second_error["error"]);
-
-    client
-        .write_frame(&json!({
-            "jsonrpc": "2.0",
-            "method": "session.attach",
-            "params": { "session_id": "idless-private-id" }
-        }))
-        .await;
-    client
-        .write_frame(&json!({
-            "jsonrpc": "2.0",
-            "method": "turn.metrics.list",
-            "params": { "session_id": "idless-private-id" }
-        }))
-        .await;
-
-    client
-        .write_frame(&json!({
-            "jsonrpc": "2.0",
-            "method": "status.turn.get",
-            "params": {
-                "session_id": "private-session-id",
-                "record_id": "private-record-id"
-            }
-        }))
-        .await;
-    let health_id = client.send_request("health", json!({})).await;
-    let (health, notifications) = client.read_until_response(health_id).await;
-    assert_eq!(health["result"]["status"].as_str(), Some("ok"));
-    assert!(
-        notifications.is_empty(),
-        "a denied ID-less attach must be dropped without a response"
-    );
-    let calls = controller.calls();
-    assert_eq!(calls.stored_list_calls, 0);
-    assert!(calls.attach_calls.is_empty());
-    assert_eq!(calls.create_calls, 0);
-    assert!(calls.live_status_calls.is_empty());
-    assert_eq!(calls.active_list_calls, 0);
-    assert!(calls.summary_calls.is_empty());
-    assert!(calls.turn_metrics_page_calls.is_empty());
-    assert!(calls.turn_metrics_record_calls.is_empty());
+    let (malformed_turn_status, _) =
+        first.read_until_response(malformed_turn_status_id).await;
+    assert_fixed_error(&malformed_turn_status, -32602, "Invalid params");
+    assert!(!malformed_turn_status.to_string().contains(session_id));
+    assert!(!malformed_turn_status
+        .to_string()
+        .contains("private-record-id"));
 
     scope.request_shutdown();
-    finish_run(run_task).await.expect("injected connection shutdown");
+    finish_run(first_task)
+        .await
+        .expect("first accepted connection shutdown");
+    finish_run(second_task)
+        .await
+        .expect("second accepted connection shutdown");
 }
 
 #[tokio::test]
@@ -9021,7 +9434,7 @@ async fn slow_session_notifications_are_dropped_and_session_list_resyncs() {
         .inner
         .ingress()
         .try_admit()
-        .expect("admit official stdio connection");
+        .expect("admit injected stdio test connection");
     let serve_scope = scope.clone();
     let serve_task = spawn_gracefully(&extension, &scope, async move {
         crate::rpc::serve_connection(
@@ -9030,7 +9443,6 @@ async fn slow_session_notifications_are_dropped_and_session_list_resyncs() {
             server_reader,
             server_writer,
             setup_work,
-            crate::transport::ConnectionOrigin::Stdio,
         )
         .await
     });
@@ -9142,7 +9554,7 @@ async fn action_results_do_not_enroll_or_fabricate_event_notifications() {
         .expect("register session controller");
     let extension = Arc::new(FrontendDaemonExtension::new());
     initialize_daemon(&extension, &scope).await;
-    let (mut client, run_task) = official_stdio_client(&extension, &scope).await;
+    let (mut client, run_task) = injected_stdio_client(&extension, &scope).await;
 
     let (session_id, create, create_notifications) =
         client.create_session_with_response("explicit-only").await;
@@ -11464,7 +11876,7 @@ async fn caller_confirmation_is_connection_scoped_and_ingress_armed_helper() {
         .inner
         .ingress()
         .try_admit()
-        .expect("admit second official test connection");
+        .expect("admit second injected test connection");
     let other_scope = root.clone();
     let other_task = tokio::spawn(async move {
         crate::rpc::serve_connection(
@@ -11473,7 +11885,6 @@ async fn caller_confirmation_is_connection_scoped_and_ingress_armed_helper() {
             other_reader,
             other_writer,
             other_work,
-            crate::transport::ConnectionOrigin::Stdio,
         )
         .await
     });

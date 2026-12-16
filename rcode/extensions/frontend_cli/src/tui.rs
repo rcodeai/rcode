@@ -49,7 +49,6 @@ mod transcript_reading;
 
 const MAX_TRANSCRIPT_LINES: usize = 2_000;
 const TRIM_BATCH_LINES: usize = 512;
-const MAX_LOCAL_PRIVATE_ROW_BYTES: usize = 160;
 const MAX_INPUT_LINES: usize = 6;
 
 static NEXT_TRANSCRIPT_GENERATION: AtomicU64 = AtomicU64::new(1);
@@ -1081,6 +1080,7 @@ impl ScrollMotion {
 enum PrivateFeedbackSource {
     Result,
     Notice(usize),
+    OperationMessage(usize),
 }
 
 struct PrivateFeedbackRow {
@@ -1206,6 +1206,7 @@ fn is_standalone_modifier(key: &KeyEvent) -> bool {
 struct PrivateFeedback {
     output: StyledText,
     notices: Vec<PrivateNotice>,
+    operation_messages: Vec<StyledText>,
     rows: Vec<PrivateFeedbackRow>,
     width: usize,
     height: usize,
@@ -1223,6 +1224,7 @@ impl PrivateFeedback {
         Self {
             output,
             notices: Vec::new(),
+            operation_messages: Vec::new(),
             rows: Vec::new(),
             width: 0,
             height: 0,
@@ -1242,7 +1244,7 @@ impl PrivateFeedback {
         if self.pending_anchor.is_none() {
             self.pending_anchor = self.current_anchor();
         }
-        let output = private_notice_output(kind, text, separated);
+        let output = private_notice_output(text, separated);
         if let Some(index) = existing {
             self.notices[index].output = output;
         } else {
@@ -1252,6 +1254,22 @@ impl PrivateFeedback {
                 separated,
             });
         }
+        self.layout_dirty = true;
+    }
+    fn push_operation_message(&mut self, kind: OutputKind, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let line_kind = match kind {
+            OutputKind::Content => LineKind::Text,
+            OutputKind::Notice => LineKind::Notice,
+            OutputKind::Error => LineKind::Error,
+        };
+        if self.pending_anchor.is_none() {
+            self.pending_anchor = self.current_anchor();
+        }
+        self.operation_messages
+            .push(styled_plain_text(text, line_kind.style()));
         self.layout_dirty = true;
     }
 
@@ -1304,6 +1322,16 @@ impl PrivateFeedback {
                         }),
                 );
             }
+            for (index, message) in self.operation_messages.iter().enumerate() {
+                self.rows.extend(
+                    wrap_private_text(&message.text, width)
+                        .into_iter()
+                        .map(|range| PrivateFeedbackRow {
+                            source: PrivateFeedbackSource::OperationMessage(index),
+                            range,
+                        }),
+                );
+            }
             self.width = width;
             self.layout_dirty = false;
             if let Some(anchor) = anchor {
@@ -1329,20 +1357,10 @@ impl PrivateFeedback {
     }
 }
 
-fn private_notice_output(
-    kind: crate::surface::PrivateNoticeKind,
-    text: &str,
-    separated: bool,
-) -> StyledText {
-    let style = match kind {
-        crate::surface::PrivateNoticeKind::ReloadSuccess => Style::default().fg(Color::Cyan),
-        crate::surface::PrivateNoticeKind::ReloadFailure
-        | crate::surface::PrivateNoticeKind::HistoryFailure => {
-            Style::default()
-                .fg(Color::Red)
-                .add_modifier(Modifier::BOLD)
-        }
-    };
+fn private_notice_output(text: &str, separated: bool) -> StyledText {
+    let style = Style::default()
+        .fg(Color::Red)
+        .add_modifier(Modifier::BOLD);
     let mut output = StyledText::default();
     if separated {
         push_safe_presentation_text(&mut output, "\n", style);
@@ -1352,16 +1370,6 @@ fn private_notice_output(
     output
 }
 
-fn is_short_private_row(text: &str) -> bool {
-    text.len() <= MAX_LOCAL_PRIVATE_ROW_BYTES
-        && !text.is_empty()
-        && !text.chars().any(|character| {
-            matches!(
-                character,
-                '\n' | '\r' | '\u{0085}' | '\u{2028}' | '\u{2029}'
-            )
-        })
-}
 
 fn wrap_private_text(text: &str, max_width: usize) -> Vec<Range<usize>> {
     let max_width = max_width.max(1);
@@ -3032,10 +3040,22 @@ impl TuiModel {
             self.completion_context.sessions.push(CompletionSession {
                 id: meta.session_id.clone(),
                 title: meta.title.clone(),
+                directory: meta.directory.clone(),
                 focused,
                 busy,
             });
         }
+        let preferred_directory = view.preferred_session_directory;
+        self.completion_context.sessions.sort_by(|left, right| {
+            let priority = |session: &CompletionSession| match session.directory.as_deref() {
+                Some(directory) if Some(directory) == preferred_directory => 0,
+                Some(_) => 1,
+                None => 2,
+            };
+            priority(left)
+                .cmp(&priority(right))
+                .then_with(|| left.id.0.cmp(&right.id.0))
+        });
         let status_items_changed = self.status_items != *view.status_items;
         if status_items_changed {
             self.status_items.clone_from(view.status_items);
@@ -3873,6 +3893,7 @@ impl TuiModel {
             crate::commands::CONFIG_PATH_CANDIDATES,
             self.config_paths.paths(),
         )?;
+        self.describe_session_completions(&mut result);
         self.config_paths.describe(&self.input, &mut result);
         let hint = if result.hint == "Command completion" {
             self.completion_navigation_hint()
@@ -3885,6 +3906,43 @@ impl TuiModel {
             replace_range: result.replace_range,
         })
     }
+    fn describe_session_completions(&self, result: &mut rcode_protocol::CompletionResult) {
+        let is_session_choice = |candidate: &CompletionCandidate| {
+            candidate.description.is_empty()
+                && candidate.label == candidate.insert_text
+                && matches!(
+                    candidate.label.as_str(),
+                    "sw" | "ls" | "rm" | "current" | "all" | "confirm"
+                )
+        };
+        if !result.candidates.iter().any(is_session_choice) {
+            return;
+        }
+        let Some(command) = rcode_protocol::classify_command_name(&self.input) else {
+            return;
+        };
+        if command.ambiguous || command.decoded_name != "/session" {
+            return;
+        }
+
+        for candidate in &mut result.candidates {
+            if !is_session_choice(candidate) {
+                continue;
+            }
+            let description = match candidate.label.as_str() {
+                "sw" => "switch to a session",
+                "ls" => "list sessions",
+                "rm" => "delete a session with confirmation",
+                "current" => "list current sessions in the preferred directory",
+                "all" => "list all sessions across all directories",
+                "confirm" => "confirm deletion",
+                _ => continue,
+            };
+            candidate.description.clear();
+            candidate.description.push_str(description);
+        }
+    }
+
 
     fn popup_is_open(&self) -> bool {
         !self.popup_dismissed && self.completion_popup().is_some()
@@ -4281,21 +4339,6 @@ impl TuiModel {
         self.projection.invalidate();
     }
 
-    fn append_private_row(&mut self, text: &str, style: Style) -> bool {
-        if !is_short_private_row(text) {
-            return false;
-        }
-
-        self.finish_stream();
-        append_formatted_message(
-            &mut self.lines,
-            &mut self.streams,
-            Arc::new(styled_plain_text(text, style)),
-            self.highlight,
-        );
-        self.projection.invalidate();
-        true
-    }
 
     fn set_private_feedback(&mut self, text: &str) {
         self.set_presentation_feedback(styled_plain_text(text, Style::default()));
@@ -4780,6 +4823,9 @@ impl TuiModel {
                         PrivateFeedbackSource::Result => &feedback.output,
                         PrivateFeedbackSource::Notice(index) => {
                             &feedback.notices[index].output
+                        }
+                        PrivateFeedbackSource::OperationMessage(index) => {
+                            &feedback.operation_messages[index]
                         }
                     };
                     private_feedback_line(output, &row.range)
@@ -5266,6 +5312,11 @@ impl<B: Backend + Send> Surface for TuiSurface<B> {
         stream_chunk: bool,
     ) -> CoreResult<()> {
         self.model.push(kind, content, stream_chunk);
+        if !stream_chunk && kind != OutputKind::Content {
+            if let Some(feedback) = self.model.private_feedback.as_mut() {
+                feedback.push_operation_message(kind, content);
+            }
+        }
         self.draw()
     }
 
@@ -5279,24 +5330,6 @@ impl<B: Backend + Send> Surface for TuiSurface<B> {
         kind: crate::surface::PrivateNoticeKind,
         text: &str,
     ) -> CoreResult<()> {
-        let style = match kind {
-            crate::surface::PrivateNoticeKind::ReloadSuccess => Style::default().fg(Color::Cyan),
-            crate::surface::PrivateNoticeKind::ReloadFailure
-            | crate::surface::PrivateNoticeKind::HistoryFailure => {
-                Style::default()
-                    .fg(Color::Red)
-                    .add_modifier(Modifier::BOLD)
-            }
-        };
-        if matches!(
-            kind,
-            crate::surface::PrivateNoticeKind::ReloadSuccess
-                | crate::surface::PrivateNoticeKind::ReloadFailure
-        ) && self.model.private_feedback.is_none()
-            && self.model.append_private_row(text, style)
-        {
-            return self.draw();
-        }
         self.model.show_overlay_notice(kind, text);
         self.draw()
     }
@@ -5735,7 +5768,14 @@ mod tests {
             tags: Vec::new(),
             metadata: BTreeMap::new(),
             extra: serde_json::Map::new(),
+            directory: None,
         }
+    }
+
+    fn session_in_directory(id: &str, title: Option<&str>, directory: &str) -> SessionMeta {
+        let mut session = session(id, title);
+        session.directory = Some(std::path::PathBuf::from(directory));
+        session
     }
 
     fn scope_id() -> ScopeId {
@@ -5963,6 +6003,37 @@ mod tests {
         );
     }
 
+    fn apply_test_view_with_preferred_directory(
+        model: &mut TuiModel,
+        config: &CliConfig,
+        sessions: &[SessionMeta],
+        preferred_session_directory: Option<&std::path::Path>,
+    ) {
+        let resolved = ResolvedFrontendConfig {
+            cli: config.clone(),
+            shared: SharedFrontendTemplates::default(),
+        };
+        let active_turns = HashMap::new();
+        let busy = HashSet::new();
+        let status_items = BTreeMap::new();
+        let command_specs = shared_test_command_specs();
+        let view = UiView {
+            config: &resolved,
+            command_specs: &command_specs,
+            config_paths: &rcode_config_command::ConfigCompletionPaths::default(),
+            sessions,
+            preferred_session_directory,
+            focused: None,
+            history: &[],
+            active_turns: &active_turns,
+            busy: &busy,
+            prompt_explicit: false,
+            status_items: &status_items,
+            show_thinking: false,
+        };
+        model.apply_view(&view);
+    }
+
     fn apply_test_view_with_config_paths(
         model: &mut TuiModel,
         config: &CliConfig,
@@ -5981,6 +6052,7 @@ mod tests {
             command_specs: &command_specs,
             config_paths,
             sessions: &[],
+            preferred_session_directory: None,
             focused: None,
             history: &[],
             active_turns: &active_turns,
@@ -6032,6 +6104,7 @@ mod tests {
             command_specs: &command_specs,
             config_paths: &rcode_config_command::ConfigCompletionPaths::default(),
             sessions,
+            preferred_session_directory: None,
             focused: None,
             history,
             active_turns: &active_turns,
@@ -6082,6 +6155,7 @@ mod tests {
             config_paths: &rcode_config_command::ConfigCompletionPaths::default(),
             sessions,
             focused,
+            preferred_session_directory: None,
             history: &[],
             active_turns: &active_turns,
             busy: &busy,
@@ -8408,6 +8482,7 @@ mod tests {
             command_specs: &command_specs,
             config_paths: &rcode_config_command::ConfigCompletionPaths::default(),
             sessions: &sessions,
+            preferred_session_directory: None,
             focused: Some(&focused_session),
             history: &[],
             active_turns: &active_turns,
@@ -10258,7 +10333,7 @@ mod tests {
         )];
         let mut model = TuiModel::new(&config);
         apply_test_view(&mut model, &config, &sessions, &[]);
-        model.input = "/switch ".to_string();
+        model.input = "/session sw ".to_string();
         model.cursor = model.input.chars().count();
         let candidate_text = {
             let popup = model
@@ -10369,6 +10444,7 @@ mod tests {
             command_specs: &[],
             config_paths: &config_paths,
             sessions: &sessions,
+            preferred_session_directory: None,
             focused,
             history: &[],
             active_turns: &active_turns,
@@ -10439,6 +10515,7 @@ mod tests {
             command_specs: &[],
             config_paths: &config_paths,
             sessions: &sessions,
+            preferred_session_directory: None,
             focused: None,
             history: &[],
             active_turns: &active_turns,
@@ -11255,6 +11332,7 @@ mod tests {
             command_specs: &[],
             config_paths: &config_paths,
             sessions: &sessions,
+            preferred_session_directory: None,
             history: &[],
             focused,
             active_turns: &active_turns,
@@ -11875,7 +11953,7 @@ mod tests {
     }
 
     #[test]
-    fn complete_commands_show_syntax_and_empty_sessions_show_shared_hint() {
+    fn session_action_completion_shows_empty_session_hint() {
         let config = CliConfig::default();
         let mut help_model = TuiModel::new(&config);
         apply_test_view(&mut help_model, &config, &[], &[]);
@@ -11885,17 +11963,14 @@ mod tests {
         assert!(help_popup.hint.contains("/help"));
         assert!(help_popup.hint.contains("show this help"));
 
-        let mut switch_model = TuiModel::new(&config);
-        apply_test_view(&mut switch_model, &config, &[], &[]);
-        type_input(&mut switch_model, "/switch ");
-        let switch_popup = switch_model
+        let mut session_model = TuiModel::new(&config);
+        apply_test_view(&mut session_model, &config, &[], &[]);
+        type_input(&mut session_model, "/session sw ");
+        let session_popup = session_model
             .completion_popup()
             .expect("session hint popup");
-        assert!(switch_popup.candidates.is_empty());
-        assert_eq!(
-            switch_popup.hint,
-            "/switch <id> — focus another session"
-        );
+        assert!(session_popup.candidates.is_empty());
+        assert!(session_popup.hint.contains("/session"));
     }
 
     #[test]
@@ -11927,10 +12002,24 @@ mod tests {
         let sessions = vec![
             session("session-1", Some("alpha")),
             session("session-2", Some("Beta")),
+            session("ls", Some("list target")),
         ];
         apply_test_view(&mut model, &config, &sessions, &[]);
+        type_input(&mut model, "/session s");
+        let popup = model.completion_popup().expect("session action prefix popup");
+        assert_eq!(popup.candidates.len(), 1);
+        assert_eq!(popup.candidates[0].label, "sw");
+        assert_eq!(popup.candidates[0].description, "switch to a session");
 
-        type_input(&mut model, "/switch AL");
+        model.take_input();
+        type_input(&mut model, "/session sw");
+        let popup = model.completion_popup().expect("session action popup");
+        assert_eq!(popup.candidates.len(), 1);
+        assert_eq!(popup.candidates[0].label, "sw");
+        assert_eq!(popup.candidates[0].description, "switch to a session");
+        model.take_input();
+
+        type_input(&mut model, "/session sw AL");
         let popup = model.completion_popup().expect("filtered session popup");
         assert_eq!(popup.candidates.len(), 1);
         assert_eq!(popup.candidates[0].insert_text, "session-1");
@@ -11938,7 +12027,7 @@ mod tests {
         assert_eq!(popup.candidates[0].description, "alpha");
 
         model.take_input();
-        type_input(&mut model, "/close bet");
+        type_input(&mut model, "/session rm bet");
         let popup = model.completion_popup().expect("session ID completion popup");
         assert_eq!(popup.candidates.len(), 1);
         assert_eq!(popup.candidates[0].insert_text, "session-2");
@@ -11946,36 +12035,88 @@ mod tests {
             model.handle_key(&KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)),
             ModelKeyOutcome::Consumed
         );
-        assert_eq!(model.input, "/close session-2 ");
+        assert_eq!(model.input, "/session rm session-2 ");
         type_input(&mut model, "con");
         let popup = model.completion_popup().expect("confirmation completion popup");
         assert_eq!(popup.candidates.len(), 1);
-        assert_eq!(popup.candidates[0].insert_text, "confirm");
+        assert_eq!(popup.candidates[0].description, "confirm deletion");
         assert_eq!(
             model.handle_key(&KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)),
             ModelKeyOutcome::Consumed
         );
-        assert_eq!(model.input, "/close session-2 confirm");
+        assert_eq!(model.input, "/session rm session-2 confirm");
+        model.take_input();
+        type_input(&mut model, "/session ");
+        let popup = model.completion_popup().expect("session action popup");
+        for (action, description) in [
+            ("sw", "switch to a session"),
+            ("ls", "list sessions"),
+            ("rm", "delete a session with confirmation"),
+        ] {
+            let candidate = popup
+                .candidates
+                .iter()
+                .find(|candidate| candidate.label == action)
+                .expect("session action candidate");
+            assert_eq!(candidate.description, description);
+        }
+
+        model.take_input();
+        type_input(&mut model, "/session ls ");
+        let popup = model.completion_popup().expect("session scope popup");
+        assert_eq!(
+            popup
+                .candidates
+                .iter()
+                .map(|candidate| candidate.label.as_str())
+                .collect::<Vec<_>>(),
+            vec!["current", "all"]
+        );
+        for (scope, description) in [
+            ("current", "list current sessions in the preferred directory"),
+            ("all", "list all sessions across all directories"),
+        ] {
+            let candidate = popup
+                .candidates
+                .iter()
+                .find(|candidate| candidate.label == scope)
+                .expect("session scope candidate");
+            assert_eq!(candidate.description, description);
+        }
+
+        model.take_input();
+        type_input(&mut model, "/session sw l");
+        let popup = model.completion_popup().expect("session ID popup");
+        let list_session = popup
+            .candidates
+            .iter()
+            .find(|candidate| candidate.insert_text == "ls")
+            .expect("session with an action-like ID");
+        assert_eq!(list_session.description, "list target");
     }
 
     #[test]
-    fn focused_close_completion_uses_the_confirmation_alternative() {
+    fn focused_rm_completion_uses_the_confirmation_alternative() {
         let config = CliConfig::default();
-        let sessions = vec![session("session-2", Some("Beta"))];
+        let sessions = vec![
+            session("session-2", Some("Beta")),
+            session("confirm", Some("confirm title")),
+        ];
         let focused_id = SessionId::new("session-2");
         let mut model = TuiModel::new(&config);
         apply_thinking_view(&mut model, &config, &sessions, Some(&focused_id), false);
         assert_eq!(model.completion_context.session_id.as_ref(), Some(&focused_id));
 
-        type_input(&mut model, "/close con");
+        type_input(&mut model, "/session rm con");
         let popup = model.completion_popup().expect("focused confirmation popup");
         assert_eq!(popup.candidates.len(), 1);
         assert_eq!(popup.candidates[0].insert_text, "confirm");
+        assert_eq!(popup.candidates[0].description, "confirm deletion");
         assert_eq!(
             model.handle_key(&KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)),
             ModelKeyOutcome::Consumed
         );
-        assert_eq!(model.input, "/close confirm");
+        assert_eq!(model.input, "/session rm confirm");
     }
 
     #[test]
@@ -11984,8 +12125,8 @@ mod tests {
         let sessions = vec![session("session café", None)];
         let mut model = TuiModel::new(&config);
         apply_test_view(&mut model, &config, &sessions, &[]);
-        model.input = "/close \"ses\" confirm".to_string();
-        model.cursor = "/close \"ses".chars().count();
+        model.input = "/session rm \"ses\" confirm".to_string();
+        model.cursor = "/session rm \"ses".chars().count();
 
         let popup = model
             .completion_popup()
@@ -11996,10 +12137,10 @@ mod tests {
             model.handle_key(&KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)),
             ModelKeyOutcome::Consumed
         );
-        assert_eq!(model.input, "/close \"session café\" confirm");
+        assert_eq!(model.input, "/session rm \"session café\" confirm");
         assert_eq!(
             model.cursor,
-            "/close \"session café\"".chars().count(),
+            "/session rm \"session café\"".chars().count(),
             "cursor remains after the replaced token instead of jumping past the suffix"
         );
     }
@@ -12009,7 +12150,7 @@ mod tests {
         let config = CliConfig::default();
         let mut command_model = TuiModel::new(&config);
         apply_test_view(&mut command_model, &config, &[], &[]);
-        command_model.input = "/switch".to_string();
+        command_model.input = "/session".to_string();
         command_model.cursor = 3;
         assert_eq!(
             command_model
@@ -12017,19 +12158,19 @@ mod tests {
                 .expect("command completion popup")
                 .candidates[0]
                 .insert_text,
-            "/switch"
+            "/session"
         );
         assert_eq!(
             command_model.handle_key(&KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)),
             ModelKeyOutcome::Consumed
         );
-        assert_eq!(command_model.input, "/switch ");
+        assert_eq!(command_model.input, "/session ");
 
         let mut session_model = TuiModel::new(&config);
         let sessions = vec![session("session-1", None), session("session-2", None)];
         apply_test_view(&mut session_model, &config, &sessions, &[]);
-        session_model.input = "/switch session-1".to_string();
-        session_model.cursor = "/switch se".chars().count();
+        session_model.input = "/session sw session-1".to_string();
+        session_model.cursor = "/session sw se".chars().count();
         assert_eq!(
             session_model.handle_key(&KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)),
             ModelKeyOutcome::Consumed
@@ -12038,7 +12179,7 @@ mod tests {
             session_model.handle_key(&KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)),
             ModelKeyOutcome::Consumed
         );
-        assert_eq!(session_model.input, "/switch session-2");
+        assert_eq!(session_model.input, "/session sw session-2");
     }
 
     #[test]
@@ -12050,13 +12191,14 @@ mod tests {
             session("session-2", Some("beta")),
         ];
         apply_test_view(&mut model, &config, &sessions, &[]);
-        type_input(&mut model, "/sw");
+        type_input(&mut model, "/sess");
 
         assert_eq!(
             model.handle_key(&KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)),
             ModelKeyOutcome::Consumed
         );
-        assert_eq!(model.input, "/switch ");
+        assert_eq!(model.input, "/session ");
+        type_input(&mut model, "sw ");
         let popup = model.completion_popup().expect("session completion popup");
         assert_eq!(popup.candidates.len(), 2);
         assert_eq!(popup.candidates[0].insert_text, "session-1");
@@ -12081,8 +12223,114 @@ mod tests {
             model.handle_key(&KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)),
             ModelKeyOutcome::Consumed
         );
-        assert_eq!(model.input, "/switch session-2");
+        assert_eq!(model.input, "/session sw session-2");
         assert_eq!(model.cursor, model.input.chars().count());
+    }
+
+    #[test]
+    fn session_completions_share_full_ids_and_rank_directories_before_unknowns() {
+        let config = CliConfig::default();
+        let preferred = std::path::PathBuf::from("/workspace/preferred");
+        let sessions = vec![
+            session_in_directory("session-z", Some("preferred z"), "/workspace/preferred"),
+            session_in_directory("session-a", Some("other a"), "/workspace/other"),
+            session("session-e", Some("unknown e")),
+            session_in_directory("session-b", Some("preferred b"), "/workspace/preferred"),
+            session_in_directory("session-c", Some("other c"), "/workspace/third"),
+            session("session-d", Some("unknown d")),
+        ];
+        let mut model = TuiModel::new(&config);
+        apply_test_view_with_preferred_directory(
+            &mut model,
+            &config,
+            &sessions,
+            Some(preferred.as_path()),
+        );
+
+        type_input(&mut model, "/session sw session-");
+        let switch_ids = model
+            .completion_popup()
+            .expect("switch session candidates")
+            .candidates
+            .iter()
+            .map(|candidate| candidate.insert_text.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            switch_ids,
+            vec![
+                "session-b".to_string(),
+                "session-z".to_string(),
+                "session-a".to_string(),
+                "session-c".to_string(),
+                "session-d".to_string(),
+                "session-e".to_string(),
+            ]
+        );
+
+        model.take_input();
+        type_input(&mut model, "/session rm session-");
+        let remove_ids = model
+            .completion_popup()
+            .expect("remove session candidates")
+            .candidates
+            .iter()
+            .map(|candidate| candidate.insert_text.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(remove_ids, switch_ids);
+        assert!(remove_ids.len() > 5);
+
+        for _ in 0..5 {
+            assert_eq!(
+                model.handle_key(&KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)),
+                ModelKeyOutcome::Consumed
+            );
+        }
+        let last_buffer = render_buffer_at(&mut model, 80, 40);
+        let last_rendered = (0..last_buffer.area.height)
+            .map(|row| buffer_row_text(&last_buffer, row))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!last_rendered.contains("preferred b"));
+        assert!(last_rendered.contains("unknown e"), "late unknown candidate is visible:\n{last_rendered}");
+        assert!(last_rendered.contains("unknown d"), "unknown-directory candidate is visible:\n{last_rendered}");
+
+        model.selected_index = 0;
+        let first_buffer = render_buffer_at(&mut model, 80, 40);
+        let first_rendered = (0..first_buffer.area.height)
+            .map(|row| buffer_row_text(&first_buffer, row))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(first_rendered.contains("preferred b"));
+        assert!(!first_rendered.contains("unknown e"));
+
+    }
+
+    #[test]
+    fn session_completion_displays_shared_short_id_and_unicode_directory_label() {
+        let config = CliConfig::default();
+        let directory = std::path::PathBuf::from(format!(
+            "/workspace/{}/資料",
+            "long-directory-name-".repeat(8)
+        ));
+        let directory_label =
+            rcode_protocol::session_directory_label(Some(directory.as_path()));
+        let session_id = SessionId::new("session-1234567890abcdef");
+        let mut meta = session(session_id.0.as_str(), Some("café"));
+        meta.directory = Some(directory.clone());
+        let short_id = rcode_protocol::short_session_id(&meta.session_id);
+        let mut model = TuiModel::new(&config);
+        apply_test_view(&mut model, &config, &[meta], &[]);
+        type_input(&mut model, "/session sw session-");
+
+        let popup = model.completion_popup().expect("session completion popup");
+        let candidate = popup.candidates.first().expect("session candidate");
+        let displayed = format!("{} {}", candidate.label, candidate.description);
+        assert_eq!(candidate.insert_text, session_id.0);
+        assert!(candidate.label.contains(&short_id));
+        assert!(displayed.contains(&directory_label));
+        assert!(!displayed.contains(&directory.display().to_string()));
+        assert!(directory_label.contains("資料"));
+        assert!(directory_label.chars().count() < directory.display().to_string().chars().count());
     }
 
     #[test]

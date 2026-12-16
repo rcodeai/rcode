@@ -479,6 +479,8 @@ pub enum ContextMode {
 pub struct SessionMeta {
     pub session_id: SessionId,
     pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directory: Option<PathBuf>,
     pub created_at_ms: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
@@ -728,6 +730,8 @@ pub struct WorkspacePolicy {
     /// immutable (`Arc<[PathBuf]>`) so inherited lookups clone cheaply. Serialized as a JSON array
     /// and required on deserialization (no serde default).
     pub ancestor_roots: Arc<[PathBuf]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_directory: Option<PathBuf>,
     pub workspace_root: PathBuf,
     pub default_timeout_ms: u64,
     pub max_output_bytes: usize,
@@ -789,6 +793,7 @@ impl WorkspacePolicy {
 
         Ok(WorkspacePolicy {
             ancestor_roots: ancestor_roots.into(),
+            base_directory: self.base_directory.clone(),
             workspace_root: child_root,
             default_timeout_ms: self.default_timeout_ms.min(requested.default_timeout_ms),
             max_output_bytes: self.max_output_bytes.min(requested.max_output_bytes),

@@ -5,75 +5,61 @@
 #![forbid(unsafe_code)]
 
 use rcode_protocol::{
-    CommandAlternative, CommandArgCardinality, CommandArgKind, CommandArgSpec,
-    CommandCandidateSource, CommandGrammar, CommandHistory, CommandInputPolicy, CommandSpec,
+    CommandAlternative, CommandArgCardinality, CommandArgKind, CommandArgSpec, CommandCandidateSource,
+    CommandGrammar, CommandHistory, CommandInputPolicy, CommandInvocation, CommandOptionArity,
+    CommandOptionSpec, CommandSpec,
 };
+use std::path::PathBuf;
 
 /// Returns the canonical descriptor for Agent's `/new` command.
 ///
 /// Spec: CMD-API-01
 pub fn new_command_spec() -> CommandSpec {
-    command_spec(
+    let mut spec = command_spec(
         "/new",
-        "/new [title]",
+        "/new [--dir <directory>] [title]",
         "create a new session",
         vec![vec![argument(
             "title",
             CommandArgKind::FreeTextRemainder,
             CommandArgCardinality::Optional,
         )]],
-    )
-}
-
-/// Returns the canonical descriptor for Agent's `/sessions` command.
-///
-/// Spec: CMD-API-01
-pub fn sessions_command_spec() -> CommandSpec {
-    command_spec(
-        "/sessions",
-        "/sessions",
-        "list active sessions",
-        vec![Vec::new()],
-    )
-}
-
-/// Returns the canonical descriptor for Agent's `/close` command.
-///
-/// Spec: CMD-API-01
-pub fn close_command_spec() -> CommandSpec {
-    let mut session_id = argument(
-        "session_id",
-        CommandArgKind::SessionId,
-        CommandArgCardinality::Required,
     );
-    session_id.candidate_source = Some(CommandCandidateSource::Sessions);
-
-    command_spec(
-        "/close",
-        "/close [<id>] confirm",
-        "close a session and delete its data",
-        vec![
-            vec![
-                session_id,
-                argument(
-                    "confirm",
-                    CommandArgKind::Literal {
-                        value: "confirm".to_string(),
-                    },
-                    CommandArgCardinality::Required,
-                ),
-            ],
-            vec![argument(
-                "confirm",
-                CommandArgKind::Literal {
-                    value: "confirm".to_string(),
-                },
-                CommandArgCardinality::Required,
-            )],
-            Vec::new(),
-        ],
-    )
+    spec.grammar.alternatives[0].options.push(CommandOptionSpec {
+        name: "directory".to_string(),
+        long: "dir".to_string(),
+        short: Some('d'),
+        arity: CommandOptionArity::Value {
+            kind: CommandArgKind::Token,
+            candidate_source: None,
+        },
+        repeatable: false,
+    });
+    spec
 }
+/// Projects the decoded title and directory from a strictly parsed `/new` invocation.
+///
+/// Spec: CMD-API-01
+pub fn new_session_arguments(invocation: &CommandInvocation) -> (Option<String>, Option<PathBuf>) {
+    if invocation.command_name != "/new" {
+        return (None, None);
+    }
+
+    let title = invocation
+        .arguments
+        .iter()
+        .find(|argument| argument.name == "title")
+        .map(|argument| argument.value.clone());
+    let directory = invocation
+        .options
+        .iter()
+        .find(|option| option.name == "directory")
+        .and_then(|option| option.value.as_deref())
+        .map(PathBuf::from);
+
+    (title, directory)
+}
+
 
 /// Returns the canonical descriptor for Agent's `/model` command.
 ///
@@ -202,6 +188,7 @@ fn command_spec(
                 .into_iter()
                 .map(|arguments| CommandAlternative {
                     arguments,
+                    options: Vec::new(),
                     input_policy: None,
                 })
                 .collect(),
@@ -252,9 +239,7 @@ fn config_path_argument(cardinality: CommandArgCardinality) -> CommandArgSpec {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rcode_protocol::{
-        complete_input, parse_command, CommandCompletionContext, CompletionSession, SessionId,
-    };
+    use rcode_protocol::parse_command;
 
     fn expected_argument(
         name: &str,
@@ -285,6 +270,7 @@ mod tests {
                     .into_iter()
                     .map(|arguments| CommandAlternative {
                         arguments,
+                        options: Vec::new(),
                         input_policy: None,
                     })
                     .collect(),
@@ -314,63 +300,28 @@ mod tests {
 
     #[test]
     fn constructors_return_exact_canonical_descriptors() {
-        let mut session_id = expected_argument(
-            "session_id",
-            CommandArgKind::SessionId,
-            CommandArgCardinality::Required,
+        let mut expected_new = expected_spec(
+            "/new",
+            "/new [--dir <directory>] [title]",
+            "create a new session",
+            vec![vec![expected_argument(
+                "title",
+                CommandArgKind::FreeTextRemainder,
+                CommandArgCardinality::Optional,
+            )]],
         );
-        session_id.candidate_source = Some(CommandCandidateSource::Sessions);
+        expected_new.grammar.alternatives[0].options.push(CommandOptionSpec {
+            name: "directory".to_string(),
+            long: "dir".to_string(),
+            short: Some('d'),
+            arity: CommandOptionArity::Value {
+                kind: CommandArgKind::Token,
+                candidate_source: None,
+            },
+            repeatable: false,
+        });
+        assert_eq!(new_command_spec(), expected_new);
 
-        assert_eq!(
-            new_command_spec(),
-            expected_spec(
-                "/new",
-                "/new [title]",
-                "create a new session",
-                vec![vec![expected_argument(
-                    "title",
-                    CommandArgKind::FreeTextRemainder,
-                    CommandArgCardinality::Optional,
-                )]],
-            )
-        );
-        assert_eq!(
-            sessions_command_spec(),
-            expected_spec(
-                "/sessions",
-                "/sessions",
-                "list active sessions",
-                vec![Vec::new()],
-            )
-        );
-        assert_eq!(
-            close_command_spec(),
-            expected_spec(
-                "/close",
-                "/close [<id>] confirm",
-                "close a session and delete its data",
-                vec![
-                    vec![
-                        session_id,
-                        expected_argument(
-                            "confirm",
-                            CommandArgKind::Literal {
-                                value: "confirm".to_string(),
-                            },
-                            CommandArgCardinality::Required,
-                        ),
-                    ],
-                    vec![expected_argument(
-                        "confirm",
-                        CommandArgKind::Literal {
-                            value: "confirm".to_string(),
-                        },
-                        CommandArgCardinality::Required,
-                    )],
-                    Vec::new(),
-                ],
-            )
-        );
         assert_eq!(
             model_command_spec(),
             expected_spec(
@@ -432,22 +383,6 @@ mod tests {
         assert_parses(&new, "/new", &[]);
         assert_parses(&new, "/new quarterly planning", &[("title", "quarterly planning")]);
 
-        let sessions = sessions_command_spec();
-        assert_parses(&sessions, "/sessions", &[]);
-        assert_rejected(&sessions, "/sessions extra");
-
-        let close = close_command_spec();
-        assert_parses(&close, "/close", &[]);
-        assert_parses(&close, "/close confirm", &[("confirm", "confirm")]);
-        assert_parses(
-            &close,
-            "/close session-1 confirm",
-            &[("session_id", "session-1"), ("confirm", "confirm")],
-        );
-        assert_rejected(&close, "/close session-1");
-        assert_rejected(&close, "/close confirm session-1");
-        assert_rejected(&close, "/close session-1 confirm extra");
-
         let model = model_command_spec();
         assert_parses(&model, "/model", &[]);
         assert_parses(&model, "/model reset", &[("action", "reset")]);
@@ -471,39 +406,80 @@ mod tests {
         let reload = reload_command_spec();
         assert_parses(&reload, "/reload", &[]);
         assert_rejected(&reload, "/reload extra");
+
+        let shared = [new, model, reload, config_command_spec()];
+        for input in ["/sessions", "/close"] {
+            assert!(
+                parse_command(input, &shared).is_err(),
+                "legacy command unexpectedly matched: {input}"
+            );
+        }
     }
 
     #[test]
-    fn close_completion_uses_session_candidates_and_offers_trailing_confirmation() {
-        let close = close_command_spec();
-        let context = CommandCompletionContext {
-            sessions: vec![CompletionSession {
-                id: SessionId("session-1".to_string()),
-                title: Some("Project".to_string()),
-                focused: false,
-                busy: false,
-            }],
-            ..CommandCompletionContext::default()
-        };
+    fn new_session_arguments_project_titles_and_directory_options() {
+        let spec = new_command_spec();
+        let cases = [
+            (
+                r#"/new quarterly planning --dir "work tree""#,
+                Some("quarterly planning"),
+                Some("work tree"),
+            ),
+            (
+                r#"/new --dir "work tree" quarterly planning"#,
+                Some("quarterly planning"),
+                Some("work tree"),
+            ),
+            (
+                r#"/new -d "work tree" quarterly planning"#,
+                Some("quarterly planning"),
+                Some("work tree"),
+            ),
+            (r#"/new "planning --dir""#, Some("planning --dir"), None),
+        ];
 
-        let input = "/close ";
-        let completion = complete_input(input, input.len(), std::slice::from_ref(&close), &context)
-            .expect("registered descriptor must provide argument completion");
-        assert!(completion
-            .candidates
-            .iter()
-            .any(|candidate| candidate.insert_text == "confirm"));
-        assert!(completion
-            .candidates
-            .iter()
-            .any(|candidate| candidate.insert_text == "session-1"));
+        for (input, title, directory) in cases {
+            let invocation = parse_command(input, std::slice::from_ref(&spec)).unwrap();
+            assert_eq!(
+                new_session_arguments(&invocation),
+                (
+                    title.map(str::to_owned),
+                    directory.map(PathBuf::from),
+                ),
+                "{input}"
+            );
+        }
 
-        let input = "/close session-1 ";
-        let completion = complete_input(input, input.len(), &[close], &context)
-            .expect("explicit target must expose its required confirmation slot");
-        assert_eq!(completion.candidates.len(), 1);
-        assert_eq!(completion.candidates[0].insert_text, "confirm");
+        let invocation = parse_command("/new", std::slice::from_ref(&spec)).unwrap();
+        assert_eq!(new_session_arguments(&invocation), (None, None));
+        let invocation = parse_command(
+            "/new quarterly planning",
+            std::slice::from_ref(&spec),
+        )
+        .unwrap();
+        assert_eq!(
+            new_session_arguments(&invocation),
+            (Some("quarterly planning".to_string()), None)
+        );
+
+        for input in ["/new --dir", "/new --dir workspace --dir another"] {
+            assert!(
+                parse_command(input, std::slice::from_ref(&spec)).is_err(),
+                "invalid option input unexpectedly parsed: {input}"
+            );
+        }
     }
+
+    #[test]
+    fn new_arguments_are_not_projected_from_other_commands() {
+        let invocation = parse_command(
+            "/model reset",
+            std::slice::from_ref(&model_command_spec()),
+        )
+        .unwrap();
+        assert_eq!(new_session_arguments(&invocation), (None, None));
+    }
+
     #[test]
     fn config_constructor_preserves_grammar_and_restrictive_input_policy() {
         let mut path_optional = expected_argument(

@@ -1,4 +1,4 @@
-//! Shared `/config` command implementation for trusted local and daemon callers.
+//! Shared `/config` command implementation for transport-independent callers.
 //!
 //! Spec: CCM-API-01..04
 
@@ -27,22 +27,19 @@ pub fn register_config_command(registry: &CommandRegistry) -> CoreResult<()> {
     registry.register_caller(Arc::new(ConfigCommand::new()))
 }
 
-/// Builds the effective authorized registry, adding the shared fallback only for trusted callers.
+/// Builds a caller-visible registry snapshot, adding the shared fallback if `/config` is unclaimed.
 ///
-/// The returned registry is an independent authorized view, so its `/help`, listing, completion,
-/// and preparation surfaces all use the same visible command set.
-pub fn command_registry(
-    registry: Option<&CommandRegistry>,
-    trusted: bool,
-) -> CoreResult<CommandRegistry> {
-    let effective = registry.map_or_else(CommandRegistry::new, |registry| registry.view(trusted));
-    if trusted && effective.get("/config").is_none() {
+/// The returned registry is an independent snapshot, so its `/help`, listing, completion, and
+/// preparation surfaces all use the same command set.
+pub fn command_registry(registry: Option<&CommandRegistry>) -> CoreResult<CommandRegistry> {
+    let effective = registry.map_or_else(CommandRegistry::new, CommandRegistry::snapshot);
+    if effective.get("/config").is_none() {
         register_config_command(&effective)?;
     }
     Ok(effective)
 }
 
-/// One per-origin `/config` handler. Its only continuation is the caller-owned save token.
+/// One caller-bound `/config` handler. Its only continuation is the caller-owned save token.
 pub struct ConfigCommand {
     spec: CommandSpec,
 }
@@ -109,7 +106,10 @@ impl CallerCommand for ConfigCommand {
                             presentation::unavailable().with_operation_id(None),
                         ));
                     };
-                    let reply = editor.set(path.value.clone(), value.value.clone()).await;
+                    let source = caller.source();
+                    let reply = editor
+                        .set(path.value.clone(), value.value.clone(), source)
+                        .await;
                     let operation_id = reply.operation_id;
                     match reply.outcome {
                         Ok(_) => presentation::change_submitted(),
@@ -128,7 +128,8 @@ impl CallerCommand for ConfigCommand {
                             presentation::unavailable().with_operation_id(None),
                         ));
                     };
-                    let reply = editor.unset(path.value.clone()).await;
+                    let source = caller.source();
+                    let reply = editor.unset(path.value.clone(), source).await;
                     let operation_id = reply.operation_id;
                     match reply.outcome {
                         Ok(_) => presentation::change_submitted(),
@@ -164,7 +165,8 @@ async fn save(
         let Some(editor) = scope.service::<dyn ConfigEditor>() else {
             return presentation::unavailable().with_operation_id(None);
         };
-        let reply = editor.save(Some(pending.token)).await;
+        let source = caller.source();
+        let reply = editor.save(Some(pending.token), source).await;
         let operation_id = reply.operation_id;
         return match reply.outcome {
             Ok(SaveOutcome::Saved {
@@ -184,7 +186,8 @@ async fn save(
     let Some(editor) = scope.service::<dyn ConfigEditor>() else {
         return presentation::unavailable().with_operation_id(None);
     };
-    let reply = editor.save(None).await;
+    let source = caller.source();
+    let reply = editor.save(None, source).await;
     let operation_id = reply.operation_id;
     match reply.outcome {
         Ok(SaveOutcome::Saved {

@@ -5,14 +5,13 @@
 use async_trait::async_trait;
 use rcode_core::{CoreError, CoreResult, Scope};
 use rcode_command_contract::{
-    close_command_spec, model_command_spec, new_command_spec, sessions_command_spec,
+    model_command_spec, new_command_spec, new_session_arguments,
 };
 use rcode_protocol::{
-    session_metadata_keys, topics, ActivityStatus, CommandContext, CommandInvocation, CommandKind,
-    CommandOutput, CommandRegistry, CommandSpec, ModelFieldPatch, ModelSpec, OperationContext,
-    OperationId, OperationResult, SessionController, SessionDeleteOutcome, SessionDeleteStatus,
-    SessionId, SessionMeta, SessionModelPatch, SessionStore, SharedCommand,
-    StoreModelPatchOutcome,
+    session_metadata_keys, ActivityStatus, CommandContext, CommandFeedback, CommandInvocation,
+    CommandKind, CommandOutput, CommandRegistry, CommandSpec, ModelFieldPatch, ModelSpec,
+    OperationContext, OperationId, OperationResult, SessionController, SessionId, SessionMeta,
+    SessionModelPatch, SharedCommand, StoreModelPatchOutcome,
 };
 use serde_json::Map;
 use std::collections::BTreeMap;
@@ -21,12 +20,9 @@ use std::sync::{Arc, OnceLock};
 
 const MODEL_USAGE: &str =
     "usage: /model [<provider/model[:level]> [fallback1 ...] | fallbacks <spec1,spec2,...|clear> | reset]";
-const CLOSE_USAGE: &str = "usage: /close [<id>] confirm";
 
 pub(crate) fn register(registry: &CommandRegistry) -> CoreResult<()> {
     registry.register(Arc::new(NewCommand::new()))?;
-    registry.register(Arc::new(SessionsCommand::new()))?;
-    registry.register(Arc::new(CloseCommand::new()))?;
     registry.register(Arc::new(ModelCommand::new()))?;
     Ok(())
 }
@@ -102,42 +98,28 @@ fn error_activity_status(error: &CoreError) -> ActivityStatus {
 }
 
 async fn complete_action(
-    scope: &Scope,
+    request_scope: &Scope,
+    activity_scope: &Scope,
     operation: OperationContext,
-    kind: &'static str,
+    action: crate::runtime::SessionOperationAction,
     status: ActivityStatus,
-    session_id: Option<SessionId>,
+    activity_session_id: Option<SessionId>,
+    summary_session_id: Option<SessionId>,
 ) {
-    let Some(permit) = operation.take_completion() else {
-        return;
-    };
-    let event = permit.into_event(kind.to_string(), status, session_id);
-    if let Err(error) = scope
-        .event_bus()
-        .publish(
-            &topics::ACTIVITY_COMPLETED,
-            scope,
-            crate::SOURCE,
-            None,
-            event,
-        )
-        .await
-    {
-        tracing::warn!(
-            topic = topics::ACTIVITY_COMPLETED.name(),
-            %error,
-            "failed to publish agent runtime activity completion"
-        );
-    }
-}
-
-fn valid_session_id(id: &str) -> bool {
-    !id.is_empty()
-        && id != "."
-        && id != ".."
-        && id
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+    let runtime = request_scope
+        .service::<crate::runtime::RuntimeServiceBinding>()
+        .and_then(|service| service.upgrade_for_roles().ok());
+    let root_scope = runtime.as_ref().map(|runtime| &runtime.root);
+    crate::runtime::complete_session_operation(
+        root_scope,
+        activity_scope,
+        operation,
+        action,
+        status,
+        activity_session_id,
+        summary_session_id,
+    )
+    .await;
 }
 
 fn model_patch(
@@ -243,52 +225,6 @@ fn model_patch(
     }
 }
 
-fn close_output(
-    target: &SessionId,
-    status: SessionDeleteStatus,
-    was_live: bool,
-) -> (CommandOutput, ActivityStatus) {
-    match status {
-        SessionDeleteStatus::Deleted => {
-            let mut output = close_result(
-                if was_live {
-                    "session closed and deleted"
-                } else {
-                    "stored session deleted"
-                },
-                false,
-                was_live,
-                true,
-            );
-            output.extra.insert(
-                "deleted_session_id".to_string(),
-                target.0.clone().into(),
-            );
-            (output, ActivityStatus::Succeeded)
-        }
-        SessionDeleteStatus::NotFound => (
-            close_result("unknown session", true, was_live, false),
-            ActivityStatus::NoOp,
-        ),
-        SessionDeleteStatus::ClosedButNotDeleted => (
-            close_result(
-                if was_live {
-                    "session closed, but session data could not be deleted"
-                } else {
-                    "session data could not be deleted"
-                },
-                true,
-                was_live,
-                false,
-            ),
-            ActivityStatus::Partial,
-        ),
-    }
-}
-
-fn invalid_session_id_output() -> CommandOutput {
-    command_output("invalid session ID", true)
-}
 
 struct NewCommand {
     spec: CommandSpec,
@@ -311,6 +247,9 @@ impl SharedCommand for NewCommand {
     fn kind(&self, _invocation: &CommandInvocation) -> CommandKind {
         CommandKind::Action
     }
+    fn feedback(&self) -> CommandFeedback {
+        CommandFeedback::OperationMessage
+    }
 
     async fn execute(
         &self,
@@ -320,7 +259,7 @@ impl SharedCommand for NewCommand {
         invocation: &CommandInvocation,
     ) -> CoreResult<CommandOutput> {
         let operation = require_operation(operation)?;
-        let title = argument_value(invocation, "title").map(str::to_owned);
+        let (title, directory) = new_session_arguments(invocation);
         let (create_result, scope_slot) =
             match scope.require_service::<dyn SessionController>() {
                 Ok(controller) => {
@@ -331,6 +270,7 @@ impl SharedCommand for NewCommand {
                             title,
                             Vec::new(),
                             BTreeMap::new(),
+                            directory,
                         ),
                     )
                     .await
@@ -354,212 +294,21 @@ impl SharedCommand for NewCommand {
             }
         };
         let owner_scope = completion_scope(scope, &scope_slot);
-        complete_action(&owner_scope, operation, "session.create", status, session_id).await;
+        let summary_session_id = session_id.clone();
+        complete_action(
+            scope,
+            &owner_scope,
+            operation,
+            crate::runtime::SessionOperationAction::Create,
+            status,
+            session_id,
+            summary_session_id,
+        )
+        .await;
         result
     }
 }
 
-struct SessionsCommand {
-    spec: CommandSpec,
-}
-
-impl SessionsCommand {
-    fn new() -> Self {
-        Self {
-            spec: sessions_command_spec(),
-        }
-    }
-}
-
-#[async_trait]
-impl SharedCommand for SessionsCommand {
-    fn spec(&self) -> &CommandSpec {
-        &self.spec
-    }
-
-    fn kind(&self, _invocation: &CommandInvocation) -> CommandKind {
-        CommandKind::Query
-    }
-
-    async fn execute(
-        &self,
-        scope: &Scope,
-        _operation: Option<OperationContext>,
-        ctx: &CommandContext,
-        _invocation: &CommandInvocation,
-    ) -> CoreResult<CommandOutput> {
-        let controller = scope.require_service::<dyn SessionController>()?;
-        let mut sessions = controller.list_active_sessions().await?;
-        if let Some(store) = scope.service::<dyn SessionStore>() {
-            if let Ok(stored) = store.list_sessions().await {
-                for meta in stored {
-                    if !sessions.iter().any(|existing| existing.session_id == meta.session_id) {
-                        sessions.push(meta);
-                    }
-                }
-                sessions.sort_by(|a, b| a.session_id.0.cmp(&b.session_id.0));
-            }
-        }
-        if sessions.is_empty() {
-            return Ok(command_output("no active sessions.", false));
-        }
-        let mut content = String::from("sessions:");
-        for meta in sessions {
-            content.push('\n');
-            content.push(if ctx.session_id.as_ref() == Some(&meta.session_id) {
-                '*'
-            } else {
-                ' '
-            });
-            content.push(' ');
-            content.push_str(&meta.session_id.0);
-            if let Some(title) = meta.title.as_deref().filter(|title| !title.is_empty()) {
-                content.push_str(" (");
-                content.push_str(title);
-                content.push(')');
-            }
-        }
-        Ok(command_output(content, false))
-    }
-}
-
-struct CloseCommand {
-    spec: CommandSpec,
-}
-
-impl CloseCommand {
-    fn new() -> Self {
-        Self {
-            spec: close_command_spec(),
-        }
-    }
-}
-
-#[async_trait]
-impl SharedCommand for CloseCommand {
-    fn spec(&self) -> &CommandSpec {
-        &self.spec
-    }
-
-    fn kind(&self, invocation: &CommandInvocation) -> CommandKind {
-        if invocation.arguments.is_empty() {
-            CommandKind::Query
-        } else {
-            CommandKind::Action
-        }
-    }
-
-    async fn execute(
-        &self,
-        scope: &Scope,
-        operation: Option<OperationContext>,
-        ctx: &CommandContext,
-        invocation: &CommandInvocation,
-    ) -> CoreResult<CommandOutput> {
-        if invocation.arguments.is_empty() {
-            return Ok(command_output(
-                "warning: closing a session deletes its data; use /close [<id>] confirm",
-                false,
-            ));
-        }
-        let operation = require_operation(operation)?;
-        if argument_value(invocation, "confirm") != Some("confirm") {
-            complete_action(
-                scope,
-                operation,
-                "session.delete",
-                ActivityStatus::Failed,
-                argument_value(invocation, "session_id").map(SessionId::new),
-            )
-            .await;
-            return Ok(command_output(CLOSE_USAGE, true));
-        }
-        let target = match argument_value(invocation, "session_id") {
-            Some(id) => SessionId::new(id),
-            None => match ctx.session_id.clone() {
-                Some(id) => id,
-                None => {
-                    complete_action(
-                        scope,
-                        operation,
-                        "session.delete",
-                        ActivityStatus::Failed,
-                        None,
-                    )
-                    .await;
-                    return Ok(command_output(
-                        "no session is focused; use /close confirm or /close <id> confirm",
-                        true,
-                    ));
-                }
-            },
-        };
-        if !valid_session_id(&target.0) {
-            complete_action(
-                scope,
-                operation,
-                "session.delete",
-                ActivityStatus::Failed,
-                Some(target),
-            )
-            .await;
-            return Ok(invalid_session_id_output());
-        }
-
-        let (delete_result, scope_slot) = match scope.require_service::<dyn SessionController>() {
-            Ok(controller) => {
-                with_command_scope(
-                    operation.operation_id(),
-                    controller.delete_session_confirmed(operation.nested(), &target),
-                )
-                .await
-            }
-            Err(error) => (Err(error), Arc::new(OnceLock::new())),
-        };
-        let delete_result: CoreResult<OperationResult<SessionDeleteOutcome>> = delete_result;
-        match delete_result {
-            Ok(deleted) => {
-                let (output, status) =
-                    close_output(&target, deleted.outcome.status, deleted.outcome.was_live);
-                let owner_scope = completion_scope(scope, &scope_slot);
-                complete_action(
-                    &owner_scope,
-                    operation,
-                    "session.delete",
-                    status,
-                    Some(target),
-                )
-                .await;
-                Ok(output)
-            }
-            Err(error) => {
-                let status = error_activity_status(&error);
-                let owner_scope = completion_scope(scope, &scope_slot);
-                complete_action(
-                    &owner_scope,
-                    operation,
-                    "session.delete",
-                    status,
-                    Some(target),
-                )
-                .await;
-                Ok(close_result(
-                    "session data could not be deleted",
-                    true,
-                    false,
-                    false,
-                ))
-            }
-        }
-    }
-}
-
-fn close_result(content: &str, is_error: bool, live_closed: bool, deleted: bool) -> CommandOutput {
-    let mut output = command_output(content, is_error);
-    output.extra.insert("session_closed".to_string(), live_closed.into());
-    output.extra.insert("session_deleted".to_string(), deleted.into());
-    output
-}
 
 struct ModelCommand {
     spec: CommandSpec,
@@ -584,6 +333,9 @@ impl SharedCommand for ModelCommand {
         } else {
             CommandKind::Action
         }
+    }
+    fn feedback(&self) -> CommandFeedback {
+        CommandFeedback::OperationMessage
     }
 
     async fn execute(
@@ -615,9 +367,11 @@ impl SharedCommand for ModelCommand {
         let Some(session_id) = ctx.session_id.clone() else {
             complete_action(
                 scope,
+                scope,
                 operation,
-                "session.update_model",
+                crate::runtime::SessionOperationAction::UpdateModel,
                 ActivityStatus::Failed,
+                None,
                 None,
             )
             .await;
@@ -628,15 +382,18 @@ impl SharedCommand for ModelCommand {
             Err(output) => {
                 complete_action(
                     scope,
+                    scope,
                     operation,
-                    "session.update_model",
+                    crate::runtime::SessionOperationAction::UpdateModel,
                     ActivityStatus::Failed,
                     Some(session_id),
+                    None,
                 )
                 .await;
                 return Ok(output);
             }
         };
+
         let (patch_result, scope_slot) = match scope.require_service::<dyn SessionController>() {
             Ok(controller) => {
                 with_command_scope(
@@ -656,12 +413,15 @@ impl SharedCommand for ModelCommand {
                     ActivityStatus::NoOp
                 };
                 let owner_scope = completion_scope(scope, &scope_slot);
+                let summary_session_id = Some(updated.outcome.meta.session_id.clone());
                 complete_action(
+                    scope,
                     &owner_scope,
                     operation,
-                    "session.update_model",
+                    crate::runtime::SessionOperationAction::UpdateModel,
                     status,
                     Some(session_id),
+                    summary_session_id,
                 )
                 .await;
                 Ok(command_output(confirmation, false))
@@ -670,11 +430,13 @@ impl SharedCommand for ModelCommand {
                 let status = error_activity_status(&error);
                 let owner_scope = completion_scope(scope, &scope_slot);
                 complete_action(
+                    scope,
                     &owner_scope,
                     operation,
-                    "session.update_model",
+                    crate::runtime::SessionOperationAction::UpdateModel,
                     status,
                     Some(session_id),
+                    None,
                 )
                 .await;
                 Err(error)

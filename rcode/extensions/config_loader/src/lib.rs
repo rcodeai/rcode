@@ -36,10 +36,11 @@ use rcode_config_contract::{BindingRegistry, OwnerRegistration, CONFIG_CONTRACT_
 use rcode_config_command::register_config_command;
 use rcode_command_contract::reload_command_spec;
 use rcode_protocol::{
-    topics, ActivityStatus, CommandContext, CommandInvocation, CommandKind, CommandOutput,
-    CommandRegistry, CommandSpec, OperationContext, OperationIdIssuer, OperationResult,
-    OperationReloader, ReloadTerminalStatus, SafeReloadFailure, SessionId, SharedCommand,
-    StatusBarItemProvider, StatusBarRegistry,
+    topics, ActivityStatus, CommandContext, CommandFeedback, CommandInvocation, CommandKind,
+    CommandOutput, CommandRegistry, CommandSpec, CommandTerminal, OperationContext,
+    OperationIdIssuer, OperationMessage, OperationReloader, OperationResult, OperationSource,
+    ReloadTerminalStatus, SafeReloadFailure, SessionId, SharedCommand, StatusBarItemProvider,
+    StatusBarRegistry,
 };
 use serde::{Deserialize, Serialize};
 use std::io::Write;
@@ -400,6 +401,84 @@ fn safe_reload_failure(error: &CoreError) -> SafeReloadFailure {
     }
 }
 
+async fn publish_operation_message(scope: &Scope, message: OperationMessage) {
+    if let Err(error) = message.publish(scope).await {
+        tracing::warn!(%error, "failed to publish operation.message");
+    }
+}
+
+fn reload_outcome_feedback(outcome: &ConfigReloadOutcome) -> (ActivityStatus, String) {
+    let (status, result) = match outcome.status {
+        ConfigReloadStatus::Applied => (ActivityStatus::Succeeded, "applied"),
+        ConfigReloadStatus::Partial => (ActivityStatus::Partial, "partially applied"),
+        ConfigReloadStatus::Unchanged => (ActivityStatus::NoOp, "unchanged"),
+    };
+    (
+        status,
+        format!(
+            "Configuration reload {result}; version {}; {} restart-required paths pending",
+            outcome.version,
+            outcome.pending_paths.len()
+        ),
+    )
+}
+
+fn reload_error_feedback(error: &CoreError) -> (ActivityStatus, String) {
+    match error {
+        CoreError::Cancelled => (
+            ActivityStatus::Cancelled,
+            "Configuration reload cancelled".to_string(),
+        ),
+        CoreError::ConfigObserverPanicked { .. } => (
+            ActivityStatus::Failed,
+            "Configuration reload failed; commit status unknown".to_string(),
+        ),
+        _ => (
+            ActivityStatus::Failed,
+            "Configuration reload failed".to_string(),
+        ),
+    }
+}
+
+async fn publish_reload_feedback(
+    scope: &Scope,
+    source: OperationSource,
+    outcome: Option<&ConfigReloadOutcome>,
+    error: Option<&CoreError>,
+) {
+    let (status, content) = if let Some(outcome) = outcome {
+        reload_outcome_feedback(outcome)
+    } else if let Some(error) = error {
+        reload_error_feedback(error)
+    } else {
+        return;
+    };
+    publish_operation_message(
+        scope,
+        OperationMessage::background(source, status, content),
+    )
+    .await;
+}
+
+fn reload_result_feedback(
+    result: &CoreResult<ConfigReloadOutcome>,
+) -> (ActivityStatus, String) {
+    match result {
+        Ok(outcome) => reload_outcome_feedback(outcome),
+        Err(error) => reload_error_feedback(error),
+    }
+}
+
+impl ReloadTrigger {
+    fn source(self) -> OperationSource {
+        match self {
+            Self::Manual => OperationSource::Internal,
+            Self::Signal => OperationSource::Signal,
+            Self::Watcher => OperationSource::Watcher,
+        }
+    }
+}
+
 
 /// Shared loader core: owned by the extension for lifecycle and registered as
 /// `Arc<dyn ConfigReloader>` for frontends and user extensions (`CFG-API-03`, `CTR-API-02`).
@@ -549,9 +628,18 @@ impl LoaderCore {
         trigger: ReloadTrigger,
     ) -> Option<CoreResult<Option<ConfigReloadOutcome>>> {
         let permit = self.admit_external_reload()?;
-        Some(self.reload_and_report(scope, trigger, permit, None).await)
+        let result = self.reload_and_report(scope, trigger, permit, None).await;
+        match &result {
+            Ok(Some(outcome)) => {
+                publish_reload_feedback(scope, trigger.source(), Some(outcome), None).await;
+            }
+            Err(error) => {
+                publish_reload_feedback(scope, trigger.source(), None, Some(error)).await;
+            }
+            Ok(None) => {}
+        }
+        Some(result)
     }
-
     /// Installs the durable external-ingress latch, drops watcher/signal ingress, and clears
     /// any pending debounce deadline without waiting on admitted reloads (`CFG-API-07`).
     ///
@@ -1333,11 +1421,37 @@ impl ConfigReloader for LoaderCore {
             .ok_or_else(|| {
                 CoreError::Config(format!("'{NAMESPACE}' has not been initialized"))
             })?;
-        let outcome = self
+        let result = match self
             .reload_and_report(&scope, ReloadTrigger::Manual, permit, None)
-            .await?
-            .ok_or_else(|| CoreError::Config("manual configuration reload was skipped".into()))?;
-        Ok(outcome)
+            .await
+        {
+            Ok(Some(outcome)) => Ok(outcome),
+            Ok(None) => Err(CoreError::Config(
+                "manual configuration reload was skipped".to_string(),
+            )),
+            Err(error) => Err(error),
+        };
+        match &result {
+            Ok(outcome) => {
+                publish_reload_feedback(
+                    &scope,
+                    OperationSource::Internal,
+                    Some(outcome),
+                    None,
+                )
+                .await;
+            }
+            Err(error) => {
+                publish_reload_feedback(
+                    &scope,
+                    OperationSource::Internal,
+                    None,
+                    Some(error),
+                )
+                .await;
+            }
+        }
+        result
     }
 }
 
@@ -1373,49 +1487,42 @@ impl OperationReloader for OperationReloadService {
                 ),
             };
 
-            let (terminal_status, version, activity_status) = match &result {
+            let (terminal_status, version) = match &result {
                 Ok(outcome) => match outcome.status {
-                    ConfigReloadStatus::Applied => (
-                        ReloadTerminalStatus::Applied,
-                        Some(outcome.version),
-                        ActivityStatus::Succeeded,
-                    ),
-                    ConfigReloadStatus::Partial => (
-                        ReloadTerminalStatus::Partial,
-                        Some(outcome.version),
-                        ActivityStatus::Partial,
-                    ),
-                    ConfigReloadStatus::Unchanged => (
-                        ReloadTerminalStatus::Unchanged,
-                        Some(outcome.version),
-                        ActivityStatus::NoOp,
-                    ),
+                    ConfigReloadStatus::Applied => {
+                        (ReloadTerminalStatus::Applied, Some(outcome.version))
+                    }
+                    ConfigReloadStatus::Partial => {
+                        (ReloadTerminalStatus::Partial, Some(outcome.version))
+                    }
+                    ConfigReloadStatus::Unchanged => {
+                        (ReloadTerminalStatus::Unchanged, Some(outcome.version))
+                    }
                 },
                 Err(CoreError::ConfigObserverPanicked { version, .. }) => (
                     ReloadTerminalStatus::Failed(SafeReloadFailure::ObserverPanicked),
                     Some(*version),
-                    ActivityStatus::Failed,
                 ),
                 Err(CoreError::Cancelled) => (
                     ReloadTerminalStatus::Failed(SafeReloadFailure::Cancelled),
                     None,
-                    ActivityStatus::Cancelled,
                 ),
                 Err(CoreError::ConfigStoreNotReady) => (
                     ReloadTerminalStatus::Failed(SafeReloadFailure::Unavailable),
                     None,
-                    ActivityStatus::Failed,
                 ),
-                Err(_) => (
-                    ReloadTerminalStatus::Failed(terminal_failure),
-                    None,
-                    ActivityStatus::Failed,
-                ),
+                Err(_) => (ReloadTerminalStatus::Failed(terminal_failure), None),
             };
-
+            let (activity_status, content) = reload_result_feedback(&result);
             let _ = operation.notify_reload_terminal(terminal_status, version);
-            if let Some(permit) = operation.take_completion() {
-                let event = permit.into_event("config.reload".to_string(), activity_status, None);
+            if let Some(completion) = operation.take_completion() {
+                let (message, event) = completion.into_message_and_event(
+                    "config.reload".to_string(),
+                    activity_status,
+                    None,
+                    content,
+                );
+                publish_operation_message(&scope, message).await;
                 if let Err(error) = scope
                     .event_bus()
                     .publish(&topics::ACTIVITY_COMPLETED, &scope, EVENT_SOURCE, None, event)
@@ -1455,10 +1562,18 @@ impl SharedCommand for ReloadCommand {
     fn spec(&self) -> &CommandSpec {
         &self.spec
     }
+
     fn kind(&self, _invocation: &CommandInvocation) -> CommandKind {
         CommandKind::Action
     }
 
+    fn feedback(&self) -> CommandFeedback {
+        CommandFeedback::OperationMessage
+    }
+
+    fn terminal(&self, _: &CommandInvocation) -> CommandTerminal {
+        CommandTerminal::Reload
+    }
 
     async fn execute(
         &self,

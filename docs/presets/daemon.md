@@ -74,8 +74,8 @@ Read methods return their listed result shape directly. Business actions return 
 | --- | --- | --- |
 | `health` | None; use `{}` or omit `params`. | `{ status: "ok", config_version, metrics }`; `metrics` is an `AgentMetrics` object or `null`. |
 | `status.get` | Optional `session_id` (string). | `{ items: map, rendered: string[] }` from registered providers, or empty fields when no registry is registered. Empty values remain in `items` and are omitted from `rendered`. |
-| `session.create` | Optional `title` (string) and `metadata` (string-to-string object). | `OperationResult<SessionMeta>`. |
-| `session.list` | None; use `{}` or omit `params`. | Existing `SessionMeta` array: active sessions from the controller, or stored sessions from the store when the controller is absent. |
+| `session.create` | Optional `title` (string), `metadata` (string-to-string object), and `directory` (string). A supplied directory must exist; relative paths resolve against the daemon process working directory, and omission defaults to it. | `OperationResult<SessionMeta>` with the created session's canonical absolute `directory`; creation does not change the daemon process working directory. |
+| `session.list` | None; use `{}` or omit `params`. | Existing `SessionMeta` array: active sessions from the controller, or stored sessions from the store when the controller is absent. Recorded directories are included when present. |
 | `session.stored.list` | Strict `{}`. | Array of `{ session_id: string, title: string | null }` safe projections. |
 | `session.attach` | Required `session_id` (string). | `OperationResult<{ session_id: string, title: string | null }>` for the attached session. |
 | `session.close` | Required `session_id` (string); optional `reason` (string). | `OperationResult<{ closed: boolean }>`; closes live session state only and does not delete stored data. |
@@ -89,13 +89,16 @@ Read methods return their listed result shape directly. Business actions return 
 | `status.top.watch`, `status.bottom.watch` | Required `session_id` (string). | `{ "watching": true }` after installing a connection-local watch; no snapshot is included. |
 | `status.top.unwatch`, `status.bottom.unwatch` | Required `session_id` (string). | `{ "watching": false }` after removing that bar/session watch. |
 | `config.reload` | None; use `{}` or omit `params`. | `OperationResult<{ status: "Applied" \| "Partial" \| "Unchanged", version, pending_paths }>` with the complete sorted pending restart-required paths. |
-| `command.list` | None; use `{}` or omit `params`. | `CommandSpec` objects from this connection's authorized registry view, or `[]` if no registry is registered. Caller-bound `/config` is listed only for official local origins; frontend-local commands are omitted. |
-| `command.complete` | Required `input`; optional `cursor` (UTF-8 byte offset, default input byte length) and `session_id`. | `CompletionResult` or `null`, using the same authorized registry view as listing and execution. `/config` values are never completions. |
+| `command.list` | None; use `{}` or omit `params`. | Shared `CommandSpec` descriptors from the registry for every accepted stream, or `[]` if no registry is registered. Frontend-local commands are omitted. |
+| `command.complete` | Required `input`; optional `cursor` (UTF-8 byte offset, default input byte length) and `session_id`. | `CompletionResult` or `null`, using the same registry view as listing and execution. `/config` values are never completions. |
 | `command.execute` | Required `input`; optional `session_id`. | `Query` returns raw `CommandOutput`; `Action` returns `OperationResult<CommandOutput>`. Caller-bound `/config` reads and previews return raw output; an admitted mutation returns an operation result with the exact Loader-issued ID. |
-| `events.subscribe` | Strict event selector described below. | `{ scope, events }` acknowledgement after installing the selected routes. |
+| `events.subscribe` | Strict event selector described below. | `{ scope, events, source_id? }` acknowledgement after installation; `source_id` is included only when a global selector requests `operation.message`, and identifies this connection. |
 | `events.unsubscribe` | Same strict selector as `events.subscribe`. | `{ scope, events }` acknowledgement after removing the selected routes. |
 
-Action outcomes and owner events are separate channels. The direct action result is usable without observing a daemon notification; it is not a receipt that any notification was delivered. Each admitted action has one actual owner that publishes one value-free `activity.completed` event at its terminal outcome. The event and the direct result correlate by `operation_id`; neither is synthesized from the other. An admitted action sent as a JSON-RPC notification still runs but has no direct response or result lookup. Read and control methods have no operation ID or activity event.
+Action outcomes and owner events are separate channels. A direct action result is returned only for an ID-bearing JSON-RPC request and is not a receipt that any notification was delivered. Each admitted action has one actual owner that publishes one value-free `activity.completed` event at its terminal outcome. The event and any direct result correlate by `operation_id`; neither is synthesized from the other. Ordinary `command.execute` actions without a JSON-RPC `id` still run as notifications, with no direct reply or result lookup. Caller-bound commands such as `/config` require an ID-bearing request; an ID-less caller-bound execution is ignored without editor effects. Read and control methods have no operation ID or activity event.
+
+
+For covered admitted actions (session create/close/delete/model mutation and config reload/editor mutation), the outer owner also makes one safe global `operation.message` attempt, independent of `activity.completed`, the direct result, and business/state events. The summary reports an outcome, not state; only actual owner-published events such as `session.created` or Core `config.*` events establish those facts. The message content omits private input, titles, raw configuration paths/values, model output, raw errors, and credentials (`CTR-EVT-02/03`, `PROTO-API-03/08/12`, `DMN-API-03`).
 
 `turn.submit` stays pending until the actual turn completes and returns that terminal result in its single JSON-RPC response. Do not wait for `session.turn.completed` to construct or confirm the response: event observation and client delivery are independent and best-effort. If explicitly subscribed, a client may separately receive the actual `session.turn.completed` owner event. `turn.cancel` returns only whether cancellation was accepted; the original submit resolves to its own terminal result.
 
@@ -137,11 +140,13 @@ When a recognized command has invalid arguments, policy resolution uses the most
 }
 ```
 
-Each completion candidate has `insert_text`, `label`, `description`, and `trailing_space`. `insert_text` is the lexical text for the complete replacement range, including needed quoting or escaping. `replace_range`, when present, is a `[start, end]` pair of UTF-8 byte offsets into the original input, with `start` inclusive and `end` exclusive. For `/close "é" con`, an end cursor is byte offset `15`; completing the `confirm` literal replaces `[12, 15]`. `cursor` is clamped to the input length and an offset inside a UTF-8 character moves back to that character's start.
+Each completion candidate has `insert_text`, `label`, `description`, and `trailing_space`. `insert_text` is the lexical text for the complete replacement range, including needed quoting or escaping. `replace_range`, when present, is a `[start, end]` pair of UTF-8 byte offsets into the original input, with `start` inclusive and `end` exclusive. A selected completion replaces only its declared range, and an offset inside a UTF-8 character moves back to that character's start.
 
 `command.execute` parses the entire input with the same strict grammar used by completion. Unknown commands, unmatched forms, surplus arguments, incomplete quotes or escapes, and malformed command lines fail before a handler runs. The shared lexer provides shell-like quoting only; it does not execute a shell, expand variables or globs, or interpret shell operators. After parsing, the registered command classifies the invocation as `Query` or `Action`; classification is not a command-name whitelist and does not inspect `CommandOutput`. `Query` has no operation ID or activity event. `Action` has one operation ID and its output is nested under `outcome`. `content`, `is_error`, and `extra` are informational only; they never cause lifecycle notifications or other business/UI effects. Plain text may be displayed inertly.
 
-The shared `/close` command performs confirmed deletion as described in the [chatbot preset guide](/presets/chatbot#slash-commands). Its `extra.deleted_session_id`, when present, is informational only and never creates or authorizes `session.deleted`.
+The shared Agent `/new` command is available through `command.execute` on every accepted stream, with its descriptor exposed by the shared command registry. Its usage is `/new [--dir <directory>] [title]`; `-d` is an alias, and the option may appear before or after the optional title. Quote paths containing whitespace. For `/new`, an unquoted standalone `--` ends option parsing, making following option-looking text part of the title. A supplied path must name an existing directory; relative paths use the daemon process working directory, and omission defaults to it. The created `SessionMeta` records the canonical absolute directory; this does not change the daemon's process working directory.
+
+`/session` is CLI-local and is not a daemon shared command. Direct session JSON-RPC methods, including `session.close` and `session.delete`, remain the daemon lifecycle interface; slash-command changes do not replace them.
 
 `session.list` retains its existing source selection and result shape. Legacy `status.get` queries registered status providers for its optional `session_id`; it is separate from the typed bar methods.
 
@@ -149,7 +154,7 @@ The shared `/close` command performs confirmed deletion as described in the [cha
 
 Each `status.<bar>.get` and `status.<bar>.watch` requires an explicit `session_id` for a live session; neither attaches it. `get` selects the current effective `frontend.top_status_bar` or `frontend.status_bar` template and returns only recognized safe values selected by that template. Unsupported or unavailable values are omitted rather than guessed as zero. Data is requested on demand: `background_busy` is included only when selected, summary-backed values trigger a summary read only when selected (and that read may wait for the session journal lease), and `live_session_count` queries active sessions only when selected. Literal, escaped, and unknown tokens do not trigger summary reads. These methods do not create turns, write configuration, or subscribe to conversation events. A watch is connection-local, holds at most 64 distinct `(bar, session_id)` pairs across both bars, and a repeated watch for the same pair is idempotent; active pairs are not evicted. Its acknowledgement is not a snapshot, so call `get` separately. `unwatch` removes only the specified pair and does not require a live target. Private session scope IDs are never included in results, hints, or errors.
 
-`session.stored.list`, `session.attach`, `turn.metrics.list`, `status.turn.get`, `status.{top,bottom}.{get,watch,unwatch}`, `events.subscribe`, and `events.unsubscribe` require server-assigned official-local transport provenance: the daemon's configured loopback-TCP listener, Unix-socket listener, or its own stdio streams. This is a transport gate, not authentication; loopback is not peer authentication. Client parameters cannot claim provenance, and generic/custom transports are denied before parameter validation or service lookup.
+Every accepted daemon stream has the same method access and semantics, regardless of whether it came from a configured listener or an injected stream. The configured transport controls which streams can be accepted; it is not peer authentication or an authorization check. Any peer that can connect to a listener or drive an injected stream can use the available methods. Expose the daemon only to clients you trust.
 
 `turn.metrics.list` reads an explicitly live session's committed journal in append order, including child records. Its strict parameters accept only `session_id`, optional exact `after_record_id`, and optional integer `limit` (default `32`, range `1..=64`). `next_cursor` is present only when more records exist; pass its exact value as `after_record_id` for the next page. Fields are flattened into each record. `total_tokens` is present only when input and output measurements are fully covered and their sum does not overflow. This standalone controller read never attaches or subscribes. A serialized page over 128 KiB, unsupported paging, unknown cursor, non-live target, changed scope, or read failure returns a fixed value-free error; pages are never truncated.
 
@@ -165,9 +170,9 @@ The request duration starts immediately before dispatch of the successful HTTP a
 
 #### Shared `/config` command and private presentations
 
-`/config` is the shared caller-bound command used by the chatbot and daemon; the standard presets include the configuration loader. It is not a new `config.*` editor RPC: use `command.list`, `command.complete`, and `command.execute`. These methods use one authorized registry view. On official local origins, `/config` and its aliases appear in listing, completion, and `/help`; on other origins they are hidden and caller-bound execution has no editor effect. ID-less caller-bound command requests are ignored without editor effects.
+`/config` is the shared caller-bound command used by the chatbot and daemon; the standard presets include the configuration loader. It is not a new `config.*` editor RPC: use `command.list`, `command.complete`, and `command.execute`. These methods use the same shared registry view for every accepted connection, including configured and injected streams. ID-less caller-bound command requests are ignored without editor effects.
 
-The official daemon origins are its configured loopback-TCP listener, Unix socket, and stdio streams. This is server-assigned transport provenance, not authentication or peer identification. Any process able to connect to the listener or socket, or drive the stdio streams, can invoke the editor. The accepted overlay is process-wide: any such caller can edit it, and `/config save` writes the complete accepted overlay batch, including changes made by other callers. Protect these local transports as privileged access.
+All accepted streams have the same access; the daemon does not authenticate peers or use connection origin to grant command access. In the standard composition, any accepted caller can edit the process-wide overlay and save the complete accepted batch, including changes made by other callers. Keep configured endpoints and injected streams available only to processes you trust.
 
 `/config show` displays a value only when its owner has approved that exact path for safe presentation; status is value-free. Without the loader, the shared command can show only owner-attested built-in defaults, while status, editing, and saving are unavailable. There is no raw-snapshot fallback. Completion does not disclose values: exact eligible field leaves carry their owner's static purpose description, and branch stops provide navigation help only.
 
@@ -204,8 +209,8 @@ The session ID and timestamps below are illustrative; the server supplies the ac
 **Create a session**
 
 ```json
-{"jsonrpc":"2.0","id":1,"method":"session.create","params":{"title":"Notes","metadata":{"client":"example"}}}
-{"jsonrpc":"2.0","id":1,"result":{"operation_id":"op-create-1","outcome":{"session_id":"sess-1","title":"Notes","created_at_ms":1764806400000,"metadata":{"client":"example"}}}}
+{"jsonrpc":"2.0","id":1,"method":"session.create","params":{"title":"Notes","metadata":{"client":"example"},"directory":"/workspace/notes"}}
+{"jsonrpc":"2.0","id":1,"result":{"operation_id":"op-create-1","outcome":{"session_id":"sess-1","title":"Notes","directory":"/workspace/notes","created_at_ms":1764806400000,"metadata":{"client":"example"}}}}
 ```
 
 The response returns the session directly. It does not implicitly subscribe the connection or guarantee delivery of a `session.created` notification.
@@ -226,14 +231,17 @@ Use `events.unsubscribe` with the same selector to remove these routes:
 {"jsonrpc":"2.0","id":3,"result":{"scope":{"session_id":"sess-1"},"events":["session.turn.started","session.turn.completed","turn.chunk","activity.completed","session.deleted"]}}
 ```
 
-**Subscribe to selected global events**
+**Subscribe to global operation messages**
 
-Global selectors accept only the global allowlist; request the specific event names the client needs:
+Request this topic explicitly with `global: true`. This example selects only `operation.message`, so the acknowledgement includes the requesting connection's own stable, opaque `source_id`; selectors that omit this topic omit that field.
 
 ```json
-{"jsonrpc":"2.0","id":14,"method":"events.subscribe","params":{"global":true,"events":["config.reloaded","config.restart_required","status.updated"]}}
-{"jsonrpc":"2.0","id":14,"result":{"scope":{"global":true},"events":["config.reloaded","config.restart_required","status.updated"]}}
+{"jsonrpc":"2.0","id":14,"method":"events.subscribe","params":{"global":true,"events":["operation.message"]}}
+{"jsonrpc":"2.0","id":14,"result":{"scope":{"global":true},"events":["operation.message"],"source_id":"rpc:connection-14"}}
+{"jsonrpc":"2.0","method":"operation.message","params":{"operation_id":"op-create-1","source_id":"rpc:connection-14","status":"succeeded","content":"Created session sess-1"}}
 ```
+
+Each subscribed client receives the same event, including the originating `source_id`; it compares that value locally with its own acknowledgement value if it wants to label its UI. The server does not personalize the event, send an `is_self` field, or use source identity for authorization. Subscription still requires an explicit selector. Delivery is best-effort and has no replay (`CTR-EVT-02/03`, `PROTO-API-03/12`, `DMN-API-03`).
 
 **Submit a turn**
 

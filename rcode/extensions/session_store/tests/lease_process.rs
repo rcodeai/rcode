@@ -83,6 +83,7 @@ impl SessionController for SingleSessionController {
         _title: Option<String>,
         _tags: Vec<String>,
         _metadata: BTreeMap<String, String>,
+        _directory: Option<std::path::PathBuf>,
     ) -> CoreResult<OperationResult<SessionMeta>> {
         Err(controller_error())
     }
@@ -167,6 +168,7 @@ fn meta(session_id: &SessionId, created_at_ms: u64) -> SessionMeta {
         session_id: session_id.clone(),
         title: Some(format!("session {}", session_id.0)),
         created_at_ms,
+        directory: None,
         tags: vec!["cross-process".to_string()],
         metadata: BTreeMap::new(),
         extra: serde_json::Map::<String, Value>::new(),

@@ -254,6 +254,7 @@ mod tests {
         WorkspacePolicy {
             ancestor_roots: Arc::from(Vec::<PathBuf>::new()),
             workspace_root: PathBuf::new(),
+            base_directory: None,
             default_timeout_ms: 1_000,
             max_output_bytes,
             allowed_commands: Vec::new(),

@@ -6,7 +6,7 @@ use crate::{AgentId, DialogMessage, LlmRequest, LlmResponse, Presentation};
 use crate::{FinishReason, SessionId, SessionMeta, SubagentResult, SubagentSpec, TokenUsage};
 use crate::{ContextMode, ToolCallRequest, ToolCallResult, TurnId, TurnMetricsView};
 use rcode_core::{DeliveryMode, EventTopic, HookErrorPolicy, HookKey, ScopeId};
-use crate::{ActivityCompletedEvent, OperationId};
+use crate::{ActivityCompletedEvent, OperationId, OperationMessage, OperationSource};
 use serde::{Deserialize, Serialize};
 
 // --- Event Payloads ---
@@ -62,6 +62,8 @@ pub struct TurnSubmittedEvent {
     pub turn_id: TurnId,
     pub input: String,
     pub source_frontend: String,
+    #[serde(skip)]
+    pub source: OperationSource,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operation_id: Option<OperationId>,
 }
@@ -257,6 +259,14 @@ pub struct ToolOutputChunkEvent {
     pub chunk: String,
 }
 
+/// Identifies which component owns user-facing feedback for a completed tool call.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ToolFeedback {
+    #[default]
+    Standard,
+    Delegated,
+}
+
 /// Observational notice that one tool invocation completed.
 ///
 /// Spec: PROTO-API-03
@@ -267,6 +277,8 @@ pub struct ToolCallCompletedEvent {
     pub turn_id: TurnId,
     pub result: ToolCallResult,
     pub duration_ms: u64,
+    #[serde(skip)]
+    pub feedback: ToolFeedback,
 }
 
 /// Observational notice carrying ordered results after a batch finishes.
@@ -480,6 +492,8 @@ pub mod topics {
         EventTopic::new("status_bar.updated", DeliveryMode::Broadcast);
     pub const ACTIVITY_COMPLETED: EventTopic<ActivityCompletedEvent> =
         EventTopic::new("activity.completed", DeliveryMode::Broadcast);
+    pub const OPERATION_MESSAGE: EventTopic<OperationMessage> =
+        EventTopic::new("operation.message", DeliveryMode::Broadcast);
 }
 
 /// Canonical typed hooks (`CTR-HOOK-02`).

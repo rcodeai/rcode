@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::num::NonZeroU64;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 /// Default number of records returned by a turn-metrics page.
@@ -638,6 +639,7 @@ pub trait SessionController: Send + Sync {
         title: Option<String>,
         tags: Vec<String>,
         metadata: BTreeMap<String, String>,
+        directory: Option<PathBuf>,
     ) -> CoreResult<OperationResult<SessionMeta>>;
     /// Sessions live in this process only, sorted ascending by `SessionId`; sessions visible only
     /// through a shared `SessionStore` are absent until `attach_session`.
@@ -861,6 +863,10 @@ pub struct SubagentResult {
 /// Spec: PROTO-API-06
 #[async_trait::async_trait]
 pub trait SubagentSpawner: Send + Sync {
+    fn failure_feedback(&self) -> crate::ToolFeedback {
+        crate::ToolFeedback::Standard
+    }
+
     /// Forks and runs a single subagent under `parent_scope`, awaiting its result.
     ///
     /// `captured_policy` is the caller's captured parent `WorkspacePolicy` snapshot, when one was

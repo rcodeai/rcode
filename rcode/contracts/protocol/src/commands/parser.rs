@@ -2,11 +2,255 @@ use super::lexer::{next_word, raw_initial_slash_start, Word, WordMode};
 use std::borrow::Cow;
 use super::{
     command_registry_error, CommandArgCardinality, CommandArgKind, CommandAlternative,
-    CommandArgument, CommandByteSpan, CommandInvocation, CommandSpec, CoreResult, RegistryInner,
+    CommandArgument, CommandByteSpan, CommandInvocation, CommandOptionArity,
+    CommandOptionOccurrence, CommandOptionSpec, CommandSpec, CoreResult, RegistryInner,
     CommandNameClassification,
 };
 use std::collections::HashSet;
 
+#[derive(Debug, Clone, Copy)]
+pub(super) struct PendingOptionValue {
+    pub(super) option_index: usize,
+    pub(super) option_span: CommandByteSpan,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct OptionScan {
+    pub(super) positional_indices: Vec<usize>,
+    pub(super) occurrences: Vec<CommandOptionOccurrence>,
+    pub(super) issue_spans: Vec<CommandByteSpan>,
+    pub(super) removed_spans: Vec<CommandByteSpan>,
+    pub(super) options_ended: bool,
+    pub(super) pending_value: Option<PendingOptionValue>,
+}
+
+#[derive(Debug)]
+enum OptionToken {
+    Positional,
+    Terminator,
+    Declared(usize),
+    Invalid,
+}
+
+fn span(word: &Word<'_>) -> CommandByteSpan {
+    CommandByteSpan {
+        start: word.span.start,
+        end: word.span.end,
+    }
+}
+
+fn option_token(raw: &str, options: &[CommandOptionSpec]) -> OptionToken {
+    if raw == "--" {
+        return OptionToken::Terminator;
+    }
+    if let Some(long) = raw.strip_prefix("--") {
+        if long.is_empty() || !long.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')
+        }) {
+            return OptionToken::Invalid;
+        }
+        return options
+            .iter()
+            .position(|option| option.long == long)
+            .map_or(OptionToken::Invalid, OptionToken::Declared);
+    }
+    let Some(short) = raw.strip_prefix('-') else {
+        return OptionToken::Positional;
+    };
+    if short.is_empty() || short.as_bytes()[0].is_ascii_digit() {
+        return OptionToken::Positional;
+    }
+    let mut characters = short.chars();
+    let Some(character) = characters.next() else {
+        return OptionToken::Positional;
+    };
+    if !character.is_ascii_alphanumeric() {
+        return OptionToken::Positional;
+    }
+    if characters.next().is_some() {
+        return OptionToken::Invalid;
+    }
+    options
+        .iter()
+        .position(|option| option.short == Some(character))
+        .map_or(OptionToken::Invalid, OptionToken::Declared)
+}
+
+pub(super) fn scan_option_words(
+    input: &str,
+    words: &[Word<'_>],
+    options: &[CommandOptionSpec],
+) -> OptionScan {
+    let mut scan = OptionScan::default();
+    if options.is_empty() {
+        return scan;
+    }
+
+    let mut seen = HashSet::new();
+    let mut positional_count = 0;
+    let mut index = 0;
+    while index < words.len() {
+        let word = &words[index];
+        let token = if scan.options_ended {
+            OptionToken::Positional
+        } else {
+            option_token(&input[word.span.clone()], options)
+        };
+        match token {
+            OptionToken::Terminator => {
+                scan.options_ended = true;
+                scan.removed_spans.push(span(word));
+            }
+            OptionToken::Declared(option_index) => {
+                let option = &options[option_index];
+                let option_span = span(word);
+                scan.removed_spans.push(option_span);
+                if !option.repeatable && !seen.insert(option.name.as_str()) {
+                    scan.issue_spans.push(option_span);
+                }
+                match &option.arity {
+                    CommandOptionArity::Flag => scan.occurrences.push(CommandOptionOccurrence {
+                        name: option.name.clone(),
+                        value: None,
+                        option_span,
+                        value_span: None,
+                        preceding_positional_count: positional_count,
+                    }),
+                    CommandOptionArity::Value { kind, .. } => {
+                        match words.get(index + 1) {
+                            Some(value_word)
+                                if matches!(
+                                    option_token(&input[value_word.span.clone()], options),
+                                    OptionToken::Positional
+                                ) =>
+                            {
+                                let value_span = span(value_word);
+                                scan.removed_spans.push(value_span);
+                                if value_word.ambiguity_start.is_some()
+                                    || !matches_kind(kind, value_word.decoded.as_ref())
+                                {
+                                    scan.issue_spans.push(value_span);
+                                }
+                                scan.occurrences.push(CommandOptionOccurrence {
+                                    name: option.name.clone(),
+                                    value: Some(value_word.decoded.to_string()),
+                                    option_span,
+                                    value_span: Some(value_span),
+                                    preceding_positional_count: positional_count,
+                                });
+                                index += 1;
+                            }
+                            Some(_) => {
+                                scan.issue_spans.push(option_span);
+                                scan.occurrences.push(CommandOptionOccurrence {
+                                    name: option.name.clone(),
+                                    value: None,
+                                    option_span,
+                                    value_span: None,
+                                    preceding_positional_count: positional_count,
+                                });
+                            }
+                            None => {
+                                scan.issue_spans.push(option_span);
+                                scan.pending_value = Some(PendingOptionValue {
+                                    option_index,
+                                    option_span,
+                                });
+                                scan.occurrences.push(CommandOptionOccurrence {
+                                    name: option.name.clone(),
+                                    value: None,
+                                    option_span,
+                                    value_span: None,
+                                    preceding_positional_count: positional_count,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            OptionToken::Invalid => {
+                let issue = span(word);
+                scan.issue_spans.push(issue);
+                scan.positional_indices.push(index);
+                positional_count += 1;
+            }
+            OptionToken::Positional => {
+                scan.positional_indices.push(index);
+                positional_count += 1;
+            }
+        }
+        index += 1;
+    }
+    scan
+}
+
+struct ParseInput<'a> {
+    words: Option<Vec<Word<'a>>>,
+    scan: OptionScan,
+}
+
+impl<'a> ParseInput<'a> {
+    fn for_alternative(
+        input: &'a str,
+        arguments_start: usize,
+        alternative: &CommandAlternative,
+    ) -> Self {
+        if alternative.options.is_empty() {
+            return Self {
+                words: None,
+                scan: OptionScan::default(),
+            };
+        }
+        let mut words = Vec::new();
+        let mut cursor = arguments_start;
+        while let Some(word) = next_word(input, cursor, WordMode::Tolerant)
+            .ok()
+            .flatten()
+        {
+            cursor = word.span.end;
+            words.push(word);
+        }
+        let scan = scan_option_words(input, &words, &alternative.options);
+        Self {
+            words: Some(words),
+            scan,
+        }
+    }
+
+    fn next_word(
+        &self,
+        input: &'a str,
+        from: usize,
+        mode: WordMode,
+    ) -> Result<Option<Word<'a>>, super::lexer::LexError> {
+        let Some(words) = &self.words else {
+            return next_word(input, from, mode);
+        };
+        for index in &self.scan.positional_indices {
+            let word = &words[*index];
+            if word.span.start < from {
+                continue;
+            }
+            if mode == WordMode::Strict && word.ambiguity_start.is_some() {
+                return Err(super::lexer::LexError::InvalidBoundary);
+            }
+            return Ok(Some(word.clone()));
+        }
+        Ok(None)
+    }
+
+    fn has_removed_between(&self, start: usize, end: usize) -> bool {
+        self.scan
+            .removed_spans
+            .iter()
+            .any(|span| span.start >= start && span.end <= end)
+    }
+}
+fn valid_long_option(long: &str) -> bool {
+    let mut bytes = long.bytes();
+    bytes.next().is_some_and(|byte| byte.is_ascii_alphabetic())
+        && bytes.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+}
 pub(super) fn validate_spec(spec: &CommandSpec) -> Result<(), &'static str> {
     if spec.grammar.alternatives.is_empty() {
         return Err("command grammar must contain at least one alternative");
@@ -47,6 +291,48 @@ pub(super) fn validate_spec(spec: &CommandSpec) -> Result<(), &'static str> {
                     }
                 }
                 _ => {}
+            }
+        }
+        let mut option_names = HashSet::with_capacity(alternative.options.len());
+        let mut long_names = HashSet::with_capacity(alternative.options.len());
+        let mut short_names = HashSet::with_capacity(alternative.options.len());
+        for option in &alternative.options {
+            if option.name.is_empty()
+                || names.contains(option.name.as_str())
+                || !option_names.insert(option.name.as_str())
+            {
+                return Err("option names must be non-empty, unique, and distinct from arguments");
+            }
+            if !valid_long_option(&option.long) || !long_names.insert(option.long.as_str()) {
+                return Err("long option spellings must be valid and unique");
+            }
+            if let Some(short) = option.short {
+                if !short.is_ascii_alphabetic() || !short_names.insert(short) {
+                    return Err("short option spellings must be one ASCII letter and unique");
+                }
+            }
+            if let CommandOptionArity::Value { kind, .. } = &option.arity {
+                match kind {
+                    CommandArgKind::FreeTextRemainder | CommandArgKind::RawRemainder => {
+                        return Err("option values must be one token");
+                    }
+                    CommandArgKind::Literal { value } if value.is_empty() => {
+                        return Err("literal values must be non-empty");
+                    }
+                    CommandArgKind::Choice { values }
+                        if values.is_empty() || values.iter().any(String::is_empty) =>
+                    {
+                        return Err("choice values must be non-empty");
+                    }
+                    CommandArgKind::Choice { values } => {
+                        for (value_index, value) in values.iter().enumerate() {
+                            if values[..value_index].contains(value) {
+                                return Err("choice values must be unique");
+                            }
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
     }
@@ -167,12 +453,13 @@ fn parse_resolved(
     if validate_spec(spec).is_err() {
         return Err(command_registry_error("malformed command descriptor"));
     }
-    let Some(parsed) = parse_alternatives(input, command_word.span.end, spec, false, true) else {
+    let Some(parsed) = parse_alternatives(input, command_word.span.end, spec, false) else {
         return Err(command_registry_error("command arguments do not match grammar"));
     };
     Ok(CommandInvocation {
         command_name: spec.name.clone(),
         arguments: parsed.arguments,
+        options: parsed.options,
     })
 }
 
@@ -184,13 +471,14 @@ pub(super) fn matching_alternative_index(
     if validate_spec(spec).is_err() || input.chars().any(is_line_terminator) {
         return None;
     }
-    parse_alternatives(input, arguments_start, spec, false, false)
+    parse_alternatives(input, arguments_start, spec, false)
         .map(|parsed| parsed.alternative_index)
 }
 
 pub(super) struct ParsedCommand {
     pub(super) alternative_index: usize,
     pub(super) arguments: Vec<CommandArgument>,
+    pub(super) options: Vec<CommandOptionOccurrence>,
 }
 
 pub(super) fn parse_strict_for_completion(
@@ -220,7 +508,7 @@ fn parse_for_completion(
     if spec.name != command_name && !spec.aliases.iter().any(|alias| alias == command_name) {
         return None;
     }
-    parse_alternatives(input, word.span.end, spec, allow_incomplete, true)
+    parse_alternatives(input, word.span.end, spec, allow_incomplete)
 }
 
 fn parse_alternatives(
@@ -228,12 +516,13 @@ fn parse_alternatives(
     arguments_start: usize,
     spec: &CommandSpec,
     allow_incomplete: bool,
-    capture_arguments: bool,
 ) -> Option<ParsedCommand> {
     for (alternative_index, alternative) in spec.grammar.alternatives.iter().enumerate() {
-        let mut arguments = capture_arguments.then(Vec::new);
-        if match_sequence(
+        let token_input = ParseInput::for_alternative(input, arguments_start, alternative);
+        let mut arguments = Some(Vec::new());
+        if !match_sequence(
             input,
+            &token_input,
             arguments_start,
             arguments_start,
             spec,
@@ -243,15 +532,63 @@ fn parse_alternatives(
             allow_incomplete,
             &mut arguments,
         ) {
-            return Some(ParsedCommand {
-                alternative_index,
-                arguments: arguments.unwrap_or_default(),
-            });
+            continue;
         }
+
+        let arguments = arguments.unwrap_or_default();
+        let raw_start = raw_remainder_start(alternative, &arguments);
+        if has_invalid_option_before_raw(&token_input, raw_start, allow_incomplete) {
+            continue;
+        }
+
+        let options = token_input
+            .scan
+            .occurrences
+            .into_iter()
+            .filter(|option| {
+                raw_start.map_or(true, |raw_start| option.option_span.start < raw_start)
+            })
+            .collect();
+        return Some(ParsedCommand {
+            alternative_index,
+            arguments,
+            options,
+        });
     }
     None
 }
 
+fn raw_remainder_start(
+    alternative: &CommandAlternative,
+    arguments: &[CommandArgument],
+) -> Option<usize> {
+    let argument = alternative.arguments.last()?;
+    if !matches!(argument.kind, CommandArgKind::RawRemainder) {
+        return None;
+    }
+    arguments
+        .iter()
+        .find(|parsed| parsed.name == argument.name)
+        .map(|parsed| parsed.raw_span.start)
+}
+
+
+fn has_invalid_option_before_raw(
+    token_input: &ParseInput<'_>,
+    raw_start: Option<usize>,
+    allow_incomplete: bool,
+) -> bool {
+    let pending_span = token_input
+        .scan
+        .pending_value
+        .map(|pending| pending.option_span);
+    token_input.scan.issue_spans.iter().any(|issue| {
+        if raw_start.is_some_and(|raw_start| issue.start >= raw_start) {
+            return false;
+        }
+        !(allow_incomplete && pending_span == Some(*issue))
+    })
+}
 pub(super) fn matches_kind(kind: &CommandArgKind, value: &str) -> bool {
     match kind {
         CommandArgKind::Token | CommandArgKind::SessionId => true,
@@ -305,24 +642,30 @@ fn reserved_literal_reachable(
         .iter()
         .enumerate()
         .any(|(alternative_index, alternative)| {
-            alternative_index != selected_alternative
-                && reaches_literal_slot(
-                    spec,
-                    alternative_index,
-                    input_before_slot,
-                    arguments_start,
-                    alternative,
-                    0,
-                    arguments_start,
-                    0,
-                    value,
-                    prefix,
-                )
+            if alternative_index == selected_alternative {
+                return false;
+            }
+            let token_input =
+                ParseInput::for_alternative(input_before_slot, arguments_start, alternative);
+            reaches_literal_slot(
+                spec,
+                &token_input,
+                alternative_index,
+                input_before_slot,
+                arguments_start,
+                alternative,
+                0,
+                arguments_start,
+                0,
+                value,
+                prefix,
+            )
         })
 }
 
 fn reaches_literal_slot(
     spec: &CommandSpec,
+    token_input: &ParseInput<'_>,
     alternative_index: usize,
     input_before_slot: &str,
     arguments_start: usize,
@@ -342,7 +685,7 @@ fn reaches_literal_slot(
     ) {
         return false;
     }
-    match next_word(input_before_slot, from, WordMode::Strict) {
+    match token_input.next_word(input_before_slot, from, WordMode::Strict) {
         Ok(Some(word)) => {
             if word_matches(
                 spec,
@@ -362,6 +705,7 @@ fn reaches_literal_slot(
                 };
                 if reaches_literal_slot(
                     spec,
+                    token_input,
                     alternative_index,
                     input_before_slot,
                     arguments_start,
@@ -378,6 +722,7 @@ fn reaches_literal_slot(
             can_skip(argument.cardinality, repeated_count)
                 && reaches_literal_slot(
                     spec,
+                    token_input,
                     alternative_index,
                     input_before_slot,
                     arguments_start,
@@ -394,6 +739,7 @@ fn reaches_literal_slot(
                 || (can_skip(argument.cardinality, repeated_count)
                     && reaches_literal_slot(
                         spec,
+                        token_input,
                         alternative_index,
                         input_before_slot,
                         arguments_start,
@@ -408,6 +754,7 @@ fn reaches_literal_slot(
         Err(_) => false,
     }
 }
+
 
 fn literal_matches(kind: &CommandArgKind, value: &str, prefix: bool) -> bool {
     match kind {
@@ -437,12 +784,16 @@ fn can_skip(cardinality: CommandArgCardinality, repeated_count: usize) -> bool {
     }
 }
 
-fn input_exhausted(input: &str, from: usize) -> bool {
-    matches!(next_word(input, from, WordMode::Strict), Ok(None))
+fn input_exhausted(input: &str, token_input: &ParseInput<'_>, from: usize) -> bool {
+    matches!(
+        token_input.next_word(input, from, WordMode::Strict),
+        Ok(None)
+    )
 }
 
 fn match_sequence(
     input: &str,
+    token_input: &ParseInput<'_>,
     arguments_start: usize,
     from: usize,
     spec: &CommandSpec,
@@ -453,13 +804,16 @@ fn match_sequence(
     output: &mut Option<Vec<CommandArgument>>,
 ) -> bool {
     if argument_index == alternative.arguments.len() {
-        return matches!(next_word(input, from, WordMode::Strict), Ok(None));
+        return matches!(
+            token_input.next_word(input, from, WordMode::Strict),
+            Ok(None)
+        );
     }
 
     let argument = &alternative.arguments[argument_index];
     match &argument.kind {
         CommandArgKind::FreeTextRemainder => {
-            match free_text_argument(input, from, argument, output.is_some()) {
+            match free_text_argument(input, token_input, from, argument, output.is_some()) {
                 Some((true, value)) => {
                     if let (Some(output), Some(value)) = (output.as_mut(), value) {
                         output.push(value);
@@ -475,6 +829,13 @@ fn match_sequence(
         CommandArgKind::RawRemainder => {
             let separator_end = skip_separator(input, from);
             if separator_end > from && separator_end < input.len() {
+                if has_invalid_option_before_raw(
+                    token_input,
+                    Some(separator_end),
+                    allow_incomplete,
+                ) {
+                    return false;
+                }
                 if let Some(output) = output.as_mut() {
                     output.push(CommandArgument {
                         name: argument.name.clone(),
@@ -494,6 +855,7 @@ fn match_sequence(
             CommandArgCardinality::Required => {
                 if let Some((value, end)) = match_one(
                     input,
+                    token_input,
                     arguments_start,
                     from,
                     spec,
@@ -506,6 +868,7 @@ fn match_sequence(
                     }
                     if match_sequence(
                         input,
+                        token_input,
                         arguments_start,
                         end,
                         spec,
@@ -522,12 +885,13 @@ fn match_sequence(
                     }
                     false
                 } else {
-                    allow_incomplete && input_exhausted(input, from)
+                    allow_incomplete && input_exhausted(input, token_input, from)
                 }
             }
             CommandArgCardinality::Optional => {
                 if let Some((value, end)) = match_one(
                     input,
+                    token_input,
                     arguments_start,
                     from,
                     spec,
@@ -540,6 +904,7 @@ fn match_sequence(
                     }
                     if match_sequence(
                         input,
+                        token_input,
                         arguments_start,
                         end,
                         spec,
@@ -557,6 +922,7 @@ fn match_sequence(
                 }
                 match_sequence(
                     input,
+                    token_input,
                     arguments_start,
                     from,
                     spec,
@@ -570,6 +936,7 @@ fn match_sequence(
             CommandArgCardinality::ZeroOrMore | CommandArgCardinality::OneOrMore => {
                 match_repeated(
                     input,
+                    token_input,
                     arguments_start,
                     from,
                     spec,
@@ -583,8 +950,10 @@ fn match_sequence(
         },
     }
 }
+
 fn match_repeated(
     input: &str,
+    token_input: &ParseInput<'_>,
     arguments_start: usize,
     from: usize,
     spec: &CommandSpec,
@@ -607,6 +976,7 @@ fn match_repeated(
 
     while let Some((value, end)) = match_one(
         input,
+        token_input,
         arguments_start,
         cursor,
         spec,
@@ -626,7 +996,7 @@ fn match_repeated(
     }
 
     if matched_count < minimum {
-        return allow_incomplete && input_exhausted(input, cursor);
+        return allow_incomplete && input_exhausted(input, token_input, cursor);
     }
 
     for count in (minimum..=matched_count).rev() {
@@ -636,6 +1006,7 @@ fn match_repeated(
         }
         if match_sequence(
             input,
+            token_input,
             arguments_start,
             end_offsets[count],
             spec,
@@ -655,6 +1026,7 @@ fn match_repeated(
 }
 fn match_one(
     input: &str,
+    token_input: &ParseInput<'_>,
     arguments_start: usize,
     from: usize,
     spec: &CommandSpec,
@@ -662,7 +1034,10 @@ fn match_one(
     argument: &super::CommandArgSpec,
     capture_argument: bool,
 ) -> Option<(Option<CommandArgument>, usize)> {
-    let word = next_word(input, from, WordMode::Strict).ok().flatten()?;
+    let word = token_input
+        .next_word(input, from, WordMode::Strict)
+        .ok()
+        .flatten()?;
     if !word_matches(
         spec,
         alternative_index,
@@ -693,6 +1068,7 @@ fn argument_from_word(argument: &super::CommandArgSpec, word: Word<'_>) -> Comma
 
 fn free_text_argument(
     input: &str,
+    token_input: &ParseInput<'_>,
     from: usize,
     argument: &super::CommandArgSpec,
     capture_argument: bool,
@@ -702,14 +1078,18 @@ fn free_text_argument(
     let mut last_end = from;
     let mut value = capture_argument.then(String::new);
     loop {
-        let word = match next_word(input, cursor, WordMode::Strict) {
+        let word = match token_input.next_word(input, cursor, WordMode::Strict) {
             Ok(Some(word)) => word,
             Ok(None) => break,
             Err(_) => return None,
         };
         if first_start.is_some() {
             if let Some(value) = value.as_mut() {
-                value.push_str(&input[last_end..word.span.start]);
+                if token_input.has_removed_between(last_end, word.span.start) {
+                    value.push(' ');
+                } else {
+                    value.push_str(&input[last_end..word.span.start]);
+                }
             }
         } else {
             first_start = Some(word.span.start);

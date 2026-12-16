@@ -11,7 +11,7 @@ description: Configure workspace access, built-in tools, command allowlists, and
 
 | Field | Default | Behavior and constraints |
 | --- | --- | --- |
-| `workspace_root` | `"."` | Filesystem boundary for file tools and the allowed working-directory boundary for commands. The default is the process working directory. Paths outside the root, including paths reached through symlinks, are rejected by the built-in file tools. It must be a non-empty path without an interior NUL byte. |
+| `workspace_root` | `"."` | Filesystem boundary for file tools and the allowed working-directory boundary for commands. Relative roots use a session's recorded directory when available; legacy sessions and calls without a session use the process working directory. Absolute roots stay fixed. Paths outside the root, including paths reached through symlinks, are rejected by the built-in file tools. It must be a non-empty path without an interior NUL byte. |
 | `default_timeout_ms` | `30000` | Maximum duration for a tool call, in milliseconds. Must be at least `50`. A call already in progress keeps its captured timeout after a reload. |
 | `max_output_bytes` | `65536` | Maximum returned output for a tool call; excess output is truncated. For `execute_command`, stdout and stderr share the bounded capture. Must be at least `256`. |
 | `allowed_commands` | `[]` | Exact executable strings permitted for `execute_command`. An empty list denies every external command. Matching is verbatim against the tool's `program` argument; no wildcard, prefix, or basename matching is applied. |
@@ -22,6 +22,12 @@ description: Configure workspace access, built-in tools, command allowlists, and
 | `enable_custom_subagent` | `false` | Makes `spawn_custom_subagent` visible (allowing ad-hoc `model`, `system_prompt`, and `max_iterations` overrides). Keep `false` to restrict the model to configured roles via `spawn_subagent`. |
 
 The runtime rejects values below the numeric minimums above. Workspace policy and built-in visibility are hot-reloaded together for future calls. A call that has already resolved its tool and captured its policy keeps the original settings; turning a built-in off or removing a command from the allowlist does not cancel work already in progress.
+
+## Session-relative workspaces
+
+For a tool call belonging to a session with a recorded `SessionMeta.directory`, each relative workspace boundary—including `workspace_root` and relative ancestor roots—is resolved against that canonical absolute session directory. The default `"."` therefore gives each such session a workspace rooted in its own directory. Absolute roots remain fixed and are not moved with the session. Legacy sessions without a recorded directory, and calls without a session, retain the process working directory as their relative base. Existing canonicalization, ancestor-containment, and symlink checks still apply; relative `execute_command.cwd` remains constrained to the resulting workspace.
+
+This is per-call path resolution only: rcode never changes the process working directory. Configuration files, session-store data, log destinations, daemon sockets, and other global paths keep their owner-defined bases and are not rebased to the session directory.
 
 ## Built-in tools and their parameters
 

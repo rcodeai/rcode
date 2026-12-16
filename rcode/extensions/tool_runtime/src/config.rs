@@ -237,6 +237,7 @@ impl ToolRuntimeConfig {
             default_timeout_ms: self.default_timeout_ms,
             max_output_bytes: self.max_output_bytes,
             allowed_commands: self.allowed_commands.clone(),
+            base_directory: None,
         }
     }
 }

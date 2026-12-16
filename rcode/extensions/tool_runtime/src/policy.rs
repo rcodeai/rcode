@@ -43,15 +43,18 @@ pub(crate) fn io_error(operation: &str, path: &Path, source: std::io::Error) -> 
 ///
 /// Spec: TOOL-API-03, TOOL-API-04, TOOL-ACC-03
 pub(crate) async fn resolve_boundaries(policy: &WorkspacePolicy) -> CoreResult<Boundaries> {
-    let base = std::env::current_dir().map_err(|error| {
-        tool_error(format!(
-            "workspace policy violation: cannot capture the working directory: {error}"
-        ))
-    })?;
+    let base = match policy.base_directory.as_deref() {
+        Some(base) => std::borrow::Cow::Borrowed(base),
+        None => std::borrow::Cow::Owned(std::env::current_dir().map_err(|error| {
+            tool_error(format!(
+                "workspace policy violation: cannot capture the working directory: {error}"
+            ))
+        })?),
+    };
 
     let mut parent: Option<PathBuf> = None;
     for boundary in policy.ancestor_roots.iter() {
-        let canonical = canonicalize_boundary(boundary, &base).await?;
+        let canonical = canonicalize_boundary(boundary, base.as_ref()).await?;
         if let Some(parent) = &parent {
             if !canonical.starts_with(parent.as_path()) {
                 return Err(escape_error(
@@ -65,7 +68,7 @@ pub(crate) async fn resolve_boundaries(policy: &WorkspacePolicy) -> CoreResult<B
         parent = Some(canonical);
     }
 
-    let root = canonicalize_boundary(&policy.workspace_root, &base).await?;
+    let root = canonicalize_boundary(&policy.workspace_root, base.as_ref()).await?;
     if let Some(parent) = &parent {
         if !root.starts_with(parent.as_path()) {
             return Err(escape_error(
@@ -81,20 +84,79 @@ pub(crate) async fn resolve_boundaries(policy: &WorkspacePolicy) -> CoreResult<B
 }
 
 async fn canonicalize_boundary(boundary: &Path, base: &Path) -> CoreResult<PathBuf> {
-    let joined;
-    let resolved = if boundary.is_absolute() {
-        boundary
+    let resolved: std::borrow::Cow<'_, Path> = if boundary.is_absolute() {
+        std::borrow::Cow::Borrowed(boundary)
     } else {
-        joined = base.join(boundary);
-        joined.as_path()
+        #[cfg(windows)]
+        {
+            match anchor_drive_relative_boundary(boundary, base)? {
+                Some(anchored) => std::borrow::Cow::Owned(anchored),
+                None => std::borrow::Cow::Owned(base.join(boundary)),
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            std::borrow::Cow::Owned(base.join(boundary))
+        }
     };
-    tokio::fs::canonicalize(resolved).await.map_err(|error| {
+    tokio::fs::canonicalize(resolved.as_ref()).await.map_err(|error| {
         tool_error(format!(
             "workspace policy violation: cannot resolve workspace boundary '{}': {error}",
             boundary.display()
         ))
     })
 }
+
+#[cfg(windows)]
+fn anchor_drive_relative_boundary(
+    boundary: &Path,
+    base: &Path,
+) -> CoreResult<Option<PathBuf>> {
+    use std::path::{Component, Prefix};
+
+    let mut components = boundary.components();
+    let Some(Component::Prefix(prefix)) = components.next() else {
+        return Ok(None);
+    };
+    let boundary_drive = match prefix.kind() {
+        Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) => drive,
+        _ => return Ok(None),
+    };
+
+    let base_drive = match base.components().next() {
+        Some(Component::Prefix(prefix)) if base.is_absolute() => match prefix.kind() {
+            Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) => Some(drive),
+            _ => None,
+        },
+        _ => None,
+    }
+    .ok_or_else(|| {
+        tool_error(format!(
+            "workspace policy violation: cannot anchor drive-relative boundary '{}' to a base without an absolute drive",
+            boundary.display()
+        ))
+    })?;
+    if !boundary_drive.eq_ignore_ascii_case(&base_drive) {
+        return Err(tool_error(format!(
+            "workspace policy violation: drive-relative boundary '{}' does not match base '{}'",
+            boundary.display(),
+            base.display()
+        )));
+    }
+
+    let mut anchored = base.to_path_buf();
+    for component in components {
+        if matches!(component, Component::Prefix(_) | Component::RootDir) {
+            return Err(tool_error(format!(
+                "workspace policy violation: drive-relative boundary '{}' contains an unexpected root",
+                boundary.display()
+            )));
+        }
+        anchored.push(component.as_os_str());
+    }
+    Ok(Some(anchored))
+}
+
 
 fn escape_error(
     what: &str,

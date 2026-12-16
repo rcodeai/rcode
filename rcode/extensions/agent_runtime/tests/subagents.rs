@@ -16,6 +16,7 @@ use rcode_protocol::{
     LlmRequest, LlmRequestHookPayload, LlmResponse, Role, SessionStore, SubagentResult,
     SubagentResultHookPayload, SubagentSpawnHookPayload, SubagentSpawner, ThinkingLevel,
     TokenMeasurements, ToolCallRequest, ToolCallResult, TurnCompletionStatus,
+    OperationSource, TurnSubmittedEvent,
     TurnDisplayAnchorKind, TurnId, WorkspacePolicy, TURN_DISPLAY_ANCHOR_KEY,
 };
 use std::collections::BTreeMap;
@@ -132,6 +133,7 @@ impl Drop for OpenGateOnDrop {
 fn policy(ancestor: &str, root: &str, commands: &[&str]) -> WorkspacePolicy {
     WorkspacePolicy {
         ancestor_roots: Arc::from(vec![PathBuf::from(ancestor)]),
+        base_directory: None,
         workspace_root: PathBuf::from(root),
         default_timeout_ms: 5_000,
         max_output_bytes: 4_096,
@@ -994,6 +996,7 @@ async fn shared_workspace_subagent_shares_artifacts_and_narrows_policy() {
         );
         let base_policy = WorkspacePolicy {
             ancestor_roots: Arc::from(vec![PathBuf::from("outer-boundary")]),
+            base_directory: Some(std::env::temp_dir().join("session-base")),
             workspace_root: PathBuf::from("outer-boundary/project"),
             default_timeout_ms: 5_000,
             max_output_bytes: 4_096,
@@ -1055,6 +1058,7 @@ async fn shared_workspace_subagent_shares_artifacts_and_narrows_policy() {
             .unwrap()
             .expect("narrowed child policy");
         assert_eq!(child_policy.workspace_root, parent_policy.workspace_root);
+        assert_eq!(child_policy.base_directory, parent_policy.base_directory);
         assert_eq!(
             child_policy.ancestor_roots.len(),
             parent_policy.ancestor_roots.len() + 1
@@ -1302,6 +1306,7 @@ async fn captured_dot_root_snapshot_overrides_a_different_live_inherited_policy(
         let provider = FakeProvider::new("fake", responder);
         let live_policy = WorkspacePolicy {
             ancestor_roots: Arc::from(vec![PathBuf::from("live-outer")]),
+            base_directory: None,
             workspace_root: PathBuf::from("live-outer/project"),
             default_timeout_ms: 7_000,
             max_output_bytes: 8_192,
@@ -1311,6 +1316,7 @@ async fn captured_dot_root_snapshot_overrides_a_different_live_inherited_policy(
         // and installed explicitly, thereby overriding the different live inherited policy.
         let captured_dot = WorkspacePolicy {
             ancestor_roots: Arc::from(Vec::<PathBuf>::new()),
+            base_directory: Some(std::env::temp_dir().join("captured-session-base")),
             workspace_root: PathBuf::from("."),
             default_timeout_ms: 3_000,
             max_output_bytes: 2_048,
@@ -1417,6 +1423,7 @@ async fn none_captured_dot_root_policy_preserves_inherited_policy_explicitly() {
         let provider = FakeProvider::new("fake", responder);
         let inherited_dot = WorkspacePolicy {
             ancestor_roots: Arc::from(Vec::<PathBuf>::new()),
+            base_directory: Some(std::env::temp_dir().join("inherited-session-base")),
             workspace_root: PathBuf::from("./"),
             default_timeout_ms: 4_500,
             max_output_bytes: 3_072,
@@ -1479,6 +1486,7 @@ async fn none_captured_dot_root_policy_preserves_inherited_policy_explicitly() {
         // resolving the live inherited slot lazily.
         let replacement = WorkspacePolicy {
             ancestor_roots: Arc::from(vec![PathBuf::from("replacement-outer")]),
+            base_directory: Some(std::env::temp_dir().join("replacement-session-base")),
             workspace_root: PathBuf::from("replacement-outer/project"),
             default_timeout_ms: 9_000,
             max_output_bytes: 16_384,
@@ -2577,7 +2585,17 @@ async fn default_task_role_inherits_session_models_and_fallbacks() {
             "session-fallback/session-backup:low".to_string(),
         );
         let session = harness
-            .controller.create_session(common::operation_context(), None, Vec::new(), metadata).await.expect("create session with model metadata").outcome;
+            .controller
+            .create_session(
+                common::operation_context(),
+                None,
+                Vec::new(),
+                metadata,
+                None,
+            )
+            .await
+            .expect("create session with model metadata")
+            .outcome;
         let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
         harness
             .submit(&session.session_id, "task-role", "parent task")
@@ -2999,14 +3017,44 @@ async fn timed_out_subagent_keeps_completed_provider_observations() {
 
         let session = harness.create_session().await;
         let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        let mut messages = harness.subscribe(&topics::OPERATION_MESSAGE);
+        let source = OperationSource::cli(true);
+        let operation_id = common::operation_id();
         harness
-            .submit(&session.session_id, "child-timeout", "parent task")
+            .publish(
+                &topics::SESSION_TURN_SUBMITTED,
+                TurnSubmittedEvent {
+                    session_id: session.session_id.clone(),
+                    turn_id: TurnId::new("child-timeout"),
+                    input: "parent task".to_string(),
+                    source_frontend: "test".to_string(),
+                    source,
+                    operation_id: Some(operation_id.clone()),
+                },
+            )
             .await;
         child_tool_started.wait().await;
         let outcome =
             Harness::next_completion(&mut completed, &TurnId::new("child-timeout")).await;
         assert_eq!(outcome.status, TurnCompletionStatus::Completed);
         assert_eq!(*child_statuses.lock().unwrap(), vec![TurnCompletionStatus::Failed]);
+        let failure = messages
+            .recv()
+            .await
+            .expect("child failure operation message");
+        assert_eq!(failure.payload.operation_id, Some(operation_id));
+        assert_eq!(failure.payload.source, source);
+        assert_eq!(failure.payload.status, ActivityStatus::Failed);
+        let failure_summary = failure.payload.content.to_ascii_lowercase();
+        assert!(failure_summary.contains("child"));
+        assert!(failure_summary.contains("fail"));
+        assert!(!failure_summary.contains("parent task"));
+        assert!(!failure_summary.contains("child has work"));
+        tokio::select! {
+            biased;
+            _ = messages.recv() => panic!("child failure emitted multiple operation messages"),
+            _ = tokio::task::yield_now() => {}
+        }
 
         let records = store.turn_metrics(&session.session_id);
         let child = records
@@ -3014,12 +3062,370 @@ async fn timed_out_subagent_keeps_completed_provider_observations() {
             .find(|record| record.parent_record_id.is_some())
             .expect("timed-out child record");
         assert_eq!(child.status, TurnCompletionStatus::Failed);
+        assert!(!failure_summary.contains(&child.agent_id.0.to_ascii_lowercase()));
         assert_eq!(child.totals.completed_responses, 1);
         assert_eq!(child.totals.input_tokens.known_sum, 13);
         assert_eq!(child.totals.input_tokens.reported_responses, 1);
         assert_eq!(child.totals.output_tokens.reported_responses, 0);
         assert_eq!(child.totals.tool_successes, 0);
         assert_eq!(child.totals.tool_failures, 0);
+        harness.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn child_failure_feedback_uses_post_completion_hook_status() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "fake".to_string(),
+            stream_responses: false,
+            ..AgentRuntimeConfig::default()
+        };
+        let provider = FakeProvider::new(
+            "fake",
+            Arc::new(
+                |scope: Scope,
+                 request: LlmRequest,
+                 _index: usize|
+                 -> BoxFuture<'static, CoreResult<LlmResponse>> {
+                    let depth = scope
+                        .get_inherited(&keys::AGENT_CONTEXT)
+                        .expect("agent context lookup")
+                        .expect("agent context")
+                        .depth;
+                    let last_is_tool_result = last_is_tool_result(&request);
+                    Box::pin(async move {
+                        Ok(if depth == 0 && !last_is_tool_result {
+                            common::tool_response(
+                                "delegating",
+                                vec![common::tool_call("hook-failure", "delegate", &[])],
+                            )
+                        } else if depth == 0 {
+                            common::text_response("parent done")
+                        } else {
+                            common::text_response("private child answer")
+                        })
+                    })
+                },
+            ),
+        );
+        let child_result = Arc::new(Mutex::new(None::<SubagentResult>));
+        let executor = FakeExecutor::new(Arc::new({
+            let child_result = Arc::clone(&child_result);
+            move |scope: Scope,
+                  _batch_id: String,
+                  calls: Vec<ToolCallRequest>|
+                  -> BoxFuture<'static, CoreResult<Vec<ToolCallResult>>> {
+                let child_result = Arc::clone(&child_result);
+                Box::pin(async move {
+                    let context = scope
+                        .get_inherited(&keys::AGENT_CONTEXT)?
+                        .expect("agent context");
+                    if context.depth == 0 {
+                        let spawner = scope.require_service::<dyn SubagentSpawner>()?;
+                        let result = spawner
+                            .run_subagent(
+                                &scope,
+                                None,
+                                subagent_spec("private hook task", ContextMode::Isolated),
+                            )
+                            .await?;
+                        *child_result.lock().unwrap() = Some(result);
+                    }
+                    Ok(common::ok_results(&calls))
+                })
+            }
+        }));
+        let harness = Harness::start(&config, {
+            let provider = Arc::clone(&provider);
+            let executor = Arc::clone(&executor);
+            move |root, providers, _tools| {
+                providers.declare_provider(as_provider(provider));
+                root.register_service::<dyn rcode_protocol::ToolExecutor>(as_executor(executor))
+                    .unwrap();
+            }
+        })
+        .await;
+        let pre_hook_status = Arc::new(Mutex::new(None::<TurnCompletionStatus>));
+        harness
+            .root
+            .hooks()
+            .register(
+                &hooks::AGENT_AFTER_SUBAGENT_COMPLETE,
+                0,
+                {
+                    let pre_hook_status = Arc::clone(&pre_hook_status);
+                    move |_scope: &Scope, payload: &mut SubagentResultHookPayload| {
+                        *pre_hook_status.lock().unwrap() = Some(payload.result.status);
+                        payload.result.status = TurnCompletionStatus::Failed;
+                        Box::pin(async { Ok(HookOutcome::Continue) })
+                    }
+                },
+            )
+            .unwrap();
+
+        let session = harness.create_session().await;
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        let mut messages = harness.subscribe(&topics::OPERATION_MESSAGE);
+        let source = OperationSource::cli(true);
+        let operation_id = common::operation_id();
+        harness
+            .publish(
+                &topics::SESSION_TURN_SUBMITTED,
+                TurnSubmittedEvent {
+                    session_id: session.session_id.clone(),
+                    turn_id: TurnId::new("hook-failure"),
+                    input: "parent task".to_string(),
+                    source_frontend: "test".to_string(),
+                    source,
+                    operation_id: Some(operation_id.clone()),
+                },
+            )
+            .await;
+
+        let parent_done =
+            Harness::next_completion(&mut completed, &TurnId::new("hook-failure")).await;
+        assert_eq!(parent_done.status, TurnCompletionStatus::Completed);
+        assert_eq!(
+            *pre_hook_status.lock().unwrap(),
+            Some(TurnCompletionStatus::Completed)
+        );
+        let child_result = child_result
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("completed child result");
+        assert_eq!(child_result.status, TurnCompletionStatus::Failed);
+        assert_eq!(child_result.output, "private child answer");
+
+        let failure = tokio::time::timeout(
+            std::time::Duration::from_millis(300),
+            messages.recv(),
+        )
+        .await
+        .expect("post-hook child failure diagnostic arrives")
+        .expect("operation message receiver remains open");
+        assert_eq!(failure.payload.operation_id, Some(operation_id));
+        assert_eq!(failure.payload.source, source);
+        assert_eq!(failure.payload.status, ActivityStatus::Failed);
+        let summary = failure.payload.content.to_ascii_lowercase();
+        assert!(!summary.contains(&child_result.child_agent_id.0.to_ascii_lowercase()));
+        assert!(summary.contains("child"));
+        assert!(summary.contains("fail"));
+        assert!(!summary.contains("private hook task"));
+        assert!(!summary.contains("private child answer"));
+        tokio::select! {
+            biased;
+            _ = messages.recv() => panic!("child failure emitted multiple operation messages"),
+            _ = tokio::task::yield_now() => {}
+        }
+        harness.stop().await;
+    })
+    .await;
+}
+
+
+#[tokio::test]
+async fn dropping_started_child_during_completion_hook_settles_cancellation_feedback() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "fake".to_string(),
+            stream_responses: false,
+            ..AgentRuntimeConfig::default()
+        };
+        let hook_started = Gate::new();
+        let hook_dropped = Gate::new();
+        let hold_hook = Gate::new();
+        let pre_hook_status = Arc::new(Mutex::new(None::<TurnCompletionStatus>));
+        let hook_child_id = Arc::new(Mutex::new(None::<AgentId>));
+        let provider = FakeProvider::new(
+            "fake",
+            Arc::new(
+                |scope: Scope,
+                 _request: LlmRequest,
+                 _index: usize|
+                 -> BoxFuture<'static, CoreResult<LlmResponse>> {
+                    let depth = scope
+                        .get_inherited(&keys::AGENT_CONTEXT)
+                        .expect("agent context lookup")
+                        .expect("agent context")
+                        .depth;
+                    Box::pin(async move {
+                        Ok(if depth == 0 {
+                            common::tool_response(
+                                "delegating",
+                                vec![common::tool_call("hook-cancel", "delegate", &[])],
+                            )
+                        } else {
+                            common::text_response("private child answer")
+                        })
+                    })
+                },
+            ),
+        );
+        let executor = FakeExecutor::new(Arc::new(
+            move |scope: Scope,
+                  _batch_id: String,
+                  calls: Vec<ToolCallRequest>|
+                  -> BoxFuture<'static, CoreResult<Vec<ToolCallResult>>> {
+                Box::pin(async move {
+                    let context = scope
+                        .get_inherited(&keys::AGENT_CONTEXT)?
+                        .expect("agent context");
+                    if context.depth == 0 {
+                        let spawner = scope.require_service::<dyn SubagentSpawner>()?;
+                        spawner
+                            .run_subagent(
+                                &scope,
+                                None,
+                                subagent_spec(
+                                    "private cancellation hook task",
+                                    ContextMode::Isolated,
+                                ),
+                            )
+                            .await?;
+                    }
+                    Ok(common::ok_results(&calls))
+                })
+            },
+        ));
+        let store = MemoryStore::new();
+        let harness = Harness::start(&config, {
+            let provider = Arc::clone(&provider);
+            let executor = Arc::clone(&executor);
+            let store = Arc::clone(&store);
+            move |root, providers, _tools| {
+                providers.declare_provider(as_provider(provider));
+                root.register_service::<dyn rcode_protocol::ToolExecutor>(as_executor(executor))
+                    .unwrap();
+                root.register_service::<dyn SessionStore>(as_store(store))
+                    .unwrap();
+            }
+        })
+        .await;
+        harness
+            .root
+            .hooks()
+            .register(
+                &hooks::AGENT_AFTER_SUBAGENT_COMPLETE,
+                0,
+                {
+                    let hook_started = hook_started.clone();
+                    let hook_dropped = hook_dropped.clone();
+                    let hold_hook = hold_hook.clone();
+                    let pre_hook_status = Arc::clone(&pre_hook_status);
+                    let hook_child_id = Arc::clone(&hook_child_id);
+                    move |_scope: &Scope, payload: &mut SubagentResultHookPayload| {
+                        let hook_started = hook_started.clone();
+                        let hook_dropped = hook_dropped.clone();
+                        let hold_hook = hold_hook.clone();
+                        let pre_hook_status = Arc::clone(&pre_hook_status);
+                        let hook_child_id = Arc::clone(&hook_child_id);
+                        let child_id = payload.result.child_agent_id.clone();
+                        let status = payload.result.status.clone();
+                        Box::pin(async move {
+                            *pre_hook_status.lock().unwrap() = Some(status);
+                            *hook_child_id.lock().unwrap() = Some(child_id);
+                            let _drop_signal = OpenGateOnDrop(hook_dropped);
+                            hook_started.open();
+                            hold_hook.wait().await;
+                            Ok(HookOutcome::Continue)
+                        })
+                    }
+                },
+            )
+            .unwrap();
+
+        let session = harness.create_session().await;
+        let mut turns_completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        let mut subagents_completed = harness.subscribe(&topics::AGENT_SUBAGENT_COMPLETED);
+        let mut llm_responses = harness.subscribe(&topics::LLM_RESPONSE_COMPLETED);
+        let mut messages = harness.subscribe(&topics::OPERATION_MESSAGE);
+        let mut tool_calls = harness.observe(&topics::TOOL_CALL_COMPLETED);
+        let mut tool_batches = harness.observe(&topics::TOOL_BATCH_COMPLETED);
+        let source = OperationSource::cli(true);
+        let operation_id = common::operation_id();
+        let releases_before = store.lease_releases();
+        harness
+            .publish(
+                &topics::SESSION_TURN_SUBMITTED,
+                TurnSubmittedEvent {
+                    session_id: session.session_id.clone(),
+                    turn_id: TurnId::new("hook-cancel-turn"),
+                    input: "parent task".to_string(),
+                    source_frontend: "test".to_string(),
+                    source,
+                    operation_id: Some(operation_id.clone()),
+                },
+            )
+            .await;
+
+        hook_started.wait().await;
+        assert_eq!(
+            *pre_hook_status.lock().unwrap(),
+            Some(TurnCompletionStatus::Completed)
+        );
+        assert_eq!(store.lease_releases(), releases_before);
+        assert_eq!(
+            llm_responses.recv().await.expect("parent model response").payload.message.content,
+            "delegating"
+        );
+        assert_eq!(
+            llm_responses.recv().await.expect("child model response").payload.message.content,
+            "private child answer"
+        );
+
+        assert!(harness
+            .controller
+            .cancel_turn(
+                common::operation_context(),
+                &session.session_id,
+                Some(&TurnId::new("hook-cancel-turn")),
+            )
+            .await
+            .expect("cancel parent turn")
+            .outcome
+            .accepted);
+        hook_dropped.wait().await;
+        let cancelled =
+            Harness::next_completion(&mut turns_completed, &TurnId::new("hook-cancel-turn"))
+                .await;
+        assert_eq!(cancelled.status, TurnCompletionStatus::Cancelled);
+        assert_eq!(cancelled.operation_id, Some(operation_id.clone()));
+        assert_eq!(store.lease_releases(), releases_before + 1);
+
+        let diagnostic = tokio::time::timeout(
+            std::time::Duration::from_millis(300),
+            messages.recv(),
+        )
+        .await
+        .expect("lease-held cancellation diagnostic arrives")
+        .expect("operation message receiver remains open");
+        assert_eq!(diagnostic.payload.operation_id, Some(operation_id));
+        assert_eq!(diagnostic.payload.source, source);
+        assert_eq!(diagnostic.payload.status, ActivityStatus::Cancelled);
+        let summary = diagnostic.payload.content.to_ascii_lowercase();
+        assert!(summary.contains("child"));
+        assert!(summary.contains("cancel"));
+        assert!(!summary.contains("private cancellation hook task"));
+        assert!(!summary.contains("private child answer"));
+        let child_id = hook_child_id
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("started child's structured ID");
+        assert!(!summary.contains(&child_id.0.to_ascii_lowercase()));
+
+        tokio::select! {
+            biased;
+            _ = subagents_completed.recv() => panic!("abandoned child emitted a completion event"),
+            _ = llm_responses.recv() => panic!("cancellation invented another model terminal"),
+            _ = tool_calls.recv() => panic!("cancellation invented a tool-call terminal"),
+            _ = tool_batches.recv() => panic!("cancellation invented a tool-batch terminal"),
+            _ = messages.recv() => panic!("abandoned child emitted multiple diagnostics"),
+            _ = tokio::task::yield_now() => {}
+        }
         harness.stop().await;
     })
     .await;

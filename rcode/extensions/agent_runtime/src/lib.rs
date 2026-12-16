@@ -309,8 +309,7 @@ mod tests {
     use rcode_core::{CheckpointParticipant, ConfigDocument, Extension, HookOutcome};
     use rcode_protocol::{
         hooks, AgentId, ContextMode, DialogMessage, FinishReason, LlmResponse, OperationContext,
-        OperationIdIssuer, SessionController, SessionMeta, SubagentSpec, SubagentSpawner,
-        TokenUsage, ToolCallRequest, ToolCallResult, ToolExecutor, TurnCompletionStatus, TurnId,
+        OperationIdIssuer, OperationSource, SessionController, SessionMeta, SubagentSpec,
     };
     use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -347,7 +346,7 @@ mod tests {
             .expect("session controller");
         assert!(matches!(
             early_controller
-                .create_session(test_operation(&root), None, Vec::new(), BTreeMap::new())
+                .create_session(test_operation(&root), None, Vec::new(), BTreeMap::new(), None)
                 .await,
             Err(CoreError::InvalidLifecycleState { .. })
         ));
@@ -356,7 +355,7 @@ mod tests {
             .require_service::<dyn SessionController>()
             .expect("session controller");
         let session = controller
-            .create_session(test_operation(&root), None, Vec::new(), BTreeMap::new())
+            .create_session(test_operation(&root), None, Vec::new(), BTreeMap::new(), None)
             .await
             .expect("create session")
             .outcome;
@@ -514,6 +513,7 @@ mod tests {
                     turn_id: turn_id.clone(),
                     input: "pre-seal".to_string(),
                     source_frontend: "test".to_string(),
+                    source: OperationSource::Internal,
                     operation_id: None,
                 },
             )
@@ -598,6 +598,7 @@ mod tests {
                     turn_id: TurnId::new("post-fence-turn"),
                     input: "post-fence".to_string(),
                     source_frontend: "test".to_string(),
+                    source: OperationSource::Internal,
                     operation_id: None,
                 },
             )
@@ -671,6 +672,7 @@ mod tests {
                     turn_id: turn_id.clone(),
                     input: "race".to_string(),
                     source_frontend: "test".to_string(),
+                    source: OperationSource::Internal,
                     operation_id: None,
                 },
             )
@@ -754,6 +756,7 @@ mod tests {
                     turn_id: TurnId::new("post-fence-turn"),
                     input: "post-fence".to_string(),
                     source_frontend: "test".to_string(),
+                    source: OperationSource::Internal,
                     operation_id: None,
                 },
             )
@@ -901,6 +904,7 @@ mod tests {
                     turn_id: turn_id.clone(),
                     input: "combined-input".to_string(),
                     source_frontend: "test".to_string(),
+                    source: OperationSource::Internal,
                     operation_id: None,
                 },
             )
@@ -1006,6 +1010,7 @@ mod tests {
                     turn_id: parent_turn.clone(),
                     input: "parent-input".to_string(),
                     source_frontend: "test".to_string(),
+                    source: OperationSource::Internal,
                     operation_id: None,
                 },
             )

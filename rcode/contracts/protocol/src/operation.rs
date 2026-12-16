@@ -2,7 +2,7 @@
 //!
 //! Spec: PROTO-API-12
 
-use crate::SessionId;
+use crate::{topics, SessionId};
 use rcode_core::{CoreError, CoreResult};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -17,6 +17,132 @@ impl OperationId {
     /// Returns the opaque serialized identity without interpreting it.
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OperationSourceIdentity {
+    Internal,
+    Watcher,
+    Signal,
+    Tui(u64),
+    Plain(u64),
+    Rpc(u64),
+}
+
+/// Identifies the trusted frontend or non-user trigger that initiated an operation.
+///
+/// Instance identities are process-local and are allocated only by the frontend constructors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OperationSource(OperationSourceIdentity);
+
+static NEXT_OPERATION_SOURCE_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_operation_source_id() -> u64 {
+    NEXT_OPERATION_SOURCE_ID
+        .try_update(
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+            |next| next.checked_add(1),
+        )
+        .expect("operation source identity space exhausted")
+}
+
+#[allow(non_upper_case_globals)]
+impl OperationSource {
+    pub const Internal: Self = Self(OperationSourceIdentity::Internal);
+    pub const Watcher: Self = Self(OperationSourceIdentity::Watcher);
+    pub const Signal: Self = Self(OperationSourceIdentity::Signal);
+
+    /// Allocates a fresh identity for one CLI frontend instance.
+    pub fn cli(tui: bool) -> Self {
+        let identity = next_operation_source_id();
+        Self(if tui {
+            OperationSourceIdentity::Tui(identity)
+        } else {
+            OperationSourceIdentity::Plain(identity)
+        })
+    }
+
+    /// Allocates a fresh identity for one RPC connection.
+    pub fn rpc() -> Self {
+        Self(OperationSourceIdentity::Rpc(next_operation_source_id()))
+    }
+
+    /// Returns the stable frontend or trigger kind.
+    pub fn kind(&self) -> &'static str {
+        match self.0 {
+            OperationSourceIdentity::Tui(_) => "tui",
+            OperationSourceIdentity::Plain(_) => "plain",
+            OperationSourceIdentity::Rpc(_) => "rpc",
+            OperationSourceIdentity::Watcher => "watcher",
+            OperationSourceIdentity::Signal => "signal",
+            OperationSourceIdentity::Internal => "internal",
+        }
+    }
+}
+
+impl Default for OperationSource {
+    fn default() -> Self {
+        Self::Internal
+    }
+}
+
+impl std::fmt::Display for OperationSource {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            OperationSourceIdentity::Tui(identity) => write!(formatter, "tui:{identity:016x}"),
+            OperationSourceIdentity::Plain(identity) => {
+                write!(formatter, "plain:{identity:016x}")
+            }
+            OperationSourceIdentity::Rpc(identity) => write!(formatter, "rpc:{identity:016x}"),
+            OperationSourceIdentity::Watcher => formatter.write_str("watcher"),
+            OperationSourceIdentity::Signal => formatter.write_str("signal"),
+            OperationSourceIdentity::Internal => formatter.write_str("internal"),
+        }
+    }
+}
+
+/// A concise user-facing outcome for an operation or background trigger.
+#[derive(Debug, Clone)]
+pub struct OperationMessage {
+    pub operation_id: Option<OperationId>,
+    pub source: OperationSource,
+    pub status: ActivityStatus,
+    pub content: String,
+}
+
+impl OperationMessage {
+    /// Creates a message for a background trigger without an operation correlation ID.
+    pub fn background(
+        source: OperationSource,
+        status: ActivityStatus,
+        content: String,
+    ) -> Self {
+        Self {
+            operation_id: None,
+            source,
+            status,
+            content,
+        }
+    }
+
+    /// Publishes this message once to the process-wide event bus.
+    pub async fn publish(self, root: &rcode_core::Scope) -> CoreResult<()> {
+        let source = self.source.to_string();
+        let correlation_id = self
+            .operation_id
+            .as_ref()
+            .map(|operation_id| operation_id.as_str().to_owned());
+        root.event_bus()
+            .publish(
+                &topics::OPERATION_MESSAGE,
+                root,
+                source,
+                correlation_id,
+                self,
+            )
+            .await
+            .map(|_| ())
     }
 }
 
@@ -95,6 +221,7 @@ struct ReloadTerminalRoute {
 /// reload route but never inherit completion authority.
 pub struct OperationContext {
     operation_id: OperationId,
+    source: OperationSource,
     completion: Option<ActivityCompletionPermit>,
     reload_terminal: Option<Arc<ReloadTerminalRoute>>,
 }
@@ -105,8 +232,10 @@ impl OperationContext {
         Self {
             completion: Some(ActivityCompletionPermit {
                 operation_id: operation_id.clone(),
+                source: OperationSource::Internal,
             }),
             operation_id,
+            source: OperationSource::Internal,
             reload_terminal: None,
         }
     }
@@ -119,8 +248,10 @@ impl OperationContext {
         Self {
             completion: Some(ActivityCompletionPermit {
                 operation_id: operation_id.clone(),
+                source: OperationSource::Internal,
             }),
             operation_id,
+            source: OperationSource::Internal,
             reload_terminal: Some(Arc::new(ReloadTerminalRoute {
                 observer: reserved_slot,
                 attempted: AtomicBool::new(false),
@@ -132,6 +263,19 @@ impl OperationContext {
     pub fn operation_id(&self) -> &OperationId {
         &self.operation_id
     }
+    /// Sets the trusted initiating frontend or trigger for this context.
+    pub fn with_source(mut self, source: OperationSource) -> Self {
+        self.source = source;
+        if let Some(completion) = &mut self.completion {
+            completion.source = source;
+        }
+        self
+    }
+
+    /// Returns the trusted initiating frontend or trigger.
+    pub fn source(&self) -> OperationSource {
+        self.source
+    }
 
     /// Returns true only for the context that owns the outer completion permit.
     pub fn is_completion_owner(&self) -> bool {
@@ -142,6 +286,7 @@ impl OperationContext {
     pub fn nested(&self) -> Self {
         Self {
             operation_id: self.operation_id.clone(),
+            source: self.source,
             completion: None,
             reload_terminal: self.reload_terminal.as_ref().map(Arc::clone),
         }
@@ -184,6 +329,7 @@ impl OperationContext {
 #[must_use]
 pub struct ActivityCompletionPermit {
     operation_id: OperationId,
+    source: OperationSource,
 }
 
 impl ActivityCompletionPermit {
@@ -200,6 +346,29 @@ impl ActivityCompletionPermit {
             status,
             session_id,
         }
+    }
+    /// Builds the completion fact and primary user-facing message for this operation.
+    pub fn into_message_and_event(
+        self,
+        kind: String,
+        status: ActivityStatus,
+        session_id: Option<SessionId>,
+        content: String,
+    ) -> (OperationMessage, ActivityCompletedEvent) {
+        let operation_id = self.operation_id;
+        let message = OperationMessage {
+            operation_id: Some(operation_id.clone()),
+            source: self.source,
+            status,
+            content,
+        };
+        let event = ActivityCompletedEvent {
+            operation_id,
+            kind,
+            status,
+            session_id,
+        };
+        (message, event)
     }
 }
 

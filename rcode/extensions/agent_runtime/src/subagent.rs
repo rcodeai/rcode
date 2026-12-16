@@ -21,11 +21,11 @@ use rcode_protocol::hooks;
 use rcode_protocol::keys;
 use rcode_protocol::topics;
 use rcode_protocol::{
-    AgentContextState, AgentId, AgentMailbox, ChildConversation, ContextMode, ModelSpec,
-    SessionId, SessionModelConfig, SubagentCompletedEvent, SubagentResult,
-    SubagentResultHookPayload, SubagentRoleInfo, SubagentSpawnHookPayload, SubagentSpawner,
-    SubagentSpec, TurnCompletionStatus, TurnId, TurnMetricsView, TurnState, WorkspacePolicy,
-    validate_tool_history,
+    ActivityStatus, AgentContextState, AgentId, AgentMailbox, ChildConversation, ContextMode,
+    ModelSpec, OperationId, OperationMessage, OperationSource, SessionId, SessionModelConfig,
+    SubagentCompletedEvent, SubagentResult, SubagentResultHookPayload, SubagentRoleInfo,
+    SubagentSpawnHookPayload, SubagentSpawner, SubagentSpec, ToolFeedback, TurnCompletionStatus,
+    TurnId, TurnMetricsRecord, TurnMetricsView, TurnState, WorkspacePolicy, validate_tool_history,
 };
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -34,6 +34,10 @@ use uuid::Uuid;
 
 #[async_trait]
 impl SubagentSpawner for RuntimeServiceBinding {
+    fn failure_feedback(&self) -> ToolFeedback {
+        ToolFeedback::Delegated
+    }
+
     /// Lists configured roles only after startup validation has frozen configuration metadata.
     fn available_roles(&self) -> Vec<SubagentRoleInfo> {
         let Ok(runtime) = self.upgrade_for_roles() else {
@@ -120,9 +124,10 @@ impl RuntimeCore {
                     "subagent spawn requires an inherited agent context scope".to_string(),
                 )
             })?;
-        let operation_id = parent_scope
-            .service::<TurnOperationContext>()
-            .and_then(|context| context.0.clone());
+        let operation_context = parent_scope.service::<TurnOperationContext>();
+        let (operation_id, source) = operation_context
+            .map(|context| (context.operation_id.clone(), context.source))
+            .unwrap_or((None, OperationSource::Internal));
         let session = {
             let sessions = lock_or_recover(&self.sessions);
             sessions.get(&parent.session_id).cloned().ok_or_else(|| {
@@ -407,6 +412,16 @@ impl RuntimeCore {
             agent_id: child_agent_id.clone(),
             registered: true,
         };
+
+        let child_feedback = settlement.enroll_child_diagnostic(
+            &child_scope,
+            OperationMessage {
+                operation_id: operation_id.clone(),
+                source,
+                status: ActivityStatus::Cancelled,
+                content: "Child cancelled".to_string(),
+            },
+        );
         self.publish_logged(
             &child_scope,
             &topics::AGENT_SUBAGENT_SPAWNED,
@@ -472,7 +487,7 @@ impl RuntimeCore {
             }
             None => run.await,
         };
-        if let Err(error) = settlement.settle_scope_tree(&turn_scope).await {
+        if let Err(error) = settlement.settle_scope_tree(&turn_scope, &self.root).await {
             apply_settlement_failure(
                 &mut outcome.status,
                 &mut outcome.final_content,
@@ -487,6 +502,7 @@ impl RuntimeCore {
                 tracing::warn!("failed to record turn metrics");
             }
         }
+
 
         mailbox_guard.unregister();
         drop(permit);
@@ -515,6 +531,13 @@ impl RuntimeCore {
         result = payload.result;
         result.child_agent_id = actual_child_agent_id.clone();
 
+        child_feedback.complete(child_operation_message(
+            result.status,
+            operation_id.clone(),
+            source,
+            metrics_record.as_ref(),
+        ));
+
         self.publish_logged(
             &child_scope,
             &topics::AGENT_SUBAGENT_COMPLETED,
@@ -530,6 +553,8 @@ impl RuntimeCore {
             },
         )
         .await;
+
+        child_feedback.settle(&self.root).await;
 
         drop(claim);
         Ok(result)
@@ -601,6 +626,37 @@ fn subagent_output(outcome: &TurnOutcome) -> String {
     }
 }
 
+fn child_operation_message(
+    terminal_status: TurnCompletionStatus,
+    operation_id: Option<OperationId>,
+    source: OperationSource,
+    metrics_record: Option<&TurnMetricsRecord>,
+) -> Option<OperationMessage> {
+    let (status, label) = match terminal_status {
+        TurnCompletionStatus::Cancelled => (ActivityStatus::Cancelled, "cancelled"),
+        TurnCompletionStatus::Failed => (ActivityStatus::Failed, "failed"),
+        TurnCompletionStatus::MaxIterationsReached => {
+            (ActivityStatus::Failed, "max iterations reached")
+        }
+        TurnCompletionStatus::Completed | TurnCompletionStatus::ShortCircuited => return None,
+    };
+    let mut content = format!("Child {label}");
+    if let Some(record) = metrics_record {
+        let totals = &record.totals;
+        content.push_str(&format!(
+            " ({} responses, {} tool successes, {} tool failures)",
+            totals.completed_responses, totals.tool_successes, totals.tool_failures
+        ));
+    }
+    Some(OperationMessage {
+        operation_id,
+        source,
+        status,
+        content,
+    })
+}
+
+
 fn parse_fallback_models(models: &[String]) -> CoreResult<Vec<ModelSpec>> {
     models.iter().map(|model| ModelSpec::parse(model)).collect()
 }
@@ -667,6 +723,7 @@ fn narrow_child_workspace_policy(
     }
     let requested = WorkspacePolicy {
         ancestor_roots: Arc::from(Vec::<PathBuf>::new()),
+        base_directory: parent.base_directory.clone(),
         workspace_root: parent.workspace_root.clone(),
         default_timeout_ms: parent.default_timeout_ms,
         max_output_bytes: parent.max_output_bytes,

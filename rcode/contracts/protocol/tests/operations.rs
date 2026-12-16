@@ -1,7 +1,7 @@
 use rcode_core::Scope;
 use rcode_protocol::{
-    ActivityStatus, OperationContext, OperationId, OperationIdIssuer, ReloadTerminalEvent,
-    ReloadTerminalObserver, ReloadTerminalStatus, SessionId,
+    ActivityStatus, OperationContext, OperationId, OperationIdIssuer, OperationMessage,
+    OperationSource, ReloadTerminalEvent, ReloadTerminalObserver, ReloadTerminalStatus, SessionId,
 };
 use serde_json::Map;
 use std::collections::HashSet;
@@ -36,6 +36,44 @@ fn root_scope_shares_one_issuer_across_frontends_and_concurrent_operations() {
 }
 
 #[test]
+fn operation_sources_have_unique_instance_ids_and_stable_kinds() {
+    let tui = OperationSource::cli(true);
+    let second_tui = OperationSource::cli(true);
+    let plain = OperationSource::cli(false);
+    let rpc = OperationSource::rpc();
+    let second_rpc = OperationSource::rpc();
+    let sources = [tui, second_tui, plain, rpc, second_rpc];
+    let identities: HashSet<_> = sources
+        .iter()
+        .map(|source| source.to_string())
+        .collect();
+
+    assert_eq!(identities.len(), sources.len());
+    assert_eq!(tui.kind(), "tui");
+    assert!(tui.to_string().starts_with("tui:"));
+    assert_eq!(plain.kind(), "plain");
+    assert!(plain.to_string().starts_with("plain:"));
+    assert_eq!(rpc.kind(), "rpc");
+    assert!(rpc.to_string().starts_with("rpc:"));
+    assert_eq!(OperationSource::Watcher.kind(), "watcher");
+    assert_eq!(OperationSource::Watcher.to_string(), "watcher");
+    assert_eq!(OperationSource::Signal.kind(), "signal");
+    assert_eq!(OperationSource::Internal.kind(), "internal");
+    assert_eq!(OperationSource::Internal.to_string(), "internal");
+    assert_eq!(OperationSource::default(), OperationSource::Internal);
+
+    let background = OperationMessage::background(
+        OperationSource::Watcher,
+        ActivityStatus::Succeeded,
+        "Configuration reloaded".to_string(),
+    );
+    assert_eq!(background.operation_id, None);
+    assert_eq!(background.source, OperationSource::Watcher);
+    assert_eq!(background.status, ActivityStatus::Succeeded);
+    assert_eq!(background.content, "Configuration reloaded");
+}
+
+#[test]
 fn nested_contexts_share_identity_but_only_the_root_owns_completion() {
     let operation_id = OperationIdIssuer::new()
         .issue()
@@ -62,6 +100,42 @@ fn nested_contexts_share_identity_but_only_the_root_owns_completion() {
             Some(session_id.clone()),
         );
     assert_eq!(event.operation_id, operation_id);
+    assert_eq!(event.session_id, Some(session_id));
+}
+
+#[test]
+fn source_and_completion_authority_flow_to_the_primary_message() {
+    let operation_id = OperationIdIssuer::new()
+        .issue()
+        .expect("operation ID must be issued");
+    let source = OperationSource::rpc();
+    let root = OperationContext::new(operation_id.clone()).with_source(source);
+    let nested = root.nested().nested();
+
+    assert!(root.is_completion_owner());
+    assert_eq!(root.source(), source);
+    assert_eq!(nested.source(), source);
+    assert!(!nested.is_completion_owner());
+    assert!(nested.take_completion().is_none());
+
+    let session_id = SessionId::new("session-1");
+    let (message, event) = root
+        .take_completion()
+        .expect("only the root can take the completion permit")
+        .into_message_and_event(
+            "session.close".to_string(),
+            ActivityStatus::Succeeded,
+            Some(session_id.clone()),
+            "Closed session session-1".to_string(),
+        );
+
+    assert_eq!(message.operation_id, Some(operation_id.clone()));
+    assert_eq!(message.source, source);
+    assert_eq!(message.status, ActivityStatus::Succeeded);
+    assert_eq!(message.content, "Closed session session-1");
+    assert_eq!(event.operation_id, operation_id);
+    assert_eq!(event.kind, "session.close");
+    assert_eq!(event.status, ActivityStatus::Succeeded);
     assert_eq!(event.session_id, Some(session_id));
 }
 

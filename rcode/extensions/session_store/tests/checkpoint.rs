@@ -152,6 +152,7 @@ impl SessionController for MockController {
         _title: Option<String>,
         _tags: Vec<String>,
         _metadata: BTreeMap<String, String>,
+        _directory: Option<PathBuf>,
     ) -> CoreResult<OperationResult<SessionMeta>> {
         Err(mock_unused())
     }
@@ -257,6 +258,10 @@ fn rich_meta(session_id: &SessionId, created_at_ms: u64) -> SessionMeta {
         session_id: session_id.clone(),
         title: Some(format!("session {}", session_id.0)),
         created_at_ms,
+        directory: Some(PathBuf::from(format!(
+            "/checkpoint-workspaces/{}",
+            session_id.0
+        ))),
         tags: vec!["checkpoint".to_string(), "user-tag".to_string()],
         metadata,
         extra,
@@ -764,6 +769,12 @@ async fn memory_legacy_v1_restore_has_no_recorded_turn_metrics() {
         let snapshot = snapshot.as_object_mut().expect("session object");
         snapshot.remove("turn_metrics");
         snapshot.remove("child_conversations");
+        let meta = snapshot
+            .get_mut("meta")
+            .expect("legacy session metadata")
+            .as_object_mut()
+            .expect("legacy session metadata object");
+        assert!(meta.remove("directory").is_some(), "legacy payload fixture has a directory");
     }
     let legacy = serde_json::to_vec(&legacy).expect("serialize legacy v1 payload");
 
@@ -776,6 +787,14 @@ async fn memory_legacy_v1_restore_has_no_recorded_turn_metrics() {
     must_complete(participant(&restored).apply_restore(&restored.scope, prepared))
         .await
         .expect("apply legacy v1 payload");
+    assert_eq!(
+        must_complete(restored.store.load_session(&session))
+            .await
+            .expect("load legacy-restored session")
+            .directory,
+        None,
+        "a legacy checkpoint without a directory remains unset"
+    );
 
     let lease = must_complete(restored.store.lease_session(&session))
         .await

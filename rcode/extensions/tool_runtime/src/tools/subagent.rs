@@ -364,7 +364,11 @@ async fn run_subagent(
         | TurnCompletionStatus::Failed
         | TurnCompletionStatus::MaxIterationsReached => {
             let diagnostic = policy::tool_error(body.clone());
-            Ok(SubagentToolOutcome::ChildFailure { body, diagnostic })
+            Ok(SubagentToolOutcome::ChildFailure {
+                body,
+                diagnostic,
+                feedback: spawner.failure_feedback(),
+            })
         }
     }
 }

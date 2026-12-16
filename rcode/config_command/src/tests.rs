@@ -10,7 +10,7 @@ use rcode_core::{ConfigDocument, ConfigResolutionContext};
 use rcode_protocol::{
     command_input_policy, CommandHistory, CommandInputPolicy, CommandInvocation, CommandKind,
     CommandOutput, CommandRegistry, CommandSpec, OperationContext, OperationId, OperationIdIssuer,
-    PresentationTarget, SegmentedCandidate, SharedCommand,
+    OperationSource, PresentationTarget, SegmentedCandidate, SharedCommand,
 };
 use std::future::Future;
 use std::sync::{Arc, Mutex};
@@ -182,33 +182,51 @@ fn quoted_paths_keep_utf8_boundaries_and_escape_static_controls() {
 }
 
 #[test]
-fn trusted_registry_fallback_preserves_shared_commands_and_hides_callers() {
+fn registry_snapshot_preserves_routes_and_adds_an_unclaimed_config_fallback() {
     let registry = CommandRegistry::new();
     registry
         .register(Arc::new(TestSharedCommand { spec: visible_spec() }))
         .unwrap();
-    register_config_command(&registry).unwrap();
 
-    let trusted = command_registry(Some(&registry), true).unwrap();
-    assert!(trusted.get("/visible").is_some());
-    assert!(trusted.get("/config").is_some());
+    let effective = command_registry(Some(&registry)).unwrap();
+    assert!(effective.get("/help").is_some());
+    assert!(effective.get("/visible").is_some());
+    assert!(effective.get("/config").is_some());
 
-    let untrusted = command_registry(Some(&registry), false).unwrap();
-    assert!(untrusted.get("/visible").is_some());
-    assert!(untrusted.get("/config").is_none());
-    assert!(!untrusted.specs().iter().any(|spec| spec.name == "/config"));
+    let mut late_spec = visible_spec();
+    late_spec.name = "/late".to_string();
+    late_spec.usage = "/late".to_string();
+    registry
+        .register(Arc::new(TestSharedCommand { spec: late_spec }))
+        .unwrap();
+    assert!(effective.get("/late").is_none());
 
-    let fallback = command_registry(None, true).unwrap();
+    let fallback = command_registry(None).unwrap();
     assert!(fallback.get("/help").is_some());
     assert!(fallback.get("/config").is_some());
-    let untrusted_fallback = command_registry(None, false).unwrap();
-    assert!(untrusted_fallback.get("/help").is_some());
-    assert!(untrusted_fallback.get("/config").is_none());
+
+    let registered = CommandRegistry::new();
+    register_config_command(&registered).unwrap();
+    registered
+        .register(Arc::new(TestSharedCommand { spec: visible_spec() }))
+        .unwrap();
+    let effective = command_registry(Some(&registered)).unwrap();
+    assert!(effective.get("/visible").is_some());
+    assert!(effective.get("/config").is_some());
+    assert_eq!(
+        effective
+            .specs()
+            .iter()
+            .filter(|spec| spec.name == "/config")
+            .count(),
+        1
+    );
 }
 
 #[test]
 fn confirmation_is_private_one_shot_and_forwards_the_loader_operation_id() {
     let operation_id = OperationIdIssuer::new().issue().unwrap();
+    let source = OperationSource::rpc();
     let editor = SaveEditor::new(operation_id.clone());
     let state = Arc::clone(&editor.state);
     let scope = rcode_core::Scope::new_root(ConfigDocument::new());
@@ -216,7 +234,7 @@ fn confirmation_is_private_one_shot_and_forwards_the_loader_operation_id() {
         .register_service::<dyn ConfigEditor>(Arc::new(editor))
         .unwrap();
     let command = ConfigCommand::new();
-    let mut caller = CommandCaller::default();
+    let mut caller = CommandCaller::with_source(source);
 
     let preview = execute_line(&command, &scope, &mut caller, "/config save");
     assert_eq!(preview.operation_id, None);
@@ -232,7 +250,9 @@ fn confirmation_is_private_one_shot_and_forwards_the_loader_operation_id() {
     let repeated = execute_line(&command, &scope, &mut caller, "/config save confirm");
     assert_eq!(repeated.operation_id, None);
     assert_eq!(repeated.output.content, "No save confirmation is pending.");
-    assert_eq!(state.lock().unwrap().calls, 2);
+    let state = state.lock().unwrap();
+    assert_eq!(state.calls, 2);
+    assert_eq!(state.save_sources, vec![source, source]);
 }
 
 #[test]
@@ -257,8 +277,9 @@ fn confirmation_is_discarded_by_a_superseding_config_action() {
     assert_eq!(state.lock().unwrap().calls, 1);
 }
 #[test]
-fn set_forwards_decoded_path_and_raw_toml_but_returns_only_fixed_feedback() {
+fn set_forwards_decoded_path_raw_toml_and_caller_source_but_returns_only_fixed_feedback() {
     let operation_id = OperationIdIssuer::new().issue().unwrap();
+    let source = OperationSource::rpc();
     let editor = SaveEditor::new(operation_id.clone());
     let state = Arc::clone(&editor.state);
     let scope = rcode_core::Scope::new_root(ConfigDocument::new());
@@ -266,7 +287,7 @@ fn set_forwards_decoded_path_and_raw_toml_but_returns_only_fixed_feedback() {
         .register_service::<dyn ConfigEditor>(Arc::new(editor))
         .unwrap();
     let command = ConfigCommand::new();
-    let mut caller = CommandCaller::default();
+    let mut caller = CommandCaller::with_source(source);
     let input = r#"/config set "providers.\"a.b\"" { token = "TOPSECRET" }"#;
     let result = execute_line(&command, &scope, &mut caller, input);
 
@@ -279,12 +300,34 @@ fn set_forwards_decoded_path_and_raw_toml_but_returns_only_fixed_feedback() {
         state
             .set_args
             .as_ref()
-            .map(|(path, value)| (path.as_str(), value.as_str())),
+            .map(|(path, value, _)| (path.as_str(), value.as_str())),
         Some((
             r#"providers."a.b""#,
             r#"{ token = "TOPSECRET" }"#,
         ))
     );
+    assert_eq!(
+        state.set_args.as_ref().map(|(_, _, source)| *source),
+        Some(source)
+    );
+}
+
+#[test]
+fn unset_forwards_the_callers_source() {
+    let source = OperationSource::rpc();
+    let editor = SaveEditor::new(OperationIdIssuer::new().issue().unwrap());
+    let state = Arc::clone(&editor.state);
+    let scope = rcode_core::Scope::new_root(ConfigDocument::new());
+    scope
+        .register_service::<dyn ConfigEditor>(Arc::new(editor))
+        .unwrap();
+    let command = ConfigCommand::new();
+    let mut caller = CommandCaller::with_source(source);
+
+    let result = execute_line(&command, &scope, &mut caller, "/config unset providers.token");
+
+    assert_eq!(result.output.content, "Configuration value was rejected.");
+    assert_eq!(state.lock().unwrap().unset_source, Some(source));
 }
 
 
@@ -415,7 +458,9 @@ struct SaveEditorState {
     confirmation_key: Option<SaveConfirmationKey>,
     calls: usize,
     operation_id: OperationId,
-    set_args: Option<(String, String)>,
+    set_args: Option<(String, String, OperationSource)>,
+    unset_source: Option<OperationSource>,
+    save_sources: Vec<OperationSource>,
 }
 
 impl SaveEditor {
@@ -426,6 +471,8 @@ impl SaveEditor {
                 calls: 0,
                 operation_id,
                 set_args: None,
+                unset_source: None,
+                save_sources: Vec::new(),
             })),
         }
     }
@@ -451,19 +498,26 @@ impl ConfigEditor for SaveEditor {
         &'a self,
         path: String,
         raw_toml_value: String,
+        source: OperationSource,
     ) -> EditorMutationFuture<'a, rcode_config_contract::EditOutcome> {
         let state = Arc::clone(&self.state);
         Box::pin(async move {
             let mut state = state.lock().unwrap();
-            state.set_args = Some((path, raw_toml_value));
+            state.set_args = Some((path, raw_toml_value, source));
             EditorReply {
                 operation_id: Some(state.operation_id.clone()),
                 outcome: Err(EditorError::InvalidInput),
             }
         })
     }
-    fn unset<'a>(&'a self, _path: String) -> EditorMutationFuture<'a, rcode_config_contract::EditOutcome> {
-        Box::pin(async {
+    fn unset<'a>(
+        &'a self,
+        _path: String,
+        source: OperationSource,
+    ) -> EditorMutationFuture<'a, rcode_config_contract::EditOutcome> {
+        let state = Arc::clone(&self.state);
+        Box::pin(async move {
+            state.lock().unwrap().unset_source = Some(source);
             EditorReply {
                 operation_id: None,
                 outcome: Err(EditorError::InvalidInput),
@@ -474,11 +528,13 @@ impl ConfigEditor for SaveEditor {
     fn save<'a>(
         &'a self,
         confirmation: Option<rcode_config_contract::SaveConfirmation>,
+        source: OperationSource,
     ) -> EditorMutationFuture<'a, rcode_config_contract::SaveOutcome> {
         let state = Arc::clone(&self.state);
         Box::pin(async move {
             let mut state = state.lock().unwrap();
             state.calls += 1;
+            state.save_sources.push(source);
             match confirmation {
                 None => {
                     let (token, key) = rcode_config_contract::SaveConfirmation::issue();
@@ -521,6 +577,7 @@ fn visible_spec() -> CommandSpec {
         grammar: rcode_protocol::CommandGrammar {
             alternatives: vec![rcode_protocol::CommandAlternative {
                 arguments: Vec::new(),
+                options: Vec::new(),
                 input_policy: None,
             }],
         },

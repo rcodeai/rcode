@@ -10,7 +10,8 @@ use rcode_core::{
 };
 use rcode_protocol::{
     hooks, topics, AgentId, ContextMode, ParamType, SubagentResult, SubagentRoleInfo,
-    SubagentSpawner, ThinkingLevel, TokenUsage, ToolErrorHookPayload, TurnCompletionStatus,
+    SubagentSpawner, SubagentSpec, ThinkingLevel, TokenUsage, ToolErrorHookPayload, ToolFeedback,
+    TurnCompletionStatus, WorkspacePolicy,
 };
 use serde_json::json;
 use std::path::PathBuf;
@@ -18,13 +19,17 @@ use std::sync::Arc;
 use tempfile::TempDir;
 
 const SUBAGENT_ERRORS: StateKey<usize> = StateKey::new("test.subagent.errors");
+const SUBAGENT_ERROR_OUTPUT: StateKey<Option<String>> =
+    StateKey::new("test.subagent.error_output");
 
 fn count_subagent_error<'a>(
     scope: &'a Scope,
-    _payload: &'a mut ToolErrorHookPayload,
+    payload: &'a mut ToolErrorHookPayload,
 ) -> BoxFuture<'a, CoreResult<HookOutcome>> {
+    let error = payload.error.clone();
     Box::pin(async move {
         let _ = scope.update_local(&SUBAGENT_ERRORS, |count| *count += 1);
+        let _ = scope.update_local(&SUBAGENT_ERROR_OUTPUT, |output| *output = Some(error));
         Ok(HookOutcome::Continue)
     })
 }
@@ -48,6 +53,19 @@ async fn setup_with_custom(
     max_output_bytes: usize,
     enable_custom_subagent: bool,
 ) -> (TempDir, Scope, Arc<SpawnerMock>, Arc<dyn Extension>) {
+    setup_with_spawner(
+        max_output_bytes,
+        enable_custom_subagent,
+        Arc::new(SpawnerMock::default()),
+    )
+    .await
+}
+
+async fn setup_with_spawner<S: SubagentSpawner + 'static>(
+    max_output_bytes: usize,
+    enable_custom_subagent: bool,
+    spawner: Arc<S>,
+) -> (TempDir, Scope, Arc<S>, Arc<dyn Extension>) {
     let temp = TempDir::new().expect("temp dir");
     let workspace = temp.path().join("workspace");
     std::fs::create_dir(&workspace).expect("workspace dir");
@@ -59,7 +77,6 @@ async fn setup_with_custom(
             "enable_custom_subagent": enable_custom_subagent,
         }),
     )));
-    let spawner = Arc::new(SpawnerMock::default());
     let service: Arc<dyn SubagentSpawner> = spawner.clone();
     root.register_service::<dyn SubagentSpawner>(service)
         .expect("spawner service");
@@ -69,6 +86,43 @@ async fn setup_with_custom(
     let extension = init(&root).await;
     common::post_init(&extension, &root).await;
     (temp, root, spawner, extension)
+}
+
+struct DelegatedSpawner {
+    inner: Arc<SpawnerMock>,
+}
+
+#[async_trait::async_trait]
+impl SubagentSpawner for DelegatedSpawner {
+    fn failure_feedback(&self) -> ToolFeedback {
+        ToolFeedback::Delegated
+    }
+
+    async fn run_subagent(
+        &self,
+        parent_scope: &Scope,
+        captured_policy: Option<&WorkspacePolicy>,
+        spec: SubagentSpec,
+    ) -> CoreResult<SubagentResult> {
+        self.inner
+            .run_subagent(parent_scope, captured_policy, spec)
+            .await
+    }
+
+    async fn run_subagents_parallel(
+        &self,
+        parent_scope: &Scope,
+        captured_policy: Option<&WorkspacePolicy>,
+        specs: Vec<SubagentSpec>,
+    ) -> CoreResult<Vec<SubagentResult>> {
+        self.inner
+            .run_subagents_parallel(parent_scope, captured_policy, specs)
+            .await
+    }
+
+    fn available_roles(&self) -> Vec<SubagentRoleInfo> {
+        self.inner.available_roles()
+    }
 }
 
 /// Spec: TOOL-API-04
@@ -460,17 +514,47 @@ async fn subagent_statuses_map_to_success_or_error_and_preserve_the_status() {
     let (_temp, root, spawner, _extension) = setup(4_096).await;
     let caller = caller(&root);
     caller.set_local(&SUBAGENT_ERRORS, 0usize);
+    caller.set_local(&SUBAGENT_ERROR_OUTPUT, None);
+    let mut completed = caller
+        .event_bus()
+        .subscribe_observer(&topics::TOOL_CALL_COMPLETED, ScopeFilter::All)
+        .expect("call completed subscription");
 
     let cases = [
-        (TurnCompletionStatus::Completed, false, "completed"),
-        (TurnCompletionStatus::ShortCircuited, false, "short_circuited"),
-        (TurnCompletionStatus::Cancelled, true, "cancelled"),
-        (TurnCompletionStatus::Failed, true, "failed"),
-        (TurnCompletionStatus::MaxIterationsReached, true, "max_iterations_reached"),
+        (
+            TurnCompletionStatus::Completed,
+            false,
+            "completed",
+            ToolFeedback::Standard,
+        ),
+        (
+            TurnCompletionStatus::ShortCircuited,
+            false,
+            "short_circuited",
+            ToolFeedback::Standard,
+        ),
+        (
+            TurnCompletionStatus::Cancelled,
+            true,
+            "cancelled",
+            ToolFeedback::Standard,
+        ),
+        (
+            TurnCompletionStatus::Failed,
+            true,
+            "failed",
+            ToolFeedback::Standard,
+        ),
+        (
+            TurnCompletionStatus::MaxIterationsReached,
+            true,
+            "max_iterations_reached",
+            ToolFeedback::Standard,
+        ),
     ];
 
     let mut expected_errors = 0_usize;
-    for (index, (status, expects_error, label)) in cases.into_iter().enumerate() {
+    for (index, (status, expects_error, label, expected_feedback)) in cases.into_iter().enumerate() {
         preset(&spawner, status, format!("child output {index}"));
         let call_id = format!("call-{index}");
         let results = execute(
@@ -502,6 +586,10 @@ async fn subagent_statuses_map_to_success_or_error_and_preserve_the_status() {
             result.output
         );
 
+        let event = completed.recv().await.expect("tool completion event");
+        assert_eq!(event.payload.result, *result);
+        assert_eq!(event.payload.feedback, expected_feedback);
+
         if expects_error {
             expected_errors += 1;
         }
@@ -516,6 +604,81 @@ async fn subagent_statuses_map_to_success_or_error_and_preserve_the_status() {
     }
 
     assert_eq!(expected_errors, 3);
+}
+
+#[tokio::test]
+async fn delegated_spawner_owns_actual_child_failure_feedback() {
+    let delegated = Arc::new(DelegatedSpawner {
+        inner: Arc::new(SpawnerMock::default()),
+    });
+    let (_temp, root, spawner, _extension) =
+        setup_with_spawner(4_096, false, delegated).await;
+    let caller = caller(&root);
+    caller.set_local(&SUBAGENT_ERRORS, 0usize);
+    caller.set_local(&SUBAGENT_ERROR_OUTPUT, None);
+    let mut completed = caller
+        .event_bus()
+        .subscribe_observer(&topics::TOOL_CALL_COMPLETED, ScopeFilter::All)
+        .expect("call completed subscription");
+    preset(
+        &spawner.inner,
+        TurnCompletionStatus::Failed,
+        "child failure details",
+    );
+
+    let results = execute(
+        &caller,
+        vec![call(
+            "delegated-child-failure",
+            "spawn_subagent",
+            json!({ "role": "general", "task": "inspect the workspace" }),
+        )],
+    )
+    .await;
+    let result = &results[0];
+    assert!(result.is_error, "{}", result.output);
+    assert_eq!(
+        caller
+            .get_local(&SUBAGENT_ERROR_OUTPUT)
+            .expect("error output state type")
+            .expect("error output recorded"),
+        Some(result.output.clone())
+    );
+
+    let event = completed.recv().await.expect("tool completion event");
+    assert_eq!(event.payload.result, *result);
+    assert_eq!(event.payload.feedback, ToolFeedback::Delegated);
+}
+
+#[tokio::test]
+async fn pre_child_spawn_failure_uses_standard_tool_feedback() {
+    let delegated = Arc::new(DelegatedSpawner {
+        inner: Arc::new(SpawnerMock::default()),
+    });
+    let (_temp, root, spawner, _extension) =
+        setup_with_spawner(4_096, false, delegated).await;
+    let caller = caller(&root);
+    let mut completed = caller
+        .event_bus()
+        .subscribe_observer(&topics::TOOL_CALL_COMPLETED, ScopeFilter::All)
+        .expect("call completed subscription");
+    *spawner.inner.failure.lock().expect("spawner failure lock") =
+        Some("spawn was rejected".to_string());
+
+    let results = execute(
+        &caller,
+        vec![call(
+            "failed-spawn",
+            "spawn_subagent",
+            json!({ "role": "general", "task": "inspect the workspace" }),
+        )],
+    )
+    .await;
+    assert!(results[0].is_error, "{}", results[0].output);
+
+    let event = completed.recv().await.expect("tool completion event");
+    assert_eq!(event.payload.result, results[0]);
+    assert_eq!(event.payload.feedback, ToolFeedback::Standard);
 }
 
 #[tokio::test]
@@ -599,6 +762,7 @@ async fn failed_child_results_preserve_actual_id_with_minimum_budget_for_both_br
     let (_temp, root, spawner, _extension) = setup_with_custom(256, true).await;
     let caller = caller(&root);
     caller.set_local(&SUBAGENT_ERRORS, 0usize);
+    caller.set_local(&SUBAGENT_ERROR_OUTPUT, None);
     let mut completed = caller
         .event_bus()
         .subscribe_observer(&topics::TOOL_CALL_COMPLETED, ScopeFilter::All)
@@ -653,6 +817,13 @@ async fn failed_child_results_preserve_actual_id_with_minimum_budget_for_both_br
             result.output.contains(&format!("subagent status: {status_label}")),
             "{}",
             result.output
+        );
+        assert_eq!(
+            caller
+                .get_local(&SUBAGENT_ERROR_OUTPUT)
+                .expect("error output state type")
+                .expect("error output recorded"),
+            Some(result.output.clone())
         );
         assert_ne!(actual_id, "requested-target");
         assert_eq!(

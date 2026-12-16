@@ -635,6 +635,7 @@ mod tests {
         SessionMeta {
             session_id: SessionId::new(id),
             title: Some("original".to_string()),
+            directory: None,
             created_at_ms: 1,
             tags: Vec::new(),
             metadata: std::collections::BTreeMap::new(),

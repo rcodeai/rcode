@@ -29,9 +29,9 @@ use rcode_config_contract::{
     SectionNull, UnknownFields, CONFIG_CONTRACT_PRESENTATION,
 };
 use rcode_protocol::{
-    ActivityStatus, CommandContext, CommandKind, CommandRegistry, OperationContext,
-    OperationId, OperationIdIssuer, OperationReloader, ReloadTerminalEvent,
-    ReloadTerminalObserver, ReloadTerminalStatus, SafeReloadFailure,
+    ActivityStatus, CommandContext, CommandFeedback, CommandKind, CommandRegistry, CommandTerminal,
+    OperationContext, OperationId, OperationIdIssuer, OperationReloader, OperationSource,
+    ReloadTerminalEvent, ReloadTerminalObserver, ReloadTerminalStatus, SafeReloadFailure, topics,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -133,7 +133,11 @@ async fn editor_set(
     raw_toml_value: &str,
 ) -> Result<rcode_config_contract::EditOutcome, EditorError> {
     editor(harness)
-        .set(path.to_string(), raw_toml_value.to_string())
+        .set(
+            path.to_string(),
+            raw_toml_value.to_string(),
+            OperationSource::Internal,
+        )
         .await
         .outcome
 }
@@ -142,14 +146,20 @@ async fn editor_unset(
     harness: &Harness,
     path: &str,
 ) -> Result<rcode_config_contract::EditOutcome, EditorError> {
-    editor(harness).unset(path.to_string()).await.outcome
+    editor(harness)
+        .unset(path.to_string(), OperationSource::Internal)
+        .await
+        .outcome
 }
 
 async fn editor_save(
     harness: &Harness,
     confirmation: Option<SaveConfirmation>,
 ) -> Result<SaveOutcome, EditorError> {
-    editor(harness).save(confirmation).await.outcome
+    editor(harness)
+        .save(confirmation, OperationSource::Internal)
+        .await
+        .outcome
 }
 fn assert_editor_error<T>(
     result: Result<T, EditorError>,
@@ -1182,11 +1192,146 @@ async fn reload_service_returns_versions_and_reports_invalid_reloads() {
     assert_eq!(harness.scope.config().version(), 3);
 }
 
+#[tokio::test]
+async fn explicit_config_reloader_publishes_internal_success_and_failure_messages() {
+    let directory = TempDir::new().expect("unique temporary directory");
+    let config_path = directory.path().join("rcode.toml");
+    write_file(&config_path, "[demo]\nvalue = \"before\"\n");
+    let harness = init_harness(
+        MapEnvironment::new().with("RCODE_CONFIG", path_string(&config_path)),
+        json!({ "config_loader": { "watch_enabled": false, "debounce_ms": 20 } }),
+        false,
+    )
+    .await;
+    let mut messages = harness
+        .scope
+        .event_bus()
+        .subscribe_observer(&topics::OPERATION_MESSAGE, ScopeFilter::All)
+        .expect("subscribe operation.message");
+    let reloader = harness
+        .scope
+        .require_service::<dyn ConfigReloader>()
+        .expect("ConfigReloader service registered");
+
+    write_file(&config_path, "[demo]\nvalue = \"after\"\n");
+    let outcome = reloader.reload_now().await.expect("manual reload applies");
+    assert_eq!(outcome.status, ConfigReloadStatus::Applied);
+    let message = recv_event(&mut messages).await;
+    assert_eq!(message.payload.operation_id, None);
+    assert_eq!(message.payload.source, OperationSource::Internal);
+    assert_eq!(message.payload.status, ActivityStatus::Succeeded);
+    assert!(message.payload.content.contains("version 2"));
+    assert!(!message.payload.content.contains("after"));
+    let outcome = reloader
+        .reload_now()
+        .await
+        .expect("unchanged manual reload succeeds");
+    assert_eq!(outcome.status, ConfigReloadStatus::Unchanged);
+    let message = recv_event(&mut messages).await;
+    assert_eq!(message.payload.source, OperationSource::Internal);
+    assert_eq!(message.payload.status, ActivityStatus::NoOp);
+    assert!(message.payload.content.contains("version 2"));
+
+    write_file(&config_path, "[demo\nvalue = ");
+    assert!(reloader.reload_now().await.is_err());
+    let message = recv_event(&mut messages).await;
+    assert_eq!(message.payload.operation_id, None);
+    assert_eq!(message.payload.source, OperationSource::Internal);
+    assert_eq!(message.payload.status, ActivityStatus::Failed);
+    assert_eq!(message.payload.content, "Configuration reload failed");
+    assert!(!message.payload.content.contains("invalid TOML"));
+    assert!(!message.payload.content.contains(config_path.to_string_lossy().as_ref()));
+}
+
 fn registered_operation_reloader(harness: &Harness) -> Arc<dyn OperationReloader> {
     harness
         .scope
         .require_service::<dyn OperationReloader>()
         .expect("OperationReloader service registered")
+}
+
+#[tokio::test]
+async fn operation_reload_messages_are_safe_source_attributed_and_root_owned() {
+    let directory = TempDir::new().expect("unique temporary directory");
+    let config_path = directory.path().join("rcode.toml");
+    write_file(&config_path, "[demo]\nvalue = \"same\"\n");
+    let harness = init_harness(
+        MapEnvironment::new().with("RCODE_CONFIG", path_string(&config_path)),
+        json!({ "config_loader": { "watch_enabled": false, "debounce_ms": 20 } }),
+        false,
+    )
+    .await;
+    let mut messages = harness
+        .scope
+        .event_bus()
+        .subscribe_observer(&topics::OPERATION_MESSAGE, ScopeFilter::All)
+        .expect("subscribe operation.message");
+
+    let source = OperationSource::cli(false);
+    let operation_id = next_operation_id();
+    let unchanged = registered_operation_reloader(&harness)
+        .reload_operation(
+            OperationContext::new(operation_id.clone()).with_source(source),
+        )
+        .await
+        .expect("unchanged reload");
+    assert_eq!(unchanged.outcome.status, ConfigReloadStatus::Unchanged);
+    let message = recv_event(&mut messages).await;
+    assert_eq!(message.payload.operation_id, Some(operation_id));
+    assert_eq!(message.payload.source, source);
+    assert_eq!(message.payload.status, ActivityStatus::NoOp);
+    assert!(message.payload.content.contains("version 1"));
+    assert!(!message.payload.content.contains("demo.value"));
+    assert!(!message.payload.content.contains("same"));
+
+    let source = OperationSource::rpc();
+    let outer = OperationContext::new(next_operation_id()).with_source(source);
+    let nested = outer.nested();
+    assert_eq!(nested.source(), source);
+    registered_operation_reloader(&harness)
+        .reload_operation(nested)
+        .await
+        .expect("nested reload");
+    assert!(
+        messages.drain_observer_snapshot().unwrap().is_empty(),
+        "a nested reloader does not duplicate its outer owner's message"
+    );
+    assert!(outer.take_completion().is_some());
+
+    write_file(&config_path, "[demo]\nvalue = \"changed\"\n");
+    let source = OperationSource::rpc();
+    let operation_id = next_operation_id();
+    let applied = registered_operation_reloader(&harness)
+        .reload_operation(
+            OperationContext::new(operation_id.clone()).with_source(source),
+        )
+        .await
+        .expect("changed reload");
+    assert_eq!(applied.outcome.status, ConfigReloadStatus::Applied);
+    let message = recv_event(&mut messages).await;
+    assert_eq!(message.payload.operation_id, Some(operation_id));
+    assert_eq!(message.payload.source, source);
+    assert_eq!(message.payload.status, ActivityStatus::Succeeded);
+    assert!(message.payload.content.contains("version 2"));
+    assert!(!message.payload.content.contains("changed"));
+    assert!(!message.payload.content.contains(config_path.to_string_lossy().as_ref()));
+
+    write_file(&config_path, "[demo\nvalue = ");
+    let source = OperationSource::cli(true);
+    let operation_id = next_operation_id();
+    assert!(registered_operation_reloader(&harness)
+        .reload_operation(
+            OperationContext::new(operation_id.clone()).with_source(source),
+        )
+        .await
+        .is_err());
+    let message = recv_event(&mut messages).await;
+    assert_eq!(message.payload.operation_id, Some(operation_id));
+    assert_eq!(message.payload.source, source);
+    assert_eq!(message.payload.status, ActivityStatus::Failed);
+    assert_eq!(message.payload.content, "Configuration reload failed");
+    assert!(!message.payload.content.contains("invalid TOML"));
+    assert!(!message.payload.content.contains(config_path.to_string_lossy().as_ref()));
 }
 
 #[tokio::test]
@@ -1346,6 +1491,11 @@ async fn operation_reload_reports_observer_panic_as_non_attestable_failure() {
             ScopeFilter::All,
         )
         .expect("subscribe activity completion");
+    let mut messages = harness
+        .scope
+        .event_bus()
+        .subscribe_observer(&topics::OPERATION_MESSAGE, ScopeFilter::All)
+        .expect("subscribe operation.message");
     let probe = Arc::new(ReloadTerminalProbe::default());
     write_file(&config_path, "[demo]\nvalue = \"after\"\n");
     let operation_id = next_operation_id();
@@ -1376,6 +1526,14 @@ async fn operation_reload_reports_observer_panic_as_non_attestable_failure() {
     let activity = recv_event(&mut activity).await;
     assert_eq!(activity.payload.operation_id, operation_id);
     assert_eq!(activity.payload.status, ActivityStatus::Failed);
+    let message = recv_event(&mut messages).await;
+    assert_eq!(message.payload.operation_id, Some(operation_id.clone()));
+    assert_eq!(message.payload.source, OperationSource::Internal);
+    assert_eq!(message.payload.status, ActivityStatus::Failed);
+    assert!(!message.payload.content.contains("observer diagnostic"));
+    assert!(!message.payload.content.contains("test.panic"));
+    assert!(!message.payload.content.contains(config_path.to_string_lossy().as_ref()));
+    assert!(!message.payload.content.contains("after"));
 }
 
 #[tokio::test]
@@ -1420,6 +1578,8 @@ async fn reload_command_transfers_its_root_context_to_loader_once() {
         .expect("command registry registered");
     let prepared = registry.prepare("/reload").expect("prepare reload command");
     assert_eq!(prepared.kind(), CommandKind::Action);
+    assert_eq!(prepared.feedback(), CommandFeedback::OperationMessage);
+    assert_eq!(prepared.terminal(), CommandTerminal::Reload);
     let mut reloaded = harness
         .scope
         .event_bus()
@@ -1433,16 +1593,25 @@ async fn reload_command_transfers_its_root_context_to_loader_once() {
             ScopeFilter::All,
         )
         .expect("subscribe activity completion");
+    let mut messages = harness
+        .scope
+        .event_bus()
+        .subscribe_observer(&topics::OPERATION_MESSAGE, ScopeFilter::All)
+        .expect("subscribe operation.message");
     let probe = Arc::new(ReloadTerminalProbe::default());
     let operation_id = next_operation_id();
+    let source = OperationSource::cli(false);
     write_file(&config_path, "[demo]\nvalue = \"after\"\n");
     let output = registry
         .execute(
             &harness.scope,
-            Some(OperationContext::with_reload_terminal_observer(
-                operation_id.clone(),
-                probe.clone(),
-            )),
+            Some(
+                OperationContext::with_reload_terminal_observer(
+                    operation_id.clone(),
+                    probe.clone(),
+                )
+                .with_source(source),
+            ),
             &CommandContext::default(),
             prepared,
         )
@@ -1454,6 +1623,13 @@ async fn reload_command_transfers_its_root_context_to_loader_once() {
     let reloaded = recv_event(&mut reloaded).await;
     assert_eq!(reloaded.payload.previous_version, 1);
     assert_eq!(reloaded.payload.new_version, 2);
+    let message = recv_event(&mut messages).await;
+    assert_eq!(message.payload.operation_id, Some(operation_id.clone()));
+    assert_eq!(message.payload.source, source);
+    assert_eq!(message.payload.status, ActivityStatus::Succeeded);
+    assert!(message.payload.content.contains("version 2"));
+    assert!(!message.payload.content.contains("after"));
+    assert!(!message.payload.content.contains(config_path.to_string_lossy().as_ref()));
     let activity = recv_event(&mut activity).await;
     assert_eq!(activity.payload.operation_id, operation_id);
     assert_eq!(activity.payload.kind, "config.reload");
@@ -1581,12 +1757,23 @@ async fn watcher_reports_invalid_toml_and_recovers_on_next_edit() {
         .subscribe_observer(&TOPIC_CONFIG_RELOAD_FAILED, ScopeFilter::All)
         .expect("subscribe config.reload.failed");
 
+    let mut messages = harness
+        .scope
+        .event_bus()
+        .subscribe_observer(&topics::OPERATION_MESSAGE, ScopeFilter::All)
+        .expect("subscribe operation.message");
     let task = start_run(&harness).await;
     write_file(&config_path, "[demo\nvalue = ");
     let event = recv_event(&mut failed).await;
     let active_version = event.payload.active_version;
     assert!(event.payload.reason.contains("invalid TOML"));
     assert_eq!(harness.scope.config().version(), active_version);
+    let message = recv_event(&mut messages).await;
+    assert_eq!(message.payload.operation_id, None);
+    assert_eq!(message.payload.source, OperationSource::Watcher);
+    assert_eq!(message.payload.status, ActivityStatus::Failed);
+    assert_eq!(message.payload.content, "Configuration reload failed");
+    assert!(!message.payload.content.contains(config_path.to_string_lossy().as_ref()));
     assert_eq!(
         demo_value(&harness).as_deref(),
         Some("one"),
@@ -1598,6 +1785,10 @@ async fn watcher_reports_invalid_toml_and_recovers_on_next_edit() {
     let (recovered_version, _) =
         wait_for_demo_value(&harness, &mut reloaded, "recovered").await;
     assert!(recovered_version > active_version);
+    let message = recv_event(&mut messages).await;
+    assert_eq!(message.payload.source, OperationSource::Watcher);
+    assert_eq!(message.payload.status, ActivityStatus::Succeeded);
+    assert!(message.payload.content.contains(&format!("version {recovered_version}")));
 
     stop_run(&harness, task).await;
 }
@@ -1670,6 +1861,11 @@ async fn injected_signal_trigger_reloads_with_watching_disabled() {
         .event_bus()
         .subscribe_observer(&TOPIC_CONFIG_RELOADED, ScopeFilter::All)
         .expect("subscribe config.reloaded");
+    let mut messages = harness
+        .scope
+        .event_bus()
+        .subscribe_observer(&topics::OPERATION_MESSAGE, ScopeFilter::All)
+        .expect("subscribe operation.message");
 
     let task = start_run(&harness).await;
     assert!(!has_watcher(&harness), "watching is disabled in this preset");
@@ -1682,6 +1878,12 @@ async fn injected_signal_trigger_reloads_with_watching_disabled() {
         .expect("deliver reload signal");
     let event = recv_event(&mut reloaded).await;
     assert_eq!(event.payload.new_version, 2);
+    let message = recv_event(&mut messages).await;
+    assert_eq!(message.payload.operation_id, None);
+    assert_eq!(message.payload.source, OperationSource::Signal);
+    assert_eq!(message.payload.status, ActivityStatus::Succeeded);
+    assert!(message.payload.content.contains("version 2"));
+    assert!(!message.payload.content.contains("via-signal"));
     assert_eq!(
         harness
             .scope
@@ -4854,13 +5056,17 @@ async fn editor_replies_correlate_admitted_mutations_but_not_previews() {
         .expect("activity observer subscribes");
     let service = editor(&harness);
 
-    let empty = service.save(None).await;
+    let empty = service.save(None, OperationSource::Internal).await;
     assert!(empty.operation_id.is_none());
     assert!(matches!(empty.outcome, Ok(SaveOutcome::NoEntries)));
     assert!(activity.drain_observer_snapshot().unwrap().is_empty());
 
     let set = service
-        .set("demo.value".to_string(), "'temporary'".to_string())
+        .set(
+            "demo.value".to_string(),
+            "'temporary'".to_string(),
+            OperationSource::Internal,
+        )
         .await;
     let set_id = set.operation_id.expect("admitted set returns its Loader ID");
     assert_eq!(
@@ -4872,7 +5078,9 @@ async fn editor_replies_correlate_admitted_mutations_but_not_previews() {
     assert_eq!(completed[0].payload.operation_id, set_id);
     assert_eq!(completed[0].payload.status, ActivityStatus::Succeeded);
 
-    let unset = service.unset("demo.value".to_string()).await;
+    let unset = service
+        .unset("demo.value".to_string(), OperationSource::Internal)
+        .await;
     let unset_id = unset.operation_id.expect("admitted unset returns its Loader ID");
     assert_eq!(
         unset.outcome.expect("unset succeeds").reload.status,
@@ -4884,7 +5092,11 @@ async fn editor_replies_correlate_admitted_mutations_but_not_previews() {
     assert_eq!(completed[0].payload.status, ActivityStatus::Succeeded);
 
     let set = service
-        .set("demo.value".to_string(), "'temporary'".to_string())
+        .set(
+            "demo.value".to_string(),
+            "'temporary'".to_string(),
+            OperationSource::Internal,
+        )
         .await;
     let set_id = set.operation_id.expect("admitted set returns its Loader ID");
     assert_eq!(
@@ -4895,7 +5107,7 @@ async fn editor_replies_correlate_admitted_mutations_but_not_previews() {
     assert_eq!(completed.len(), 1);
     assert_eq!(completed[0].payload.operation_id, set_id);
 
-    let preview = service.save(None).await;
+    let preview = service.save(None, OperationSource::Internal).await;
     assert!(preview.operation_id.is_none());
     let SaveOutcome::ConfirmationRequired { token, warnings } =
         preview.outcome.expect("unknown fields require confirmation")
@@ -4905,7 +5117,7 @@ async fn editor_replies_correlate_admitted_mutations_but_not_previews() {
     assert!(warnings.contains(&SaveWarning::UnknownSetting));
     assert!(activity.drain_observer_snapshot().unwrap().is_empty());
 
-    let saved = service.save(Some(token)).await;
+    let saved = service.save(Some(token), OperationSource::Internal).await;
     let save_id = saved.operation_id.expect("admitted save returns its Loader ID");
     assert!(matches!(
         saved.outcome.expect("confirmed save succeeds"),
@@ -4918,6 +5130,122 @@ async fn editor_replies_correlate_admitted_mutations_but_not_previews() {
     assert_eq!(completed.len(), 1);
     assert_eq!(completed[0].payload.operation_id, save_id);
     assert_eq!(completed[0].payload.status, ActivityStatus::Succeeded);
+}
+
+#[tokio::test]
+async fn editor_mutations_publish_safe_source_attributed_success_noop_and_failure_messages() {
+    let directory = TempDir::new().expect("unique temporary directory");
+    let config_path = directory.path().join("rcode.toml");
+    write_file(&config_path, "[demo]\nvalue = 'initial'\npoison = false\n");
+    let harness = init_harness(
+        MapEnvironment::new().with("RCODE_CONFIG", path_string(&config_path)),
+        json!({ "config_loader": { "watch_enabled": false, "debounce_ms": 20 } }),
+        false,
+    )
+    .await;
+    harness
+        .scope
+        .hooks()
+        .register(&HOOK_CONFIG_VALIDATE, 5, reject_poison)
+        .expect("register validator");
+    let mut messages = harness
+        .scope
+        .event_bus()
+        .subscribe_observer(&topics::OPERATION_MESSAGE, ScopeFilter::All)
+        .expect("subscribe operation.message");
+    let service = editor(&harness);
+    let source = OperationSource::rpc();
+
+    let set = service
+        .set(
+            "demo.value".to_string(),
+            "'private-value'".to_string(),
+            source,
+        )
+        .await;
+    assert_edit_outcome(set.outcome, ConfigReloadStatus::Applied, 2);
+    let message = recv_event(&mut messages).await;
+    assert_eq!(message.payload.source, source);
+    assert_eq!(message.payload.status, ActivityStatus::Succeeded);
+    assert!(message.payload.content.contains("version 2"));
+    assert!(!message.payload.content.contains("private-value"));
+    assert!(!message.payload.content.contains(config_path.to_string_lossy().as_ref()));
+
+    let no_op = service
+        .set(
+            "demo.value".to_string(),
+            "'private-value'".to_string(),
+            source,
+        )
+        .await;
+    assert_edit_outcome(no_op.outcome, ConfigReloadStatus::Unchanged, 2);
+    let message = recv_event(&mut messages).await;
+    assert_eq!(message.payload.source, source);
+    assert_eq!(message.payload.status, ActivityStatus::NoOp);
+    assert!(message.payload.content.contains("version 2"));
+    assert!(!message.payload.content.contains("private-value"));
+
+    let unset = service
+        .unset("demo.value".to_string(), source)
+        .await;
+    assert_edit_outcome(unset.outcome, ConfigReloadStatus::Applied, 3);
+    let message = recv_event(&mut messages).await;
+    assert_eq!(message.payload.source, source);
+    assert_eq!(message.payload.status, ActivityStatus::Succeeded);
+    assert!(message.payload.content.contains("version 3"));
+    let save_source = OperationSource::cli(true);
+    let saved_set = service
+        .set(
+            "demo.value".to_string(),
+            "'private-save-value'".to_string(),
+            save_source,
+        )
+        .await;
+    assert_edit_outcome(saved_set.outcome, ConfigReloadStatus::Applied, 4);
+    let message = recv_event(&mut messages).await;
+    assert_eq!(message.payload.source, save_source);
+    assert_eq!(message.payload.status, ActivityStatus::Succeeded);
+    assert!(!message.payload.content.contains("private-save-value"));
+    assert!(message.payload.content.contains("version 4"));
+
+    let confirmation = expect_save_confirmation(
+        service
+            .save(None, save_source)
+            .await
+            .outcome
+            .expect("save preview"),
+        &[SaveWarning::UnknownSetting],
+    );
+    assert!(messages.drain_observer_snapshot().unwrap().is_empty());
+    let saved = service.save(Some(confirmation), save_source).await;
+    assert!(matches!(
+        saved.outcome.expect("confirmed save succeeds"),
+        SaveOutcome::Saved {
+            entry_count: 1,
+            saved_but_masked: 0,
+        }
+    ));
+    let message = recv_event(&mut messages).await;
+    assert!(message.payload.operation_id.is_some());
+    assert_eq!(message.payload.source, save_source);
+    assert_eq!(message.payload.status, ActivityStatus::Succeeded);
+    assert!(message.payload.content.contains("1"));
+    assert!(message.payload.content.contains("version 4"));
+    assert!(!message.payload.content.contains("private-save-value"));
+    assert!(!message.payload.content.contains(config_path.to_string_lossy().as_ref()));
+
+
+    let failed = service
+        .set("demo.poison".to_string(), "true".to_string(), source)
+        .await;
+    assert!(failed.outcome.is_err());
+    let message = recv_event(&mut messages).await;
+    assert_eq!(message.payload.source, source);
+    assert_eq!(message.payload.status, ActivityStatus::Failed);
+    assert_eq!(message.payload.content, "Configuration edit failed");
+    assert!(!message.payload.content.contains("test validator"));
+    assert!(!message.payload.content.contains("demo.poison"));
+    assert!(!message.payload.content.contains(config_path.to_string_lossy().as_ref()));
 }
 
 #[tokio::test]
@@ -4941,7 +5269,11 @@ async fn editor_save_preflight_conflict_has_no_operation_id_or_completion() {
         .expect("activity observer subscribes");
     let service = editor(&harness);
     service
-        .set("demo.value".to_string(), "'temporary'".to_string())
+        .set(
+            "demo.value".to_string(),
+            "'temporary'".to_string(),
+            OperationSource::Internal,
+        )
         .await
         .outcome
         .expect("overlay edit succeeds");
@@ -4949,7 +5281,7 @@ async fn editor_save_preflight_conflict_has_no_operation_id_or_completion() {
 
     let external_file = "[demo]\nvalue = 'external'\n";
     write_file(&config_path, external_file);
-    let conflict = service.save(None).await;
+    let conflict = service.save(None, OperationSource::Internal).await;
     assert!(conflict.operation_id.is_none());
     assert!(matches!(conflict.outcome, Err(EditorError::Conflict)));
     assert!(activity.drain_observer_snapshot().unwrap().is_empty());
@@ -4974,15 +5306,27 @@ async fn admitted_confirmed_save_conflict_correlates_with_failed_activity() {
             ScopeFilter::Exact(harness.scope.id()),
         )
         .expect("activity observer subscribes");
+    let mut messages = harness
+        .scope
+        .event_bus()
+        .subscribe_observer(&topics::OPERATION_MESSAGE, ScopeFilter::All)
+        .expect("subscribe operation.message");
     let service = editor(&harness);
     service
-        .set("demo.value".to_string(), "'temporary'".to_string())
+        .set(
+            "demo.value".to_string(),
+            "'temporary'".to_string(),
+            OperationSource::Internal,
+        )
         .await
         .outcome
         .expect("overlay edit succeeds");
     assert_eq!(activity.drain_observer_snapshot().unwrap().len(), 1);
+    let message = recv_event(&mut messages).await;
+    assert_eq!(message.payload.source, OperationSource::Internal);
+    assert_eq!(message.payload.status, ActivityStatus::Succeeded);
 
-    let preview = service.save(None).await;
+    let preview = service.save(None, OperationSource::Internal).await;
     assert!(preview.operation_id.is_none());
     let SaveOutcome::ConfirmationRequired { token, .. } =
         preview.outcome.expect("unknown fields require confirmation")
@@ -4990,9 +5334,10 @@ async fn admitted_confirmed_save_conflict_correlates_with_failed_activity() {
         panic!("save preview requires confirmation");
     };
     assert!(activity.drain_observer_snapshot().unwrap().is_empty());
+    assert!(messages.drain_observer_snapshot().unwrap().is_empty());
 
     write_file(&config_path, "[demo]\nvalue = 'external'\n");
-    let conflict = service.save(Some(token)).await;
+    let conflict = service.save(Some(token), OperationSource::Internal).await;
     let operation_id = conflict
         .operation_id
         .expect("admitted confirmed save retains its Loader ID");
@@ -5001,6 +5346,12 @@ async fn admitted_confirmed_save_conflict_correlates_with_failed_activity() {
     assert_eq!(completed.len(), 1);
     assert_eq!(completed[0].payload.operation_id, operation_id);
     assert_eq!(completed[0].payload.status, ActivityStatus::Failed);
+    let message = recv_event(&mut messages).await;
+    assert_eq!(message.payload.operation_id, Some(operation_id));
+    assert_eq!(message.payload.source, OperationSource::Internal);
+    assert_eq!(message.payload.status, ActivityStatus::Failed);
+    assert!(!message.payload.content.contains("external"));
+    assert!(!message.payload.content.contains(config_path.to_string_lossy().as_ref()));
 }
 
 
@@ -5119,6 +5470,11 @@ async fn save_skips_only_its_exact_watcher_generation_without_resolving_commands
         .event_bus()
         .subscribe_observer(&TOPIC_CONFIG_RELOADED, ScopeFilter::All)
         .expect("subscribe config.reloaded");
+    let mut messages = harness
+        .scope
+        .event_bus()
+        .subscribe_observer(&topics::OPERATION_MESSAGE, ScopeFilter::All)
+        .expect("subscribe operation.message");
     let task = start_run(&harness).await;
     assert_eq!(runner.calls(), 1, "the source command resolves during startup");
     assert_edit_outcome(
@@ -5127,6 +5483,11 @@ async fn save_skips_only_its_exact_watcher_generation_without_resolving_commands
         2,
     );
     let _set_event = recv_event(&mut reloaded).await;
+    let message = recv_event(&mut messages).await;
+    assert_eq!(message.payload.source, OperationSource::Internal);
+    assert_eq!(message.payload.status, ActivityStatus::Succeeded);
+    assert!(message.payload.content.contains("version 2"));
+    assert!(!message.payload.content.contains("saved literal"));
     let calls_before_save = runner.calls();
     assert_eq!(calls_before_save, 2, "the existing source command resolves on edit");
     let version = harness.scope.config().version();
@@ -5135,6 +5496,7 @@ async fn save_skips_only_its_exact_watcher_generation_without_resolving_commands
         editor_save(&harness, None).await.expect("save preview"),
         &[SaveWarning::UnknownSetting],
     );
+    assert!(messages.drain_observer_snapshot().unwrap().is_empty());
     assert_saved(
         editor_save(&harness, Some(confirmation))
             .await
@@ -5142,6 +5504,14 @@ async fn save_skips_only_its_exact_watcher_generation_without_resolving_commands
         1,
         0,
     );
+    let message = recv_event(&mut messages).await;
+    assert!(message.payload.operation_id.is_some());
+    assert_eq!(message.payload.source, OperationSource::Internal);
+    assert_eq!(message.payload.status, ActivityStatus::Succeeded);
+    assert!(message.payload.content.contains("1"));
+    assert!(message.payload.content.contains(&format!("version {version}")));
+    assert!(!message.payload.content.contains(config_path.to_string_lossy().as_ref()));
+    assert!(!message.payload.content.contains("saved literal"));
     assert_eq!(runner.calls(), calls_before_save, "save must not resolve commands");
     assert_eq!(harness.scope.config().version(), version);
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -5170,6 +5540,12 @@ async fn save_skips_only_its_exact_watcher_generation_without_resolving_commands
             .is_err(),
         "the exact published generation must not propose a redundant reload"
     );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), messages.recv())
+            .await
+            .is_err(),
+        "the own-save watcher skip emits no operation message"
+    );
     assert_eq!(runner.calls(), calls_before_save);
     assert_eq!(harness.scope.config().version(), version);
 
@@ -5178,6 +5554,9 @@ async fn save_skips_only_its_exact_watcher_generation_without_resolving_commands
         "[demo]\nvalue = 'different external bytes'\noverlay = '!overlay-command'\n",
     );
     wait_for_demo_value(&harness, &mut reloaded, "different external bytes").await;
+    let message = recv_event(&mut messages).await;
+    assert_eq!(message.payload.source, OperationSource::Watcher);
+    assert_eq!(message.payload.status, ActivityStatus::Succeeded);
     assert_eq!(
         runner.calls(),
         calls_before_save + 1,
@@ -5579,7 +5958,11 @@ async fn editor_transactions_join_the_existing_observer_drain_gate() {
     let editor_service = editor(&harness);
     let editor_task = tokio::spawn(async move {
         editor_service
-            .set("demo.value".to_string(), "'blocked'".to_string())
+            .set(
+                "demo.value".to_string(),
+                "'blocked'".to_string(),
+                OperationSource::Internal,
+            )
             .await
     });
     tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
@@ -5605,7 +5988,11 @@ async fn editor_transactions_join_the_existing_observer_drain_gate() {
     );
 
     let refused = editor(&harness)
-        .set("demo.later".to_string(), "'refused'".to_string())
+        .set(
+            "demo.later".to_string(),
+            "'refused'".to_string(),
+            OperationSource::Internal,
+        )
         .await;
     assert!(refused.operation_id.is_none());
     assert_editor_error(refused.outcome, EditorError::Cancelled);
@@ -5655,7 +6042,11 @@ async fn canceled_save_publication_remains_admitted_through_observer_drain() {
         .await
         .expect("DrainProducers leaves editor publication admitted");
     let editor_service = editor(&harness);
-    let publish_task = tokio::spawn(async move { editor_service.save(Some(confirmation)).await });
+    let publish_task = tokio::spawn(async move {
+        editor_service
+            .save(Some(confirmation), OperationSource::Internal)
+            .await
+    });
     tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
         .await
         .expect("save reaches its blocking publication phase");
@@ -6427,7 +6818,11 @@ async fn editor_status_and_inspection_withhold_command_taint_and_unattested_exte
 
     assert_edit_outcome(
         service
-            .set("demo.value".to_string(), "'safe literal'".to_string())
+            .set(
+                "demo.value".to_string(),
+                "'safe literal'".to_string(),
+                OperationSource::Internal,
+            )
             .await
             .outcome,
         ConfigReloadStatus::Applied,
@@ -6575,7 +6970,11 @@ async fn editor_latches_terminal_observer_failure_for_every_public_operation() {
         effective_version: 2,
     };
     let terminal_set = service
-        .set("demo.value".to_string(), "'temporary value'".to_string())
+        .set(
+            "demo.value".to_string(),
+            "'temporary value'".to_string(),
+            OperationSource::Internal,
+        )
         .await;
     assert!(terminal_set.operation_id.is_none());
     assert_editor_error(terminal_set.outcome, terminal_error.clone());
@@ -6585,10 +6984,12 @@ async fn editor_latches_terminal_observer_failure_for_every_public_operation() {
         service.complete_path(&["config_loader".to_string()]).await,
         terminal_error.clone(),
     );
-    let terminal_unset = service.unset("demo.value".to_string()).await;
+    let terminal_unset = service
+        .unset("demo.value".to_string(), OperationSource::Internal)
+        .await;
     assert!(terminal_unset.operation_id.is_none());
     assert_editor_error(terminal_unset.outcome, terminal_error.clone());
-    let terminal_save = service.save(None).await;
+    let terminal_save = service.save(None, OperationSource::Internal).await;
     assert!(terminal_save.operation_id.is_none());
     assert_editor_error(terminal_save.outcome, terminal_error);
     assert_eq!(std::fs::read_to_string(&config_path).unwrap(), accepted_file);
@@ -6838,7 +7239,11 @@ async fn display_override_hint_tracks_identical_overlay_and_clears_after_save() 
 
     assert_edit_outcome(
         service
-            .set("demo.value".to_string(), "'initial'".to_string())
+            .set(
+                "demo.value".to_string(),
+                "'initial'".to_string(),
+                OperationSource::Internal,
+            )
             .await
             .outcome,
         ConfigReloadStatus::Unchanged,
@@ -6863,7 +7268,7 @@ async fn display_override_hint_tracks_identical_overlay_and_clears_after_save() 
 
     assert_saved(
         service
-            .save(None)
+            .save(None, OperationSource::Internal)
             .await
             .outcome
             .expect("ordinary save needs no warning"),

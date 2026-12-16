@@ -6,7 +6,7 @@
 
 use crate::{next_turn_id, DaemonConfig, DaemonInner, SOURCE_FRONTEND};
 use rcode_core::Scope;
-use rcode_protocol::{topics, OperationIdIssuer, SessionId, TurnSubmittedEvent};
+use rcode_protocol::{topics, OperationIdIssuer, OperationSource, SessionId, TurnSubmittedEvent};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -130,6 +130,7 @@ pub(crate) async fn run_scheduler(inner: Arc<DaemonInner>, scope: Scope, publish
                     turn_id: next_turn_id(),
                     input: trigger.prompt.clone(),
                     source_frontend: SOURCE_FRONTEND.to_string(),
+                    source: OperationSource::Internal,
                     operation_id: Some(operation_id),
                 };
                 let correlation_id = Some(trigger.id.clone());

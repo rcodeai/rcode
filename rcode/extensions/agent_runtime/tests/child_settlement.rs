@@ -12,11 +12,11 @@ use futures_util::FutureExt;
 use rcode_agent_runtime::AgentRuntimeConfig;
 use rcode_core::{BoxFuture, CoreError, CoreResult, EventReceiver, HookOutcome, Scope};
 use rcode_protocol::{
-    hooks, keys, topics, AgentId, ChildConversation, ContextMode, DialogMessage, LlmRequest,
-    LlmResponse, PromptCacheBinding, PromptCacheCandidate, PromptCacheStrategy, Role, SessionId,
-    SessionLease, SessionMeta, SessionStore, SubagentResult, SubagentResultHookPayload,
-    SubagentSpawner, TokenMeasurements, ToolCallRequest, ToolCallResult, TurnCompletionStatus, TurnId,
-    TurnMetricsRecord, TurnMetricsSummary,
+    hooks, keys, topics, ActivityStatus, AgentId, ChildConversation, ContextMode, DialogMessage,
+    LlmRequest, LlmResponse, OperationSource, PromptCacheBinding, PromptCacheCandidate,
+    PromptCacheStrategy, Role, SessionId, SessionLease, SessionMeta, SessionStore, SubagentResult,
+    SubagentResultHookPayload, SubagentSpawner, TokenMeasurements, ToolCallRequest, ToolCallResult,
+    TurnCompletionStatus, TurnId, TurnMetricsRecord, TurnMetricsSummary, TurnSubmittedEvent,
 };
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -235,13 +235,28 @@ async fn ancestor_cancellation_settles_ordered_unknown_results_for_child_resume(
         .await;
         let session = harness.create_session().await;
         let root_agent = AgentId::new(format!("{}.agent-0", session.session_id.0));
+        let source = OperationSource::cli(true);
+        let operation_id = common::operation_id();
         let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        let mut messages = harness.subscribe(&topics::OPERATION_MESSAGE);
         let mut tool_calls = harness.observe(&topics::TOOL_CALL_COMPLETED);
         let mut tool_batches = harness.observe(&topics::TOOL_BATCH_COMPLETED);
         let releases_before = store.lease_releases();
         let leases_before = store.lease_session_calls();
 
-        harness.submit(&session.session_id, "parent-cancel", "parent task").await;
+        harness
+            .publish(
+                &topics::SESSION_TURN_SUBMITTED,
+                TurnSubmittedEvent {
+                    session_id: session.session_id.clone(),
+                    turn_id: TurnId::new("parent-cancel"),
+                    input: "parent task".to_string(),
+                    source_frontend: "test".to_string(),
+                    source,
+                    operation_id: Some(operation_id.clone()),
+                },
+            )
+            .await;
         child_batch_started.wait().await;
         let child_agent = child_id.lock().unwrap().clone().expect("child started");
         assert!(harness
@@ -252,6 +267,30 @@ async fn ancestor_cancellation_settles_ordered_unknown_results_for_child_resume(
         let cancelled = Harness::next_completion(&mut completed, &TurnId::new("parent-cancel")).await;
         assert_eq!(cancelled.status, TurnCompletionStatus::Cancelled);
         child_executor_dropped.wait().await;
+        let cancellation = tokio::time::timeout(
+            std::time::Duration::from_millis(300),
+            messages.recv(),
+        )
+        .await
+        .expect("started-child cancellation diagnostic arrives")
+        .expect("operation message receiver remains open");
+        assert_eq!(cancellation.payload.operation_id, Some(operation_id));
+        assert_eq!(cancellation.payload.source, source);
+        assert_eq!(cancellation.payload.status, ActivityStatus::Cancelled);
+        let summary = cancellation.payload.content.to_ascii_lowercase();
+        assert!(!summary.contains(&child_agent.0.to_ascii_lowercase()));
+        assert!(summary.contains("child"));
+        assert!(summary.contains("cancel"));
+        assert!(!summary.contains("initial child task"));
+        assert!(!summary.contains("two calls"));
+        assert!(!summary.contains("child-1"));
+        assert!(!summary.contains("child-2"));
+        tokio::select! {
+            biased;
+            _ = messages.recv() => panic!("child cancellation emitted multiple operation messages"),
+            _ = tokio::task::yield_now() => {}
+        }
+
         assert_no_tool_observations(&mut tool_calls, &mut tool_batches);
 
         let parent_history = store.messages(&session.session_id, &root_agent);

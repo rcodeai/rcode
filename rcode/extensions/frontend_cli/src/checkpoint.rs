@@ -592,6 +592,7 @@ mod tests {
                                 cardinality: CommandArgCardinality::Required,
                                 candidate_source: None,
                             }],
+                            options: Vec::new(),
                             input_policy: None,
                         }],
                     },

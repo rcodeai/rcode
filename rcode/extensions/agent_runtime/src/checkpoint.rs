@@ -928,6 +928,7 @@ mod tests {
                 Some("original".to_string()),
                 Vec::new(),
                 BTreeMap::new(),
+                None,
             )
             .await
             .expect("create fallback session")

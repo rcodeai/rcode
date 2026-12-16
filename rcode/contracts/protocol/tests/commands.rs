@@ -6,13 +6,16 @@ use async_trait::async_trait;
 use rcode_core::{CoreError, CoreResult, Scope};
 use rcode_protocol::{
     classify_command_name, command_input_policy, complete_input, complete_input_with_segments,
-    parse_command, scan_status_template, CallerCommand, CallerCommandResult, CommandArgCardinality,
-    CommandArgKind, CommandArgSpec, CommandArgument, CommandByteSpan, CommandCaller,
-    CommandCandidateSource, CommandCandidateValue, CommandCompletionContext, CommandContext,
+    parse_command, scan_status_template, session_directory_label, short_session_id,
+    CallerCommand, CallerCommandResult, CommandArgCardinality, CommandArgKind, CommandArgSpec,
+    CommandArgument, CommandByteSpan, CommandCaller, CommandCandidateSource,
+    CommandCandidateValue, CommandCompletionContext, CommandContext, CommandFeedback,
     CommandGrammar, CommandHistory, CommandInputPolicy, CommandInvocation, CommandKind,
-    CommandOutput, CommandRegistry, CommandSpec, CompletionCandidate, CompletionResult,
-    CompletionSession, OperationContext, OperationId, OperationIdIssuer, Presentation,
-    PresentationTarget, SegmentedCandidate, SessionId, SharedCommand, StatusTemplateToken,
+    CommandOptionArity, CommandOptionOccurrence, CommandOptionSpec, CommandOutput, CommandRegistry,
+    CommandSpec, CommandTerminal, CompletionCandidate, CompletionResult, CompletionSession,
+    OperationContext, OperationId, OperationIdIssuer, OperationSource, Presentation,
+    PresentationTarget,
+    SegmentedCandidate, SessionId, SharedCommand, StatusTemplateToken,
 };
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -85,6 +88,7 @@ fn command_spec_with_alternatives(
                 .into_iter()
                 .map(|arguments| rcode_protocol::CommandAlternative {
                     arguments,
+                    options: Vec::new(),
                     input_policy: None,
                 })
                 .collect(),
@@ -108,6 +112,41 @@ fn arg_with_source(
         kind,
         cardinality,
         candidate_source,
+    }
+}
+
+fn flag_option(
+    name: &str,
+    long: &str,
+    short: Option<char>,
+    repeatable: bool,
+) -> CommandOptionSpec {
+    CommandOptionSpec {
+        name: name.to_string(),
+        long: long.to_string(),
+        short,
+        arity: CommandOptionArity::Flag,
+        repeatable,
+    }
+}
+
+fn value_option(
+    name: &str,
+    long: &str,
+    short: Option<char>,
+    kind: CommandArgKind,
+    candidate_source: Option<CommandCandidateSource>,
+    repeatable: bool,
+) -> CommandOptionSpec {
+    CommandOptionSpec {
+        name: name.to_string(),
+        long: long.to_string(),
+        short,
+        arity: CommandOptionArity::Value {
+            kind,
+            candidate_source,
+        },
+        repeatable,
     }
 }
 
@@ -184,6 +223,17 @@ impl SharedCommand for ClassifyingCommand {
             Some("inspect" | "preview" | "confirm") => CommandKind::Query,
             Some("apply") => CommandKind::Action,
             other => panic!("unexpected command form: {other:?}"),
+        }
+    }
+
+    fn feedback(&self) -> CommandFeedback {
+        CommandFeedback::OperationMessage
+    }
+
+    fn terminal(&self, invocation: &CommandInvocation) -> CommandTerminal {
+        match invocation.arguments.first().map(|argument| argument.value.as_str()) {
+            Some("apply") => CommandTerminal::Reload,
+            _ => CommandTerminal::None,
         }
     }
 
@@ -296,6 +346,7 @@ fn session(
     CompletionSession {
         id: SessionId::new(id),
         title: title.map(str::to_string),
+        directory: None,
         focused,
         busy,
     }
@@ -354,41 +405,42 @@ fn caller_values_are_typed_and_taken_once() {
 }
 
 #[test]
-fn caller_registry_views_hide_names_and_bind_help_to_visible_commands() {
+fn caller_registry_snapshots_include_names_and_bind_help_to_snapshot_commands() {
     let registry = CommandRegistry::new();
     let command = Arc::new(RecordingCallerCommand::new(caller_spec("/private", &["/p"])));
     registry
         .register_caller(command)
         .expect("caller command must register");
 
-    let untrusted = registry.view(false);
-    let trusted = registry.view(true);
-    assert!(untrusted.get("/private").is_none());
-    assert!(untrusted.get("/p").is_none());
-    assert!(untrusted.prepare("/private value").is_err());
-    assert!(untrusted.prepare("/p value").is_err());
-    assert!(trusted.get("/p").is_some());
+    let snapshot = registry.snapshot();
+    assert!(snapshot.get("/private").is_some());
+    assert!(snapshot.get("/p").is_some());
     assert_eq!(
-        trusted
+        snapshot
             .prepare("/p value")
-            .expect("trusted view resolves the alias")
+            .expect("snapshot resolves caller aliases")
             .kind(),
         CommandKind::Caller
     );
 
     let scope = Scope::new_root(Map::new());
-    let help = execute_query(&untrusted, &scope, &CommandContext::default(), "/help")
-        .expect("filtered help must execute");
-    assert!(help.content.contains("/help — show this help"));
-    assert!(!help.content.contains("/private"));
-    assert!(!help.content.contains("/p"));
+    let help = execute_query(&snapshot, &scope, &CommandContext::default(), "/help")
+        .expect("snapshot help must execute");
+    assert!(help.content.contains("/private <text> — run a private command"));
+    assert!(!help.content.lines().any(|line| {
+        line.split_whitespace().next() == Some("/p")
+    }));
 
     let late = Arc::new(RecordingCallerCommand::new(caller_spec("/late", &[])));
     registry
         .register_caller(late)
         .expect("later caller command must register on the root");
-    assert!(untrusted.get("/late").is_none());
-    assert!(trusted.get("/late").is_none());
+    assert!(registry.get("/late").is_some());
+    assert!(snapshot.get("/late").is_none());
+    let help_after_late =
+        execute_query(&snapshot, &scope, &CommandContext::default(), "/help")
+            .expect("snapshot help remains bound to its own commands");
+    assert!(!help_after_late.content.contains("/late"));
 }
 
 #[test]
@@ -633,6 +685,8 @@ fn command_preparation_classifies_queries_and_actions_before_prepared_execution(
 
     let prepared = registry.prepare("/manage inspect").expect("query must prepare");
     assert_eq!(prepared.kind(), CommandKind::Query);
+    assert_eq!(prepared.feedback(), CommandFeedback::Direct);
+    assert_eq!(prepared.terminal(), CommandTerminal::None);
     assert!(command.operations.lock().expect("operation lock").is_empty());
     assert_eq!(
         poll_ready(registry.execute(&scope, None, &context, prepared))
@@ -668,7 +722,9 @@ fn command_preparation_classifies_queries_and_actions_before_prepared_execution(
 
     let nested_action = registry.prepare("/manage apply").expect("action must prepare");
     assert_eq!(nested_action.kind(), CommandKind::Action);
+    assert_eq!(nested_action.feedback(), CommandFeedback::OperationMessage);
     let nested_action_id = issuer.issue().expect("nested action operation ID");
+    assert_eq!(nested_action.terminal(), CommandTerminal::Reload);
     let nested_action_context = OperationContext::new(nested_action_id.clone());
     assert!(
         poll_ready(registry.execute(
@@ -1273,6 +1329,559 @@ fn strict_parse_matches_ordered_alternatives_literals_choices_and_variadic_argum
 }
 
 #[test]
+fn named_options_parse_around_free_text_and_record_source_positions() {
+    let mut spec = command_spec(
+        "/new",
+        &[],
+        "/new [--dir <path>] [title]",
+        "create a session",
+        vec![arg(
+            "title",
+            CommandArgKind::FreeTextRemainder,
+            CommandArgCardinality::Required,
+        )],
+    );
+    spec.grammar.alternatives[0].options = vec![
+        value_option(
+            "directory",
+            "dir",
+            Some('d'),
+            CommandArgKind::Token,
+            None,
+            false,
+        ),
+        flag_option("verbose", "verbose", Some('v'), false),
+    ];
+
+    let input = "/new --dir \"some path\" First --verbose \"two words\"";
+    let invocation = parse_command(input, &[spec]).expect("named options and title must parse");
+    assert_eq!(invocation.arguments.len(), 1);
+    assert_eq!(invocation.arguments[0].name, "title");
+    assert_eq!(invocation.arguments[0].value, "First two words");
+    assert_eq!(
+        invocation.arguments[0].raw_span,
+        CommandByteSpan {
+            start: input.find("First").expect("input contains title"),
+            end: input.find("\"two words\"").expect("input contains final title word")
+                + "\"two words\"".len(),
+        }
+    );
+    assert_eq!(invocation.options.len(), 2);
+    assert_eq!(invocation.options[0].name, "directory");
+    assert_eq!(invocation.options[0].value.as_deref(), Some("some path"));
+    assert_eq!(invocation.options[0].preceding_positional_count, 0);
+    let directory_start = input.find("--dir").expect("input contains directory option");
+    assert_eq!(
+        invocation.options[0].option_span,
+        CommandByteSpan {
+            start: directory_start,
+            end: directory_start + "--dir".len(),
+        }
+    );
+    let path_start = input.find("\"some path\"").expect("input contains option value");
+    assert_eq!(
+        invocation.options[0].value_span,
+        Some(CommandByteSpan {
+            start: path_start,
+            end: path_start + "\"some path\"".len(),
+        })
+    );
+    assert_eq!(invocation.options[1].name, "verbose");
+    assert_eq!(invocation.options[1].value, None);
+    assert_eq!(invocation.options[1].preceding_positional_count, 1);
+}
+
+#[test]
+fn named_options_reject_invalid_forms_and_preserve_opaque_raw_tails() {
+    let mut spec = command_spec(
+        "/new",
+        &[],
+        "/new [--dir <path>] [title]",
+        "create a session",
+        vec![arg(
+            "title",
+            CommandArgKind::FreeTextRemainder,
+            CommandArgCardinality::Required,
+        )],
+    );
+    spec.grammar.alternatives[0].options = vec![
+        value_option(
+            "directory",
+            "dir",
+            Some('d'),
+            CommandArgKind::Token,
+            None,
+            false,
+        ),
+        flag_option("verbose", "verbose", Some('v'), false),
+    ];
+    for input in [
+        "/new -d one --dir two title",
+        "/new --unknown title",
+        "/new --dir=one title",
+        "/new -dv title",
+        "/new --dir",
+        "/new --dir --verbose title",
+        "/new --dir \"unfinished",
+    ] {
+        assert!(
+            parse_command(input, &[spec.clone()]).is_err(),
+            "invalid option syntax must be rejected: {input}"
+        );
+    }
+
+    let quoted = parse_command(r#"/new '--dir' \-v"#, &[spec.clone()])
+        .expect("quoted and escaped option-like words are positional data");
+    assert!(quoted.options.is_empty());
+    assert_eq!(quoted.arguments[0].value, "--dir -v");
+
+    let terminated = parse_command("/new -- title --dir path", &[spec.clone()])
+        .expect("the terminator ends option recognition");
+    assert!(terminated.options.is_empty());
+    assert_eq!(terminated.arguments[0].value, "title --dir path");
+
+    let plain = command_spec(
+        "/plain",
+        &[],
+        "/plain <value>",
+        "accept a positional value",
+        vec![arg(
+            "value",
+            CommandArgKind::Token,
+            CommandArgCardinality::Required,
+        )],
+    );
+    let parsed = parse_command("/plain --", &[plain])
+        .expect("the terminator has meaning only for declared options");
+    assert!(parsed.options.is_empty());
+    assert_eq!(parsed.arguments[0].value, "--");
+
+    spec.grammar.alternatives[0].options[0].repeatable = true;
+    let repeated = parse_command("/new -d one --dir two title", &[spec])
+        .expect("repeatable aliases may occur more than once");
+    assert_eq!(
+        repeated
+            .options
+            .iter()
+            .map(|option| option.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["directory", "directory"]
+    );
+
+    let mut numbers = command_spec(
+        "/numbers",
+        &[],
+        "/numbers <values...>",
+        "inspect numeric tokens",
+        vec![arg(
+            "values",
+            CommandArgKind::Token,
+            CommandArgCardinality::OneOrMore,
+        )],
+    );
+    numbers.grammar.alternatives[0].options = vec![value_option(
+        "count",
+        "count",
+        Some('c'),
+        CommandArgKind::Token,
+        None,
+        false,
+    )];
+    let parsed = parse_command("/numbers -5 --count -2", &[numbers.clone()])
+        .expect("negative numbers remain positional unless consumed as values");
+    assert_eq!(parsed.arguments[0].value, "-5");
+    assert_eq!(parsed.options[0].value.as_deref(), Some("-2"));
+    assert_eq!(parsed.options[0].preceding_positional_count, 1);
+    let parsed = parse_command("/numbers -5 -- --count -2", &[numbers])
+        .expect("a terminator makes following option spellings positional");
+    assert!(parsed.options.is_empty());
+    assert_eq!(
+        parsed
+            .arguments
+            .iter()
+            .map(|argument| argument.value.as_str())
+            .collect::<Vec<_>>(),
+        vec!["-5", "--count", "-2"]
+    );
+
+    let mut raw = command_spec(
+        "/raw-options",
+        &[],
+        "/raw-options <head> <second> <syntax>",
+        "accept an opaque syntax tail",
+        vec![
+            arg("head", CommandArgKind::Token, CommandArgCardinality::Required),
+            arg(
+                "second",
+                CommandArgKind::Token,
+                CommandArgCardinality::Required,
+            ),
+            arg(
+                "syntax",
+                CommandArgKind::RawRemainder,
+                CommandArgCardinality::Required,
+            ),
+        ],
+    );
+    raw.grammar.alternatives[0].options =
+        vec![flag_option("verbose", "verbose", Some('v'), false)];
+    let input = r#"/raw-options one --verbose two "unfinished"#;
+    let parsed = parse_command(input, &[raw.clone()])
+        .expect("malformed quotes after the raw tail begins stay opaque");
+    assert_eq!(parsed.arguments[2].value, "\"unfinished");
+    assert_eq!(parsed.options.len(), 1);
+    assert_eq!(parsed.options[0].preceding_positional_count, 1);
+
+    let input = r#"/raw-options one two --unknown "unfinished"#;
+    let parsed = parse_command(input, &[raw])
+        .expect("unknown option-like text inside a raw tail stays opaque");
+    assert_eq!(parsed.arguments[2].value, "--unknown \"unfinished");
+    assert!(parsed.options.is_empty());
+}
+
+#[test]
+fn option_scanning_backtracks_before_raw_tails_and_quotes_dash_positionals() {
+    let mut optional = command_spec(
+        "/demo",
+        &[],
+        "/demo [label] <body>",
+        "demo optional labels and raw bodies",
+        vec![
+            arg(
+                "label",
+                CommandArgKind::Token,
+                CommandArgCardinality::Optional,
+            ),
+            arg(
+                "body",
+                CommandArgKind::RawRemainder,
+                CommandArgCardinality::Required,
+            ),
+        ],
+    );
+    optional.grammar.alternatives[0].options =
+        vec![flag_option("known", "known", Some('k'), false)];
+    let input = "/demo --foreign alpha body";
+    let parsed = parse_command(input, &[optional.clone()])
+        .expect("an invalid option spelling at the opaque tail start stays raw");
+    assert_eq!(parsed.arguments.len(), 1);
+    assert_eq!(parsed.arguments[0].name, "body");
+    assert_eq!(parsed.arguments[0].value, "--foreign alpha body");
+    assert_eq!(
+        parsed.arguments[0].raw_span,
+        CommandByteSpan {
+            start: input.find("--foreign").expect("input contains raw start"),
+            end: input.len(),
+        }
+    );
+    assert!(parsed.options.is_empty());
+
+    let mut required = command_spec(
+        "/demo",
+        &[],
+        "/demo <label> <body>",
+        "demo required labels and raw bodies",
+        vec![
+            arg(
+                "label",
+                CommandArgKind::Token,
+                CommandArgCardinality::Required,
+            ),
+            arg(
+                "body",
+                CommandArgKind::RawRemainder,
+                CommandArgCardinality::Required,
+            ),
+        ],
+    );
+    required.grammar.alternatives[0].options =
+        vec![flag_option("known", "known", Some('k'), false)];
+    assert!(
+        parse_command(input, &[required]).is_err(),
+        "unknown options consumed as required positionals remain invalid"
+    );
+
+    let mut positional = command_spec(
+        "/draft",
+        &[],
+        "/draft <label>",
+        "complete a positional label",
+        vec![arg_with_source(
+            "label",
+            CommandArgKind::Token,
+            CommandArgCardinality::Required,
+            Some(CommandCandidateSource::Context {
+                key: "drafts".to_string(),
+            }),
+        )],
+    );
+    positional.grammar.alternatives[0].options =
+        vec![flag_option("known", "known", Some('k'), false)];
+    let context = CommandCompletionContext {
+        contextual_candidates: BTreeMap::from([(
+            "drafts".to_string(),
+            vec![CommandCandidateValue {
+                value: "--draft".to_string(),
+                label: "Draft value".to_string(),
+                description: "option-like positional value".to_string(),
+            }],
+        )]),
+        ..CommandCompletionContext::default()
+    };
+    let input = "/draft ";
+    let result = complete_input(input, input.len(), &[positional.clone()], &context)
+        .expect("the required positional slot remains completable");
+    assert_eq!(result.replace_range, Some((input.len(), input.len())));
+    let candidate = result
+        .candidates
+        .iter()
+        .find(|candidate| candidate.label == "Draft value")
+        .expect("option-like positional candidates are retained");
+    assert_eq!(candidate.insert_text, "\"--draft\"");
+    let expanded = format!("/draft {}", candidate.insert_text);
+    let parsed = parse_command(&expanded, &[positional])
+        .expect("the quoted positional candidate remains a positional token");
+    assert_eq!(parsed.arguments[0].value, "--draft");
+}
+
+#[test]
+fn registry_rejects_malformed_named_option_descriptors() {
+    let registry = CommandRegistry::new();
+    let mut duplicate_short = command_spec(
+        "/bad-options",
+        &[],
+        "/bad-options",
+        "invalid options",
+        Vec::new(),
+    );
+    duplicate_short.grammar.alternatives[0].options = vec![
+        flag_option("first", "first", Some('x'), false),
+        flag_option("second", "second", Some('x'), false),
+    ];
+    assert!(
+        registry
+            .register(Arc::new(RecordingCommand::new(duplicate_short)))
+            .is_err(),
+        "duplicate short spellings must be rejected"
+    );
+
+    let mut numeric_short = command_spec(
+        "/bad-short",
+        &[],
+        "/bad-short",
+        "invalid short option",
+        Vec::new(),
+    );
+    numeric_short.grammar.alternatives[0].options =
+        vec![flag_option("number", "number", Some('5'), false)];
+    assert!(
+        registry
+            .register(Arc::new(RecordingCommand::new(numeric_short)))
+            .is_err(),
+        "digit short spellings conflict with negative numeric tokens"
+    );
+
+    let mut invalid_long = command_spec(
+        "/bad-long",
+        &[],
+        "/bad-long",
+        "invalid long option",
+        Vec::new(),
+    );
+    invalid_long.grammar.alternatives[0].options =
+        vec![flag_option("target", "bad=value", None, false)];
+    assert!(
+        registry
+            .register(Arc::new(RecordingCommand::new(invalid_long)))
+            .is_err(),
+        "long spellings with attached values must be rejected"
+    );
+
+    let mut colliding_name = command_spec(
+        "/bad-name",
+        &[],
+        "/bad-name <target>",
+        "colliding option name",
+        vec![arg(
+            "target",
+            CommandArgKind::Token,
+            CommandArgCardinality::Required,
+        )],
+    );
+    colliding_name.grammar.alternatives[0].options =
+        vec![flag_option("target", "target", None, false)];
+    assert!(
+        registry
+            .register(Arc::new(RecordingCommand::new(colliding_name)))
+            .is_err(),
+        "option names must not shadow positional argument names"
+    );
+
+    let mut remainder_value = command_spec(
+        "/bad-value",
+        &[],
+        "/bad-value",
+        "invalid option value",
+        Vec::new(),
+    );
+    remainder_value.grammar.alternatives[0].options = vec![value_option(
+        "payload",
+        "payload",
+        None,
+        CommandArgKind::RawRemainder,
+        None,
+        false,
+    )];
+    assert!(
+        registry
+            .register(Arc::new(RecordingCommand::new(remainder_value)))
+            .is_err(),
+        "remainder option values must be rejected"
+    );
+}
+
+#[test]
+fn named_option_completion_suggests_names_and_values_with_utf8_safe_ranges() {
+    let mut choose = command_spec(
+        "/choose",
+        &[],
+        "/choose [--dir <path>]",
+        "choose a directory",
+        Vec::new(),
+    );
+    choose.grammar.alternatives[0].options = vec![
+        value_option(
+            "directory",
+            "dir",
+            Some('d'),
+            CommandArgKind::Token,
+            Some(CommandCandidateSource::Context {
+                key: "directories".to_string(),
+            }),
+            false,
+        ),
+        flag_option("verbose", "verbose", Some('v'), false),
+    ];
+    let context = CommandCompletionContext {
+        contextual_candidates: BTreeMap::from([(
+            "directories".to_string(),
+            vec![
+                CommandCandidateValue {
+                    value: "café workspace".to_string(),
+                    label: "Café Workspace".to_string(),
+                    description: "directory candidate".to_string(),
+                },
+                CommandCandidateValue {
+                    value: "other".to_string(),
+                    label: "Other".to_string(),
+                    description: "another directory".to_string(),
+                },
+                CommandCandidateValue {
+                    value: "--future".to_string(),
+                    label: "Future option-like value".to_string(),
+                    description: "a value that must stay separate".to_string(),
+                },
+            ],
+        )]),
+        ..CommandCompletionContext::default()
+    };
+
+    let input = "/choose --";
+    let names = complete_input(input, input.len(), &[choose.clone()], &context)
+        .expect("an option prefix offers declared names");
+    assert_eq!(names.replace_range, Some((input.len() - 2, input.len())));
+    assert!(
+        names
+            .candidates
+            .iter()
+            .any(|candidate| candidate.insert_text == "--dir")
+    );
+    let short_input = "/choose -";
+    let short_names = complete_input(short_input, short_input.len(), &[choose.clone()], &context)
+        .expect("a short option prefix offers its declared aliases");
+    assert_eq!(
+        short_names.replace_range,
+        Some((short_input.len() - 1, short_input.len()))
+    );
+    assert!(
+        short_names
+            .candidates
+            .iter()
+            .any(|candidate| candidate.insert_text == "-d")
+    );
+    assert!(
+        names
+            .candidates
+            .iter()
+            .any(|candidate| candidate.insert_text == "--verbose")
+    );
+
+    let input = "/choose --dir ";
+    let values = complete_input(input, input.len(), &[choose.clone()], &context)
+        .expect("an option value slot uses its declared candidate source");
+    let value = values
+        .candidates
+        .iter()
+        .find(|candidate| candidate.label == "Café Workspace")
+        .expect("the directory candidate is offered");
+    assert_eq!(values.replace_range, Some((input.len(), input.len())));
+    assert_eq!(value.insert_text, "\"café workspace\"");
+    let dash_value = values
+        .candidates
+        .iter()
+        .find(|candidate| candidate.label == "Future option-like value")
+        .expect("option-like values are safely quoted");
+    assert_eq!(dash_value.insert_text, "\"--future\"");
+
+    let input = "/choose --dir café路径";
+    let cursor = input.find("路径").expect("input contains a UTF-8 suffix");
+    let values = complete_input(input, cursor, &[choose], &context)
+        .expect("a value prefix before a UTF-8 suffix remains completable");
+    let candidate = values
+        .candidates
+        .iter()
+        .find(|candidate| candidate.label == "Café Workspace")
+        .expect("the matching value remains available");
+    let token_start = input.find("café").expect("input contains value prefix");
+    assert_eq!(values.replace_range, Some((token_start, input.len())));
+    assert_eq!(candidate.insert_text, "\"café workspace\"");
+}
+
+#[test]
+fn option_completion_does_not_probe_inside_raw_remainders() {
+    let mut raw = command_spec(
+        "/raw-options",
+        &[],
+        "/raw-options <head> <syntax>",
+        "accept opaque syntax",
+        vec![
+            arg("head", CommandArgKind::Token, CommandArgCardinality::Required),
+            arg(
+                "syntax",
+                CommandArgKind::RawRemainder,
+                CommandArgCardinality::Required,
+            ),
+        ],
+    );
+    raw.grammar.alternatives[0].options =
+        vec![flag_option("verbose", "verbose", Some('v'), false)];
+    let input = "/raw-options head --";
+    let result = complete_input(
+        input,
+        input.len(),
+        &[raw],
+        &CommandCompletionContext::default(),
+    )
+    .expect("a raw remainder retains its completion state");
+    assert!(
+        result
+            .candidates
+            .iter()
+            .all(|candidate| candidate.insert_text != "--verbose")
+    );
+}
+
+#[test]
 fn command_completion_matches_canonical_names_aliases_and_known_command_hints() {
     let switch = command_spec(
         "/switch",
@@ -1396,6 +2005,63 @@ fn session_candidates_use_the_explicit_completion_context() {
         .expect("known session command must retain its hint");
     assert!(result.candidates.is_empty());
     assert_eq!(result.hint, "/switch <id> — focus another session");
+}
+
+#[test]
+fn session_completion_uses_safe_short_labels_without_changing_inserted_ids() {
+    let mut listed = session("session-abcdefghijklmnop", Some("Work\nspace"), true, true);
+    listed.directory = Some(std::path::PathBuf::from("/workspaces/primary"));
+    let context = CommandCompletionContext {
+        sessions: vec![listed],
+        ..CommandCompletionContext::default()
+    };
+    let switch = command_spec(
+        "/switch",
+        &[],
+        "/switch <id>",
+        "focus another session",
+        vec![arg_with_source(
+            "id",
+            CommandArgKind::SessionId,
+            CommandArgCardinality::Required,
+            Some(CommandCandidateSource::Sessions),
+        )],
+    );
+    let input = "/switch session-";
+    let result = complete_input(input, input.len(), &[switch], &context)
+        .expect("session id prefix must complete");
+    assert_eq!(
+        result.candidates[0].insert_text,
+        "session-abcdefghijklmnop"
+    );
+    assert_eq!(
+        result.candidates[0].label,
+        "session-…ijklmnop (Work\\nspace) — /workspaces/primary [*] [~]"
+    );
+}
+
+#[test]
+fn session_display_helpers_escape_controls_and_middle_truncate() {
+    assert_eq!(short_session_id(&SessionId::new("short-id")), "short-id");
+    assert_eq!(
+        short_session_id(&SessionId::new("session-abcdefghijklmnop")),
+        "session-…ijklmnop"
+    );
+    assert_eq!(
+        short_session_id(&SessionId::new("unsafe\nid")),
+        "unsafe\\nid"
+    );
+    assert_eq!(session_directory_label(None), "unknown");
+    assert_eq!(
+        session_directory_label(Some(std::path::Path::new("folder\nname"))),
+        "folder\\nname"
+    );
+    let long_path = std::path::PathBuf::from(format!("/workspace/{}", "界".repeat(40)));
+    let label = session_directory_label(Some(long_path.as_path()));
+    assert!(label.starts_with("/workspace/"));
+    assert!(label.contains('…'));
+    let expected_tail = "界".repeat(24);
+    assert!(label.ends_with(expected_tail.as_str()));
 }
 
 #[test]
@@ -2202,6 +2868,9 @@ fn command_input_policy_uses_matching_alternatives_and_conservative_fallbacks() 
         history: CommandHistory::Persistent,
         echo: true,
     });
+    for alternative in &mut operate.grammar.alternatives {
+        alternative.options = vec![flag_option("quiet", "quiet", Some('q'), false)];
+    }
 
     assert_eq!(
         command_input_policy("/operate inspect", &[operate.clone()]),
@@ -2221,6 +2890,24 @@ fn command_input_policy_uses_matching_alternatives_and_conservative_fallbacks() 
         history: CommandHistory::None,
         echo: false,
     };
+    assert_eq!(
+        command_input_policy("/operate --quiet inspect", &[operate.clone()]),
+        CommandInputPolicy {
+            history: CommandHistory::None,
+            echo: false,
+        }
+    );
+    assert_eq!(
+        command_input_policy("/o -q change", &[operate.clone()]),
+        CommandInputPolicy {
+            history: CommandHistory::Persistent,
+            echo: true,
+        }
+    );
+    assert_eq!(
+        command_input_policy("/operate --quiet=inspect", &[operate.clone()]),
+        conservative
+    );
     assert_eq!(
         command_input_policy("/operate unknown", &[operate.clone()]),
         conservative
@@ -2388,6 +3075,7 @@ fn command_dtos_roundtrip_and_serialize_the_grammar_descriptor_shape() {
                     CommandArgCardinality::ZeroOrMore,
                 ),
             ],
+            options: Vec::new(),
             input_policy: None,
         }],
     };
@@ -2403,6 +3091,9 @@ fn command_dtos_roundtrip_and_serialize_the_grammar_descriptor_shape() {
     assert_roundtrip(spec.clone());
     let encoded_spec = serde_json::to_value(&spec).expect("spec must serialize");
     assert_eq!(encoded_spec["aliases"], json!(["/d"]));
+    assert!(encoded_spec["grammar"]["alternatives"][0]
+        .get("options")
+        .is_none());
     assert_eq!(
         encoded_spec["grammar"]["alternatives"][0]["arguments"][0],
         json!({
@@ -2437,6 +3128,30 @@ fn command_dtos_roundtrip_and_serialize_the_grammar_descriptor_shape() {
             .expect("candidate source must serialize"),
         json!({"kind": "sessions"})
     );
+    let directory_option = value_option(
+        "directory",
+        "dir",
+        Some('d'),
+        CommandArgKind::Token,
+        None,
+        false,
+    );
+    assert_roundtrip(directory_option.clone());
+    assert_eq!(
+        serde_json::to_value(&directory_option.arity).expect("arity must serialize"),
+        json!({"Value": {"kind": {"kind": "token"}, "candidate_source": null}})
+    );
+    assert_eq!(
+        serde_json::to_value(CommandOptionArity::Flag).expect("flag arity must serialize"),
+        json!("Flag")
+    );
+    assert_roundtrip(CommandOptionOccurrence {
+        name: "directory".to_string(),
+        value: Some("workspace".to_string()),
+        option_span: CommandByteSpan { start: 4, end: 9 },
+        value_span: Some(CommandByteSpan { start: 10, end: 19 }),
+        preceding_positional_count: 2,
+    });
 
     let no_aliases = command_spec("/help", &[], "/help", "show this help", Vec::new());
     assert!(serde_json::to_value(no_aliases)
@@ -2486,6 +3201,37 @@ fn command_dtos_roundtrip_and_serialize_the_grammar_descriptor_shape() {
 
     assert_roundtrip(session("session-1", Some("one"), true, false));
     assert_roundtrip(session("session-2", None, false, true));
+    let mut with_directory = session("session-3", Some("three"), false, false);
+    with_directory.directory = Some(std::path::PathBuf::from("/workspace/three"));
+    assert_roundtrip(with_directory);
+    let legacy_alternative: rcode_protocol::CommandAlternative =
+        serde_json::from_value(json!({"arguments": []}))
+            .expect("legacy alternatives without options must deserialize");
+    assert!(legacy_alternative.options.is_empty());
+    assert!(serde_json::to_value(legacy_alternative)
+        .expect("alternative must serialize")
+        .get("options")
+        .is_none());
+    let legacy_invocation: CommandInvocation =
+        serde_json::from_value(json!({"command_name": "/legacy", "arguments": []}))
+            .expect("legacy invocations without options must deserialize");
+    assert!(legacy_invocation.options.is_empty());
+    assert!(serde_json::to_value(legacy_invocation)
+        .expect("invocation must serialize")
+        .get("options")
+        .is_none());
+    let legacy_session: CompletionSession = serde_json::from_value(json!({
+        "id": "session-legacy",
+        "title": null,
+        "focused": false,
+        "busy": false
+    }))
+    .expect("legacy sessions without directories must deserialize");
+    assert_eq!(legacy_session.directory, None);
+    assert!(serde_json::to_value(legacy_session)
+        .expect("session must serialize")
+        .get("directory")
+        .is_none());
     let mut contextual_candidates = BTreeMap::new();
     contextual_candidates.insert(
         "targets".to_string(),
@@ -2530,6 +3276,7 @@ fn command_dtos_roundtrip_and_serialize_the_grammar_descriptor_shape() {
     assert_roundtrip(CommandInvocation {
         command_name: "/dispatch".to_string(),
         arguments: vec![argument],
+        options: Vec::new(),
     });
     assert_roundtrip(CompletionCandidate {
         insert_text: "\"workspace alpha\"".to_string(),
@@ -2552,4 +3299,13 @@ fn command_dtos_roundtrip_and_serialize_the_grammar_descriptor_shape() {
         hint: "help".to_string(),
         replace_range: None,
     });
+}
+
+#[test]
+fn command_caller_preserves_operation_source() {
+    let caller = CommandCaller::default();
+    assert_eq!(caller.source(), OperationSource::Internal);
+
+    let caller = CommandCaller::with_source(OperationSource::Watcher);
+    assert_eq!(caller.source(), OperationSource::Watcher);
 }

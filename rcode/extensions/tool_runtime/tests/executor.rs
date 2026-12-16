@@ -8,8 +8,8 @@ mod common;
 
 use async_trait::async_trait;
 use common::{
-    call, caller, caller_with_policy, config_document, execute, init, policy, register_tool,
-    section, section_with, EchoTool, LongOutputTool,
+    call, caller, caller_with_policy, caller_with_session_directory, config_document, execute, init,
+    policy, register_tool, section, section_with, EchoTool, LongOutputTool,
 };
 use rcode_core::{CoreError, CoreResult, Scope, ScopeFilter};
 use rcode_protocol::{
@@ -231,6 +231,32 @@ impl Tool for BlockingTool {
     }
 }
 
+struct CapturePolicyTool {
+    captured: Arc<Mutex<Vec<WorkspacePolicy>>>,
+}
+
+#[async_trait]
+impl Tool for CapturePolicyTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "capture_policy".to_string(),
+            description: "captures the policy passed to an external tool".to_string(),
+            parameters: Vec::new(),
+            raw_json_schema: None,
+        }
+    }
+
+    async fn execute(
+        &self,
+        _scope: &Scope,
+        workspace_policy: &WorkspacePolicy,
+        _arguments: Map<String, Value>,
+    ) -> CoreResult<String> {
+        self.captured.lock().unwrap().push(workspace_policy.clone());
+        Ok("captured".to_string())
+    }
+}
+
 #[tokio::test]
 async fn dot_workspace_root_resolves_against_the_process_base() {
     let temp = TempDir::new().expect("temp dir");
@@ -238,11 +264,17 @@ async fn dot_workspace_root_resolves_against_the_process_base() {
     std::fs::create_dir(&workspace).expect("workspace dir");
 
     let root = Scope::new_root(config_document(section(&workspace)));
-    let echo = Arc::new(EchoTool::new("echo"));
-    register_tool(&root, echo.clone()).expect("custom tool registration");
-    let _extension = init(&root).await;
-    let caller = caller_with_policy(
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    register_tool(&root, Arc::new(EchoTool::new("echo"))).expect("custom tool registration");
+    register_tool(
         &root,
+        Arc::new(CapturePolicyTool { captured: Arc::clone(&captured) }),
+    )
+    .expect("policy capture tool registration");
+    let _extension = init(&root).await;
+    let caller = caller_with_session_directory(&root, None);
+    caller.set_local(
+        &rcode_protocol::keys::WORKSPACE_POLICY,
         policy(
             Vec::new(),
             std::path::PathBuf::from("."),
@@ -252,9 +284,250 @@ async fn dot_workspace_root_resolves_against_the_process_base() {
         ),
     );
 
-    let results = execute(&caller, vec![call("1", "echo", json!({ "tag": "dot" }))]).await;
+    let results = execute(
+        &caller,
+        vec![
+            call("1", "echo", json!({ "tag": "dot" })),
+            call("2", "capture_policy", json!({})),
+        ],
+    )
+    .await;
     assert!(!results[0].is_error, "{}", results[0].output);
     assert_eq!(results[0].output, "echo:dot");
+    assert_eq!(results[1].output, "captured");
+    assert_eq!(
+        captured.lock().unwrap()[0].base_directory.as_deref(),
+        None,
+        "legacy sessions with no directory keep the process-base fallback",
+    );
+}
+
+#[tokio::test]
+async fn relative_boundaries_use_each_sessions_directory() {
+    let temp = TempDir::new().expect("temp dir");
+    let first_base = temp.path().join("first");
+    let second_base = temp.path().join("second");
+    for (base, content) in [(&first_base, "first"), (&second_base, "second")] {
+        let workspace = base.join("outer").join("workspace");
+        std::fs::create_dir_all(&workspace).expect("session workspace");
+        std::fs::write(workspace.join("session.txt"), content).expect("session fixture file");
+    }
+    let first_base = first_base.canonicalize().expect("first session directory");
+    let second_base = second_base.canonicalize().expect("second session directory");
+
+    let root = Scope::new_root(config_document(section(std::path::Path::new("."))));
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    register_tool(
+        &root,
+        Arc::new(CapturePolicyTool { captured: Arc::clone(&captured) }),
+    )
+    .expect("policy capture tool registration");
+    let _extension = init(&root).await;
+
+    let make_caller = |base: &std::path::Path| {
+        let caller = caller_with_session_directory(&root, Some(base.to_path_buf()));
+        caller.set_local(
+            &rcode_protocol::keys::WORKSPACE_POLICY,
+            policy(
+                vec![std::path::PathBuf::from("outer")],
+                std::path::PathBuf::from("outer/workspace"),
+                5_000,
+                4_096,
+                Vec::new(),
+            ),
+        );
+        caller
+    };
+    let first_caller = make_caller(&first_base);
+    let second_caller = make_caller(&second_base);
+
+    for (caller, expected) in [(&first_caller, "first"), (&second_caller, "second")] {
+        let results = execute(
+            caller,
+            vec![
+                call("read", "read_file", json!({ "path": "session.txt" })),
+                call("capture", "capture_policy", json!({})),
+            ],
+        )
+        .await;
+        assert!(!results[0].is_error, "{}", results[0].output);
+        assert_eq!(results[0].output, expected);
+        assert_eq!(results[1].output, "captured");
+    }
+
+    let captured = captured.lock().unwrap();
+    assert_eq!(captured.len(), 2);
+    assert_eq!(captured[0].base_directory.as_deref(), Some(first_base.as_path()));
+    assert_eq!(captured[1].base_directory.as_deref(), Some(second_base.as_path()));
+    assert_eq!(
+        captured[0].ancestor_roots.as_ref(),
+        &[std::path::PathBuf::from("outer")],
+    );
+    assert_eq!(
+        captured[0].workspace_root,
+        std::path::PathBuf::from("outer/workspace"),
+    );
+}
+
+#[tokio::test]
+async fn absolute_boundaries_remain_fixed_with_a_session_directory() {
+    let temp = TempDir::new().expect("temp dir");
+    let session_base = temp.path().join("session");
+    let fixed_parent = temp.path().join("fixed");
+    let fixed_root = fixed_parent.join("workspace");
+    std::fs::create_dir(&session_base).expect("session directory");
+    std::fs::create_dir_all(&fixed_root).expect("absolute workspace");
+    std::fs::write(fixed_root.join("fixed.txt"), "fixed").expect("absolute fixture file");
+    let session_base = session_base.canonicalize().expect("canonical session directory");
+    let fixed_parent = fixed_parent.canonicalize().expect("canonical ancestor");
+    let fixed_root = fixed_root.canonicalize().expect("canonical workspace");
+
+    let root = Scope::new_root(config_document(section(&fixed_root)));
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    register_tool(
+        &root,
+        Arc::new(CapturePolicyTool { captured: Arc::clone(&captured) }),
+    )
+    .expect("policy capture tool registration");
+    let _extension = init(&root).await;
+    let caller = caller_with_session_directory(&root, Some(session_base.clone()));
+    caller.set_local(
+        &rcode_protocol::keys::WORKSPACE_POLICY,
+        policy(
+            vec![fixed_parent.clone()],
+            fixed_root.clone(),
+            5_000,
+            4_096,
+            Vec::new(),
+        ),
+    );
+
+    let results = execute(
+        &caller,
+        vec![
+            call("read", "read_file", json!({ "path": "fixed.txt" })),
+            call("capture", "capture_policy", json!({})),
+        ],
+    )
+    .await;
+    assert!(!results[0].is_error, "{}", results[0].output);
+    assert_eq!(results[0].output, "fixed");
+    assert_eq!(results[1].output, "captured");
+
+    let captured = captured.lock().unwrap();
+    assert_eq!(captured[0].base_directory.as_ref(), Some(&session_base));
+    assert_eq!(captured[0].ancestor_roots.as_ref(), &[fixed_parent]);
+    assert_eq!(captured[0].workspace_root, fixed_root);
+}
+
+#[tokio::test]
+async fn existing_policy_base_is_preserved_over_session_metadata() {
+    let temp = TempDir::new().expect("temp dir");
+    let session_base = temp.path().join("session");
+    let policy_base = temp.path().join("policy-base");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&session_base).expect("session directory");
+    std::fs::create_dir(&policy_base).expect("inherited policy base");
+    std::fs::create_dir(&workspace).expect("workspace directory");
+    let session_base = session_base.canonicalize().expect("canonical session directory");
+    let policy_base = policy_base.canonicalize().expect("canonical policy base");
+
+    let root = Scope::new_root(config_document(section(&workspace)));
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    register_tool(
+        &root,
+        Arc::new(CapturePolicyTool { captured: Arc::clone(&captured) }),
+    )
+    .expect("policy capture tool registration");
+    let _extension = init(&root).await;
+    let caller = caller_with_session_directory(&root, Some(session_base));
+    let mut effective = policy(Vec::new(), workspace, 5_000, 4_096, Vec::new());
+    effective.base_directory = Some(policy_base.clone());
+    caller.set_local(&rcode_protocol::keys::WORKSPACE_POLICY, effective);
+
+    let results = execute(
+        &caller,
+        vec![call("capture", "capture_policy", json!({}))],
+    )
+    .await;
+    assert_eq!(results[0].output, "captured");
+    assert_eq!(
+        captured.lock().unwrap()[0].base_directory.as_ref(),
+        Some(&policy_base),
+    );
+}
+
+#[cfg(windows)]
+fn windows_drive_letter(path: &std::path::Path) -> u8 {
+    let Some(std::path::Component::Prefix(prefix)) = path.components().next() else {
+        panic!("canonical temp path has no drive prefix");
+    };
+    match prefix.kind() {
+        std::path::Prefix::Disk(drive) | std::path::Prefix::VerbatimDisk(drive) => drive,
+        _ => panic!("canonical temp path has no disk drive"),
+    }
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn drive_relative_workspace_root_uses_matching_verbatim_session_base() {
+    let temp = TempDir::new().expect("temp dir");
+    let base = temp.path().canonicalize().expect("canonical session directory");
+    assert!(matches!(
+        base.components().next(),
+        Some(std::path::Component::Prefix(prefix))
+            if matches!(prefix.kind(), std::path::Prefix::VerbatimDisk(_))
+    ));
+    let drive = windows_drive_letter(&base);
+    let workspace_root = std::path::PathBuf::from(format!("{}:docs", char::from(drive)));
+    let workspace = base.join("docs");
+    std::fs::create_dir(&workspace).expect("session workspace");
+    std::fs::write(workspace.join("hello.txt"), "session").expect("fixture file");
+
+    let root = Scope::new_root(config_document(section(&workspace_root)));
+    let _extension = init(&root).await;
+    let caller = caller_with_session_directory(&root, Some(base));
+    let results = execute(
+        &caller,
+        vec![call("read", "read_file", json!({ "path": "hello.txt" }))],
+    )
+    .await;
+
+    assert!(!results[0].is_error, "{}", results[0].output);
+    assert_eq!(results[0].output, "session");
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn drive_relative_workspace_root_fails_closed_for_mismatched_or_indeterminate_base() {
+    let temp = TempDir::new().expect("temp dir");
+    let base = temp.path().canonicalize().expect("canonical session directory");
+    let drive = windows_drive_letter(&base);
+    let other_drive = if drive.eq_ignore_ascii_case(&b'C') { b'D' } else { b'C' };
+    let workspace_root = std::path::PathBuf::from(format!("{}:docs", char::from(other_drive)));
+    let root = Scope::new_root(config_document(section(&workspace_root)));
+    let _extension = init(&root).await;
+
+    let mismatched = caller_with_session_directory(&root, Some(base));
+    let results = execute(
+        &mismatched,
+        vec![call("mismatch", "read_file", json!({ "path": "file.txt" }))],
+    )
+    .await;
+    assert!(results[0].is_error);
+    assert!(results[0].output.contains("does not match base"));
+
+    let indeterminate = caller_with_session_directory(
+        &root,
+        Some(std::path::PathBuf::from("relative-session-base")),
+    );
+    let results = execute(
+        &indeterminate,
+        vec![call("indeterminate", "read_file", json!({ "path": "file.txt" }))],
+    )
+    .await;
+    assert!(results[0].is_error);
+    assert!(results[0].output.contains("without an absolute drive"));
 }
 
 #[tokio::test]

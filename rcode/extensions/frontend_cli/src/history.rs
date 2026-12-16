@@ -312,6 +312,7 @@ mod tests {
             grammar: rcode_protocol::CommandGrammar {
                 alternatives: vec![rcode_protocol::CommandAlternative {
                     arguments: Vec::new(),
+                    options: Vec::new(),
                     input_policy: alternative_policy,
                 }],
             },

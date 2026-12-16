@@ -62,6 +62,7 @@ mod tests {
             session_id: SessionId::new(id),
             title: title.map(str::to_string),
             created_at_ms: 1,
+            directory: None,
             tags: Vec::new(),
             metadata: BTreeMap::new(),
             extra: serde_json::Map::new(),

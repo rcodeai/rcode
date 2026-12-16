@@ -35,6 +35,7 @@ use rcode_protocol::{
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::{poll_fn, Future};
 use std::panic::AssertUnwindSafe;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use tokio::sync::{mpsc, oneshot, watch, OwnedMutexGuard};
@@ -473,7 +474,9 @@ impl TurnJob {
         let operation = event
             .operation_id
             .clone()
-            .map(OperationContext::new);
+            .map(|operation_id| {
+                OperationContext::new(operation_id).with_source(event.source)
+            });
         Self {
             event,
             event_origin: true,
@@ -512,6 +515,136 @@ impl RuntimeStatusKind {
             Self::Session => "session",
             Self::BackgroundBusy => "background_busy",
         }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum SessionOperationAction {
+    Create,
+    Close,
+    Delete,
+    UpdateModel,
+}
+
+impl SessionOperationAction {
+    fn activity_kind(self) -> &'static str {
+        match self {
+            Self::Create => "session.create",
+            Self::Close => "session.close",
+            Self::Delete => "session.delete",
+            Self::UpdateModel => "session.update_model",
+        }
+    }
+}
+
+fn session_operation_summary(
+    action: SessionOperationAction,
+    status: ActivityStatus,
+    session_id: Option<&SessionId>,
+) -> String {
+    let target_session_id = match action {
+        SessionOperationAction::Create => session_id,
+        SessionOperationAction::Close
+        | SessionOperationAction::Delete
+        | SessionOperationAction::UpdateModel => None,
+    };
+    let target = target_session_id
+        .map(rcode_protocol::short_session_id)
+        .map(|id| format!("session {id}"))
+        .unwrap_or_else(|| "session".to_string());
+
+    match status {
+        ActivityStatus::Succeeded => match action {
+            SessionOperationAction::Create => format!("Created {target}"),
+            SessionOperationAction::Close => format!("Closed {target}"),
+            SessionOperationAction::Delete => format!("Deleted {target}"),
+            SessionOperationAction::UpdateModel => {
+                format!("Updated model settings for {target}")
+            }
+        },
+        ActivityStatus::NoOp => match action {
+            SessionOperationAction::Create => format!("{target} was not created"),
+            SessionOperationAction::Close => format!("{target} was already closed"),
+            SessionOperationAction::Delete => {
+                format!("{target} was not found; nothing was deleted")
+            }
+            SessionOperationAction::UpdateModel => {
+                format!("Model settings for {target} were unchanged")
+            }
+        },
+        ActivityStatus::Partial => match action {
+            SessionOperationAction::Create => format!("Partially created {target}"),
+            SessionOperationAction::Close => format!("Partially closed {target}"),
+            SessionOperationAction::Delete => {
+                format!("Closed {target}, but deletion could not be completed")
+            }
+            SessionOperationAction::UpdateModel => {
+                format!("Partially updated model settings for {target}")
+            }
+        },
+        ActivityStatus::Failed => match action {
+            SessionOperationAction::Create => format!("Failed to create {target}"),
+            SessionOperationAction::Close => format!("Failed to close {target}"),
+            SessionOperationAction::Delete => format!("Failed to delete {target}"),
+            SessionOperationAction::UpdateModel => {
+                format!("Failed to update model settings for {target}")
+            }
+        },
+        ActivityStatus::Cancelled => match action {
+            SessionOperationAction::Create => format!("Cancelled creating {target}"),
+            SessionOperationAction::Close => format!("Cancelled closing {target}"),
+            SessionOperationAction::Delete => format!("Cancelled deleting {target}"),
+            SessionOperationAction::UpdateModel => {
+                format!("Cancelled updating model settings for {target}")
+            }
+        },
+    }
+}
+
+pub(crate) async fn complete_session_operation(
+    root_scope: Option<&Scope>,
+    activity_scope: &Scope,
+    operation: OperationContext,
+    action: SessionOperationAction,
+    status: ActivityStatus,
+    activity_session_id: Option<SessionId>,
+    summary_session_id: Option<SessionId>,
+) {
+    let Some(permit) = operation.take_completion() else {
+        return;
+    };
+    let content = session_operation_summary(action, status, summary_session_id.as_ref());
+    let (message, activity) = permit.into_message_and_event(
+        action.activity_kind().to_string(),
+        status,
+        activity_session_id,
+        content,
+    );
+    if let Some(root_scope) = root_scope {
+        if let Err(error) = message.publish(root_scope).await {
+            tracing::warn!(
+                topic = topics::OPERATION_MESSAGE.name(),
+                %error,
+                "failed to publish agent runtime operation message"
+            );
+        }
+    }
+    if let Err(error) = activity_scope
+        .event_bus()
+        .publish(
+            &topics::ACTIVITY_COMPLETED,
+            activity_scope,
+            SOURCE,
+            None,
+            activity,
+        )
+        .await
+    {
+        tracing::warn!(
+            topic = topics::ACTIVITY_COMPLETED.name(),
+            %error,
+            "failed to publish agent runtime activity completion"
+        );
     }
 }
 
@@ -788,6 +921,7 @@ impl RuntimeCore {
         let runtime = self.this();
 
         let service = Arc::new(RuntimeServiceBinding::new(&runtime));
+        scope.register_service::<RuntimeServiceBinding>(Arc::clone(&service))?;
         let controller: Arc<dyn SessionController> = service.clone();
         scope.register_service::<dyn SessionController>(controller)?;
         let spawner: Arc<dyn SubagentSpawner> = service;
@@ -929,6 +1063,38 @@ impl RuntimeCore {
         };
         self.attempt_operation_completion(operation, kind, status, session_id, scope)
             .await;
+        outcome.map(|outcome| OperationResult {
+            operation_id,
+            outcome,
+        })
+    }
+
+    async fn finish_session_operation<T: Send>(
+        &self,
+        operation: OperationContext,
+        action: SessionOperationAction,
+        activity_session_id: Option<SessionId>,
+        summary_session_id: Option<SessionId>,
+        scope: &Scope,
+        outcome: CoreResult<T>,
+        success_status: ActivityStatus,
+    ) -> CoreResult<OperationResult<T>> {
+        let operation_id = operation.operation_id().clone();
+        let status = match &outcome {
+            Ok(_) => success_status,
+            Err(CoreError::Cancelled) => ActivityStatus::Cancelled,
+            Err(_) => ActivityStatus::Failed,
+        };
+        complete_session_operation(
+            Some(&self.root),
+            scope,
+            operation,
+            action,
+            status,
+            activity_session_id,
+            summary_session_id,
+        )
+        .await;
         outcome.map(|outcome| OperationResult {
             operation_id,
             outcome,
@@ -1403,11 +1569,16 @@ impl RuntimeCore {
         } else {
             ActivityStatus::Succeeded
         };
+        let summary_session_id = match &result {
+            Ok(SessionCloseOutcome { closed: true }) => Some(session_id.clone()),
+            _ => None,
+        };
         let finished = self
-            .finish_operation(
+            .finish_session_operation(
                 operation,
-                "session.close",
+                SessionOperationAction::Close,
                 Some(session_id.clone()),
+                summary_session_id,
                 &owner_scope,
                 result,
                 status,
@@ -1500,10 +1671,11 @@ impl RuntimeCore {
             .unwrap_or_else(|| self.root.clone());
         let Some(_deletion) = self.begin_deletion(session_id) else {
             return self
-                .finish_operation(
+                .finish_session_operation(
                     operation,
-                    "session.delete",
+                    SessionOperationAction::Delete,
                     Some(session_id.clone()),
+                    None,
                     &owner_scope,
                     Err(deleting_session_error()),
                     ActivityStatus::Failed,
@@ -1528,10 +1700,20 @@ impl RuntimeCore {
             }) => ActivityStatus::Partial,
             Err(_) => ActivityStatus::Failed,
         };
-        self.finish_operation(
+        let summary_session_id = result.as_ref().ok().and_then(|outcome| {
+            match (&outcome.status, outcome.was_live) {
+                (SessionDeleteStatus::Deleted, _)
+                | (SessionDeleteStatus::ClosedButNotDeleted, true) => {
+                    Some(outcome.session_id.clone())
+                }
+                _ => None,
+            }
+        });
+        self.finish_session_operation(
             operation,
-            "session.delete",
+            SessionOperationAction::Delete,
             Some(session_id.clone()),
+            summary_session_id,
             &owner_scope,
             result,
             status,
@@ -1957,6 +2139,7 @@ impl RuntimeCore {
         title: Option<String>,
         tags: Vec<String>,
         metadata: BTreeMap<String, String>,
+        directory: Option<PathBuf>,
         operation_id: Option<OperationId>,
     ) -> CoreResult<Arc<SessionHandle>> {
         let _gate = self.lock_available_session(&session_id).await?;
@@ -1980,10 +2163,12 @@ impl RuntimeCore {
                 });
             }
         }
+        let directory = canonical_session_directory(directory)?;
 
         let meta = SessionMeta {
             session_id: session_id.clone(),
             title,
+            directory: Some(directory),
             created_at_ms: now_ms(),
             tags,
             metadata,
@@ -2114,6 +2299,7 @@ impl RuntimeCore {
                         None,
                         Vec::new(),
                         BTreeMap::new(),
+                        None,
                         operation_id,
                     )
                     .await
@@ -2170,6 +2356,7 @@ impl RuntimeCore {
         source_frontend: String,
     ) -> CoreResult<OperationResult<TurnCompletedEvent>> {
         let operation_id = operation.operation_id().clone();
+        let source = operation.source();
         let admission = self.admit_lifecycle()?;
         let (sender, receiver) = oneshot::channel();
         let event = Arc::new(TurnSubmittedEvent {
@@ -2177,6 +2364,7 @@ impl RuntimeCore {
             turn_id,
             input,
             source_frontend,
+            source,
             operation_id: Some(operation_id.clone()),
         });
         self.dispatch_turn(TurnJob {
@@ -2746,6 +2934,26 @@ async fn build_session_replay(
 }
 
 
+fn canonical_session_directory(directory: Option<PathBuf>) -> CoreResult<PathBuf> {
+    let path = match directory {
+        Some(path) if path.is_absolute() => path,
+        Some(path) => std::env::current_dir()?.join(path),
+        None => std::env::current_dir()?,
+    };
+    let canonical = std::fs::canonicalize(path)?;
+    if !canonical.is_dir() {
+        return Err(CoreError::Config(
+            "session directory must be an existing directory".to_string(),
+        ));
+    }
+    if canonical.to_str().is_none() {
+        return Err(CoreError::Config(
+            "session directory must be representable as UTF-8".to_string(),
+        ));
+    }
+    Ok(canonical)
+}
+
 #[async_trait]
 impl SessionController for RuntimeCore {
     async fn create_session(
@@ -2754,6 +2962,7 @@ impl SessionController for RuntimeCore {
         title: Option<String>,
         tags: Vec<String>,
         metadata: BTreeMap<String, String>,
+        directory: Option<PathBuf>,
     ) -> CoreResult<OperationResult<SessionMeta>> {
         let _admission = self.admit_lifecycle()?;
         let operation_id = operation.operation_id().clone();
@@ -2764,6 +2973,7 @@ impl SessionController for RuntimeCore {
                 title,
                 tags,
                 metadata,
+                directory,
                 Some(operation_id.clone()),
             )
             .await
@@ -2773,9 +2983,10 @@ impl SessionController for RuntimeCore {
                     let _ = slot.set(handle.scope.clone());
                 }
                 let meta = handle.meta();
-                self.finish_operation(
+                self.finish_session_operation(
                     operation,
-                    "session.create",
+                    SessionOperationAction::Create,
+                    Some(session_id.clone()),
                     Some(session_id),
                     &handle.scope,
                     Ok(meta),
@@ -2784,17 +2995,18 @@ impl SessionController for RuntimeCore {
                 .await
             }
             Err(error) => {
-                self.finish_operation(
+                self.finish_session_operation(
                     operation,
-                    "session.create",
+                    SessionOperationAction::Create,
                     Some(session_id),
+                    None,
                     &self.root,
                     Err(error),
-                    ActivityStatus::Failed,
+                    ActivityStatus::Succeeded,
                 )
                 .await
-            }
         }
+    }
     }
 
     async fn attach_session(
@@ -3062,11 +3274,16 @@ impl SessionController for RuntimeCore {
             Ok(outcome)
         }
         .await;
+        let summary_session_id = result
+            .as_ref()
+            .ok()
+            .map(|outcome| outcome.meta.session_id.clone());
         let finished = self
-            .finish_operation(
+            .finish_session_operation(
                 operation,
-                "session.update_model",
+                SessionOperationAction::UpdateModel,
                 Some(session_id.clone()),
+                summary_session_id,
                 &owner_scope,
                 result,
                 if changed {
@@ -3375,6 +3592,7 @@ mod tests {
         let session_id = SessionId::new("pending-idle-status");
         let meta = SessionMeta {
             session_id: session_id.clone(),
+            directory: None,
             title: None,
             created_at_ms: 0,
             tags: Vec::new(),
@@ -3561,6 +3779,7 @@ mod replay_tests {
             .fallback_store
             .create_session(SessionMeta {
                 session_id: session_id.clone(),
+                directory: None,
                 title: None,
                 created_at_ms: 1,
                 tags: Vec::new(),
@@ -4484,9 +4703,10 @@ impl SessionController for RuntimeServiceBinding {
         title: Option<String>,
         tags: Vec<String>,
         metadata: BTreeMap<String, String>,
+        directory: Option<PathBuf>,
     ) -> CoreResult<OperationResult<SessionMeta>> {
         let runtime = self.upgrade_runtime()?;
-        runtime.create_session(operation, title, tags, metadata).await
+        runtime.create_session(operation, title, tags, metadata, directory).await
     }
 
     async fn list_active_sessions(&self) -> CoreResult<Vec<SessionMeta>> {
@@ -4678,7 +4898,7 @@ mod runtime_service_lifecycle_tests {
         );
         assert!(matches!(
             controller
-                .create_session(sealed_operation, None, Vec::new(), BTreeMap::new())
+                .create_session(sealed_operation, None, Vec::new(), BTreeMap::new(), None)
                 .await,
             Err(CoreError::Cancelled)
         ));
@@ -4696,7 +4916,7 @@ mod runtime_service_lifecycle_tests {
         );
         assert!(matches!(
             controller
-                .create_session(operation, None, Vec::new(), BTreeMap::new())
+                .create_session(operation, None, Vec::new(), BTreeMap::new(), None)
                 .await,
             Err(CoreError::Cancelled)
         ));

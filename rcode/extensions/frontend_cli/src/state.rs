@@ -18,6 +18,10 @@ pub(crate) struct CliState {
     pub(crate) config: ResolvedFrontendConfig,
     pub(crate) sessions: Vec<SessionMeta>,
     pub(crate) focused: Option<SessionId>,
+    /// Canonical directory used by local session listing and completion.
+    pub(crate) preferred_session_directory: Option<PathBuf>,
+    /// Set after the first focused session establishes the directory preference.
+    pub(crate) session_directory_preference_initialized: bool,
     /// Turns submitted by this frontend, keyed by session; used to match completions.
     pub(crate) active_turns: HashMap<SessionId, TurnId>,
     /// Sessions with a turn in flight (observed through `session.turn.started`).
@@ -38,6 +42,8 @@ impl Default for CliState {
             config: ResolvedFrontendConfig::default(),
             sessions: Vec::new(),
             focused: None,
+            preferred_session_directory: None,
+            session_directory_preference_initialized: false,
             active_turns: HashMap::new(),
             busy: HashSet::new(),
             history: History::default(),
@@ -109,10 +115,3 @@ pub(crate) fn new_turn_id() -> TurnId {
     TurnId::new(format!("turn-{}", Uuid::new_v4()))
 }
 
-/// Formats a session for `/sessions`, `/new`, and focus notices.
-pub(crate) fn session_label(meta: &SessionMeta) -> String {
-    match meta.title.as_deref().filter(|title| !title.is_empty()) {
-        Some(title) => format!("{} ({title})", meta.session_id.0),
-        None => meta.session_id.0.clone(),
-    }
-}

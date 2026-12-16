@@ -14,10 +14,11 @@ use rcode_core::{
     EngineBuilder, EventReceiver, EventTopic, InMemoryCheckpointBackend, Scope, ScopeFilter,
 };
 use rcode_protocol::{
-    keys, session_metadata_keys, topics, AgentId, DialogMessage, ModelFieldPatch, ModelSpec,
+    keys, session_metadata_keys, topics, ActivityStatus, AgentId, DialogMessage, ModelFieldPatch, ModelSpec,
     Role, SessionController, SessionId, SessionMeta, SessionModelPatch, SessionStore,
     StatusBarRegistry, StatusBarUpdatedEvent, SubagentSpawner, ToolRegistry,
     TurnCompletionStatus, TurnId,
+    OperationSource,
     TurnSubmittedEvent,
 };
 use std::collections::BTreeMap;
@@ -180,7 +181,7 @@ async fn engine_lifecycle_runs_a_turn_and_closes_sessions() {
             .unwrap();
 
         let engine_task = tokio::spawn(async move { engine.run().await });
-        let meta = controller.create_session(common::operation_context(), None, Vec::new(), BTreeMap::new()).await.expect("create session").outcome;
+        let meta = controller.create_session(common::operation_context(), None, Vec::new(), BTreeMap::new(), None).await.expect("create session").outcome;
         let created_event = created.recv().await.expect("session created event");
         assert_eq!(created_event.payload.meta.session_id, meta.session_id);
         assert_live_count_updated(&mut status_updates, &root).await;
@@ -197,6 +198,7 @@ async fn engine_lifecycle_runs_a_turn_and_closes_sessions() {
                     turn_id: TurnId::new("engine-turn"),
                     input: "hi".to_string(),
                     source_frontend: "test".to_string(),
+                    source: OperationSource::Internal,
                     operation_id: Some(operation_id.clone()),
                 },
             )
@@ -262,6 +264,14 @@ async fn auto_create_session_routes_turn_into_a_new_session() {
         assert_eq!(
             created_event.payload.meta.session_id,
             rcode_protocol::SessionId::new("adhoc-session")
+        );
+        let expected_directory = std::fs::canonicalize(
+            std::env::current_dir().expect("read current directory"),
+        )
+        .expect("canonicalize current directory");
+        assert_eq!(
+            created_event.payload.meta.directory.as_ref(),
+            Some(&expected_directory)
         );
         let completed_event =
             Harness::next_completion(&mut completed, &TurnId::new("auto-1")).await;
@@ -354,7 +364,7 @@ async fn concurrent_session_creation_limit_is_enforced_and_released_on_close() {
 
         let first = harness.create_session().await;
         let error = harness
-            .controller.create_session(common::operation_context(), None, Vec::new(), BTreeMap::new())
+            .controller.create_session(common::operation_context(), None, Vec::new(), BTreeMap::new(), None)
             .await
             .expect_err("second session must hit the limit");
         match error {
@@ -376,7 +386,7 @@ async fn concurrent_session_creation_limit_is_enforced_and_released_on_close() {
         assert_live_count_updated(&mut status_updates, &harness.root).await;
 
         let second = harness
-            .controller.create_session(common::operation_context(), None, Vec::new(), BTreeMap::new()).await.expect("limit slot must be released").outcome;
+            .controller.create_session(common::operation_context(), None, Vec::new(), BTreeMap::new(), None).await.expect("limit slot must be released").outcome;
         assert_ne!(second.session_id, first.session_id);
         assert_live_count_updated(&mut status_updates, &harness.root).await;
         assert_eq!(harness.controller.list_active_sessions().await.unwrap().len(), 1);
@@ -455,14 +465,31 @@ async fn create_session_events_are_correlated_to_the_root_operation() {
         let harness = Harness::start(&config, |_root, _providers, _tools| {}).await;
         let mut created = harness.subscribe(&topics::SESSION_CREATED);
         let mut activity = harness.subscribe(&topics::ACTIVITY_COMPLETED);
+        let mut messages = harness.subscribe(&topics::OPERATION_MESSAGE);
         let mut status_updates = subscribe_root_status_updates(&harness);
 
+        let source = OperationSource::cli(true);
         let (operation, operation_id) = common::operation_context_with_id();
+        let operation = operation.with_source(source);
         let result = harness
             .controller
-            .create_session(operation, None, Vec::new(), BTreeMap::new())
+            .create_session(
+                operation,
+                Some("private direct session title".to_string()),
+                Vec::new(),
+                BTreeMap::new(),
+                None,
+            )
             .await
             .expect("create session");
+        let expected_directory = std::fs::canonicalize(
+            std::env::current_dir().expect("read current directory"),
+        )
+        .expect("canonicalize current directory");
+        assert_eq!(
+            result.outcome.directory.as_ref(),
+            Some(&expected_directory)
+        );
         let envelope = created.recv().await.expect("session created event");
         assert_live_count_updated(&mut status_updates, &harness.root).await;
         assert_eq!(result.operation_id, operation_id);
@@ -474,11 +501,31 @@ async fn create_session_events_are_correlated_to_the_root_operation() {
         let completion = activity.recv().await.expect("create activity completion");
         assert_eq!(completion.payload.operation_id, operation_id);
         assert_eq!(completion.payload.kind, "session.create");
+        let message = messages.recv().await.expect("session creation message");
+        assert_eq!(message.scope_id, harness.root.id());
+        assert_eq!(
+            message.payload.operation_id,
+            Some(operation_id.clone())
+        );
+        assert_eq!(message.payload.source, source);
+        assert_eq!(message.payload.status, ActivityStatus::Succeeded);
+        assert!(message.payload.content.contains(
+            &rcode_protocol::short_session_id(&result.outcome.session_id)
+        ));
+        assert!(!message
+            .payload
+            .content
+            .contains("private direct session title"));
+        tokio::select! {
+            biased;
+            _ = messages.recv() => panic!("session creation emitted multiple operation messages"),
+            _ = tokio::task::yield_now() => {}
+        }
 
         let (second_operation, second_operation_id) = common::operation_context_with_id();
         let second_result = harness
             .controller
-            .create_session(second_operation, None, Vec::new(), BTreeMap::new())
+            .create_session(second_operation, None, Vec::new(), BTreeMap::new(), None)
             .await
             .expect("second create session");
         let second_envelope = created.recv().await.expect("second session created event");
@@ -497,6 +544,111 @@ async fn create_session_events_are_correlated_to_the_root_operation() {
 }
 
 #[tokio::test]
+async fn session_directory_is_persisted_and_invalid_paths_fail_without_creation() {
+    within(async {
+        let directory = std::env::temp_dir().join(format!(
+            "rcode-agent-runtime-session-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir(&directory).expect("create temporary session directory");
+        let file_path = directory.join("file");
+        std::fs::write(&file_path, b"not a directory").expect("create temporary file");
+        let canonical_directory =
+            std::fs::canonicalize(&directory).expect("canonicalize temporary directory");
+
+        let config = AgentRuntimeConfig {
+            default_provider: "fake".to_string(),
+            ..AgentRuntimeConfig::default()
+        };
+        let store = MemoryStore::new();
+        let harness = Harness::start(&config, |root, _providers, _tools| {
+            root.register_service::<dyn SessionStore>(as_store(Arc::clone(&store)))
+                .expect("register session store");
+        })
+        .await;
+        let mut created = harness.subscribe(&topics::SESSION_CREATED);
+        let mut activity = harness.subscribe(&topics::ACTIVITY_COMPLETED);
+
+        let (operation, operation_id) = common::operation_context_with_id();
+        let meta = harness
+            .controller
+            .create_session(
+                operation,
+                None,
+                Vec::new(),
+                BTreeMap::new(),
+                Some(directory.join(".")),
+            )
+            .await
+            .expect("create session with directory")
+            .outcome;
+        assert_eq!(meta.directory.as_ref(), Some(&canonical_directory));
+        let created_event = created.recv().await.expect("session created event");
+        assert_eq!(created_event.payload.meta, meta);
+        assert_eq!(created_event.payload.operation_id, Some(operation_id.clone()));
+        let completion = activity.recv().await.expect("create activity completion");
+        assert_eq!(completion.payload.kind, "session.create");
+        assert_eq!(completion.payload.status, ActivityStatus::Succeeded);
+        assert_eq!(completion.payload.operation_id, operation_id);
+        assert_eq!(
+            harness.controller.list_active_sessions().await.unwrap(),
+            vec![meta.clone()]
+        );
+        assert_eq!(
+            harness.controller.list_stored_sessions().await.unwrap(),
+            vec![meta.clone()]
+        );
+        assert_eq!(store.list_sessions().await.unwrap(), vec![meta.clone()]);
+
+        for invalid_path in [directory.join("missing"), file_path] {
+            let (operation, operation_id) = common::operation_context_with_id();
+            assert!(
+                harness
+                    .controller
+                    .create_session(
+                        operation,
+                        None,
+                        Vec::new(),
+                        BTreeMap::new(),
+                        Some(invalid_path),
+                    )
+                    .await
+                    .is_err(),
+                "a missing path or regular file must not be accepted as a session directory"
+            );
+            let completion = activity
+                .recv()
+                .await
+                .expect("failed create activity completion");
+            assert_eq!(completion.payload.kind, "session.create");
+            assert_eq!(completion.payload.status, ActivityStatus::Failed);
+            assert_eq!(completion.payload.operation_id, operation_id);
+            assert_eq!(
+                harness.controller.list_active_sessions().await.unwrap(),
+                vec![meta.clone()]
+            );
+            assert_eq!(store.list_sessions().await.unwrap(), vec![meta.clone()]);
+            tokio::select! {
+                biased;
+                _ = created.recv() => panic!("invalid directory creation emitted session.created"),
+                _ = tokio::task::yield_now() => {}
+            }
+        }
+
+        tokio::select! {
+            biased;
+            _ = created.recv() => panic!("invalid directory creation emitted session.created"),
+            _ = activity.recv() => panic!("create emitted a duplicate activity completion"),
+            _ = tokio::task::yield_now() => {}
+        }
+        harness.stop().await;
+        std::fs::remove_dir_all(&directory).expect("remove temporary session directory");
+    })
+    .await;
+}
+
+
+#[tokio::test]
 async fn failed_session_created_publication_invalidates_insert_and_rollback() {
     within(async {
         let config = AgentRuntimeConfig::default();
@@ -511,7 +663,7 @@ async fn failed_session_created_publication_invalidates_insert_and_rollback() {
         let mut status_updates = subscribe_root_status_updates(&harness);
 
         let error = harness
-            .controller.create_session(common::operation_context(), None, Vec::new(), BTreeMap::new())
+            .controller.create_session(common::operation_context(), None, Vec::new(), BTreeMap::new(), None)
             .await
             .expect_err("the conflicting session.created topic must fail publication");
         assert!(matches!(error, CoreError::EventTypeMismatch { .. }));
@@ -626,7 +778,7 @@ async fn attach_session_admits_a_stored_session_via_a_standalone_leased_read() {
         // Attach publishes no `session.created`: after a later create, the next event is that
         // create, never the attach.
         let new_meta = harness
-            .controller.create_session(common::operation_context(), None, Vec::new(), BTreeMap::new()).await.expect("create a live session").outcome;
+            .controller.create_session(common::operation_context(), None, Vec::new(), BTreeMap::new(), None).await.expect("create a live session").outcome;
         let next_event = created.recv().await.expect("next session.created event");
         assert_eq!(
             next_event.payload.meta.session_id, new_meta.session_id,
@@ -721,6 +873,7 @@ fn stored_meta(session_id: &str) -> SessionMeta {
     SessionMeta {
         session_id: SessionId::new(session_id),
         title: Some("stored title".to_string()),
+        directory: None,
         created_at_ms: 7,
         tags: vec!["stored".to_string()],
         metadata: BTreeMap::from([("origin".to_string(), "other-process".to_string())]),
@@ -1013,9 +1166,9 @@ async fn status_providers_reflect_live_session_context_and_completion() {
         }
 
         let focused = harness
-            .controller.create_session(common::operation_context(), Some("Focused session".to_string()), Vec::new(), BTreeMap::new()).await.expect("create focused session").outcome;
+            .controller.create_session(common::operation_context(), Some("Focused session".to_string()), Vec::new(), BTreeMap::new(), None).await.expect("create focused session").outcome;
         let background = harness
-            .controller.create_session(common::operation_context(), None, Vec::new(), BTreeMap::new()).await.expect("create background session").outcome;
+            .controller.create_session(common::operation_context(), None, Vec::new(), BTreeMap::new(), None).await.expect("create background session").outcome;
         let update = harness
             .controller
             .patch_session_model(
@@ -1170,9 +1323,9 @@ async fn stored_session_discovery_uses_configured_and_fallback_stores() {
 
         let fallback = Harness::start(&AgentRuntimeConfig::default(), |_, _, _| {}).await;
         let first = fallback
-            .controller.create_session(common::operation_context(), Some("First".to_string()), Vec::new(), BTreeMap::new()).await.unwrap().outcome;
+            .controller.create_session(common::operation_context(), Some("First".to_string()), Vec::new(), BTreeMap::new(), None).await.unwrap().outcome;
         let second = fallback
-            .controller.create_session(common::operation_context(), Some("Second".to_string()), Vec::new(), BTreeMap::new()).await.unwrap().outcome;
+            .controller.create_session(common::operation_context(), Some("Second".to_string()), Vec::new(), BTreeMap::new(), None).await.unwrap().outcome;
         fallback
             .controller.close_session(common::operation_context(), &first.session_id, "test close".to_string())
             .await
@@ -1261,12 +1414,22 @@ async fn live_session_status_reports_typed_snapshots_and_busy_transitions() {
         .await;
 
         let focused = harness
-            .controller.create_session(common::operation_context(), Some("Focused".to_string()), Vec::new(), BTreeMap::from([(
-        session_metadata_keys::MODEL.to_string(),
-        "fake/selected-model:high".to_string(),
-                )])).await.unwrap().outcome;
+            .controller
+            .create_session(
+                common::operation_context(),
+                Some("Focused".to_string()),
+                Vec::new(),
+                BTreeMap::from([(
+                    session_metadata_keys::MODEL.to_string(),
+                    "fake/selected-model:high".to_string(),
+                )]),
+                None,
+            )
+            .await
+            .unwrap()
+            .outcome;
         let background = harness
-            .controller.create_session(common::operation_context(), None, Vec::new(), BTreeMap::new()).await.unwrap().outcome;
+            .controller.create_session(common::operation_context(), None, Vec::new(), BTreeMap::new(), None).await.unwrap().outcome;
         let mut invalid = stored_meta("invalid-primary-model");
         invalid.metadata.insert(
             session_metadata_keys::MODEL.to_string(),

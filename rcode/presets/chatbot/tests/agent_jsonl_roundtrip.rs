@@ -9,6 +9,7 @@ use rcode_core::{
 use rcode_protocol::{
     topics, AgentId, DialogMessage, FinishReason, LlmEventStream, LlmPromptCacheResponse,
     LlmProvider, LlmRequest, LlmResponse, OperationContext, OperationIdIssuer, PromptCacheBinding,
+    OperationSource,
     PromptCacheCandidate, PromptCacheContext, PromptCacheStrategy, Role,
     SessionController, SessionPromptCache, SessionStore, TokenMeasurements, TokenUsage, ToolRegistry,
     TurnCompletionStatus, TurnId, TurnSubmittedEvent,
@@ -283,6 +284,7 @@ async fn turn_replay_reopens_jsonl_root_and_registered_child_with_exact_metrics(
                 turn_id: turn_id.clone(),
                 input: USER_INPUT.to_string(),
                 source_frontend: "chatbot-turn-replay-test".to_string(),
+                source: OperationSource::Internal,
                 operation_id: None,
             },
         )
@@ -644,6 +646,7 @@ async fn agent_turn_roundtrips_through_jsonl_and_releases_its_lease() {
                 turn_id: turn_id.clone(),
                 input: USER_INPUT.to_string(),
                 source_frontend: "chatbot-preset-test".to_string(),
+                source: OperationSource::Internal,
                 operation_id: None,
             },
         )
@@ -847,6 +850,7 @@ async fn prompt_cache_jsonl_checkpoint_reopens_and_reuses_only_matching_binding(
                     turn_id: turn_id.clone(),
                     input: input.to_string(),
                     source_frontend: "chatbot-prompt-cache-test".to_string(),
+                    source: OperationSource::Internal,
                     operation_id: None,
                 },
             )

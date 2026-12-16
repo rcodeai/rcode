@@ -131,7 +131,7 @@ Without Loader an owner may attest a source-independent built-in default in the 
 
 ### `CQC-API-03`: Optional `ConfigEditor` (feature `editor`)
 
-`ConfigEditor` is an optional root service implemented by `rcode-config-loader`. The shared command implementation (`CCM-API-01..04`) consumes it on behalf of the CLI or an authorized daemon connection (`DMN-API-03`); the CLI can also sample status for reload notices. No transport exposes the service directly. Loader owns source selection, overlays, TOML parsing/persistence, candidate construction, Core submission and save safety (`CFG-API-02..04`, `CFG-API-09`); the shared descriptor lives in `CMD-API-01`. Absence of Loader does not authorize reading the snapshot.
+`ConfigEditor` is an optional root service implemented by `rcode-config-loader`. The shared command implementation (`CCM-API-01..04`) consumes it on behalf of the CLI or a daemon connection (`DMN-API-03`); the CLI can also sample status for reload notices. No transport exposes the service directly. Loader owns source selection, overlays, TOML parsing/persistence, candidate construction, Core submission and save safety (`CFG-API-02..04`, `CFG-API-09`); the shared descriptor lives in `CMD-API-01`. Absence of Loader does not authorize reading the snapshot.
 
 The service is object-safe and uses standard-library futures:
 
@@ -151,12 +151,12 @@ pub trait ConfigEditor: Send + Sync + 'static {
     fn status<'a>(&'a self) -> EditorFuture<'a, EditorStatus>;
     fn complete_path<'a>(&'a self, prefix: &'a [String])
         -> EditorFuture<'a, Vec<SafePathCandidate>>;
-    fn set<'a>(&'a self, path: String, raw_toml_value: String)
+    fn set<'a>(&'a self, path: String, raw_toml_value: String, source: OperationSource)
         -> EditorMutationFuture<'a, EditOutcome>;
-    fn unset<'a>(&'a self, path: String) -> EditorMutationFuture<'a, EditOutcome>;
-    fn save<'a>(&'a self, confirmation: Option<SaveConfirmation>)
+    fn unset<'a>(&'a self, path: String, source: OperationSource)
+        -> EditorMutationFuture<'a, EditOutcome>;
+    fn save<'a>(&'a self, confirmation: Option<SaveConfirmation>, source: OperationSource)
         -> EditorMutationFuture<'a, SaveOutcome>;
-}
 ```
 
 | Surface | Observable variants and fields |
@@ -174,6 +174,8 @@ pub trait ConfigEditor: Send + Sync + 'static {
 `SaveConfirmation` is opaque, private, non-`Clone`, and one-shot; `issue()` returns it with an opaque `SaveConfirmationKey` (`Clone + Eq + Hash`), and consuming it yields that key. Errors are value-free; only `TerminalObserverPanic` carries its stable observer ID and diagnostic effective version, which is never commit attribution.
 
 The non-serializable `EditorReply` carries the owner-issued identity for admitted mutations, including admitted failures. Non-actions and preflight failures have `None`. Do not reconstruct an identity from presentation data or publish editor data as activity. This contract grants no completion authority.
+`source: OperationSource` (the trusted `source_id`) on `set`, `unset`, and `save` is trusted invocation metadata supplied by the shared command from the active client instance; it is opaque, is not parsed or authorized by Loader, and MUST NOT be populated from command/RPC input. It is forwarded unchanged only to the corresponding Protocol `operation.message`. The Loader remains the operation-ID issuer and completion owner as specified by `CFG-API-09`; `EditorReply` retains its existing `operation_id` and `outcome` contents. The feedback message is a separate global safe summary, not an editor result or presentation receipt, and never contains editor rows, submitted values/paths, warnings, raw errors, or confirmation capabilities. This contract adds no `is_self` field or server-side viewer comparison.
+
 
 Before every operation, including save, Loader checks Core's terminal latch. A latched `ConfigObserverPanicked` maps to `TerminalObserverPanic` and permanently disables editor/save. Loader alone parses raw `String` paths; parse failures are `InvalidPath`. A rejected validation leaves accepted overlay bookkeeping unchanged. Only the exact `propose_reload` call's `Ok(ConfigReloadOutcome)` authorizes updating that bookkeeping, regardless of outcome status or version. A latched observer panic may predate the current proposal and cannot attribute it; Loader preserves prior bookkeeping, claims neither success nor rollback, latches terminal state, and stops all editor operations. No version, snapshot comparison, or event proves the current call's result.
 
@@ -187,9 +189,11 @@ Persistence sensitivity is independent of presentation disclosure. Loader uses o
 
 A warning-free first save may publish; otherwise it returns the plan's warnings and a one-shot token. Loader retains the immutable plan keyed by the token's `SaveConfirmationKey`; `save(Some(token))` consumes it and publishes that same plan without replanning. The plan binds active path identity, accepted source bytes, overlay generation/entries, mask decisions, target metadata observation, and staged output. Relevant changes invalidate it; stale/reused tokens fail with `InvalidConfirmation`. Confirmation cannot authorize partial publication, unsafe path/type races, or overwriting a byte change detected before publication.
 
-The invoking frontend owns a separate continuation for each CLI instance or trusted daemon connection. Only the original caller may consume its exact one-shot capability. Disconnect drops that caller's capability; no token is sent over RPC. A save always covers the entire accepted process overlay, not a client-local subset.
+The invoking frontend owns a separate continuation for each CLI instance or daemon connection. Only the original caller may consume its exact one-shot capability. Disconnect drops that caller's capability; no token is sent over RPC. A save always covers the entire accepted process overlay, not a client-local subset.
 
 Saved-but-masked entries remain live and counted; only unmasked entries proven source-equivalent are removed. An editor result is not an activity/effect receipt: save results, versions, and reload status do not report runtime effects or substitute for a separate value-free operation-completion signal. Only authoritative owner events report runtime effects; CQC results do not become command-output receipts. Reload-notice `override_hint` is sampled when displayed: applicable preset-initial, environment, or temporary override yields `Present`, none yields `None`, and unknown provenance yields `Unknown`; it contains no source names or values.
+Admitted Loader editor mutations publish their one owner-authored Protocol `operation.message` as specified by `CFG-API-09`; the CQC direct reply remains private and its existing DTO contents do not become a global presentation. `inspect`, `status`, completion, previews, and pre-admission feedback remain private/direct only. No owner may derive or broadcast operation feedback by replaying CQC rows, `EditorReply`, versions, or Core configuration events.
+
 
 ## What It MUST NOT Do
 
@@ -197,7 +201,7 @@ Saved-but-masked entries remain live and counted; only unmasked entries proven s
 - **`CQC-EXC-02`**: Change Core, add a lifecycle phase/API, alter raw storage/comparators/pending/events/pinning, or turn the graph into a Core resolver/validator registry.
 - **`CQC-EXC-03`**: Let callbacks perform I/O, await, access ambient state, mutate shared configuration, read undeclared facts, use a different candidate/pin, or cache by version across evaluations.
 - **`CQC-EXC-04`**: Expose raw snapshots/values, secrets, command sources/results, unknown fields, or unproven branch/source evidence through presentation, editor responses, hooks, events, logs, or diagnostics.
-- **`CQC-EXC-05`**: Own source precedence, file/environment access, TOML persistence, save-target selection, overlay transaction state, transport authorization, or command grammar; these belong to Loader, the invoking transport, and the shared command contracts.
+- **`CQC-EXC-05`**: Own source precedence, file/environment access, TOML persistence, save-target selection, overlay transaction state, or command grammar; these belong to Loader and the shared command contracts.
 
 ## Dependencies & Configuration
 
@@ -219,7 +223,7 @@ Saved-but-masked entries remain live and counted; only unmasked entries proven s
 - **`CQC-ACC-08`**: Every per-key evaluation and row insertion uses the same registry-issued `OwnerRegistration` proof for that key's owner. Each key has its own verified closure and evidence bound to the batch's single selected snapshot by exact `Arc` identity and one view; no second `Scope` read is permitted. Complete evidence is checked before evaluating facts or passing values to callbacks; missing or unsafe proof/evidence withholds only that key. Unknown, mismatched, foreign, or ambiguous evidence cannot contribute a value. Effective pending evidence comes from one Core admission; pinned pending is withheld unless independently proven for that exact pin. Sensitive, executable, unknown, branch, dependency, or source evidence withholds output. Literal and equal-byte `!command` output remain distinguishable; without Loader, config-derived rows are withheld.
 - **`CQC-ACC-09`**: Before dispatch, Loader queries only registered safe metadata by exact `ConfigPath`, yielding exact keys and a separate complete fact/raw-field/restart closure for each. Targets and closure fields with `Withhold` are invalid; direct roots belong to the registering owner, and cross-owner reads require explicit typed graph edges. One `PresentationBatch` carries all selected entries and invokes the canonical hook once, including when no key is selected. Owner callbacks follow deterministic `Scope` order; keys for each owner are visited in stable exact-key order. Only successful `Continue` releases zero or more rows. Short-circuit, hook failure, panic, or poison invalidates the whole batch and exposes no partial output. `ConfigPresentationPayload` has no public dispatch or partial-row getter. Unknown/prefix/ambiguous matches yield no row; CLI renders only `SafeDisplayValue::as_str()` for the exact key. Duplicate metadata/rows fail deterministically.
   - Verify that metadata and completion preserve the exact owner's field description, that blank and control-bearing text is rejected, and that the metadata neither changes key identity nor bypasses row evidence requirements.
-- **`CQC-ACC-10`**: With Loader, exactly one optional root `dyn ConfigEditor` is registered and trusted callers share its command projection; without Loader it is absent. Inspection/status expose only safe rows, effective version, actual pending paths, value-free override hint, and aggregate unsaved/saved-but-masked counts. Unknown provenance is never a false `None`. Verify exact admission IDs on success and failure, no identity for reads, warnings or preflight failures, and connection-local one-shot confirmation.
+- **`CQC-ACC-10`**: With Loader, exactly one optional root `dyn ConfigEditor` is registered and callers share its command projection; without Loader it is absent. Inspection/status expose only safe rows, effective version, actual pending paths, value-free override hint, and aggregate unsaved/saved-but-masked counts. Verify exact admission IDs on success and failure, no identity for reads, warnings or preflight failures, and connection-local one-shot confirmation.
 - **`CQC-ACC-11`**: Every editor operation preflights Core's terminal latch; only the exact call's `Ok(ConfigReloadOutcome)` authorizes bookkeeping. An unattributed `ConfigObserverPanicked` preserves prior bookkeeping, is not inferred from versions/events, latches terminal state, and disables editor/save.
 - **`CQC-ACC-12`**: Save atomically covers all accepted overlay entries and serializes only submitted raw literals—not command/environment/source-derived values. Sensitive/credential, unknown, and not-wholly-ordinary subtrees need exact-plan plaintext warning and confirmation. The one-shot token identifies a Loader-retained immutable plan and cannot replan; stale/reused tokens fail. Detected byte changes conflict, but the documented last-check-to-rename race remains.
 - **`CQC-ACC-13`**: At notice display time, applicable preset-initial, environment, or temporary overrides yield only `Present`; none yields `None`; uncorrelated/unknown provenance yields `Unknown`. No source value or name is returned.
@@ -234,4 +238,4 @@ Saved-but-masked entries remain live and counted; only unmasked entries proven s
 | `CQC-DEC-03` | Memoize only inside one exact candidate evaluation with producer-bound context | Cache by version, event, hash, consumer context, or field name | Desired, effective, and pinned candidates may differ without a version change. |
 | `CQC-DEC-04` | Require complete selected-view evidence; withhold unknown/partial output; map safe paths exactly | Second Scope read; equal-value provenance; arbitrary-path projection | Equality cannot prove source/view/branch provenance; partial flags leak hidden inputs. |
 | `CQC-DEC-05` | Loader owns persistence/precedence, command contract owns syntax, the shared handler owns projection | Put file/edit policy or grammar here | Preserves layer ownership and avoids dependency cycles and sibling coupling. |
-| `CQC-DEC-06` | Trusted caller-bound editor, owner-issued operation correlation and one-shot exact-plan confirmation | Unrestricted service RPC; partial saves; replan on confirm; source-derived serialization | Keeps feedback private, makes plaintext persistence explicit, and preserves optimistic file conflict checks. |
+| `CQC-DEC-06` | Private caller-bound editor, owner-issued operation correlation and one-shot exact-plan confirmation | Unrestricted service RPC; partial saves; replan on confirm; source-derived serialization | Keeps feedback private, makes plaintext persistence explicit, and preserves optimistic file conflict checks. |

@@ -10,17 +10,16 @@ use rcode_core::{
     InMemoryCheckpointBackend, ParticipantSnapshot, QuiescePhase, CHECKPOINT_FORMAT_VERSION,
 };
 use rcode_protocol::{
-    complete_input, hooks, keys, session_metadata_keys, topics, AgentContextState, AgentId,
-    ArtifactStore, CommandArgCardinality, CommandArgKind, CommandCandidateSource,
-    CommandCompletionContext, CommandContext, CommandRegistry, CompletionSession, ContextMode,
-    DialogMessage, SessionId, SessionLease, SessionMeta, SessionStore, TurnCompletionStatus, TurnId,
+    hooks, keys, session_metadata_keys, topics, AgentContextState, AgentId, ArtifactStore,
+    CommandContext, CommandRegistry, ContextMode, DialogMessage, SessionId, SessionLease,
+    SessionMeta, SessionStore, TurnCompletionStatus, TurnId,
 };
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 #[tokio::test]
-async fn registered_session_commands_create_list_and_close_sessions() {
+async fn registered_agent_commands_expose_new_directory_options() {
     within(async {
         let harness = Harness::start(&AgentRuntimeConfig::default(), |_root, _providers, _tools| {})
             .await;
@@ -30,224 +29,81 @@ async fn registered_session_commands_create_list_and_close_sessions() {
             .expect("agent runtime registers the shared command registry");
 
         let specs = registry.specs();
-        for name in ["/new", "/sessions", "/close", "/model"] {
+        for name in ["/new", "/model"] {
             assert!(
                 specs.iter().any(|spec| spec.name == name),
                 "{name} must be registered"
             );
         }
-        let new_spec = specs.iter().find(|spec| spec.name == "/new").unwrap();
-        let title = &new_spec.grammar.alternatives[0].arguments[0];
-        assert_eq!(title.name, "title");
-        assert_eq!(title.kind, CommandArgKind::FreeTextRemainder);
-        assert_eq!(title.cardinality, CommandArgCardinality::Optional);
+        for name in ["/sessions", "/close"] {
+            assert!(
+                specs.iter().all(|spec| spec.name != name),
+                "{name} must not be registered"
+            );
+            assert!(registry.prepare(name).is_err(), "{name} must be rejected");
+        }
 
-        let sessions_spec = specs.iter().find(|spec| spec.name == "/sessions").unwrap();
-        assert!(sessions_spec.grammar.alternatives[0].arguments.is_empty());
+        let expected_directory = std::fs::canonicalize(".").expect("canonical current directory");
+        let before_title = common::execute_command(
+            &registry,
+            &harness.root,
+            &CommandContext::default(),
+            "/new --dir . first session",
+        )
+        .await
+        .expect("/new accepts --dir before the title");
+        assert!(!before_title.is_error);
+        let after_title = common::execute_command(
+            &registry,
+            &harness.root,
+            &CommandContext::default(),
+            "/new second session -d .",
+        )
+        .await
+        .expect("/new accepts -d after the title");
+        assert!(!after_title.is_error);
+        let default_directory = common::execute_command(
+            &registry,
+            &harness.root,
+            &CommandContext::default(),
+            "/new",
+        )
+        .await
+        .expect("/new still accepts no title or directory");
+        assert!(!default_directory.is_error);
 
-        let close_spec = specs.iter().find(|spec| spec.name == "/close").unwrap();
-        assert_eq!(close_spec.grammar.alternatives.len(), 3);
-        let explicit = &close_spec.grammar.alternatives[0].arguments;
-        assert_eq!(
-            explicit.iter().map(|argument| argument.name.as_str()).collect::<Vec<_>>(),
-            vec!["session_id", "confirm"]
-        );
-        assert_eq!(explicit[0].kind, CommandArgKind::SessionId);
-        assert_eq!(
-            explicit[0].candidate_source,
-            Some(CommandCandidateSource::Sessions)
-        );
-        assert_eq!(
-            explicit[1].kind,
-            CommandArgKind::Literal {
-                value: "confirm".to_string()
-            }
-        );
-        assert_eq!(
-            close_spec.grammar.alternatives[1].arguments[0].name,
-            "confirm"
-        );
-        assert!(close_spec.grammar.alternatives[2].arguments.is_empty());
-
-        let created = common::execute_command(&registry, &harness.root, &CommandContext::default(), "/new first session")
-            .await
-            .expect("/new creates a session");
-        assert!(!created.is_error);
         let sessions = harness
             .controller
             .list_active_sessions()
             .await
-            .expect("list created session");
-        assert_eq!(sessions.len(), 1);
-        let first = sessions[0].clone();
-        assert_eq!(first.title.as_deref(), Some("first session"));
-        assert_eq!(created.content, format!("created session {}", first.session_id.0));
-        let malformed_title = common::execute_command(&registry, &harness.root, &CommandContext::default(), "/new \"unterminated")
-            .await;
-        assert!(malformed_title.is_err());
-        assert_eq!(harness.controller.list_active_sessions().await.unwrap().len(), 1);
-
-        let first_context = CommandContext {
-            session_id: Some(first.session_id.clone()),
-            ..CommandContext::default()
-        };
-        let listing = common::execute_command(&registry, &harness.root, &first_context, "/sessions")
-            .await
-            .expect("/sessions lists active sessions");
-        let extra_session_argument = common::execute_command(&registry, &harness.root, &first_context, "/sessions unexpected")
-            .await;
-        assert!(extra_session_argument.is_err());
-        assert_eq!(
-            listing.content,
-            format!("sessions:\n* {} (first session)", first.session_id.0)
-        );
-
-        let created_without_title = common::execute_command(&registry, &harness.root, &first_context, "/new")
-            .await
-            .expect("/new also creates a session without a title");
-        assert!(!created_without_title.is_error);
-        let sessions = harness
-            .controller
-            .list_active_sessions()
-            .await
-            .expect("list both sessions");
-        assert_eq!(sessions.len(), 2);
-        let second = sessions
-            .iter()
-            .find(|meta| meta.session_id != first.session_id)
-            .expect("second session is active")
-            .clone();
-        assert!(second.title.is_none());
-        let completion_context = CommandCompletionContext {
-            sessions: vec![
-                CompletionSession {
-                    id: first.session_id.clone(),
-                    title: first.title.clone(),
-                    focused: true,
-                    busy: false,
-                },
-                CompletionSession {
-                    id: second.session_id.clone(),
-                    title: second.title.clone(),
-                    focused: false,
-                    busy: false,
-                },
-            ],
-            ..CommandCompletionContext::default()
-        };
-        let close_id_prefix = format!("/close {}", second.session_id.0);
-        let id_completion = complete_input(
-            &close_id_prefix,
-            close_id_prefix.len(),
-            &specs,
-            &completion_context,
-        )
-        .expect("registered /close explicit ID slot has session candidates");
-        assert_eq!(id_completion.candidates.len(), 1);
-        assert_eq!(
-            id_completion.candidates[0].insert_text,
-            second.session_id.0
-        );
-        assert!(id_completion.candidates[0].trailing_space);
-        let close_confirm_prefix = format!("{close_id_prefix} con");
-        let confirm_completion = complete_input(
-            &close_confirm_prefix,
-            close_confirm_prefix.len(),
-            &specs,
-            &completion_context,
-        )
-        .expect("registered /close explicit confirmation slot has literal candidates");
-        assert_eq!(confirm_completion.candidates.len(), 1);
-        assert_eq!(confirm_completion.candidates[0].insert_text, "confirm");
-        let mut deleted = harness.subscribe(&topics::SESSION_DELETED);
-        assert_eq!(
-            created_without_title.extra["created_session_id"].as_str(),
-            Some(second.session_id.0.as_str())
-        );
-        assert_eq!(
-            created_without_title.content,
-            format!("created session {}", second.session_id.0)
-        );
-
-        let listing = common::execute_command(&registry, &harness.root, &first_context, "/sessions")
-            .await
-            .expect("/sessions marks only the context session");
-        assert!(listing
-            .content
-            .contains(&format!("\n* {} (first session)", first.session_id.0)));
-        assert!(listing
-            .content
-            .contains(&format!("\n  {}", second.session_id.0)));
-
-        let close_explicit_input = format!("/close {} confirm", second.session_id.0);
-        let close_registry = registry.clone();
-        let close_root = harness.root.clone();
-        let close_session_id = first.session_id.clone();
-        let mut close_task = tokio::spawn(async move {
-            let context = CommandContext {
-                session_id: Some(close_session_id),
-                ..CommandContext::default()
-            };
-            common::execute_command(&close_registry, &close_root, &context, &close_explicit_input)
-                .await
-        });
-        let deleted_event = tokio::select! {
-            biased;
-            event = deleted.recv() => event.expect("registered live close deletion event"),
-            _ = &mut close_task => panic!("registered close returned before session.deleted"),
-        };
-        let closed = close_task
-            .await
-            .unwrap()
-            .expect("confirmed close uses the explicit ID before the context ID");
-        assert!(!closed.is_error);
-        assert_eq!(closed.extra["session_closed"], true);
-        assert_eq!(closed.extra["session_deleted"], true);
-        assert_eq!(
-            closed.extra["deleted_session_id"].as_str(),
-            Some(second.session_id.0.as_str())
-        );
-        assert_eq!(deleted_event.scope_id, harness.root.id());
-        assert_eq!(deleted_event.payload.session_id, second.session_id);
-        let remaining = harness
-            .controller
-            .list_active_sessions()
-            .await
-            .expect("list session after explicit close");
-        assert_eq!(remaining.len(), 1);
-        assert_eq!(remaining[0].session_id, first.session_id);
-        let warning = common::execute_command(&registry, &harness.root, &first_context, "/close")
-            .await
-            .expect("bare close warns without changing the session");
-        assert!(!warning.is_error);
-        assert!(warning.content.contains("/close [<id>] confirm"));
-        assert!(warning.content.contains("deletes"));
-        assert!(warning.extra.is_empty());
-        assert_eq!(harness.controller.list_active_sessions().await.unwrap().len(), 1);
-
-        let closed = common::execute_command(&registry, &harness.root, &first_context, "/close confirm")
-            .await
-            .expect("confirmed close falls back to the context session");
-        assert!(!closed.is_error);
-        assert_eq!(closed.extra["session_closed"], true);
-        assert_eq!(closed.extra["session_deleted"], true);
-        assert_eq!(
-            closed.extra["deleted_session_id"].as_str(),
-            Some(first.session_id.0.as_str())
-        );
-        let deleted_event = deleted.recv().await.expect("registered focused close deletion event");
-        assert_eq!(deleted_event.scope_id, harness.root.id());
-        assert_eq!(deleted_event.payload.session_id, first.session_id);
-
-        let listing = common::execute_command(&registry, &harness.root, &first_context, "/sessions")
-            .await
-            .expect("/sessions reports an empty live set");
-        assert_eq!(listing.content, "no active sessions.");
-        let close_without_target = common::execute_command(&registry, &harness.root, &CommandContext::default(), "/close confirm")
-            .await
-            .expect("confirmed close without a target returns an error output");
-        assert!(close_without_target.is_error);
-        assert!(close_without_target.content.contains("no session"));
+            .expect("list created sessions");
+        assert_eq!(sessions.len(), 3);
+        for (title, meta) in [
+            (
+                Some("first session"),
+                sessions
+                    .iter()
+                    .find(|meta| meta.title.as_deref() == Some("first session"))
+                    .expect("first session created"),
+            ),
+            (
+                Some("second session"),
+                sessions
+                    .iter()
+                    .find(|meta| meta.title.as_deref() == Some("second session"))
+                    .expect("second session created"),
+            ),
+            (
+                None,
+                sessions
+                    .iter()
+                    .find(|meta| meta.title.is_none())
+                    .expect("untitled session created"),
+            ),
+        ] {
+            assert_eq!(meta.title.as_deref(), title);
+            assert_eq!(meta.directory.as_deref(), Some(expected_directory.as_path()));
+        }
 
         harness.stop().await;
     })
@@ -255,42 +111,63 @@ async fn registered_session_commands_create_list_and_close_sessions() {
 }
 
 #[tokio::test]
-async fn sessions_command_includes_stored_sessions_not_yet_attached() {
+async fn registered_create_command_publishes_one_source_attributed_safe_summary() {
     within(async {
-        let store = Arc::new(common::MemoryStore::new());
-        let harness = Harness::start(&AgentRuntimeConfig::default(), |root, _providers, _tools| {
-            root.register_service::<dyn rcode_protocol::SessionStore>(common::as_store(Arc::clone(&store)))
-                .expect("register store");
-        })
-        .await;
+        let harness = Harness::start(&AgentRuntimeConfig::default(), |_root, _, _| {}).await;
         let registry = harness
             .root
             .require_service::<CommandRegistry>()
-            .expect("registry present");
+            .expect("agent command registry");
+        let mut created = harness.subscribe(&topics::SESSION_CREATED);
+        let mut messages = harness.subscribe(&topics::OPERATION_MESSAGE);
+        let source = rcode_protocol::OperationSource::cli(false);
+        let (operation, operation_id) = common::operation_context_with_id();
+        let operation = operation.with_source(source);
+        let action = registry
+            .prepare("/new private registered title")
+            .expect("prepare session creation action");
+        assert_eq!(action.kind(), rcode_protocol::CommandKind::Action);
 
-        // Create a stored-only session directly in store
-        let stored_meta = rcode_protocol::SessionMeta {
-            session_id: rcode_protocol::SessionId::new("stored-1"),
-            title: Some("archived".to_string()),
-            created_at_ms: 100,
-            tags: Vec::new(),
-            metadata: BTreeMap::new(),
-            extra: serde_json::Map::new(),
-        };
-        store
-            .create_session(stored_meta)
+        let output = registry
+            .execute(
+                &harness.root,
+                Some(operation),
+                &CommandContext::default(),
+                action,
+            )
             .await
-            .expect("seed stored session");
+            .expect("execute registered session creation");
+        assert!(!output.is_error);
 
-        let listing = common::execute_command(&registry, &harness.root, &CommandContext::default(), "/sessions")
-            .await
-            .expect("/sessions succeeds");
-        assert!(
-            listing.content.contains("stored-1 (archived)"),
-            "output: {}",
-            listing.content
+        let created = created.recv().await.expect("registered session.created event");
+        assert_eq!(
+            created.payload.meta.title.as_deref(),
+            Some("private registered title")
         );
-
+        assert_eq!(
+            created.payload.operation_id,
+            Some(operation_id.clone())
+        );
+        let message = messages.recv().await.expect("registered creation message");
+        assert_eq!(message.scope_id, harness.root.id());
+        assert_eq!(message.payload.operation_id, Some(operation_id));
+        assert_eq!(message.payload.source, source);
+        assert_eq!(
+            message.payload.status,
+            rcode_protocol::ActivityStatus::Succeeded
+        );
+        assert!(message.payload.content.contains(
+            &rcode_protocol::short_session_id(&created.payload.meta.session_id)
+        ));
+        assert!(!message
+            .payload
+            .content
+            .contains("private registered title"));
+        tokio::select! {
+            biased;
+            _ = messages.recv() => panic!("registered creation emitted multiple operation messages"),
+            _ = tokio::task::yield_now() => {}
+        }
         harness.stop().await;
     })
     .await;
@@ -529,6 +406,7 @@ fn stored_meta(id: &str) -> SessionMeta {
         created_at_ms: 1,
         tags: Vec::new(),
         metadata: BTreeMap::new(),
+        directory: None,
         extra: serde_json::Map::new(),
     }
 }
@@ -549,112 +427,9 @@ async fn seed_history(store: &ObservedStore, session_id: &SessionId, agent: &str
     lease.release().await.expect("release seed lease");
 }
 
-#[tokio::test]
-async fn close_rejects_invalid_syntax_and_targets_without_side_effects() {
-    within(async {
-        let store = ObservedStore::new();
-        let harness = Harness::start(&AgentRuntimeConfig::default(), |root, _, _| {
-            let service: Arc<dyn SessionStore> = store.clone();
-            root.register_service::<dyn SessionStore>(service).unwrap();
-        })
-        .await;
-        let focused = harness.create_session().await;
-        let sibling = harness.create_session().await;
-        let stored = stored_meta("stored-only");
-        store.create_session(stored.clone()).await.unwrap();
-        seed_history(&store, &focused.session_id, "root", "focused history").await;
-        let active_before = harness.controller.list_active_sessions().await.unwrap();
-        let stored_before = store.list_sessions().await.unwrap();
-        let history_before = store.inner.session_messages(&focused.session_id);
-        let registry = harness.root.require_service::<CommandRegistry>().unwrap();
-        let context = command_context(&focused.session_id);
-        let mut closed = harness.subscribe(&topics::SESSION_CLOSED);
-        let mut deleted = harness.subscribe(&topics::SESSION_DELETED);
-
-        for input in [
-            "/close old-syntax",
-            "/close conf",
-            "/close Confirm",
-            "/close confirm ../private",
-            "/close confirm .",
-            "/close confirm ..",
-            "/close confirm stored-only extra",
-            "/close confirm confirm extra",
-            "/close stored-only",
-            "/close \"unterminated",
-        ] {
-            let result = common::execute_command(&registry, &harness.root, &context, input).await;
-            assert!(result.is_err(), "{input}");
-            assert_eq!(harness.controller.list_active_sessions().await.unwrap(), active_before);
-            assert_eq!(store.list_sessions().await.unwrap(), stored_before);
-            assert_eq!(store.inner.session_messages(&focused.session_id), history_before);
-            assert_eq!(store.delete_calls.load(Ordering::SeqCst), 0);
-        }
-        for input in [
-            "/close ../private confirm",
-            "/close . confirm",
-            "/close .. confirm",
-            "/close résumé confirm",
-        ] {
-            let output = common::execute_command(&registry, &harness.root, &context, input).await.unwrap();
-            assert!(output.is_error, "{input}");
-            assert!(output.extra.is_empty(), "{input}");
-            assert!(!output.content.contains("private"), "{input}");
-            assert_eq!(harness.controller.list_active_sessions().await.unwrap(), active_before);
-            assert_eq!(store.list_sessions().await.unwrap(), stored_before);
-            assert_eq!(store.inner.session_messages(&focused.session_id), history_before);
-            assert_eq!(store.delete_calls.load(Ordering::SeqCst), 0);
-        }
-        let unknown = common::execute_command(&registry, &harness.root, &context, "/close not-known confirm")
-            .await
-            .unwrap();
-        assert!(unknown.is_error);
-        assert_eq!(unknown.content, "unknown session");
-        assert!(unknown.extra.is_empty());
-        assert_eq!(harness.controller.list_active_sessions().await.unwrap(), active_before);
-        assert_eq!(store.list_sessions().await.unwrap(), stored_before);
-        assert_eq!(store.inner.session_messages(&focused.session_id), history_before);
-        assert_eq!(store.delete_calls.load(Ordering::SeqCst), 1);
-        let no_target = common::execute_command(&registry, &harness.root, &CommandContext::default(), "/close confirm")
-            .await
-            .unwrap();
-        assert!(no_target.is_error);
-        let invalid_focus = command_context(&SessionId::new("../private"));
-        let output = common::execute_command(&registry, &harness.root, &invalid_focus, "/close confirm")
-            .await
-            .unwrap();
-        assert!(output.is_error);
-        assert!(!output.content.contains("private"));
-
-        store.fail_delete.store(true, Ordering::SeqCst);
-        let deletion_failure =
-            common::execute_command(&registry, &harness.root, &context, "/close not-known confirm")
-                .await
-                .unwrap();
-        assert!(deletion_failure.is_error);
-        assert!(!deletion_failure.content.contains("private-store-details"));
-        store.fail_delete.store(false, Ordering::SeqCst);
-        assert_eq!(store.delete_calls.load(Ordering::SeqCst), 2);
-        assert_eq!(harness.controller.list_active_sessions().await.unwrap(), active_before);
-        assert_eq!(store.list_sessions().await.unwrap(), stored_before);
-        assert!(active_before.iter().any(|meta| meta.session_id == sibling.session_id));
-        tokio::select! {
-            biased;
-            _ = closed.recv() => panic!("rejected close emitted session.closed"),
-            _ = tokio::task::yield_now() => {}
-        }
-        tokio::select! {
-            biased;
-            _ = deleted.recv() => panic!("rejected close emitted session.deleted"),
-            _ = tokio::task::yield_now() => {}
-        }
-        harness.stop().await;
-    })
-    .await;
-}
 
 #[tokio::test]
-async fn confirmed_close_deletes_live_and_stored_only_history_without_touching_siblings() {
+async fn confirmed_delete_removes_live_and_stored_history_without_touching_siblings() {
     within(async {
         let store = ObservedStore::new();
         let harness = Harness::start(&AgentRuntimeConfig::default(), |root, _, _| {
@@ -674,7 +449,6 @@ async fn confirmed_close_deletes_live_and_stored_only_history_without_touching_s
         seed_history(&store, &archived.session_id, "archived-agent", "remove stored").await;
         seed_history(&store, &keyword.session_id, "keyword-agent", "remove keyword").await;
         let sibling_history = store.inner.session_messages(&focused.session_id);
-        let registry = harness.root.require_service::<CommandRegistry>().unwrap();
         let mut closed = harness.subscribe(&topics::SESSION_CLOSED);
         let mut deleted = harness.subscribe(&topics::SESSION_DELETED);
         let mut status_updates = harness
@@ -687,24 +461,19 @@ async fn confirmed_close_deletes_live_and_stored_only_history_without_touching_s
             .unwrap();
 
         let (operation, operation_id) = common::operation_context_with_id();
-        let output = common::execute_command_with_operation(
-            &harness.root,
-            &registry,
-            Some(operation),
-            &command_context(&focused.session_id),
-            &format!("/close {} confirm", target.session_id.0),
-        )
-        .await
-        .unwrap();
-        assert!(!output.is_error);
-        assert_eq!(output.extra["session_closed"], true);
-        assert_eq!(output.extra["session_deleted"], true);
+        let deleted_target = harness
+            .controller
+            .delete_session_confirmed(operation, &target.session_id)
+            .await
+            .unwrap();
+        assert_eq!(deleted_target.operation_id, operation_id);
         assert_eq!(
-            output.extra["deleted_session_id"].as_str(),
-            Some(target.session_id.0.as_str())
+            deleted_target.outcome.status,
+            rcode_protocol::SessionDeleteStatus::Deleted
         );
+        assert!(deleted_target.outcome.was_live);
         let closed_event = closed.recv().await.unwrap();
-        let deleted_event = deleted.recv().await.expect("successful live close deletion event");
+        let deleted_event = deleted.recv().await.expect("live deletion event");
         assert_eq!(closed_event.payload.session_id, target.session_id);
         assert_eq!(deleted_event.payload.session_id, target.session_id);
         assert_eq!(
@@ -714,7 +483,7 @@ async fn confirmed_close_deletes_live_and_stored_only_history_without_touching_s
         assert_eq!(deleted_event.payload.operation_id, Some(operation_id));
         assert_eq!(deleted_event.scope_id, harness.root.id());
         assert!(closed_event.id < deleted_event.id);
-        let status_update = status_updates.recv().await.expect("live-close invalidation");
+        let status_update = status_updates.recv().await.expect("live deletion invalidation");
         assert_eq!(status_update.scope_id, harness.root.id());
         assert_eq!(status_update.payload.session_id, None);
         assert_eq!(
@@ -723,23 +492,34 @@ async fn confirmed_close_deletes_live_and_stored_only_history_without_touching_s
         );
         assert!(store.inner.session_messages(&target.session_id).is_empty());
         assert_eq!(store.inner.session_messages(&focused.session_id), sibling_history);
-        assert!(!store.list_sessions().await.unwrap().iter().any(|meta| meta.session_id == target.session_id));
-        assert_eq!(harness.controller.list_active_sessions().await.unwrap(), vec![focused.clone()]);
+        assert!(!store
+            .list_sessions()
+            .await
+            .unwrap()
+            .iter()
+            .any(|meta| meta.session_id == target.session_id));
+        assert_eq!(
+            harness.controller.list_active_sessions().await.unwrap(),
+            vec![focused.clone()]
+        );
 
         let loads_before = store.inner.load_session_calls();
-        let output = common::execute_command(&registry, &harness.root, &command_context(&focused.session_id), "/close archived-session confirm")
+        let (operation, operation_id) = common::operation_context_with_id();
+        let deleted_archived = harness
+            .controller
+            .delete_session_confirmed(operation, &archived.session_id)
             .await
             .unwrap();
-        assert!(!output.is_error);
-        assert_eq!(output.extra["session_closed"], false);
-        assert_eq!(output.extra["session_deleted"], true);
+        assert_eq!(deleted_archived.operation_id, operation_id);
         assert_eq!(
-            output.extra["deleted_session_id"].as_str(),
-            Some(archived.session_id.0.as_str())
+            deleted_archived.outcome.status,
+            rcode_protocol::SessionDeleteStatus::Deleted
         );
+        assert!(!deleted_archived.outcome.was_live);
         assert_eq!(store.inner.load_session_calls(), loads_before);
-        let deleted_event = deleted.recv().await.expect("successful stored-only deletion event");
+        let deleted_event = deleted.recv().await.expect("stored-only deletion event");
         assert_eq!(deleted_event.payload.session_id, archived.session_id);
+        assert_eq!(deleted_event.payload.operation_id, Some(operation_id));
         assert_eq!(deleted_event.scope_id, harness.root.id());
         assert!(store.inner.session_messages(&archived.session_id).is_empty());
         let remaining_stored = store.list_sessions().await.unwrap();
@@ -749,36 +529,34 @@ async fn confirmed_close_deletes_live_and_stored_only_history_without_touching_s
         assert_eq!(store.inner.session_messages(&focused.session_id), sibling_history);
 
         let keyword_loads_before = store.inner.load_session_calls();
-        let output = common::execute_command(&registry, &harness.root, &command_context(&focused.session_id), "/close confirm confirm")
+        let (operation, operation_id) = common::operation_context_with_id();
+        let deleted_keyword = harness
+            .controller
+            .delete_session_confirmed(operation, &keyword.session_id)
             .await
             .unwrap();
-        assert!(!output.is_error);
-        assert_eq!(output.extra["session_closed"], false);
-        assert_eq!(output.extra["session_deleted"], true);
+        assert_eq!(deleted_keyword.operation_id, operation_id);
         assert_eq!(
-            output.extra["deleted_session_id"].as_str(),
-            Some(keyword.session_id.0.as_str())
+            deleted_keyword.outcome.status,
+            rcode_protocol::SessionDeleteStatus::Deleted
         );
+        assert!(!deleted_keyword.outcome.was_live);
         assert_eq!(store.inner.load_session_calls(), keyword_loads_before);
-        let deleted_event = deleted.recv().await.expect("successful keyword-session deletion event");
+        let deleted_event = deleted.recv().await.expect("keyword-session deletion event");
         assert_eq!(deleted_event.payload.session_id, keyword.session_id);
+        assert_eq!(deleted_event.payload.operation_id, Some(operation_id));
         assert_eq!(deleted_event.scope_id, harness.root.id());
         assert!(store.inner.session_messages(&keyword.session_id).is_empty());
         assert_eq!(store.list_sessions().await.unwrap(), vec![focused.clone()]);
         assert_eq!(store.inner.session_messages(&focused.session_id), sibling_history);
-        assert_eq!(harness.controller.list_active_sessions().await.unwrap(), vec![focused]);
+        assert_eq!(
+            harness.controller.list_active_sessions().await.unwrap(),
+            vec![focused]
+        );
         tokio::select! {
             biased;
             _ = closed.recv() => panic!("stored-only deletion emitted session.closed"),
-            _ = tokio::task::yield_now() => {}
-        }
-        tokio::select! {
-            biased;
             _ = status_updates.recv() => panic!("stored-only deletion emitted a status invalidation"),
-            _ = tokio::task::yield_now() => {}
-        }
-        tokio::select! {
-            biased;
             _ = deleted.recv() => panic!("unexpected duplicate session.deleted event"),
             _ = tokio::task::yield_now() => {}
         }
@@ -894,7 +672,7 @@ async fn confirmed_delete_returns_typed_missing_and_partial_outcomes() {
 
 
 #[tokio::test]
-async fn failed_delete_reports_partial_close_without_erasing_history() {
+async fn confirmed_delete_reports_partial_status_without_erasing_history() {
     within(async {
         let store = ObservedStore::new();
         let harness = Harness::start(&AgentRuntimeConfig::default(), |root, _, _| {
@@ -906,9 +684,9 @@ async fn failed_delete_reports_partial_close_without_erasing_history() {
         let sibling = harness.create_session().await;
         seed_history(&store, &target.session_id, "root", "preserve on failure").await;
         let history = store.inner.session_messages(&target.session_id);
-        let registry = harness.root.require_service::<CommandRegistry>().unwrap();
         let mut closed = harness.subscribe(&topics::SESSION_CLOSED);
         let mut deleted = harness.subscribe(&topics::SESSION_DELETED);
+        let mut messages = harness.subscribe(&topics::OPERATION_MESSAGE);
         let mut status_updates = harness
             .root
             .event_bus()
@@ -919,16 +697,20 @@ async fn failed_delete_reports_partial_close_without_erasing_history() {
             .unwrap();
         store.fail_delete.store(true, Ordering::SeqCst);
 
-        let output = common::execute_command(&registry, &harness.root, &command_context(&target.session_id), "/close confirm")
+        let source = rcode_protocol::OperationSource::rpc();
+        let (operation, operation_id) = common::operation_context_with_id();
+        let operation = operation.with_source(source);
+        let live_result = harness
+            .controller
+            .delete_session_confirmed(operation, &target.session_id)
             .await
             .unwrap();
-        assert!(output.is_error);
-        assert_eq!(output.extra["session_closed"], true);
-        assert_eq!(output.extra["session_deleted"], false);
-        assert!(output.content.contains("closed"));
-        assert!(output.content.contains("could not be deleted"));
-        assert!(!output.content.contains("private-store-details"));
-        assert!(output.extra.get("deleted_session_id").is_none());
+        assert_eq!(live_result.operation_id, operation_id);
+        assert_eq!(
+            live_result.outcome.status,
+            rcode_protocol::SessionDeleteStatus::ClosedButNotDeleted
+        );
+        assert!(live_result.outcome.was_live);
         assert_eq!(closed.recv().await.unwrap().payload.session_id, target.session_id);
         let status_update = status_updates.recv().await.expect("live-close invalidation");
         assert_eq!(status_update.scope_id, harness.root.id());
@@ -937,20 +719,95 @@ async fn failed_delete_reports_partial_close_without_erasing_history() {
             status_update.payload.key.as_deref(),
             Some("live_session_count")
         );
+        let partial_message = messages
+            .recv()
+            .await
+            .expect("partial deletion operation message");
+        assert_eq!(
+            partial_message.payload.operation_id,
+            Some(operation_id.clone())
+        );
+        assert_eq!(partial_message.payload.source, source);
+        assert_eq!(
+            partial_message.payload.status,
+            rcode_protocol::ActivityStatus::Partial
+        );
+        let partial_summary = partial_message.payload.content.to_ascii_lowercase();
+        assert_eq!(
+            partial_summary,
+            "closed session, but deletion could not be completed"
+        );
+        assert!(partial_summary.contains("closed"));
+        assert!(partial_summary.contains("deletion could not be completed"));
+        assert!(!partial_message
+            .payload
+            .content
+            .contains("preserve on failure"));
+        tokio::select! {
+            biased;
+            _ = messages.recv() => panic!("partial deletion emitted multiple operation messages"),
+            _ = tokio::task::yield_now() => {}
+        }
         assert_eq!(harness.controller.list_active_sessions().await.unwrap(), vec![sibling.clone()]);
         assert_eq!(store.inner.session_messages(&target.session_id), history);
         assert!(store.list_sessions().await.unwrap().iter().any(|meta| meta.session_id == target.session_id));
 
         let archived = stored_meta("failed-stored-delete");
         store.create_session(archived.clone()).await.unwrap();
-        let output = common::execute_command(&registry, &harness.root, &CommandContext::default(), "/close failed-stored-delete confirm")
+        seed_history(
+            &store,
+            &archived.session_id,
+            "archived-agent",
+            "private archived history",
+        )
+        .await;
+        let archived_history = store.inner.session_messages(&archived.session_id);
+        let stored_source = rcode_protocol::OperationSource::Internal;
+        let (operation, operation_id) = common::operation_context_with_id();
+        let operation = operation.with_source(stored_source);
+        let stored_result = harness
+            .controller
+            .delete_session_confirmed(operation, &archived.session_id)
+            .await;
+        assert!(matches!(
+            stored_result,
+            Err(CoreError::External { extension, message })
+                if extension == "test_store" && message == "private-store-details"
+        ));
+        let stored_message = messages
+            .recv()
             .await
-            .unwrap();
-        assert!(output.is_error);
-        assert_eq!(output.extra["session_closed"], false);
-        assert_eq!(output.extra["session_deleted"], false);
-        assert!(output.extra.get("deleted_session_id").is_none());
+            .expect("stored partial deletion operation message");
+        assert_eq!(
+            stored_message.payload.operation_id,
+            Some(operation_id.clone())
+        );
+        assert_eq!(stored_message.payload.source, stored_source);
+        assert_eq!(
+            stored_message.payload.status,
+            rcode_protocol::ActivityStatus::Failed
+        );
+        assert_eq!(stored_message.payload.content, "Failed to delete session");
+        let stored_summary = stored_message.payload.content.to_ascii_lowercase();
+        assert!(stored_summary.contains("failed to delete"));
+        assert!(!stored_message
+            .payload
+            .content
+            .contains("private-store-details"));
+        assert!(!stored_message
+            .payload
+            .content
+            .contains("private archived history"));
+        tokio::select! {
+            biased;
+            _ = messages.recv() => panic!("stored partial deletion emitted multiple operation messages"),
+            _ = tokio::task::yield_now() => {}
+        }
         assert!(store.list_sessions().await.unwrap().iter().any(|meta| meta.session_id == archived.session_id));
+        assert_eq!(
+            store.inner.session_messages(&archived.session_id),
+            archived_history
+        );
         tokio::select! {
             biased;
             _ = closed.recv() => panic!("failed stored-only deletion emitted session.closed"),
@@ -972,7 +829,7 @@ async fn failed_delete_reports_partial_close_without_erasing_history() {
 }
 
 #[tokio::test]
-async fn busy_close_settles_turn_before_delete_and_keeps_sibling_available() {
+async fn busy_confirmed_delete_settles_turn_before_deletion_and_keeps_sibling_available() {
     within(async {
         let store = ObservedStore::new();
         let provider_gate = Gate::new();
@@ -1023,7 +880,6 @@ async fn busy_close_settles_turn_before_delete_and_keeps_sibling_available() {
         .await;
         let target = harness.create_session().await;
         let sibling = harness.create_session().await;
-        let registry = harness.root.require_service::<CommandRegistry>().unwrap();
         let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
         let mut closed = harness.subscribe(&topics::SESSION_CLOSED);
         let mut deleted = harness.subscribe(&topics::SESSION_DELETED);
@@ -1031,11 +887,11 @@ async fn busy_close_settles_turn_before_delete_and_keeps_sibling_available() {
         common::wait_until(|| provider.call_count() == 1).await;
         assert_eq!(store.inner.active_lease_count(), 1);
 
-        let close_task = tokio::spawn({
-            let registry = registry.clone();
-            let root = harness.root.clone();
-            let context = command_context(&target.session_id);
-            async move { common::execute_command(&registry, &root, &context, "/close confirm").await }
+        let (operation, operation_id) = common::operation_context_with_id();
+        let delete_task = tokio::spawn({
+            let controller = harness.controller.clone();
+            let session_id = target.session_id.clone();
+            async move { controller.delete_session_confirmed(operation, &session_id).await }
         });
         after_entered.wait().await;
         tokio::select! {
@@ -1044,7 +900,7 @@ async fn busy_close_settles_turn_before_delete_and_keeps_sibling_available() {
             _ = closed.recv() => panic!("session.closed preceded the authoritative turn terminal"),
             _ = tokio::task::yield_now() => {}
         }
-        assert!(!close_task.is_finished());
+        assert!(!delete_task.is_finished());
         assert_eq!(store.delete_calls.load(Ordering::SeqCst), 0);
         assert_eq!(store.inner.active_lease_count(), 1);
         assert!(harness.controller.attach_session(common::operation_context(), &target.session_id).await.is_err());
@@ -1068,10 +924,13 @@ async fn busy_close_settles_turn_before_delete_and_keeps_sibling_available() {
         let deleted_event = deleted.recv().await.expect("delete follows session.closed");
         assert_eq!(deleted_event.payload.session_id, target.session_id);
         assert!(closed_event.id < deleted_event.id);
-        let output = close_task.await.unwrap().unwrap();
-        assert!(!output.is_error);
-        assert_eq!(output.extra["session_closed"], true);
-        assert_eq!(output.extra["session_deleted"], true);
+        let deletion = delete_task.await.unwrap().unwrap();
+        assert_eq!(deletion.operation_id, operation_id);
+        assert_eq!(
+            deletion.outcome.status,
+            rcode_protocol::SessionDeleteStatus::Deleted
+        );
+        assert!(deletion.outcome.was_live);
         assert_eq!(store.active_leases_at_delete.load(Ordering::SeqCst), 0);
         assert_eq!(store.delete_calls.load(Ordering::SeqCst), 1);
         assert_eq!(store.list_sessions().await.unwrap(), vec![sibling]);
@@ -1081,7 +940,7 @@ async fn busy_close_settles_turn_before_delete_and_keeps_sibling_available() {
 }
 
 #[tokio::test]
-async fn failed_worker_close_never_attempts_store_deletion() {
+async fn failed_worker_delete_never_attempts_store_deletion() {
     within(async {
         let store = ObservedStore::new();
         let provider = common::FakeProvider::new(
@@ -1103,14 +962,16 @@ async fn failed_worker_close_never_attempts_store_deletion() {
         let target = harness.create_session().await;
         harness.submit(&target.session_id, "panic", "panic").await;
         common::wait_until(|| provider.call_count() == 1).await;
-        let registry = harness.root.require_service::<CommandRegistry>().unwrap();
-        let output = common::execute_command(&registry, &harness.root, &command_context(&target.session_id), "/close confirm")
+        let deleted = harness
+            .controller
+            .delete_session_confirmed(common::operation_context(), &target.session_id)
             .await
             .unwrap();
-        assert!(output.is_error);
-        assert_eq!(output.extra["session_closed"], true);
-        assert_eq!(output.extra["session_deleted"], false);
-        assert_eq!(store.delete_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            deleted.outcome.status,
+            rcode_protocol::SessionDeleteStatus::ClosedButNotDeleted
+        );
+        assert!(deleted.outcome.was_live);
         assert!(harness.controller.list_active_sessions().await.unwrap().is_empty());
         assert!(store.list_sessions().await.unwrap().iter().any(|meta| meta.session_id == target.session_id));
         harness.stop().await;
@@ -1150,19 +1011,20 @@ async fn held_lease_and_cancelled_caller_still_finish_before_checkpoint_drain() 
             .await
             .unwrap();
         let committed = backend.load_latest().await.unwrap();
-        let registry = harness.root.require_service::<CommandRegistry>().unwrap();
-        let close_task = tokio::spawn({
-            let root = harness.root.clone();
+        let deletion_task = tokio::spawn({
+            let controller = harness.controller.clone();
+            let session_id = stored.session_id.clone();
             async move {
-                common::execute_command(&registry, &root, &CommandContext::default(), "/close held-session confirm")
+                controller
+                    .delete_session_confirmed(common::operation_context(), &session_id)
                     .await
             }
         });
         store.delete_entered.wait().await;
-        assert!(!close_task.is_finished());
+        assert!(!deletion_task.is_finished());
         assert!(harness.controller.attach_session(common::operation_context(), &stored.session_id).await.is_err());
-        close_task.abort();
-        let _ = close_task.await;
+        deletion_task.abort();
+        let _ = deletion_task.await;
 
         let drain = tokio::spawn({
             let extension = harness.extension.clone();
@@ -1196,7 +1058,7 @@ async fn held_lease_and_cancelled_caller_still_finish_before_checkpoint_drain() 
 }
 
 #[tokio::test]
-async fn live_only_close_keeps_history_and_confirmed_delete_waits_for_its_worker() {
+async fn live_only_close_keeps_history_and_direct_delete_waits_for_its_worker() {
     within(async {
         let store = ObservedStore::new();
         let provider_gate = Gate::new();
@@ -1277,11 +1139,15 @@ async fn live_only_close_keeps_history_and_confirmed_delete_waits_for_its_worker
         }
         assert!(!store.inner.session_messages(&target.session_id).is_empty());
 
-        let registry = harness.root.require_service::<CommandRegistry>().unwrap();
-        let close_task = tokio::spawn({
-            let root = harness.root.clone();
-            let context = command_context(&target.session_id);
-            async move { common::execute_command(&registry, &root, &context, "/close confirm").await }
+        let (delete_operation, delete_operation_id) = common::operation_context_with_id();
+        let deletion_task = tokio::spawn({
+            let controller = harness.controller.clone();
+            let session_id = target.session_id.clone();
+            async move {
+                controller
+                    .delete_session_confirmed(delete_operation, &session_id)
+                    .await
+            }
         });
         let attach_task = tokio::spawn({
             let controller = harness.controller.clone();
@@ -1290,7 +1156,7 @@ async fn live_only_close_keeps_history_and_confirmed_delete_waits_for_its_worker
         });
         common::wait_until(|| attach_task.is_finished()).await;
         assert!(attach_task.await.unwrap().is_err());
-        assert!(!close_task.is_finished());
+        assert!(!deletion_task.is_finished());
         assert_eq!(store.delete_calls.load(Ordering::SeqCst), 0);
         after_release.open();
         let terminal = completed.recv().await.expect("live-only close turn terminal");
@@ -1310,14 +1176,13 @@ async fn live_only_close_keeps_history_and_confirmed_delete_waits_for_its_worker
         assert_eq!(live_close_result.operation_id, live_close_id);
         assert!(live_close_result.outcome.closed);
 
-        let output = close_task.await.unwrap().unwrap();
-        assert!(!output.is_error);
-        assert_eq!(output.extra["session_closed"], false);
-        assert_eq!(output.extra["session_deleted"], true);
+        let deletion = deletion_task.await.unwrap().unwrap();
+        assert_eq!(deletion.operation_id, delete_operation_id);
         assert_eq!(
-            output.extra["deleted_session_id"].as_str(),
-            Some(target.session_id.0.as_str())
+            deletion.outcome.status,
+            rcode_protocol::SessionDeleteStatus::Deleted
         );
+        assert!(!deletion.outcome.was_live);
         let deleted_event = deleted.recv().await.expect("confirmed delete event");
         assert_eq!(deleted_event.payload.session_id, target.session_id);
         assert!(close_event.id < deleted_event.id);
@@ -1330,7 +1195,7 @@ async fn live_only_close_keeps_history_and_confirmed_delete_waits_for_its_worker
 }
 
 #[tokio::test]
-async fn confirmed_close_waits_for_detached_subagent_and_store_lease() {
+async fn confirmed_delete_waits_for_detached_subagent_and_store_lease() {
     within(async {
         let store = ObservedStore::new();
         let parent_scope_ready = Gate::new();
@@ -1441,17 +1306,17 @@ async fn confirmed_close_waits_for_detached_subagent_and_store_lease() {
             }
             _ = entered.wait() => {}
         }
-        let registry = harness.root.require_service::<CommandRegistry>().unwrap();
         let mut closed = harness.subscribe(&topics::SESSION_CLOSED);
-        let mut close_task = tokio::spawn({
-            let root = harness.root.clone();
-            let context = command_context(&target.session_id);
-            async move { common::execute_command(&registry, &root, &context, "/close confirm").await }
+        let (operation, operation_id) = common::operation_context_with_id();
+        let mut deletion_task = tokio::spawn({
+            let controller = harness.controller.clone();
+            let session_id = target.session_id.clone();
+            async move { controller.delete_session_confirmed(operation, &session_id).await }
         });
         tokio::select! {
             biased;
-            result = &mut close_task => {
-                panic!("confirmed close returned before publishing SESSION_CLOSED: {result:?}")
+            result = &mut deletion_task => {
+                panic!("confirmed delete returned before publishing SESSION_CLOSED: {result:?}")
             }
             event = closed.recv() => {
                 assert_eq!(event.unwrap().payload.session_id, target.session_id);
@@ -1460,7 +1325,7 @@ async fn confirmed_close_waits_for_detached_subagent_and_store_lease() {
         for _ in 0..32 {
             tokio::task::yield_now().await;
             assert_eq!(store.delete_calls.load(Ordering::SeqCst), 0);
-            assert!(!close_task.is_finished());
+            assert!(!deletion_task.is_finished());
         }
         release.open();
         let child_result = child.await.unwrap().unwrap();
@@ -1470,20 +1335,21 @@ async fn confirmed_close_waits_for_detached_subagent_and_store_lease() {
         assert_eq!(parent_result.status, TurnCompletionStatus::Completed);
         tokio::select! {
             biased;
-            result = &mut close_task => {
-                panic!("confirmed close returned before entering deletion: {result:?}")
+            result = &mut deletion_task => {
+                panic!("confirmed delete returned before entering deletion: {result:?}")
             }
             _ = store.delete_entered.wait() => {}
         }
         assert!(
-            !close_task.is_finished(),
-            "deletion must wait for the external lease"
+            !deletion_task.is_finished(),
         );
         lease.release().await.unwrap();
-        let output = close_task.await.unwrap().unwrap();
-        assert!(!output.is_error);
-        assert_eq!(output.extra["session_closed"], true);
-        assert_eq!(output.extra["session_deleted"], true);
+        let deleted = deletion_task.await.unwrap().unwrap();
+        assert_eq!(deleted.operation_id, operation_id);
+        assert_eq!(
+            deleted.outcome.status,
+            rcode_protocol::SessionDeleteStatus::Deleted
+        );
         assert!(store
             .list_sessions()
             .await
@@ -1496,7 +1362,7 @@ async fn confirmed_close_waits_for_detached_subagent_and_store_lease() {
 }
 
 #[tokio::test]
-async fn confirmed_close_deletes_a_stored_only_fallback_session() {
+async fn confirmed_delete_deletes_a_stored_only_fallback_session() {
     within(async {
         let harness = Harness::start(&AgentRuntimeConfig::default(), |_, _, _| {}).await;
         let mut deleted = harness.subscribe(&topics::SESSION_DELETED);
@@ -1511,22 +1377,21 @@ async fn confirmed_close_deletes_a_stored_only_fallback_session() {
             .await
             .unwrap();
 
-        let registry = harness.root.require_service::<CommandRegistry>().unwrap();
         tokio::select! {
             biased;
             _ = deleted.recv() => panic!("direct live-only close emitted session.deleted"),
             _ = tokio::task::yield_now() => {}
         }
-        let output = common::execute_command(&registry, &harness.root, &command_context(&target.session_id), "/close confirm")
+        let deletion_result = harness
+            .controller
+            .delete_session_confirmed(common::operation_context(), &target.session_id)
             .await
             .unwrap();
-        assert!(!output.is_error);
-        assert_eq!(output.extra["session_closed"], false);
-        assert_eq!(output.extra["session_deleted"], true);
         assert_eq!(
-            output.extra["deleted_session_id"].as_str(),
-            Some(target.session_id.0.as_str())
+            deletion_result.outcome.status,
+            rcode_protocol::SessionDeleteStatus::Deleted
         );
+        assert!(!deletion_result.outcome.was_live);
         let deleted_event = deleted.recv().await.expect("fallback stored-only deletion event");
         assert_eq!(deleted_event.payload.session_id, target.session_id);
         assert_eq!(deleted_event.scope_id, harness.root.id());
@@ -1536,40 +1401,6 @@ async fn confirmed_close_deletes_a_stored_only_fallback_session() {
     .await;
 }
 
-#[tokio::test]
-async fn bare_close_warns_without_closing_or_deleting_stored_history() {
-    within(async {
-        let store = ObservedStore::new();
-        let harness = Harness::start(&AgentRuntimeConfig::default(), |root, _, _| {
-            let service: Arc<dyn SessionStore> = store.clone();
-            root.register_service::<dyn SessionStore>(service).unwrap();
-        })
-        .await;
-        let target = harness.create_session().await;
-        seed_history(&store, &target.session_id, "root", "keep history").await;
-        let history = store.inner.session_messages(&target.session_id);
-        let registry = harness.root.require_service::<CommandRegistry>().unwrap();
-        let mut closed = harness.subscribe(&topics::SESSION_CLOSED);
-        let output = common::execute_command(&registry, &harness.root, &command_context(&target.session_id), "/close")
-            .await
-            .unwrap();
-        assert!(!output.is_error);
-        assert!(output.content.contains("/close [<id>] confirm"));
-        assert!(output.content.contains("deletes"));
-        assert!(output.extra.is_empty());
-        assert_eq!(harness.controller.list_active_sessions().await.unwrap(), vec![target.clone()]);
-        assert_eq!(store.list_sessions().await.unwrap(), vec![target.clone()]);
-        assert_eq!(store.inner.session_messages(&target.session_id), history);
-        assert_eq!(store.delete_calls.load(Ordering::SeqCst), 0);
-        tokio::select! {
-            biased;
-            _ = closed.recv() => panic!("bare close emitted session.closed"),
-            _ = tokio::task::yield_now() => {}
-        }
-        harness.stop().await;
-    })
-    .await;
-}
 
 #[tokio::test]
 async fn confirmed_delete_fences_an_attach_already_loading_metadata() {
@@ -1592,11 +1423,12 @@ async fn confirmed_delete_fences_an_attach_already_loading_metadata() {
             async move { controller.attach_session(common::operation_context(), &id).await }
         });
         store.inner.load_entered().wait().await;
-        let registry = harness.root.require_service::<CommandRegistry>().unwrap();
         let deletion = tokio::spawn({
-            let root = harness.root.clone();
+            let controller = harness.controller.clone();
+            let session_id = target.session_id.clone();
             async move {
-                common::execute_command(&registry, &root, &CommandContext::default(), "/close attach-race confirm")
+                controller
+                    .delete_session_confirmed(common::operation_context(), &session_id)
                     .await
             }
         });
@@ -1611,10 +1443,12 @@ async fn confirmed_delete_fences_an_attach_already_loading_metadata() {
         assert_eq!(store.delete_calls.load(Ordering::SeqCst), 0);
         release.open();
         assert!(attach.await.unwrap().is_err());
-        let output = deletion.await.unwrap().unwrap();
-        assert!(!output.is_error);
-        assert_eq!(output.extra["session_closed"], false);
-        assert_eq!(output.extra["session_deleted"], true);
+        let deleted = deletion.await.unwrap().unwrap();
+        assert_eq!(
+            deleted.outcome.status,
+            rcode_protocol::SessionDeleteStatus::Deleted
+        );
+        assert!(!deleted.outcome.was_live);
         assert!(harness.controller.list_active_sessions().await.unwrap().is_empty());
         assert!(store.list_sessions().await.unwrap().is_empty());
         assert!(store.inner.session_messages(&target.session_id).is_empty());

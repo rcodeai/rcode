@@ -17,6 +17,7 @@ use rcode_protocol::{
     CommandOutput, CommandRegistry, DialogMessage, FinishReason, LlmEventStream,
     LlmPromptCacheResponse, LlmPromptCacheStream, LlmProvider, LlmRequest, LlmResponse,
     LlmStreamEvent, ModelFieldPatch, ModelSpec, OperationContext, OperationId, OperationIdIssuer,
+    OperationSource,
     PluginProviderOwner, PromptCacheCandidate, PromptCacheContext, PromptCacheStreamCandidate,
     ProviderRegistry,
     SessionController, SessionId, SessionMeta, SessionModelPatch, SessionPromptCache, SessionStore,
@@ -1542,7 +1543,7 @@ impl Harness {
 
     pub async fn create_session(&self) -> SessionMeta {
         self.controller
-            .create_session(operation_context(), None, Vec::new(), BTreeMap::new())
+            .create_session(operation_context(), None, Vec::new(), BTreeMap::new(), None)
             .await
             .expect("create session")
             .outcome
@@ -1608,6 +1609,7 @@ impl Harness {
                 turn_id: TurnId::new(turn),
                 input: input.to_string(),
                 source_frontend: "test".to_string(),
+                source: OperationSource::Internal,
                 operation_id,
             },
         )

@@ -97,11 +97,22 @@ pub trait ConfigEditor: Send + Sync + 'static {
     fn status<'a>(&'a self) -> EditorFuture<'a, EditorStatus>;
     fn complete_path<'a>(&'a self, prefix: &'a [String])
         -> EditorFuture<'a, Vec<SafePathCandidate>>;
-    fn set<'a>(&'a self, path: String, raw_toml_value: String)
-        -> EditorMutationFuture<'a, EditOutcome>;
-    fn unset<'a>(&'a self, path: String) -> EditorMutationFuture<'a, EditOutcome>;
-    fn save<'a>(&'a self, confirmation: Option<SaveConfirmation>)
-        -> EditorMutationFuture<'a, SaveOutcome>;
+    fn set<'a>(
+        &'a self,
+        path: String,
+        raw_toml_value: String,
+        source: rcode_protocol::OperationSource,
+    ) -> EditorMutationFuture<'a, EditOutcome>;
+    fn unset<'a>(
+        &'a self,
+        path: String,
+        source: rcode_protocol::OperationSource,
+    ) -> EditorMutationFuture<'a, EditOutcome>;
+    fn save<'a>(
+        &'a self,
+        confirmation: Option<SaveConfirmation>,
+        source: rcode_protocol::OperationSource,
+    ) -> EditorMutationFuture<'a, SaveOutcome>;
 }
 
 /// Private identity allocation retained by all keys for one confirmation.
