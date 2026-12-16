@@ -32,7 +32,7 @@ turn_footer = [
 
 The status bars and footer use a shared, single-pass brace scanner:
 
-- `{{` and `}}` each emit one literal brace. <span v-pre>`{{ready}}` renders as `{ready}`.</span>
+- <span v-pre>`{{`</span> and <span v-pre>`}}`</span> each emit one literal brace. <span v-pre>`{{ready}}` renders as `{ready}`.</span>
 - A lone `}` is literal. A `{` pairs with the next `}`; if there is no closing brace, the `{` is literal. Empty `{}` is literal.
 - A nonempty `{name}` is a placeholder unless it is one of the recognized style tags below. The first following `}` closes the name; placeholders do not nest.
 - Inserted values are inert and are not scanned again for placeholders or style tags.
@@ -56,7 +56,7 @@ Status-bar items that render to empty text are omitted; remaining items are join
 
 ## Command presentation templates
 
-Shared command presentations use the same recognized style tags and brace escapes as status templates; they are generated command output, not a `[frontend]` setting, and do not resolve status placeholders. A complete nonempty expression such as `{session}` or `{unknown}` remains literal, including its braces; `{{` and `}}` each produce one literal brace. `Presentation::plain_text()` removes recognized style tags, unescapes braces once, preserves line breaks, and neutralizes unsafe controls. Use `push_literal(&str)` when appending projected text so its braces and controls remain literal rather than becoming markup or terminal commands.
+Shared command presentations use the same recognized style tags and brace escapes as status templates; they are generated command output, not a `[frontend]` setting, and do not resolve status placeholders. A complete nonempty expression such as `{session}` or `{unknown}` remains literal, including its braces; <span v-pre>`{{`</span> and <span v-pre>`}}`</span> each produce one literal brace. `Presentation::plain_text()` removes recognized style tags, unescapes braces once, preserves line breaks, and neutralizes unsafe controls. Use `push_literal(&str)` when appending projected text so its braces and controls remain literal rather than becoming markup or terminal commands.
 
 ## Built-in top and bottom bar placeholders
 
