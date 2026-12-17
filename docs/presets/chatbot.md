@@ -58,12 +58,20 @@ The chatbot preset already supplies the JSONL session-store defaults (`backend =
 | `/session ls [current\|all]` | List sessions in the preferred directory by default (`current`), or list all known sessions grouped by recorded directory. In TUI mode the result opens in a scrollable popup; plain mode prints it. |
 | `/session sw <id>` | Focus a known session by its exact ID; stored-only sessions are attached when selected. A successful switch updates the preferred directory. |
 | `/session rm [id] confirm` | Delete the focused session with `/session rm confirm`, or the exact explicit ID with `/session rm <id> confirm`. The final `confirm` is required and case-sensitive; bare `/session rm` only prints a warning. |
+| `/subagent [<child_agent_id>]` | Inspect children of the focused session without attaching or changing focus. In Plain mode, bare `/subagent` prints a one-shot list and `/subagent <child_agent_id>` prints one view. In TUI, use dynamic completion to select an exact child ID and open the inspector. This CLI-local read is not a daemon command. |
 | `/model`<br>`/model ls [<provider> \| --all]`<br>`/model refresh [<provider>]`<br>`/model <provider/model:level> [fallbacks...]`<br>`/model fallbacks <list\|clear>`<br>`/model reset` | Inspect focused-session model overrides; browse or explicitly refresh the process-wide catalog; set the primary model and optional ordered fallbacks; change or clear only the fallback list; or reset both overrides to inherit `agent_runtime` defaults (`CLI-API-06`). |
 | `/reload` | Reload configuration from disk and environment variables. |
 | `/exit`, `/q` | Request a graceful exit; `/q` is an alias for `/exit`. |
 
 `/session` is CLI-local and is not part of daemon shared command APIs; daemon clients use the separate direct session JSON-RPC methods.
 
+### Read-only subagent inspection
+
+`/subagent` inspects only the currently focused session. In Plain mode, the bare command prints a one-shot list of its registered child agents; `/subagent <child_agent_id>` prints a one-shot view. In TUI, type `/subagent ` and use the dynamic completion candidates for the focused session, then submit the full child ID. The candidates update as children appear or finish; there is no separate child picker. The Query is available while the session is busy and does not attach a session, change focus, send child input, or run a child. The `show_subagent_tree` setting controls spawn/completion notices, not inspection or completion.
+
+A child view shows a display-only snapshot of that child, including inherited parent context. Plain prints a one-shot plain representation. The TUI opens the view in the existing private scrollable result overlay and uses the main chat's transcript renderer and visibility rules: tasks, answers, errors, tool activity and results, thinking according to the current TUI thinking-display setting, and anchored turn footers. Tool arguments and arbitrary message metadata are not part of the display projection. Its pinned header shows the role, exact child and parent IDs, context mode, and whether the child is running or not running; “not running” is not a historical completion claim. While a view is loading or you are cycling children, the inspector remains modal and keeps input out of the prompt. While a child is running, the inspector follows new output until you scroll manually; refreshes preserve your reading position. Use `Tab`/`Shift+Tab` to cycle to the next/previous child; scroll with `Up`/`Down`, `PageUp`/`PageDown`, or `Home`/`End`; press `Esc` to close the inspector.
+
+This read-only output is not appended to the parent conversation or sent as model input. Large views may be marked as truncated.
 
 ### Model catalog and target syntax
 

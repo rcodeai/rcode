@@ -392,6 +392,11 @@ impl AgentMailbox {
     pub fn len(&self) -> usize;
     pub fn is_empty(&self) -> bool;
 }
+// Spec: PROTO-API-02. Borrowed producer events, not serialized event envelopes.
+pub trait ChildDisplaySink: Send + Sync {
+    fn record(&self, event: ChildDisplayEvent<'_>);
+}
+
 
 pub mod keys {
     use super::*;
@@ -399,6 +404,7 @@ pub mod keys {
     pub const SESSION_META: StateKey<SessionMeta> = StateKey::new("session.meta");
     pub const AGENT_CONTEXT: StateKey<AgentContextState> = StateKey::new("agent.context");
     pub const TURN_STATE: StateKey<TurnState> = StateKey::new("turn.state");
+    pub const CHILD_DISPLAY_SINK: StateKey<Arc<dyn ChildDisplaySink>> = StateKey::new("child.display_sink");
     pub const WORKSPACE_POLICY: StateKey<WorkspacePolicy> = StateKey::new("workspace.policy");
     pub const SHARED_ARTIFACTS: StateKey<Arc<ArtifactStore>> = StateKey::new("shared.artifacts");
     pub const AGENT_MAILBOX: StateKey<Arc<AgentMailbox>> = StateKey::new("agent.mailbox");
@@ -1741,6 +1747,8 @@ pub trait SessionController: Send + Sync {
     ) -> rcode_core::CoreResult<Option<SessionReplay>> {
         Ok(None)
     }
+    async fn list_subagents(&self, session_id: &SessionId) -> CoreResult<Option<Vec<SubagentSummary>>>;
+    async fn inspect_subagent(&self, session_id: &SessionId, child_agent_id: &AgentId) -> CoreResult<Option<SubagentView>>;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1877,6 +1885,13 @@ Anchored replay (`PROTO-API-01`, `PROTO-API-06`): `TURN_DISPLAY_ANCHOR_KEY` is r
 `SessionReplay` leaves the root `DialogMessage` history unchanged and returns child content only as `SessionReplayChildReply { content, anchor }`; it contains no arbitrary child history, tasks, tools, or thinking. The controller uses one standalone lease to load root messages, enumerate existing child registrations once, and load each distinct registered candidate's history at most once. A child final is eligible only when its own child history contains the matching anchored input and its session/agent/turn/record/root/direct-parent provenance validates through the authoritative registration lineage back to the exact root input. Fork-copied anchors whose `agent_id` differs from the owning history, foreign/unregistered children, copied/forked provenance, and duplicate or ambiguous matches are rejected. Lineage is established from persisted anchors and registrations, not metrics-row presence, so missing intermediate/child metric rows do not erase captured root provenance. No child body is copied into root history or model context.
 
 `max_child_replies` MUST be in `0..=2000`; a larger value returns an error without a partial replay. The controller selects only the latest eligible replies by root-input order and distinct root-local reply ordinal, then returns them in display order. Child replies belong immediately before their matching root final answer; when no root final exists, they belong before the next root user input or at the end of the transcript. Missing/unsupported child enumeration or an unavailable individual child history omits only affected child replies and preserves ordinary root display. `None` from the controller method means the replay operation itself is unsupported. `load_session_messages` remains root-only with its existing semantics.
+
+**Private child inspection (`PROTO-API-06`, `DIR-INV-07`)**: Both optional controller queries default to `Ok(None)` for unsupported inspection. A supported list returns `Some` even when empty. Reject missing or retired live sessions, unknown children and invalid lineage, without implicit creation, attachment, subscription, operation identity or publication. Require a registered descendant of this exact session's root (including nested children); guard against cycles and stale incarnations. Return deterministic summaries with child and parent IDs, role, context mode, observed status and optional task summary. Distinguish process-local activity from historical registration; do not invent past outcomes. The view carries that summary, ordered display messages, current live display activity, applicable execution metrics and explicit truncation information.
+
+Display the selected conversation as the main conversation would appear, including inherited fork context. Include user tasks, visible thinking, answers, tool names, displayed output and results, system notices, errors and authenticated footer data. Preserve call boundaries and visibility controls. Do not expose raw provider continuations, arbitrary metadata, private hook or credential data, or deeply internal state. Use serializable display projections, never raw history dumps. Ordinary retention, display bounds and transport limits apply. No legacy reconstruction or invented transient history. Inspection MUST NOT submit input or alter execution, history, focus or parent replay.
+
+`ChildDisplayEvent` (`PROTO-API-02`) carries synchronous borrowed display inputs: execution content and errors, thinking and answer fragments and completed calls, genuine tool starts, chunks and completions including feedback. The optional `CHILD_DISPLAY_SINK` captures them directly at existing output sites. No I/O, asynchronous fan-out, changes to Broadcast delivery or duplicate publications. Each execution shadows any inherited sink. Bound display retention with visible truncation, reconcile fragments and completion without duplicates, and preserve delegated feedback behavior.
+Tool activity preserves the actual producer name, call identity, ordered stream chunks, truncation, elapsed time, error and delegated-feedback semantics. A rejection before start still carries its tool name without a fabricated start. Retain visible chunks beside terminal notices; never expose suppressed private error bodies or duplicate streamed output.
 
 Child conversations (`PROTO-API-06`): registration identifies the original owning parent and role/mode in the session already bound to the lease. It never stores a prompt, raw configuration, historical permissions or live state. Identical registration is idempotent; conflicting identity cannot replace an existing registration. Default lease methods report unsupported or missing without changing fresh spawn behavior. A history file alone neither proves ownership nor makes a legacy child resumable. `SubagentSpec.resume_agent_id` requests explicit continuation under the same parent session; the runtime verifies direct ownership and current authorization (`AGT-API-05`). The child retains its `AgentId`, creates a fresh `TurnId` and scope, and does not fork or replace prior history on resume.
 
@@ -2783,7 +2798,7 @@ The shared caller-bound `/config` handler (`CCM-API-01..03`) dispatches parsed i
 - **`PROTO-EXC-05`**: MUST NOT encode official extension identities, built-in tool names, built-in enable flags, or `rcode-tool-runtime` configuration semantics in `ToolRegistry` or any `PROTO-API-04` type.
 
 - **`PROTO-EXC-06`**: MUST NOT hardcode extension-owned or frontend-owned business command names, aliases, argument grammars, or candidate values in `rcode-protocol` or pre-register them in `CommandRegistry`; only `/help` (with an explicit no-argument grammar and output derived solely from `CommandRegistry::specs()`) may be pre-registered. The command grammar types are generic protocol machinery, not a registry of built-in business commands.
-- **`PROTO-EXC-07`**: MUST NOT expose arbitrary child-agent histories or copy child bodies/metrics into root conversation messages; `SessionReplay` contains only ordinary root history and validated registered child final-reply content.
+- **`PROTO-EXC-07`**: MUST NOT expose arbitrary raw child-agent histories or copy child bodies/metrics into root conversation messages. `SessionReplay` contains only ordinary root history and validated registered child final-reply content. Explicit private inspection uses the separate scoped display projection in `PROTO-API-06`, including inherited conversation content.
 ## Dependencies & Configuration
 
 - **Crate Dependencies**:

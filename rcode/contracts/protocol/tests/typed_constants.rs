@@ -36,10 +36,11 @@ fn assert_hook<P: Send + 'static>(
 
 #[test]
 fn state_keys_match_ctr_api_03() {
-    let names: [(&str, &str); 6] = [
+    let names: [(&str, &str); 7] = [
         ("session.meta", keys::SESSION_META.name()),
         ("agent.context", keys::AGENT_CONTEXT.name()),
         ("turn.state", keys::TURN_STATE.name()),
+        ("child.display_sink", keys::CHILD_DISPLAY_SINK.name()),
         ("workspace.policy", keys::WORKSPACE_POLICY.name()),
         ("shared.artifacts", keys::SHARED_ARTIFACTS.name()),
         ("agent.mailbox", keys::AGENT_MAILBOX.name()),

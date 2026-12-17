@@ -28,7 +28,8 @@ use rcode_protocol::{
     SessionId, SessionLease, SessionMeta, SessionMetadataUpdatedEvent, SessionModelConfig,
     SessionModelPatch, SessionReplay, SessionReplayChildReply, SessionStore,
     StatusBarItemProvider, StatusBarRegistry, StatusBarUpdatedEvent, StoreDeleteOutcome,
-    StoreModelPatchOutcome, SubagentSpawner, TokenUsage, TurnCancelOutcome,
+    StoreModelPatchOutcome, SubagentActivity, SubagentSpawner,
+    SubagentSummary, SubagentView, TokenUsage, TurnCancelOutcome,
     TurnCompletedEvent, TurnCompletionStatus, TurnDisplayAnchor, TurnDisplayAnchorKind,
     TurnId, TurnMetricsPage, TurnMetricsSummary, TurnMetricsView, TurnSubmittedEvent,
 };
@@ -252,6 +253,8 @@ pub(crate) struct WorkerActivity {
     pub(crate) current_turn_id: Option<TurnId>,
     pub(crate) terminal_event: Option<TurnCompletedEvent>,
     pub(crate) turn_lease: Option<Arc<dyn SessionLease>>,
+    /// Serializes worker lease acquisition/release with child-inspection access.
+    lease_access_gate: Arc<tokio::sync::Mutex<()>>,
     /// Display is idle while the final scoped status invalidation is still pending.
     pub(crate) idle_publication_pending: bool,
 }
@@ -385,6 +388,8 @@ pub(crate) struct SessionHandle {
     /// One shared per-session subagent permit pool; active permits survive limit changes.
     pub(crate) quota: Arc<SessionQuota>,
     pub(crate) queue: mpsc::UnboundedSender<TurnJob>,
+    /// Current execution-scoped display projections for registered children.
+    pub(crate) child_displays: crate::child_display::ChildDisplays,
     /// Child IDs currently executing, shared by every turn in this session.
     pub(crate) active_children: Mutex<HashSet<AgentId>>,
     pub(crate) worker: Mutex<Option<JoinHandle<()>>>,
@@ -397,6 +402,30 @@ impl SessionHandle {
     /// Returns one coherent snapshot of the live session metadata.
     pub(crate) fn meta(&self) -> SessionMeta {
         lock_or_recover(&self.meta).clone()
+    }
+}
+
+/// A session lease held for one read-only child inspection.
+struct ChildInspectionLease {
+    lease: Arc<dyn SessionLease>,
+    standalone: bool,
+    _access_guard: Option<OwnedMutexGuard<()>>,
+}
+
+impl ChildInspectionLease {
+    fn lease(&self) -> &dyn SessionLease {
+        self.lease.as_ref()
+    }
+
+    async fn finish<T>(self, outcome: CoreResult<T>) -> CoreResult<T> {
+        if !self.standalone {
+            return outcome;
+        }
+        match (outcome, self.lease.release().await) {
+            (Ok(value), Ok(())) => Ok(value),
+            (Err(error), _) => Err(error),
+            (Ok(_), Err(error)) => Err(error),
+        }
     }
 }
 
@@ -982,11 +1011,24 @@ impl RuntimeCore {
         }
     }
 
+    pub(crate) async fn lock_worker_turn_lease_access(
+        &self,
+        handle: &SessionHandle,
+    ) -> OwnedMutexGuard<()> {
+        let gate = {
+            let activity = lock_or_recover(&handle.activity);
+            Arc::clone(&activity.lease_access_gate)
+        };
+        gate.lock_owned().await
+    }
+
     pub(crate) fn prepare_worker_turn(&self, handle: &SessionHandle, turn_id: &TurnId) {
         let mut activity = lock_or_recover(&handle.activity);
         activity.current_turn_id = Some(turn_id.clone());
         activity.terminal_event = None;
         activity.turn_lease = None;
+        drop(activity);
+        self.wake_producers();
     }
 
     pub(crate) fn record_worker_terminal(
@@ -994,9 +1036,17 @@ impl RuntimeCore {
         handle: &SessionHandle,
         event: &TurnCompletedEvent,
     ) {
-        let mut activity = lock_or_recover(&handle.activity);
-        if activity.current_turn_id.as_ref() == Some(&event.turn_id) {
-            activity.terminal_event = Some(event.clone());
+        let recorded = {
+            let mut activity = lock_or_recover(&handle.activity);
+            if activity.current_turn_id.as_ref() == Some(&event.turn_id) {
+                activity.terminal_event = Some(event.clone());
+                true
+            } else {
+                false
+            }
+        };
+        if recorded {
+            self.wake_producers();
         }
     }
 
@@ -1010,9 +1060,17 @@ impl RuntimeCore {
         turn_id: &TurnId,
         lease: Option<Arc<dyn SessionLease>>,
     ) {
-        let mut activity = lock_or_recover(&handle.activity);
-        if activity.current_turn_id.as_ref() == Some(turn_id) {
-            activity.turn_lease = lease;
+        let updated = {
+            let mut activity = lock_or_recover(&handle.activity);
+            if activity.current_turn_id.as_ref() == Some(turn_id) {
+                activity.turn_lease = lease;
+                true
+            } else {
+                false
+            }
+        };
+        if updated {
+            self.wake_producers();
         }
     }
 
@@ -1026,34 +1084,130 @@ impl RuntimeCore {
     }
 
     async fn release_panicked_turn_lease(&self, handle: &SessionHandle, turn_id: &TurnId) {
-        let lease = {
-            let mut activity = lock_or_recover(&handle.activity);
-            if activity.current_turn_id.as_ref() == Some(turn_id) {
-                activity.turn_lease.take()
-            } else {
-                None
-            }
-        };
-        let Some(lease) = lease else {
-            return;
-        };
-        match AssertUnwindSafe(lease.release()).catch_unwind().await {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => {
-                tracing::warn!(%error, "failed to release turn lease during worker recovery");
-            }
-            Err(_) => {
-                tracing::error!("turn lease release panicked during worker recovery");
-            }
-        }
+        self.release_worker_turn_lease(handle, turn_id, None).await;
     }
 
     fn clear_worker_turn(&self, handle: &SessionHandle, turn_id: &TurnId) {
-        let mut activity = lock_or_recover(&handle.activity);
-        if activity.current_turn_id.as_ref() == Some(turn_id) {
-            activity.current_turn_id = None;
-            activity.terminal_event = None;
-            activity.turn_lease = None;
+        let cleared = {
+            let mut activity = lock_or_recover(&handle.activity);
+            if activity.current_turn_id.as_ref() == Some(turn_id) {
+                activity.current_turn_id = None;
+                activity.terminal_event = None;
+                activity.turn_lease = None;
+                true
+            } else {
+                false
+            }
+        };
+        if cleared {
+            self.wake_producers();
+        }
+    }
+
+    fn ensure_current_inspection_session(
+        &self,
+        handle: &Arc<SessionHandle>,
+        scope_id: rcode_core::ScopeId,
+    ) -> CoreResult<()> {
+        if handle.scope.id() != scope_id || handle.scope.cancellation().is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+        let sessions = lock_or_recover(&self.sessions);
+        if sessions
+            .get(&handle.session_id)
+            .is_some_and(|current| Arc::ptr_eq(current, handle))
+        {
+            Ok(())
+        } else {
+            Err(CoreError::Cancelled)
+        }
+    }
+
+    fn inspection_root_agent(handle: &SessionHandle) -> CoreResult<AgentId> {
+        let expected = root_agent_id(&handle.session_id);
+        if handle.agent_id == expected {
+            Ok(expected)
+        } else {
+            Err(CoreError::External {
+                extension: SOURCE.to_string(),
+                message: "live session root agent identity is invalid".to_string(),
+            })
+        }
+    }
+
+    async fn acquire_child_inspection_lease(
+        &self,
+        handle: &Arc<SessionHandle>,
+    ) -> CoreResult<ChildInspectionLease> {
+        let mut wakeup = self.producer_wakeup.subscribe();
+        loop {
+            let _ = *wakeup.borrow_and_update();
+            let access_guard = tokio::select! {
+                biased;
+                _ = self.root.cancellation().cancelled() => return Err(CoreError::Cancelled),
+                _ = handle.scope.cancellation().cancelled() => return Err(CoreError::Cancelled),
+                guard = self.lock_worker_turn_lease_access(handle) => guard,
+            };
+            let (turn_lease, wait_for_turn) = {
+                let activity = lock_or_recover(&handle.activity);
+                (
+                    activity.turn_lease.clone(),
+                    activity.turn_lease.is_none()
+                        && activity.terminal_event.is_none()
+                        && (activity.current_turn_id.is_some() || activity.running),
+                )
+            };
+
+            if let Some(lease) = turn_lease {
+                if lease.session_id() != &handle.session_id {
+                    return Err(CoreError::External {
+                        extension: SOURCE.to_string(),
+                        message: "active turn lease belongs to a different session".to_string(),
+                    });
+                }
+                return Ok(ChildInspectionLease {
+                    lease,
+                    standalone: false,
+                    _access_guard: Some(access_guard),
+                });
+            }
+
+            if wait_for_turn {
+                drop(access_guard);
+                tokio::select! {
+                    biased;
+                    _ = self.root.cancellation().cancelled() => return Err(CoreError::Cancelled),
+                    _ = handle.scope.cancellation().cancelled() => return Err(CoreError::Cancelled),
+                    changed = wakeup.changed() => {
+                        changed.map_err(|_| CoreError::External {
+                            extension: SOURCE.to_string(),
+                            message: "worker lease coordination channel closed".to_string(),
+                        })?;
+                    }
+                }
+                continue;
+            }
+
+            let lease = tokio::select! {
+                biased;
+                _ = self.root.cancellation().cancelled() => return Err(CoreError::Cancelled),
+                _ = handle.scope.cancellation().cancelled() => return Err(CoreError::Cancelled),
+                result = handle.store.lease_session(&handle.session_id) => result?,
+            };
+            if lease.session_id() != &handle.session_id {
+                if let Err(error) = lease.release().await {
+                    tracing::warn!(%error, "failed to release a mismatched child-inspection lease");
+                }
+                return Err(CoreError::External {
+                    extension: SOURCE.to_string(),
+                    message: "child-inspection lease belongs to a different session".to_string(),
+                });
+            }
+            return Ok(ChildInspectionLease {
+                lease,
+                standalone: true,
+                _access_guard: Some(access_guard),
+            });
         }
     }
 
@@ -2134,6 +2288,7 @@ impl RuntimeCore {
             mailbox_capacity: config.mailbox_capacity,
             store,
             quota: SessionQuota::new(config.max_concurrent_subagents),
+            child_displays: crate::child_display::ChildDisplays::default(),
             active_children: Mutex::new(HashSet::new()),
             queue,
             worker: Mutex::new(None),
@@ -2642,6 +2797,68 @@ fn registration_reaches_root(
         cache.insert(agent_id, reaches_root);
     }
     reaches_root
+}
+
+fn registered_descendants(
+    root_agent_id: &AgentId,
+    registrations: Vec<ChildConversation>,
+) -> Vec<ChildConversation> {
+    let mut by_child = HashMap::with_capacity(registrations.len());
+    let mut ambiguous = HashSet::new();
+    for registration in registrations {
+        let child_agent_id = registration.child_agent_id.clone();
+        if &child_agent_id == root_agent_id
+            || child_agent_id.0.is_empty()
+            || registration.parent_agent_id.0.is_empty()
+        {
+            continue;
+        }
+        if by_child.contains_key(&child_agent_id) {
+            by_child.remove(&child_agent_id);
+            ambiguous.insert(child_agent_id);
+        } else if !ambiguous.contains(&child_agent_id) {
+            by_child.insert(child_agent_id, registration);
+        }
+    }
+
+    let mut reaches_root = HashMap::with_capacity(by_child.len());
+    for child_agent_id in by_child.keys() {
+        registration_reaches_root(
+            child_agent_id,
+            root_agent_id,
+            &by_child,
+            &ambiguous,
+            &mut reaches_root,
+        );
+    }
+
+    let mut descendants: Vec<_> = by_child
+        .into_iter()
+        .filter_map(|(child_agent_id, registration)| {
+            reaches_root
+                .get(&child_agent_id)
+                .copied()
+                .unwrap_or(false)
+                .then_some(registration)
+        })
+        .collect();
+    descendants.sort_by(|left, right| left.child_agent_id.0.cmp(&right.child_agent_id.0));
+    descendants
+}
+
+fn subagent_summary(
+    registration: &ChildConversation,
+    running: bool,
+    task_summary: Option<String>,
+) -> SubagentSummary {
+    SubagentSummary {
+        child_agent_id: registration.child_agent_id.clone(),
+        parent_agent_id: registration.parent_agent_id.clone(),
+        role: registration.role.clone(),
+        context_mode: registration.context_mode.clone(),
+        running,
+        task_summary: if running { task_summary } else { None },
+    }
 }
 
 fn authenticated_child_execution(
@@ -3510,6 +3727,210 @@ impl SessionController for RuntimeCore {
         }
     }
 
+    /// Lists live child conversations using this session's active turn lease when present.
+    /// Spec: AGT-API-03, PROTO-API-06.
+    async fn list_subagents(
+        &self,
+        session_id: &SessionId,
+    ) -> CoreResult<Option<Vec<SubagentSummary>>> {
+        let _admission = self.admit_lifecycle()?;
+        let handle = live_session(self, session_id)
+            .ok_or_else(|| CoreError::Config(format!("unknown session: {}", session_id.0)))?;
+        let scope_id = handle.scope.id();
+        self.ensure_current_inspection_session(&handle, scope_id)?;
+        let root_agent_id = Self::inspection_root_agent(&handle)?;
+        let inspection_lease = self.acquire_child_inspection_lease(&handle).await?;
+
+        let outcome: CoreResult<Option<Vec<SubagentSummary>>> = tokio::select! {
+            biased;
+            _ = self.root.cancellation().cancelled() => Err(CoreError::Cancelled),
+            _ = handle.scope.cancellation().cancelled() => Err(CoreError::Cancelled),
+            result = async {
+                let Some(registrations) = inspection_lease
+                    .lease()
+                    .list_child_conversations()
+                    .await?
+                else {
+                    return Ok(None);
+                };
+                let descendants = registered_descendants(&root_agent_id, registrations);
+                let active_children = lock_or_recover(&handle.active_children).clone();
+                Ok(Some(
+                    descendants
+                        .iter()
+                        .map(|registration| {
+                            let display =
+                                handle.child_displays.snapshot(&registration.child_agent_id);
+                            let running = active_children.contains(&registration.child_agent_id)
+                                || display.running;
+                            subagent_summary(registration, running, display.task_summary)
+                        })
+                        .collect(),
+                ))
+            } => result,
+        };
+        let outcome = inspection_lease.finish(outcome).await?;
+        self.ensure_current_inspection_session(&handle, scope_id)?;
+        Ok(outcome)
+    }
+
+    /// Loads the exact registered child's display projection and matching execution metrics.
+    /// Spec: AGT-API-03, AGT-API-05, PROTO-API-06.
+    async fn inspect_subagent(
+        &self,
+        session_id: &SessionId,
+        child_agent_id: &AgentId,
+    ) -> CoreResult<Option<SubagentView>> {
+        let _admission = self.admit_lifecycle()?;
+        let handle = live_session(self, session_id)
+            .ok_or_else(|| CoreError::Config(format!("unknown session: {}", session_id.0)))?;
+        let scope_id = handle.scope.id();
+        self.ensure_current_inspection_session(&handle, scope_id)?;
+        let root_agent_id = Self::inspection_root_agent(&handle)?;
+        let inspection_lease = self.acquire_child_inspection_lease(&handle).await?;
+
+        let outcome: CoreResult<Option<SubagentView>> = tokio::select! {
+            biased;
+            _ = self.root.cancellation().cancelled() => Err(CoreError::Cancelled),
+            _ = handle.scope.cancellation().cancelled() => Err(CoreError::Cancelled),
+            result = async {
+                let Some(registrations) = inspection_lease
+                    .lease()
+                    .list_child_conversations()
+                    .await?
+                else {
+                    return Ok(None);
+                };
+                let registration = registered_descendants(&root_agent_id, registrations)
+                    .into_iter()
+                    .find(|registration| &registration.child_agent_id == child_agent_id)
+                    .ok_or_else(|| {
+                        CoreError::Config(
+                            "subagent is not a registered descendant of this session".to_string(),
+                        )
+                    })?;
+                let display = handle.child_displays.snapshot(child_agent_id);
+                let display_generation = display.generation;
+                let (messages, live, mut truncated) = if display.running {
+                    (display.messages, display.live, display.truncated)
+                } else {
+                    let (messages, truncated) = {
+                        let history = inspection_lease
+                            .lease()
+                            .load_messages(child_agent_id)
+                            .await?;
+                        if !handle
+                            .child_displays
+                            .is_current_generation(child_agent_id, &display_generation)
+                        {
+                            return Err(CoreError::Cancelled);
+                        }
+                        crate::child_display::ChildDisplays::project_history(&history)
+                    };
+                    (messages, Vec::new(), truncated)
+                };
+
+                let is_child_anchor = |anchor: &TurnDisplayAnchor| {
+                    is_child_execution_input(anchor, &registration, session_id)
+                        || is_child_final_reply(anchor, &registration, session_id)
+                };
+                let mut record_ids = Vec::new();
+                let mut selected_record_ids = HashSet::new();
+                let mut metrics_truncated = false;
+                for message in live
+                    .iter()
+                    .rev()
+                    .filter_map(|activity| match activity {
+                        SubagentActivity::Message(message) => Some(message),
+                        _ => None,
+                    })
+                    .chain(messages.iter().rev())
+                {
+                    let Some(anchor) = message.anchor.as_ref() else {
+                        continue;
+                    };
+                    if !is_child_anchor(anchor) || selected_record_ids.contains(&anchor.record_id) {
+                        continue;
+                    }
+                    if record_ids.len() == MAX_TURN_METRICS_RECORD_IDS {
+                        metrics_truncated = true;
+                        break;
+                    }
+                    selected_record_ids.insert(anchor.record_id.clone());
+                    record_ids.push(anchor.record_id.clone());
+                }
+
+                let mut metric_owners = HashMap::with_capacity(record_ids.len());
+                let mut ambiguous_metric_ids = HashSet::new();
+                for message in messages.iter().chain(live.iter().filter_map(|activity| {
+                    match activity {
+                        SubagentActivity::Message(message) => Some(message),
+                        _ => None,
+                    }
+                })) {
+                    let Some(anchor) = message.anchor.as_ref() else {
+                        continue;
+                    };
+                    if selected_record_ids.contains(&anchor.record_id)
+                        && is_child_anchor(anchor)
+                    {
+                        note_record_owner(
+                            anchor,
+                            &mut metric_owners,
+                            &mut ambiguous_metric_ids,
+                        );
+                    }
+                }
+                record_ids.retain(|record_id| {
+                    metric_owners.contains_key(record_id)
+                        && !ambiguous_metric_ids.contains(record_id)
+                });
+
+                let metrics = if record_ids.is_empty() {
+                    Vec::new()
+                } else {
+                    inspection_lease
+                        .lease()
+                        .load_turn_metrics_by_record_ids(&record_ids)
+                        .await?
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|metric| {
+                            let record = &metric.record;
+                            metric_owners.get(&record.record_id).is_some_and(|owner| {
+                                !ambiguous_metric_ids.contains(&record.record_id)
+                                    && owner.session_id == *session_id
+                                    && owner.agent_id == registration.child_agent_id
+                                    && record.agent_id == registration.child_agent_id
+                                    && owner.turn_id == record.turn_id
+                                    && owner.parent_record_id == record.parent_record_id
+                            })
+                        })
+                        .collect()
+                };
+                if !handle
+                    .child_displays
+                    .is_current_generation(child_agent_id, &display_generation)
+                {
+                    return Err(CoreError::Cancelled);
+                }
+                truncated |= metrics_truncated;
+                let summary =
+                    subagent_summary(&registration, display.running, display.task_summary);
+                Ok(Some(SubagentView {
+                    summary,
+                    messages,
+                    live,
+                    metrics,
+                    truncated,
+                }))
+            } => result,
+        };
+        let outcome = inspection_lease.finish(outcome).await?;
+        self.ensure_current_inspection_session(&handle, scope_id)?;
+        Ok(outcome)
+    }
+
 
 
     /// Loads historical messages for the session's root agent via the active or fallback store
@@ -3671,6 +4092,198 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(runtime.workers_idle());
+    }
+}
+
+#[cfg(test)]
+mod child_inspection_tests {
+    use super::*;
+    use std::future::Future;
+    use std::task::Poll;
+
+    fn child_registration(child: &str, parent: &str) -> ChildConversation {
+        ChildConversation {
+            child_agent_id: AgentId::new(child),
+            parent_agent_id: AgentId::new(parent),
+            role: None,
+            context_mode: ContextMode::Isolated,
+        }
+    }
+
+    #[test]
+    fn inspection_lineage_rejects_cycles_and_unrooted_parents() {
+        let root = AgentId::new("session.agent-0");
+        let descendants = registered_descendants(
+            &root,
+            vec![
+                child_registration("agent-parent", "session.agent-0"),
+                child_registration("agent-child", "agent-parent"),
+                child_registration("agent-orphan", "unknown-parent"),
+                child_registration("agent-cycle-a", "agent-cycle-b"),
+                child_registration("agent-cycle-b", "agent-cycle-a"),
+                child_registration("agent-ambiguous", "session.agent-0"),
+                child_registration("agent-ambiguous", "unknown-parent"),
+                child_registration("agent-under-ambiguous", "agent-ambiguous"),
+            ],
+        );
+
+        let child_ids: Vec<_> = descendants
+            .iter()
+            .map(|registration| registration.child_agent_id.0.as_str())
+            .collect();
+        assert_eq!(child_ids, ["agent-child", "agent-parent"]);
+    }
+
+    #[tokio::test]
+    async fn turn_lease_release_waits_for_borrowed_inspection_access() {
+        let root = Scope::new_root(rcode_core::ConfigDocument::new());
+        let runtime = activated_test_runtime(root);
+        let session_id = SessionId::new("inspection-release-fence");
+        let meta = SessionMeta {
+            session_id: session_id.clone(),
+            directory: None,
+            title: None,
+            created_at_ms: 0,
+            tags: Vec::new(),
+            metadata: BTreeMap::new(),
+            extra: serde_json::Map::new(),
+        };
+        let store: Arc<dyn SessionStore> = runtime.fallback_store.clone();
+        store
+            .create_session(meta.clone())
+            .await
+            .expect("create lease-backed test session");
+        let (handle, _queue) =
+            runtime.build_live_handle(meta, store, &AgentRuntimeConfig::default());
+        let lease = handle
+            .store
+            .lease_session(&session_id)
+            .await
+            .expect("acquire test turn lease");
+        let turn_id = TurnId::new("inspection-release-turn");
+        runtime.prepare_worker_turn(&handle, &turn_id);
+        runtime.set_worker_turn_lease(&handle, &turn_id, Some(Arc::clone(&lease)));
+
+        let access = runtime.lock_worker_turn_lease_access(&handle).await;
+        let release = runtime.release_worker_turn_lease(&handle, &turn_id, Some(lease));
+        tokio::pin!(release);
+        let blocked = std::future::poll_fn(|context| {
+            Poll::Ready(release.as_mut().poll(context).is_pending())
+        })
+        .await;
+        assert!(blocked, "turn lease release bypassed an active inspection read");
+
+        drop(access);
+        release.await;
+        assert!(
+            lock_or_recover(&handle.activity).turn_lease.is_none(),
+            "released turn lease remained available to later inspections"
+        );
+    }
+
+    #[tokio::test]
+    async fn idle_inspection_holds_lease_gate_until_standalone_release() {
+        let root = Scope::new_root(rcode_core::ConfigDocument::new());
+        let runtime = activated_test_runtime(root);
+        let session_id = SessionId::new("inspection-acquisition-fence");
+        let meta = SessionMeta {
+            session_id: session_id.clone(),
+            directory: None,
+            title: None,
+            created_at_ms: 0,
+            tags: Vec::new(),
+            metadata: BTreeMap::new(),
+            extra: serde_json::Map::new(),
+        };
+        let store: Arc<dyn SessionStore> = runtime.fallback_store.clone();
+        store
+            .create_session(meta.clone())
+            .await
+            .expect("create lease-backed test session");
+        let (handle, _queue) =
+            runtime.build_live_handle(meta, store, &AgentRuntimeConfig::default());
+
+        let inspection = runtime
+            .acquire_child_inspection_lease(&handle)
+            .await
+            .expect("acquire standalone inspection lease");
+        assert!(inspection.standalone);
+
+        let turn_id = TurnId::new("inspection-acquisition-turn");
+        runtime.prepare_worker_turn(&handle, &turn_id);
+        let worker_runtime = Arc::clone(&runtime);
+        let worker_handle = Arc::clone(&handle);
+        let worker_turn_id = turn_id.clone();
+        let worker = async move {
+            let _access = worker_runtime
+                .lock_worker_turn_lease_access(&worker_handle)
+                .await;
+            let lease = worker_handle
+                .store
+                .lease_session(&worker_handle.session_id)
+                .await
+                .expect("acquire worker turn lease");
+            worker_runtime.set_worker_turn_lease(
+                &worker_handle,
+                &worker_turn_id,
+                Some(Arc::clone(&lease)),
+            );
+            lease
+        };
+        tokio::pin!(worker);
+        let blocked = std::future::poll_fn(|context| {
+            Poll::Ready(worker.as_mut().poll(context).is_pending())
+        })
+        .await;
+        assert!(
+            blocked,
+            "worker acquired a lease before standalone inspection released its fence"
+        );
+
+        inspection
+            .finish::<()>(Ok(()))
+            .await
+            .expect("release standalone inspection lease");
+        let worker_lease = worker.await;
+        runtime
+            .release_worker_turn_lease(&handle, &turn_id, Some(worker_lease))
+            .await;
+    }
+
+    #[tokio::test]
+    async fn child_inspection_cancels_while_waiting_for_lease_gate() {
+        let root = Scope::new_root(rcode_core::ConfigDocument::new());
+        let runtime = activated_test_runtime(root);
+        let session_id = SessionId::new("inspection-cancel-fence");
+        let meta = SessionMeta {
+            session_id: session_id.clone(),
+            directory: None,
+            title: None,
+            created_at_ms: 0,
+            tags: Vec::new(),
+            metadata: BTreeMap::new(),
+            extra: serde_json::Map::new(),
+        };
+        let store: Arc<dyn SessionStore> = runtime.fallback_store.clone();
+        store
+            .create_session(meta.clone())
+            .await
+            .expect("create lease-backed test session");
+        let (handle, _queue) =
+            runtime.build_live_handle(meta, store, &AgentRuntimeConfig::default());
+        let access = runtime.lock_worker_turn_lease_access(&handle).await;
+
+        let inspection = runtime.acquire_child_inspection_lease(&handle);
+        tokio::pin!(inspection);
+        let waiting = std::future::poll_fn(|context| {
+            Poll::Ready(inspection.as_mut().poll(context).is_pending())
+        })
+        .await;
+        assert!(waiting, "inspection bypassed a held lease coordination gate");
+
+        handle.scope.cancel();
+        assert!(matches!(inspection.await, Err(CoreError::Cancelled)));
+        drop(access);
     }
 }
 
@@ -4867,6 +5480,23 @@ impl SessionController for RuntimeServiceBinding {
         runtime
             .load_session_replay(session_id, max_child_replies)
             .await
+    }
+
+    async fn list_subagents(
+        &self,
+        session_id: &SessionId,
+    ) -> CoreResult<Option<Vec<SubagentSummary>>> {
+        let runtime = self.upgrade_runtime()?;
+        runtime.list_subagents(session_id).await
+    }
+
+    async fn inspect_subagent(
+        &self,
+        session_id: &SessionId,
+        child_agent_id: &AgentId,
+    ) -> CoreResult<Option<SubagentView>> {
+        let runtime = self.upgrade_runtime()?;
+        runtime.inspect_subagent(session_id, child_agent_id).await
     }
 }
 #[cfg(test)]

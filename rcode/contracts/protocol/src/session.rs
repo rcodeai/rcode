@@ -5,6 +5,7 @@
 use crate::{
     child_history_prefix, AgentId, ContextMode, DialogMessage, ModelSpec, SessionId, SessionMeta,
     SessionPromptCache, ThinkingLevel, TokenMeasurements, TokenUsage, TurnCompletionStatus, TurnId,
+    SubagentSummary, SubagentView,
     TurnDisplayAnchor, WorkspacePolicy,
 };
 use crate::{OperationContext, OperationResult, TurnCompletedEvent};
@@ -771,6 +772,21 @@ pub trait SessionController: Send + Sync {
         _session_id: &SessionId,
         _max_child_replies: usize,
     ) -> CoreResult<Option<SessionReplay>> {
+        Ok(None)
+    }
+    /// Lists registered child conversations for a live session; `None` means unsupported.
+    async fn list_subagents(
+        &self,
+        _session_id: &SessionId,
+    ) -> CoreResult<Option<Vec<SubagentSummary>>> {
+        Ok(None)
+    }
+    /// Inspects one registered child conversation for a live session; `None` means unsupported.
+    async fn inspect_subagent(
+        &self,
+        _session_id: &SessionId,
+        _child_agent_id: &AgentId,
+    ) -> CoreResult<Option<SubagentView>> {
         Ok(None)
     }
 }

@@ -4,7 +4,8 @@
 
 use rcode_core::{CoreError, CoreResult, Scope};
 use rcode_protocol::{
-    keys, topics, AgentContextState, AgentId, SessionId, ToolOutputChunkEvent, TurnId, TurnState,
+    keys, topics, AgentContextState, AgentId, ChildDisplayEvent, SessionId, ToolOutputChunkEvent,
+    TurnId, TurnState,
 };
 
 pub(crate) const EVENT_SOURCE: &str = "rcode-tool-runtime";
@@ -61,6 +62,15 @@ pub(crate) fn require_turn_state(scope: &Scope) -> CoreResult<TurnState> {
         .ok_or_else(|| CoreError::StateKeyMissing(keys::TURN_STATE.name().to_string()))
 }
 
+/// Records a child-display event when the caller inherited an execution-scoped sink.
+///
+/// Spec: TOOL-API-03, PROTO-API-02
+pub(crate) fn record_child_display(scope: &Scope, event: ChildDisplayEvent<'_>) {
+    if let Ok(Some(sink)) = scope.get_inherited(&keys::CHILD_DISPLAY_SINK) {
+        sink.record(event);
+    }
+}
+
 /// Publishes one real stdout/stderr chunk; publication is observational and best-effort.
 ///
 /// Spec: TOOL-API-04, TOOL-ACC-04, CTR-EVT-01
@@ -79,6 +89,7 @@ pub(crate) async fn publish_output_chunk(
         stream: stream.to_string(),
         chunk,
     };
+    record_child_display(scope, ChildDisplayEvent::ToolChunk(&event));
     if let Err(error) = scope
         .event_bus()
         .publish(&topics::TOOL_CALL_OUTPUT_CHUNK, scope, EVENT_SOURCE, None, event)

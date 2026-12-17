@@ -38,6 +38,7 @@ use rcode_protocol::{
     TurnCompletionStatus, TurnId,
     TurnMetricCount, TurnMetricsPage, TurnMetricsRecord, TurnMetricsTotals, TurnMetricsView,
     TurnStartedEvent, TurnRequestOutputMetrics, TurnStreamOutputMetrics,
+    SubagentMessage, SubagentSummary, SubagentView,
 };
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -2702,7 +2703,7 @@ async fn command_rpc_classifies_queries_and_actions_from_parsed_arguments() {
     assert!(drop_spec.get("arg_kind").is_none());
     assert!(specs.iter().any(|spec| spec["name"].as_str() == Some("/help")));
     assert!(specs.iter().any(|spec| spec["name"] == json!("/config")));
-    for retired in ["/sessions", "/switch", "/close", "/session"] {
+    for retired in ["/sessions", "/switch", "/close", "/session", "/subagent"] {
         let is_registered = specs.iter().any(|spec| {
             spec["name"].as_str() == Some(retired)
                 || spec["aliases"]
@@ -2997,7 +2998,7 @@ async fn accepted_streams_share_command_discovery_completion_help_and_execution(
     let specs = first_list["result"].as_array().expect("command list");
     assert!(specs.iter().any(|spec| spec["name"] == json!("/probe")));
     assert!(specs.iter().any(|spec| spec["name"] == json!("/config")));
-    for retired in ["/sessions", "/switch", "/close", "/session"] {
+    for retired in ["/sessions", "/switch", "/close", "/session", "/subagent"] {
         let is_registered = specs.iter().any(|spec| {
             spec["name"].as_str() == Some(retired)
                 || spec["aliases"]
@@ -3029,6 +3030,9 @@ async fn accepted_streams_share_command_discovery_completion_help_and_execution(
     assert!(candidates
         .iter()
         .any(|candidate| candidate["insert_text"] == json!("/config")));
+    assert!(!candidates
+        .iter()
+        .any(|candidate| candidate["insert_text"] == json!("/subagent")));
 
     let first_help_id = first
         .send_request("command.execute", json!({ "input": "/help" }))
@@ -5498,6 +5502,8 @@ struct ApiTestControllerCalls {
     summary_calls: Vec<String>,
     turn_metrics_page_calls: Vec<(String, Option<String>, usize)>,
     turn_metrics_record_calls: Vec<(String, Vec<String>)>,
+    subagent_list_calls: Vec<String>,
+    subagent_view_calls: Vec<(String, String)>,
 }
 
 struct ApiTestController {
@@ -5512,6 +5518,12 @@ struct ApiTestController {
     status_read_gate: Mutex<Option<(usize, Arc<TestDispatchGate>)>>,
     metrics_page_gate: Mutex<Option<Arc<TestDispatchGate>>>,
     metrics_record_gate: Mutex<Option<Arc<TestDispatchGate>>>,
+    subagents: Mutex<BTreeMap<String, Option<Vec<SubagentSummary>>>>,
+    subagent_views: Mutex<BTreeMap<(String, String), Option<SubagentView>>>,
+    fail_subagent_list: AtomicBool,
+    fail_subagent_view: AtomicBool,
+    subagent_list_gate: Mutex<Option<Arc<TestDispatchGate>>>,
+    subagent_view_gate: Mutex<Option<Arc<TestDispatchGate>>>,
 }
 
 impl ApiTestController {
@@ -5528,6 +5540,12 @@ impl ApiTestController {
             status_read_gate: Mutex::new(None),
             metrics_page_gate: Mutex::new(None),
             metrics_record_gate: Mutex::new(None),
+            subagents: Mutex::new(BTreeMap::new()),
+            subagent_views: Mutex::new(BTreeMap::new()),
+            fail_subagent_list: AtomicBool::new(false),
+            fail_subagent_view: AtomicBool::new(false),
+            subagent_list_gate: Mutex::new(None),
+            subagent_view_gate: Mutex::new(None),
         }
     }
 
@@ -5597,6 +5615,37 @@ impl ApiTestController {
     }
     fn gate_turn_metrics_record_read(&self, gate: Arc<TestDispatchGate>) {
         *lock_or_recover(&self.metrics_record_gate) = Some(gate);
+    }
+    fn set_subagents(&self, session_id: &str, children: Option<Vec<SubagentSummary>>) {
+        lock_or_recover(&self.subagents).insert(session_id.to_string(), children);
+    }
+
+    fn set_subagent_view(
+        &self,
+        session_id: &str,
+        child_agent_id: &str,
+        view: Option<SubagentView>,
+    ) {
+        lock_or_recover(&self.subagent_views).insert(
+            (session_id.to_string(), child_agent_id.to_string()),
+            view,
+        );
+    }
+
+    fn fail_subagent_list_reads(&self) {
+        self.fail_subagent_list.store(true, Ordering::SeqCst);
+    }
+
+    fn fail_subagent_view_reads(&self) {
+        self.fail_subagent_view.store(true, Ordering::SeqCst);
+    }
+
+    fn gate_subagent_list_read(&self, gate: Arc<TestDispatchGate>) {
+        *lock_or_recover(&self.subagent_list_gate) = Some(gate);
+    }
+
+    fn gate_subagent_view_read(&self, gate: Arc<TestDispatchGate>) {
+        *lock_or_recover(&self.subagent_view_gate) = Some(gate);
     }
 }
 
@@ -5697,6 +5746,64 @@ impl SessionController for ApiTestController {
             .map(|session| session.status.clone()))
     }
 
+    async fn list_subagents(
+        &self,
+        session_id: &SessionId,
+    ) -> CoreResult<Option<Vec<SubagentSummary>>> {
+        lock_or_recover(&self.calls)
+            .subagent_list_calls
+            .push(session_id.0.clone());
+        if self.fail_subagent_list.load(Ordering::SeqCst) {
+            return Err(CoreError::External {
+                extension: "api_test".to_string(),
+                message: "private subagent list failure".to_string(),
+            });
+        }
+        let gate = { lock_or_recover(&self.subagent_list_gate).take() };
+        if let Some(gate) = gate {
+            gate.entered.add_permits(1);
+            let permit = gate
+                .proceed
+                .acquire()
+                .await
+                .expect("test subagent list gate proceed semaphore closed");
+            permit.forget();
+        }
+        Ok(lock_or_recover(&self.subagents)
+            .get(&session_id.0)
+            .cloned()
+            .unwrap_or(None))
+    }
+
+    async fn inspect_subagent(
+        &self,
+        session_id: &SessionId,
+        child_agent_id: &AgentId,
+    ) -> CoreResult<Option<SubagentView>> {
+        lock_or_recover(&self.calls)
+            .subagent_view_calls
+            .push((session_id.0.clone(), child_agent_id.0.clone()));
+        if self.fail_subagent_view.load(Ordering::SeqCst) {
+            return Err(CoreError::External {
+                extension: "api_test".to_string(),
+                message: "private subagent view failure".to_string(),
+            });
+        }
+        let gate = { lock_or_recover(&self.subagent_view_gate).take() };
+        if let Some(gate) = gate {
+            gate.entered.add_permits(1);
+            let permit = gate
+                .proceed
+                .acquire()
+                .await
+                .expect("test subagent view gate proceed semaphore closed");
+            permit.forget();
+        }
+        Ok(lock_or_recover(&self.subagent_views)
+            .get(&(session_id.0.clone(), child_agent_id.0.clone()))
+            .cloned()
+            .unwrap_or(None))
+    }
     async fn attach_session(
         &self,
         operation: OperationContext,
@@ -6156,6 +6263,411 @@ async fn drain_and_collect_health(
     assert_eq!(response["result"]["status"].as_str(), Some("ok"));
     notifications
 }
+fn api_subagent_summary(child_agent_id: &str, parent_agent_id: &str) -> SubagentSummary {
+    SubagentSummary {
+        child_agent_id: AgentId::new(child_agent_id),
+        parent_agent_id: AgentId::new(parent_agent_id),
+        role: Some("reviewer".to_string()),
+        context_mode: ContextMode::ForkedSnapshot,
+        running: true,
+        task_summary: Some("Review inherited context".to_string()),
+    }
+}
+
+fn api_subagent_view(summary: SubagentSummary, inherited_context: &str) -> SubagentView {
+    SubagentView {
+        summary,
+        messages: vec![SubagentMessage {
+            role: rcode_protocol::Role::User,
+            content: inherited_context.to_string(),
+            tool_call_names: Vec::new(),
+            thinking: None,
+            anchor: None,
+        }],
+        live: vec![rcode_protocol::SubagentActivity::Answer(
+            "in-flight child output".to_string(),
+        )],
+        metrics: Vec::new(),
+        truncated: false,
+    }
+}
+
+// Spec: DMN-API-03 / PROTO-API-06.
+#[tokio::test]
+async fn session_subagents_reads_return_live_snapshots_without_side_effects() {
+    let config = api_test_config();
+    let scope = Scope::new_root(document(&config));
+    let session_id = "child-read-session";
+    let empty_session_id = "child-read-empty-session";
+    let session_scope = scope.fork();
+    let empty_session_scope = scope.fork();
+    let meta = session_meta(session_id);
+    let empty_meta = session_meta(empty_session_id);
+    let controller = Arc::new(ApiTestController::new(scope.id(), vec![meta.clone()]));
+    controller.add_live(
+        meta.clone(),
+        api_live_status(&meta, session_scope.id(), false, false, Some(0)),
+        None,
+    );
+    controller.add_live(
+        empty_meta.clone(),
+        api_live_status(&empty_meta, empty_session_scope.id(), false, false, Some(0)),
+        None,
+    );
+    let child_agent_id = "child-read-agent";
+    let summary = api_subagent_summary(child_agent_id, "child-read-parent-agent");
+    controller.set_subagents(session_id, Some(vec![summary.clone()]));
+    controller.set_subagents(empty_session_id, Some(Vec::new()));
+    let view = api_subagent_view(summary.clone(), "inherited parent context");
+    controller.set_subagent_view(session_id, child_agent_id, Some(view.clone()));
+    scope
+        .register_service::<dyn SessionController>(controller.clone())
+        .expect("register session controller");
+    let extension = Arc::new(FrontendDaemonExtension::new());
+    initialize_daemon(&extension, &scope).await;
+    let addr = tcp_endpoint(extension.as_ref());
+    let run_task = spawn_run(&extension, &scope);
+    let mut client = tcp_client(addr).await;
+
+    let list_id = client
+        .send_request(
+            "session.subagents.list",
+            json!({ "session_id": session_id }),
+        )
+        .await;
+    let (list, notifications) = client.read_until_response(list_id).await;
+    assert!(notifications.is_empty());
+    assert_eq!(
+        list["result"],
+        serde_json::to_value(vec![summary.clone()]).expect("serialize child summary")
+    );
+
+    let view_id = client
+        .send_request(
+            "session.subagents.view",
+            json!({
+                "session_id": session_id,
+                "child_agent_id": child_agent_id,
+            }),
+        )
+        .await;
+    let (view_response, notifications) = client.read_until_response(view_id).await;
+    assert!(notifications.is_empty());
+    assert_eq!(
+        view_response["result"],
+        serde_json::to_value(view).expect("serialize child view")
+    );
+    assert_eq!(
+        view_response["result"]["messages"][0]["content"],
+        json!("inherited parent context")
+    );
+    assert_eq!(
+        view_response["result"]["live"][0]["data"],
+        json!("in-flight child output")
+    );
+
+    let empty_id = client
+        .send_request(
+            "session.subagents.list",
+            json!({ "session_id": empty_session_id }),
+        )
+        .await;
+    let (empty, notifications) = client.read_until_response(empty_id).await;
+    assert!(notifications.is_empty());
+    assert_eq!(empty["result"], json!([]));
+
+    let calls = controller.calls();
+    assert_eq!(
+        calls.subagent_list_calls,
+        vec![session_id.to_string(), empty_session_id.to_string()]
+    );
+    assert_eq!(
+        calls.subagent_view_calls,
+        vec![(session_id.to_string(), child_agent_id.to_string())]
+    );
+    assert_eq!(
+        calls.live_status_calls,
+        vec![
+            (session_id.to_string(), false),
+            (session_id.to_string(), false),
+            (session_id.to_string(), false),
+            (session_id.to_string(), false),
+            (empty_session_id.to_string(), false),
+            (empty_session_id.to_string(), false),
+        ]
+    );
+    assert!(calls.attach_calls.is_empty());
+    assert_eq!(calls.create_calls, 0);
+    assert_eq!(calls.stored_list_calls, 0);
+
+    publish_scoped_status(&session_scope, session_id, Some("subagent_read")).await;
+    assert!(
+        drain_and_collect_health(extension.as_ref(), &scope, &mut client)
+            .await
+            .is_empty(),
+        "child reads do not subscribe to ordinary session events"
+    );
+
+    scope.request_shutdown();
+    finish_run(run_task).await.expect("daemon shutdown");
+}
+
+// Spec: DMN-API-03 / PROTO-API-06.
+#[tokio::test]
+async fn session_subagents_reads_validate_selectors_and_fail_privately() {
+    let config = api_test_config();
+    let scope = Scope::new_root(document(&config));
+    let session_id = "child-private-session";
+    let foreign_session_id = "child-private-foreign-session";
+    let session_scope = scope.fork();
+    let foreign_scope = scope.fork();
+    let meta = session_meta(session_id);
+    let foreign_meta = session_meta(foreign_session_id);
+    let controller = Arc::new(ApiTestController::new(scope.id(), Vec::new()));
+    controller.add_live(
+        meta.clone(),
+        api_live_status(&meta, session_scope.id(), false, false, Some(0)),
+        None,
+    );
+    controller.add_live(
+        foreign_meta.clone(),
+        api_live_status(&foreign_meta, foreign_scope.id(), false, false, Some(0)),
+        None,
+    );
+    let foreign_child_id = "foreign-child-agent";
+    controller.set_subagent_view(
+        foreign_session_id,
+        foreign_child_id,
+        Some(api_subagent_view(
+            api_subagent_summary(foreign_child_id, "foreign-parent-agent"),
+            "foreign child private content",
+        )),
+    );
+    scope
+        .register_service::<dyn SessionController>(controller.clone())
+        .expect("register session controller");
+    let extension = Arc::new(FrontendDaemonExtension::new());
+    initialize_daemon(&extension, &scope).await;
+    let addr = tcp_endpoint(extension.as_ref());
+    let run_task = spawn_run(&extension, &scope);
+    let mut client = tcp_client(addr).await;
+
+    for (method, params) in [
+        (
+            "session.subagents.list",
+            json!({ "session_id": session_id, "unexpected": true }),
+        ),
+        (
+            "session.subagents.view",
+            json!({ "session_id": session_id }),
+        ),
+        (
+            "session.subagents.view",
+            json!({
+                "session_id": session_id,
+                "child_agent_id": "child-private-agent",
+                "unexpected": true,
+            }),
+        ),
+    ] {
+        let id = client.send_request(method, params).await;
+        let (response, notifications) = client.read_until_response(id).await;
+        assert!(notifications.is_empty());
+        assert_eq!(response["error"]["code"], json!(-32602));
+        assert_eq!(response["error"]["message"], json!("Invalid params"));
+    }
+    assert!(controller.calls().live_status_calls.is_empty());
+    assert!(controller.calls().subagent_list_calls.is_empty());
+    assert!(controller.calls().subagent_view_calls.is_empty());
+
+    let nonlive_id = "child-unattached-private-session";
+    let nonlive_request = client
+        .send_request(
+            "session.subagents.list",
+            json!({ "session_id": nonlive_id }),
+        )
+        .await;
+    let (nonlive, notifications) = client.read_until_response(nonlive_request).await;
+    assert!(notifications.is_empty());
+    assert_fixed_error(&nonlive, -32000, "Operation failed");
+    assert!(!nonlive.to_string().contains(nonlive_id));
+
+    let unsupported_list_id = client
+        .send_request(
+            "session.subagents.list",
+            json!({ "session_id": session_id }),
+        )
+        .await;
+    let (unsupported_list, notifications) =
+        client.read_until_response(unsupported_list_id).await;
+    assert!(notifications.is_empty());
+    assert_fixed_error(&unsupported_list, -32000, "Operation failed");
+    assert!(!unsupported_list.to_string().contains(session_id));
+
+    let unsupported_view_id = client
+        .send_request(
+            "session.subagents.view",
+            json!({
+                "session_id": session_id,
+                "child_agent_id": "unknown-private-agent",
+            }),
+        )
+        .await;
+    let (unsupported_view, notifications) =
+        client.read_until_response(unsupported_view_id).await;
+    assert!(notifications.is_empty());
+    assert_fixed_error(&unsupported_view, -32000, "Operation failed");
+    assert!(!unsupported_view.to_string().contains(session_id));
+    assert!(!unsupported_view.to_string().contains("unknown-private-agent"));
+
+    let foreign_view_id = client
+        .send_request(
+            "session.subagents.view",
+            json!({
+                "session_id": session_id,
+                "child_agent_id": foreign_child_id,
+            }),
+        )
+        .await;
+    let (foreign_view, notifications) = client.read_until_response(foreign_view_id).await;
+    assert!(notifications.is_empty());
+    assert_fixed_error(&foreign_view, -32000, "Operation failed");
+    assert!(!foreign_view.to_string().contains("foreign child private content"));
+    assert_eq!(
+        controller.calls().subagent_view_calls.last(),
+        Some(&(session_id.to_string(), foreign_child_id.to_string()))
+    );
+
+    controller.fail_subagent_list_reads();
+    let failed_list_id = client
+        .send_request(
+            "session.subagents.list",
+            json!({ "session_id": session_id }),
+        )
+        .await;
+    let (failed_list, notifications) = client.read_until_response(failed_list_id).await;
+    assert!(notifications.is_empty());
+    assert_fixed_error(&failed_list, -32000, "Operation failed");
+    assert!(!failed_list.to_string().contains(session_id));
+    assert!(!failed_list.to_string().contains("private subagent list failure"));
+
+    controller.fail_subagent_view_reads();
+    let failed_view_id = client
+        .send_request(
+            "session.subagents.view",
+            json!({
+                "session_id": session_id,
+                "child_agent_id": "private-failing-agent",
+            }),
+        )
+        .await;
+    let (failed_view, notifications) = client.read_until_response(failed_view_id).await;
+    assert!(notifications.is_empty());
+    assert_fixed_error(&failed_view, -32000, "Operation failed");
+    assert!(!failed_view.to_string().contains(session_id));
+    assert!(!failed_view.to_string().contains("private-failing-agent"));
+    assert!(!failed_view.to_string().contains("private subagent view failure"));
+
+    let calls = controller.calls();
+    assert!(calls.attach_calls.is_empty());
+    assert_eq!(calls.create_calls, 0);
+    assert_eq!(calls.stored_list_calls, 0);
+
+    scope.request_shutdown();
+    finish_run(run_task).await.expect("daemon shutdown");
+}
+
+// Spec: DMN-API-03 / PROTO-API-06.
+#[tokio::test]
+async fn session_subagents_reads_discard_results_from_replaced_live_scopes() {
+    let config = api_test_config();
+    let scope = Scope::new_root(document(&config));
+    let session_id = "child-stale-session";
+    let session_scope = scope.fork();
+    let meta = session_meta(session_id);
+    let controller = Arc::new(ApiTestController::new(scope.id(), Vec::new()));
+    controller.add_live(
+        meta.clone(),
+        api_live_status(&meta, session_scope.id(), false, false, Some(0)),
+        None,
+    );
+    let child_agent_id = "stale-child-agent";
+    let summary = api_subagent_summary(child_agent_id, "stale-parent-agent");
+    controller.set_subagents(session_id, Some(vec![summary.clone()]));
+    controller.set_subagent_view(
+        session_id,
+        child_agent_id,
+        Some(api_subagent_view(summary, "stale child private content")),
+    );
+    scope
+        .register_service::<dyn SessionController>(controller.clone())
+        .expect("register session controller");
+    let extension = Arc::new(FrontendDaemonExtension::new());
+    initialize_daemon(&extension, &scope).await;
+    let addr = tcp_endpoint(extension.as_ref());
+    let run_task = spawn_run(&extension, &scope);
+    let mut client = tcp_client(addr).await;
+
+    let list_gate = Arc::new(TestDispatchGate::new());
+    controller.gate_subagent_list_read(Arc::clone(&list_gate));
+    let list_id = client
+        .send_request(
+            "session.subagents.list",
+            json!({ "session_id": session_id }),
+        )
+        .await;
+    let entered = tokio::time::timeout(Duration::from_secs(5), list_gate.entered.acquire())
+        .await
+        .expect("subagent list read timed out")
+        .expect("test list gate entered semaphore open");
+    entered.forget();
+    let first_replacement = scope.fork();
+    controller.set_live_scope(session_id, first_replacement.id());
+    list_gate.proceed.add_permits(1);
+    let (stale_list, notifications) = client.read_until_response(list_id).await;
+    assert!(notifications.is_empty());
+    assert_fixed_error(&stale_list, -32000, "Operation failed");
+    assert!(!stale_list.to_string().contains(child_agent_id));
+
+    let view_gate = Arc::new(TestDispatchGate::new());
+    controller.gate_subagent_view_read(Arc::clone(&view_gate));
+    let view_id = client
+        .send_request(
+            "session.subagents.view",
+            json!({
+                "session_id": session_id,
+                "child_agent_id": child_agent_id,
+            }),
+        )
+        .await;
+    let entered = tokio::time::timeout(Duration::from_secs(5), view_gate.entered.acquire())
+        .await
+        .expect("subagent view read timed out")
+        .expect("test view gate entered semaphore open");
+    entered.forget();
+    let second_replacement = scope.fork();
+    controller.set_live_scope(session_id, second_replacement.id());
+    view_gate.proceed.add_permits(1);
+    let (stale_view, notifications) = client.read_until_response(view_id).await;
+    assert!(notifications.is_empty());
+    assert_fixed_error(&stale_view, -32000, "Operation failed");
+    assert!(!stale_view.to_string().contains(child_agent_id));
+    assert!(!stale_view.to_string().contains("stale child private content"));
+
+    let calls = controller.calls();
+    assert_eq!(calls.live_status_calls.len(), 4);
+    assert!(calls
+        .live_status_calls
+        .iter()
+        .all(|(requested_session, include_background_busy)| {
+            requested_session == session_id && !include_background_busy
+        }));
+    assert!(calls.attach_calls.is_empty());
+
+    scope.request_shutdown();
+    finish_run(run_task).await.expect("daemon shutdown");
+}
+
 
 
 #[tokio::test]

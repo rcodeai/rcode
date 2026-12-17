@@ -37,6 +37,39 @@ fn test_surface(
     )
 }
 
+fn apply_tui_test_view(
+    surface: &mut TuiSurface<TestBackend>,
+    config: &CliConfig,
+    show_thinking: bool,
+) {
+    let resolved = crate::config::ResolvedFrontendConfig {
+        cli: config.clone(),
+        shared: SharedFrontendTemplates::default(),
+    };
+    let command_specs = crate::commands::completion_specs(None, true);
+    let config_paths: rcode_config_command::ConfigCompletionPaths = Default::default();
+    let active_turns = std::collections::HashMap::new();
+    let busy = std::collections::HashSet::new();
+    let status_items = std::collections::BTreeMap::new();
+    let view = crate::surface::UiView {
+        config: &resolved,
+        command_specs: &command_specs,
+        config_paths: &config_paths,
+        model_catalog: Arc::new(Default::default()),
+        sessions: &[],
+        preferred_session_directory: None,
+        history: &[],
+        focused: None,
+        show_thinking,
+        prompt_explicit: false,
+        status_items: &status_items,
+        active_turns: &active_turns,
+        busy: &busy,
+    };
+    surface.model.apply_view(&view);
+    let _ = draw_rows(surface);
+}
+
 fn output(text: impl Into<String>) -> StyledText {
     parse_presentation(&text.into())
 }
@@ -2091,4 +2124,741 @@ async fn hidden_notifications_restore_private_popup_anchor_after_end_clamp() {
         .as_ref()
         .expect("private popup stays open after restoring notifications");
     assert!(feedback.current_anchor() == Some(requested));
+}
+fn subagent_summary(id: &str, running: bool) -> rcode_protocol::SubagentSummary {
+    rcode_protocol::SubagentSummary {
+        child_agent_id: rcode_protocol::AgentId(id.to_string()),
+        parent_agent_id: rcode_protocol::AgentId("parent-1".to_string()),
+        role: Some("researcher".to_string()),
+        context_mode: rcode_protocol::ContextMode::ForkedSnapshot,
+        running,
+        task_summary: Some("inspect inherited context".to_string()),
+    }
+}
+
+fn subagent_message(
+    role: rcode_protocol::Role,
+    content: &str,
+) -> rcode_protocol::SubagentMessage {
+    rcode_protocol::SubagentMessage {
+        role,
+        content: content.to_string(),
+        tool_call_names: Vec::new(),
+        thinking: None,
+        anchor: None,
+    }
+}
+
+#[tokio::test]
+async fn cli_api_06_subagent_completion_tracks_live_children_and_preserves_bare_input() {
+    let config = CliConfig::default();
+    let (mut surface, sender) = test_surface(&config, 100, 20);
+    surface.set_subagents(&[
+        subagent_summary("child-one", true),
+        subagent_summary("child-two", true),
+    ]);
+    surface.model.input = "/subagent".to_string();
+    surface.model.cursor = surface.model.input.chars().count();
+
+    assert_eq!(
+        process_inputs(&mut surface, sender, vec![key(KeyCode::Enter, KeyModifiers::NONE)]).await,
+        None
+    );
+    assert_eq!(surface.model.input, "/subagent ");
+    let initial = surface
+        .model
+        .completion_popup()
+        .expect("subagent completion remains open");
+    let candidate = initial
+        .candidates
+        .iter()
+        .find(|candidate| candidate.insert_text == "child-one")
+        .expect("full child ID is a completion candidate");
+    assert!(candidate.label.contains("researcher"));
+    assert!(candidate.label.contains("running"));
+    assert_eq!(candidate.description, "inspect inherited context");
+    let selected_child_index = initial
+        .candidates
+        .iter()
+        .position(|candidate| candidate.insert_text == "child-two")
+        .expect("second child is available");
+    surface.model.selected_index = selected_child_index;
+
+    let mut replacement = subagent_summary("child-two", false);
+    replacement.role = Some("writer".to_string());
+    replacement.task_summary = Some("summarize the result".to_string());
+    surface.set_subagents(&[
+        subagent_summary("child-zero", true),
+        subagent_summary("child-one", true),
+        replacement,
+    ]);
+    let refreshed = surface
+        .model
+        .completion_popup()
+        .expect("live child updates refresh the candidate list");
+    let candidate = refreshed
+        .candidates
+        .iter()
+        .find(|candidate| candidate.insert_text == "child-two")
+        .expect("new full child ID is available without editing");
+    assert!(candidate.label.contains("writer"));
+    assert!(candidate.label.contains("not running"));
+    assert_eq!(candidate.description, "summarize the result");
+    assert_eq!(
+        refreshed
+            .candidates
+            .get(surface.model.selected_index)
+            .expect("selected candidate survives refresh")
+            .insert_text,
+        "child-two"
+    );
+    assert!(refreshed
+        .candidates
+        .iter()
+        .any(|candidate| candidate.insert_text == "child-zero"));
+
+    assert_eq!(
+        process_inputs_again(&mut surface, vec![key(KeyCode::Tab, KeyModifiers::NONE)]).await,
+        None
+    );
+    assert_eq!(surface.model.input.trim_end(), "/subagent child-two");
+}
+
+
+#[tokio::test]
+async fn cli_api_07_subagent_inspection_projects_transcript_and_preserves_parent_state() {
+    let mut config = CliConfig::default();
+    config.show_thinking = true;
+    config.show_tool_output = true;
+    let (mut surface, _) = test_surface(&config, 100, 26);
+    surface.model.turn_footer = vec!["{turn_duration_ms} ms".to_string()];
+    surface.model.input = "unchanged parent draft".to_string();
+    surface.model.cursor = surface.model.input.chars().count();
+    surface
+        .write(OutputKind::Content, "PARENT-TRANSCRIPT", false)
+        .await
+        .expect("writes parent transcript");
+    let parent_line_count = surface.model.lines.len();
+    let parent_reading = surface.model.reading.clone();
+
+    let summary = subagent_summary("child-one", true);
+    let child_id = summary.child_agent_id.clone();
+    let parent_id = summary.parent_agent_id.clone();
+    let session_id = rcode_protocol::SessionId("session-one".to_string());
+    let previous_turn = rcode_protocol::TurnId::new("child-turn-1");
+    let anchor = rcode_protocol::TurnDisplayAnchor {
+        session_id: session_id.clone(),
+        agent_id: child_id.clone(),
+        turn_id: previous_turn.clone(),
+        record_id: "child-reply-1".to_string(),
+        root_record_id: "root-input-1".to_string(),
+        parent_record_id: Some("child-input-1".to_string()),
+        parent_agent_id: Some(parent_id),
+        kind: rcode_protocol::TurnDisplayAnchorKind::FinalReply,
+        root_reply_ordinal: Some(1),
+    };
+    let mut prior_reply = subagent_message(
+        rcode_protocol::Role::Assistant,
+        "anchored previous child answer",
+    );
+    prior_reply.anchor = Some(anchor);
+    let current_turn = rcode_protocol::TurnId::new("child-turn-2");
+    let current_reply = rcode_protocol::SubagentMessage {
+        role: rcode_protocol::Role::Assistant,
+        content: "current child answer".to_string(),
+        tool_call_names: Vec::new(),
+        thinking: Some(rcode_protocol::ThinkingDisplay {
+            turn_id: current_turn.clone(),
+            text: "current thinking text".to_string(),
+        }),
+        anchor: None,
+    };
+    let metrics = rcode_protocol::TurnMetricsView::from(rcode_protocol::TurnMetricsRecord {
+        record_id: "child-reply-1".to_string(),
+        parent_record_id: Some("child-input-1".to_string()),
+        agent_id: child_id,
+        turn_id: previous_turn,
+        status: rcode_protocol::TurnCompletionStatus::Completed,
+        completed_at_ms: 1,
+        duration_ms: 42,
+        totals: rcode_protocol::TurnMetricsTotals::default(),
+    });
+    let view = rcode_protocol::SubagentView {
+        summary,
+        messages: vec![
+            subagent_message(rcode_protocol::Role::User, "inherited parent question"),
+            subagent_message(rcode_protocol::Role::Assistant, "inherited parent answer"),
+            subagent_message(rcode_protocol::Role::System, "child system notice"),
+            prior_reply,
+        ],
+        live: vec![
+            rcode_protocol::SubagentActivity::ToolStarted {
+                call_id: "call-1".to_string(),
+                name: "search".to_string(),
+            },
+            rcode_protocol::SubagentActivity::ToolChunk {
+                call_id: "call-1".to_string(),
+                stream: "stdout".to_string(),
+                text: "live tool output".to_string(),
+            },
+            rcode_protocol::SubagentActivity::ToolCompleted {
+                call_id: "call-1".to_string(),
+                name: "search".to_string(),
+                is_error: false,
+                content: String::new(),
+                truncated: false,
+                duration_ms: 5,
+                delegated: false,
+            },
+            rcode_protocol::SubagentActivity::Error("child error notice".to_string()),
+            rcode_protocol::SubagentActivity::Message(current_reply),
+        ],
+        metrics: vec![metrics],
+        truncated: false,
+    };
+
+    surface.set_subagents(std::slice::from_ref(&view.summary));
+    surface.begin_subagent(&view.summary.child_agent_id);
+    surface.show_subagent(&view);
+    let tail_screen = rendered(&draw_rows(&mut surface));
+    for expected in [
+        "researcher",
+        "child-one",
+        "parent-1",
+        "forked snapshot",
+        "running",
+        "inspect inherited context",
+        "current thinking text",
+        "search",
+        "live tool output",
+        "child error notice",
+        "current child answer",
+        "Tab/Shift+Tab",
+    ] {
+        assert!(
+            tail_screen.contains(expected),
+            "tail viewport includes {expected}:\n{tail_screen}"
+        );
+    }
+
+    assert_eq!(
+        process_inputs_again(&mut surface, vec![key(KeyCode::Home, KeyModifiers::NONE)]).await,
+        None
+    );
+    let history_screen = rendered(&draw_rows(&mut surface));
+    for expected in [
+        "inherited parent question",
+        "inherited parent answer",
+        "child system notice",
+        "anchored previous child answer",
+        "42 ms",
+    ] {
+        assert!(
+            history_screen.contains(expected),
+            "history viewport includes {expected}:\n{history_screen}"
+        );
+    }
+    apply_tui_test_view(&mut surface, &config, false);
+    assert_eq!(
+        process_inputs_again(&mut surface, vec![key(KeyCode::End, KeyModifiers::NONE)]).await,
+        None
+    );
+    let no_thinking_screen = rendered(&draw_rows(&mut surface));
+    assert!(
+        !no_thinking_screen.contains("current thinking text"),
+        "thinking is hidden in the tail viewport:\n{no_thinking_screen}"
+    );
+
+    let mut no_tool_output_config = config.clone();
+    no_tool_output_config.show_tool_output = false;
+    apply_tui_test_view(&mut surface, &no_tool_output_config, true);
+    assert!(
+        !surface
+            .model
+            .subagent_inspection
+            .as_ref()
+            .expect("child inspector remains mounted")
+            .transcript
+            .show_tool_output
+    );
+    assert_eq!(
+        process_inputs_again(&mut surface, vec![key(KeyCode::End, KeyModifiers::NONE)]).await,
+        None
+    );
+    let no_tool_output_screen = rendered(&draw_rows(&mut surface));
+    let tool_start_notice = crate::display::tool_started_notice("search");
+    assert!(
+        !no_tool_output_screen.contains("live tool output"),
+        "tool output is hidden in the tail viewport:\n{no_tool_output_screen}"
+    );
+    assert!(
+        !no_tool_output_screen.contains(&tool_start_notice),
+        "tool start notice is hidden when tool output is disabled:\n{no_tool_output_screen}"
+    );
+    assert!(no_tool_output_screen.contains("current child answer"));
+    assert!(no_tool_output_screen.contains("child error notice"));
+
+    apply_tui_test_view(&mut surface, &config, true);
+    let restored_screen = rendered(&draw_rows(&mut surface));
+    assert!(
+        restored_screen.contains("live tool output"),
+        "tool output is visible when enabled in the tail viewport:\n{restored_screen}"
+    );
+    assert!(restored_screen.contains(&tool_start_notice));
+    assert_eq!(surface.model.lines.len(), parent_line_count);
+    assert_eq!(surface.model.reading, parent_reading);
+    assert_eq!(surface.model.input, "unchanged parent draft");
+
+    surface
+        .write_operation(
+            OutputKind::Notice,
+            "INDEPENDENT-NOTIFICATION",
+            false,
+            "config.reload",
+        )
+        .await
+        .expect("delivers an independent notification");
+    surface.show_subagent(&view);
+    assert!(rendered(&draw_rows(&mut surface)).contains("INDEPENDENT-NOTIFICATION"));
+    let mut stopped_view = view.clone();
+    stopped_view.summary.running = false;
+    surface.set_subagents(std::slice::from_ref(&stopped_view.summary));
+    surface.show_subagent(&stopped_view);
+    let stopped_screen = rendered(&draw_rows(&mut surface));
+    assert!(stopped_screen.contains("Status: not running"));
+    assert!(!stopped_screen.contains("Status: completed"));
+}
+
+#[tokio::test]
+async fn cli_api_07_subagent_inspection_preserves_scroll_and_routes_readonly_keys() {
+    let config = CliConfig::default();
+    let (mut surface, _) = test_surface(&config, 80, 18);
+    surface.model.input = "keep this draft".to_string();
+    surface.model.cursor = surface.model.input.chars().count();
+    let summary = subagent_summary("child-scroll", true);
+    let mut view = rcode_protocol::SubagentView {
+        summary,
+        messages: (0..60)
+            .map(|index| {
+                subagent_message(
+                    rcode_protocol::Role::System,
+                    &format!("CHILD-ENTRY-{index:02}"),
+                )
+            })
+            .collect(),
+        live: vec![rcode_protocol::SubagentActivity::Message(subagent_message(
+            rcode_protocol::Role::System,
+            "SETTLED-LIVE",
+        ))],
+        metrics: Vec::new(),
+        truncated: false,
+    };
+
+    surface.set_subagents(std::slice::from_ref(&view.summary));
+    surface.begin_subagent(&view.summary.child_agent_id);
+    surface.show_subagent(&view);
+    assert!(rendered(&draw_rows(&mut surface)).contains("SETTLED-LIVE"));
+    assert_eq!(
+        process_inputs_again(&mut surface, vec![key(KeyCode::PageUp, KeyModifiers::NONE)]).await,
+        None
+    );
+    let page_screen = rendered(&draw_rows(&mut surface));
+    assert!(
+        page_screen.contains("CHILD-ENTRY-") && !page_screen.contains("SETTLED-LIVE"),
+        "PageUp shows an earlier child transcript viewport:\n{page_screen}"
+    );
+    let reading_before_refresh = surface
+        .model
+        .subagent_inspection
+        .as_ref()
+        .expect("child result remains open")
+        .transcript
+        .reading
+        .clone();
+    assert!(
+        matches!(
+            reading_before_refresh.clone(),
+            transcript_reading::TranscriptReading::Manual(_)
+        ),
+        "PageUp records a manual reading anchor; visible viewport:\n{page_screen}"
+    );
+
+    let previous_anchor = match reading_before_refresh {
+        transcript_reading::TranscriptReading::Manual(anchor) => anchor,
+        transcript_reading::TranscriptReading::FollowTail => {
+            panic!("PageUp established a manual child reading anchor")
+        }
+    };
+    let anchored_text = surface
+        .model
+        .subagent_inspection
+        .as_ref()
+        .expect("child result remains open")
+        .transcript
+        .lines
+        .iter()
+        .find(|line| {
+            line.block == Some(previous_anchor.block)
+                && line.source_line == previous_anchor.source_line
+        })
+        .map(|line| line.text.clone())
+        .expect("manual anchor resolves to a child message");
+    let first_retained_entry = anchored_text
+        .strip_prefix("[system] CHILD-ENTRY-")
+        .and_then(|entry| entry.parse::<usize>().ok())
+        .expect("manual anchor identifies the projected child system message");
+    assert!(
+        first_retained_entry < 59,
+        "the manual viewport has a following child entry after {anchored_text}"
+    );
+    let expected_first_visible_entry =
+        format!("[system] CHILD-ENTRY-{:02}", first_retained_entry + 1);
+    let assert_layout_blank_anchor =
+        |screen: &str, anchor: transcript_reading::TranscriptAnchor| {
+            assert_eq!(
+                anchor.visual_row, 1,
+                "source message {anchored_text} anchors its following layout row; actual anchor block={} source_line={} visual_row={}:\n{screen}",
+                anchor.block, anchor.source_line, anchor.visual_row
+            );
+            let screen_rows = screen.lines().collect::<Vec<_>>();
+            let task_row = screen_rows
+                .iter()
+                .position(|line| line.contains("Task: inspect inherited context"))
+                .expect("pinned child task header is visible");
+            assert!(
+                screen_rows.get(task_row + 1).is_some_and(|row| row.is_empty()),
+                "the top transcript row is the anchored layout blank after {anchored_text}:\n{screen}"
+            );
+            assert!(
+                screen_rows
+                    .get(task_row + 2)
+                    .is_some_and(|row| row.contains(expected_first_visible_entry.as_str())),
+                "the first visible child entry follows the anchored layout blank; expected {expected_first_visible_entry}:\n{screen}"
+            );
+        };
+    assert_layout_blank_anchor(&page_screen, previous_anchor);
+    view.messages = (first_retained_entry..60)
+        .map(|index| {
+            subagent_message(
+                rcode_protocol::Role::System,
+                &format!("CHILD-ENTRY-{index:02}"),
+            )
+        })
+        .collect();
+    view.messages.push(subagent_message(
+        rcode_protocol::Role::System,
+        "SETTLED-LIVE",
+    ));
+    view.messages.push(subagent_message(
+        rcode_protocol::Role::System,
+        "CHILD-ENTRY-60",
+    ));
+    view.live.clear();
+    surface.show_subagent(&view);
+    let manual_screen = rendered(&draw_rows(&mut surface));
+    let refreshed_reading = &surface
+        .model
+        .subagent_inspection
+        .as_ref()
+        .expect("refreshed child result remains open")
+        .transcript
+        .reading;
+    let refreshed_anchor = match refreshed_reading {
+        transcript_reading::TranscriptReading::Manual(anchor) => anchor,
+        transcript_reading::TranscriptReading::FollowTail => {
+            panic!("refresh preserves the manual child reading anchor")
+        }
+    };
+    assert_ne!(
+        refreshed_anchor.block, previous_anchor.block,
+        "settlement compaction replaces the block ID while retaining the message"
+    );
+    assert_eq!(
+        refreshed_anchor.visual_row, previous_anchor.visual_row,
+        "settlement preserves the source message's layout-row offset"
+    );
+    assert_layout_blank_anchor(&manual_screen, *refreshed_anchor);
+    assert!(
+        !manual_screen.contains("CHILD-ENTRY-60"),
+        "refresh stays away from the new tail:\n{manual_screen}"
+    );
+    assert!(
+        !manual_screen.contains("SETTLED-LIVE"),
+        "settled live content remains below the manual viewport:\n{manual_screen}"
+    );
+
+    assert_eq!(
+        process_inputs_again(&mut surface, vec![key(KeyCode::End, KeyModifiers::NONE)]).await,
+        None
+    );
+    let tail_screen = rendered(&draw_rows(&mut surface));
+    assert!(tail_screen.contains("CHILD-ENTRY-60"), "{tail_screen}");
+    assert!(tail_screen.contains("SETTLED-LIVE"), "{tail_screen}");
+    assert_eq!(
+        surface
+            .model
+            .subagent_inspection
+            .as_ref()
+            .expect("child result remains open")
+            .transcript
+            .reading,
+        transcript_reading::TranscriptReading::FollowTail
+    );
+    assert_eq!(
+        process_inputs_again(&mut surface, vec![key(KeyCode::Tab, KeyModifiers::NONE)]).await,
+        Some(InputEvent::SubagentCycle { backwards: false })
+    );
+    assert_eq!(
+        process_inputs_again(
+            &mut surface,
+            vec![key(KeyCode::BackTab, KeyModifiers::SHIFT)]
+        )
+        .await,
+        Some(InputEvent::SubagentCycle { backwards: true })
+    );
+    assert_eq!(
+        process_inputs_again(&mut surface, vec![key(KeyCode::Enter, KeyModifiers::NONE)]).await,
+        None
+    );
+    assert_eq!(surface.model.input, "keep this draft");
+    assert_eq!(
+        process_inputs_again(&mut surface, vec![key(KeyCode::Esc, KeyModifiers::NONE)]).await,
+        Some(InputEvent::SubagentClose)
+    );
+    surface.close_subagent();
+    assert_eq!(surface.model.input, "keep this draft");
+    assert_eq!(surface.model.lines.len(), 0);
+    assert!(surface.model.private_feedback.is_none());
+}
+#[tokio::test]
+async fn cli_api_07_pending_subagent_inspection_stays_modal_and_preserves_shared_notices() {
+    let config = CliConfig::default();
+    let (mut surface, _) = test_surface(&config, 100, 20);
+    surface.model.input = "keep this parent draft".to_string();
+    surface.model.cursor = surface.model.input.chars().count();
+    let parent_text = (0..48)
+        .map(|index| format!("PARENT-ENTRY-{index:02}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    surface
+        .write(OutputKind::Content, &parent_text, false)
+        .await
+        .expect("writes parent transcript");
+    assert_eq!(
+        process_inputs_again(&mut surface, vec![key(KeyCode::PageUp, KeyModifiers::NONE)]).await,
+        None
+    );
+    let parent_reading = surface.model.reading.clone();
+    assert!(matches!(
+        parent_reading,
+        transcript_reading::TranscriptReading::Manual(_)
+    ));
+    let parent_line_count = surface.model.lines.len();
+
+    let first_summary = subagent_summary("pending-child-one", false);
+    let second_summary = subagent_summary("pending-child-two", true);
+    let first_id = first_summary.child_agent_id.clone();
+    let second_id = second_summary.child_agent_id.clone();
+    surface.set_subagents(&[first_summary.clone(), second_summary.clone()]);
+    surface
+        .write_private_notice(PrivateNoticeKind::HistoryFailure, "SHARED-PENDING-NOTICE")
+        .await
+        .expect("writes a shared private notice");
+    surface.begin_subagent(&first_id);
+    for index in 0..12 {
+        let message = format!("PENDING-NOTICE-{index:02}");
+        surface
+            .model
+            .private_feedback
+            .as_mut()
+            .expect("pending inspector uses the shared notice buffer")
+            .push_operation_message(OutputKind::Notice, &message, "subagent.pending");
+    }
+    let first_screen = rendered(&draw_rows(&mut surface));
+    assert!(first_screen.contains("pending-child-one"));
+    assert!(first_screen.contains("not running"));
+    assert!(first_screen.contains("SHARED-PENDING-NOTICE"));
+    assert!(!first_screen.contains("completed"));
+    let visible_notices = first_screen
+        .lines()
+        .filter(|line| line.contains("PENDING-NOTICE-"))
+        .count();
+    assert!(
+        visible_notices <= MAX_SUBAGENT_NOTICE_ROWS,
+        "the pending notice region is bounded:\n{first_screen}"
+    );
+    let feedback_address = surface
+        .model
+        .private_feedback
+        .as_ref()
+        .expect("pending inspector keeps private feedback")
+        as *const PrivateFeedback;
+    let initial_notice_scroll = surface
+        .model
+        .private_feedback
+        .as_ref()
+        .expect("pending inspector keeps private feedback")
+        .scroll;
+    assert_eq!(initial_notice_scroll, 0);
+
+    assert_eq!(
+        process_inputs_again(&mut surface, vec![key(KeyCode::End, KeyModifiers::NONE)]).await,
+        None
+    );
+    let notice_tail = rendered(&draw_rows(&mut surface));
+    assert!(notice_tail.contains("PENDING-NOTICE-11"), "{notice_tail}");
+    assert!(
+        notice_tail
+            .lines()
+            .filter(|line| line.contains("PENDING-NOTICE-"))
+            .count()
+            <= MAX_SUBAGENT_NOTICE_ROWS,
+        "the bounded notice region can scroll to later notices:\n{notice_tail}"
+    );
+    let feedback_after_end = surface
+        .model
+        .private_feedback
+        .as_ref()
+        .expect("pending inspector keeps private feedback");
+    let expected_notice_scroll =
+        visual_scroll_max(feedback_after_end.rows.len(), feedback_after_end.height);
+    assert_eq!(
+        feedback_after_end.scroll, expected_notice_scroll,
+        "End must reach the final notice page (rows={}, height={}, expected={}, actual={}):\n{notice_tail}",
+        feedback_after_end.rows.len(),
+        feedback_after_end.height,
+        expected_notice_scroll,
+        feedback_after_end.scroll
+    );
+    assert!(
+        feedback_after_end.scroll > initial_notice_scroll,
+        "End must advance the pending notice offset:\n{notice_tail}"
+    );
+    let notice_scroll = feedback_after_end.scroll;
+
+    let first_view = rcode_protocol::SubagentView {
+        summary: first_summary.clone(),
+        messages: vec![subagent_message(
+            rcode_protocol::Role::Assistant,
+            "LATE-FIRST-RESULT",
+        )],
+        live: Vec::new(),
+        metrics: Vec::new(),
+        truncated: false,
+    };
+    let second_view = rcode_protocol::SubagentView {
+        summary: second_summary,
+        messages: vec![subagent_message(
+            rcode_protocol::Role::Assistant,
+            "LATE-SECOND-RESULT",
+        )],
+        live: Vec::new(),
+        metrics: Vec::new(),
+        truncated: false,
+    };
+    assert_eq!(
+        process_inputs_again(&mut surface, vec![key(KeyCode::Tab, KeyModifiers::NONE)]).await,
+        Some(InputEvent::SubagentCycle { backwards: false })
+    );
+    surface.begin_subagent(&second_id);
+    let feedback = surface
+        .model
+        .private_feedback
+        .as_ref()
+        .expect("cycling keeps the shared notice buffer");
+    assert_eq!(
+        feedback.notices.first().map(|notice| notice.output.text.as_str()),
+        Some("SHARED-PENDING-NOTICE")
+    );
+    assert_eq!(
+        feedback_address,
+        surface
+            .model
+            .private_feedback
+            .as_ref()
+            .expect("cycling keeps the mounted feedback buffer")
+            as *const PrivateFeedback
+    );
+    assert_eq!(
+        surface
+            .model
+            .private_feedback
+            .as_ref()
+            .expect("cycling keeps the mounted feedback buffer")
+            .scroll,
+        notice_scroll
+    );
+    surface.show_subagent(&first_view);
+    let selected_second = surface
+        .model
+        .subagent_inspection
+        .as_ref()
+        .expect("cycle keeps the inspector mounted");
+    assert_eq!(selected_second.child_agent_id(), &second_id);
+    assert!(selected_second.is_pending());
+    assert!(!rendered(&draw_rows(&mut surface)).contains("LATE-FIRST-RESULT"));
+
+    assert_eq!(
+        process_inputs_again(
+            &mut surface,
+            vec![key(KeyCode::BackTab, KeyModifiers::SHIFT)]
+        )
+        .await,
+        Some(InputEvent::SubagentCycle { backwards: true })
+    );
+    surface.begin_subagent(&first_id);
+    surface.show_subagent(&second_view);
+    let selected_first = surface
+        .model
+        .subagent_inspection
+        .as_ref()
+        .expect("backward cycle keeps the inspector mounted");
+    assert_eq!(selected_first.child_agent_id(), &first_id);
+    assert!(selected_first.is_pending());
+
+    assert_eq!(
+        process_inputs_again(
+            &mut surface,
+            vec![key(KeyCode::Char('x'), KeyModifiers::NONE)]
+        )
+        .await,
+        None
+    );
+    assert_eq!(
+        process_inputs_again(&mut surface, vec![key(KeyCode::Enter, KeyModifiers::NONE)]).await,
+        None
+    );
+    assert_eq!(surface.model.input, "keep this parent draft");
+    assert_eq!(surface.model.lines.len(), parent_line_count);
+    assert_eq!(surface.model.reading, parent_reading);
+    assert_eq!(
+        process_inputs_again(&mut surface, vec![key(KeyCode::Esc, KeyModifiers::NONE)]).await,
+        Some(InputEvent::SubagentClose)
+    );
+    surface.close_subagent();
+    assert_eq!(surface.model.input, "keep this parent draft");
+    assert_eq!(surface.model.lines.len(), parent_line_count);
+    assert_eq!(surface.model.reading, parent_reading);
+    surface.show_subagent(&first_view);
+    assert!(surface.model.subagent_inspection.is_none());
+    assert!(surface.model.private_feedback.is_none());
+
+    surface.begin_subagent(&first_id);
+    surface.show_subagent(&first_view);
+    let matched_view = rendered(&draw_rows(&mut surface));
+    assert!(matched_view.contains("LATE-FIRST-RESULT"));
+    assert!(matched_view.contains("Status: not running"));
+    assert!(!matched_view.contains("Status: completed"));
+    assert!(
+        !surface
+            .model
+            .subagent_inspection
+            .as_ref()
+            .expect("matching child result replaces pending state")
+            .is_pending()
+    );
+    surface.close_subagent();
+    assert_eq!(surface.model.input, "keep this parent draft");
+    assert_eq!(surface.model.lines.len(), parent_line_count);
+    assert_eq!(surface.model.reading, parent_reading);
 }

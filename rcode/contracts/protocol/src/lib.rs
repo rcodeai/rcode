@@ -10,6 +10,7 @@
 //!
 //! Spec: PROTO-API-01..12
 
+mod child_display;
 mod artifact;
 mod catalog;
 mod commands;
@@ -28,6 +29,7 @@ mod tools;
 
 pub mod keys;
 
+pub use child_display::*;
 pub use artifact::*;
 pub use commands::*;
 pub use catalog::*;

@@ -23,6 +23,8 @@ All lower-tier specifications (`architecture.spec.md`, `contracts.spec.md`, cont
 
 `CTR-API-05` is the normative public API for this capability. Each owner statically binds a field label to one built-in or custom resolver, constructs and reuses an immutable `ConfigResolutionContext`, and owns the resulting typed value. During the existing startup and desired/effective `HOOK_CONFIG_VALIDATE` passes, the owner validator reads the raw candidate and calls that resolver; `rcode-core` only dispatches the existing hook and never discovers a resolver, invokes a registry, or normalizes a raw document. Resolver failures map through the existing value-free hook rejection and `CoreError` paths. Resolved values never enter `ConfigDocument`, snapshots, comparators, events, or pending-path state.
 
+- **`DIR-INV-07` (User Trust and Visibility)**: Users MUST be fully trusted. The system MUST NOT hide anything from users except privacy-sensitive information that needs protection and deeply internal implementation details. This governs visibility; it does not turn untrusted content into instructions, authenticate a connection, or remove scope isolation.
+
 ## Non-Negotiable Exclusions (`MUST NOT`)
 
 - **`DIR-EXC-01`**: MUST NOT require users to fork, patch, or edit existing core or official extension source files in order to register custom hooks, tools, providers, or extensions.

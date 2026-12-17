@@ -274,6 +274,7 @@ fn conflicts_with_name(name: &str, existing: &[CommandSpec]) -> bool {
 fn local_command_specs(tui: bool) -> Vec<CommandSpec> {
     let mut specs = vec![
         session_command_spec(),
+        subagent_command_spec(),
         command_spec(
             "/exit",
             &["/q"],
@@ -384,6 +385,28 @@ fn session_command_spec() -> CommandSpec {
             vec![session_action("rm", "delete a session with confirmation")],
         ],
     )
+}
+
+fn subagent_command_spec() -> CommandSpec {
+    let mut spec = command_spec(
+        "/subagent",
+        &[],
+        "/subagent [<child_agent_id>]",
+        "inspect a child conversation",
+        vec![
+            Vec::new(),
+            vec![CommandArgSpec {
+                name: "child_agent_id".to_string(),
+                kind: CommandArgKind::Token,
+                cardinality: CommandArgCardinality::Required,
+                candidate_source: Some(CommandCandidateSource::Context {
+                    key: "subagent_id".to_string(),
+                }),
+            }],
+        ],
+    );
+    spec.input_policy.echo = false;
+    spec
 }
 
 fn session_action(action: &str, description: &str) -> CommandArgSpec {
@@ -984,10 +1007,58 @@ mod tests {
     }
 
     #[test]
+    fn subagent_command_accepts_only_an_optional_exact_child_id() {
+        let specs = local_command_specs(false);
+
+        let bare = invocation(parse("/subagent", &specs).unwrap());
+        assert_eq!(bare.command_name, "/subagent");
+        assert!(bare.arguments.is_empty());
+
+        let targeted = invocation(parse("/subagent child:with:colon", &specs).unwrap());
+        assert_eq!(targeted.arguments.len(), 1);
+        assert_eq!(targeted.arguments[0].name, "child_agent_id");
+        assert_eq!(targeted.arguments[0].value, "child:with:colon");
+        assert!(parse("/subagent child extra", &specs).is_err());
+        assert!(parse("/subagent \"unfinished", &specs).is_err());
+
+        let descriptor = specs
+            .iter()
+            .find(|spec| spec.name == "/subagent")
+            .expect("local child-inspection descriptor");
+        let child_id = descriptor
+            .grammar
+            .alternatives
+            .iter()
+            .flat_map(|alternative| &alternative.arguments)
+            .find(|argument| argument.name == "child_agent_id")
+            .expect("child ID argument");
+        assert_eq!(
+            child_id.candidate_source,
+            Some(CommandCandidateSource::Context {
+                key: "subagent_id".to_string(),
+            })
+        );
+        assert_eq!(
+            descriptor.input_policy,
+            CommandInputPolicy {
+                history: CommandHistory::Persistent,
+                echo: false,
+            }
+        );
+        assert_eq!(
+            rcode_protocol::command_input_policy("/subagent", &specs),
+            descriptor.input_policy
+        );
+        assert_eq!(
+            rcode_protocol::command_input_policy("/subagent child extra", &specs),
+            descriptor.input_policy
+        );
+    }
+    #[test]
 
     fn model_fallback_is_advertised_when_registry_does_not_claim_it() {
-        let fallback = completion_specs(None, false);
-        for name in ["/config", "/new", "/session", "/model", "/reload"] {
+        let fallback = fallback_specs();
+        for name in ["/config", "/new", "/session", "/subagent", "/model", "/reload"] {
             assert!(
                 fallback.iter().any(|spec| spec.name == name),
                 "missing fallback completion for {name}"

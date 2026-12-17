@@ -30,8 +30,8 @@ use rcode_core::{CoreError, CoreResult, ScopeId};
 use rcode_protocol::{
     AgentId, CommandCompletionContext, CompletionSession, CommandOutput,
     LlmThinkingChunkEvent, PresentationTarget, SessionId, SessionReplay, SessionReplayChildReply,
-    ThinkingDisplay, TurnDisplayAnchor, TurnDisplayAnchorKind, TurnId, TurnMetricsView,
-    THINKING_DISPLAY_KEY,
+    SubagentSummary, SubagentView, ThinkingDisplay, TurnDisplayAnchor, TurnDisplayAnchorKind,
+    TurnId, TurnMetricsView, THINKING_DISPLAY_KEY,
 };
 use std::borrow::Cow;
 use std::cell::OnceCell;
@@ -46,10 +46,13 @@ use tokio::sync::mpsc;
 
 mod markdown;
 mod transcript_reading;
+mod subagent_inspection;
 
 const MAX_TRANSCRIPT_LINES: usize = 2_000;
 const TRIM_BATCH_LINES: usize = 512;
 const MAX_INPUT_LINES: usize = 6;
+const SUBAGENT_COMPLETION_KEY: &str = "subagent_id"; // CLI-API-06
+const MAX_SUBAGENT_NOTICE_ROWS: usize = 4;
 
 static NEXT_TRANSCRIPT_GENERATION: AtomicU64 = AtomicU64::new(1);
 
@@ -2741,6 +2744,118 @@ fn seed_replay_child_reply(
         finish_stream_block(lines, block, highlight);
     }
 }
+fn append_dialog_message(
+    lines: &mut Vec<TuiLine>,
+    stream_open: &mut bool,
+    streams: &mut TranscriptStreams,
+    prompt: &Arc<StyledText>,
+    message: &rcode_protocol::DialogMessage,
+    final_anchor: Option<TurnDisplayAnchor>,
+    highlight: bool,
+) {
+    match message.role {
+        rcode_protocol::Role::User => {
+            finish_transcript_block(lines, streams, highlight);
+            push_user_transcript(lines, streams, prompt, &message.content, highlight);
+            finish_transcript_block(lines, streams, highlight);
+        }
+        rcode_protocol::Role::Assistant => {
+            let thinking = message
+                .extra
+                .get(THINKING_DISPLAY_KEY)
+                .and_then(|value| serde_json::from_value::<ThinkingDisplay>(value.clone()).ok())
+                .filter(|display| !display.text.is_empty());
+            if let Some(display) = &thinking {
+                streams.finish_turn(lines, &display.turn_id, highlight);
+                push_thinking_transcript(
+                    lines,
+                    streams,
+                    &display.turn_id,
+                    &display.text,
+                    highlight,
+                );
+                if let Some(block) = push_answer_transcript(
+                    lines,
+                    streams,
+                    &display.turn_id,
+                    &message.content,
+                    false,
+                    highlight,
+                    None,
+                    final_anchor,
+                ) {
+                    finish_stream_block(lines, block, highlight);
+                }
+                streams.finish_turn(lines, &display.turn_id, highlight);
+            } else if let Some(anchor) = final_anchor {
+                let turn_id = anchor.turn_id.clone();
+                if let Some(block) = push_answer_transcript(
+                    lines,
+                    streams,
+                    &turn_id,
+                    &message.content,
+                    false,
+                    highlight,
+                    None,
+                    Some(anchor),
+                ) {
+                    finish_stream_block(lines, block, highlight);
+                }
+            } else {
+                push_transcript_with_answer(
+                    lines,
+                    stream_open,
+                    streams,
+                    OutputKind::Content,
+                    &message.content,
+                    false,
+                    highlight,
+                    true,
+                );
+            }
+            for call in &message.tool_calls {
+                let notice = format!("[tool call] {}", call.name);
+                push_transcript(
+                    lines,
+                    stream_open,
+                    streams,
+                    OutputKind::Notice,
+                    &notice,
+                    false,
+                    highlight,
+                );
+                finish_transcript_block(lines, streams, highlight);
+            }
+        }
+        rcode_protocol::Role::Tool if !message.content.is_empty() => {
+            let notice = format!("[tool] {}", message.content);
+            push_transcript(
+                lines,
+                stream_open,
+                streams,
+                OutputKind::Notice,
+                &notice,
+                false,
+                highlight,
+            );
+            finish_transcript_block(lines, streams, highlight);
+        }
+        rcode_protocol::Role::System if !message.content.is_empty() => {
+            let notice = format!("[system] {}", message.content);
+            push_transcript(
+                lines,
+                stream_open,
+                streams,
+                OutputKind::Notice,
+                &notice,
+                false,
+                highlight,
+            );
+            finish_transcript_block(lines, streams, highlight);
+        }
+        rcode_protocol::Role::Tool | rcode_protocol::Role::System => {}
+    }
+}
 
 fn seed_transcript_history(
     lines: &mut Vec<TuiLine>,
@@ -2752,6 +2867,32 @@ fn seed_transcript_history(
     messages: &[rcode_protocol::DialogMessage],
     child_replies: &[SessionReplayChildReply],
     highlight: bool,
+) {
+    seed_transcript_history_with_child_agent(
+        lines,
+        stream_open,
+        streams,
+        history_seeded,
+        prompt,
+        session_id,
+        messages,
+        child_replies,
+        highlight,
+        None,
+    );
+}
+
+fn seed_transcript_history_with_child_agent(
+    lines: &mut Vec<TuiLine>,
+    stream_open: &mut bool,
+    streams: &mut TranscriptStreams,
+    history_seeded: &mut bool,
+    prompt: &Arc<StyledText>,
+    session_id: &SessionId,
+    messages: &[rcode_protocol::DialogMessage],
+    child_replies: &[SessionReplayChildReply],
+    highlight: bool,
+    child_agent_id: Option<&AgentId>,
 ) {
     if *history_seeded {
         return;
@@ -2798,88 +2939,25 @@ fn seed_transcript_history(
                 }
             }
 
-            match message.role {
-                rcode_protocol::Role::User => {
-                    finish_transcript_block(lines, streams, highlight);
-                    push_user_transcript(lines, streams, prompt, &message.content, highlight);
-                    finish_transcript_block(lines, streams, highlight);
-                }
-                rcode_protocol::Role::Assistant => {
-                    let thinking = message
-                        .extra
-                        .get(THINKING_DISPLAY_KEY)
-                        .and_then(|value| serde_json::from_value::<ThinkingDisplay>(value.clone()).ok())
-                        .filter(|display| !display.text.is_empty());
-                    let anchor = root_finals.get(&message_index).cloned();
-                    if let Some(display) = &thinking {
-                        streams.finish_turn(lines, &display.turn_id, highlight);
-                        push_thinking_transcript(
-                            lines, streams, &display.turn_id, &display.text, highlight,
-                        );
-                        if let Some(block) = push_answer_transcript(
-                            lines,
-                            streams,
-                            &display.turn_id,
-                            &message.content,
-                            false,
-                            highlight,
-                            None,
-                            anchor,
-                        ) {
-                            finish_stream_block(lines, block, highlight);
-                        }
-                        streams.finish_turn(lines, &display.turn_id, highlight);
-                    } else if let Some(anchor) = anchor {
-                        let turn_id = anchor.turn_id.clone();
-                        if let Some(block) = push_answer_transcript(
-                            lines,
-                            streams,
-                            &turn_id,
-                            &message.content,
-                            false,
-                            highlight,
-                            None,
-                            Some(anchor),
-                        ) {
-                            finish_stream_block(lines, block, highlight);
-                        }
-                    } else {
-                        push_transcript_with_answer(
-                            lines,
-                            stream_open,
-                            streams,
-                            OutputKind::Content,
-                            &message.content,
-                            false,
-                            highlight,
-                            true,
-                        );
-                    }
-                    for call in &message.tool_calls {
-                        let notice = format!("[tool call] {}", call.name);
-                        push_transcript(
-                            lines, stream_open, streams, OutputKind::Notice, &notice, false,
-                            highlight,
-                        );
-                        finish_transcript_block(lines, streams, highlight);
-                    }
-                }
-                rcode_protocol::Role::Tool if !message.content.is_empty() => {
-                    let notice = format!("[tool] {}", message.content);
-                    push_transcript(
-                        lines, stream_open, streams, OutputKind::Notice, &notice, false, highlight,
-                    );
-                    finish_transcript_block(lines, streams, highlight);
-                }
-                rcode_protocol::Role::System if !message.content.is_empty() => {
-                    let notice = format!("[system] {}", message.content);
-                    push_transcript(
-                        lines, stream_open, streams, OutputKind::Notice, &notice, false, highlight,
-                    );
-                    finish_transcript_block(lines, streams, highlight);
-                }
-                rcode_protocol::Role::Tool | rcode_protocol::Role::System => {}
-            }
+            let final_anchor = root_finals.get(&message_index).cloned().or_else(|| {
+                child_agent_id.and_then(|child_agent_id| {
+                    message
+                        .turn_display_anchor()
+                        .filter(|anchor| {
+                            anchor.agent_id == *child_agent_id
+                                && valid_child_final_anchor(anchor, session_id)
+                        })
+                })
+            });
+            append_dialog_message(
+                lines,
+                stream_open,
+                streams,
+                prompt,
+                message,
+                final_anchor,
+                highlight,
+            );
         }
         if !children_inserted {
             for reply in &pending_children {
@@ -2935,6 +3013,7 @@ struct TuiModel {
     streams: TranscriptStreams,
     transcript_generation: u64,
     show_thinking: bool,
+    show_tool_output: bool,
     input: String,
     cursor: usize,
     reading: transcript_reading::TranscriptReading,
@@ -2972,6 +3051,8 @@ struct TuiModel {
     selected_index: usize,
     popup_dismissed: bool,
     private_feedback: Option<PrivateFeedback>,
+    subagent_inspection: Option<subagent_inspection::SubagentInspection>,
+    subagent_summaries: Vec<SubagentSummary>,
     hidden_notifications: Vec<String>,
     notification_grouping: NotificationGrouping,
     filter_anchor: Option<transcript_reading::TranscriptAnchor>,
@@ -2993,6 +3074,7 @@ impl TuiModel {
             streams: TranscriptStreams::default(),
             transcript_generation: next_transcript_generation(),
             show_thinking: config.show_thinking,
+            show_tool_output: config.show_tool_output,
             input: String::new(),
             cursor: 0,
             reading: transcript_reading::TranscriptReading::FollowTail,
@@ -3030,6 +3112,8 @@ impl TuiModel {
             selected_index: 0,
             popup_dismissed: false,
             private_feedback: None,
+            subagent_inspection: None,
+            subagent_summaries: Vec::new(),
             hidden_notifications: config.hidden_notifications.clone(),
             notification_grouping: config.notification_grouping,
             filter_anchor: None,
@@ -3072,6 +3156,7 @@ impl TuiModel {
         let highlight_changed = self.highlight != config.enable_syntax_highlighting;
         self.highlight = config.enable_syntax_highlighting;
         self.mouse_scroll_enabled = config.enable_mouse_scroll;
+        self.show_tool_output = config.show_tool_output;
         let top_status_bar_changed = self.top_status_bar != shared.top_status_bar;
         if top_status_bar_changed {
             self.top_status_bar.clone_from(&shared.top_status_bar);
@@ -3233,6 +3318,195 @@ impl TuiModel {
         if !Arc::ptr_eq(&self.model_catalog, &view.model_catalog) {
             self.model_catalog = Arc::clone(&view.model_catalog);
         }
+        if let Some(inspection) = self.subagent_inspection.as_mut() {
+            inspection.sync_display_options(
+                self.highlight,
+                self.show_thinking,
+                self.show_tool_output,
+                self.notification_grouping,
+                &self.hidden_notifications,
+                &self.turn_footer,
+            );
+        }
+    }
+    fn set_subagents(&mut self, summaries: &[SubagentSummary]) -> bool {
+        let selected = self
+            .is_subagent_completion_input()
+            .then(|| self.completion_popup())
+            .flatten()
+            .and_then(|popup| {
+                popup
+                    .candidates
+                    .get(self.selected_index)
+                    .map(|candidate| candidate.insert_text.clone())
+            });
+        if self.subagent_summaries.as_slice() != summaries {
+            self.subagent_summaries.clear();
+            self.subagent_summaries.extend_from_slice(summaries);
+        }
+        let inspector_summary_changed = self
+            .subagent_inspection
+            .as_mut()
+            .and_then(|inspection| {
+                summaries
+                    .iter()
+                    .find(|summary| &summary.child_agent_id == inspection.child_agent_id())
+                    .map(|summary| inspection.sync_summary(summary))
+            })
+            .unwrap_or(false);
+        let candidates = summaries
+            .iter()
+            .map(|summary| {
+                let role = summary
+                    .role
+                    .as_deref()
+                    .map(safe_status_value)
+                    .unwrap_or_else(|| Cow::Borrowed("subagent"));
+                let task = summary
+                    .task_summary
+                    .as_deref()
+                    .map(safe_status_value)
+                    .unwrap_or_else(|| Cow::Borrowed(""));
+                let status = if summary.running {
+                    "running"
+                } else {
+                    "not running"
+                };
+                rcode_protocol::CommandCandidateValue {
+                    value: summary.child_agent_id.0.clone(),
+                    label: format!(
+                        "{} · {} · {}",
+                        safe_status_value(&summary.child_agent_id.0),
+                        role,
+                        status
+                    ),
+                    description: task.into_owned(),
+                }
+            })
+            .collect::<Vec<_>>();
+        if self
+            .completion_context
+            .contextual_candidates
+            .get(SUBAGENT_COMPLETION_KEY)
+            == Some(&candidates)
+        {
+            return inspector_summary_changed;
+        }
+        if candidates.is_empty() {
+            self.completion_context
+                .contextual_candidates
+                .remove(SUBAGENT_COMPLETION_KEY);
+        } else {
+            self.completion_context
+                .contextual_candidates
+                .insert(SUBAGENT_COMPLETION_KEY.to_string(), candidates);
+        }
+        if !self.popup_dismissed && self.is_subagent_completion_input() {
+            self.selected_index = selected
+                .and_then(|selected| {
+                    self.completion_popup().and_then(|popup| {
+                        popup
+                            .candidates
+                            .iter()
+                            .position(|candidate| candidate.insert_text == selected)
+                    })
+                })
+                .unwrap_or(0);
+        }
+        true
+    }
+
+    fn is_subagent_completion_input(&self) -> bool {
+        let input = self.input.trim_start();
+        input == "/subagent"
+            || input.starts_with("/subagent ")
+            || input.starts_with("/subagent\t")
+    }
+
+    fn preserve_bare_subagent_completion_input(&mut self) -> bool {
+        if self.input.contains('\n') || self.input.trim() != "/subagent" {
+            return false;
+        }
+        if !self.input.chars().last().is_some_and(char::is_whitespace) {
+            self.input.push(' ');
+        }
+        self.cursor = self.input.chars().count();
+        self.input_edited();
+        true
+    }
+    fn ensure_subagent_feedback(&mut self) {
+        if self.subagent_inspection.is_some() && self.private_feedback.is_some() {
+            return;
+        }
+        let policy = || {
+            OverlayPolicy::new(
+                Some(OverlayDismiss::default()),
+                Some(Box::new(|_| {})),
+            )
+        };
+        let mut feedback = match self.private_feedback.take() {
+            Some(mut feedback) => {
+                feedback.output = StyledText::default();
+                feedback.rows.clear();
+                feedback.width = 0;
+                feedback.height = 0;
+                feedback.scroll = 0;
+                feedback.layout_dirty = true;
+                feedback.pending_anchor = None;
+                feedback.policy = policy();
+                feedback
+            }
+            None => PrivateFeedback::new(StyledText::default(), policy()),
+        };
+        feedback.set_hidden_notifications(&self.hidden_notifications);
+        self.private_feedback = Some(feedback);
+    }
+
+    fn begin_subagent(&mut self, child_agent_id: &AgentId) -> bool {
+        if self
+            .subagent_inspection
+            .as_ref()
+            .is_some_and(|inspection| inspection.child_agent_id() == child_agent_id)
+        {
+            self.ensure_subagent_feedback();
+            return false;
+        }
+        self.ensure_subagent_feedback();
+        let summary = self
+            .subagent_summaries
+            .iter()
+            .find(|summary| &summary.child_agent_id == child_agent_id)
+            .cloned();
+        let inspection = subagent_inspection::SubagentInspection::pending(
+            self,
+            child_agent_id.clone(),
+            summary,
+        );
+        self.subagent_inspection = Some(inspection);
+        true
+    }
+
+
+    fn show_subagent(&mut self, view: &SubagentView) -> bool {
+        let Some(selected) = self.subagent_inspection.as_ref() else {
+            return false;
+        };
+        if selected.child_agent_id() != &view.summary.child_agent_id {
+            return false;
+        }
+        let inspection =
+            subagent_inspection::SubagentInspection::new(self, view, self.subagent_inspection.as_ref());
+        self.ensure_subagent_feedback();
+        self.subagent_inspection = Some(inspection);
+        true
+    }
+
+    fn close_subagent(&mut self) -> bool {
+        if self.subagent_inspection.take().is_none() {
+            return false;
+        }
+        self.private_feedback = None;
+        true
     }
 
 
@@ -4215,6 +4489,23 @@ impl TuiModel {
     }
 
     fn handle_overlay_key(&mut self, key: &KeyEvent) -> ModelKeyOutcome {
+        if self.subagent_inspection.is_some() && key.kind == KeyEventKind::Press {
+            if self
+                .private_feedback
+                .as_ref()
+                .is_some_and(|feedback| feedback.policy.closes_on_key(key))
+            {
+                return ModelKeyOutcome::Input(InputEvent::SubagentClose);
+            }
+            let backwards = match key.code {
+                KeyCode::BackTab => Some(true),
+                KeyCode::Tab => Some(key.modifiers.contains(KeyModifiers::SHIFT)),
+                _ => None,
+            };
+            if let Some(backwards) = backwards {
+                return ModelKeyOutcome::Input(InputEvent::SubagentCycle { backwards });
+            }
+        }
         if key.kind == KeyEventKind::Press
             && self
                 .private_feedback
@@ -4223,6 +4514,15 @@ impl TuiModel {
         {
             self.private_feedback = None;
             return ModelKeyOutcome::Consumed;
+        }
+        if self.subagent_inspection.is_some() {
+            if let Some(motion) = overlay_motion_for_key(key) {
+                return if self.navigate(motion) {
+                    ModelKeyOutcome::Consumed
+                } else {
+                    ModelKeyOutcome::NoRedraw
+                };
+            }
         }
 
         let actions = self.resolved_actions(key);
@@ -4319,7 +4619,11 @@ impl TuiModel {
                         (true, None)
                     }
                     KeyAction::Submit => {
-                        if self.input_blocked && !self.input.trim_start().starts_with('/') {
+                        if self.preserve_bare_subagent_completion_input() {
+                            (true, None)
+                        } else if self.input_blocked
+                            && !self.input.trim_start().starts_with('/')
+                        {
                             (true, None)
                         } else {
                             let line = self.take_input();
@@ -4480,7 +4784,13 @@ impl TuiModel {
     }
 
     fn navigate(&mut self, motion: ScrollMotion) -> bool {
-        if let Some(feedback) = self.private_feedback.as_mut() {
+        if let Some(inspection) = self.subagent_inspection.as_mut() {
+            inspection.navigate(motion)
+                || self
+                    .private_feedback
+                    .as_mut()
+                    .is_some_and(|feedback| feedback.navigate(motion))
+        } else if let Some(feedback) = self.private_feedback.as_mut() {
             feedback.navigate(motion)
         } else {
             self.scroll_transcript(motion)
@@ -4524,6 +4834,7 @@ impl TuiModel {
     }
 
     fn show_overlay(&mut self, output: StyledText, policy: OverlayPolicy) {
+        self.subagent_inspection = None;
         let mut feedback = PrivateFeedback::new(output, policy);
         feedback.set_hidden_notifications(&self.hidden_notifications);
         self.private_feedback = Some(feedback);
@@ -5004,7 +5315,11 @@ impl TuiModel {
             .as_ref()
             .map(|bindings| (bindings.scroll_up.as_str(), bindings.scroll_down.as_str()))
             .unwrap_or(("PageUp", "PageDown"));
-        let dismissal = feedback.policy.hint();
+        let dismissal = if self.subagent_inspection.is_some() {
+            format!("Tab/Shift+Tab cycle children · {}", feedback.policy.hint())
+        } else {
+            feedback.policy.hint()
+        };
         let hints = [
             format!("↑↓ line · {scroll_up}/{scroll_down} page · Home/End · {dismissal}"),
             format!("↑↓ · {scroll_up}/{scroll_down} · {dismissal}"),
@@ -5022,6 +5337,10 @@ impl TuiModel {
     }
 
     fn render_private_feedback(&mut self, frame: &mut Frame, area: ratatui::layout::Rect) {
+        if self.subagent_inspection.is_some() {
+            self.render_subagent_feedback(frame, area);
+            return;
+        }
         if area.width == 0 || area.height == 0 {
             if let Some(feedback) = self.private_feedback.as_mut() {
                 feedback.height = 0;
@@ -5058,6 +5377,101 @@ impl TuiModel {
                 })
                 .collect::<Vec<_>>();
             frame.render_widget(Paragraph::new(visible), text_area);
+        }
+        if let Some((hint, hint_rows)) = hint {
+            let hint_area = ratatui::layout::Rect::new(
+                area.x,
+                area.y.saturating_add(text_height as u16),
+                area.width,
+                hint_height as u16,
+            );
+            let hint_style = Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD);
+            let hint_lines = hint_rows
+                .iter()
+                .map(|row| Line::from(Span::styled(&hint[row.clone()], hint_style)))
+                .collect::<Vec<_>>();
+            frame.render_widget(Paragraph::new(hint_lines), hint_area);
+        }
+    }
+    fn render_subagent_feedback(&mut self, frame: &mut Frame, area: ratatui::layout::Rect) {
+        if area.width == 0 || area.height == 0 {
+            if let Some(feedback) = self.private_feedback.as_mut() {
+                feedback.height = 0;
+            }
+            return;
+        }
+        let width = usize::from(area.width);
+        let height = usize::from(area.height);
+        let hint = self.private_feedback_hint(width, height);
+        let hint_height = hint.as_ref().map_or(0, |(_, rows)| rows.len());
+        let text_height = height.saturating_sub(hint_height);
+        let feedback = self
+            .private_feedback
+            .as_mut()
+            .expect("subagent inspector has a private result overlay");
+        let current_notice_height = feedback.height;
+        feedback.ensure_layout(width, current_notice_height);
+        let header_rows = self
+            .subagent_inspection
+            .as_ref()
+            .expect("subagent inspector is present")
+            .header_lines(width);
+        let header_height = header_rows.len().min(text_height.saturating_sub(1));
+        let notice_height = feedback
+            .rows
+            .len()
+            .min(text_height.saturating_sub(header_height.saturating_add(1)))
+            .min(MAX_SUBAGENT_NOTICE_ROWS);
+        feedback.ensure_layout(width, notice_height);
+        let notice_range = visual_row_range(feedback.rows.len(), notice_height, feedback.scroll);
+        let notice_lines = feedback
+            .rows
+            .iter()
+            .skip(notice_range.start)
+            .take(notice_range.end.saturating_sub(notice_range.start))
+            .map(|row| {
+                let output = match row.source {
+                    PrivateFeedbackSource::Result => &feedback.output,
+                    PrivateFeedbackSource::Notice(index) => &feedback.notices[index].output,
+                    PrivateFeedbackSource::OperationMessage(index) => {
+                        &feedback.operation_messages[index].output
+                    }
+                };
+                private_feedback_line(output, &row.range)
+            })
+            .collect::<Vec<_>>();
+        let transcript_height = text_height
+            .saturating_sub(header_height)
+            .saturating_sub(notice_height);
+        frame.render_widget(Clear, area);
+        if header_height > 0 {
+            let header_area =
+                ratatui::layout::Rect::new(area.x, area.y, area.width, header_height as u16);
+            frame.render_widget(
+                Paragraph::new(header_rows.into_iter().take(header_height).collect::<Vec<_>>()),
+                header_area,
+            );
+        }
+        let transcript_area = ratatui::layout::Rect::new(
+            area.x,
+            area.y.saturating_add(header_height as u16),
+            area.width,
+            transcript_height as u16,
+        );
+        self.subagent_inspection
+            .as_mut()
+            .expect("subagent inspector is present")
+            .render_transcript(frame, transcript_area);
+        if notice_height > 0 {
+            let notice_area = ratatui::layout::Rect::new(
+                area.x,
+                area.y
+                    .saturating_add(header_height as u16)
+                    .saturating_add(transcript_height as u16),
+                area.width,
+                notice_height as u16,
+            );
+            frame.render_widget(Paragraph::new(notice_lines), notice_area);
         }
         if let Some((hint, hint_rows)) = hint {
             let hint_area = ratatui::layout::Rect::new(
@@ -5529,6 +5943,28 @@ impl<B: Backend + Send> Surface for TuiSurface<B> {
 
     fn isolates_session_transcripts(&self) -> bool {
         true
+    }
+    fn set_subagents(&mut self, children: &[SubagentSummary]) {
+        if self.model.set_subagents(children) {
+            let _ = self.draw_io();
+        }
+    }
+    fn begin_subagent(&mut self, child_agent_id: &AgentId) {
+        if self.model.begin_subagent(child_agent_id) {
+            let _ = self.draw_io();
+        }
+    }
+
+    fn show_subagent(&mut self, view: &SubagentView) {
+        if self.model.show_subagent(view) {
+            let _ = self.draw_io();
+        }
+    }
+
+    fn close_subagent(&mut self) {
+        if self.model.close_subagent() {
+            let _ = self.draw_io();
+        }
     }
 
     async fn write(

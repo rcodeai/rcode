@@ -780,6 +780,7 @@ impl RuntimeCore {
             queue,
             worker: Mutex::new(None),
             activity: Mutex::new(WorkerActivity::new_accepting()),
+            child_displays: crate::child_display::ChildDisplays::default(),
             active_children: Mutex::new(HashSet::new()),
             active_turn: Mutex::new(None),
         });

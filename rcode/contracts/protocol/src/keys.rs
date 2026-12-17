@@ -3,7 +3,8 @@
 //! Spec: PROTO-API-02
 
 use crate::{
-    AgentContextState, AgentMailbox, ArtifactStore, SessionMeta, TurnState, WorkspacePolicy,
+    AgentContextState, AgentMailbox, ArtifactStore, ChildDisplaySink, SessionMeta, TurnState,
+    WorkspacePolicy,
 };
 use rcode_core::StateKey;
 use std::sync::Arc;
@@ -16,6 +17,9 @@ pub const AGENT_CONTEXT: StateKey<AgentContextState> = StateKey::new("agent.cont
 
 /// Turn identity, iteration counter, active provider/model, and start timestamp (turn scope).
 pub const TURN_STATE: StateKey<TurnState> = StateKey::new("turn.state");
+/// Synchronous display-only capture for a child execution (child turn scope).
+pub const CHILD_DISPLAY_SINK: StateKey<Arc<dyn ChildDisplaySink>> =
+    StateKey::new("child.display_sink");
 
 /// Effective workspace sandbox policy inherited by child scopes, which may only narrow it.
 pub const WORKSPACE_POLICY: StateKey<WorkspacePolicy> = StateKey::new("workspace.policy");

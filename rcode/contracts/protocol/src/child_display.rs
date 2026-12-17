@@ -1,0 +1,183 @@
+//! Display-only child conversation projections and synchronous capture events.
+//!
+//! Spec: PROTO-API-02, PROTO-API-06
+
+use crate::{
+    AgentId, ContextMode, DialogMessage, Role, ThinkingDisplay, ToolCallCompletedEvent,
+    ToolCallRequest, ToolCallStartedEvent, ToolOutputChunkEvent, TurnDisplayAnchor,
+    TurnId, TurnMetricsView, TURN_DISPLAY_ANCHOR_KEY, THINKING_DISPLAY_KEY,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+/// Public identity and process-local status for one registered child conversation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubagentSummary {
+    pub child_agent_id: AgentId,
+    pub parent_agent_id: AgentId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    pub context_mode: ContextMode,
+    pub running: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_summary: Option<String>,
+}
+
+/// Bounded display projection for one registered child conversation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubagentView {
+    pub summary: SubagentSummary,
+    pub messages: Vec<SubagentMessage>,
+    pub live: Vec<SubagentActivity>,
+    pub metrics: Vec<TurnMetricsView>,
+    pub truncated: bool,
+}
+
+/// A safe display projection of one persisted dialog message.
+///
+/// Tool arguments, call IDs, timestamps, and arbitrary `DialogMessage::extra` data are excluded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubagentMessage {
+    pub role: Role,
+    pub content: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_call_names: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<ThinkingDisplay>,
+    /// Only a correctly shaped anchor valid for the source message is retained.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor: Option<TurnDisplayAnchor>,
+}
+
+impl SubagentMessage {
+    /// Projects only public display fields from persisted history.
+    pub fn from_dialog(message: &DialogMessage) -> Self {
+        let thinking = if message.role == Role::Assistant {
+            message
+                .extra
+                .get(THINKING_DISPLAY_KEY)
+                .and_then(thinking_display)
+                .filter(|display| !display.text.is_empty())
+        } else {
+            None
+        };
+
+        Self {
+            role: message.role,
+            content: message.content.clone(),
+            tool_call_names: if message.role == Role::Assistant {
+                message
+                    .tool_calls
+                    .iter()
+                    .map(|call| call.name.clone())
+                    .collect()
+            } else {
+                Vec::new()
+            },
+            thinking,
+            anchor: message.turn_display_anchor(),
+        }
+    }
+
+    /// Reconstitutes a display-only message for shared CLI rendering, never model use.
+    pub fn to_dialog(&self) -> DialogMessage {
+        let mut message = DialogMessage {
+            role: self.role,
+            content: self.content.clone(),
+            tool_calls: if self.role == Role::Assistant {
+                self.tool_call_names
+                    .iter()
+                    .map(|name| ToolCallRequest {
+                        id: String::new(),
+                        name: name.clone(),
+                        arguments: Map::<String, Value>::new(),
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            },
+            tool_call_id: None,
+            timestamp_ms: 0,
+            extra: Map::new(),
+        };
+
+        if let Some(thinking) = self
+            .thinking
+            .as_ref()
+            .filter(|thinking| self.role == Role::Assistant && !thinking.text.is_empty())
+        {
+            message.extra.insert(
+                THINKING_DISPLAY_KEY.to_string(),
+                serde_json::to_value(thinking).expect("ThinkingDisplay is JSON serializable"),
+            );
+        }
+        if let Some(anchor) = self
+            .anchor
+            .as_ref()
+            .filter(|anchor| anchor.is_valid_for_message(&message))
+        {
+            message.extra.insert(
+                TURN_DISPLAY_ANCHOR_KEY.to_string(),
+                serde_json::to_value(anchor).expect("TurnDisplayAnchor is JSON serializable"),
+            );
+        }
+        message
+    }
+}
+
+fn thinking_display(value: &Value) -> Option<ThinkingDisplay> {
+    let object = value.as_object()?;
+    let turn_id = TurnId(object.get("turn_id")?.as_str()?.to_owned());
+    let text = object.get("text")?.as_str()?;
+    Some(ThinkingDisplay {
+        turn_id,
+        text: text.to_owned(),
+    })
+}
+
+/// Live display activity captured from one child execution.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "data", rename_all = "snake_case")]
+pub enum SubagentActivity {
+    Message(SubagentMessage),
+    Thinking(String),
+    Answer(String),
+    Error(String),
+    ToolStarted {
+        call_id: String,
+        name: String,
+    },
+    ToolChunk {
+        call_id: String,
+        stream: String,
+        text: String,
+    },
+    ToolCompleted {
+        call_id: String,
+        name: String,
+        is_error: bool,
+        content: String,
+        truncated: bool,
+        duration_ms: u64,
+        delegated: bool,
+    },
+}
+
+/// Borrowed producer event captured synchronously for child display.
+#[derive(Debug)]
+pub enum ChildDisplayEvent<'a> {
+    Input(&'a str),
+    System(&'a str),
+    Thinking(&'a str),
+    Answer(&'a str),
+    Completed(&'a DialogMessage),
+    Error(&'a str),
+    ToolStarted(&'a ToolCallStartedEvent),
+    ToolChunk(&'a ToolOutputChunkEvent),
+    ToolCompleted(&'a ToolCallCompletedEvent),
+}
+
+/// Synchronous display-only sink installed in an execution's child turn scope.
+pub trait ChildDisplaySink: Send + Sync {
+    fn record(&self, event: ChildDisplayEvent<'_>);
+}

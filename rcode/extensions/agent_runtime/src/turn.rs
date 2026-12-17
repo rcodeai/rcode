@@ -23,17 +23,17 @@ use rcode_protocol::hooks;
 use rcode_protocol::keys;
 use rcode_protocol::topics;
 use rcode_protocol::{
-    AgentContextState, AgentId, DialogMessage, FinishReason, LlmErrorEvent, LlmErrorHookPayload,
-    LlmProvider, LlmRequest, LlmRequestHookPayload, LlmRequestSentEvent, LlmResponse,
-    LlmResponseChunkEvent, LlmResponseCompletedEvent, LlmResponseHookPayload, LlmStreamEvent,
-    LlmThinkingChunkEvent, ModelSpec, NativeContinuationCapability, NativeContinuationDialect,
-    OperationId, OperationSource, ProviderContinuation, ProviderRegistry, Role,
-    SessionLease, SessionModelConfig,
-    ThinkingDisplay, TurnDisplayAnchor, PromptCacheCandidate, PromptCacheContext,
-    TokenUsage, ToolCallRequest, ToolCallResult, ToolDefinition, ToolExecutor, ToolRegistry,
-    TurnCompleteHookPayload, TurnCompletionStatus, TurnId, TurnInputHookPayload, TurnMetricsView,
-    TurnStartedEvent, TurnState, TurnSubmittedEvent, PROVIDER_CONTINUATION_KEY,
-    THINKING_DISPLAY_KEY, TURN_DISPLAY_ANCHOR_KEY, validate_tool_history,
+    AgentContextState, AgentId, ChildDisplayEvent, DialogMessage, FinishReason, LlmErrorEvent,
+    LlmErrorHookPayload, LlmProvider, LlmRequest, LlmRequestHookPayload, LlmRequestSentEvent,
+    LlmResponse, LlmResponseChunkEvent, LlmResponseCompletedEvent, LlmResponseHookPayload,
+    LlmStreamEvent, LlmThinkingChunkEvent, ModelSpec, NativeContinuationCapability,
+    NativeContinuationDialect, OperationId, OperationSource, ProviderContinuation,
+    ProviderRegistry, Role, SessionLease, SessionModelConfig, ThinkingDisplay,
+    TurnDisplayAnchor, PromptCacheCandidate, PromptCacheContext, TokenUsage, ToolCallRequest,
+    ToolCallResult, ToolDefinition, ToolExecutor, ToolRegistry, TurnCompleteHookPayload,
+    TurnCompletionStatus, TurnId, TurnInputHookPayload, TurnMetricsView, TurnStartedEvent,
+    TurnState, TurnSubmittedEvent, PROVIDER_CONTINUATION_KEY, THINKING_DISPLAY_KEY,
+    TURN_DISPLAY_ANCHOR_KEY, validate_tool_history,
 };
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
@@ -590,6 +590,41 @@ fn reattach_native_response(
 }
 
 impl RuntimeCore {
+
+    /// Releases the active worker lease while fencing borrowed inspection reads.
+    pub(crate) async fn release_worker_turn_lease(
+        &self,
+        session: &SessionHandle,
+        turn_id: &TurnId,
+        lease: Option<Arc<dyn SessionLease>>,
+    ) {
+        let _lease_access = self.lock_worker_turn_lease_access(session).await;
+        let tracked = {
+            let activity = lock_or_recover(&session.activity);
+            if activity.current_turn_id.as_ref() == Some(turn_id) {
+                activity.turn_lease.clone()
+            } else {
+                None
+            }
+        };
+        let lease = lease.or(tracked);
+        if let Some(lease) = lease {
+            match AssertUnwindSafe(lease.release()).catch_unwind().await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    tracing::warn!(%error, "failed to release the turn session lease");
+                    self.mark_worker_failed(session);
+                }
+                Err(_) => {
+                    tracing::error!("turn session lease release panicked");
+                    self.mark_worker_failed(session);
+                    let _ = AssertUnwindSafe(lease.release()).catch_unwind().await;
+                }
+            }
+        }
+        self.set_worker_turn_lease(session, turn_id, None);
+    }
+
     /// Executes one frontend-submitted turn inside a pinned `Turn Scope` (`AGT-API-04`).
     pub(crate) async fn run_turn(
         &self,
@@ -668,13 +703,11 @@ impl RuntimeCore {
         // Acquire exactly one lease before any store access and carry it through the whole turn
         // (`AGT-API-07`, `PROTO-INV-04`). Acquisition is cancellation-safe.
         let (outcome, lease, settlement, metrics_record) =
-            match self.acquire_turn_lease(&turn_scope, session).await {
+            match self
+                .acquire_turn_lease(&turn_scope, session, &job.turn_id)
+                .await
+            {
                 LeaseAcquisition::Acquired(lease) => {
-                    self.set_worker_turn_lease(
-                        session,
-                        &job.turn_id,
-                        Some(Arc::clone(&lease)),
-                    );
                     turn_scope.set_local(&SESSION_LEASE, Arc::clone(&lease));
                     let execution_metrics =
                         ExecutionMetrics::root(agent.agent_id.clone(), job.turn_id.clone());
@@ -793,20 +826,9 @@ impl RuntimeCore {
         )
         .await;
 
-        if let Some(lease) = lease {
-            match AssertUnwindSafe(lease.release()).catch_unwind().await {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => {
-                    tracing::warn!(%error, "failed to release the turn session lease");
-                    self.mark_worker_failed(session);
-                }
-                Err(_) => {
-                    tracing::error!("turn session lease release panicked");
-                    self.mark_worker_failed(session);
-                    let _ = AssertUnwindSafe(lease.release()).catch_unwind().await;
-                }
-            }
-            self.set_worker_turn_lease(session, &job.turn_id, None);
+        if lease.is_some() {
+            self.release_worker_turn_lease(session, &job.turn_id, lease)
+                .await;
         }
         event
     }
@@ -817,14 +839,23 @@ impl RuntimeCore {
         &self,
         turn_scope: &Scope,
         session: &SessionHandle,
+        turn_id: &TurnId,
     ) -> LeaseAcquisition {
+        let _lease_access = tokio::select! {
+            biased;
+            _ = turn_scope.cancellation().cancelled() => return LeaseAcquisition::Cancelled,
+            guard = self.lock_worker_turn_lease_access(session) => guard,
+        };
         let acquisition = tokio::select! {
             biased;
             _ = turn_scope.cancellation().cancelled() => return LeaseAcquisition::Cancelled,
             result = session.store.lease_session(&session.session_id) => result,
         };
         match acquisition {
-            Ok(lease) => LeaseAcquisition::Acquired(lease),
+            Ok(lease) => {
+                self.set_worker_turn_lease(session, turn_id, Some(Arc::clone(&lease)));
+                LeaseAcquisition::Acquired(lease)
+            }
             Err(error) => LeaseAcquisition::Failed(error.to_string()),
         }
     }
@@ -978,6 +1009,7 @@ impl RuntimeCore {
         config: &AgentRuntimeConfig,
         turn_id: &TurnId,
         task: &str,
+        input_anchor: CoreResult<TurnDisplayAnchor>,
         candidates: Vec<ModelSpec>,
         max_iterations: u32,
         temperature: Option<f32>,
@@ -996,7 +1028,7 @@ impl RuntimeCore {
         }
 
         let task_message = DialogMessage::user(task.to_string(), now_ms());
-        let input_anchor = match execution_metrics.execution_input_anchor(&session.session_id) {
+        let input_anchor = match input_anchor {
             Ok(anchor) => anchor,
             Err(error) => return TurnOutcome::failed(error),
         };
@@ -1011,6 +1043,7 @@ impl RuntimeCore {
         {
             return TurnOutcome::failed(error);
         }
+        crate::child_display::record(turn_scope, ChildDisplayEvent::Input(task));
         self.execute_loop(
             turn_scope,
             session,
@@ -1095,6 +1128,10 @@ impl RuntimeCore {
                 notice
                     .extra
                     .insert("mailbox_to".to_string(), message.to.0.clone().into());
+                crate::child_display::record(
+                    turn_scope,
+                    ChildDisplayEvent::System(&notice.content),
+                );
                 if let Err(error) = append_history_message(
                     turn_scope,
                     &agent.agent_id,
@@ -1113,6 +1150,7 @@ impl RuntimeCore {
                 Ok(messages) => messages,
                 Err(error) => return TurnOutcome::failed(error),
             };
+            crate::child_display::seed_history(turn_scope, &authoritative_messages);
             let native_history = match snapshot_native_history(&authoritative_messages) {
                 Ok(continuations) => continuations,
                 Err(error) => return TurnOutcome::failed(error),
@@ -1447,6 +1485,10 @@ impl RuntimeCore {
             // Completed thinking is a fallback for attempts that never streamed it (`AGT-API-04`).
             if !thinking_streamed {
                 if let Some(thinking) = completed_thinking.as_deref() {
+                    crate::child_display::record(
+                        turn_scope,
+                        ChildDisplayEvent::Thinking(thinking),
+                    );
                     self.publish_logged(
                         turn_scope,
                         &topics::LLM_THINKING_CHUNK,
@@ -1540,6 +1582,10 @@ impl RuntimeCore {
             {
                 return TurnOutcome::failed(error);
             }
+            crate::child_display::record(
+                turn_scope,
+                ChildDisplayEvent::Completed(&assistant),
+            );
             if let Some(value) = native_value {
                 committed_native.push(CommittedNativeState {
                     index: authoritative_messages.len(),
@@ -1937,6 +1983,7 @@ impl RuntimeCore {
                 };
                 match event {
                     LlmStreamEvent::TextDelta(delta) => {
+                        crate::child_display::record(turn_scope, ChildDisplayEvent::Answer(&delta));
                         emitted_progress = true;
                         self.publish_logged(
                             turn_scope,
@@ -1953,6 +2000,10 @@ impl RuntimeCore {
                     }
                     LlmStreamEvent::ThinkingDelta(delta) => {
                         if !delta.is_empty() {
+                            crate::child_display::record(
+                                turn_scope,
+                                ChildDisplayEvent::Thinking(&delta),
+                            );
                             emitted_progress = true;
                             thinking_streamed = true;
                             self.publish_logged(
@@ -2107,6 +2158,10 @@ impl RuntimeCore {
             message,
             retryable,
         };
+        crate::child_display::record(
+            turn_scope,
+            ChildDisplayEvent::Error(&event.message),
+        );
         self.publish_logged(turn_scope, &topics::LLM_ERROR, event.clone())
             .await;
         let mut payload = LlmErrorHookPayload { event };

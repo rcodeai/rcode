@@ -21,11 +21,12 @@ use rcode_protocol::hooks;
 use rcode_protocol::keys;
 use rcode_protocol::topics;
 use rcode_protocol::{
-    ActivityStatus, AgentContextState, AgentId, AgentMailbox, ChildConversation, ContextMode,
-    ModelSpec, OperationId, OperationMessage, OperationSource, SessionId, SessionModelConfig,
-    SubagentCompletedEvent, SubagentResult, SubagentResultHookPayload, SubagentRoleInfo,
-    SubagentSpawnHookPayload, SubagentSpawner, SubagentSpec, ToolFeedback, TurnCompletionStatus,
-    TurnId, TurnMetricsRecord, TurnMetricsView, TurnState, WorkspacePolicy, validate_tool_history,
+    ActivityStatus, AgentContextState, AgentId, AgentMailbox, ChildConversation,
+    ChildDisplayEvent, ContextMode, ModelSpec, OperationId, OperationMessage, OperationSource,
+    SessionId, SessionModelConfig, SubagentCompletedEvent, SubagentResult,
+    SubagentResultHookPayload, SubagentRoleInfo, SubagentSpawnHookPayload, SubagentSpawner,
+    SubagentSpec, ToolFeedback, TurnCompletionStatus, TurnId, TurnMetricsRecord,
+    TurnMetricsView, TurnState, WorkspacePolicy, validate_tool_history,
 };
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -224,6 +225,15 @@ impl RuntimeCore {
             .clone()
             .unwrap_or_else(|| AgentId::new(format!("agent-{}", Uuid::new_v4())));
         let claim = ChildExecutionClaim::acquire(&session, child_agent_id.clone())?;
+        let turn_id = TurnId::new(format!("turn-{}", Uuid::new_v4()));
+        let display_guard = session.child_displays.begin(
+            child_agent_id.clone(),
+            Some(task_summary(&spec.task)),
+            turn_id.clone(),
+            None,
+            &[],
+            false,
+        );
 
         let settlement = parent_scope
             .service::<SettlementRegistry>()
@@ -385,6 +395,7 @@ impl RuntimeCore {
         child_scope.set_local(&keys::AGENT_MAILBOX, Arc::clone(&child_mailbox));
         // Carry the same handle explicitly into the child scope; the child never re-acquires it.
         child_scope.set_local(&SESSION_LEASE, Arc::clone(&lease));
+        display_guard.attach(&child_scope);
         if let Some(policy) = &child_policy {
             child_scope.set_local(&keys::WORKSPACE_POLICY, policy.clone());
         }
@@ -398,6 +409,7 @@ impl RuntimeCore {
                 .fork_child_messages(&parent.agent_id, &child_agent_id, call_ids)
                 .await?;
         }
+
         if requested_resume_id.is_none() {
             let _ = lease
                 .register_child_conversation(&ChildConversation {
@@ -445,7 +457,6 @@ impl RuntimeCore {
 
         let turn_scope = child_scope.fork_pinned();
         install_execution_state(&turn_scope)?;
-        let turn_id = TurnId::new(format!("turn-{}", Uuid::new_v4()));
         let execution_metrics = ExecutionMetrics::child(
             child_agent_id.clone(),
             turn_id.clone(),
@@ -464,6 +475,8 @@ impl RuntimeCore {
                 started_at_ms: now_ms(),
             },
         );
+        let input_anchor = execution_metrics.execution_input_anchor(&session.session_id);
+        display_guard.set_input_anchor(input_anchor.as_ref().ok().cloned());
         let mut prompt_cache = PromptCacheExecution::new(child_agent_id.clone());
 
         let run = self.execute_subagent_turn(
@@ -473,6 +486,7 @@ impl RuntimeCore {
             &config,
             &turn_id,
             &spec.task,
+            input_anchor,
             candidates,
             max_iterations,
             temperature,
@@ -500,6 +514,17 @@ impl RuntimeCore {
                 &mut outcome.error,
                 error,
             );
+        }
+        match outcome.status {
+            TurnCompletionStatus::Failed => crate::child_display::record(
+                &turn_scope,
+                ChildDisplayEvent::Error("Subagent failed"),
+            ),
+            TurnCompletionStatus::Cancelled => crate::child_display::record(
+                &turn_scope,
+                ChildDisplayEvent::Error("Subagent cancelled"),
+            ),
+            _ => {}
         }
         prompt_cache.store(lease.as_ref()).await;
         let metrics_record = execution_metrics.record(outcome.status);
@@ -561,6 +586,7 @@ impl RuntimeCore {
         .await;
 
         child_feedback.settle(&self.root).await;
+        drop(display_guard);
 
         drop(claim);
         Ok(result)

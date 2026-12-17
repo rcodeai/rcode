@@ -23,7 +23,7 @@ use rcode_protocol::{
     ModelCatalogSnapshot, ModelCatalogUpdatedEvent, ModelFieldPatch, ModelSpec, OperationContext,
     OperationId, OperationIdIssuer, OperationMessage, OperationReloader, OperationResult,
     OperationSource, ProviderModelInfo, ProviderRegistry, RegisteredCommand, SegmentedSource,
-    SessionController, SessionCreatedEvent, SessionDeletedEvent, SessionId,
+    AgentId, SessionController, SessionCreatedEvent, SessionDeletedEvent, SessionId,
     SessionMetadataUpdatedEvent, SessionModelPatch, SessionStore, StatusBarRegistry,
     StatusBarUpdatedEvent, SubagentCompletedEvent, SubagentSpawnedEvent, ToolCallCompletedEvent,
     ToolCallStartedEvent, TurnCompletedEvent, TurnId, TurnStartedEvent,
@@ -827,6 +827,9 @@ struct EmptyParams {}
 struct SessionParams { session_id: SessionId }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct SubagentViewParams { session_id: SessionId, child_agent_id: AgentId }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct TurnStatusParams { session_id: SessionId, record_id: String }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1092,6 +1095,8 @@ async fn dispatch(
             }
         }
         "turn.metrics.list" => turn_metrics_list(scope, params).await,
+        "session.subagents.list" => session_subagents_list(scope, params).await,
+        "session.subagents.view" => session_subagents_view(scope, params).await,
         "status.turn.get" => {
             if id.is_none() { return Ok(Value::Null); }
             let TurnStatusParams { session_id, record_id } = fixed_params(params)?;
@@ -1346,6 +1351,46 @@ async fn turn_metrics_list(scope: &Scope, params: Value) -> Result<Value, RpcErr
     check_serialized_size(&page, MAX_TURN_METRICS_PAGE_BYTES)?;
     serde_json::to_value(page).map_err(|_| fixed_value_error())
 }
+async fn session_subagents_list(scope: &Scope, params: Value) -> Result<Value, RpcError> {
+    let SessionParams { session_id } = fixed_params(params)?;
+    let controller = session_controller(scope).map_err(|_| fixed_value_error())?;
+    let initial = controller
+        .read_live_session_status(&session_id, false)
+        .await
+        .map_err(|_| fixed_value_error())?
+        .ok_or_else(fixed_value_error)?;
+    let children = controller.list_subagents(&session_id).await;
+    let current = controller
+        .read_live_session_status(&session_id, false)
+        .await
+        .map_err(|_| fixed_value_error())?;
+    if !matches!(current, Some(status) if status.scope_id == initial.scope_id) {
+        return Err(fixed_value_error());
+    }
+    let children = children.map_err(|_| fixed_value_error())?.ok_or_else(fixed_value_error)?;
+    serde_json::to_value(children).map_err(|_| fixed_value_error())
+}
+
+async fn session_subagents_view(scope: &Scope, params: Value) -> Result<Value, RpcError> {
+    let SubagentViewParams { session_id, child_agent_id } = fixed_params(params)?;
+    let controller = session_controller(scope).map_err(|_| fixed_value_error())?;
+    let initial = controller
+        .read_live_session_status(&session_id, false)
+        .await
+        .map_err(|_| fixed_value_error())?
+        .ok_or_else(fixed_value_error)?;
+    let view = controller.inspect_subagent(&session_id, &child_agent_id).await;
+    let current = controller
+        .read_live_session_status(&session_id, false)
+        .await
+        .map_err(|_| fixed_value_error())?;
+    if !matches!(current, Some(status) if status.scope_id == initial.scope_id) {
+        return Err(fixed_value_error());
+    }
+    let view = view.map_err(|_| fixed_value_error())?.ok_or_else(fixed_value_error)?;
+    serde_json::to_value(view).map_err(|_| fixed_value_error())
+}
+
 
 fn check_serialized_size<T: Serialize>(value: &T, limit: usize) -> Result<(), RpcError> {
     let mut counter = SerializedSizeCounter { bytes: 0, limit };

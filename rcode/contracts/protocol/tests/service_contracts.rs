@@ -1800,6 +1800,19 @@ fn turn_metrics_service_methods_default_to_unsupported() {
             .expect("unsupported session replay returns none"),
         None
     );
+    assert_eq!(
+        poll_ready(controller.list_subagents(&session_id))
+            .expect("unsupported child listing returns none"),
+        None
+    );
+    assert_eq!(
+        poll_ready(controller.inspect_subagent(
+            &session_id,
+            &AgentId::new("agent-child")
+        ))
+        .expect("unsupported child inspection returns none"),
+        None
+    );
 }
 
 #[test]

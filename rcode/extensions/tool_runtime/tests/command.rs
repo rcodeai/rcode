@@ -17,15 +17,59 @@ use rcode_protocol::{
     hooks, topics, AgentId, ParamType, SessionId, Tool, ToolErrorHookPayload,
     ToolExecuteHookPayload, ToolRegistry, TurnId,
 };
+#[cfg(unix)]
+use rcode_protocol::{keys, ChildDisplayEvent, ChildDisplaySink, ToolFeedback};
 use serde_json::json;
 #[cfg(unix)]
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 const COMMAND_ERRORS: StateKey<usize> = StateKey::new("test.command.errors");
 const RENAMED_COMMAND_NAME: &str = "execute_command_renamed";
 
+
+#[cfg(unix)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CapturedToolDisplayEvent {
+    Started { call_id: String, name: String },
+    Chunk { call_id: String, stream: String, text: String },
+    Completed {
+        call_id: String,
+        output: String,
+        is_error: bool,
+        delegated: bool,
+    },
+}
+
+#[cfg(unix)]
+#[derive(Default)]
+struct CapturingChildDisplaySink(Mutex<Vec<CapturedToolDisplayEvent>>);
+
+#[cfg(unix)]
+impl ChildDisplaySink for CapturingChildDisplaySink {
+    fn record(&self, event: ChildDisplayEvent<'_>) {
+        let captured = match event {
+            ChildDisplayEvent::ToolStarted(event) => CapturedToolDisplayEvent::Started {
+                call_id: event.call.id.clone(),
+                name: event.call.name.clone(),
+            },
+            ChildDisplayEvent::ToolChunk(event) => CapturedToolDisplayEvent::Chunk {
+                call_id: event.call_id.clone(),
+                stream: event.stream.clone(),
+                text: event.chunk.clone(),
+            },
+            ChildDisplayEvent::ToolCompleted(event) => CapturedToolDisplayEvent::Completed {
+                call_id: event.result.call_id.clone(),
+                output: event.result.output.clone(),
+                is_error: event.result.is_error,
+                delegated: event.feedback == ToolFeedback::Delegated,
+            },
+            _ => return,
+        };
+        self.0.lock().expect("display sink lock").push(captured);
+    }
+}
 /// Test-only FIFO peer: holds the gate writer and liveness reader for one command child.
 ///
 /// The helper exits successfully only after the command child closes its liveness writer. No
@@ -696,6 +740,110 @@ async fn output_chunks_stream_incrementally_before_command_exit() {
         );
     }
     assert_eq!(stdout_text, results[0].output);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn child_display_sink_captures_command_start_chunks_and_success_and_error_completion() {
+    let temp = TempDir::new().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).expect("workspace dir");
+    let (root, _) = common::initialized(section_with(
+        &workspace,
+        json!({
+            "allowed_commands": ["sh"],
+            "max_output_bytes": 4_096,
+            "default_timeout_ms": 30_000
+        }),
+    ))
+    .await;
+    let caller = caller(&root);
+    let sink = Arc::new(CapturingChildDisplaySink::default());
+    caller.set_local(
+        &keys::CHILD_DISPLAY_SINK,
+        sink.clone() as Arc<dyn ChildDisplaySink>,
+    );
+
+    let assert_capture =
+        |events: Vec<CapturedToolDisplayEvent>,
+         call_id: &str,
+         chunk_text: &str,
+         result_output: &str,
+         is_error: bool| {
+            assert!(events.len() >= 3, "expected start, chunk, and completion");
+            assert_eq!(
+                events.first(),
+                Some(&CapturedToolDisplayEvent::Started {
+                    call_id: call_id.to_string(),
+                    name: "execute_command".to_string(),
+                })
+            );
+            assert_eq!(
+                events.last(),
+                Some(&CapturedToolDisplayEvent::Completed {
+                    call_id: call_id.to_string(),
+                    output: result_output.to_string(),
+                    is_error,
+                    delegated: false,
+                })
+            );
+            let chunks = events[1..events.len() - 1]
+                .iter()
+                .map(|event| match event {
+                    CapturedToolDisplayEvent::Chunk {
+                        call_id: chunk_call_id,
+                        stream,
+                        text,
+                    } => {
+                        assert_eq!(chunk_call_id, call_id);
+                        assert_eq!(stream, "stdout");
+                        text.as_str()
+                    }
+                    event => panic!("unexpected event between start and completion: {event:?}"),
+                })
+                .collect::<String>();
+            assert_eq!(chunks, chunk_text);
+        };
+
+    let success = execute(
+        &caller,
+        vec![call(
+            "capture-success",
+            "execute_command",
+            json!({"program": "sh", "args": ["-c", "printf success"]}),
+        )],
+    )
+    .await;
+    assert_eq!(success[0].output, "success");
+    assert!(!success[0].is_error);
+    let events = std::mem::take(&mut *sink.0.lock().expect("display sink lock"));
+    assert_capture(
+        events,
+        "capture-success",
+        "success",
+        &success[0].output,
+        false,
+    );
+
+    let failure = execute(
+        &caller,
+        vec![call(
+            "capture-failure",
+            "execute_command",
+            json!({"program": "sh", "args": ["-c", "printf failure; exit 7"]}),
+        )],
+    )
+    .await;
+    assert!(failure[0].is_error);
+    assert!(failure[0].output.contains("failure"));
+    let events = std::mem::take(&mut *sink.0.lock().expect("display sink lock"));
+    assert_capture(
+        events,
+        "capture-failure",
+        "failure",
+        &failure[0].output,
+        true,
+    );
 }
 
 #[cfg(unix)]

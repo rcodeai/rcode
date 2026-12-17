@@ -7,6 +7,9 @@ use crate::bus::{session_generation_fence, BusEvent, EventStreams, SequencedBusE
 use crate::checkpoint::DrainControl;
 use crate::bindings::CliBindings;
 use crate::commands::{parse, Command};
+use crate::display::{
+    llm_error_notice, tool_completed_notice, tool_started_notice, turn_error_notice,
+};
 #[cfg(all(test, feature = "tui"))]
 use crate::config::CliConfig;
 use crate::config::{read_section, CONFIG_NAMESPACE};
@@ -42,6 +45,7 @@ use rcode_protocol::{
     PreparedCommand, Presentation, ReloadTerminalEvent, ReloadTerminalObserver,
     ReloadTerminalStatus, SafeReloadFailure, SessionController, SessionId,
     SessionMeta, SessionModelPatch, SessionStore, TurnCompletionStatus, TurnId, TurnSubmittedEvent,
+    SubagentSummary, SubagentView,
 };
 use rcode_protocol::{CommandFeedback, OperationSource};
 use rcode_protocol::operation_message_kinds;
@@ -281,7 +285,247 @@ enum Step {
     SummaryHydration(Option<SummaryHydrationResult>),
     #[cfg(feature = "tui")]
     LiveSessionCountHydration(LiveSessionCountHydrationResult),
+    SubagentHydration(bool),
+    SubagentRecheck,
 }
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SubagentFocusKey {
+    session_id: SessionId,
+    scope_id: ScopeId,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SubagentHydrationRequest {
+    focus: SubagentFocusKey,
+    #[cfg(feature = "tui")]
+    focus_generation: u64,
+    #[cfg(feature = "tui")]
+    selection_generation: u64,
+    #[cfg(feature = "tui")]
+    revision: u64,
+    selected_child: Option<AgentId>,
+}
+
+#[cfg(feature = "tui")]
+impl SubagentHydrationRequest {
+    fn same_target(&self, other: &Self) -> bool {
+        self.focus == other.focus
+            && self.focus_generation == other.focus_generation
+            && self.selection_generation == other.selection_generation
+            && self.selected_child == other.selected_child
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SubagentReadStatus {
+    Available,
+    Unsupported,
+    Missing,
+    Failed,
+    Stale,
+}
+
+#[cfg(feature = "tui")]
+fn next_subagent_recheck() -> tokio::time::Instant {
+    tokio::time::Instant::now() + std::time::Duration::from_millis(500)
+}
+
+#[derive(Clone)]
+struct SubagentHydrationResult {
+    #[cfg(feature = "tui")]
+    request: SubagentHydrationRequest,
+    list_status: SubagentReadStatus,
+    children: Vec<SubagentSummary>,
+    view_status: Option<SubagentReadStatus>,
+    view: Option<SubagentView>,
+}
+#[cfg(feature = "tui")]
+#[derive(Clone)]
+enum SubagentHydrationCommand {
+    Idle,
+    Stop,
+    Refresh(SubagentHydrationRequest),
+}
+
+async fn load_subagent_hydration(
+    controller: Option<Arc<dyn SessionController>>,
+    request: SubagentHydrationRequest,
+) -> SubagentHydrationResult {
+    let empty_result = |list_status, view_status| SubagentHydrationResult {
+        #[cfg(feature = "tui")]
+        request: request.clone(),
+        list_status,
+        children: Vec::new(),
+        view_status,
+        view: None,
+    };
+    let Some(controller) = controller else {
+        return empty_result(
+            SubagentReadStatus::Failed,
+            request
+                .selected_child
+                .as_ref()
+                .map(|_| SubagentReadStatus::Failed),
+        );
+    };
+
+    match controller
+        .read_live_session_status(&request.focus.session_id, false)
+        .await
+    {
+        Ok(Some(status)) if status.scope_id == request.focus.scope_id => {}
+        Ok(Some(_)) | Ok(None) => {
+            return empty_result(
+                SubagentReadStatus::Stale,
+                request
+                    .selected_child
+                    .as_ref()
+                    .map(|_| SubagentReadStatus::Stale),
+            );
+        }
+        Err(_) => {
+            return empty_result(
+                SubagentReadStatus::Failed,
+                request
+                    .selected_child
+                    .as_ref()
+                    .map(|_| SubagentReadStatus::Failed),
+            );
+        }
+    }
+
+    let (list_status, mut children) = match controller
+        .list_subagents(&request.focus.session_id)
+        .await
+    {
+        Ok(Some(children)) => (SubagentReadStatus::Available, children),
+        Ok(None) => (SubagentReadStatus::Unsupported, Vec::new()),
+        Err(_) => (SubagentReadStatus::Failed, Vec::new()),
+    };
+    let (view_status, view) = match request.selected_child.as_ref() {
+        None => (None, None),
+        Some(child_id)
+            if list_status == SubagentReadStatus::Available
+                && !children
+                    .iter()
+                    .any(|child| &child.child_agent_id == child_id) =>
+        {
+            (Some(SubagentReadStatus::Missing), None)
+        }
+        Some(child_id) => match controller
+            .inspect_subagent(&request.focus.session_id, child_id)
+            .await
+        {
+            Ok(Some(view)) if &view.summary.child_agent_id == child_id => {
+                (Some(SubagentReadStatus::Available), Some(view))
+            }
+            Ok(Some(_)) | Ok(None) => (Some(SubagentReadStatus::Missing), None),
+            Err(_) => (Some(SubagentReadStatus::Failed), None),
+        },
+    };
+    match controller
+        .read_live_session_status(&request.focus.session_id, false)
+        .await
+    {
+        Ok(Some(status)) if status.scope_id == request.focus.scope_id => {}
+        Ok(Some(_)) | Ok(None) => {
+            return empty_result(
+                SubagentReadStatus::Stale,
+                request
+                    .selected_child
+                    .as_ref()
+                    .map(|_| SubagentReadStatus::Stale),
+            );
+        }
+        Err(_) => {
+            return empty_result(
+                SubagentReadStatus::Failed,
+                request
+                    .selected_child
+                    .as_ref()
+                    .map(|_| SubagentReadStatus::Failed),
+            );
+        }
+    }
+
+    if let Some(view) = view.as_ref() {
+        if let Some(child) = children
+            .iter_mut()
+            .find(|child| child.child_agent_id == view.summary.child_agent_id)
+        {
+            *child = view.summary.clone();
+        }
+    }
+    children.sort_by(|left, right| left.child_agent_id.0.cmp(&right.child_agent_id.0));
+    SubagentHydrationResult {
+        #[cfg(feature = "tui")]
+        request,
+        list_status,
+        children,
+        view_status,
+        view,
+    }
+}
+
+#[cfg(feature = "tui")]
+async fn run_subagent_hydration_worker(
+    controller: Option<Arc<dyn SessionController>>,
+    mut requests: watch::Receiver<SubagentHydrationCommand>,
+    results: watch::Sender<Option<SubagentHydrationResult>>,
+) {
+    let mut command = requests.borrow_and_update().clone();
+    loop {
+        match command {
+            SubagentHydrationCommand::Idle => {
+                if requests.changed().await.is_err() {
+                    return;
+                }
+                command = requests.borrow_and_update().clone();
+            }
+            SubagentHydrationCommand::Stop => return,
+            SubagentHydrationCommand::Refresh(current) => {
+                let query = load_subagent_hydration(controller.clone(), current.clone());
+                tokio::pin!(query);
+                loop {
+                    tokio::select! {
+                        biased;
+                        changed = requests.changed() => {
+                            if changed.is_err() {
+                                return;
+                            }
+                            let next = requests.borrow_and_update().clone();
+                            match next {
+                                SubagentHydrationCommand::Refresh(next)
+                                    if next.same_target(&current) => {}
+                                next => {
+                                    command = next;
+                                    break;
+                                }
+                            }
+                        }
+                        result = &mut query => {
+                            command = match requests.borrow().clone() {
+                                SubagentHydrationCommand::Refresh(latest)
+                                    if latest.same_target(&current) =>
+                                {
+                                    results.send_replace(Some(result));
+                                    if latest.revision > current.revision {
+                                        SubagentHydrationCommand::Refresh(latest)
+                                    } else {
+                                        SubagentHydrationCommand::Idle
+                                    }
+                                }
+                                next => next,
+                            };
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 
 #[cfg(feature = "tui")]
 #[derive(Clone, PartialEq, Eq)]
@@ -454,6 +698,36 @@ pub(crate) struct Ui {
     _model_catalog_watch: Arc<dyn Fn() + Send + Sync>,
     #[cfg(feature = "tui")]
     model_catalog_wake_rx: tokio::sync::mpsc::Receiver<()>,
+    #[cfg(feature = "tui")]
+    subagent_focus: Option<SubagentFocusKey>,
+    #[cfg(feature = "tui")]
+    subagent_focus_generation: u64,
+    #[cfg(feature = "tui")]
+    subagent_selection_generation: u64,
+    #[cfg(feature = "tui")]
+    subagent_revision: u64,
+    #[cfg(feature = "tui")]
+    subagent_applied_revision: u64,
+    #[cfg(feature = "tui")]
+    subagent_recheck_at: Option<tokio::time::Instant>,
+    #[cfg(feature = "tui")]
+    subagent_inspector_open: bool,
+    #[cfg(feature = "tui")]
+    subagent_selected: Option<AgentId>,
+    #[cfg(feature = "tui")]
+    subagent_summaries: Vec<SubagentSummary>,
+    #[cfg(feature = "tui")]
+    subagent_request: watch::Sender<SubagentHydrationCommand>,
+    #[cfg(feature = "tui")]
+    subagent_request_rx: Option<watch::Receiver<SubagentHydrationCommand>>,
+    #[cfg(feature = "tui")]
+    subagent_result_tx: watch::Sender<Option<SubagentHydrationResult>>,
+    #[cfg(feature = "tui")]
+    subagent_results: watch::Receiver<Option<SubagentHydrationResult>>,
+    #[cfg(feature = "tui")]
+    subagent_worker: JoinSet<()>,
+    #[cfg(feature = "tui")]
+    subagent_results_open: bool,
 
     command_caller: CommandCaller,
     save_confirmation_generation: Option<u64>,
@@ -653,6 +927,11 @@ impl Ui {
             watch::channel(SummaryHydrationCommand::Idle);
         #[cfg(feature = "tui")]
         let (summary_hydration_result_tx, summary_hydration_results) = watch::channel(None);
+        #[cfg(feature = "tui")]
+        let (subagent_request, subagent_request_rx) =
+            watch::channel(SubagentHydrationCommand::Idle);
+        #[cfg(feature = "tui")]
+        let (subagent_result_tx, subagent_results) = watch::channel(None);
         Self {
             scope,
             state,
@@ -715,6 +994,36 @@ impl Ui {
             #[cfg(feature = "tui")]
             summary_hydration_cache: None,
             #[cfg(feature = "tui")]
+            subagent_focus: None,
+            #[cfg(feature = "tui")]
+            subagent_focus_generation: 0,
+            #[cfg(feature = "tui")]
+            subagent_selection_generation: 0,
+            #[cfg(feature = "tui")]
+            subagent_revision: 0,
+            #[cfg(feature = "tui")]
+            subagent_applied_revision: 0,
+            #[cfg(feature = "tui")]
+            subagent_recheck_at: None,
+            #[cfg(feature = "tui")]
+            subagent_inspector_open: false,
+            #[cfg(feature = "tui")]
+            subagent_selected: None,
+            #[cfg(feature = "tui")]
+            subagent_summaries: Vec::new(),
+            #[cfg(feature = "tui")]
+            subagent_request,
+            #[cfg(feature = "tui")]
+            subagent_request_rx: Some(subagent_request_rx),
+            #[cfg(feature = "tui")]
+            subagent_result_tx,
+            #[cfg(feature = "tui")]
+            subagent_results,
+            #[cfg(feature = "tui")]
+            subagent_worker: JoinSet::new(),
+            #[cfg(feature = "tui")]
+            subagent_results_open: true,
+            #[cfg(feature = "tui")]
             live_session_count_generation: 0,
             #[cfg(feature = "tui")]
             live_session_count_demanded: false,
@@ -776,6 +1085,18 @@ impl Ui {
                     controller, request_rx, result_tx,
                 ));
         }
+        #[cfg(feature = "tui")]
+        if Self::active_surface_is_tui(self.surface.as_ref()) {
+            let request_rx = self
+                .subagent_request_rx
+                .take()
+                .expect("subagent worker starts once");
+            self.subagent_worker.spawn(run_subagent_hydration_worker(
+                self.scope.service::<dyn SessionController>(),
+                request_rx,
+                self.subagent_result_tx.clone(),
+            ));
+        }
 
         let result = self.run_loop().await;
         #[cfg(feature = "tui")]
@@ -785,6 +1106,16 @@ impl Ui {
             while let Some(result) = self.summary_hydration_worker.join_next().await {
                 if let Err(error) = result {
                     tracing::debug!(%error, "summary hydration worker stopped unexpectedly");
+                }
+            }
+        }
+        #[cfg(feature = "tui")]
+        {
+            self.subagent_request
+                .send_replace(SubagentHydrationCommand::Stop);
+            while let Some(result) = self.subagent_worker.join_next().await {
+                if let Err(error) = result {
+                    tracing::debug!(%error, "subagent hydration worker stopped unexpectedly");
                 }
             }
         }
@@ -847,13 +1178,41 @@ impl Ui {
             let model_catalog_wake = self.model_catalog_wake_rx.recv();
             #[cfg(not(feature = "tui"))]
             let model_catalog_wake = std::future::pending::<Option<()>>();
+            #[cfg(feature = "tui")]
+            let subagent_hydration_enabled = self.subagent_results_open;
+            #[cfg(not(feature = "tui"))]
+            let subagent_hydration_enabled = false;
+            #[cfg(feature = "tui")]
+            let subagent_results = &mut self.subagent_results;
+            #[cfg(feature = "tui")]
+            let subagent_hydration =
+                async move { subagent_results.changed().await.is_ok() };
+            #[cfg(not(feature = "tui"))]
+            let subagent_hydration = std::future::pending::<bool>();
+            #[cfg(feature = "tui")]
+            let subagent_recheck = {
+                let deadline = self.subagent_recheck_at;
+                async move {
+                    if let Some(deadline) = deadline {
+                        tokio::time::sleep_until(deadline).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                }
+            };
+            #[cfg(not(feature = "tui"))]
+            let subagent_recheck = std::future::pending::<()>();
             let step = tokio::select! {
                 biased;
                 _ = self.scope.cancellation().cancelled() => Step::Cancelled,
                 _ = self.control.wait_latched(), if ingress_open => Step::IngressClosed,
                 changed = self.config_rx.changed(), if self.config_watch_open => {
                     Step::ConfigChanged(changed.is_ok())
-                }
+                },
+                changed = subagent_hydration, if subagent_hydration_enabled => {
+                    Step::SubagentHydration(changed)
+                },
+                _ = subagent_recheck => Step::SubagentRecheck,
                 event = self.events.next() => Step::Event(event),
                 catalog_wake = model_catalog_wake => {
                     if catalog_wake.is_some() {
@@ -861,7 +1220,7 @@ impl Ui {
                     } else {
                         Step::Cancelled
                     }
-                }
+                },
                 input = self.surface.next_input(), if accepts_input => Step::Input(input),
                 status = status_hydration, if status_hydration_enabled => status,
             };
@@ -920,6 +1279,29 @@ impl Ui {
                 Step::LiveSessionCountHydration(result) => {
                     self.live_session_count_future = None;
                     self.accept_live_session_count_hydration(result);
+                    self.sync()?;
+                }
+                Step::SubagentHydration(changed) => {
+                    #[cfg(feature = "tui")]
+                    {
+                        if changed {
+                            let result = {
+                                self.subagent_results.borrow_and_update().clone()
+                            };
+                            if let Some(result) = result {
+                                self.accept_subagent_hydration(result).await?;
+                                self.sync()?;
+                            }
+                        } else {
+                            self.subagent_results_open = false;
+                        }
+                    }
+                    #[cfg(not(feature = "tui"))]
+                    let _ = changed;
+                }
+                Step::SubagentRecheck => {
+                    #[cfg(feature = "tui")]
+                    self.recheck_running_subagents();
                     self.sync()?;
                 }
             }
@@ -1167,6 +1549,242 @@ impl Ui {
             self.sync()?;
         }
         Ok(changed)
+    }
+    fn current_subagent_focus(&self) -> Option<SubagentFocusKey> {
+        let session_id = lock(&self.state).focused.clone()?;
+        let scope_id = self.live_session_scopes.get(&session_id)?.scope_id;
+        Some(SubagentFocusKey {
+            session_id,
+            scope_id,
+        })
+    }
+
+    /// Rebinds child completion and inspection to the focused live session incarnation
+    /// (`CLI-API-06`, `PROTO-API-06`).
+    #[cfg(feature = "tui")]
+    fn sync_subagent_focus(&mut self) {
+        let next = self.current_subagent_focus();
+        if self.subagent_focus == next || !self.surface.supports_status_bar() {
+            return;
+        }
+        self.subagent_focus_generation = self.subagent_focus_generation.saturating_add(1);
+        self.dismiss_subagent_inspector();
+        self.subagent_recheck_at = None;
+        self.subagent_summaries.clear();
+        self.surface.set_subagents(&[]);
+        self.subagent_focus = next;
+        if self.subagent_focus.is_some() {
+            self.request_subagent_refresh();
+        }
+    }
+
+    #[cfg(feature = "tui")]
+    fn request_subagent_refresh(&mut self) {
+        let Some(focus) = self.subagent_focus.clone() else {
+            self.subagent_request
+                .send_replace(SubagentHydrationCommand::Idle);
+            self.subagent_result_tx.send_replace(None);
+            return;
+        };
+        self.subagent_revision = self.subagent_revision.saturating_add(1);
+        // Keep an already-published same-selection snapshot available until it is consumed.
+        self.subagent_request
+            .send_replace(SubagentHydrationCommand::Refresh(
+                SubagentHydrationRequest {
+                    focus,
+                    focus_generation: self.subagent_focus_generation,
+                    selection_generation: self.subagent_selection_generation,
+                    revision: self.subagent_revision,
+                    selected_child: self
+                        .subagent_inspector_open
+                        .then(|| self.subagent_selected.clone())
+                        .flatten(),
+                },
+            ));
+    }
+    #[cfg(feature = "tui")]
+    fn recheck_running_subagents(&mut self) {
+        if self.subagent_recheck_at.is_some() {
+            self.subagent_recheck_at = Some(next_subagent_recheck());
+            self.request_subagent_refresh();
+        }
+    }
+
+    #[cfg(feature = "tui")]
+    fn dismiss_subagent_inspector(&mut self) {
+        self.subagent_inspector_open = false;
+        self.subagent_selected = None;
+        self.subagent_selection_generation =
+            self.subagent_selection_generation.saturating_add(1);
+        self.subagent_revision = self.subagent_revision.saturating_add(1);
+        self.subagent_request
+            .send_replace(SubagentHydrationCommand::Idle);
+        self.subagent_result_tx.send_replace(None);
+        self.surface.close_subagent();
+    }
+
+    #[cfg(feature = "tui")]
+    fn open_subagent_inspector(&mut self, child_agent_id: AgentId) -> bool {
+        self.sync_subagent_focus();
+        if self.subagent_focus.is_none() || !self.surface.supports_status_bar() {
+            return false;
+        }
+        self.subagent_selection_generation =
+            self.subagent_selection_generation.saturating_add(1);
+        self.subagent_inspector_open = true;
+        self.subagent_selected = Some(child_agent_id.clone());
+        self.surface.begin_subagent(&child_agent_id);
+        self.request_subagent_refresh();
+        true
+    }
+
+    #[cfg(feature = "tui")]
+    fn refresh_subagent_completions(&mut self) {
+        self.sync_subagent_focus();
+        if self.subagent_focus.is_some() {
+            self.request_subagent_refresh();
+        }
+    }
+
+    #[cfg(feature = "tui")]
+    fn cycle_subagent_inspector(&mut self, backwards: bool) {
+        if !self.subagent_inspector_open || self.subagent_summaries.is_empty() {
+            return;
+        }
+        let current_index = self
+            .subagent_selected
+            .as_ref()
+            .and_then(|selected| {
+                self.subagent_summaries
+                    .iter()
+                    .position(|child| &child.child_agent_id == selected)
+            });
+        let len = self.subagent_summaries.len();
+        let next_index = if backwards {
+            current_index.map_or(len - 1, |index| (index + len - 1) % len)
+        } else {
+            current_index.map_or(0, |index| (index + 1) % len)
+        };
+        let child_agent_id = self.subagent_summaries[next_index].child_agent_id.clone();
+        if self.subagent_selected.as_ref() == Some(&child_agent_id) {
+            return;
+        }
+        self.subagent_selection_generation =
+            self.subagent_selection_generation.saturating_add(1);
+        self.subagent_selected = Some(child_agent_id.clone());
+        self.surface.begin_subagent(&child_agent_id);
+        self.request_subagent_refresh();
+    }
+
+    #[cfg(feature = "tui")]
+    async fn accept_subagent_hydration(
+        &mut self,
+        result: SubagentHydrationResult,
+    ) -> CoreResult<()> {
+        let request = result.request.clone();
+        let selected_child = self
+            .subagent_inspector_open
+            .then(|| self.subagent_selected.clone())
+            .flatten();
+        if request.focus_generation != self.subagent_focus_generation
+            || request.selection_generation != self.subagent_selection_generation
+            || request.revision <= self.subagent_applied_revision
+            || request.revision > self.subagent_revision
+            || self.subagent_focus.as_ref() != Some(&request.focus)
+            || self.current_subagent_focus().as_ref() != Some(&request.focus)
+            || request.selected_child != selected_child
+        {
+            return Ok(());
+        }
+        self.subagent_applied_revision = request.revision;
+        if result.list_status == SubagentReadStatus::Stale {
+            self.subagent_summaries.clear();
+            self.subagent_recheck_at = None;
+            self.surface.set_subagents(&[]);
+            self.dismiss_subagent_inspector();
+            return Ok(());
+        }
+        let previously_running = self.subagent_summaries.iter().any(|child| child.running);
+        let running_reported = result.children.iter().any(|child| child.running)
+            || result
+                .view
+                .as_ref()
+                .is_some_and(|view| view.summary.running);
+        match result.list_status {
+            SubagentReadStatus::Available => self.subagent_summaries = result.children,
+            SubagentReadStatus::Failed if previously_running => {}
+            _ => self.subagent_summaries.clear(),
+        }
+        self.subagent_recheck_at = if running_reported
+            || (result.list_status == SubagentReadStatus::Failed && previously_running)
+        {
+            Some(next_subagent_recheck())
+        } else {
+            None
+        };
+        self.surface.set_subagents(&self.subagent_summaries);
+        let Some(child_agent_id) = request.selected_child.as_ref() else {
+            return Ok(());
+        };
+        if let (Some(SubagentReadStatus::Available), Some(view)) =
+            (result.view_status, result.view.as_ref())
+        {
+            if &view.summary.child_agent_id == child_agent_id {
+                self.surface.show_subagent(view);
+                return Ok(());
+            }
+        }
+        let error = match result.view_status {
+            Some(SubagentReadStatus::Unsupported) => "child inspection is not supported",
+            Some(SubagentReadStatus::Missing) => "subagent not found in the focused session",
+            Some(SubagentReadStatus::Stale) => "focused session changed while loading subagent",
+            _ => "unable to inspect subagent",
+        };
+        tracing::debug!(child_agent_id = %child_agent_id.0, %error, "child inspector query failed");
+        self.dismiss_subagent_inspector();
+        self.surface.write_private(error).await
+    }
+
+    /// Refreshes the current inspector after accepted child lifecycle or activity events
+    /// (`CLI-API-06`, `PROTO-API-06`).
+    #[cfg(feature = "tui")]
+    fn refresh_subagent_from_event(&mut self, event: &BusEvent) {
+        let Some(focus) = self.subagent_focus.as_ref() else {
+            return;
+        };
+        if self.current_subagent_focus().as_ref() != Some(focus) {
+            return;
+        }
+        let lifecycle_session = match event {
+            BusEvent::SubagentSpawned(payload) => Some(&payload.session_id),
+            BusEvent::SubagentCompleted(payload) => Some(&payload.session_id),
+            _ => None,
+        };
+        if lifecycle_session.is_some_and(|session_id| session_id == &focus.session_id) {
+            self.request_subagent_refresh();
+            return;
+        }
+        if !self.subagent_inspector_open {
+            return;
+        }
+        let activity = match event {
+            BusEvent::TurnStarted(payload) => Some((&payload.session_id, &payload.agent_id)),
+            BusEvent::TurnCompleted(payload) => Some((&payload.session_id, &payload.agent_id)),
+            BusEvent::LlmChunk(payload) => Some((&payload.session_id, &payload.agent_id)),
+            BusEvent::LlmThinking(payload) => Some((&payload.session_id, &payload.agent_id)),
+            BusEvent::LlmCompleted(payload) => Some((&payload.session_id, &payload.agent_id)),
+            BusEvent::LlmError(payload) => Some((&payload.session_id, &payload.agent_id)),
+            BusEvent::ToolStarted(payload) => Some((&payload.session_id, &payload.agent_id)),
+            BusEvent::ToolOutput(payload) => Some((&payload.session_id, &payload.agent_id)),
+            BusEvent::ToolCompleted(payload) => Some((&payload.session_id, &payload.agent_id)),
+            _ => None,
+        };
+        if activity.is_some_and(|(session_id, agent_id)| {
+            session_id == &focus.session_id
+                && self.subagent_selected.as_ref() == Some(agent_id)
+        }) {
+            self.request_subagent_refresh();
+        }
     }
 
     /// Opens the effective TUI state directory without changing the current focus.
@@ -1725,6 +2343,11 @@ impl Ui {
             self.update_status_hydration(&state);
             state.focused.clone()
         };
+        #[cfg(feature = "tui")]
+        if self.surface.supports_status_bar() {
+            self.sync_subagent_focus();
+            self.surface.set_subagents(&self.subagent_summaries);
+        }
         #[cfg(feature = "tui")]
         let mut status_items = if self.surface.supports_status_bar() {
             self.scope
@@ -3651,6 +4274,8 @@ impl Ui {
                 }
             }
         }
+        #[cfg(feature = "tui")]
+        self.refresh_subagent_from_event(&event);
         match event {
             BusEvent::SessionCreated(payload) => {
                 let meta = payload.meta.clone();
@@ -3893,9 +4518,10 @@ impl Ui {
                         }
                     }
                     TurnCompletionStatus::Failed => {
+                        let content = turn_error_notice(payload.error.as_deref());
                         if let Some(raw_error) = payload.error.as_deref() {
                             self.render_error_notice(
-                                format!("turn failed: {raw_error}"),
+                                content,
                                 focused,
                                 ErrorNoticeCandidate {
                                     session_id: &payload.session_id,
@@ -3911,7 +4537,7 @@ impl Ui {
                             self.render_content(
                                 OutputKind::Error,
                                 Some(session_id.clone()),
-                                "turn failed: unknown error".to_string(),
+                                content,
                                 false,
                                 focused,
                             )
@@ -4272,11 +4898,7 @@ impl Ui {
                 if !focused && !self.surface.isolates_session_transcripts() {
                     return Ok(false);
                 }
-                let text = if payload.retryable {
-                    format!("llm error: {} (retryable)", payload.message)
-                } else {
-                    format!("llm error: {}", payload.message)
-                };
+                let text = llm_error_notice(&payload.message, payload.retryable);
                 let wrote = if payload.retryable {
                     self.render_content(
                         OutputKind::Error,
@@ -4320,7 +4942,7 @@ impl Ui {
                     .render_tool_content(
                         OutputKind::Content,
                         Some(payload.session_id.clone()),
-                        format!("[tool] {} started", payload.call.name),
+                        tool_started_notice(&payload.call.name),
                         false,
                         focused,
                         (&payload.session_id, &payload.turn_id, &stream_id),
@@ -4368,27 +4990,19 @@ impl Ui {
                 let show = self.show_tool_output();
                 let delegated =
                     matches!(&payload.feedback, rcode_protocol::ToolFeedback::Delegated);
-                if delegated || (!show && !payload.result.is_error) {
+                let Some((kind, text)) = tool_completed_notice(
+                    &payload.result.name,
+                    payload.result.is_error,
+                    &payload.result.output,
+                    payload.duration_ms,
+                    show,
+                    delegated,
+                ) else {
                     self.finish_stream_for(Some(&payload.session_id)).await?;
                     self.finish_tool_output(
                         &payload.session_id, &payload.turn_id, &stream_id,
                     ).await?;
                     return Ok(false);
-                }
-                let name = payload.result.name.clone();
-                let (kind, text) = if payload.result.is_error {
-                    let snippet = truncate_chars(&payload.result.output, 200);
-                    let text = if show && !snippet.is_empty() {
-                        format!("[tool] {name} error: {snippet}")
-                    } else {
-                        format!("[tool] {name} error")
-                    };
-                    (OutputKind::Error, text)
-                } else {
-                    (
-                        OutputKind::Content,
-                        format!("[tool] {name} ok ({} ms)", payload.duration_ms),
-                    )
                 };
                 let wrote = self
                     .render_tool_content(
@@ -4450,6 +5064,13 @@ impl Ui {
                         transcript_snapshot_lagged,
                     )
                     .await?;
+                }
+                #[cfg(feature = "tui")]
+                if self.subagent_focus.as_ref().is_some_and(|focus| {
+                    &focus.session_id == &payload.session_id
+                        && self.current_subagent_focus().as_ref() == Some(focus)
+                }) {
+                    self.request_subagent_refresh();
                 }
                 if matches!(
                     payload.status,
@@ -4649,6 +5270,22 @@ impl Ui {
                 self.focus_next_session().await?;
                 Ok(LineOutcome::Continue)
             }
+            InputEvent::SubagentCycle { backwards } => {
+                #[cfg(feature = "tui")]
+                if self.surface.supports_status_bar() {
+                    self.cycle_subagent_inspector(backwards);
+                }
+                #[cfg(not(feature = "tui"))]
+                let _ = backwards;
+                Ok(LineOutcome::Continue)
+            }
+            InputEvent::SubagentClose => {
+                #[cfg(feature = "tui")]
+                if self.surface.supports_status_bar() {
+                    self.dismiss_subagent_inspector();
+                }
+                Ok(LineOutcome::Continue)
+            }
             InputEvent::Interrupt => self.handle_interrupt().await,
         }?;
         #[cfg(feature = "tui")]
@@ -4798,6 +5435,9 @@ impl Ui {
                 || (classification.ambiguous
                     && "/config".starts_with(&classification.decoded_name))
         });
+        let private_subagent = command_name
+            .as_ref()
+            .is_some_and(|classification| classification.decoded_name == "/subagent");
         let confirmation = private_config && rcode_config_command::is_save_confirmation(line);
         let confirmation_matches = confirmation
             && self.save_confirmation_generation.is_some()
@@ -4842,7 +5482,7 @@ impl Ui {
         if let Some(classification) = command_name.as_ref() {
             let is_cli_local = matches!(
                 classification.decoded_name.as_str(),
-                "/session" | "/exit" | "/q"
+                "/session" | "/subagent" | "/exit" | "/q"
             ) || (tui && classification.decoded_name == "/thinking");
             if !classification.ambiguous
                 && !is_cli_local
@@ -4903,7 +5543,11 @@ impl Ui {
             Err(error) => {
                 let message = crate::commands::usage_for_input(line, self.command_view.specs())
                     .unwrap_or_else(|| error.to_string());
-                self.notice(&message).await?;
+                if private_subagent {
+                    self.write_private_subagent_message(&message, true).await?;
+                } else {
+                    self.notice(&message).await?;
+                }
                 self.finish_command().await?;
                 return Ok(LineOutcome::Continue);
             }
@@ -5530,11 +6174,153 @@ impl Ui {
         self.finish_command().await
     }
 
+    async fn write_private_subagent_message(
+        &mut self,
+        content: &str,
+        is_error: bool,
+    ) -> CoreResult<()> {
+        self.write_local_message(LocalMessage::PrivateCommand(CommandOutput::presented(
+            Presentation::popup(content.to_string()),
+            is_error,
+        )))
+        .await
+    }
+
+    /// Queries the focused live session without changing focus or publishing child data
+    /// (`CLI-API-06`, `PROTO-API-06`).
+    async fn dispatch_subagent_command(
+        &mut self,
+        child_agent_id: Option<&str>,
+    ) -> CoreResult<LineOutcome> {
+        let Some(permit) = self.control.try_admit() else {
+            self.finish_command().await?;
+            return Ok(LineOutcome::Continue);
+        };
+
+        #[cfg(feature = "tui")]
+        if self.surface.supports_status_bar() {
+            if self.current_subagent_focus().is_none() {
+                drop(permit);
+                self.write_private_subagent_message("no focused live session", true)
+                    .await?;
+                self.finish_command().await?;
+                return Ok(LineOutcome::Continue);
+            }
+            match child_agent_id {
+                Some(child_agent_id) => {
+                    if !self.open_subagent_inspector(AgentId(child_agent_id.to_string())) {
+                        drop(permit);
+                        self.write_private_subagent_message("no focused live session", true)
+                            .await?;
+                        self.finish_command().await?;
+                        return Ok(LineOutcome::Continue);
+                    }
+                }
+                None => self.refresh_subagent_completions(),
+            }
+            drop(permit);
+            self.finish_command().await?;
+            return Ok(LineOutcome::Continue);
+        }
+
+        let Some(focus) = self.current_subagent_focus() else {
+            drop(permit);
+            self.write_private_subagent_message("no focused live session", true)
+                .await?;
+            self.finish_command().await?;
+            return Ok(LineOutcome::Continue);
+        };
+        let selected_child = child_agent_id.map(|child_agent_id| AgentId(child_agent_id.to_string()));
+        let request = SubagentHydrationRequest {
+            focus: focus.clone(),
+            #[cfg(feature = "tui")]
+            focus_generation: 0,
+            #[cfg(feature = "tui")]
+            selection_generation: 0,
+            #[cfg(feature = "tui")]
+            revision: 0,
+            selected_child: selected_child.clone(),
+        };
+        let result = load_subagent_hydration(
+            self.scope.service::<dyn SessionController>(),
+            request,
+        )
+        .await;
+        let (content, is_error) = if self.current_subagent_focus().as_ref() != Some(&focus) {
+            ("focused session changed while loading child conversations".to_string(), true)
+        } else {
+            match selected_child {
+                None => match result.list_status {
+                    SubagentReadStatus::Available if result.children.is_empty() => {
+                        ("no child conversations in the focused session".to_string(), false)
+                    }
+                    SubagentReadStatus::Available => (
+                        result
+                            .children
+                            .iter()
+                            .map(|child| {
+                                let status = if child.running { "running" } else { "not running" };
+                                match child.task_summary.as_deref() {
+                                    Some(task) => format!(
+                                        "{} · {status} · {task}",
+                                        child.child_agent_id.0
+                                    ),
+                                    None => format!("{} · {status}", child.child_agent_id.0),
+                                }
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                        false,
+                    ),
+                    SubagentReadStatus::Unsupported => {
+                        ("child inspection is not supported".to_string(), true)
+                    }
+                    SubagentReadStatus::Stale => {
+                        ("focused session changed while listing child conversations".to_string(), true)
+                    }
+                    _ => ("unable to list child conversations".to_string(), true),
+                },
+                Some(_) => match (result.view_status, result.view.as_ref()) {
+                    (Some(SubagentReadStatus::Available), Some(view)) => {
+                        let state = lock(&self.state);
+                        (
+                            crate::display::plain_subagent_view(
+                                view,
+                                state.config.cli.show_thinking,
+                                state.config.cli.show_tool_output,
+                            ),
+                            false,
+                        )
+                    }
+                    (Some(SubagentReadStatus::Missing), _) => {
+                        ("subagent not found in the focused session".to_string(), true)
+                    }
+                    (Some(SubagentReadStatus::Unsupported), _) => {
+                        ("child inspection is not supported".to_string(), true)
+                    }
+                    (Some(SubagentReadStatus::Stale), _) => {
+                        ("focused session changed while loading subagent".to_string(), true)
+                    }
+                    _ => ("unable to inspect subagent".to_string(), true),
+                },
+            }
+        };
+        drop(permit);
+        self.write_private_subagent_message(&content, is_error).await?;
+        self.finish_command().await?;
+        Ok(LineOutcome::Continue)
+    }
+
     async fn dispatch_command(
         &mut self,
         invocation: CommandInvocation,
         kind: CommandKind,
     ) -> CoreResult<LineOutcome> {
+        if invocation.command_name == "/subagent" {
+            return self
+                .dispatch_subagent_command(command_argument(&invocation, "child_agent_id"))
+                .await;
+        }
         if invocation.command_name == "/model" {
             match command_argument(&invocation, "action") {
                 Some("ls") => return self.list_model_catalog(&invocation).await,
@@ -6558,20 +7344,6 @@ async fn publish_display(
     }
 }
 
-fn truncate_chars(text: &str, max_chars: usize) -> String {
-    let mut characters = text.chars();
-    let mut truncated = String::new();
-    for _ in 0..max_chars {
-        match characters.next() {
-            Some(character) => truncated.push(character),
-            None => return truncated,
-        }
-    }
-    if characters.next().is_some() {
-        truncated.push('…');
-    }
-    truncated
-}
 
 #[cfg(test)]
 mod checkpoint_tests {
@@ -6688,6 +7460,8 @@ mod transcript_isolation_tests {
         AgentId, DialogMessage, LlmResponseChunkEvent, SessionClosedEvent, SessionCreatedEvent,
         TokenUsage, ToolCallCompletedEvent, ToolCallRequest, ToolCallResult,
         ToolCallStartedEvent, ToolOutputChunkEvent, TurnCompletedEvent, TurnId,
+        ContextMode, LiveSessionStatus, Role, SubagentActivity, SubagentMessage, SubagentSummary,
+        SubagentView,
     };
 
     #[derive(Default)]
@@ -6699,6 +7473,18 @@ mod transcript_isolation_tests {
         prompts: Vec<String>,
         tool_writes: Vec<(String, String, bool)>,
         tool_finishes: Vec<String>,
+        #[cfg(feature = "tui")]
+        subagent_candidates: Vec<Vec<SubagentSummary>>,
+        #[cfg(feature = "tui")]
+        subagent_views: Vec<SubagentView>,
+        #[cfg(feature = "tui")]
+        subagent_closes: usize,
+        #[cfg(feature = "tui")]
+        subagent_begins: Vec<AgentId>,
+        #[cfg(feature = "tui")]
+        echoes: Vec<String>,
+        #[cfg(feature = "tui")]
+        private_writes: Vec<String>,
     }
 
     struct IsolatingSurface {
@@ -6832,10 +7618,111 @@ mod transcript_isolation_tests {
             Ok(())
         }
     }
+    #[cfg(feature = "tui")]
+    struct InspectorSurface {
+        log: Arc<Mutex<SurfaceLog>>,
+    }
+
+    #[cfg(feature = "tui")]
+    #[async_trait::async_trait]
+    impl Surface for InspectorSurface {
+        fn accepts_input_while_busy(&self) -> bool {
+            true
+        }
+
+        fn supports_status_bar(&self) -> bool {
+            true
+        }
+        fn echo_submitted(&mut self, input: &str) -> std::io::Result<()> {
+            self.log
+                .lock()
+                .expect("surface log lock")
+                .echoes
+                .push(input.to_string());
+            Ok(())
+        }
+
+        async fn write(
+            &mut self,
+            kind: OutputKind,
+            content: &str,
+            stream_chunk: bool,
+        ) -> CoreResult<()> {
+            self.log
+                .lock()
+                .expect("surface log lock")
+                .writes
+                .push((None, kind, content.to_string(), stream_chunk));
+            Ok(())
+        }
+
+        async fn finish_stream(&mut self) -> CoreResult<()> {
+            Ok(())
+        }
+
+        async fn show_prompt(&mut self, _prompt: &str) -> CoreResult<()> {
+            Ok(())
+        }
+
+        async fn next_input(&mut self) -> CoreResult<Option<InputEvent>> {
+            std::future::pending().await
+        }
+
+        fn sync(&mut self, _view: &UiView<'_>) -> CoreResult<()> {
+            Ok(())
+        }
+
+        fn set_subagents(&mut self, children: &[SubagentSummary]) {
+            self.log
+                .lock()
+                .expect("surface log lock")
+                .subagent_candidates
+                .push(children.to_vec());
+        }
+        async fn write_private(&mut self, text: &str) -> CoreResult<()> {
+            self.log
+                .lock()
+                .expect("surface log lock")
+                .private_writes
+                .push(text.to_string());
+            Ok(())
+        }
+
+
+        fn show_subagent(&mut self, view: &SubagentView) {
+            self.log
+                .lock()
+                .expect("surface log lock")
+                .subagent_views
+                .push(view.clone());
+        }
+
+        fn begin_subagent(&mut self, child_agent_id: &AgentId) {
+            self.log
+                .lock()
+                .expect("surface log lock")
+                .subagent_begins
+                .push(child_agent_id.clone());
+        }
+
+        fn close_subagent(&mut self) {
+            self.log.lock().expect("surface log lock").subagent_closes += 1;
+        }
+    }
 
     struct HistoryController {
         messages: Vec<DialogMessage>,
         loaded: Mutex<Vec<SessionId>>,
+        live_scope: Mutex<Option<ScopeId>>,
+        scope_after_list: Option<ScopeId>,
+        subagents: Vec<SubagentSummary>,
+        subagent_views: HashMap<AgentId, SubagentView>,
+        #[cfg(feature = "tui")]
+        subagent_sequences: Option<Mutex<VecDeque<Vec<SubagentSummary>>>>,
+        #[cfg(feature = "tui")]
+        subagent_list_gate: Option<Arc<tokio::sync::Semaphore>>,
+        #[cfg(feature = "tui")]
+        subagent_list_started: Option<Arc<tokio::sync::Notify>>,
     }
 
     #[async_trait::async_trait]
@@ -6953,6 +7840,62 @@ mod transcript_isolation_tests {
                 .expect("history controller lock")
                 .push(session_id.clone());
             Ok(self.messages.clone())
+        }
+        async fn read_live_session_status(
+            &self,
+            _session_id: &SessionId,
+            _include_background_busy: bool,
+        ) -> CoreResult<Option<LiveSessionStatus>> {
+            Ok(self.live_scope.lock().expect("live scope lock").map(|scope_id| {
+                LiveSessionStatus {
+                    scope_id,
+                    title: None,
+                    created_at_ms: 1,
+                    busy: false,
+                    turn_active: false,
+                    primary_model: None,
+                    background_busy_count: None,
+                }
+            }))
+        }
+
+        async fn list_subagents(
+            &self,
+            _session_id: &SessionId,
+        ) -> CoreResult<Option<Vec<SubagentSummary>>> {
+            #[cfg(feature = "tui")]
+            if let Some(started) = &self.subagent_list_started {
+                started.notify_one();
+            }
+            #[cfg(feature = "tui")]
+            if let Some(gate) = &self.subagent_list_gate {
+                gate.acquire()
+                    .await
+                    .expect("subagent list gate remains open")
+                    .forget();
+            }
+            if let Some(scope_id) = self.scope_after_list {
+                *self.live_scope.lock().expect("live scope lock") = Some(scope_id);
+            }
+            #[cfg(feature = "tui")]
+            if let Some(sequences) = &self.subagent_sequences {
+                if let Some(next) = sequences
+                    .lock()
+                    .expect("subagent sequence lock")
+                    .pop_front()
+                {
+                    return Ok(Some(next));
+                }
+            }
+            Ok(Some(self.subagents.clone()))
+        }
+
+        async fn inspect_subagent(
+            &self,
+            _session_id: &SessionId,
+            child_agent_id: &AgentId,
+        ) -> CoreResult<Option<SubagentView>> {
+            Ok(self.subagent_views.get(child_agent_id).cloned())
         }
     }
 
@@ -7826,6 +8769,16 @@ mod transcript_isolation_tests {
         let controller = Arc::new(HistoryController {
             messages: history.clone(),
             loaded: Mutex::new(Vec::new()),
+            live_scope: Mutex::new(None),
+            scope_after_list: None,
+            subagents: Vec::new(),
+            subagent_views: HashMap::new(),
+            #[cfg(feature = "tui")]
+            subagent_sequences: None,
+            #[cfg(feature = "tui")]
+            subagent_list_gate: None,
+            #[cfg(feature = "tui")]
+            subagent_list_started: None,
         });
         let service: Arc<dyn SessionController> = controller.clone();
         scope
@@ -7925,6 +8878,570 @@ mod transcript_isolation_tests {
             vec![(background.clone(), history.clone()), (first.clone(), history)]
         );
     }
+
+    fn subagent_summary() -> SubagentSummary {
+        SubagentSummary {
+            child_agent_id: AgentId::new("child-1"),
+            parent_agent_id: AgentId::new("agent-parent"),
+            role: Some("worker".to_string()),
+            context_mode: ContextMode::ForkedSnapshot,
+            running: false,
+            task_summary: Some("inspect the requested files".to_string()),
+        }
+    }
+
+    fn subagent_view(summary: SubagentSummary) -> SubagentView {
+        SubagentView {
+            summary,
+            messages: vec![SubagentMessage {
+                role: Role::User,
+                content: "inherited parent instruction".to_string(),
+                tool_call_names: Vec::new(),
+                thinking: None,
+                anchor: None,
+            }],
+            live: vec![
+                SubagentActivity::Error("provider rejected the request".to_string()),
+                SubagentActivity::ToolStarted {
+                    call_id: "call-1".to_string(),
+                    name: "search".to_string(),
+                },
+                SubagentActivity::ToolCompleted {
+                    call_id: "call-1".to_string(),
+                    name: "search".to_string(),
+                    is_error: true,
+                    content: "denied".to_string(),
+                    truncated: false,
+                    duration_ms: 4,
+                    delegated: false,
+                },
+            ],
+            metrics: Vec::new(),
+            truncated: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn plain_subagent_commands_are_private_and_available_while_busy() {
+        let scope = Scope::new_root(ConfigDocument::new());
+        let session_id = SessionId::new("s-1");
+        let summary = subagent_summary();
+        let child_agent_id = summary.child_agent_id.clone();
+        let controller = Arc::new(HistoryController {
+            messages: Vec::new(),
+            loaded: Mutex::new(Vec::new()),
+            live_scope: Mutex::new(Some(scope.id())),
+            scope_after_list: None,
+            subagents: vec![summary.clone()],
+            subagent_views: HashMap::from([(
+                child_agent_id,
+                subagent_view(summary),
+            )]),
+            #[cfg(feature = "tui")]
+            subagent_sequences: None,
+            #[cfg(feature = "tui")]
+            subagent_list_gate: None,
+            #[cfg(feature = "tui")]
+            subagent_list_started: None,
+        });
+        let service: Arc<dyn SessionController> = controller;
+        scope
+            .register_service::<dyn SessionController>(service)
+            .expect("controller service registers");
+        let state = Arc::new(Mutex::new(CliState::default()));
+        {
+            let mut state = lock(&state);
+            state.sessions.push(session_meta("s-1"));
+            state.focused = Some(session_id.clone());
+            state.config.cli.show_tool_output = false;
+            state.busy.insert(session_id.clone());
+        }
+        let log = Arc::new(Mutex::new(SurfaceLog::default()));
+        let events = EventStreams::subscribe(&scope).expect("event subscriptions");
+        let scope_id = scope.id();
+        let mut ui = Ui::new(
+            scope,
+            Arc::clone(&state),
+            Arc::new(DrainControl::new()),
+            Box::new(IsolatingSurface { log: Arc::clone(&log) }),
+            events,
+            Arc::new(ConfigResolutionContext::new(None)),
+        );
+        ui.live_session_scopes
+            .insert(session_id.clone(), LiveSessionScope::new(scope_id, 0));
+
+        ui.handle_line("/subagent")
+            .await
+            .expect("Plain list command succeeds");
+        ui.handle_line("/subagent child-1")
+            .await
+            .expect("Plain inspection succeeds while busy");
+
+        let state = lock(&state);
+        assert_eq!(state.focused.as_ref(), Some(&session_id));
+        assert!(state.busy.contains(&session_id));
+        assert_eq!(
+            state
+                .history
+                .entries()
+                .iter()
+                .map(|entry| entry.as_ref())
+                .collect::<Vec<_>>(),
+            vec!["/subagent", "/subagent child-1"]
+        );
+        drop(state);
+        let log = log.lock().expect("surface log lock");
+        assert!(log.writes.iter().any(|(session, _, text, _)| {
+            session.is_none() && text.contains("child-1")
+        }));
+        assert!(log.writes.iter().any(|(session, _, text, _)| {
+            session.is_none() && text.contains("child-1 · not running")
+        }));
+        assert!(log.writes.iter().any(|(session, _, text, _)| {
+            session.is_none() && text.contains("inherited parent instruction")
+        }));
+        assert!(log.writes.iter().any(|(session, _, text, _)| {
+            session.is_none() && text.contains("Status: not running")
+        }));
+        assert!(log.writes.iter().any(|(session, _, text, _)| {
+            session.is_none() && text.contains("llm error: provider rejected the request")
+        }));
+        assert!(!log.writes.iter().any(|(_, _, text, _)| {
+            text.contains("[tool] search started")
+        }));
+        assert!(log.writes.iter().any(|(session, _, text, _)| {
+            session.is_none() && text.contains("[tool] search error")
+        }));
+    }
+
+    #[tokio::test]
+    async fn subagent_hydration_discards_results_after_session_scope_changes() {
+        let scope = Scope::new_root(ConfigDocument::new());
+        let changed_scope = Scope::new_root(ConfigDocument::new()).id();
+        let session_id = SessionId::new("s-1");
+        let summary = subagent_summary();
+        let controller = Arc::new(HistoryController {
+            messages: Vec::new(),
+            loaded: Mutex::new(Vec::new()),
+            live_scope: Mutex::new(Some(scope.id())),
+            scope_after_list: Some(changed_scope),
+            subagents: vec![summary],
+            subagent_views: HashMap::new(),
+            #[cfg(feature = "tui")]
+            subagent_sequences: None,
+            #[cfg(feature = "tui")]
+            subagent_list_gate: None,
+            #[cfg(feature = "tui")]
+            subagent_list_started: None,
+        });
+        let service: Arc<dyn SessionController> = controller;
+        let result = load_subagent_hydration(
+            Some(service),
+            SubagentHydrationRequest {
+                focus: SubagentFocusKey {
+                    session_id,
+                    scope_id: scope.id(),
+                },
+                #[cfg(feature = "tui")]
+                focus_generation: 1,
+                #[cfg(feature = "tui")]
+                selection_generation: 0,
+                #[cfg(feature = "tui")]
+                revision: 1,
+                selected_child: None,
+            },
+        )
+        .await;
+
+        assert!(result.list_status == SubagentReadStatus::Stale);
+        assert!(result.children.is_empty());
+        assert!(result.view.is_none());
+    }
+
+    #[cfg(feature = "tui")]
+    #[tokio::test]
+    async fn subagent_focus_switch_and_dismissal_reject_late_views() {
+        let scope = Scope::new_root(ConfigDocument::new());
+        let old_scope_id = scope.id();
+        let new_scope_id = Scope::new_root(ConfigDocument::new()).id();
+        let first_session = SessionId::new("s-1");
+        let second_session = SessionId::new("s-2");
+        let controller = Arc::new(HistoryController {
+            messages: Vec::new(),
+            loaded: Mutex::new(Vec::new()),
+            live_scope: Mutex::new(Some(old_scope_id)),
+            scope_after_list: None,
+            subagents: Vec::new(),
+            subagent_views: HashMap::new(),
+            #[cfg(feature = "tui")]
+            subagent_sequences: None,
+            #[cfg(feature = "tui")]
+            subagent_list_gate: None,
+            #[cfg(feature = "tui")]
+            subagent_list_started: None,
+        });
+        let service: Arc<dyn SessionController> = controller;
+        scope
+            .register_service::<dyn SessionController>(service)
+            .expect("controller service registers");
+        let state = Arc::new(Mutex::new(CliState::default()));
+        {
+            let mut state = lock(&state);
+            state.sessions = vec![session_meta("s-1"), session_meta("s-2")];
+            state.focused = Some(first_session.clone());
+        }
+        let log = Arc::new(Mutex::new(SurfaceLog::default()));
+        let events = EventStreams::subscribe(&scope).expect("event subscriptions");
+        let mut ui = Ui::new(
+            scope,
+            Arc::clone(&state),
+            Arc::new(DrainControl::new()),
+            Box::new(InspectorSurface {
+                log: Arc::clone(&log),
+            }),
+            events,
+            Arc::new(ConfigResolutionContext::new(None)),
+        );
+        ui.live_session_scopes.insert(
+            first_session.clone(),
+            LiveSessionScope::new(old_scope_id, 0),
+        );
+        ui.live_session_scopes.insert(
+            second_session.clone(),
+            LiveSessionScope::new(new_scope_id, 0),
+        );
+        let summary = subagent_summary();
+        let child_agent_id = summary.child_agent_id.clone();
+        let old_focus = SubagentFocusKey {
+            session_id: first_session,
+            scope_id: old_scope_id,
+        };
+        ui.subagent_focus = Some(old_focus.clone());
+        ui.subagent_focus_generation = 4;
+        ui.subagent_selection_generation = 3;
+        ui.subagent_revision = 5;
+        ui.subagent_inspector_open = true;
+        ui.subagent_selected = Some(child_agent_id.clone());
+        ui.subagent_summaries = vec![summary.clone()];
+        let stale_result = SubagentHydrationResult {
+            request: SubagentHydrationRequest {
+                focus: old_focus,
+                focus_generation: 4,
+                selection_generation: 3,
+                revision: 5,
+                selected_child: Some(child_agent_id.clone()),
+            },
+            list_status: SubagentReadStatus::Available,
+            children: vec![summary.clone()],
+            view_status: Some(SubagentReadStatus::Available),
+            view: Some(subagent_view(summary.clone())),
+        };
+
+        lock(&state).focused = Some(second_session.clone());
+        ui.accept_subagent_hydration(stale_result)
+            .await
+            .expect("stale view is ignored");
+        ui.sync_subagent_focus();
+        assert_eq!(
+            ui.subagent_focus.as_ref().map(|focus| &focus.session_id),
+            Some(&second_session)
+        );
+        assert!(!ui.subagent_inspector_open);
+        assert!(ui.subagent_selected.is_none());
+        assert!(ui.subagent_summaries.is_empty());
+
+        ui.subagent_inspector_open = true;
+        ui.subagent_selected = Some(child_agent_id.clone());
+        ui.subagent_selection_generation = 10;
+        ui.subagent_revision = 11;
+        let dismissed_result = SubagentHydrationResult {
+            request: SubagentHydrationRequest {
+                focus: ui.subagent_focus.clone().expect("focused session is live"),
+                focus_generation: ui.subagent_focus_generation,
+                selection_generation: 10,
+                revision: 11,
+                selected_child: Some(child_agent_id),
+            },
+            list_status: SubagentReadStatus::Available,
+            children: vec![summary.clone()],
+            view_status: Some(SubagentReadStatus::Available),
+            view: Some(subagent_view(summary)),
+        };
+        ui.dismiss_subagent_inspector();
+        ui.accept_subagent_hydration(dismissed_result)
+            .await
+            .expect("dismissed view is ignored");
+
+        let log = log.lock().expect("surface log lock");
+        assert!(log.subagent_views.is_empty());
+        assert!(log.subagent_closes >= 2);
+        assert!(log.subagent_candidates.last().is_some_and(Vec::is_empty));
+    }
+    #[cfg(feature = "tui")]
+    #[tokio::test]
+    async fn subagent_submission_is_silent_and_keeps_pending_inspector_mounted() {
+        let scope = Scope::new_root(ConfigDocument::new());
+        let session_id = SessionId::new("s-1");
+        let summary = subagent_summary();
+        let child_agent_id = summary.child_agent_id.clone();
+        let second = SubagentSummary {
+            child_agent_id: AgentId::new("child-2"),
+            ..summary.clone()
+        };
+        let state = Arc::new(Mutex::new(CliState::default()));
+        {
+            let mut state = lock(&state);
+            state.sessions.push(session_meta("s-1"));
+            state.focused = Some(session_id.clone());
+        }
+        let log = Arc::new(Mutex::new(SurfaceLog::default()));
+        let events = EventStreams::subscribe(&scope).expect("event subscriptions");
+        let scope_id = scope.id();
+        let mut ui = Ui::new(
+            scope,
+            Arc::clone(&state),
+            Arc::new(DrainControl::new()),
+            Box::new(InspectorSurface {
+                log: Arc::clone(&log),
+            }),
+            events,
+            Arc::new(ConfigResolutionContext::new(None)),
+        );
+        let focus = SubagentFocusKey {
+            session_id: session_id.clone(),
+            scope_id,
+        };
+        ui.live_session_scopes
+            .insert(session_id.clone(), LiveSessionScope::new(scope_id, 0));
+        ui.subagent_focus = Some(focus);
+        ui.subagent_focus_generation = 1;
+
+        ui.handle_line("/subagent child-1")
+            .await
+            .expect("child selection is submitted");
+        assert!(ui.subagent_inspector_open);
+        assert_eq!(ui.subagent_selected.as_ref(), Some(&child_agent_id));
+        ui.subagent_summaries = vec![summary, second.clone()];
+        ui.cycle_subagent_inspector(false);
+        assert_eq!(ui.subagent_selected.as_ref(), Some(&second.child_agent_id));
+        assert_eq!(
+            log.lock().expect("surface log lock").subagent_closes,
+            0,
+            "retargeting must keep the pending overlay mounted"
+        );
+        ui.dismiss_subagent_inspector();
+        ui.handle_line("/subagent child extra")
+            .await
+            .expect("malformed child command is handled privately");
+
+        assert_eq!(
+            lock(&state)
+                .history
+                .entries()
+                .iter()
+                .map(|entry| entry.as_ref())
+                .collect::<Vec<_>>(),
+            vec!["/subagent child-1", "/subagent child extra"]
+        );
+        let log = log.lock().expect("surface log lock");
+        assert!(log.echoes.is_empty());
+        assert_eq!(
+            log.subagent_begins,
+            vec![child_agent_id, second.child_agent_id]
+        );
+        assert_eq!(log.subagent_closes, 1);
+        assert!(log.writes.is_empty());
+        assert!(log
+            .private_writes
+            .iter()
+            .any(|message| message.contains("/subagent")));
+    }
+
+    #[cfg(feature = "tui")]
+    #[tokio::test]
+    async fn stale_inspector_result_preserves_authoritative_session_scope() {
+        let scope = Scope::new_root(ConfigDocument::new());
+        let session_id = SessionId::new("s-1");
+        let scope_id = scope.id();
+        let state = Arc::new(Mutex::new(CliState::default()));
+        {
+            let mut state = lock(&state);
+            state.sessions.push(session_meta("s-1"));
+            state.focused = Some(session_id.clone());
+        }
+        let log = Arc::new(Mutex::new(SurfaceLog::default()));
+        let events = EventStreams::subscribe(&scope).expect("event subscriptions");
+        let mut ui = Ui::new(
+            scope,
+            Arc::clone(&state),
+            Arc::new(DrainControl::new()),
+            Box::new(InspectorSurface {
+                log: Arc::clone(&log),
+            }),
+            events,
+            Arc::new(ConfigResolutionContext::new(None)),
+        );
+        let focus = SubagentFocusKey {
+            session_id: session_id.clone(),
+            scope_id,
+        };
+        let child_agent_id = subagent_summary().child_agent_id;
+        ui.live_session_scopes
+            .insert(session_id.clone(), LiveSessionScope::new(scope_id, 0));
+        ui.subagent_focus = Some(focus.clone());
+        ui.subagent_focus_generation = 4;
+        ui.subagent_selection_generation = 3;
+        ui.subagent_revision = 5;
+        ui.subagent_inspector_open = true;
+        ui.subagent_selected = Some(child_agent_id.clone());
+
+        ui.accept_subagent_hydration(SubagentHydrationResult {
+            request: SubagentHydrationRequest {
+                focus: focus.clone(),
+                focus_generation: 4,
+                selection_generation: 3,
+                revision: 5,
+                selected_child: Some(child_agent_id),
+            },
+            list_status: SubagentReadStatus::Stale,
+            children: Vec::new(),
+            view_status: Some(SubagentReadStatus::Stale),
+            view: None,
+        })
+        .await
+        .expect("stale result dismisses only the local inspector");
+
+        assert_eq!(ui.live_session_scopes.get(&session_id).map(|scope| scope.scope_id), Some(scope_id));
+        assert_eq!(ui.subagent_focus, Some(focus));
+        assert!(!ui.subagent_inspector_open);
+    }
+
+    #[cfg(feature = "tui")]
+    #[tokio::test]
+    async fn subagent_refresh_publishes_coalesced_snapshots_through_settlement() {
+        let scope = Scope::new_root(ConfigDocument::new());
+        let session_id = SessionId::new("s-1");
+        let scope_id = scope.id();
+        let mut running = subagent_summary();
+        running.running = true;
+        let settled = subagent_summary();
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let started = Arc::new(tokio::sync::Notify::new());
+        let controller = Arc::new(HistoryController {
+            messages: Vec::new(),
+            loaded: Mutex::new(Vec::new()),
+            live_scope: Mutex::new(Some(scope_id)),
+            scope_after_list: None,
+            subagents: Vec::new(),
+            subagent_views: HashMap::new(),
+            subagent_sequences: Some(Mutex::new(VecDeque::from([
+                vec![running.clone()],
+                vec![settled.clone()],
+            ]))),
+            subagent_list_gate: Some(Arc::clone(&gate)),
+            subagent_list_started: Some(Arc::clone(&started)),
+        });
+        let service: Arc<dyn SessionController> = controller;
+        let state = Arc::new(Mutex::new(CliState::default()));
+        {
+            let mut state = lock(&state);
+            state.sessions.push(session_meta("s-1"));
+            state.focused = Some(session_id.clone());
+        }
+        let log = Arc::new(Mutex::new(SurfaceLog::default()));
+        let events = EventStreams::subscribe(&scope).expect("event subscriptions");
+        let mut ui = Ui::new(
+            scope,
+            Arc::clone(&state),
+            Arc::new(DrainControl::new()),
+            Box::new(InspectorSurface {
+                log: Arc::clone(&log),
+            }),
+            events,
+            Arc::new(ConfigResolutionContext::new(None)),
+        );
+        let focus = SubagentFocusKey {
+            session_id: session_id.clone(),
+            scope_id,
+        };
+        ui.live_session_scopes
+            .insert(session_id.clone(), LiveSessionScope::new(scope_id, 0));
+        ui.subagent_focus = Some(focus);
+        ui.subagent_focus_generation = 2;
+        ui.subagent_selection_generation = 4;
+        let request_rx = ui.subagent_request_rx.take().expect("worker request receiver");
+        let result_tx = ui.subagent_result_tx.clone();
+        let worker = tokio::spawn(run_subagent_hydration_worker(
+            Some(service),
+            request_rx,
+            result_tx,
+        ));
+
+        ui.request_subagent_refresh();
+        tokio::time::timeout(std::time::Duration::from_secs(2), started.notified())
+            .await
+            .expect("first read starts");
+        ui.request_subagent_refresh();
+        gate.add_permits(1);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            ui.subagent_results.changed(),
+        )
+        .await
+        .expect("running snapshot arrives")
+        .expect("worker result channel stays open");
+        let first = ui
+            .subagent_results
+            .borrow_and_update()
+            .clone()
+            .expect("first hydration result");
+        assert_eq!(first.request.revision, 1);
+        ui.accept_subagent_hydration(first)
+            .await
+            .expect("older same-selection snapshot remains useful");
+        assert!(ui.subagent_summaries[0].running);
+        assert!(ui.subagent_recheck_at.is_some());
+
+        ui.recheck_running_subagents();
+        assert_eq!(ui.subagent_revision, 3);
+        tokio::time::timeout(std::time::Duration::from_secs(2), started.notified())
+            .await
+            .expect("coalesced read starts");
+        gate.add_permits(1);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            ui.subagent_results.changed(),
+        )
+        .await
+        .expect("settled snapshot arrives")
+        .expect("worker result channel stays open");
+        let second = ui
+            .subagent_results
+            .borrow_and_update()
+            .clone()
+            .expect("second hydration result");
+        assert_eq!(second.request.revision, 2);
+        ui.accept_subagent_hydration(second)
+            .await
+            .expect("settled same-selection snapshot applies");
+        assert!(!ui.subagent_summaries[0].running);
+        assert!(ui.subagent_recheck_at.is_none());
+        assert!(!log
+            .lock()
+            .expect("surface log lock")
+            .subagent_candidates
+            .last()
+            .expect("settled candidates publish")[0]
+            .running);
+
+        ui.subagent_request
+            .send_replace(SubagentHydrationCommand::Stop);
+        tokio::time::timeout(std::time::Duration::from_secs(2), worker)
+            .await
+            .expect("hydration worker stops")
+            .expect("hydration worker joins");
+    }
+
 }
 
 #[cfg(all(test, feature = "tui"))]

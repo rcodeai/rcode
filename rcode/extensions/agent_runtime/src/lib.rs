@@ -1,4 +1,5 @@
 mod checkpoint;
+mod child_display;
 mod commands;
 mod config;
 mod config_bindings;

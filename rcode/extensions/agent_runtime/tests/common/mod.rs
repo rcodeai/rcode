@@ -1389,6 +1389,22 @@ impl rcode_protocol::SessionLease for MemoryLease {
             .get(&(self.session_id.clone(), child_agent_id.clone()))
             .cloned())
     }
+    async fn list_child_conversations(&self) -> CoreResult<Option<Vec<ChildConversation>>> {
+        self.ensure_active()?;
+        let mut registrations: Vec<_> = self
+            .inner
+            .children
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|((session_id, _), _)| session_id == &self.session_id)
+            .map(|(_, registration)| registration.clone())
+            .collect();
+        registrations.sort_by(|left, right| {
+            left.child_agent_id.0.cmp(&right.child_agent_id.0)
+        });
+        Ok(Some(registrations))
+    }
 
     async fn release(&self) -> CoreResult<()> {
         let permit = self.permit.lock().unwrap().take();

@@ -2292,3 +2292,160 @@ fn turn_metrics_request_output_serde_is_additive_and_legacy_stream_output_stays_
     );
     assert_roundtrip(record);
 }
+
+#[test]
+fn child_display_dtos_are_safe_and_roundtrip() {
+    let thinking = ThinkingDisplay {
+        turn_id: TurnId::new("turn-child"),
+        text: "private reasoning shown only in display".to_string(),
+    };
+    let mut source = DialogMessage::assistant(
+        "answer",
+        vec![ToolCallRequest {
+            id: "private-call-id".to_string(),
+            name: "read_file".to_string(),
+            arguments: args(&[("path", json!("/private/credential"))]),
+        }],
+        42,
+    );
+    source.extra.insert(
+        THINKING_DISPLAY_KEY.to_string(),
+        serde_json::to_value(&thinking).expect("serialize thinking display"),
+    );
+    source.extra.insert(
+        PROVIDER_CONTINUATION_KEY.to_string(),
+        json!({"private": "continuation"}),
+    );
+    source
+        .extra
+        .insert("private_extension_data".to_string(), json!("hidden"));
+
+    let display = SubagentMessage::from_dialog(&source);
+    assert_eq!(display.role, Role::Assistant);
+    assert_eq!(display.content, "answer");
+    assert_eq!(display.tool_call_names, vec!["read_file"]);
+    assert_eq!(display.thinking, Some(thinking.clone()));
+    assert_eq!(display.anchor, None);
+    assert_roundtrip(display.clone());
+
+    let rendered = display.to_dialog();
+    assert_eq!(rendered.role, Role::Assistant);
+    assert_eq!(rendered.content, "answer");
+    assert_eq!(rendered.timestamp_ms, 0);
+    assert_eq!(rendered.tool_calls.len(), 1);
+    assert_eq!(rendered.tool_calls[0].id, "");
+    assert_eq!(rendered.tool_calls[0].name, "read_file");
+    assert!(rendered.tool_calls[0].arguments.is_empty());
+    assert_eq!(
+        serde_json::from_value::<ThinkingDisplay>(
+            rendered.extra[THINKING_DISPLAY_KEY].clone()
+        )
+        .expect("display thinking survives projection"),
+        thinking
+    );
+    assert_eq!(rendered.extra.len(), 1);
+    assert!(!rendered.extra.contains_key(PROVIDER_CONTINUATION_KEY));
+    assert!(!rendered.extra.contains_key("private_extension_data"));
+
+    let anchor = root_turn_display_anchor(TurnDisplayAnchorKind::ExecutionInput);
+    let mut task = DialogMessage::user("child task", 7);
+    task.extra.insert(
+        TURN_DISPLAY_ANCHOR_KEY.to_string(),
+        serde_json::to_value(&anchor).expect("serialize display anchor"),
+    );
+    let task_display = SubagentMessage::from_dialog(&task);
+    assert_eq!(task_display.anchor, Some(anchor.clone()));
+    assert_eq!(
+        task_display.to_dialog().turn_display_anchor(),
+        Some(anchor)
+    );
+
+    let mut invalid_anchor = DialogMessage::user("child task", 7);
+    invalid_anchor.extra.insert(
+        TURN_DISPLAY_ANCHOR_KEY.to_string(),
+        serde_json::to_value(root_turn_display_anchor(
+            TurnDisplayAnchorKind::FinalReply,
+        ))
+        .expect("serialize invalid display anchor"),
+    );
+    assert_eq!(
+        SubagentMessage::from_dialog(&invalid_anchor).anchor,
+        None,
+        "invalid message anchors are not projected"
+    );
+
+    let summary = SubagentSummary {
+        child_agent_id: AgentId::new("agent-child"),
+        parent_agent_id: AgentId::new("agent-parent"),
+        role: Some("writer".to_string()),
+        context_mode: ContextMode::ForkedSnapshot,
+        running: true,
+        task_summary: Some("Draft a concise report".to_string()),
+    };
+    let view = SubagentView {
+        summary: summary.clone(),
+        messages: vec![display.clone()],
+        live: vec![
+            SubagentActivity::Message(display),
+            SubagentActivity::Thinking("thinking fragment".to_string()),
+            SubagentActivity::Answer("answer fragment".to_string()),
+            SubagentActivity::Error("visible error".to_string()),
+            SubagentActivity::ToolStarted {
+                call_id: "call-1".to_string(),
+                name: "read_file".to_string(),
+            },
+            SubagentActivity::ToolChunk {
+                call_id: "call-1".to_string(),
+                stream: "stdout".to_string(),
+                text: "chunk".to_string(),
+            },
+            SubagentActivity::ToolCompleted {
+                call_id: "call-1".to_string(),
+                name: "read_file".to_string(),
+                is_error: false,
+                content: "result".to_string(),
+                truncated: true,
+                duration_ms: 10,
+                delegated: true,
+            },
+        ],
+        metrics: vec![sample_turn_metrics_view()],
+        truncated: false,
+    };
+    assert_roundtrip(summary);
+    assert_roundtrip(view);
+
+    let encoded_completion = serde_json::to_value(SubagentActivity::ToolCompleted {
+        call_id: "call-1".to_string(),
+        name: "read_file".to_string(),
+        is_error: false,
+        content: "result".to_string(),
+        truncated: true,
+        duration_ms: 10,
+        delegated: true,
+    })
+    .expect("serialize tool completion activity");
+    assert_eq!(encoded_completion["kind"], json!("tool_completed"));
+    assert_eq!(
+        encoded_completion["data"],
+        json!({
+            "call_id": "call-1",
+            "name": "read_file",
+            "is_error": false,
+            "content": "result",
+            "truncated": true,
+            "duration_ms": 10,
+            "delegated": true
+        })
+    );
+    let encoded_activity = serde_json::to_value(SubagentActivity::ToolStarted {
+        call_id: "call-1".to_string(),
+        name: "read_file".to_string(),
+    })
+    .expect("serialize tagged child activity");
+    assert_eq!(encoded_activity["kind"], json!("tool_started"));
+    assert_eq!(
+        encoded_activity["data"],
+        json!({"call_id": "call-1", "name": "read_file"})
+    );
+}

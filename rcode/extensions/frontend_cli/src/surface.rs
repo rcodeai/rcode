@@ -5,6 +5,8 @@ use async_trait::async_trait;
 use rcode_core::{CoreResult, ScopeId};
 use rcode_protocol::{CommandSpec, SessionId, SessionMeta, TurnId};
 #[cfg(feature = "tui")]
+use rcode_protocol::{AgentId, SubagentSummary, SubagentView};
+#[cfg(feature = "tui")]
 use rcode_protocol::{SessionReplay, TurnDisplayAnchor, TurnMetricsView};
 use std::collections::{HashMap, HashSet};
 #[cfg(feature = "tui")]
@@ -64,6 +66,12 @@ pub(crate) enum InputEvent {
     Quit,
     /// Cycle focus to the next known session (TUI session-tab shortcut).
     NextSession,
+    /// Cycles the locally selected child conversation in the TUI inspector
+    /// (`CLI-API-06`, `DIR-INV-07`).
+    SubagentCycle { backwards: bool },
+    /// Dismisses the local child inspector without submitting input
+    /// (`CLI-API-06`, `DIR-INV-07`).
+    SubagentClose,
 }
 
 /// Immutable, lock-guarded view of frontend state for surface synchronization.
@@ -331,4 +339,16 @@ pub(crate) trait Surface: Send {
     }
     /// Synchronizes session tabs, focus, and live configuration (TUI only; plain is a no-op).
     fn sync(&mut self, view: &UiView<'_>) -> CoreResult<()>;
+    #[cfg(feature = "tui")]
+    /// Supplies current-session child summaries for local dynamic completion (`CLI-API-06`).
+    fn set_subagents(&mut self, _children: &[SubagentSummary]) {}
+    #[cfg(feature = "tui")]
+    /// Mounts or retargets the private child inspector in its pending state (`CLI-API-06`).
+    fn begin_subagent(&mut self, _child_agent_id: &AgentId) {}
+    #[cfg(feature = "tui")]
+    /// Displays or refreshes the private child inspector (`CLI-API-06`, `DIR-INV-07`).
+    fn show_subagent(&mut self, _view: &SubagentView) {}
+    #[cfg(feature = "tui")]
+    /// Removes the private child inspector and its retained child content (`CLI-API-06`).
+    fn close_subagent(&mut self) {}
 }

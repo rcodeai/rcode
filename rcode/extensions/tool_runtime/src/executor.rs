@@ -13,11 +13,10 @@ use futures_util::stream::{self, StreamExt};
 use futures_util::pin_mut;
 use rcode_core::{CoreError, CoreResult, EventTopic, HookOutcome, Scope};
 use rcode_protocol::{
-    hooks, keys, topics, AgentId, SessionId, Tool, ToolBatchCompletedEvent, ToolBatchRequestedEvent,
-    ToolCallCompletedEvent, ToolCallRequest, ToolCallResult, ToolCallStartedEvent,
-    ToolErrorHookPayload, ToolExecuteHookPayload, ToolExecutor, ToolFeedback, ToolRegistry,
-    ToolResultHookPayload,
-    TurnId,
+    hooks, keys, topics, AgentId, ChildDisplayEvent, SessionId, Tool, ToolBatchCompletedEvent,
+    ToolBatchRequestedEvent, ToolCallCompletedEvent, ToolCallRequest, ToolCallResult,
+    ToolCallStartedEvent, ToolErrorHookPayload, ToolExecuteHookPayload, ToolExecutor,
+    ToolFeedback, ToolRegistry, ToolResultHookPayload, TurnId,
 };
 use serde_json::Value;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -343,17 +342,15 @@ impl ToolRuntimeExecutor {
         };
         let call = ToolCallRequest { id, name, arguments };
 
-        self.publish(
-            scope,
-            &topics::TOOL_CALL_STARTED,
-            ToolCallStartedEvent {
-                session_id: caller.session_id.clone(),
-                agent_id: caller.agent_id.clone(),
-                turn_id: caller.turn_id.clone(),
-                call: call.clone(),
-            },
-        )
-        .await;
+        let started_event = ToolCallStartedEvent {
+            session_id: caller.session_id.clone(),
+            agent_id: caller.agent_id.clone(),
+            turn_id: caller.turn_id.clone(),
+            call: call.clone(),
+        };
+        events::record_child_display(scope, ChildDisplayEvent::ToolStarted(&started_event));
+        self.publish(scope, &topics::TOOL_CALL_STARTED, started_event)
+            .await;
 
         // Effective inherited policy; every built-in tool re-checks its own boundaries too.
         let mut workspace_policy = match scope.get_inherited(&keys::WORKSPACE_POLICY) {
@@ -706,19 +703,17 @@ impl ToolRuntimeExecutor {
         feedback: ToolFeedback,
     ) {
         let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        self.publish(
-            scope,
-            &topics::TOOL_CALL_COMPLETED,
-            ToolCallCompletedEvent {
-                session_id: caller.session_id.clone(),
-                agent_id: caller.agent_id.clone(),
-                turn_id: caller.turn_id.clone(),
-                result,
-                duration_ms,
-                feedback,
-            },
-        )
-        .await;
+        let completed_event = ToolCallCompletedEvent {
+            session_id: caller.session_id.clone(),
+            agent_id: caller.agent_id.clone(),
+            turn_id: caller.turn_id.clone(),
+            result,
+            duration_ms,
+            feedback,
+        };
+        events::record_child_display(scope, ChildDisplayEvent::ToolCompleted(&completed_event));
+        self.publish(scope, &topics::TOOL_CALL_COMPLETED, completed_event)
+            .await;
     }
 
     async fn publish<T: Send + Sync + 'static>(

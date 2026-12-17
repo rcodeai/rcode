@@ -77,6 +77,8 @@ Read methods return their listed result shape directly. Business actions return 
 | `session.create` | Optional `title` (string), `metadata` (string-to-string object), and `directory` (string). A supplied directory must exist; relative paths resolve against the daemon process working directory, and omission defaults to it. | `OperationResult<SessionMeta>` with the created session's canonical absolute `directory`; creation does not change the daemon process working directory. |
 | `session.list` | None; use `{}` or omit `params`. | Existing `SessionMeta` array: active sessions from the controller, or stored sessions from the store when the controller is absent. Recorded directories are included when present. |
 | `session.stored.list` | Strict `{}`. | Array of `{ session_id: string, title: string | null }` safe projections. |
+| `session.subagents.list` | Required `session_id` (string); strict parameter object. | `SubagentSummary[]` for the current live session, including nested children. |
+| `session.subagents.view` | Required `session_id` and `child_agent_id` (strings); strict parameter object. | Display-only `SubagentView` for that child in the current live session, including inherited context and in-flight output. |
 | `session.attach` | Required `session_id` (string). | `OperationResult<{ session_id: string, title: string | null }>` for the attached session. |
 | `session.close` | Required `session_id` (string); optional `reason` (string). | `OperationResult<{ closed: boolean }>`; closes live session state only and does not delete stored data. |
 | `session.delete` | Required `session_id` (string) and `confirm: true` (JSON boolean). | `OperationResult<{ session_id, status: "deleted" \| "not_found" \| "closed_but_not_deleted", was_live: boolean }>`; deletion is a separate confirmed action from close. |
@@ -121,6 +123,21 @@ On successful discovery the producer commits the updated snapshot before attempt
 `session.close` closes only a currently live session and never deletes stored history. `session.delete` requires the JSON boolean `confirm: true` and performs confirmed durable deletion. If a live close succeeds but deletion does not, the result is `closed_but_not_deleted`: the actual `session.closed` event may exist, but no `session.deleted` event is emitted. Deleting a stored-only session does not emit `session.closed`. Only successful store deletion authorizes `session.deleted`; command output, a direct result, or an operation ID is not a substitute.
 
 To observe deletion, install a session selector containing `session.deleted` while that session is live, before closing/deleting it. On close, only this explicitly selected deletion entitlement can remain for that exact session ID, and it can receive only a later actual deletion event. A stored-only target cannot acquire a new live-session subscription; use the direct `session.delete` outcome and `session.stored.list` to resynchronize. `session.deleted` is never globally subscribable.
+
+#### Read-only subagent inspection
+
+`session.subagents.list` and `session.subagents.view` are explicit `Read` methods for a live session. They do not use a daemon focus: each request names its `session_id`. The list returns `SubagentSummary` rows, including nested children. The view returns a display-only `SubagentView` with the child summary, visible messages, live activity, turn metrics, and a `truncated` flag. These are direct read results, not `OperationResult`s.
+
+```json
+{"jsonrpc":"2.0","id":40,"method":"session.subagents.list","params":{"session_id":"sess-1"}}
+{"jsonrpc":"2.0","id":41,"method":"session.subagents.view","params":{"session_id":"sess-1","child_agent_id":"agent-2"}}
+```
+
+Both methods are fenced to the same live session incarnation before and after each read. If that session closes or is replaced during the read, or the child is unknown, stale, or unsupported, the request fails with a fixed RPC error rather than attaching to or redirecting to another session. A stored-only session must be explicitly attached with `session.attach` first. These reads do not execute a child, send child input, mutate session state, create an operation ID, or subscribe the connection.
+
+The returned conversation uses the same user-visible content as the CLI inspector, including inherited parent context and in-flight output. It is a snapshot: explicitly subscribe to `subagent.event` with `events.subscribe` for lifecycle hints, then call `session.subagents.list` or `session.subagents.view` again for a fresh view. Notifications are best-effort and are not a stream of ongoing transcript updates; the read methods do not subscribe or poll.
+
+Any peer accepted by the daemon can call these methods and read this user-visible content. The daemon does not authenticate peers or vary access by transport; protect the endpoint as you would the conversations it serves.
 
 #### Shared command RPC details
 

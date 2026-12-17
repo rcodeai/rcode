@@ -13,6 +13,7 @@ mod bus;
 mod bindings;
 mod checkpoint;
 mod commands;
+mod display;
 mod config;
 mod history;
 mod io;
