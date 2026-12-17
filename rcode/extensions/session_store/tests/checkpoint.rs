@@ -530,7 +530,13 @@ async fn memory_capture_restores_complete_state_and_histories() {
     let harness = setup(memory_document(None)).await;
     let first = SessionId::new("session-one");
     let second = SessionId::new("session-two");
-    let first_meta = rich_meta(&first, 100);
+    let mut first_meta = rich_meta(&first, 100);
+    first_meta
+        .metadata
+        .insert("model".to_string(), "vendor/model:vendor-deliberate-v2".to_string());
+    first_meta
+        .metadata
+        .insert("model_fallbacks".to_string(), "vendor-fallback/model:vendor-fast-v2".to_string());
     let second_meta = rich_meta(&second, 200);
     create_session(&harness.store, first_meta.clone()).await;
     create_session(&harness.store, second_meta.clone()).await;
@@ -557,6 +563,14 @@ async fn memory_capture_restores_complete_state_and_histories() {
     assert_eq!(view.sessions.len(), 2, "every process-local session is captured");
     assert_eq!(view.sessions[0].meta, first_meta);
     assert_eq!(view.sessions[1].meta, second_meta);
+    assert_eq!(
+        view.sessions[0].meta.metadata.get("model").map(String::as_str),
+        Some("vendor/model:vendor-deliberate-v2")
+    );
+    assert_eq!(
+        view.sessions[0].meta.metadata.get("model_fallbacks").map(String::as_str),
+        Some("vendor-fallback/model:vendor-fast-v2")
+    );
     assert!(view.sessions.iter().all(|session| session.files.is_empty()));
     let first_view = &view.sessions[0];
     assert_eq!(first_view.agents.len(), 2);

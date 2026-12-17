@@ -337,18 +337,20 @@ async fn spawn_custom_subagent_parses_model_and_forwards_overrides() {
         .contains("provider/model:thinking_level"));
     assert!(model_parameter.description.contains("suffix required"));
     assert!(model_parameter.description.contains("openai/gpt-4.1:high"));
-    assert!(model_parameter.description.contains("openai/gpt-4.1:default"));
-    assert!(model_parameter.description.contains("openai/gpt-4.1:auto"));
+    assert!(model_parameter
+        .description
+        .contains("openai/gpt-4.1:vendor-deliberate-v2"));
     assert_eq!(
         schema["properties"]["model"]["pattern"],
-        json!(r"^\s*[^/\s]+/[^\s]+:(?:none|minimal|low|medium|high|xhigh|max|default|auto)\s*$")
+        json!(r"^\s*[^/\s]+/[^\s]+:[^\s:,\x00-\x1f\x7f-\x9f]+\s*$")
     );
     assert_eq!(
         schema["properties"]["model"]["examples"],
         json!([
             "openai/gpt-4.1:high",
             "openai/gpt-4.1:default",
-            "openai/gpt-4.1:auto"
+            "openai/gpt-4.1:auto",
+            "openai/gpt-4.1:vendor-deliberate-v2"
         ])
     );
     let result = execute(
@@ -362,7 +364,7 @@ async fn spawn_custom_subagent_parses_model_and_forwards_overrides() {
                 "allowed_tools": ["read_file", "write_file"],
                 "resume_agent_id": "custom/resume:id",
                 "name": "custom child",
-                "model": "openai/gpt-4.1:high",
+                "model": "openai/gpt-4.1:vendor-deliberate-v2",
                 "system_prompt": "Follow the custom prompt.",
                 "max_iterations": 3
             }),
@@ -391,7 +393,10 @@ async fn spawn_custom_subagent_parses_model_and_forwards_overrides() {
     );
     assert_eq!(spec.provider_override.as_deref(), Some("openai"));
     assert_eq!(spec.model_override.as_deref(), Some("gpt-4.1"));
-    assert_eq!(spec.thinking_level, Some(ThinkingLevel::High));
+    assert_eq!(
+        spec.thinking_level,
+        Some(ThinkingLevel::Custom("vendor-deliberate-v2".to_string()))
+    );
     assert_eq!(
         spec.allowed_tools,
         Some(vec!["read_file".to_string(), "write_file".to_string()])

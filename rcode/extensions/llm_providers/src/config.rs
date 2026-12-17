@@ -709,7 +709,7 @@ mod tests {
                         "id": " model ",
                         "display_name": "Manual model",
                         "context_window": 128000,
-                        "thinking_levels": ["low", "high"],
+                        "thinking_levels": ["low", "high", "custom-effort", "LOW"],
                         "vision": true
                     }]
                 }
@@ -728,6 +728,8 @@ mod tests {
                 thinking_levels: Some(vec![
                     rcode_protocol::ThinkingLevel::Low,
                     rcode_protocol::ThinkingLevel::High,
+                    rcode_protocol::ThinkingLevel::Custom("custom-effort".to_string()),
+                    rcode_protocol::ThinkingLevel::Custom("LOW".to_string()),
                 ]),
                 vision: Some(true),
                 tool_calling: None,
@@ -736,10 +738,13 @@ mod tests {
     }
 
     #[test]
-    fn provider_model_config_rejects_unknown_fields_and_levels() {
+    fn provider_model_config_rejects_unknown_fields_and_invalid_levels() {
         for model in [
             json!({"id": "model", "unknown_metadata": true}),
-            json!({"id": "model", "thinking_levels": ["LOW"]}),
+            json!({"id": "model", "thinking_levels": [""]}),
+            json!({"id": "model", "thinking_levels": ["bad level"]}),
+            json!({"id": "model", "thinking_levels": ["bad:level"]}),
+            json!({"id": "model", "thinking_levels": ["bad,level"]}),
         ] {
             let config = json!({
                 "providers": {

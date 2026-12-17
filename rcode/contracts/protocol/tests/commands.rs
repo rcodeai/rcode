@@ -3196,6 +3196,242 @@ fn model_catalog_projection_drives_staged_and_provider_completion() {
 }
 
 #[test]
+fn model_catalog_projection_offers_custom_and_unknown_levels() {
+    let custom = r#"future"mode\fast"#;
+    let model = |id: &str, thinking_levels: Option<Vec<ThinkingLevel>>| ProviderModelInfo {
+        id: id.to_string(),
+        display_name: None,
+        context_window: None,
+        max_output_tokens: None,
+        thinking_levels,
+        vision: None,
+        tool_calling: None,
+    };
+    let catalog = model_catalog_completion_candidates(&ModelCatalogSnapshot {
+        providers: vec![ProviderModelCatalog {
+            provider_id: "north".to_string(),
+            status: ModelCatalogStatus::Available,
+            generation: Some(1),
+            models: vec![
+                model(
+                    "advertised",
+                    Some(vec![
+                        ThinkingLevel::Custom(custom.to_string()),
+                        ThinkingLevel::High,
+                        ThinkingLevel::Custom("deep".to_string()),
+                        ThinkingLevel::Custom(custom.to_string()),
+                    ]),
+                ),
+                model("empty", Some(Vec::new())),
+                model("absent", None),
+            ],
+            refreshed_at_ms: Some(1),
+        }],
+    });
+
+    let advertised = catalog
+        .specs
+        .iter()
+        .filter_map(|candidate| candidate.value.strip_prefix("north/advertised:"))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        advertised,
+        vec!["default", "auto", custom, "high", "deep"]
+    );
+    let custom_candidate = catalog
+        .specs
+        .iter()
+        .find(|candidate| candidate.value == format!("north/advertised:{custom}"))
+        .expect("the custom advertised level is projected");
+    assert_eq!(
+        custom_candidate.label,
+        format!("advertised ({custom})")
+    );
+    assert_eq!(
+        custom_candidate.description,
+        format!("north/advertised · thinking level: {custom}")
+    );
+
+    let built_in_levels = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+    for model_name in ["empty", "absent"] {
+        let prefix = format!("north/{model_name}:");
+        let levels = catalog
+            .specs
+            .iter()
+            .filter_map(|candidate| candidate.value.strip_prefix(&prefix))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            levels,
+            [
+                "default",
+                "auto",
+                "none",
+                "minimal",
+                "low",
+                "medium",
+                "high",
+                "xhigh",
+                "max",
+            ]
+        );
+        for level in built_in_levels {
+            let candidate = catalog
+                .specs
+                .iter()
+                .find(|candidate| candidate.value == format!("{prefix}{level}"))
+                .expect("each built-in level is suggested when support is unknown");
+            assert!(candidate.description.contains("support unknown"));
+        }
+        for alias in ["default", "auto"] {
+            let candidate = catalog
+                .specs
+                .iter()
+                .find(|candidate| candidate.value == format!("{prefix}{alias}"))
+                .expect("the aliases are always suggested");
+            assert!(!candidate.description.contains("support unknown"));
+        }
+    }
+}
+
+#[test]
+fn custom_thinking_levels_are_safely_replaced_in_staged_and_csv_completion() {
+    let custom = r#"future"mode\fast"#;
+    let target = format!("north/llm-星:{custom}");
+    let mut snapshot = completion_catalog();
+    snapshot.providers[1].models[0].thinking_levels =
+        Some(vec![ThinkingLevel::Custom(custom.to_string())]);
+    let catalog = model_catalog_completion_candidates(&snapshot);
+    let context = CommandCompletionContext::default();
+
+    let target_spec = command_spec(
+        "/target",
+        &[],
+        "/target <model>",
+        "select a model",
+        vec![arg_with_source(
+            "model",
+            CommandArgKind::Token,
+            CommandArgCardinality::Required,
+            Some(CommandCandidateSource::Context {
+                key: "model.specs".to_string(),
+            }),
+        )],
+    );
+    let input = "/target north/";
+    let staged = complete_input_with_catalog(
+        input,
+        input.len(),
+        std::slice::from_ref(&target_spec),
+        &context,
+        &[],
+        &catalog,
+    )
+    .expect("the model stage is available");
+    let model_stop = staged
+        .candidates
+        .iter()
+        .find(|candidate| candidate.insert_text == "north/llm-星:")
+        .expect("the model stage exposes the next segment");
+    let range = staged.replace_range.expect("the stage has a replacement range");
+    let staged_input = format!(
+        "{}{}{}",
+        &input[..range.0],
+        model_stop.insert_text,
+        &input[range.1..]
+    );
+    let level_input = staged_input.as_str();
+    let levels = complete_input_with_catalog(
+        level_input,
+        level_input.len(),
+        std::slice::from_ref(&target_spec),
+        &context,
+        &[],
+        &catalog,
+    )
+    .expect("the thinking level stage is available");
+    let custom_level = levels
+        .candidates
+        .iter()
+        .find(|candidate| candidate.label == format!("Star Model ({custom})"))
+        .expect("the custom level candidate is available");
+    assert_eq!(
+        custom_level.description,
+        format!("north/llm-星 · thinking level: {custom}")
+    );
+    let range = levels
+        .replace_range
+        .expect("the custom level has a replacement range");
+    let replaced = format!(
+        "{}{}{}",
+        &level_input[..range.0],
+        custom_level.insert_text,
+        &level_input[range.1..]
+    );
+    let invocation = parse_command(&replaced, std::slice::from_ref(&target_spec))
+        .expect("the safely encoded custom level strictly parses");
+    assert_eq!(invocation.arguments[0].value, target);
+    let parsed_model = rcode_protocol::ModelSpec::parse(&invocation.arguments[0].value)
+        .expect("the native custom level parses as a model spec");
+    assert_eq!(
+        parsed_model.thinking_level,
+        Some(ThinkingLevel::Custom(custom.to_string()))
+    );
+
+    let fallback_spec = command_spec(
+        "/fallbacks",
+        &[],
+        "/fallbacks <specs>",
+        "select fallback models",
+        vec![arg_with_source(
+            "specs",
+            CommandArgKind::Token,
+            CommandArgCardinality::Required,
+            Some(CommandCandidateSource::Context {
+                key: "model.specs.csv".to_string(),
+            }),
+        )],
+    );
+    let input = "/fallbacks north/old:default,north/llm-星:";
+    let levels = complete_input_with_catalog(
+        input,
+        input.len(),
+        std::slice::from_ref(&fallback_spec),
+        &context,
+        &[],
+        &catalog,
+    )
+    .expect("the CSV fallback level is available");
+    let custom_level = levels
+        .candidates
+        .iter()
+        .find(|candidate| candidate.label == format!("Star Model ({custom})"))
+        .expect("the custom CSV fallback level is available");
+    assert_eq!(
+        custom_level.description,
+        format!("north/llm-星 · thinking level: {custom}")
+    );
+    let range = levels
+        .replace_range
+        .expect("the custom CSV fallback level has a range");
+    let replaced = format!(
+        "{}{}{}",
+        &input[..range.0],
+        custom_level.insert_text,
+        &input[range.1..]
+    );
+    let invocation = parse_command(&replaced, &[fallback_spec])
+        .expect("the safely encoded CSV custom level strictly parses");
+    let parsed_models =
+        rcode_protocol::ModelSpec::parse_list(&invocation.arguments[0].value)
+            .expect("the CSV list preserves the custom level");
+    assert_eq!(parsed_models.len(), 2);
+    assert_eq!(
+        parsed_models[1].thinking_level,
+        Some(ThinkingLevel::Custom(custom.to_string()))
+    );
+}
+
+#[test]
 fn csv_completion_preserves_quoted_escaped_suffix_and_utf8_items() {
     let catalog = model_catalog_completion_candidates(&completion_catalog());
     let fallback_spec = command_spec_with_alternatives(

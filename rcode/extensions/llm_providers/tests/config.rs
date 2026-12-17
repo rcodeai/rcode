@@ -189,6 +189,32 @@ fn provider_entry_defaults_missing_inline_api_key() {
 }
 
 #[test]
+fn provider_model_thinking_levels_round_trip_custom_tokens_exactly() {
+    let entry: ProviderEntryConfig = serde_json::from_value(json!({
+        "kind": "openai",
+        "models": [{
+            "id": "model",
+            "thinking_levels": ["low", "vendor_effort", "LOW"]
+        }]
+    }))
+    .expect("deserialize custom model thinking levels");
+    assert_eq!(
+        entry.models[0].thinking_levels,
+        Some(vec![
+            rcode_protocol::ThinkingLevel::Low,
+            rcode_protocol::ThinkingLevel::Custom("vendor_effort".to_string()),
+            rcode_protocol::ThinkingLevel::Custom("LOW".to_string()),
+        ])
+    );
+
+    let serialized = serde_json::to_value(&entry).expect("serialize custom model thinking levels");
+    assert_eq!(
+        serialized["models"][0]["thinking_levels"],
+        json!(["low", "vendor_effort", "LOW"])
+    );
+}
+
+#[test]
 fn thinking_source_configuration_defaults_and_round_trips_supported_values() {
     assert_eq!(ThinkingSource::default(), ThinkingSource::LiveFirst);
 

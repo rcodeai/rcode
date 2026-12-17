@@ -6451,7 +6451,7 @@ async fn exercise_session_model_patch_contract(
         .expect("update model-patch metadata");
     assert_eq!(updated, initial_meta, "metadata update preserves the directory");
 
-    let updated_primary = test_model("updated/primary:default");
+    let updated_primary = test_model("updated/primary:vendor-deliberate-v2");
     let first = store
         .patch_session_model(
             &session,
@@ -6472,7 +6472,7 @@ async fn exercise_session_model_patch_contract(
 
     let updated_fallbacks = vec![
         test_model("updated/fallback:default"),
-        test_model("backup/fallback:default"),
+        test_model("backup/fallback:vendor-fast-v2"),
     ];
     let second = store
         .patch_session_model(
@@ -6566,6 +6566,14 @@ async fn jsonl_session_model_patches_preserve_disjoint_fields_and_noops() {
         &std::fs::read(&metadata_path).expect("read legacy metadata"),
     )
     .expect("decode legacy metadata");
+    assert_eq!(
+        stored_meta["metadata"]["model"].as_str(),
+        Some("updated/primary:vendor-deliberate-v2")
+    );
+    assert_eq!(
+        stored_meta["metadata"]["model_fallbacks"].as_str(),
+        Some("updated/fallback:default,backup/fallback:vendor-fast-v2")
+    );
     assert!(
         stored_meta.get("directory").is_none(),
         "legacy metadata remains without a directory field"

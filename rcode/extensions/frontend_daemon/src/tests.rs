@@ -9345,17 +9345,82 @@ impl RpcCatalogProducer {
 }
 
 fn rpc_catalog_model(id: &str, display_name: &str) -> ProviderModelInfo {
+    rpc_catalog_model_with_levels(id, display_name, None)
+}
+
+fn rpc_catalog_model_with_levels(
+    id: &str,
+    display_name: &str,
+    thinking_levels: Option<Vec<rcode_protocol::ThinkingLevel>>,
+) -> ProviderModelInfo {
     ProviderModelInfo {
         id: id.to_string(),
         display_name: Some(display_name.to_string()),
         context_window: Some(16_384),
         max_output_tokens: None,
-        thinking_levels: None,
+        thinking_levels,
         vision: None,
         tool_calling: None,
     }
 }
 
+struct RpcModelCompletionCommand {
+    spec: CommandSpec,
+}
+
+impl RpcModelCompletionCommand {
+    fn new() -> Self {
+        Self {
+            spec: CommandSpec {
+                name: "/model".to_string(),
+                aliases: Vec::new(),
+                usage: "/model <provider/model:level>".to_string(),
+                summary: "model completion fixture".to_string(),
+                grammar: CommandGrammar {
+                    alternatives: vec![CommandAlternative {
+                        arguments: vec![CommandArgSpec {
+                            name: "model".to_string(),
+                            kind: CommandArgKind::Token,
+                            cardinality: CommandArgCardinality::Required,
+                            candidate_source: Some(CommandCandidateSource::Context {
+                                key: "model.specs".to_string(),
+                            }),
+                        }],
+                        options: Vec::new(),
+                        input_policy: None,
+                    }],
+                },
+                input_policy: Default::default(),
+            },
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl SharedCommand for RpcModelCompletionCommand {
+    fn spec(&self) -> &CommandSpec {
+        &self.spec
+    }
+
+    fn kind(&self, _invocation: &CommandInvocation) -> CommandKind {
+        CommandKind::Query
+    }
+
+    async fn execute(
+        &self,
+        _scope: &Scope,
+        _operation: Option<OperationContext>,
+        _context: &CommandContext,
+        _invocation: &CommandInvocation,
+    ) -> CoreResult<CommandOutput> {
+        Ok(CommandOutput {
+            content: String::new(),
+            is_error: false,
+            extra: serde_json::Map::new(),
+            presentation: None,
+        })
+    }
+}
 #[async_trait::async_trait]
 impl ModelCatalogProducer for RpcCatalogProducer {
     fn snapshot(&self) -> ModelCatalogSnapshot {
@@ -9385,7 +9450,13 @@ impl ModelCatalogProducer for RpcCatalogProducer {
                 .expect("refresh fixture provider");
             provider.status = ModelCatalogStatus::Available;
             provider.generation = Some(3);
-            provider.models = vec![rpc_catalog_model("remote-model", "Remote Model")];
+            provider.models = vec![rpc_catalog_model_with_levels(
+                "remote-model",
+                "Remote Model",
+                Some(vec![rcode_protocol::ThinkingLevel::Custom(
+                    "balanced-plus".to_string(),
+                )]),
+            )];
             provider.refreshed_at_ms = Some(1);
             let update = ModelCatalogUpdatedEvent {
                 provider_id: provider.provider_id.clone(),
@@ -9439,6 +9510,13 @@ async fn catalog_rpcs_project_safe_rows_refresh_one_provider_and_publish_once() 
     };
     let scope = Scope::new_root(document(&config));
     let producer = install_rpc_catalog_fixture(&scope);
+    let registry = Arc::new(CommandRegistry::new());
+    registry
+        .register(Arc::new(RpcModelCompletionCommand::new()))
+        .expect("register model completion fixture");
+    scope
+        .register_service::<CommandRegistry>(registry)
+        .expect("register model completion registry");
     let extension = Arc::new(FrontendDaemonExtension::new());
     initialize_daemon(&extension, &scope).await;
     let addr = tcp_endpoint(extension.as_ref());
@@ -9496,6 +9574,31 @@ async fn catalog_rpcs_project_safe_rows_refresh_one_provider_and_publish_once() 
                 "context_window": 16384
             }]
         }])
+    );
+
+    let unknown_level_id = client
+        .send_request(
+            "command.complete",
+            json!({ "input": "/model provider-a/manual-model:" }),
+        )
+        .await;
+    let (unknown_level, notifications) = client.read_until_response(unknown_level_id).await;
+    assert!(notifications.is_empty());
+    let unknown_level_candidate = unknown_level["result"]["candidates"]
+        .as_array()
+        .expect("unknown-support completion candidates")
+        .iter()
+        .find(|candidate| {
+            candidate["insert_text"] == json!("provider-a/manual-model:high")
+        })
+        .expect("built-in level with unknown support");
+    assert_eq!(
+        unknown_level_candidate["description"],
+        json!("provider-a/manual-model · thinking level: high (support unknown)")
+    );
+    assert!(
+        producer.refreshes().is_empty(),
+        "completion does not refresh the model catalog"
     );
 
     let (subscription, notifications) = client
@@ -9575,6 +9678,30 @@ async fn catalog_rpcs_project_safe_rows_refresh_one_provider_and_publish_once() 
     assert!(notifications
         .iter()
         .all(|notification| notification["params"].get("session_id").is_none()));
+    let custom_level_id = client
+        .send_request(
+            "command.complete",
+            json!({ "input": "/model provider-b/remote-model:" }),
+        )
+        .await;
+    let (custom_level, notifications) = client.read_until_response(custom_level_id).await;
+    assert!(notifications.is_empty());
+    let custom_level_candidate = custom_level["result"]["candidates"]
+        .as_array()
+        .expect("custom-level completion candidates")
+        .iter()
+        .find(|candidate| {
+            candidate["insert_text"] == json!("provider-b/remote-model:balanced-plus")
+        })
+        .expect("advertised custom thinking level");
+    assert_eq!(
+        custom_level_candidate["description"],
+        json!("provider-b/remote-model · thinking level: balanced-plus")
+    );
+    assert_eq!(
+        custom_level_candidate["label"],
+        json!("Remote Model (balanced-plus)")
+    );
     producer.cancel_next_refresh();
     let cancelled_id = client
         .send_request("model.refresh", json!({"provider": "provider-b"}))

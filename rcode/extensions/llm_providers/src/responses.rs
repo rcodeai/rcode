@@ -456,16 +456,17 @@ fn request_body(
     if let Some(max_tokens) = req.max_tokens {
         body.insert("max_output_tokens".to_string(), json!(max_tokens));
     }
-    if let Some(level) = req.thinking_level {
+    if let Some(level) = req.thinking_level.as_ref() {
         let reasoning = match dialect {
             // LLM-API-03: enable a readable summary for explicitly enabled OpenAI thinking
             // levels; `ThinkingLevel::None` sends effort only.
-            ResponsesDialect::Openai if level != ThinkingLevel::None => {
+            ResponsesDialect::Openai if !matches!(level, ThinkingLevel::None) => {
                 json!({"effort": level.as_str(), "summary": "auto"})
             }
             ResponsesDialect::Openai => json!({"effort": level.as_str()}),
             ResponsesDialect::Deepseek => {
                 let effort = match level {
+                    ThinkingLevel::Custom(value) => value.as_str(),
                     ThinkingLevel::None => "none",
                     ThinkingLevel::Minimal | ThinkingLevel::Low => "low",
                     ThinkingLevel::Medium | ThinkingLevel::High => "high",

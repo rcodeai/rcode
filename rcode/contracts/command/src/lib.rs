@@ -253,18 +253,20 @@ fn append_provider_models(presentation: &mut Presentation, catalog: &ProviderMod
         }
         append_optional_u64(presentation, "Context window", model.context_window);
         append_optional_u64(presentation, "Max output tokens", model.max_output_tokens);
-        if let Some(levels) = &model.thinking_levels {
-            presentation.template.push_str("\n    Thinking levels: ");
-            if levels.is_empty() {
-                presentation.push_literal("none");
-            } else {
-                for (index, level) in levels.iter().enumerate() {
-                    if index > 0 {
-                        presentation.template.push_str(", ");
-                    }
-                    presentation.push_literal(thinking_level_label(*level));
+        presentation.template.push_str("\n    Thinking levels: ");
+        if let Some(levels) = model
+            .thinking_levels
+            .as_deref()
+            .filter(|levels| !levels.is_empty())
+        {
+            for (index, level) in levels.iter().enumerate() {
+                if index > 0 {
+                    presentation.template.push_str(", ");
                 }
+                presentation.push_literal(level.as_str());
             }
+        } else {
+            presentation.push_literal("support unknown");
         }
         append_optional_bool(presentation, "Vision", model.vision);
         append_optional_bool(presentation, "Tool calling", model.tool_calling);
@@ -289,17 +291,6 @@ fn append_optional_bool(presentation: &mut Presentation, label: &str, value: Opt
     }
 }
 
-fn thinking_level_label(level: rcode_protocol::ThinkingLevel) -> &'static str {
-    match level {
-        rcode_protocol::ThinkingLevel::None => "none",
-        rcode_protocol::ThinkingLevel::Minimal => "minimal",
-        rcode_protocol::ThinkingLevel::Low => "low",
-        rcode_protocol::ThinkingLevel::Medium => "medium",
-        rcode_protocol::ThinkingLevel::High => "high",
-        rcode_protocol::ThinkingLevel::Xhigh => "xhigh",
-        rcode_protocol::ThinkingLevel::Max => "max",
-    }
-}
 
 fn context_argument(
     name: &str,
@@ -888,6 +879,7 @@ mod tests {
                         thinking_levels: Some(vec![
                             rcode_protocol::ThinkingLevel::Low,
                             rcode_protocol::ThinkingLevel::High,
+                            rcode_protocol::ThinkingLevel::Custom("future{mode}".to_string()),
                         ]),
                         vision: Some(false),
                         tool_calling: Some(true),
@@ -898,6 +890,15 @@ mod tests {
                         context_window: None,
                         max_output_tokens: None,
                         thinking_levels: Some(Vec::new()),
+                        vision: None,
+                        tool_calling: None,
+                    },
+                    ProviderModelInfo {
+                        id: "unknown-model".to_string(),
+                        display_name: None,
+                        context_window: None,
+                        max_output_tokens: None,
+                        thinking_levels: None,
                         vision: None,
                         tool_calling: None,
                     },
@@ -915,18 +916,27 @@ mod tests {
         assert!(presentation.template.contains("provider{{literal}}"));
         assert!(presentation.template.contains("model{{literal}}"));
         assert!(presentation.template.contains("{{display}}"));
+        assert!(presentation.template.contains("future{{mode}}"));
         assert!(selected.content.contains("provider{literal}"));
         assert!(selected.content.contains("Model: model{literal}"));
         assert!(selected.content.contains("Display name: {display}"));
         assert!(selected.content.contains("Context window: 16384"));
         assert!(selected.content.contains("Max output tokens: 4096"));
-        assert!(selected.content.contains("Thinking levels: low, high"));
+        assert!(selected.content.contains("Thinking levels: low, high, future{mode}"));
         assert!(selected.content.contains("Vision: false"));
         assert!(selected.content.contains("Tool calling: true"));
-        assert!(!selected.content.to_ascii_lowercase().contains("unknown"));
-
-        let bare_model = selected.content.split("Model: bare-model").nth(1).unwrap();
-        assert!(bare_model.contains("Thinking levels: none"));
+        let bare_model = selected
+            .content
+            .split("Model: bare-model")
+            .nth(1)
+            .unwrap()
+            .split("\n  Model:")
+            .next()
+            .unwrap();
+        assert!(bare_model.contains("Thinking levels: support unknown"));
+        assert!(!bare_model.contains("Thinking levels: none"));
+        let unknown_model = selected.content.split("Model: unknown-model").nth(1).unwrap();
+        assert!(unknown_model.contains("Thinking levels: support unknown"));
         for absent_field in [
             "Display name:",
             "Context window:",
@@ -936,6 +946,7 @@ mod tests {
         ] {
             assert!(!bare_model.contains(absent_field));
         }
+
     }
 
     #[test]

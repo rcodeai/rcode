@@ -201,13 +201,46 @@ fn thinking_levels_and_model_specs_use_canonical_strings() {
         assert_eq!(level.as_str(), wire);
         assert_eq!(level.to_string(), wire);
         assert_eq!(wire.parse::<ThinkingLevel>().expect("parse thinking level"), level);
-        assert_eq!(serde_json::to_value(level).expect("serialize"), json!(wire));
+        assert_eq!(serde_json::to_value(&level).expect("serialize"), json!(wire));
         assert_roundtrip(level);
     }
-    assert!(matches!(
-        "invalid".parse::<ThinkingLevel>(),
-        Err(rcode_core::CoreError::Config(_))
-    ));
+
+    assert_eq!(ThinkingLevel::parse("default"), None);
+    assert_eq!(ThinkingLevel::parse("auto"), None);
+    assert!("default".parse::<ThinkingLevel>().is_err());
+    assert!("auto".parse::<ThinkingLevel>().is_err());
+    assert!(serde_json::from_value::<ThinkingLevel>(json!("default")).is_err());
+    let previously_rejected = "invalid".parse::<ThinkingLevel>().expect("parse custom level");
+    assert_eq!(
+        previously_rejected,
+        ThinkingLevel::Custom("invalid".to_string())
+    );
+    for invalid in [
+        "",
+        "has whitespace",
+        "tab\tvalue",
+        "line\nvalue",
+        "bad\0value",
+        "bad:value",
+        "bad,value",
+    ] {
+        assert_eq!(ThinkingLevel::parse(invalid), None, "invalid effort token: {invalid:?}");
+        assert!(
+            serde_json::to_value(ThinkingLevel::Custom(invalid.to_string())).is_err(),
+            "invalid custom effort must not serialize: {invalid:?}"
+        );
+        assert!(
+            serde_json::from_value::<ThinkingLevel>(json!(invalid)).is_err(),
+            "invalid effort token must not deserialize: {invalid:?}"
+        );
+    }
+    let custom_wire = "Reasoning-XL_v2";
+    let custom = ThinkingLevel::parse(custom_wire).expect("parse custom thinking level");
+    assert_eq!(custom, ThinkingLevel::Custom(custom_wire.to_string()));
+    assert_eq!(custom.as_str(), custom_wire);
+    assert_eq!(custom.to_string(), custom_wire);
+    assert_eq!(serde_json::to_value(&custom).expect("serialize custom"), json!(custom_wire));
+    assert_roundtrip(custom);
 
     let parsed = ModelSpec::parse(" openai/gpt-4.1:high ").expect("parse model target");
     assert_eq!(parsed.provider, "openai");
@@ -227,6 +260,23 @@ fn thinking_levels_and_model_specs_use_canonical_strings() {
     let explicit_none = ModelSpec::parse("openai/gpt-4.1:none").expect("parse explicit none");
     assert_eq!(explicit_none.thinking_level, Some(ThinkingLevel::None));
     assert_eq!(explicit_none.to_string(), "openai/gpt-4.1:none");
+
+    let custom_model = ModelSpec::parse("openai/gpt-4.1:bogus").expect("parse custom level");
+    assert_eq!(
+        custom_model.thinking_level,
+        Some(ThinkingLevel::Custom("bogus".to_string()))
+    );
+    assert_eq!(custom_model.to_string(), "openai/gpt-4.1:bogus");
+    assert_roundtrip(custom_model.clone());
+
+    let previously_rejected =
+        ModelSpec::parse("ollama/llama3:latest").expect("parse custom model suffix");
+    assert_eq!(previously_rejected.model, "llama3");
+    assert_eq!(
+        previously_rejected.thinking_level,
+        Some(ThinkingLevel::Custom("latest".to_string()))
+    );
+    assert_eq!(previously_rejected.to_string(), "ollama/llama3:latest");
 
     let tagged_model = ModelSpec::parse("ollama/llama3:8b:low").expect("parse tagged model");
     assert_eq!(tagged_model.model, "llama3:8b");
@@ -248,9 +298,9 @@ fn thinking_levels_and_model_specs_use_canonical_strings() {
         "open ai/model:high",
         "openai/gpt 4.1:high",
         "openai/gpt-4.1",
-        "openai/gpt-4.1:bogus",
         "openai/gpt-4.1:",
-        "ollama/llama3:latest",
+        "openai/gpt-4.1:bad level",
+        "openai/gpt-4.1:bad,level",
     ] {
         assert!(matches!(
             ModelSpec::parse(raw),
@@ -259,12 +309,12 @@ fn thinking_levels_and_model_specs_use_canonical_strings() {
     }
 
     let models = ModelSpec::parse_list(
-        " openai/gpt-4.1:high,anthropic/claude-sonnet-4:auto,ollama/llama3:8b:low,openai/org/gpt-4.1:none ",
+        " openai/gpt-4.1:high,anthropic/claude-sonnet-4:auto,ollama/llama3:8b:low,openai/org/gpt-4.1:none,openai/gpt-4.1:Reasoning-XL_v2 ",
     )
     .expect("parse model list");
     assert_eq!(
         ModelSpec::format_list(&models),
-        "openai/gpt-4.1:high,anthropic/claude-sonnet-4:default,ollama/llama3:8b:low,openai/org/gpt-4.1:none"
+        "openai/gpt-4.1:high,anthropic/claude-sonnet-4:default,ollama/llama3:8b:low,openai/org/gpt-4.1:none,openai/gpt-4.1:Reasoning-XL_v2"
     );
     assert!(ModelSpec::parse_list(" \t\n").expect("empty model list").is_empty());
     assert!(matches!(
@@ -281,8 +331,10 @@ fn thinking_levels_and_model_specs_use_canonical_strings() {
 fn session_model_config_roundtrips_and_maps_metadata() {
     let config = SessionModelConfig {
         primary: Some(ModelSpec::parse("openai/o3:high").expect("parse primary")),
-        fallbacks: ModelSpec::parse_list("anthropic/claude-sonnet-4:auto,ollama/llama3:8b:low")
-            .expect("parse fallbacks"),
+        fallbacks: ModelSpec::parse_list(
+            "anthropic/claude-sonnet-4:auto,ollama/llama3:8b:low,custom/model:reasoning-v2",
+        )
+        .expect("parse fallbacks"),
     };
     assert_roundtrip(config.clone());
 
@@ -290,7 +342,7 @@ fn session_model_config_roundtrips_and_maps_metadata() {
     metadata.insert(session_metadata_keys::MODEL.to_string(), "openai/o3:high".to_string());
     metadata.insert(
         session_metadata_keys::MODEL_FALLBACKS.to_string(),
-        "anthropic/claude-sonnet-4:default,ollama/llama3:8b:low".to_string(),
+        "anthropic/claude-sonnet-4:default,ollama/llama3:8b:low,custom/model:reasoning-v2".to_string(),
     );
     metadata.insert("origin".to_string(), "test".to_string());
     assert_eq!(SessionModelConfig::from_metadata(&metadata).expect("read model metadata"), config);
@@ -303,7 +355,7 @@ fn session_model_config_roundtrips_and_maps_metadata() {
     );
     assert_eq!(
         applied.get(session_metadata_keys::MODEL_FALLBACKS).map(String::as_str),
-        Some("anthropic/claude-sonnet-4:default,ollama/llama3:8b:low")
+        Some("anthropic/claude-sonnet-4:default,ollama/llama3:8b:low,custom/model:reasoning-v2")
     );
 
     let mut aliases = BTreeMap::new();

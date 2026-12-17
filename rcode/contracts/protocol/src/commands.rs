@@ -992,6 +992,17 @@ pub struct ModelCatalogCompletionCandidates {
     pub specs_csv: Vec<SegmentedCandidate>,
 }
 
+static BUILT_IN_THINKING_LEVELS: [ThinkingLevel; 7] = [
+    ThinkingLevel::None,
+    ThinkingLevel::Minimal,
+    ThinkingLevel::Low,
+    ThinkingLevel::Medium,
+    ThinkingLevel::High,
+    ThinkingLevel::Xhigh,
+    ThinkingLevel::Max,
+];
+
+
 /// Projects safe model-catalog fields into the shared completion sources.
 ///
 /// Providers without catalog rows receive only an intermediate `provider/` suggestion; model
@@ -1036,20 +1047,42 @@ pub fn model_catalog_completion_candidates(
             );
             let provider_id = safe_display_text(&provider.provider_id);
             let model_id = safe_display_text(&model.id);
-            let mut levels = vec!["default", "auto"];
-            if let Some(advertised) = &model.thinking_levels {
+            let usable_levels = model
+                .thinking_levels
+                .as_deref()
+                .filter(|levels| !levels.is_empty());
+            let mut levels = vec![("default", false), ("auto", false)];
+            if let Some(advertised) = usable_levels {
                 for level in advertised {
-                    let level = thinking_level_name(*level);
-                    if !levels.contains(&level) {
-                        levels.push(level);
+                    let level = level.as_str();
+                    if !levels.iter().any(|(candidate, _)| *candidate == level) {
+                        levels.push((level, false));
                     }
                 }
+            } else {
+                levels.extend(
+                    BUILT_IN_THINKING_LEVELS
+                        .iter()
+                        .map(|level| (level.as_str(), true)),
+                );
             }
 
-            for level in levels {
+            for (level, support_unknown) in levels {
+                let level_label = safe_display_text(level);
                 let value = format!("{}/{}:{}", provider.provider_id, model.id, level);
                 let provider_boundary = provider.provider_id.len() + 1;
                 let level_boundary = provider_boundary + model.id.len() + 1;
+                let description = if support_unknown {
+                    format!(
+                        "{}/{} · thinking level: {} (support unknown)",
+                        provider_id, model_id, level_label
+                    )
+                } else {
+                    format!(
+                        "{}/{} · thinking level: {}",
+                        provider_id, model_id, level_label
+                    )
+                };
                 candidates.specs.push(SegmentedCandidate {
                     value,
                     boundaries: vec![
@@ -1062,11 +1095,8 @@ pub fn model_catalog_completion_candidates(
                             description: "Choose a thinking level",
                         },
                     ],
-                    label: format!("{} ({})", display_name, level),
-                    description: format!(
-                        "{}/{} · thinking level: {}",
-                        provider_id, model_id, level
-                    ),
+                    label: format!("{} ({})", display_name, level_label),
+                    description,
                 });
             }
         }
@@ -1075,17 +1105,6 @@ pub fn model_catalog_completion_candidates(
     candidates
 }
 
-fn thinking_level_name(level: ThinkingLevel) -> &'static str {
-    match level {
-        ThinkingLevel::None => "none",
-        ThinkingLevel::Minimal => "minimal",
-        ThinkingLevel::Low => "low",
-        ThinkingLevel::Medium => "medium",
-        ThinkingLevel::High => "high",
-        ThinkingLevel::Xhigh => "xhigh",
-        ThinkingLevel::Max => "max",
-    }
-}
 
 
 /// Explicit data available to the pure command completion engine.

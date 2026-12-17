@@ -1847,10 +1847,18 @@ mod tests {
             vision: Some(false),
             tool_calling: None,
         }];
+        let mut empty_manual = model("empty-model", Some("Configured empty"), None);
+        empty_manual.thinking_levels = Some(Vec::new());
+        manual_entry.models.push(empty_manual);
+        let mut remote_z = model("z-model", Some("Remote"), Some(10));
+        remote_z.thinking_levels = Some(vec![ThinkingLevel::Low]);
+        let mut remote_empty = model("empty-model", Some("Remote empty"), None);
+        remote_empty.thinking_levels = Some(vec![ThinkingLevel::Medium]);
         let provider = FakeProvider::new(
             "manual",
             [FakeReply::Models(vec![
-                model("z-model", Some("Remote"), Some(10)),
+                remote_z,
+                remote_empty,
                 model("a-model", None, None),
             ])],
         );
@@ -1871,11 +1879,14 @@ mod tests {
         assert_eq!(snapshot.providers[1].provider_id, "manual");
         let models = &snapshot.providers[1].models;
         assert_eq!(models[0].id, "a-model");
-        assert_eq!(models[1].id, "z-model");
-        assert_eq!(models[1].display_name.as_deref(), Some("Configured"));
-        assert_eq!(models[1].context_window, Some(20));
-        assert_eq!(models[1].thinking_levels, Some(vec![ThinkingLevel::High]));
-        assert_eq!(models[1].vision, Some(false));
+        assert_eq!(models[1].id, "empty-model");
+        assert_eq!(models[1].display_name.as_deref(), Some("Configured empty"));
+        assert_eq!(models[1].thinking_levels, Some(vec![]));
+        assert_eq!(models[2].id, "z-model");
+        assert_eq!(models[2].display_name.as_deref(), Some("Configured"));
+        assert_eq!(models[2].context_window, Some(20));
+        assert_eq!(models[2].thinking_levels, Some(vec![ThinkingLevel::High]));
+        assert_eq!(models[2].vision, Some(false));
     }
     #[tokio::test]
     async fn manual_only_binding_notifies_watchers_but_noop_snapshot_does_not() {

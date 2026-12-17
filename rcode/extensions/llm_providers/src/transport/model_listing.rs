@@ -2,7 +2,7 @@
 use super::WireClient;
 use crate::external;
 use rcode_core::{CoreResult, Scope};
-use rcode_protocol::ProviderModelInfo;
+use rcode_protocol::{ProviderModelInfo, ThinkingLevel};
 use serde_json::Value;
 use std::collections::HashSet;
 
@@ -130,17 +130,38 @@ fn parse_models(
         } else {
             None
         };
+        let thinking_levels = parse_thinking_levels(object.get("thinking_levels"));
         models.push(ProviderModelInfo {
             id: id.to_string(),
             display_name,
             context_window: None,
             max_output_tokens: None,
-            thinking_levels: None,
+            thinking_levels,
             vision: None,
             tool_calling: None,
         });
     }
     Ok(models)
+}
+
+fn parse_thinking_levels(value: Option<&Value>) -> Option<Vec<ThinkingLevel>> {
+    let levels = value?.as_array()?;
+    let mut parsed = Vec::new();
+    for value in levels {
+        let Some(token) = value.as_str() else {
+            continue;
+        };
+        if matches!(token, "default" | "auto") {
+            continue;
+        }
+        let Some(level) = ThinkingLevel::parse(token) else {
+            continue;
+        };
+        if !parsed.contains(&level) {
+            parsed.push(level);
+        }
+    }
+    (!parsed.is_empty()).then_some(parsed)
 }
 
 fn valid_model_id(id: &str) -> bool {
@@ -268,6 +289,58 @@ mod tests {
     }
 
     #[test]
+    fn openai_and_anthropic_listings_preserve_explicit_thinking_levels() {
+        let models = parse_openai_model_list(
+            "openai",
+            br#"{"data":[{"id":"gpt-example","thinking_levels":["low","custom-effort","low","high","default","auto",3,"bad:token"],"display_name":"ignored","context_window":1234,"tool_calling":true}]}"#,
+        )
+        .expect("parse model list");
+        assert_eq!(
+            models[0].thinking_levels,
+            Some(vec![
+                ThinkingLevel::Low,
+                ThinkingLevel::Custom("custom-effort".to_string()),
+                ThinkingLevel::High,
+            ])
+        );
+        assert_eq!(models[0].display_name, None);
+        assert_eq!(models[0].context_window, None);
+        assert_eq!(models[0].tool_calling, None);
+
+        let page = parse_anthropic_model_page(
+            "anthropic",
+            br#"{"data":[{"id":"claude-example","display_name":"Claude","thinking_levels":["custom-mode","medium","custom-mode"]}],"has_more":false}"#,
+        )
+        .expect("parse Anthropic model page");
+        assert_eq!(
+            page.models[0].thinking_levels,
+            Some(vec![
+                ThinkingLevel::Custom("custom-mode".to_string()),
+                ThinkingLevel::Medium,
+            ])
+        );
+        assert_eq!(page.models[0].display_name.as_deref(), Some("Claude"));
+    }
+
+    #[test]
+    fn malformed_or_unusable_thinking_levels_convey_no_information() {
+        let models = parse_openai_model_list(
+            "openai",
+            br#"{"data":[{"id":"missing"},{"id":"null","thinking_levels":null},{"id":"malformed","thinking_levels":"low"},{"id":"empty","thinking_levels":[]},{"id":"aliases","thinking_levels":["default","auto"]},{"id":"invalid","thinking_levels":["bad:token","bad,token","bad token","\u0007"]},{"id":"mixed","thinking_levels":["default",3,"custom-mode","auto","custom-mode"]}]}"#,
+        )
+        .expect("parse model list");
+
+        for model in &models[..6] {
+            assert_eq!(model.thinking_levels, None, "model {}", model.id);
+        }
+        assert_eq!(
+            models[6].thinking_levels,
+            Some(vec![ThinkingLevel::Custom("custom-mode".to_string())])
+        );
+    }
+
+
+    #[test]
     fn empty_model_list_is_success_and_malformed_list_is_failure() {
         assert!(parse_openai_model_list("openai", br#"{"data":[]}"#)
             .expect("parse empty model list")
@@ -289,3 +362,4 @@ mod tests {
         ));
     }
 }
+

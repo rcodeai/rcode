@@ -745,6 +745,89 @@ async fn openai_sse_assembles_indexed_items_and_completed_terminal() {
 }
 
 #[tokio::test]
+async fn custom_thinking_effort_is_preserved_for_complete_and_stream_in_each_responses_dialect() {
+    const EFFORT: &str = "Provider-X";
+
+    for (dialect, provider_id, model, openai_summary) in [
+        (
+            ResponsesDialect::Openai,
+            "openai-custom-thinking",
+            "gpt-test",
+            true,
+        ),
+        (
+            ResponsesDialect::Deepseek,
+            "deepseek-custom-thinking",
+            "deepseek-flash",
+            false,
+        ),
+    ] {
+        let complete_terminal = terminal_response("resp_complete_custom", model, Vec::new());
+        let stream_terminal = terminal_response("resp_stream_custom", model, Vec::new());
+        let server = MockServer::start(vec![
+            Reply::json(complete_terminal),
+            Reply::sse(vec![
+                frame(
+                    "response.created",
+                    json!({
+                        "sequence_number": 0,
+                        "response": {
+                            "id": "resp_stream_custom",
+                            "model": model,
+                            "status": "in_progress",
+                            "output": [],
+                        },
+                    }),
+                ),
+                frame(
+                    "response.completed",
+                    json!({"sequence_number": 1, "response": stream_terminal}),
+                ),
+            ]),
+        ])
+        .await;
+        let provider = provider(&server, provider_id, dialect);
+        let scope = Scope::new_root(ConfigDocument::new());
+        let mut llm_request = request(
+            provider_id,
+            vec![DialogMessage::user("Think carefully", 1)],
+            tools(),
+        );
+        llm_request.model = model.to_string();
+        llm_request.thinking_level = Some(ThinkingLevel::Custom(EFFORT.to_string()));
+
+        provider
+            .complete(&scope, &llm_request)
+            .await
+            .expect("complete custom-effort Responses request");
+        let mut stream = provider
+            .stream(&scope, &llm_request)
+            .await
+            .expect("start custom-effort Responses stream");
+        let mut completed = false;
+        while let Some(event) = stream.next().await {
+            if let LlmStreamEvent::Completed(_) = event.expect("Responses stream event") {
+                completed = true;
+            }
+        }
+        assert!(completed, "Responses stream must complete");
+
+        let expected_reasoning = if openai_summary {
+            json!({"effort": EFFORT, "summary": "auto"})
+        } else {
+            json!({"effort": EFFORT})
+        };
+        let requests = server.requests();
+        assert_eq!(requests.len(), 2);
+        for (recorded, streaming) in requests.iter().zip([false, true]) {
+            let body = recorded.json();
+            assert_eq!(body["reasoning"], expected_reasoning);
+            assert_eq!(body["stream"], json!(streaming));
+        }
+    }
+}
+
+#[tokio::test]
 async fn openai_sse_streams_captured_reasoning_text_before_item_done() {
     const REASONING: &str = "Synthetic captured reasoning text.";
     const ENCRYPTED: &str = "synthetic-encrypted-reasoning-sentinel";

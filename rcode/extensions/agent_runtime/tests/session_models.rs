@@ -85,7 +85,7 @@ async fn sessions_without_model_overrides_follow_hot_reloaded_defaults_and_fallb
         let mut reloaded = config.clone();
         reloaded.default_provider = "reloaded-primary".to_string();
         reloaded.default_model = "model-b".to_string();
-        reloaded.fallback_models = vec!["fallback/fallback-model:low".to_string()];
+        reloaded.fallback_models = vec!["fallback/fallback-model:vendor-fast-v2".to_string()];
         let outcome = harness
             .root
             .config_store()
@@ -104,7 +104,10 @@ async fn sessions_without_model_overrides_follow_hot_reloaded_defaults_and_fallb
         let fallback_request = fallback.request(0);
         assert_eq!(fallback_request.provider, "fallback");
         assert_eq!(fallback_request.model, "fallback-model");
-        assert_eq!(fallback_request.thinking_level, Some(ThinkingLevel::Low));
+        assert_eq!(
+            fallback_request.thinking_level,
+            Some(ThinkingLevel::Custom("vendor-fast-v2".to_string()))
+        );
 
         let fallback_scope = fallback.scope(0);
         let turn_state: TurnState = fallback_scope
@@ -204,7 +207,7 @@ async fn metadata_updates_validate_sync_publish_and_apply_to_subsequent_turns() 
 
         let selected_patch = SessionModelPatch {
             primary: ModelFieldPatch::Set(
-                ModelSpec::parse("selected/selected-model:high")
+                ModelSpec::parse("selected/selected-model:vendor-deliberate-v2")
                     .expect("valid selected model"),
             ),
             fallbacks: ModelFieldPatch::Preserve,
@@ -252,7 +255,7 @@ async fn metadata_updates_validate_sync_publish_and_apply_to_subsequent_turns() 
         let mut expected = initial.clone();
         expected
             .metadata
-            .insert("model".to_string(), "selected/selected-model:high".to_string());
+            .insert("model".to_string(), "selected/selected-model:vendor-deliberate-v2".to_string());
         assert_eq!(updated, expected);
         assert_eq!(
             harness
@@ -278,7 +281,7 @@ async fn metadata_updates_validate_sync_publish_and_apply_to_subsequent_turns() 
                 &initial.session_id,
                 SessionModelPatch {
                     primary: ModelFieldPatch::Set(
-                        ModelSpec::parse("selected/selected-model:high")
+                        ModelSpec::parse("selected/selected-model:vendor-deliberate-v2")
                             .expect("valid selected model"),
                     ),
                     fallbacks: ModelFieldPatch::Preserve,
@@ -302,7 +305,10 @@ async fn metadata_updates_validate_sync_publish_and_apply_to_subsequent_turns() 
         let selected_request = selected.request(0);
         assert_eq!(selected_request.provider, "selected");
         assert_eq!(selected_request.model, "selected-model");
-        assert_eq!(selected_request.thinking_level, Some(ThinkingLevel::High));
+        assert_eq!(
+            selected_request.thinking_level,
+            Some(ThinkingLevel::Custom("vendor-deliberate-v2".to_string()))
+        );
         let selected_scope = selected.scope(0);
         let scoped_meta: SessionMeta = selected_scope
             .get_inherited(&keys::SESSION_META)

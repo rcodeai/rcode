@@ -493,8 +493,7 @@ pub struct SessionMeta {
 /// Supported reasoning / thinking effort levels.
 ///
 /// Spec: PROTO-API-01, PROTO-API-05
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ThinkingLevel {
     None,
     Minimal,
@@ -503,11 +502,25 @@ pub enum ThinkingLevel {
     High,
     Xhigh,
     Max,
+    Custom(String),
+}
+
+fn is_valid_custom_thinking_level(value: &str) -> bool {
+    !value.is_empty()
+        && !matches!(
+            value,
+            "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "default" | "auto"
+        )
+        && !value.chars().any(|character| {
+            character.is_whitespace()
+                || character.is_control()
+                || matches!(character, ':' | ',')
+        })
 }
 
 impl ThinkingLevel {
-    /// Returns the canonical lowercase representation of this level.
-    pub fn as_str(self) -> &'static str {
+    /// Returns the exact string representation of this level.
+    pub fn as_str(&self) -> &str {
         match self {
             Self::None => "none",
             Self::Minimal => "minimal",
@@ -516,7 +529,75 @@ impl ThinkingLevel {
             Self::High => "high",
             Self::Xhigh => "xhigh",
             Self::Max => "max",
+            Self::Custom(value) => value,
         }
+    }
+
+    /// Parses an explicit effort token, preserving valid custom spellings exactly.
+    ///
+    /// `default` and `auto` are model-target aliases rather than explicit thinking levels.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "none" => Some(Self::None),
+            "minimal" => Some(Self::Minimal),
+            "low" => Some(Self::Low),
+            "medium" => Some(Self::Medium),
+            "high" => Some(Self::High),
+            "xhigh" => Some(Self::Xhigh),
+            "max" => Some(Self::Max),
+            "default" | "auto" => None,
+            _ if is_valid_custom_thinking_level(value) => Some(Self::Custom(value.to_owned())),
+            _ => None,
+        }
+    }
+}
+
+impl Serialize for ThinkingLevel {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        if let Self::Custom(value) = self {
+            if !is_valid_custom_thinking_level(value) {
+                return Err(<S::Error as serde::ser::Error>::custom(
+                    "invalid thinking level",
+                ));
+            }
+        }
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for ThinkingLevel {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct ThinkingLevelVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for ThinkingLevelVisitor {
+            type Value = ThinkingLevel;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a valid thinking level string")
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                ThinkingLevel::parse(value).ok_or_else(|| E::custom("invalid thinking level"))
+            }
+
+            fn visit_string<E>(self, value: String) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                self.visit_str(&value)
+            }
+        }
+
+        deserializer.deserialize_str(ThinkingLevelVisitor)
     }
 }
 
@@ -530,16 +611,7 @@ impl std::str::FromStr for ThinkingLevel {
     type Err = CoreError;
 
     fn from_str(raw: &str) -> CoreResult<Self> {
-        match raw {
-            "none" => Ok(Self::None),
-            "minimal" => Ok(Self::Minimal),
-            "low" => Ok(Self::Low),
-            "medium" => Ok(Self::Medium),
-            "high" => Ok(Self::High),
-            "xhigh" => Ok(Self::Xhigh),
-            "max" => Ok(Self::Max),
-            _ => Err(CoreError::Config(format!("invalid thinking level '{raw}'"))),
-        }
+        Self::parse(raw).ok_or_else(|| CoreError::Config(format!("invalid thinking level '{raw}'")))
     }
 }
 
@@ -558,7 +630,7 @@ impl ModelSpec {
     /// Parses a complete `<provider>/<model>:<thinking_level>` model target.
     ///
     /// A colon in the model portion always introduces a thinking-level suffix. An empty or
-    /// unrecognized suffix is rejected rather than treated as part of the model ID. `default` and
+    /// malformed suffix is rejected rather than treated as part of the model ID. `default` and
     /// `auto` both select the provider's default thinking behavior.
     pub fn parse(raw: &str) -> CoreResult<Self> {
         let raw = raw.trim();
@@ -634,7 +706,7 @@ fn invalid_model_spec(raw: &str, reason: &str) -> CoreError {
 impl std::fmt::Display for ModelSpec {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(formatter, "{}/{}:", self.provider, self.model)?;
-        match self.thinking_level {
+        match self.thinking_level.as_ref() {
             Some(thinking_level) => write!(formatter, "{thinking_level}"),
             None => formatter.write_str("default"),
         }

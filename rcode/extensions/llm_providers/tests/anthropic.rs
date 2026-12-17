@@ -1845,6 +1845,84 @@ async fn thinking_level_maps_to_adaptive_effort() {
 }
 
 #[tokio::test]
+async fn custom_thinking_effort_is_preserved_for_complete_and_stream() {
+    const EFFORT: &str = "Provider-X";
+
+    let response = json!({
+        "id": "msg-custom-thinking",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude-test",
+        "content": [{"type": "text", "text": "ok"}],
+        "stop_reason": "end_turn",
+        "usage": {"input_tokens": 1, "output_tokens": 1},
+    });
+    let server = MockServer::start(vec![
+        Reply::json(response),
+        Reply::sse(vec![
+            frame(
+                "message_start",
+                json!({
+                    "type": "message_start",
+                    "message": {
+                        "id": "msg-custom-thinking-stream",
+                        "model": "claude-test",
+                        "usage": {"input_tokens": 1, "output_tokens": 1},
+                    },
+                }),
+            ),
+            block_start(0, json!({"type": "text", "text": ""})),
+            block_delta(0, json!({"type": "text_delta", "text": "ok"})),
+            block_stop(0),
+            frame(
+                "message_delta",
+                json!({
+                    "type": "message_delta",
+                    "delta": {"stop_reason": "end_turn"},
+                    "usage": {"output_tokens": 1},
+                }),
+            ),
+            frame("message_stop", json!({"type": "message_stop"})),
+        ]),
+    ])
+    .await;
+    let provider = provider(&server, &env());
+    let scope = Scope::new_root(ConfigDocument::new());
+
+    let mut complete_request = request(0);
+    complete_request.thinking_level = Some(ThinkingLevel::Custom(EFFORT.to_string()));
+    let complete = provider
+        .complete(&scope, &complete_request)
+        .await
+        .expect("complete custom-effort Anthropic request");
+    assert_eq!(complete.message.content, "ok");
+
+    let mut stream_request = request(0);
+    stream_request.thinking_level = Some(ThinkingLevel::Custom(EFFORT.to_string()));
+    let mut stream = provider
+        .stream(&scope, &stream_request)
+        .await
+        .expect("start custom-effort Anthropic stream");
+    let mut completed = false;
+    while let Some(event) = stream.next().await {
+        if let LlmStreamEvent::Completed(response) = event.expect("Anthropic stream event") {
+            assert_eq!(response.message.content, "ok");
+            completed = true;
+        }
+    }
+    assert!(completed, "Anthropic stream must complete");
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2);
+    for (recorded, streaming) in requests.iter().zip([false, true]) {
+        let body = recorded.json();
+        assert_eq!(body["thinking"], json!({"type": "adaptive"}));
+        assert_eq!(body["output_config"]["effort"], json!(EFFORT));
+        assert_eq!(body["stream"], json!(streaming));
+    }
+}
+
+#[tokio::test]
 async fn stream_error_events_omit_upstream_native_state() {
     let frames = vec![
         frame(

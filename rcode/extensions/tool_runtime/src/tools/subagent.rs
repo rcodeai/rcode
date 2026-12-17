@@ -30,11 +30,12 @@ const MODEL_ARGUMENT: &str = "model";
 const SYSTEM_PROMPT_ARGUMENT: &str = "system_prompt";
 const MAX_ITERATIONS_ARGUMENT: &str = "max_iterations";
 const MODEL_TARGET_PATTERN: &str =
-    r"^\s*[^/\s]+/[^\s]+:(?:none|minimal|low|medium|high|xhigh|max|default|auto)\s*$";
-const MODEL_TARGET_EXAMPLES: [&str; 3] = [
+    r"^\s*[^/\s]+/[^\s]+:[^\s:,\x00-\x1f\x7f-\x9f]+\s*$";
+const MODEL_TARGET_EXAMPLES: [&str; 4] = [
     "openai/gpt-4.1:high",
     "openai/gpt-4.1:default",
     "openai/gpt-4.1:auto",
+    "openai/gpt-4.1:vendor-deliberate-v2",
 ];
 const DEFAULT_CONTEXT_MODE: &str = "isolated";
 const CONTEXT_MODE_DESCRIPTION: &str =
@@ -277,7 +278,7 @@ impl Tool for SpawnCustomSubagentTool {
             name_parameter(),
             parameter(
                 MODEL_ARGUMENT,
-                "Optional model override in provider/model:thinking_level format (suffix required), e.g. openai/gpt-4.1:high, openai/gpt-4.1:default, or openai/gpt-4.1:auto",
+                "Optional model override in provider/model:thinking_level format (suffix required), e.g. openai/gpt-4.1:high, openai/gpt-4.1:default, openai/gpt-4.1:auto, or a provider-native level such as openai/gpt-4.1:vendor-deliberate-v2",
                 ParamType::String,
                 false,
                 None,

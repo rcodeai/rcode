@@ -284,6 +284,90 @@ fn fallback_command_descriptions_render_in_completion_popup() {
     assert!(thinking_modes.contains("off — hide provider thinking in the TUI"));
 }
 
+#[test]
+fn tui_model_completion_uses_shared_custom_and_unknown_support_projection() {
+    let config = CliConfig::default();
+    let (mut surface, _) = test_surface(&config, 100, 20);
+    let snapshot = rcode_protocol::ModelCatalogSnapshot {
+        providers: vec![rcode_protocol::ProviderModelCatalog {
+            provider_id: "acme".to_string(),
+            status: rcode_protocol::ModelCatalogStatus::Available,
+            generation: Some(1),
+            models: vec![
+                rcode_protocol::ProviderModelInfo {
+                    id: "reasoning".to_string(),
+                    display_name: Some("Reasoning".to_string()),
+                    context_window: None,
+                    max_output_tokens: None,
+                    thinking_levels: Some(vec![rcode_protocol::ThinkingLevel::Custom(
+                        "extended".to_string(),
+                    )]),
+                    vision: None,
+                    tool_calling: None,
+                },
+                rcode_protocol::ProviderModelInfo {
+                    id: "vision".to_string(),
+                    display_name: Some("Vision".to_string()),
+                    context_window: None,
+                    max_output_tokens: None,
+                    thinking_levels: None,
+                    vision: None,
+                    tool_calling: None,
+                },
+            ],
+            refreshed_at_ms: Some(1),
+        }],
+    };
+    surface.model.model_catalog = Arc::new(
+        rcode_protocol::model_catalog_completion_candidates(&snapshot),
+    );
+
+    surface.model.input = "/model acme/reasoning:".to_string();
+    surface.model.cursor = surface.model.input.chars().count();
+    let custom = surface
+        .model
+        .completion_popup()
+        .expect("custom model thinking completion");
+    assert!(custom.candidates.iter().any(|candidate| {
+        candidate.label == "Reasoning (extended)"
+            && candidate.description == "acme/reasoning · thinking level: extended"
+    }));
+    assert!(rendered(&draw_rows(&mut surface)).contains("Reasoning (extended)"));
+
+    surface.model.input = "/model acme/vision:".to_string();
+    surface.model.cursor = surface.model.input.chars().count();
+    let unknown = surface
+        .model
+        .completion_popup()
+        .expect("unknown model support completion");
+    assert!(unknown.candidates.iter().any(|candidate| {
+        candidate.label == "Vision (high)"
+            && candidate.description
+                == "acme/vision · thinking level: high (support unknown)"
+    }));
+    let high_index = unknown
+        .candidates
+        .iter()
+        .position(|candidate| candidate.label == "Vision (high)")
+        .expect("unknown-support candidate is available");
+    surface.model.selected_index = high_index;
+    let unknown_rows = draw_rows(&mut surface);
+    let visible_candidate_rows = unknown_rows
+        .iter()
+        .filter(|row| row.contains("Vision (high)") || row.contains("support unknown"))
+        .collect::<Vec<_>>();
+    assert!(
+        !visible_candidate_rows.is_empty(),
+        "selected unknown-support candidate is visible: {visible_candidate_rows:?}"
+    );
+    assert!(
+        rendered(&unknown_rows)
+            .contains("acme/vision · thinking level: high (support unknown)"),
+        "selected candidate cell is present in the popup viewport:\n{}",
+        rendered(&unknown_rows)
+    );
+}
+
 async fn process_inputs(
     surface: &mut TuiSurface<TestBackend>,
     sender: mpsc::UnboundedSender<TerminalInput>,

@@ -347,6 +347,7 @@ fn request_body(
             ThinkingLevel::Medium => Some("medium"),
             ThinkingLevel::High => Some("high"),
             ThinkingLevel::Xhigh | ThinkingLevel::Max => Some("max"),
+            ThinkingLevel::Custom(value) => Some(value.as_str()),
         };
         if let Some(effort) = effort {
             body.insert("thinking".to_string(), json!({ "type": "adaptive" }));

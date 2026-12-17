@@ -750,6 +750,73 @@ async fn reasoning_effort_maps_thinking_levels() {
 }
 
 #[tokio::test]
+async fn custom_thinking_effort_is_preserved_for_complete_and_stream_in_each_chat_dialect() {
+    const EFFORT: &str = "Provider-X";
+
+    let response = json!({
+        "id": "chatcmpl-custom-thinking",
+        "model": "gpt-test",
+        "choices": [{
+            "message": {"role": "assistant", "content": "ok", "tool_calls": []},
+            "finish_reason": "stop",
+        }],
+        "usage": {"prompt_tokens": 1, "completion_tokens": 1},
+    });
+    let mut replies = Vec::with_capacity(6);
+    for _ in 0..3 {
+        replies.push(Reply::json(response.clone()));
+        replies.push(Reply::sse(vec![
+            frame(json!({
+                "choices": [{
+                    "index": 0,
+                    "delta": {"content": "ok"},
+                    "finish_reason": "stop",
+                }],
+            })),
+            "data: [DONE]\n\n".to_string(),
+        ]));
+    }
+    let server = MockServer::start(replies).await;
+    let env = env();
+    let scope = Scope::new_root(ConfigDocument::new());
+
+    for chat_protocol in [None, Some("deepseek"), Some("kimi")] {
+        let provider = provider_with_chat(&server, &env, chat_protocol, None);
+        let mut complete_request = request(0);
+        complete_request.thinking_level =
+            Some(ThinkingLevel::Custom(EFFORT.to_string()));
+        let complete = provider
+            .complete(&scope, &complete_request)
+            .await
+            .expect("complete custom-effort Chat request");
+        assert_eq!(complete.message.content, "ok");
+
+        let mut stream_request = request(0);
+        stream_request.thinking_level =
+            Some(ThinkingLevel::Custom(EFFORT.to_string()));
+        let mut stream = provider
+            .stream(&scope, &stream_request)
+            .await
+            .expect("start custom-effort Chat stream");
+        let mut completed = false;
+        while let Some(event) = stream.next().await {
+            if let LlmStreamEvent::Completed(response) = event.expect("Chat stream event") {
+                assert_eq!(response.message.content, "ok");
+                completed = true;
+            }
+        }
+        assert!(completed, "Chat stream must complete");
+    }
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 6);
+    for (index, recorded) in requests.iter().enumerate() {
+        assert_eq!(recorded.json()["reasoning_effort"], json!(EFFORT));
+        assert_eq!(recorded.json()["stream"], json!(index % 2 == 1));
+    }
+}
+
+#[tokio::test]
 async fn transient_failures_retry_until_success() {
     let server = MockServer::start(vec![
         Reply::status(408),

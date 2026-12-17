@@ -369,6 +369,16 @@ fn prefix_bytes_are_domain_separated_canonical_and_exclude_only_transient_fields
         std::str::from_utf8(&bytes[DOMAIN.len()..]).expect("canonical projection is UTF-8"),
         r#"{"extra":{"a":{"nested":{"a":1,"b":2},"z":true},"z":[4,2]},"max_tokens":32,"messages":[{"content":"calculating","extra":{"a":{"nested":{"a":true,"z":[3,1]}},"z":{"a":2,"x":1}},"role":"assistant","tool_call_id":null,"tool_calls":[{"arguments":{"a":{"x":false,"y":true},"z":[2,1]},"id":"call-z","name":"zeta"},{"arguments":{},"id":"call-a","name":"alpha"}]},{"content":"failed","extra":{"tool_result_is_error":true},"role":"tool","tool_call_id":"call-z","tool_calls":[]}],"model":"model-x","provider":"provider.example","system_prompt":"system","temperature":0.25,"thinking_level":"high","tools":[{"description":"two parameters","name":"calculate","parameters":[{"default":{"a":[2,1],"z":1},"description":"first","name":"zeta","param_type":"string","required":true},{"default":null,"description":"second","name":"alpha","param_type":"integer","required":false}],"raw_json_schema":{"properties":{"alpha":{"type":"integer"},"zeta":{"type":"array"}},"type":"object"}}]}"#
     );
+    let mut custom_effort_request = request.clone();
+    custom_effort_request.thinking_level =
+        Some(ThinkingLevel::Custom("Reasoning-XL_v2".to_string()));
+    let custom_effort_bytes = native_continuation_prefix_bytes(&custom_effort_request, 2)
+        .expect("build custom-effort prefix preimage");
+    let custom_effort_projection: Value =
+        serde_json::from_slice(&custom_effort_bytes[DOMAIN.len()..])
+            .expect("deserialize custom-effort request projection");
+    assert_eq!(custom_effort_projection["thinking_level"], json!("Reasoning-XL_v2"));
+    assert_ne!(bytes, custom_effort_bytes);
 
     let different_map_insertion_order = prefix_request(true);
     assert_eq!(

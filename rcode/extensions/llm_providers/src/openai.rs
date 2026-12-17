@@ -432,6 +432,7 @@ fn prepare_request_body(
     }
     if let Some(level) = req.thinking_level.as_ref() {
         let effort = match level {
+            ThinkingLevel::Custom(value) => value.as_str(),
             ThinkingLevel::None => "none",
             ThinkingLevel::Minimal => "minimal",
             ThinkingLevel::Low => "low",
