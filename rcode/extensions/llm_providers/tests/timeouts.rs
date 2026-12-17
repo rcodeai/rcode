@@ -70,6 +70,7 @@ fn build_provider(
         ProviderSettings {
             base_url: format!("{}/v1", server.base_url()),
             chat_protocol: Some("generic".to_string()),
+            thinking_source: rcode_llm_providers::ThinkingSource::LiveFirst,
             native_context_scope: None,
             api_key: Some(ApiKeySource::Env(KEY_ENV.to_string())),
             default_timeout_ms,
@@ -100,6 +101,7 @@ fn build_diagnostic_provider(
                 server.base_url()
             ),
             chat_protocol: Some("generic".to_string()),
+            thinking_source: rcode_llm_providers::ThinkingSource::LiveFirst,
             native_context_scope: None,
             api_key: Some(ApiKeySource::Env(KEY_ENV.to_string())),
             default_timeout_ms,

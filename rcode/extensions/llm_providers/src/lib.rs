@@ -31,7 +31,7 @@ use transport::ObservedHttpClient;
 pub use anthropic::AnthropicProvider;
 pub use config::{
     ApiKeySource, EnvSource, LlmProvidersConfig, PromptCacheConfig, ProviderEntryConfig,
-    ProviderSettings, SystemEnv,
+    ProviderSettings, SystemEnv, ThinkingSource,
 };
 #[cfg(feature = "openai-compat")]
 pub use openai::OpenAiCompatProvider;
@@ -456,6 +456,7 @@ fn provider_settings(
     Ok(ProviderSettings {
         base_url,
         chat_protocol: entry.chat_protocol.clone(),
+        thinking_source: entry.thinking_source.unwrap_or_default(),
         native_context_scope: entry.native_context_scope.clone(),
         api_key,
         default_timeout_ms: entry.default_timeout_ms,
@@ -776,6 +777,8 @@ pub(crate) fn now_ms() -> u64 {
 mod tests {
     use super::{provider_kind_descriptor, provider_settings, LlmProvidersExtension};
     use crate::config::{ApiKeySource, EnvSource, ProviderEntryConfig};
+    #[cfg(feature = "openai")]
+    use crate::config::ThinkingSource;
     use rcode_core::{
         ConfigDocument, ConfigValidationPayload, Extension, HookOutcome, Scope,
         HOOK_CONFIG_VALIDATE,
@@ -795,6 +798,7 @@ mod tests {
         ProviderEntryConfig {
             kind: "openai".to_string(),
             chat_protocol: None,
+            thinking_source: None,
             native_context_scope: None,
             prompt_cache: None,
             auto_discover: None,
@@ -828,6 +832,22 @@ mod tests {
         assert_eq!(
             first.api_key.as_ref().and_then(ApiKeySource::env_name),
             second.api_key.as_ref().and_then(ApiKeySource::env_name)
+        );
+    }
+
+    #[cfg(feature = "openai")]
+    #[test]
+    fn provider_thinking_source_is_resolved_per_settings_snapshot() {
+        let live_first = provider_settings("live", &openai_entry()).expect("default settings");
+        let mut summary_entry = openai_entry();
+        summary_entry.thinking_source = Some(ThinkingSource::PreferSummary);
+        let prefer_summary =
+            provider_settings("summary", &summary_entry).expect("configured settings");
+
+        assert_eq!(live_first.thinking_source, ThinkingSource::LiveFirst);
+        assert_eq!(
+            prefer_summary.thinking_source,
+            ThinkingSource::PreferSummary
         );
     }
 

@@ -17,6 +17,7 @@ use rcode_core::{
 use rcode_llm_providers::{
     create_extension, LlmProvidersConfig, LlmProvidersExtension, PromptCacheConfig,
     ProviderEntryConfig,
+    ThinkingSource,
 };
 use rcode_protocol::{
     LlmEventStream, LlmProvider, LlmRequest, LlmResponse, ProviderRegistry,
@@ -60,6 +61,7 @@ fn entry(kind: &str, base_url: &str) -> ProviderEntryConfig {
     ProviderEntryConfig {
         kind: kind.to_string(),
         chat_protocol: None,
+        thinking_source: None,
         native_context_scope: None,
         prompt_cache: None,
         auto_discover: None,
@@ -210,6 +212,7 @@ async fn init_preserves_third_party_providers_and_reload_upserts_and_removes() {
         ProviderEntryConfig {
             kind: "openai".to_string(),
             chat_protocol: None,
+            thinking_source: None,
             native_context_scope: None,
             prompt_cache: None,
             auto_discover: None,
@@ -393,6 +396,7 @@ async fn startup_validation_rejects_invalid_configuration_before_activation() {
         ProviderEntryConfig {
             kind: "openai".to_string(),
             chat_protocol: None,
+            thinking_source: None,
             native_context_scope: None,
             prompt_cache: None,
             auto_discover: None,
@@ -439,6 +443,7 @@ async fn config_validate_rejects_unsupported_kinds_and_bad_timeouts() {
         ProviderEntryConfig {
             kind: "mystery".to_string(),
             chat_protocol: None,
+            thinking_source: None,
             native_context_scope: None,
             prompt_cache: None,
             auto_discover: None,
@@ -468,6 +473,7 @@ async fn config_validate_rejects_unsupported_kinds_and_bad_timeouts() {
         ProviderEntryConfig {
             kind: "openai".to_string(),
             chat_protocol: None,
+            thinking_source: None,
             native_context_scope: None,
             prompt_cache: None,
             auto_discover: None,
@@ -581,6 +587,7 @@ async fn config_validate_rejects_unsupported_kinds_and_bad_timeouts() {
             ProviderEntryConfig {
                 kind: "openai_compat".to_string(),
                 chat_protocol: None,
+                thinking_source: None,
                 native_context_scope: None,
                 prompt_cache: None,
                 auto_discover: None,
@@ -823,4 +830,45 @@ async fn shared_provider_extension_keeps_two_engine_owners_root_local() {
     );
     engine_b.shutdown().await.expect("shut down second engine");
     assert!(registry_b.get("provider-b").is_none());
+}
+
+#[tokio::test]
+async fn thinking_source_is_restricted_to_openai_responses() {
+    let extension = LlmProvidersExtension::with_env(environment()).expect("extension");
+    let scope = Scope::new_root(config(&[]));
+    initialize_llm_providers(&extension, &scope)
+        .await
+        .expect("initialize extension");
+
+    let openai = config(&[(
+        "openai",
+        ProviderEntryConfig {
+            thinking_source: Some(ThinkingSource::PreferSummary),
+            ..entry("openai", "http://127.0.0.1:9/v1")
+        },
+    )]);
+    scope
+        .config_store()
+        .propose_reload(&scope, openai)
+        .await
+        .expect("OpenAI Responses policy is accepted");
+
+    let anthropic = config(&[(
+        "anthropic",
+        ProviderEntryConfig {
+            thinking_source: Some(ThinkingSource::LiveFirst),
+            ..entry("anthropic", "http://127.0.0.1:9/v1")
+        },
+    )]);
+    let error = scope
+        .config_store()
+        .propose_reload(&scope, anthropic)
+        .await
+        .expect_err("explicit policy on a non-OpenAI kind is rejected");
+    match error {
+        CoreError::ConfigReloadRejected { reason } => {
+            assert!(reason.contains("thinking_source is only valid for kind"));
+        }
+        other => panic!("expected ConfigReloadRejected, got {other:?}"),
+    }
 }

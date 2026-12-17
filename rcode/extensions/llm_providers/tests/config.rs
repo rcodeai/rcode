@@ -2,6 +2,7 @@
 
 use rcode_llm_providers::{
     ApiKeySource, LlmProvidersConfig, PromptCacheConfig, ProviderEntryConfig, ProviderSettings,
+    ThinkingSource,
 };
 use secrecy::SecretString;
 use serde_json::json;
@@ -36,6 +37,7 @@ fn provider_settings_debug_redacts_keys_and_header_values() {
     let settings = ProviderSettings {
         base_url: "https://example.invalid/v1?token=query-secret".to_string(),
         chat_protocol: Some("deepseek".to_string()),
+        thinking_source: ThinkingSource::LiveFirst,
         native_context_scope: Some("private-native-scope".to_string()),
         api_key: Some(ApiKeySource::Secret(SecretString::from(
             "sk-inline-secret".to_string(),
@@ -63,6 +65,7 @@ fn provider_entry_debug_redacts_inline_api_key() {
     let api_key = "inline-provider-secret";
     let entry = ProviderEntryConfig {
         kind: "openai".to_string(),
+        thinking_source: None,
         chat_protocol: None,
         native_context_scope: Some("private-entry-scope".to_string()),
         prompt_cache: Some(PromptCacheConfig {
@@ -94,6 +97,7 @@ fn configuration_snapshots_store_env_names_not_plaintext_secrets() {
                 ProviderEntryConfig {
                     kind: "openai".to_string(),
                     chat_protocol: None,
+                    thinking_source: None,
                     native_context_scope: None,
                     prompt_cache: None,
                     auto_discover: None,
@@ -114,6 +118,7 @@ fn configuration_snapshots_store_env_names_not_plaintext_secrets() {
                 ProviderEntryConfig {
                     kind: "openai_compat".to_string(),
                     chat_protocol: Some("generic".to_string()),
+                    thinking_source: None,
                     native_context_scope: Some("local-account-scope".to_string()),
                     prompt_cache: None,
                     auto_discover: None,
@@ -175,11 +180,56 @@ fn provider_entry_defaults_missing_inline_api_key() {
         serde_json::from_value(json!({"kind": "openai"})).expect("deserialize old config");
     assert!(entry.api_key.is_none());
     assert!(entry.chat_protocol.is_none());
+    assert_eq!(entry.thinking_source, None);
     assert!(entry.native_context_scope.is_none());
     let serialized = serde_json::to_value(&entry).expect("serialize old provider config");
     assert!(serialized.get("chat_protocol").is_none());
     assert!(serialized.get("native_context_scope").is_none());
+    assert!(serialized.get("thinking_source").is_none());
 }
+
+#[test]
+fn thinking_source_configuration_defaults_and_round_trips_supported_values() {
+    assert_eq!(ThinkingSource::default(), ThinkingSource::LiveFirst);
+
+    let legacy: ProviderEntryConfig =
+        serde_json::from_value(json!({"kind": "openai"})).expect("deserialize old config");
+    assert_eq!(legacy.thinking_source, None);
+    let null: ProviderEntryConfig = serde_json::from_value(json!({
+        "kind": "openai",
+        "thinking_source": null
+    }))
+    .expect("deserialize null policy");
+    assert_eq!(null.thinking_source, None);
+
+    for (value, expected) in [
+        ("live_first", ThinkingSource::LiveFirst),
+        ("prefer_summary", ThinkingSource::PreferSummary),
+    ] {
+        let entry: ProviderEntryConfig = serde_json::from_value(json!({
+            "kind": "openai",
+            "thinking_source": value
+        }))
+        .expect("deserialize supported policy");
+        assert_eq!(entry.thinking_source, Some(expected));
+        assert_eq!(
+            serde_json::to_value(&entry).expect("serialize policy")["thinking_source"],
+            json!(value)
+        );
+    }
+
+    for invalid in ["live", "LiveFirst", "summary", ""] {
+        assert!(
+            serde_json::from_value::<ProviderEntryConfig>(json!({
+                "kind": "openai",
+                "thinking_source": invalid
+            }))
+            .is_err(),
+            "unsupported policy must be rejected: {invalid}"
+        );
+    }
+}
+
 #[test]
 fn prompt_cache_configuration_is_optional_strict_and_defaults_writes_off() {
     let legacy: ProviderEntryConfig =

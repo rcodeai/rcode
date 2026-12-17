@@ -15,7 +15,7 @@ use crate::transport::{
     AuthStyle, BuiltinModelDiscovery, DiagnosticPolicy, DiscoveryCredential, ObservedHttpClient,
     RedirectMode, WireClient, parse_openai_model_list,
 };
-use crate::{external, now_ms};
+use crate::{external, now_ms, ThinkingSource};
 use rcode_core::{CoreResult, Scope};
 use rcode_protocol::{
     native_continuation_prefix_bytes, DialogMessage, LlmEventStream, LlmPromptCacheResponse,
@@ -28,7 +28,7 @@ use rcode_protocol::{
 };
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::ops::Range;
 use std::sync::Arc;
@@ -63,6 +63,7 @@ pub struct ResponsesProvider {
     wire: WireClient,
     dialect: ResponsesDialect,
     continuation: Option<NativeContinuationCapability>,
+    thinking_source: ThinkingSource,
 }
 
 impl ResponsesProvider {
@@ -92,6 +93,7 @@ impl ResponsesProvider {
         prompt_cache: Option<PromptCacheConfig>,
     ) -> CoreResult<Self> {
         let provider_id = provider_id.into();
+        let thinking_source = settings.thinking_source;
         let continuation = match settings.native_context_scope.as_deref() {
             Some(scope) if scope.trim().is_empty() => {
                 return Err(external(format!(
@@ -127,6 +129,7 @@ impl ResponsesProvider {
             wire,
             dialect,
             continuation,
+            thinking_source,
         })
     }
 
@@ -190,6 +193,7 @@ impl ResponsesProvider {
                         continuation.as_ref(),
                         response,
                         None,
+                        None,
                     )
                     .map(|parsed| parsed.response)
                 },
@@ -238,6 +242,7 @@ impl ResponsesProvider {
             ResponsesAssembler::new(
                 self.wire.provider_id().to_string(),
                 self.dialect,
+                self.thinking_source,
                 continuation,
                 approval,
             ),
@@ -756,7 +761,7 @@ fn validate_continuation(
             "{provider_id} received native continuation payload that is not an output-item array"
         ))
     })?;
-    let projection = project_output(provider_id, dialect, items, true, true)?;
+    let projection = project_output(provider_id, dialect, items, true, true, None)?;
     if projection.text != message.content || projection.tool_calls != message.tool_calls {
         return Err(external(format!(
             "{provider_id} native continuation does not match the assistant content and tool calls"
@@ -813,6 +818,12 @@ struct OutputProjection {
     items: Vec<OutputItemProjection>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReasoningSource {
+    Summary,
+    ReasoningText,
+}
+
 #[derive(Default)]
 struct OutputItemProjection {
     id: Option<String>,
@@ -821,8 +832,13 @@ struct OutputItemProjection {
     name: Option<String>,
     text: String,
     thinking: String,
+    summary: String,
+    summary_parts: Vec<Range<usize>>,
+    reasoning_text: String,
+    reasoning_text_parts: Vec<Range<usize>>,
     text_parts: Vec<Range<usize>>,
     thinking_parts: Vec<Range<usize>>,
+    reasoning_source: Option<ReasoningSource>,
     arguments: Option<String>,
 }
 
@@ -832,6 +848,7 @@ fn project_output(
     items: &[Value],
     parse_calls: bool,
     completed: bool,
+    selected_sources: Option<&BTreeMap<u64, StreamItem>>,
 ) -> CoreResult<OutputProjection> {
     let mut output = OutputProjection {
         text: String::new(),
@@ -937,8 +954,36 @@ fn project_output(
                 )));
             }
         }
+        if kind == "reasoning" && dialect.is_openai() {
+            let index = u64::try_from(index).ok();
+            projection.reasoning_source = index
+                .and_then(|index| {
+                    selected_sources.and_then(|sources| {
+                        sources
+                            .get(&index)
+                            .and_then(|item| item.reasoning_source)
+                    })
+                })
+                .or_else(|| {
+                    if !projection.summary.is_empty() {
+                        Some(ReasoningSource::Summary)
+                    } else if !projection.reasoning_text.is_empty() {
+                        Some(ReasoningSource::ReasoningText)
+                    } else {
+                        None
+                    }
+                });
+            match projection.reasoning_source {
+                Some(ReasoningSource::Summary) => output.thinking.push_str(&projection.summary),
+                Some(ReasoningSource::ReasoningText) => {
+                    output.thinking.push_str(&projection.reasoning_text)
+                }
+                None => {}
+            }
+        } else {
+            output.thinking.push_str(&projection.thinking);
+        }
         output.text.push_str(&projection.text);
-        output.thinking.push_str(&projection.thinking);
         output.items.push(projection);
     }
     if parse_calls {
@@ -1075,9 +1120,37 @@ fn project_reasoning_item(
                         "text",
                         "OpenAI reasoning summary part",
                     )?;
-                    let start = projection.thinking.len();
-                    projection.thinking.push_str(text);
-                    projection.thinking_parts.push(start..projection.thinking.len());
+                    let start = projection.summary.len();
+                    projection.summary.push_str(text);
+                    projection.summary_parts.push(start..projection.summary.len());
+                }
+            }
+            if let Some(content) = item.get("content").filter(|value| !value.is_null()) {
+                let content = content.as_array().ok_or_else(|| {
+                    external(format!(
+                        "{provider_id} returned OpenAI reasoning content that is not an array"
+                    ))
+                })?;
+                for (index, part) in content.iter().enumerate() {
+                    if !part.is_object() {
+                        return Err(external(format!(
+                            "{provider_id} returned non-object OpenAI reasoning content part #{index}"
+                        )));
+                    }
+                    let kind =
+                        required_string(provider_id, part, "type", "OpenAI reasoning content part")?;
+                    if kind != "reasoning_text" {
+                        return Err(external(format!(
+                            "{provider_id} returned unsupported OpenAI reasoning content type '{kind}'"
+                        )));
+                    }
+                    let text =
+                        required_string(provider_id, part, "text", "OpenAI reasoning text")?;
+                    let start = projection.reasoning_text.len();
+                    projection.reasoning_text.push_str(text);
+                    projection
+                        .reasoning_text_parts
+                        .push(start..projection.reasoning_text.len());
                 }
             }
         }
@@ -1174,6 +1247,7 @@ fn parse_terminal_response(
     continuation: Option<&ContinuationContext>,
     response: Value,
     expected_status: Option<&str>,
+    selected_sources: Option<&BTreeMap<u64, StreamItem>>,
 ) -> CoreResult<ParsedResponse> {
     if !response.is_object() {
         return Err(external(format!(
@@ -1234,7 +1308,14 @@ fn parse_terminal_response(
         }
     };
 
-    let mut projection = project_output(provider_id, dialect, output, parse_calls, status == "completed")?;
+    let mut projection = project_output(
+        provider_id,
+        dialect,
+        output,
+        parse_calls,
+        status == "completed",
+        selected_sources,
+    )?;
     if status == "completed"
         && continuation.is_none()
         && !projection.tool_calls.is_empty()
@@ -1454,6 +1535,13 @@ fn optional_u64(
     }
 }
 
+#[derive(Clone, Copy)]
+enum TextChannel {
+    Output,
+    Thinking,
+    OpenaiReasoningText,
+}
+
 struct StreamItem {
     id: Option<String>,
     kind: Option<String>,
@@ -1461,9 +1549,12 @@ struct StreamItem {
     name: Option<String>,
     text_parts: BTreeMap<u64, String>,
     thinking_parts: BTreeMap<u64, String>,
+    reasoning_text_parts: BTreeMap<u64, String>,
     arguments: String,
     text_done: BTreeMap<u64, String>,
     thinking_done: BTreeMap<u64, String>,
+    reasoning_text_done: BTreeMap<u64, String>,
+    reasoning_source: Option<ReasoningSource>,
     arguments_done: Option<String>,
     complete_item: Option<Value>,
 }
@@ -1477,21 +1568,35 @@ impl Default for StreamItem {
             name: None,
             text_parts: BTreeMap::new(),
             thinking_parts: BTreeMap::new(),
+            reasoning_text_parts: BTreeMap::new(),
             arguments: String::new(),
             text_done: BTreeMap::new(),
             thinking_done: BTreeMap::new(),
+            reasoning_text_done: BTreeMap::new(),
+            reasoning_source: None,
             arguments_done: None,
             complete_item: None,
         }
     }
 }
 
+enum BufferedDelta {
+    Reasoning {
+        output_index: u64,
+        source: ReasoningSource,
+        text: String,
+    },
+    Visible(AssembledDelta),
+}
+
 struct ResponsesAssembler {
     provider_id: String,
     dialect: ResponsesDialect,
+    thinking_source: ThinkingSource,
     continuation: Option<ContinuationContext>,
     items: BTreeMap<u64, StreamItem>,
     item_indices: HashMap<String, u64>,
+    buffered_deltas: VecDeque<BufferedDelta>,
     next_index: u64,
     response_id: Option<String>,
     model: Option<String>,
@@ -1507,15 +1612,18 @@ impl ResponsesAssembler {
     fn new(
         provider_id: String,
         dialect: ResponsesDialect,
+        thinking_source: ThinkingSource,
         continuation: Option<ContinuationContext>,
         approval: Option<PromptCacheStreamApproval>,
     ) -> Self {
         Self {
             provider_id,
             dialect,
+            thinking_source,
             continuation,
             items: BTreeMap::new(),
             item_indices: HashMap::new(),
+            buffered_deltas: VecDeque::new(),
             next_index: 0,
             response_id: None,
             model: None,
@@ -1666,11 +1774,12 @@ impl ResponsesAssembler {
         Ok(index)
     }
 
-    fn text_part_index(&self, value: &Value, thinking: bool) -> CoreResult<u64> {
-        let field = if thinking && self.dialect.is_openai() {
-            "summary_index"
-        } else {
-            "content_index"
+    fn text_part_index(&self, value: &Value, channel: TextChannel) -> CoreResult<u64> {
+        let field = match channel {
+            TextChannel::Thinking if self.dialect.is_openai() => "summary_index",
+            TextChannel::Output | TextChannel::Thinking | TextChannel::OpenaiReasoningText => {
+                "content_index"
+            }
         };
         match optional_u64(
             &self.provider_id,
@@ -1685,6 +1794,175 @@ impl ResponsesAssembler {
                 self.provider_id
             ))),
         }
+    }
+
+    fn queue_visible_delta(&mut self, delta: AssembledDelta) -> Vec<AssembledDelta> {
+        if matches!(
+            &delta,
+            AssembledDelta::Text(text) | AssembledDelta::Thinking(text) if text.is_empty()
+        ) {
+            return Vec::new();
+        }
+        if self.buffered_deltas.is_empty() {
+            return vec![delta];
+        }
+        self.buffered_deltas.push_back(BufferedDelta::Visible(delta));
+        self.drain_buffered_deltas()
+    }
+
+    fn reasoning_delta(
+        &mut self,
+        output_index: u64,
+        source: ReasoningSource,
+        text: &str,
+    ) -> Vec<AssembledDelta> {
+        if text.is_empty() {
+            return Vec::new();
+        }
+        if !self.dialect.is_openai() {
+            return vec![AssembledDelta::Thinking(text.to_string())];
+        }
+
+        let promote_summary = self.thinking_source == ThinkingSource::PreferSummary
+            && source == ReasoningSource::Summary
+            && self
+                .items
+                .get(&output_index)
+                .is_some_and(|item| item.reasoning_source.is_none())
+            && self.buffered_deltas.iter().any(|delta| {
+                matches!(
+                    delta,
+                    BufferedDelta::Reasoning {
+                        output_index: pending_index,
+                        source: ReasoningSource::ReasoningText,
+                        ..
+                    } if *pending_index == output_index
+                )
+            });
+        let item = self.items.get_mut(&output_index).expect("inserted Responses item");
+        let undecided = match self.thinking_source {
+            ThinkingSource::LiveFirst => {
+                let selected = item.reasoning_source.get_or_insert(source);
+                if *selected != source {
+                    return Vec::new();
+                }
+                false
+            }
+            ThinkingSource::PreferSummary => match item.reasoning_source {
+                Some(selected) if selected != source => return Vec::new(),
+                Some(_) => false,
+                None if source == ReasoningSource::Summary => {
+                    item.reasoning_source = Some(source);
+                    false
+                }
+                None => true,
+            },
+        };
+
+        if promote_summary {
+            let mut promoted = false;
+            for delta in &mut self.buffered_deltas {
+                if let BufferedDelta::Reasoning {
+                    output_index: pending_index,
+                    source: pending_source,
+                    text: pending_text,
+                } = delta
+                {
+                    if *pending_index == output_index
+                        && *pending_source == ReasoningSource::ReasoningText
+                    {
+                        *pending_source = ReasoningSource::Summary;
+                        pending_text.clear();
+                        pending_text.push_str(text);
+                        promoted = true;
+                        break;
+                    }
+                }
+            }
+            if promoted {
+                return self.drain_buffered_deltas();
+            }
+        }
+
+        if undecided || !self.buffered_deltas.is_empty() {
+            self.buffered_deltas.push_back(BufferedDelta::Reasoning {
+                output_index,
+                source,
+                text: text.to_string(),
+            });
+            self.drain_buffered_deltas()
+        } else {
+            vec![AssembledDelta::Thinking(text.to_string())]
+        }
+    }
+
+    fn drain_buffered_deltas(&mut self) -> Vec<AssembledDelta> {
+        let mut deltas = Vec::new();
+        loop {
+            let decision = match self.buffered_deltas.front() {
+                Some(BufferedDelta::Visible(_)) => Some(None),
+                Some(BufferedDelta::Reasoning { output_index, .. }) => self
+                    .items
+                    .get(output_index)
+                    .and_then(|item| item.reasoning_source)
+                    .map(Some),
+                None => break,
+            };
+            let Some(decision) = decision else {
+                break;
+            };
+            match self.buffered_deltas.pop_front().expect("buffer front exists") {
+                BufferedDelta::Visible(delta) => deltas.push(delta),
+                BufferedDelta::Reasoning {
+                    source,
+                    text,
+                    ..
+                } => {
+                    if decision == Some(source) {
+                        deltas.push(AssembledDelta::Thinking(text));
+                    }
+                }
+            }
+        }
+        deltas
+    }
+
+
+    fn adopt_terminal_sources(&mut self, output_items: &[OutputItemProjection]) -> CoreResult<()> {
+        for (index, projection) in output_items.iter().enumerate() {
+            if projection.kind != "reasoning" {
+                continue;
+            }
+            let Some(source) = projection.reasoning_source else {
+                continue;
+            };
+            let Ok(index) = u64::try_from(index) else {
+                continue;
+            };
+            let Some(item) = self.items.get_mut(&index) else {
+                continue;
+            };
+            if item.reasoning_source.is_some_and(|previous| previous != source) {
+                return Err(external(format!(
+                    "{} Responses terminal reasoning source changed at output_index {index}",
+                    self.provider_id
+                )));
+            }
+            item.reasoning_source = Some(source);
+        }
+        if self.buffered_deltas.iter().any(|delta| {
+            matches!(
+                delta,
+                BufferedDelta::Reasoning { output_index, .. }
+                    if self.items.get(output_index).map_or(true, |item| item.reasoning_source.is_none())
+            )
+        }) {
+            return Err(external(format!(
+                "{} Responses terminal left reasoning source selection unresolved",
+                self.provider_id
+            )));
+        }
+        Ok(())
     }
 
     fn bind_function_identity(
@@ -1781,7 +2059,14 @@ impl ResponsesAssembler {
             if kind == "function_call" {
                 validate_output_item_status(&self.provider_id, item, false)?;
             } else {
-                project_output(&self.provider_id, self.dialect, &[item.clone()], false, false)?;
+                project_output(
+                    &self.provider_id,
+                    self.dialect,
+                    &[item.clone()],
+                    false,
+                    false,
+                    None,
+                )?;
             }
         }
         if let Some((call_id, name)) = function_identity {
@@ -1807,7 +2092,7 @@ impl ResponsesAssembler {
         &mut self,
         value: &Value,
         kind: &str,
-        thinking: bool,
+        channel: TextChannel,
     ) -> CoreResult<Assembled> {
         let item_id = required_nonempty_string(
             &self.provider_id,
@@ -1816,39 +2101,57 @@ impl ResponsesAssembler {
             "Responses text delta",
         )?;
         let output_index = self.output_index(value, self.dialect.is_openai())?;
-        let part_index = self.text_part_index(value, thinking)?;
-        let item_kind = if thinking { "reasoning" } else { "message" };
+        let part_index = self.text_part_index(value, channel)?;
+        let item_kind = if matches!(channel, TextChannel::Output) {
+            "message"
+        } else {
+            "reasoning"
+        };
         let output_index = self.ensure_item(Some(item_id), output_index, Some(item_kind))?;
         let delta = required_string(&self.provider_id, value, "delta", kind)?;
-        let state = self.items.get_mut(&output_index).expect("inserted Responses item");
-        if thinking {
-            state.thinking_parts.entry(part_index).or_default().push_str(delta);
-            Ok(Assembled {
-                deltas: if delta.is_empty() {
-                    Vec::new()
-                } else {
-                    vec![AssembledDelta::Thinking(delta.to_string())]
-                },
-                ..Assembled::default()
-            })
-        } else {
-            state.text_parts.entry(part_index).or_default().push_str(delta);
-            Ok(Assembled {
-                deltas: if delta.is_empty() {
-                    Vec::new()
-                } else {
-                    vec![AssembledDelta::Text(delta.to_string())]
-                },
-                ..Assembled::default()
-            })
-        }
+        let deltas = match channel {
+            TextChannel::Output => {
+                self.items
+                    .get_mut(&output_index)
+                    .expect("inserted Responses item")
+                    .text_parts
+                    .entry(part_index)
+                    .or_default()
+                    .push_str(delta);
+                self.queue_visible_delta(AssembledDelta::Text(delta.to_string()))
+            }
+            TextChannel::Thinking => {
+                self.items
+                    .get_mut(&output_index)
+                    .expect("inserted Responses item")
+                    .thinking_parts
+                    .entry(part_index)
+                    .or_default()
+                    .push_str(delta);
+                self.reasoning_delta(output_index, ReasoningSource::Summary, delta)
+            }
+            TextChannel::OpenaiReasoningText => {
+                self.items
+                    .get_mut(&output_index)
+                    .expect("inserted Responses item")
+                    .reasoning_text_parts
+                    .entry(part_index)
+                    .or_default()
+                    .push_str(delta);
+                self.reasoning_delta(output_index, ReasoningSource::ReasoningText, delta)
+            }
+        };
+        Ok(Assembled {
+            deltas,
+            ..Assembled::default()
+        })
     }
 
     fn text_done(
         &mut self,
         value: &Value,
         kind: &str,
-        thinking: bool,
+        channel: TextChannel,
         field: &str,
     ) -> CoreResult<Assembled> {
         let item_id = required_nonempty_string(
@@ -1858,34 +2161,56 @@ impl ResponsesAssembler {
             "Responses text-done event",
         )?;
         let output_index = self.output_index(value, self.dialect.is_openai())?;
-        let part_index = self.text_part_index(value, thinking)?;
-        let item_kind = if thinking { "reasoning" } else { "message" };
+        let part_index = self.text_part_index(value, channel)?;
+        let item_kind = if matches!(channel, TextChannel::Output) {
+            "message"
+        } else {
+            "reasoning"
+        };
         let output_index = self.ensure_item(Some(item_id), output_index, Some(item_kind))?;
         let text = required_string(&self.provider_id, value, field, kind)?.to_string();
-        let state = self.items.get_mut(&output_index).expect("inserted Responses item");
-        let (fragments, done) = if thinking {
-            (&state.thinking_parts, &mut state.thinking_done)
-        } else {
-            (&state.text_parts, &mut state.text_done)
+        let reasoning_source = match channel {
+            TextChannel::Thinking if self.dialect.is_openai() => Some(ReasoningSource::Summary),
+            TextChannel::OpenaiReasoningText => Some(ReasoningSource::ReasoningText),
+            TextChannel::Output | TextChannel::Thinking => None,
         };
-        if let Some(fragments) = fragments.get(&part_index) {
-            if fragments != &text {
-                return Err(external(format!(
-                    "{} Responses done event disagrees with its indexed text fragments",
-                    self.provider_id
-                )));
+        let emit_missing = {
+            let state = self.items.get_mut(&output_index).expect("inserted Responses item");
+            let (fragments, done) = match channel {
+                TextChannel::Output => (&state.text_parts, &mut state.text_done),
+                TextChannel::Thinking => (&state.thinking_parts, &mut state.thinking_done),
+                TextChannel::OpenaiReasoningText => {
+                    (&state.reasoning_text_parts, &mut state.reasoning_text_done)
+                }
+            };
+            if let Some(fragments) = fragments.get(&part_index) {
+                if fragments != &text {
+                    return Err(external(format!(
+                        "{} Responses done event disagrees with its indexed text fragments",
+                        self.provider_id
+                    )));
+                }
             }
-        }
-        if let Some(previous) = done.get(&part_index) {
-            if previous != &text {
-                return Err(external(format!(
-                    "{} Responses emitted conflicting text-done events",
-                    self.provider_id
-                )));
+            let first_done = !done.contains_key(&part_index);
+            if let Some(previous) = done.get(&part_index) {
+                if previous != &text {
+                    return Err(external(format!(
+                        "{} Responses emitted conflicting text-done events",
+                        self.provider_id
+                    )));
+                }
             }
-        }
-        done.insert(part_index, text);
-        Ok(Assembled::default())
+            done.insert(part_index, text.clone());
+            first_done && fragments.get(&part_index).is_none() && !text.is_empty()
+        };
+        let deltas = match (emit_missing, reasoning_source) {
+            (true, Some(source)) => self.reasoning_delta(output_index, source, &text),
+            _ => Vec::new(),
+        };
+        Ok(Assembled {
+            deltas,
+            ..Assembled::default()
+        })
     }
 
     fn function_arguments_delta(&mut self, value: &Value, done: bool) -> CoreResult<Assembled> {
@@ -1940,8 +2265,6 @@ impl ResponsesAssembler {
             "Responses content-part event",
         )?;
         let index = self.output_index(value, self.dialect.is_openai())?;
-        let part_index = self.text_part_index(value, false)?;
-        let output_index = self.ensure_item(Some(item_id), index, Some("message"))?;
         let part = value.get("part").filter(|part| part.is_object()).ok_or_else(|| {
             external(format!(
                 "{} returned a Responses content-part event without a part object",
@@ -1954,29 +2277,12 @@ impl ResponsesAssembler {
             "type",
             "Responses content part",
         )?;
-        let text = match kind {
-            "output_text" => match optional_text(
-                &self.provider_id,
-                part,
-                "text",
-                "Responses output_text part",
-            )? {
-                Some(text) => text.to_string(),
-                None if !done => String::new(),
-                None => {
-                    return Err(external(format!(
-                        "{} returned a completed output_text part without text",
-                        self.provider_id
-                    )))
-                }
-            },
-            "refusal" if self.dialect.is_openai() => required_string(
-                &self.provider_id,
-                part,
-                "refusal",
-                "Responses refusal part",
-            )?
-            .to_string(),
+        let (channel, item_kind) = match kind {
+            "output_text" => (TextChannel::Output, "message"),
+            "refusal" if self.dialect.is_openai() => (TextChannel::Output, "message"),
+            "reasoning_text" if self.dialect.is_openai() => {
+                (TextChannel::OpenaiReasoningText, "reasoning")
+            }
             other => {
                 return Err(external(format!(
                     "{} returned unsupported Responses content-part type '{other}'",
@@ -1984,40 +2290,98 @@ impl ResponsesAssembler {
                 )))
             }
         };
-        let state = self.items.get_mut(&output_index).expect("inserted Responses item");
+        let part_index = self.text_part_index(value, channel)?;
+        let output_index = self.ensure_item(Some(item_id), index, Some(item_kind))?;
+        let text = match kind {
+            "output_text" | "reasoning_text" => match optional_text(
+                &self.provider_id,
+                part,
+                "text",
+                "Responses text content part",
+            )? {
+                Some(text) => text.to_string(),
+                None if !done => String::new(),
+                None => {
+                    return Err(external(format!(
+                        "{} returned a completed {kind} part without text",
+                        self.provider_id
+                    )))
+                }
+            },
+            "refusal" => required_string(
+                &self.provider_id,
+                part,
+                "refusal",
+                "Responses refusal part",
+            )?
+            .to_string(),
+            _ => unreachable!("content-part type was validated"),
+        };
+        let reasoning_source = match channel {
+            TextChannel::OpenaiReasoningText => Some(ReasoningSource::ReasoningText),
+            TextChannel::Output | TextChannel::Thinking => None,
+        };
         if done {
-            if let Some(fragments) = state.text_parts.get(&part_index) {
-                if fragments != &text {
-                    return Err(external(format!(
-                        "{} Responses content_part.done disagrees with indexed text fragments",
-                        self.provider_id
-                    )));
+            let emit_missing = {
+                let state = self.items.get_mut(&output_index).expect("inserted Responses item");
+                let (fragments, previous_done) = match channel {
+                    TextChannel::Output => (&state.text_parts, &mut state.text_done),
+                    TextChannel::OpenaiReasoningText => {
+                        (&state.reasoning_text_parts, &mut state.reasoning_text_done)
+                    }
+                    TextChannel::Thinking => unreachable!("content part is not summary text"),
+                };
+                if let Some(fragments) = fragments.get(&part_index) {
+                    if fragments != &text {
+                        return Err(external(format!(
+                            "{} Responses content_part.done disagrees with indexed text fragments",
+                            self.provider_id
+                        )));
+                    }
                 }
-            }
-            if let Some(previous) = state.text_done.get(&part_index) {
-                if previous != &text {
-                    return Err(external(format!(
-                        "{} Responses emitted conflicting content_part.done events",
-                        self.provider_id
-                    )));
+                let first_done = !previous_done.contains_key(&part_index);
+                if let Some(previous) = previous_done.get(&part_index) {
+                    if previous != &text {
+                        return Err(external(format!(
+                            "{} Responses emitted conflicting content_part.done events",
+                            self.provider_id
+                        )));
+                    }
                 }
-            }
-            state.text_done.insert(part_index, text);
-            return Ok(Assembled::default());
+                previous_done.insert(part_index, text.clone());
+                first_done && fragments.get(&part_index).is_none() && !text.is_empty()
+            };
+            let deltas = match (emit_missing, reasoning_source) {
+                (true, Some(source)) => self.reasoning_delta(output_index, source, &text),
+                _ => Vec::new(),
+            };
+            return Ok(Assembled {
+                deltas,
+                ..Assembled::default()
+            });
         }
         if !text.is_empty() {
-            state
-                .text_parts
-                .entry(part_index)
-                .or_default()
-                .push_str(&text);
+            let state = self.items.get_mut(&output_index).expect("inserted Responses item");
+            match channel {
+                TextChannel::Output => state
+                    .text_parts
+                    .entry(part_index)
+                    .or_default()
+                    .push_str(&text),
+                TextChannel::OpenaiReasoningText => state
+                    .reasoning_text_parts
+                    .entry(part_index)
+                    .or_default()
+                    .push_str(&text),
+                TextChannel::Thinking => unreachable!("content part is not summary text"),
+            }
         }
+        let deltas = match reasoning_source {
+            Some(source) => self.reasoning_delta(output_index, source, &text),
+            None => self.queue_visible_delta(AssembledDelta::Text(text)),
+        };
         Ok(Assembled {
-            deltas: if text.is_empty() {
-                Vec::new()
-            } else {
-                vec![AssembledDelta::Text(text)]
-            },
+            deltas,
             ..Assembled::default()
         })
     }
@@ -2034,7 +2398,7 @@ impl ResponsesAssembler {
             "OpenAI reasoning-summary-part event",
         )?;
         let index = self.output_index(value, true)?;
-        let part_index = self.text_part_index(value, true)?;
+        let part_index = self.text_part_index(value, TextChannel::Thinking)?;
         let output_index = self.ensure_item(Some(item_id), index, Some("reasoning"))?;
         let part = value.get("part").filter(|part| part.is_object()).ok_or_else(|| {
             external(format!(
@@ -2072,43 +2436,56 @@ impl ResponsesAssembler {
             .unwrap_or_default()
             .to_string()
         };
-        let state = self.items.get_mut(&output_index).expect("inserted Responses item");
         if done {
-            if let Some(fragments) = state.thinking_parts.get(&part_index) {
-                if fragments != &text {
-                    return Err(external(format!(
-                        "{} reasoning_summary_part.done disagrees with indexed fragments",
-                        self.provider_id
-                    )));
+            let emit_missing = {
+                let state = self.items.get_mut(&output_index).expect("inserted Responses item");
+                if let Some(fragments) = state.thinking_parts.get(&part_index) {
+                    if fragments != &text {
+                        return Err(external(format!(
+                            "{} reasoning_summary_part.done disagrees with indexed fragments",
+                            self.provider_id
+                        )));
+                    }
                 }
-            }
-            if let Some(previous) = state.thinking_done.get(&part_index) {
-                if previous != &text {
-                    return Err(external(format!(
-                        "{} Responses emitted conflicting reasoning-summary done events",
-                        self.provider_id
-                    )));
+                let first_done = !state.thinking_done.contains_key(&part_index);
+                if let Some(previous) = state.thinking_done.get(&part_index) {
+                    if previous != &text {
+                        return Err(external(format!(
+                            "{} Responses emitted conflicting reasoning-summary done events",
+                            self.provider_id
+                        )));
+                    }
                 }
-            }
-            state.thinking_done.insert(part_index, text);
-            return Ok(Assembled::default());
+                let no_fragments = !state.thinking_parts.contains_key(&part_index);
+                state.thinking_done.insert(part_index, text.clone());
+                first_done && no_fragments && !text.is_empty()
+            };
+            let deltas = if emit_missing {
+                self.reasoning_delta(output_index, ReasoningSource::Summary, &text)
+            } else {
+                Vec::new()
+            };
+            return Ok(Assembled {
+                deltas,
+                ..Assembled::default()
+            });
         }
         if !text.is_empty() {
-            state
+            self.items
+                .get_mut(&output_index)
+                .expect("inserted Responses item")
                 .thinking_parts
                 .entry(part_index)
                 .or_default()
                 .push_str(&text);
         }
+        let deltas = self.reasoning_delta(output_index, ReasoningSource::Summary, &text);
         Ok(Assembled {
-            deltas: if text.is_empty() {
-                Vec::new()
-            } else {
-                vec![AssembledDelta::Thinking(text)]
-            },
+            deltas,
             ..Assembled::default()
         })
     }
+
 
     fn record_identity(&mut self, response: &Value) -> CoreResult<()> {
         let id = optional_string(
@@ -2290,14 +2667,57 @@ impl ResponsesAssembler {
                 &projection.text_parts,
                 "text fragment",
             )?;
-            Self::verify_indexed_parts(
-                &self.provider_id,
-                *index,
-                &state.thinking_parts,
-                &projection.thinking,
-                &projection.thinking_parts,
-                "reasoning fragment",
-            )?;
+            if self.dialect.is_openai() && state.kind.as_deref() == Some("reasoning") {
+                Self::verify_indexed_parts(
+                    &self.provider_id,
+                    *index,
+                    &state.thinking_parts,
+                    &projection.summary,
+                    &projection.summary_parts,
+                    "reasoning summary fragment",
+                )?;
+                Self::verify_indexed_parts(
+                    &self.provider_id,
+                    *index,
+                    &state.thinking_done,
+                    &projection.summary,
+                    &projection.summary_parts,
+                    "reasoning summary done",
+                )?;
+                Self::verify_indexed_parts(
+                    &self.provider_id,
+                    *index,
+                    &state.reasoning_text_parts,
+                    &projection.reasoning_text,
+                    &projection.reasoning_text_parts,
+                    "reasoning-text fragment",
+                )?;
+                Self::verify_indexed_parts(
+                    &self.provider_id,
+                    *index,
+                    &state.reasoning_text_done,
+                    &projection.reasoning_text,
+                    &projection.reasoning_text_parts,
+                    "reasoning-text done",
+                )?;
+            } else {
+                Self::verify_indexed_parts(
+                    &self.provider_id,
+                    *index,
+                    &state.thinking_parts,
+                    &projection.thinking,
+                    &projection.thinking_parts,
+                    "reasoning fragment",
+                )?;
+                Self::verify_indexed_parts(
+                    &self.provider_id,
+                    *index,
+                    &state.thinking_done,
+                    &projection.thinking,
+                    &projection.thinking_parts,
+                    "reasoning-done",
+                )?;
+            }
             if validate_arguments
                 && !state.arguments.is_empty()
                 && projection.arguments.as_deref() != Some(state.arguments.as_str())
@@ -2314,14 +2734,6 @@ impl ResponsesAssembler {
                 &projection.text,
                 &projection.text_parts,
                 "text-done",
-            )?;
-            Self::verify_indexed_parts(
-                &self.provider_id,
-                *index,
-                &state.thinking_done,
-                &projection.thinking,
-                &projection.thinking_parts,
-                "reasoning-done",
             )?;
             if validate_arguments
                 && state
@@ -2351,6 +2763,12 @@ impl SseAssembler for ResponsesAssembler {
                 self.provider_id
             ))
         })?;
+        if !self.buffered_deltas.is_empty() {
+            return Err(external(format!(
+                "{} Responses stream ended with unresolved thinking selection",
+                self.provider_id
+            )));
+        }
         if self.terminal_completed
             && response.finish_reason != rcode_protocol::FinishReason::MaxTokens
         {
@@ -2417,19 +2835,21 @@ impl SseAssembler for ResponsesAssembler {
             "response.output_item.done" => self.item_added_or_done(&value, true),
             "response.content_part.added" => self.content_part(&value, false),
             "response.content_part.done" => self.content_part(&value, true),
-            "response.output_text.delta" => self.text_delta(&value, &kind, false),
-            "response.output_text.done" => self.text_done(&value, &kind, false, "text"),
+            "response.output_text.delta" => self.text_delta(&value, &kind, TextChannel::Output),
+            "response.output_text.done" => {
+                self.text_done(&value, &kind, TextChannel::Output, "text")
+            }
             "response.refusal.delta" if self.dialect.is_openai() => {
-                self.text_delta(&value, &kind, false)
+                self.text_delta(&value, &kind, TextChannel::Output)
             }
             "response.refusal.done" if self.dialect.is_openai() => {
-                self.text_done(&value, &kind, false, "refusal")
+                self.text_done(&value, &kind, TextChannel::Output, "refusal")
             }
             "response.reasoning_summary_text.delta" if self.dialect.is_openai() => {
-                self.text_delta(&value, &kind, true)
+                self.text_delta(&value, &kind, TextChannel::Thinking)
             }
             "response.reasoning_summary_text.done" if self.dialect.is_openai() => {
-                self.text_done(&value, &kind, true, "text")
+                self.text_done(&value, &kind, TextChannel::Thinking, "text")
             }
             "response.reasoning_summary_part.added" if self.dialect.is_openai() => {
                 self.reasoning_summary_part(&value, false)
@@ -2437,11 +2857,17 @@ impl SseAssembler for ResponsesAssembler {
             "response.reasoning_summary_part.done" if self.dialect.is_openai() => {
                 self.reasoning_summary_part(&value, true)
             }
+            "response.reasoning_text.delta" if self.dialect.is_openai() => {
+                self.text_delta(&value, &kind, TextChannel::OpenaiReasoningText)
+            }
+            "response.reasoning_text.done" if self.dialect.is_openai() => {
+                self.text_done(&value, &kind, TextChannel::OpenaiReasoningText, "text")
+            }
             "response.reasoning_text.delta" if self.dialect == ResponsesDialect::Deepseek => {
-                self.text_delta(&value, &kind, true)
+                self.text_delta(&value, &kind, TextChannel::Thinking)
             }
             "response.reasoning_text.done" if self.dialect == ResponsesDialect::Deepseek => {
-                self.text_done(&value, &kind, true, "text")
+                self.text_done(&value, &kind, TextChannel::Thinking, "text")
             }
             "response.function_call_arguments.delta" => {
                 self.function_arguments_delta(&value, false)
@@ -2475,12 +2901,21 @@ impl SseAssembler for ResponsesAssembler {
                     self.continuation.as_ref(),
                     response.clone(),
                     Some(expected_status),
+                    Some(&self.items),
                 )?;
                 self.verify_stream_items(
                     &response,
                     &parsed.output_items,
                     expected_status == "completed",
                 )?;
+                self.adopt_terminal_sources(&parsed.output_items)?;
+                let deltas = self.drain_buffered_deltas();
+                if !self.buffered_deltas.is_empty() {
+                    return Err(external(format!(
+                        "{} Responses terminal left ordered deltas unresolved",
+                        self.provider_id
+                    )));
+                }
                 if !parsed.response.extra.contains_key("id") {
                     if let Some(id) = &self.response_id {
                         parsed
@@ -2501,6 +2936,7 @@ impl SseAssembler for ResponsesAssembler {
                 self.terminal_completed = kind == "response.completed";
                 self.terminal_response = Some(parsed.response);
                 Ok(Assembled {
+                    deltas,
                     terminal_received: true,
                     ..Assembled::default()
                 })
@@ -2588,6 +3024,7 @@ mod prompt_cache_tests {
             wire,
             dialect,
             continuation: None,
+            thinking_source: crate::ThinkingSource::LiveFirst,
         }
     }
 
@@ -2916,7 +3353,13 @@ mod prompt_cache_tests {
         dialect: ResponsesDialect,
         approval: Option<PromptCacheStreamApproval>,
     ) -> ResponsesAssembler {
-        ResponsesAssembler::new(PROVIDER_ID.to_string(), dialect, None, approval)
+        ResponsesAssembler::new(
+            PROVIDER_ID.to_string(),
+            dialect,
+            crate::ThinkingSource::LiveFirst,
+            None,
+            approval,
+        )
     }
 
     #[test]
@@ -3198,7 +3641,13 @@ mod indexed_state_tests {
     const PROVIDER_ID: &str = "responses-indexed-state-test";
 
     fn assembler() -> ResponsesAssembler {
-        ResponsesAssembler::new(PROVIDER_ID.to_string(), ResponsesDialect::Openai, None, None)
+        ResponsesAssembler::new(
+            PROVIDER_ID.to_string(),
+            ResponsesDialect::Openai,
+            crate::ThinkingSource::LiveFirst,
+            None,
+            None,
+        )
     }
 
     fn handle(

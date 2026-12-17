@@ -154,6 +154,21 @@ impl fmt::Debug for PromptCacheConfig {
     }
 }
 
+/// Readable-thinking source selection for OpenAI Responses reasoning items.
+///
+/// This policy affects only which supported plaintext source is displayed; it does not change
+/// provider requests or native continuation payloads.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThinkingSource {
+    /// Stream reasoning text as soon as it arrives; do not switch to a later summary.
+    #[default]
+    LiveFirst,
+    /// Prefer a nonempty summary and defer reasoning text until the item closes.
+    PreferSummary,
+}
+
+
 /// One provider registration entry inside the `"llm_providers"` namespace.
 ///
 /// Spec: LLM-API-02
@@ -164,6 +179,9 @@ pub struct ProviderEntryConfig {
     /// Explicit Chat Completions dialect for `openai_compat`; omission means `generic`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chat_protocol: Option<String>,
+    /// OpenAI Responses readable-thinking source; omission or null uses `live_first`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_source: Option<ThinkingSource>,
     /// Optional nonsecret routing/account identity used to scope native continuation.
     /// Omission disables native continuation; the label is intentionally absent from `Debug`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -208,6 +226,7 @@ impl fmt::Debug for ProviderEntryConfig {
             .field("base_url", &self.base_url.as_deref().map(redacted_url))
             .field("api_key_env", &self.api_key_env)
             .field("chat_protocol", &self.chat_protocol)
+            .field("thinking_source", &self.thinking_source)
             .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
             .field("default_timeout_ms", &self.default_timeout_ms)
             .field("default_max_retries", &self.default_max_retries)
@@ -257,6 +276,8 @@ pub struct ProviderSettings {
     pub base_url: String,
     /// Explicit Chat Completions dialect for `openai_compat`; omission means `generic`.
     pub chat_protocol: Option<String>,
+    /// Resolved OpenAI Responses readable-thinking source policy.
+    pub thinking_source: ThinkingSource,
     /// Optional nonsecret identity scope; intentionally omitted from `Debug` output.
     pub native_context_scope: Option<String>,
     pub api_key: Option<ApiKeySource>,
@@ -273,6 +294,7 @@ impl fmt::Debug for ProviderSettings {
         f.debug_struct("ProviderSettings")
             .field("base_url", &redacted_url(&self.base_url))
             .field("chat_protocol", &self.chat_protocol)
+            .field("thinking_source", &self.thinking_source)
             .field("api_key", &self.api_key)
             .field("default_timeout_ms", &self.default_timeout_ms)
             .field("default_max_retries", &self.default_max_retries)
@@ -344,6 +366,11 @@ pub(crate) fn validate_config(config: &LlmProvidersConfig) -> Result<(), String>
             return Err(format!(
                 "provider '{provider_id}': kind '{kind}' requires feature '{}' which is not enabled in this build",
                 descriptor.feature()
+            ));
+        }
+        if entry.thinking_source.is_some() && kind != "openai" {
+            return Err(format!(
+                "provider '{provider_id}': thinking_source is only valid for kind \"openai\""
             ));
         }
         if entry.chat_protocol.is_some() && !descriptor.supports_chat_protocol() {

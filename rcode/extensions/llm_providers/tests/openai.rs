@@ -31,6 +31,7 @@ fn settings(base_url: &str) -> ProviderSettings {
     ProviderSettings {
         base_url: base_url.to_string(),
         chat_protocol: None,
+        thinking_source: rcode_llm_providers::ThinkingSource::LiveFirst,
         native_context_scope: None,
         api_key: Some(ApiKeySource::Env("MOCK_OPENAI_KEY".to_string())),
         default_timeout_ms: None,
@@ -1325,6 +1326,7 @@ async fn secret_credentials_are_sent_but_never_debugged() {
         ProviderSettings {
             base_url: format!("{}/v1?token=query-secret", server.base_url()),
             chat_protocol: None,
+            thinking_source: rcode_llm_providers::ThinkingSource::LiveFirst,
             native_context_scope: None,
             api_key: Some(ApiKeySource::Secret(SecretString::from(
                 "sk-inline-secret".to_string(),

@@ -9,7 +9,9 @@ mod common;
 use common::{initialize_llm_providers, MapEnv, MockServer, Reply};
 use futures_util::StreamExt;
 use rcode_core::{ConfigDocument, Scope};
-use rcode_llm_providers::{ApiKeySource, ProviderSettings, ResponsesDialect, ResponsesProvider};
+use rcode_llm_providers::{
+    ApiKeySource, ProviderSettings, ResponsesDialect, ResponsesProvider, ThinkingSource,
+};
 #[cfg(feature = "openai-compat")]
 use rcode_llm_providers::{
     LlmProvidersConfig, LlmProvidersExtension, PromptCacheConfig, ProviderEntryConfig,
@@ -29,6 +31,110 @@ use tokio::sync::oneshot;
 fn frame(kind: &str, mut value: Value) -> String {
     value["type"] = json!(kind);
     format!("event: {kind}\ndata: {value}\n\n")
+}
+
+fn response_created(id: &str) -> String {
+    frame(
+        "response.created",
+        json!({"response": {
+            "id": id,
+            "model": "gpt-test",
+            "status": "in_progress",
+            "output": [],
+        }}),
+    )
+}
+
+fn item_event(kind: &str, output_index: u64, item: Value) -> String {
+    frame(kind, json!({"output_index": output_index, "item": item}))
+}
+
+fn reasoning_text_delta(
+    item_id: &str,
+    output_index: u64,
+    content_index: u64,
+    delta: &str,
+) -> String {
+    frame(
+        "response.reasoning_text.delta",
+        json!({
+            "item_id": item_id,
+            "output_index": output_index,
+            "content_index": content_index,
+            "delta": delta,
+        }),
+    )
+}
+
+fn reasoning_text_done(
+    item_id: &str,
+    output_index: u64,
+    content_index: u64,
+    text: &str,
+) -> String {
+    frame(
+        "response.reasoning_text.done",
+        json!({
+            "item_id": item_id,
+            "output_index": output_index,
+            "content_index": content_index,
+            "text": text,
+        }),
+    )
+}
+
+fn reasoning_summary_delta(
+    item_id: &str,
+    output_index: u64,
+    summary_index: u64,
+    delta: &str,
+) -> String {
+    frame(
+        "response.reasoning_summary_text.delta",
+        json!({
+            "item_id": item_id,
+            "output_index": output_index,
+            "summary_index": summary_index,
+            "delta": delta,
+        }),
+    )
+}
+
+fn reasoning_summary_done(
+    item_id: &str,
+    output_index: u64,
+    summary_index: u64,
+    text: &str,
+) -> String {
+    frame(
+        "response.reasoning_summary_text.done",
+        json!({
+            "item_id": item_id,
+            "output_index": output_index,
+            "summary_index": summary_index,
+            "text": text,
+        }),
+    )
+}
+
+fn joined_thinking_deltas(events: &[LlmStreamEvent]) -> String {
+    let mut text = String::new();
+    for event in events {
+        if let LlmStreamEvent::ThinkingDelta(delta) = event {
+            text.push_str(delta);
+        }
+    }
+    text
+}
+
+fn joined_text_deltas(events: &[LlmStreamEvent]) -> String {
+    let mut text = String::new();
+    for event in events {
+        if let LlmStreamEvent::TextDelta(delta) = event {
+            text.push_str(delta);
+        }
+    }
+    text
 }
 
 fn settings(base_url: &str) -> ProviderSettings {
@@ -58,6 +164,22 @@ fn provider(
         Arc::new(MapEnv::default()),
     )
     .expect("build Responses provider")
+}
+
+fn provider_with_thinking_source(
+    server: &MockServer,
+    provider_id: &str,
+    thinking_source: ThinkingSource,
+) -> ResponsesProvider {
+    let mut provider_settings = settings(&format!("{}/v1", server.base_url()));
+    provider_settings.thinking_source = thinking_source;
+    ResponsesProvider::new(
+        provider_id,
+        provider_settings,
+        ResponsesDialect::Openai,
+        Arc::new(MapEnv::default()),
+    )
+    .expect("build OpenAI Responses provider with selected thinking source")
 }
 
 fn tools() -> Vec<ToolDefinition> {
@@ -118,6 +240,10 @@ fn response_output() -> Vec<Value> {
             "type": "reasoning",
             "status": "completed",
             "summary": [{"type": "summary_text", "text": "Inspect the request."}],
+            "content": [{
+                "type": "reasoning_text",
+                "text": "Readable text must not replace the explicit summary.",
+            }],
             "encrypted_content": "encrypted-reasoning-token",
         }),
         json!({
@@ -239,6 +365,10 @@ async fn complete_replays_ordered_native_call_history_and_pairs_by_call_id() {
     assert_eq!(first.extra["id"], json!("resp_initial"));
     assert_eq!(first.extra["model"], json!("gpt-test"));
     assert_eq!(first.extra["thinking"], json!("Inspect the request."));
+    assert!(!first.extra["thinking"]
+        .as_str()
+        .expect("readable summary")
+        .contains("encrypted-reasoning-token"));
     assert_eq!(
         first.message.extra[PROVIDER_CONTINUATION_KEY]["payload"],
         json!(original_output.clone())
@@ -613,6 +743,622 @@ async fn openai_sse_assembles_indexed_items_and_completed_terminal() {
     assert_eq!(body["reasoning"], json!({"effort": "max", "summary": "auto"}));
     assert!(body.get("previous_response_id").is_none());
 }
+
+#[tokio::test]
+async fn openai_sse_streams_captured_reasoning_text_before_item_done() {
+    const REASONING: &str = "Synthetic captured reasoning text.";
+    const ENCRYPTED: &str = "synthetic-encrypted-reasoning-sentinel";
+
+    let reasoning = json!({
+        "id": "reasoning_captured",
+        "type": "reasoning",
+        "status": "completed",
+        "content": [{"type": "reasoning_text", "text": REASONING}],
+        "encrypted_content": ENCRYPTED,
+    });
+    let answer = json!({
+        "id": "message_captured",
+        "type": "message",
+        "status": "completed",
+        "role": "assistant",
+        "content": [{"type": "output_text", "text": "Synthetic answer."}],
+    });
+    let empty_reasoning = json!({
+        "id": "reasoning_empty",
+        "type": "reasoning",
+        "status": "completed",
+        "content": [],
+    });
+    let output = vec![reasoning.clone(), answer.clone(), empty_reasoning.clone()];
+    let mut head = vec![
+        response_created("resp_captured_reasoning"),
+        frame(
+            "response.in_progress",
+            json!({"response": {
+                "id": "resp_captured_reasoning",
+                "model": "gpt-test",
+                "status": "in_progress",
+                "output": [],
+            }}),
+        ),
+        item_event(
+            "response.output_item.added",
+            0,
+            json!({
+                "id": "reasoning_captured",
+                "type": "reasoning",
+                "status": "in_progress",
+                "content": [],
+            }),
+        ),
+        frame(
+            "response.content_part.added",
+            json!({
+                "item_id": "reasoning_captured",
+                "output_index": 0,
+                "content_index": 0,
+                "part": {"type": "reasoning_text", "text": ""},
+            }),
+        ),
+        reasoning_text_delta(
+            "reasoning_captured",
+            0,
+            0,
+            "Synthetic captured ",
+        ),
+    ];
+    let mut tail = vec![
+        reasoning_text_delta("reasoning_captured", 0, 0, "reasoning text."),
+        reasoning_text_done("reasoning_captured", 0, 0, REASONING),
+        frame(
+            "response.content_part.done",
+            json!({
+                "item_id": "reasoning_captured",
+                "output_index": 0,
+                "content_index": 0,
+                "part": {"type": "reasoning_text", "text": REASONING},
+            }),
+        ),
+        item_event(
+            "response.output_item.done",
+            0,
+            reasoning.clone(),
+        ),
+        item_event(
+            "response.output_item.added",
+            1,
+            json!({
+                "id": "message_captured",
+                "type": "message",
+                "status": "in_progress",
+                "role": "assistant",
+                "content": [],
+            }),
+        ),
+        frame(
+            "response.content_part.added",
+            json!({
+                "item_id": "message_captured",
+                "output_index": 1,
+                "content_index": 0,
+                "part": {"type": "output_text", "text": ""},
+            }),
+        ),
+        frame(
+            "response.output_text.delta",
+            json!({
+                "item_id": "message_captured",
+                "output_index": 1,
+                "content_index": 0,
+                "delta": "Synthetic answer.",
+            }),
+        ),
+        frame(
+            "response.output_text.done",
+            json!({
+                "item_id": "message_captured",
+                "output_index": 1,
+                "content_index": 0,
+                "text": "Synthetic answer.",
+            }),
+        ),
+        frame(
+            "response.content_part.done",
+            json!({
+                "item_id": "message_captured",
+                "output_index": 1,
+                "content_index": 0,
+                "part": {"type": "output_text", "text": "Synthetic answer."},
+            }),
+        ),
+        item_event("response.output_item.done", 1, answer.clone()),
+        item_event(
+            "response.output_item.added",
+            2,
+            json!({
+                "id": "reasoning_empty",
+                "type": "reasoning",
+                "status": "in_progress",
+                "content": [],
+            }),
+        ),
+        item_event(
+            "response.output_item.done",
+            2,
+            empty_reasoning.clone(),
+        ),
+        frame(
+            "response.completed",
+            json!({"response": terminal_response(
+                "resp_captured_reasoning",
+                "gpt-test",
+                output.clone(),
+            )}),
+        ),
+    ];
+    let (release_tail, tail_gate) = oneshot::channel();
+    let server = MockServer::start(vec![Reply::sse_staged(
+        std::mem::take(&mut head),
+        vec![(tail_gate, std::mem::take(&mut tail))],
+    )])
+    .await;
+    let provider_id = "openai-captured-reasoning";
+    let provider = provider(&server, provider_id, ResponsesDialect::Openai);
+    let scope = Scope::new_root(ConfigDocument::new());
+    let mut stream = provider
+        .stream(
+            &scope,
+            &request(
+                provider_id,
+                vec![DialogMessage::user("Answer briefly", 1)],
+                Vec::new(),
+            ),
+        )
+        .await
+        .expect("start OpenAI stream with captured reasoning-text sequence");
+
+    let first = stream
+        .next()
+        .await
+        .expect("reasoning progress before output_item.done")
+        .expect("valid live reasoning progress");
+    assert!(
+        matches!(&first, LlmStreamEvent::ThinkingDelta(_)),
+        "expected live reasoning before output_item.done, got {first:?}"
+    );
+    release_tail
+        .send(())
+        .expect("release output item completion and terminal");
+    let mut events = vec![first];
+    while let Some(event) = stream.next().await {
+        events.push(event.expect("captured reasoning stream event"));
+    }
+
+    assert_eq!(joined_thinking_deltas(&events), REASONING);
+    assert_eq!(joined_text_deltas(&events), "Synthetic answer.");
+    assert!(!joined_thinking_deltas(&events).contains(ENCRYPTED));
+    let LlmStreamEvent::Completed(response) = events.last().expect("completed stream") else {
+        panic!("expected Completed after captured reasoning sequence");
+    };
+    assert_eq!(response.message.content, "Synthetic answer.");
+    assert_eq!(response.extra["thinking"], json!(REASONING));
+    assert_eq!(
+        response.message.extra[PROVIDER_CONTINUATION_KEY]["payload"],
+        json!(output),
+        "readable reasoning must not replace the full native output payload",
+    );
+}
+
+#[tokio::test]
+async fn openai_sse_keeps_overlapping_reasoning_indexes_and_first_source_per_item() {
+    for (case, summary_first) in [true, false].into_iter().enumerate() {
+        let response_id = format!("resp_overlapping_reasoning_{case}");
+        let item_id = format!("reasoning_overlapping_{case}");
+        let summary = ["Summary zero.", "Summary one."];
+        let live = ["Live zero.", "Live one."];
+        let reasoning = json!({
+            "id": item_id,
+            "type": "reasoning",
+            "status": "completed",
+            "summary": [
+                {"type": "summary_text", "text": summary[0]},
+                {"type": "summary_text", "text": summary[1]},
+            ],
+            "content": [
+                {"type": "reasoning_text", "text": live[0]},
+                {"type": "reasoning_text", "text": live[1]},
+            ],
+        });
+        let mut frames = vec![
+            response_created(&response_id),
+            item_event(
+                "response.output_item.added",
+                0,
+                json!({
+                    "id": item_id,
+                    "type": "reasoning",
+                    "status": "in_progress",
+                    "summary": [],
+                    "content": [],
+                }),
+            ),
+        ];
+
+        if summary_first {
+            frames.push(reasoning_summary_delta(&item_id, 0, 0, summary[0]));
+            frames.push(reasoning_summary_done(&item_id, 0, 0, summary[0]));
+            frames.push(reasoning_text_delta(&item_id, 0, 0, live[0]));
+            frames.push(reasoning_text_done(&item_id, 0, 0, live[0]));
+            frames.push(reasoning_text_delta(&item_id, 0, 1, live[1]));
+            frames.push(reasoning_text_done(&item_id, 0, 1, live[1]));
+            frames.push(reasoning_summary_delta(&item_id, 0, 1, summary[1]));
+            frames.push(reasoning_summary_done(&item_id, 0, 1, summary[1]));
+        } else {
+            frames.push(reasoning_text_delta(&item_id, 0, 0, live[0]));
+            frames.push(reasoning_text_done(&item_id, 0, 0, live[0]));
+            frames.push(reasoning_summary_delta(&item_id, 0, 0, summary[0]));
+            frames.push(reasoning_summary_done(&item_id, 0, 0, summary[0]));
+            frames.push(reasoning_summary_delta(&item_id, 0, 1, summary[1]));
+            frames.push(reasoning_summary_done(&item_id, 0, 1, summary[1]));
+            frames.push(reasoning_text_delta(&item_id, 0, 1, live[1]));
+            frames.push(reasoning_text_done(&item_id, 0, 1, live[1]));
+        }
+        frames.push(item_event(
+            "response.output_item.done",
+            0,
+            reasoning.clone(),
+        ));
+        frames.push(frame(
+            "response.completed",
+            json!({"response": terminal_response(
+                &response_id,
+                "gpt-test",
+                vec![reasoning],
+            )}),
+        ));
+
+        let server = MockServer::start(vec![Reply::sse(frames)]).await;
+        let provider_id = format!("openai-overlapping-reasoning-{case}");
+        let provider = provider(&server, &provider_id, ResponsesDialect::Openai);
+        let scope = Scope::new_root(ConfigDocument::new());
+        let mut stream = provider
+            .stream(
+                &scope,
+                &request(
+                    &provider_id,
+                    vec![DialogMessage::user("Answer briefly", 1)],
+                    Vec::new(),
+                ),
+            )
+            .await
+            .expect("start stream with overlapping summary and reasoning indices");
+        let mut events = Vec::new();
+        while let Some(event) = stream.next().await {
+            events.push(event.expect("overlapping reasoning-index stream event"));
+        }
+
+        let expected = if summary_first {
+            format!("{}{}", summary[0], summary[1])
+        } else {
+            format!("{}{}", live[0], live[1])
+        };
+        assert_eq!(joined_thinking_deltas(&events), expected);
+        let LlmStreamEvent::Completed(response) = events.last().expect("completed stream") else {
+            panic!("expected Completed after overlapping reasoning sources");
+        };
+        assert_eq!(response.extra["thinking"], json!(expected));
+    }
+}
+
+#[tokio::test]
+async fn openai_prefer_summary_defers_live_reasoning_and_releases_fallback_in_order() {
+    for (case, has_summary) in [true, false].into_iter().enumerate() {
+        let response_id = format!("resp_prefer_summary_{case}");
+        let reasoning_id = format!("reasoning_prefer_summary_{case}");
+        let summary = "Selected summary.";
+        let live = "Deferred live reasoning.";
+        let reasoning = json!({
+            "id": reasoning_id,
+            "type": "reasoning",
+            "status": "completed",
+            "summary": if has_summary {
+                json!([{"type": "summary_text", "text": summary}])
+            } else {
+                json!([])
+            },
+            "content": [{"type": "reasoning_text", "text": live}],
+        });
+        let answer = json!({
+            "id": format!("message_prefer_summary_{case}"),
+            "type": "message",
+            "status": "completed",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "Interleaved answer."}],
+        });
+        let mut frames = vec![
+            response_created(&response_id),
+            item_event(
+                "response.output_item.added",
+                0,
+                json!({
+                    "id": reasoning_id,
+                    "type": "reasoning",
+                    "status": "in_progress",
+                    "summary": [],
+                    "content": [],
+                }),
+            ),
+            reasoning_text_delta(&reasoning_id, 0, 0, live),
+            item_event(
+                "response.output_item.added",
+                1,
+                json!({
+                    "id": answer["id"],
+                    "type": "message",
+                    "status": "in_progress",
+                    "role": "assistant",
+                    "content": [],
+                }),
+            ),
+            frame(
+                "response.output_text.delta",
+                json!({
+                    "item_id": answer["id"],
+                    "output_index": 1,
+                    "content_index": 0,
+                    "delta": "Interleaved answer.",
+                }),
+            ),
+            frame(
+                "response.output_text.done",
+                json!({
+                    "item_id": answer["id"],
+                    "output_index": 1,
+                    "content_index": 0,
+                    "text": "Interleaved answer.",
+                }),
+            ),
+            item_event("response.output_item.done", 1, answer.clone()),
+        ];
+        if has_summary {
+            frames.push(reasoning_summary_delta(&reasoning_id, 0, 0, summary));
+            frames.push(reasoning_summary_done(&reasoning_id, 0, 0, summary));
+        }
+        frames.push(reasoning_text_done(&reasoning_id, 0, 0, live));
+        frames.push(item_event(
+            "response.output_item.done",
+            0,
+            reasoning.clone(),
+        ));
+        frames.push(frame(
+            "response.completed",
+            json!({"response": terminal_response(
+                &response_id,
+                "gpt-test",
+                vec![reasoning, answer],
+            )}),
+        ));
+
+        let server = MockServer::start(vec![Reply::sse(frames)]).await;
+        let provider_id = format!("openai-prefer-summary-{case}");
+        let provider =
+            provider_with_thinking_source(&server, &provider_id, ThinkingSource::PreferSummary);
+        let scope = Scope::new_root(ConfigDocument::new());
+        let mut stream = provider
+            .stream(
+                &scope,
+                &request(
+                    &provider_id,
+                    vec![DialogMessage::user("Answer briefly", 1)],
+                    Vec::new(),
+                ),
+            )
+            .await
+            .expect("start stream with prefer_summary source");
+        let mut events = Vec::new();
+        while let Some(event) = stream.next().await {
+            events.push(event.expect("prefer_summary stream event"));
+        }
+
+        let expected_thinking = if has_summary { summary } else { live };
+        assert_eq!(joined_thinking_deltas(&events), expected_thinking);
+        assert_eq!(joined_text_deltas(&events), "Interleaved answer.");
+        let thinking_position = events
+            .iter()
+            .position(|event| matches!(event, LlmStreamEvent::ThinkingDelta(_)))
+            .expect("selected reasoning delta");
+        let answer_position = events
+            .iter()
+            .position(|event| matches!(event, LlmStreamEvent::TextDelta(_)))
+            .expect("answer delta");
+        assert!(
+            thinking_position < answer_position,
+            "selected reasoning must be released before answer text held behind it"
+        );
+        let LlmStreamEvent::Completed(response) = events.last().expect("completed stream") else {
+            panic!("expected Completed after prefer_summary selection");
+        };
+        assert_eq!(response.message.content, "Interleaved answer.");
+        assert_eq!(response.extra["thinking"], json!(expected_thinking));
+    }
+}
+
+#[tokio::test]
+async fn openai_sse_terminal_only_projects_reasoning_text_without_exposing_encrypted_data() {
+    const ENCRYPTED: &str = "terminal-encrypted-reasoning-sentinel";
+    let output = vec![
+        json!({
+            "id": "reasoning_terminal_only",
+            "type": "reasoning",
+            "status": "completed",
+            "content": [{
+                "type": "reasoning_text",
+                "text": "Terminal-only readable reasoning.",
+            }],
+            "encrypted_content": ENCRYPTED,
+        }),
+        json!({
+            "id": "message_terminal_only",
+            "type": "message",
+            "status": "completed",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "Terminal-only answer."}],
+        }),
+    ];
+    let server = MockServer::start(vec![Reply::sse(vec![
+        response_created("resp_terminal_only_reasoning"),
+        frame(
+            "response.completed",
+            json!({"response": terminal_response(
+                "resp_terminal_only_reasoning",
+                "gpt-test",
+                output.clone(),
+            )}),
+        ),
+    ])])
+    .await;
+    let provider_id = "openai-terminal-only-reasoning";
+    let provider = provider(&server, provider_id, ResponsesDialect::Openai);
+    let scope = Scope::new_root(ConfigDocument::new());
+    let mut stream = provider
+        .stream(
+            &scope,
+            &request(
+                provider_id,
+                vec![DialogMessage::user("Answer briefly", 1)],
+                Vec::new(),
+            ),
+        )
+        .await
+        .expect("start terminal-only reasoning stream");
+    let mut events = Vec::new();
+    while let Some(event) = stream.next().await {
+        events.push(event.expect("terminal-only reasoning stream event"));
+    }
+
+    assert_eq!(events.len(), 1);
+    let LlmStreamEvent::Completed(response) = &events[0] else {
+        panic!("expected terminal-only stream to emit only Completed");
+    };
+    assert_eq!(response.message.content, "Terminal-only answer.");
+    assert_eq!(
+        response.extra["thinking"],
+        json!("Terminal-only readable reasoning.")
+    );
+    assert!(!response.extra["thinking"]
+        .as_str()
+        .expect("readable terminal reasoning")
+        .contains(ENCRYPTED));
+    assert_eq!(
+        response.message.extra[PROVIDER_CONTINUATION_KEY]["payload"],
+        json!(output),
+    );
+}
+
+#[tokio::test]
+async fn openai_rejects_conflicting_unselected_reasoning_identity_type_and_text() {
+    let item_id = "reasoning_unselected_validation";
+    let summary = "Selected summary.";
+    let reasoning = json!({
+        "id": item_id,
+        "type": "reasoning",
+        "status": "completed",
+        "summary": [{"type": "summary_text", "text": summary}],
+        "content": [{"type": "reasoning_text", "text": "unselected live text"}],
+    });
+    let terminal_wrong_type = json!({
+        "id": item_id,
+        "type": "message",
+        "status": "completed",
+        "role": "assistant",
+        "content": [],
+    });
+    let scenarios = vec![
+        (
+            "reasoning delta with conflicting item id",
+            vec![reasoning_text_delta(
+                "different_reasoning_id",
+                0,
+                0,
+                "unselected live text",
+            )],
+        ),
+        (
+            "output_item.done with conflicting item type",
+            vec![item_event(
+                "response.output_item.done",
+                0,
+                json!({
+                    "id": item_id,
+                    "type": "message",
+                    "status": "completed",
+                    "role": "assistant",
+                    "content": [],
+                }),
+            )],
+        ),
+        (
+            "reasoning_text.done disagrees with its delta",
+            vec![
+                reasoning_text_delta(item_id, 0, 0, "unselected live text"),
+                reasoning_text_done(item_id, 0, 0, "different live text"),
+            ],
+        ),
+        (
+            "terminal item type conflicts with unselected reasoning",
+            vec![
+                reasoning_text_delta(item_id, 0, 0, "unselected live text"),
+                reasoning_text_done(item_id, 0, 0, "unselected live text"),
+                item_event("response.output_item.done", 0, reasoning.clone()),
+                frame(
+                    "response.completed",
+                    json!({"response": terminal_response(
+                        "resp_unselected_reasoning",
+                        "gpt-test",
+                        vec![terminal_wrong_type.clone()],
+                    )}),
+                ),
+            ],
+        ),
+    ];
+
+    for (case, tail) in scenarios {
+        let mut frames = vec![
+            response_created("resp_unselected_reasoning"),
+            item_event(
+                "response.output_item.added",
+                0,
+                json!({
+                    "id": item_id,
+                    "type": "reasoning",
+                    "status": "in_progress",
+                    "summary": [],
+                    "content": [],
+                }),
+            ),
+            reasoning_summary_delta(item_id, 0, 0, summary),
+            reasoning_summary_done(item_id, 0, 0, summary),
+        ];
+        frames.extend(tail);
+        let server = MockServer::start(vec![Reply::sse(frames)]).await;
+        let provider_id = format!("openai-unselected-reasoning-{case}");
+        let provider =
+            provider_with_thinking_source(&server, &provider_id, ThinkingSource::PreferSummary);
+        let scope = Scope::new_root(ConfigDocument::new());
+        let error = stream_error_text(
+            &provider,
+            &scope,
+            &request(
+                &provider_id,
+                vec![DialogMessage::user("Answer briefly", 1)],
+                Vec::new(),
+            ),
+        )
+        .await;
+        assert!(!error.is_empty(), "{case} should reject the stream");
+    }
+}
+
 #[tokio::test]
 async fn openai_malformed_optional_usage_is_unknown_without_failing_completion() {
     let mut terminal = terminal_response(
@@ -2125,6 +2871,7 @@ fn deepseek_cache_config(base_url: &str, provider_id: &str) -> ConfigDocument {
         provider_id.to_string(),
         ProviderEntryConfig {
             kind: "deepseek_responses".to_string(),
+            thinking_source: None,
             chat_protocol: None,
             native_context_scope: None,
             prompt_cache: Some(PromptCacheConfig {
@@ -2423,4 +3170,58 @@ async fn openai_sse_yields_progress_before_rejecting_a_malformed_later_tail() {
     assert!(!events
         .iter()
         .any(|event| matches!(event, Ok(LlmStreamEvent::Completed(_)))));
+}
+
+#[tokio::test]
+async fn openai_complete_uses_reasoning_text_when_no_summary_exists() {
+    let output = vec![
+        json!({
+            "id": "reasoning_complete_fallback",
+            "type": "reasoning",
+            "status": "completed",
+            "summary": [],
+            "content": [{
+                "type": "reasoning_text",
+                "text": "Complete reasoning-text fallback.",
+            }],
+            "encrypted_content": "complete-encrypted-reasoning-sentinel",
+        }),
+        json!({
+            "id": "message_complete_fallback",
+            "type": "message",
+            "status": "completed",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "Complete answer."}],
+        }),
+    ];
+    let server = MockServer::start(vec![Reply::json(terminal_response(
+        "resp_complete_reasoning_fallback",
+        "gpt-test",
+        output.clone(),
+    ))])
+    .await;
+    let provider_id = "openai-complete-reasoning-fallback";
+    let provider = provider(&server, provider_id, ResponsesDialect::Openai);
+    let scope = Scope::new_root(ConfigDocument::new());
+    let response = provider
+        .complete(
+            &scope,
+            &request(
+                provider_id,
+                vec![DialogMessage::user("Answer briefly", 1)],
+                Vec::new(),
+            ),
+        )
+        .await
+        .expect("complete OpenAI Responses request with reasoning-text fallback");
+
+    assert_eq!(response.message.content, "Complete answer.");
+    assert_eq!(
+        response.extra["thinking"],
+        json!("Complete reasoning-text fallback.")
+    );
+    assert_eq!(
+        response.message.extra[PROVIDER_CONTINUATION_KEY]["payload"],
+        json!(output),
+    );
 }

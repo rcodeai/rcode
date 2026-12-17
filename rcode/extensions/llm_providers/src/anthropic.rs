@@ -1612,6 +1612,7 @@ mod prompt_cache_tests {
         let settings = ProviderSettings {
             base_url: base_url.to_string(),
             chat_protocol: None,
+            thinking_source: crate::config::ThinkingSource::LiveFirst,
             native_context_scope: native_context_scope.map(str::to_string),
             api_key: Some(ApiKeySource::Env("ANTHROPIC_TEST_KEY".to_string())),
             default_timeout_ms: None,

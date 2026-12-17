@@ -1394,6 +1394,7 @@ mod tests {
         ProviderEntryConfig {
             kind: "openai".to_string(),
             chat_protocol: None,
+            thinking_source: None,
             native_context_scope: None,
             prompt_cache: None,
             auto_discover,
