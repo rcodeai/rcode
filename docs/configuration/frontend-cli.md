@@ -210,7 +210,7 @@ These mappings apply to mouse-grabbing apps generally, so they can also take the
 
 For Kitty, add this to `kitty.conf` ([mouse actions](https://sw.kovidgoyal.net/kitty/conf/#mouse-actions)):
 
-```conf
+```text
 mouse_map left press grabbed mouse_selection normal
 ```
 
