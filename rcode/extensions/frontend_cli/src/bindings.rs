@@ -1,6 +1,6 @@
 use crate::config::{
-    resolve_history_file_value, resolve_local_state_dir_value, CliConfig, ResolvedFrontendConfig,
-    SharedFrontendTemplates,
+    resolve_history_file_value, resolve_local_state_dir_value, CliConfig, NotificationGrouping,
+    ResolvedFrontendConfig, SharedFrontendTemplates,
 };
 #[cfg(feature = "tui")]
 use crate::config::TuiKeybindings;
@@ -142,7 +142,18 @@ const HIDDEN_NOTIFICATIONS_PRESENTATION: PresentationKey = PresentationKey::new(
     "frontend.cli.hidden_notifications",
     PATH_HIDDEN_NOTIFICATIONS,
 );
-
+const FIELD_NOTIFICATION_GROUPING: FieldKey =
+    FieldKey::new("frontend.cli.notification_grouping");
+const PATH_NOTIFICATION_GROUPING: FieldPath =
+    FieldPath::new(&["frontend", "cli", "notification_grouping"]);
+const NOTIFICATION_GROUPING_DEFAULT: FactKey<NotificationGrouping> =
+    FactKey::new("frontend.cli.notification_grouping.default");
+const NOTIFICATION_GROUPING_FINAL: FactKey<NotificationGrouping> =
+    FactKey::new("frontend.cli.notification_grouping.final");
+const NOTIFICATION_GROUPING_PRESENTATION: PresentationKey = PresentationKey::new(
+    "frontend.cli.notification_grouping",
+    PATH_NOTIFICATION_GROUPING,
+);
 
 #[cfg(feature = "tui")]
 const FIELD_KEYBINDING_SUBMIT: FieldKey = FieldKey::new("frontend.cli.keybindings.submit");
@@ -354,10 +365,11 @@ impl CliBindings {
                 enable_syntax_highlighting: *cli.get(&SYNTAX_HIGHLIGHTING_FINAL)?,
                 enable_mouse_scroll: *cli.get(&MOUSE_SCROLL_FINAL)?,
                 show_subagent_tree: *cli.get(&SUBAGENT_TREE_FINAL)?,
+                hidden_notifications: (*cli.get(&HIDDEN_NOTIFICATIONS_FINAL)?).clone(),
+                notification_grouping: *cli.get(&NOTIFICATION_GROUPING_FINAL)?,
                 show_tool_output: *cli.get(&TOOL_OUTPUT_FINAL)?,
                 show_thinking: *cli.get(&SHOW_THINKING_FINAL)?,
                 divider_color: (*cli.get(&DIVIDER_COLOR_FINAL)?).clone(),
-                hidden_notifications: (*cli.get(&HIDDEN_NOTIFICATIONS_FINAL)?).clone(),
 
                 #[cfg(feature = "tui")]
                 keybindings: TuiKeybindings {
@@ -476,8 +488,17 @@ fn cli_declaration() -> OwnerDeclaration {
             safe,
             ordinary,
         ),
-
+        declared_field(
+            FIELD_NOTIFICATION_GROUPING,
+            PATH_NOTIFICATION_GROUPING,
+            NOTIFICATION_GROUPING_DEFAULT.id(),
+            NOTIFICATION_GROUPING_FINAL.id(),
+            FieldNull::Reject,
+            safe,
+            ordinary,
+        ),
     ];
+
     #[cfg(feature = "tui")]
     let fields = {
         let mut fields = fields;
@@ -872,13 +893,37 @@ declare_string_facts!(
     "frontend.cli.divider_color",
     CliConfig::default().divider_color
 );
+fn default_notification_grouping(
+    _: &Candidate<'_>,
+    _: &DeclaredInputs<'_>,
+) -> CoreResult<NotificationGrouping> {
+    Ok(NotificationGrouping::default())
+}
+
+fn final_notification_grouping(
+    candidate: &Candidate<'_>,
+    inputs: &DeclaredInputs<'_>,
+) -> CoreResult<NotificationGrouping> {
+    let default = inputs.get(&NOTIFICATION_GROUPING_DEFAULT)?;
+    with_raw_field(candidate, &FIELD_NOTIFICATION_GROUPING, |raw, _| match raw {
+        None => Ok(*default),
+        Some(Value::String(value)) => match value.as_str() {
+            "global" => Ok(NotificationGrouping::Global),
+            "normal" => Ok(NotificationGrouping::Normal),
+            "all" => Ok(NotificationGrouping::All),
+            "none" => Ok(NotificationGrouping::None),
+            _ => Err(invalid_field("frontend.cli.notification_grouping")),
+        },
+        Some(_) => Err(invalid_field("frontend.cli.notification_grouping")),
+    })
+}
+
 fn default_hidden_notifications(
     _: &Candidate<'_>,
     _: &DeclaredInputs<'_>,
 ) -> CoreResult<Vec<String>> {
     Ok(CliConfig::default().hidden_notifications)
 }
-
 fn final_hidden_notifications(
     candidate: &Candidate<'_>,
     inputs: &DeclaredInputs<'_>,
@@ -1157,6 +1202,16 @@ fn register_cli_facts(
         default_divider_color,
         final_divider_color
     );
+    register_fact_pair!(
+        owner,
+        context,
+        NOTIFICATION_GROUPING_DEFAULT,
+        NOTIFICATION_GROUPING_FINAL,
+        FIELD_NOTIFICATION_GROUPING,
+        default_notification_grouping,
+        final_notification_grouping
+    );
+
     #[cfg(feature = "tui")]
     {
         register_fact_pair!(
@@ -1288,6 +1343,15 @@ fn register_cli_presentations(owner: &OwnerRegistration) -> CoreResult<()> {
         HIDDEN_NOTIFICATIONS_FINAL,
         FIELD_HIDDEN_NOTIFICATIONS
     );
+    register_presentation!(
+        owner,
+        NOTIFICATION_GROUPING_PRESENTATION,
+        "group adjacent TUI notifications by global, normal, all, or none category",
+        NOTIFICATION_GROUPING_DEFAULT,
+        NOTIFICATION_GROUPING_FINAL,
+        FIELD_NOTIFICATION_GROUPING
+    );
+
 
     register_presentation!(
         owner,
@@ -1531,10 +1595,19 @@ fn register_presentation_row<T: Send + Sync + 'static>(
     )
 }
 
+fn render_notification_grouping(value: &NotificationGrouping) -> String {
+    match value {
+        NotificationGrouping::Global => "global",
+        NotificationGrouping::Normal => "normal",
+        NotificationGrouping::All => "all",
+        NotificationGrouping::None => "none",
+    }
+    .to_string()
+}
+
 fn render_string(value: &String) -> String {
     value.clone()
 }
-
 fn render_bool(value: &bool) -> String {
     value.to_string()
 }
@@ -1665,6 +1738,16 @@ fn present_cli_config(
             PATH_SHOW_THINKING,
             render_bool,
         )?;
+    } else if key == NOTIFICATION_GROUPING_PRESENTATION {
+        register_presentation_row(
+            payload,
+            owner,
+            key,
+            &NOTIFICATION_GROUPING_DEFAULT,
+            &NOTIFICATION_GROUPING_FINAL,
+            PATH_NOTIFICATION_GROUPING,
+            render_notification_grouping,
+        )?;
     } else if key == HIDDEN_NOTIFICATIONS_PRESENTATION {
         register_presentation_row(
             payload,
@@ -1675,7 +1758,6 @@ fn present_cli_config(
             PATH_HIDDEN_NOTIFICATIONS,
             render_string_array,
         )?;
-
     } else if key == DIVIDER_COLOR_PRESENTATION {
         register_presentation_row(
             payload,
@@ -2085,4 +2167,101 @@ mod tests {
         assert!(typed.shared.status_bar.is_empty());
         assert_eq!(typed.shared.turn_footer, parsed.shared.turn_footer);
     }
+    #[tokio::test]
+    async fn notification_grouping_binding_and_config_editor_projection_are_registered() {
+        let owner_scope = Scope::new_root(ConfigDocument::new());
+        let bindings = CliBindings::register(&owner_scope, &test_context())
+            .expect("CLI bindings register");
+
+        let defaults = bindings
+            .resolve(owner_scope.config())
+            .expect("default CLI config resolves");
+        assert_eq!(
+            defaults.cli.notification_grouping,
+            NotificationGrouping::Global
+        );
+
+        let graph = bindings.verify().expect("owner graph verifies");
+        let metadata = graph
+            .presentation_metadata_iter()
+            .find(|metadata| metadata.key() == &NOTIFICATION_GROUPING_PRESENTATION)
+            .expect("notification grouping presentation is registered")
+            .clone();
+        assert_eq!(
+            metadata.key().path().segments(),
+            PATH_NOTIFICATION_GROUPING.segments()
+        );
+        assert_eq!(
+            metadata.description(),
+            "group adjacent TUI notifications by global, normal, all, or none category"
+        );
+
+        let snapshot = scope_with_frontend(json!({
+            "cli": { "notification_grouping": "none" }
+        }))
+        .config();
+        let configured = bindings
+            .resolve(Arc::clone(&snapshot))
+            .expect("configured notification grouping resolves");
+        assert_eq!(
+            configured.cli.notification_grouping,
+            NotificationGrouping::None
+        );
+
+        let field_sources = metadata
+            .field_closure()
+            .iter()
+            .map(|field| FieldSourceEvidence {
+                path: *field.path(),
+                source: SourceFlags {
+                    file: true,
+                    ..SourceFlags::default()
+                },
+            })
+            .collect::<Vec<_>>();
+        let evidence = PresentationEvidence::from_exact_view(
+            Arc::clone(&snapshot),
+            EvidenceSet::new(
+                field_sources,
+                Some(PendingObservation::from_core_admission(
+                    Arc::clone(&snapshot),
+                    Vec::new(),
+                )),
+            ),
+        );
+        let input = PresentationInput::from_selected_view(
+            PresentationView::Effective,
+            Arc::clone(&snapshot),
+            evidence,
+        );
+        let request = PresentationRequest {
+            view: PresentationView::Effective,
+            metadata,
+        };
+        let batch = PresentationBatch::new(vec![(request, input)], graph)
+            .expect("effective request binds to graph");
+        let rows = batch
+            .dispatch(&owner_scope)
+            .await
+            .expect("notification grouping config projects safely");
+        let row = rows
+            .first()
+            .expect("notification grouping row is projected");
+
+        assert!(matches!(
+            &row.default,
+            Disclosure::Known(Some(value)) if value.as_str() == "global"
+        ));
+        assert!(matches!(
+            &row.effective,
+            Disclosure::Known(value) if value.as_str() == "none"
+        ));
+        assert!(matches!(
+            &row.apply,
+            Disclosure::Known(ApplyTiming::Immediate)
+        ));
+        assert!(matches!(&row.pending, Disclosure::Known(false)));
+        assert!(matches!(&row.source, Disclosure::Known(source) if source.file));
+    }
+
 }

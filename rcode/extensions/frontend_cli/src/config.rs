@@ -227,6 +227,16 @@ fn hex_nibble(value: u8) -> Option<u8> {
         _ => None,
     }
 }
+/// TUI transcript notification grouping policy (`CLI-API-02`, `CLI-API-07`).
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum NotificationGrouping {
+    #[default]
+    Global,
+    Normal,
+    All,
+    None,
+}
 
 /// User-facing terminal frontend settings (`CLI-API-02`).
 ///
@@ -250,6 +260,8 @@ pub struct CliConfig {
     pub show_subagent_tree: bool,
     /// Default empty; TUI-only filters for global operation messages; Plain output is unchanged (`CLI-API-02`).
     pub hidden_notifications: Vec<String>,
+    /// TUI transcript grouping policy; valid values are `global`, `normal`, `all`, and `none`.
+    pub notification_grouping: NotificationGrouping,
     /// Renders tool start/completion notices and raw tool output chunks.
     pub show_tool_output: bool,
     /// Expands retained provider thinking in TUI mode (`CLI-API-07`).
@@ -271,6 +283,7 @@ impl Default for CliConfig {
             enable_mouse_scroll: false,
             show_subagent_tree: true,
             hidden_notifications: Vec::new(),
+            notification_grouping: NotificationGrouping::default(),
             show_tool_output: true,
             show_thinking: false,
             divider_color: "dark_gray".to_string(),
@@ -473,6 +486,50 @@ mod tests {
         home: Option<&str>,
     ) -> Result<ResolvedFrontendConfig, ConfigReadError> {
         read_section(Some(&raw), &context(home))
+    }
+
+
+    #[test]
+    fn notification_grouping_defaults_to_global_and_accepts_exact_values() {
+        let absent =
+            read_section(None, &context(Some("/home/user"))).expect("defaults resolve");
+        assert_eq!(
+            absent.cli.notification_grouping,
+            NotificationGrouping::Global
+        );
+        let serialized =
+            serde_json::to_value(CliConfig::default()).expect("CLI config serializes");
+        assert_eq!(serialized["notification_grouping"], "global");
+
+        for (value, expected) in [
+            ("global", NotificationGrouping::Global),
+            ("normal", NotificationGrouping::Normal),
+            ("all", NotificationGrouping::All),
+            ("none", NotificationGrouping::None),
+        ] {
+            let config = read(
+                json!({ "notification_grouping": value }),
+                Some("/home/user"),
+            )
+            .expect("supported notification grouping deserializes");
+            assert_eq!(config.cli.notification_grouping, expected);
+            assert_eq!(
+                serde_json::to_value(expected).expect("grouping serializes"),
+                value
+            );
+        }
+    }
+
+    #[test]
+    fn notification_grouping_rejects_unknown_or_noncanonical_values() {
+        for value in ["Global", "mixed", ""] {
+            let error = read(
+                json!({ "notification_grouping": value }),
+                Some("/home/user"),
+            )
+            .expect_err("unsupported notification grouping rejects");
+            assert!(matches!(error, ConfigReadError::Section("frontend.cli")));
+        }
     }
 
     #[test]

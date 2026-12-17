@@ -34,6 +34,7 @@ pub(super) struct TranscriptProjection {
     capacity: usize,
     highlight: bool,
     show_thinking: bool,
+    notification_grouping: NotificationGrouping,
     total: usize,
     start: usize,
     rows: Vec<CachedVisualRow>,
@@ -52,6 +53,7 @@ impl TranscriptProjection {
             && self.capacity >= height
             && self.highlight == model.highlight
             && self.show_thinking == model.show_thinking
+            && self.notification_grouping == model.notification_grouping
     }
 
     fn install(
@@ -60,6 +62,7 @@ impl TranscriptProjection {
         capacity: usize,
         highlight: bool,
         show_thinking: bool,
+        notification_grouping: NotificationGrouping,
         total: usize,
         rows: Vec<ProjectedVisualRow>,
     ) {
@@ -67,6 +70,7 @@ impl TranscriptProjection {
         self.capacity = capacity;
         self.highlight = highlight;
         self.show_thinking = show_thinking;
+        self.notification_grouping = notification_grouping;
         self.total = total;
         self.start = rows.first().map_or(total, |row| row.index);
         self.rows.clear();
@@ -166,6 +170,7 @@ impl TuiModel {
                     capacity,
                     self.highlight,
                     self.show_thinking,
+                    self.notification_grouping,
                     total,
                     rows,
                 );
@@ -191,6 +196,7 @@ impl TuiModel {
                     capacity,
                     self.highlight,
                     self.show_thinking,
+                    self.notification_grouping,
                     total,
                     rows,
                 );
@@ -212,6 +218,7 @@ impl TuiModel {
             capacity,
             self.highlight,
             self.show_thinking,
+            self.notification_grouping,
             total,
             rows,
         );
@@ -295,6 +302,7 @@ impl TuiModel {
             capacity,
             self.highlight,
             self.show_thinking,
+            self.notification_grouping,
             total,
             rows,
         );

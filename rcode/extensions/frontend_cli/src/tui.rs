@@ -5,8 +5,8 @@
 //! (`CLI-EXC-04`).
 
 use crate::config::{
-    parse_tui_color, CliConfig, ResolvedFrontendConfig, SharedFrontendTemplates, TuiColor,
-    TuiKeybindings, DEFAULT_PROMPT,
+    parse_tui_color, CliConfig, NotificationGrouping, ResolvedFrontendConfig,
+    SharedFrontendTemplates, TuiColor, TuiKeybindings, DEFAULT_PROMPT,
 };
 use crate::keys::{KeyAction, ParsedKeybindings};
 use crate::surface::{
@@ -1425,6 +1425,39 @@ fn notification_is_hidden(patterns: &[String], kind: &str) -> bool {
             .strip_suffix('*')
             .map_or(kind == pattern, |prefix| kind.starts_with(prefix))
     })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NotificationCategory {
+    Global,
+    Normal,
+}
+
+fn notification_category(line: &TuiLine) -> Option<NotificationCategory> {
+    if line.notification_kind.is_some() {
+        Some(NotificationCategory::Global)
+    } else if matches!(line.kind, LineKind::Notice | LineKind::Error) {
+        Some(NotificationCategory::Normal)
+    } else {
+        None
+    }
+}
+
+fn notification_groups_together(
+    grouping: NotificationGrouping,
+    left: NotificationCategory,
+    right: NotificationCategory,
+) -> bool {
+    match grouping {
+        NotificationGrouping::Global => {
+            left == NotificationCategory::Global && right == NotificationCategory::Global
+        }
+        NotificationGrouping::Normal => {
+            left == NotificationCategory::Normal && right == NotificationCategory::Normal
+        }
+        NotificationGrouping::All => true,
+        NotificationGrouping::None => false,
+    }
 }
 
 fn private_notice_output(text: &str, separated: bool) -> StyledText {
@@ -2940,6 +2973,7 @@ struct TuiModel {
     popup_dismissed: bool,
     private_feedback: Option<PrivateFeedback>,
     hidden_notifications: Vec<String>,
+    notification_grouping: NotificationGrouping,
     filter_anchor: Option<transcript_reading::TranscriptAnchor>,
 }
 
@@ -2997,6 +3031,7 @@ impl TuiModel {
             popup_dismissed: false,
             private_feedback: None,
             hidden_notifications: config.hidden_notifications.clone(),
+            notification_grouping: config.notification_grouping,
             filter_anchor: None,
         };
         model.set_config(config, shared, false);
@@ -3010,19 +3045,29 @@ impl TuiModel {
         prompt_explicit: bool,
     ) -> bool {
         self.set_prompt(&config.prompt, prompt_explicit);
-        if self.hidden_notifications != config.hidden_notifications {
+        let hidden_notifications_changed = self.hidden_notifications != config.hidden_notifications;
+        let notification_grouping_changed =
+            self.notification_grouping != config.notification_grouping;
+        if hidden_notifications_changed || notification_grouping_changed {
             if self.filter_anchor.is_none() {
                 self.filter_anchor = match self.reading {
                     transcript_reading::TranscriptReading::Manual(anchor) => Some(anchor),
                     transcript_reading::TranscriptReading::FollowTail => None,
                 };
             }
+        }
+        if hidden_notifications_changed {
             self.hidden_notifications
                 .clone_from(&config.hidden_notifications);
-            self.projection.invalidate();
             if let Some(feedback) = self.private_feedback.as_mut() {
                 feedback.set_hidden_notifications(&self.hidden_notifications);
             }
+        }
+        if notification_grouping_changed {
+            self.notification_grouping = config.notification_grouping;
+        }
+        if hidden_notifications_changed || notification_grouping_changed {
+            self.projection.invalidate();
         }
         let highlight_changed = self.highlight != config.enable_syntax_highlighting;
         self.highlight = config.enable_syntax_highlighting;
@@ -4719,6 +4764,9 @@ impl TuiModel {
         let mut block_prompts: HashMap<u64, Option<&StyledText>> = HashMap::new();
         let mut block_emitted: HashMap<u64, usize> = HashMap::new();
         let mut last_is_layout = false;
+        let mut active_notification_group = None;
+        let mut active_notification_block = None;
+        let mut has_visible_content = false;
         let ordered = self.streams.display_order.get_or_init(|| {
             if self.lines.windows(2).all(|pair| pair[0].display_order <= pair[1].display_order) {
                 Vec::new()
@@ -4736,7 +4784,9 @@ impl TuiModel {
                 continue;
             }
             if line.block.is_none() {
-                visual_lines.emit_layout_blank(&mut last_is_layout);
+                if active_notification_group.is_none() {
+                    visual_lines.emit_layout_blank(&mut last_is_layout);
+                }
                 continue;
             }
             let block = line.block.expect("block line");
@@ -4746,6 +4796,11 @@ impl TuiModel {
                     continue;
                 };
                 if hinted_turns.insert(turn) {
+                    if active_notification_group.take().is_some() {
+                        visual_lines.emit_layout_blank(&mut last_is_layout);
+                    }
+                    active_notification_block = None;
+                    has_visible_content = true;
                     for text in wrap_str_words(THINKING_HINT, width) {
                         visual_lines.push_source(block, line.source_line, || thinking_hint_line(text));
                     }
@@ -4757,6 +4812,33 @@ impl TuiModel {
             if line.hidden {
                 continue;
             }
+            let category = notification_category(line);
+            if let Some(category) = category {
+                if active_notification_block != Some(block) {
+                    if let Some(group_category) = active_notification_group {
+                        if !notification_groups_together(
+                            self.notification_grouping,
+                            group_category,
+                            category,
+                        ) {
+                            visual_lines.emit_layout_blank(&mut last_is_layout);
+                            active_notification_group = Some(category);
+                        }
+                    } else {
+                        if has_visible_content && !last_is_layout {
+                            visual_lines.emit_layout_blank(&mut last_is_layout);
+                        }
+                        active_notification_group = Some(category);
+                    }
+                    active_notification_block = Some(block);
+                }
+            } else {
+                if active_notification_group.take().is_some() {
+                    visual_lines.emit_layout_blank(&mut last_is_layout);
+                }
+                active_notification_block = None;
+            }
+            has_visible_content = true;
             let prompt = *block_prompts
                 .entry(block)
                 .or_insert_with(|| line.prompt.as_deref());
@@ -4891,6 +4973,9 @@ impl TuiModel {
             if (line.kind == LineKind::Thinking || line.answer) && visible_text {
                 visual_lines.emit_layout_blank(&mut last_is_layout);
             }
+        }
+        if active_notification_group.is_some() {
+            visual_lines.emit_layout_blank(&mut last_is_layout);
         }
         visual_lines.into_projected_parts()
     }
@@ -8304,6 +8389,7 @@ mod tests {
                 "partial answer",
                 "",
                 "llm error: provider failed",
+                "",
             ]
         );
         assert_test_backend_tail(&surface, "partial answer");
@@ -8400,6 +8486,7 @@ mod tests {
                 "partial answer",
                 "",
                 "llm error: LLM call cancelled",
+                "",
             ]
         );
 
@@ -8438,6 +8525,7 @@ mod tests {
                 "partial answer",
                 "",
                 "llm error: LLM call cancelled",
+                "",
                 "turn cancelled.",
                 "",
             ]

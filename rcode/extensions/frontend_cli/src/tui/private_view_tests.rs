@@ -1,6 +1,7 @@
 use super::*;
 use rcode_protocol::{CommandOutput, Presentation};
 use crate::surface::{InputEvent, OutputKind, PrivateNoticeKind, Surface};
+use crate::config::NotificationGrouping;
 use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
@@ -151,6 +152,20 @@ fn buffer_rows(buffer: &Buffer) -> Vec<String> {
 fn draw_rows(surface: &mut TuiSurface<TestBackend>) -> Vec<String> {
     surface.draw().expect("draws to TestBackend");
     buffer_rows(surface.terminal.backend().buffer())
+}
+
+fn notification_transcript_rows(surface: &TuiSurface<TestBackend>, width: usize) -> Vec<String> {
+    surface
+        .model
+        .transcript_visual_lines(width)
+        .iter()
+        .map(|line| {
+            line.spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect()
+        })
+        .collect()
 }
 
 fn rendered(rows: &[String]) -> String {
@@ -1517,6 +1532,311 @@ async fn notification_filter_hot_reprojects_transcript_and_open_overlay() {
     assert!(overlay_tail.contains("HIDDEN-OVERLAY-NOTIFICATION"));
     assert!(overlay_tail.contains("VISIBLE-OVERLAY-NOTIFICATION"));
 }
+
+#[tokio::test]
+async fn global_notifications_group_across_severities_at_content_boundaries() {
+    let config = CliConfig::default();
+    assert_eq!(config.notification_grouping, NotificationGrouping::Global);
+    let (mut surface, _sender) = test_surface(&config, 80, 20);
+    surface
+        .write(OutputKind::Content, "CONTENT-BEFORE", false)
+        .await
+        .expect("writes content before global notifications");
+    surface
+        .write_operation(OutputKind::Error, "R-GLOBAL", false, "test.global")
+        .await
+        .expect("writes red global notification");
+    surface
+        .write_operation(OutputKind::Notice, "Y-GLOBAL-1", false, "test.global")
+        .await
+        .expect("writes first yellow global notification");
+    surface
+        .write_operation(OutputKind::Notice, "Y-GLOBAL-2", false, "test.global")
+        .await
+        .expect("writes second yellow global notification");
+    surface
+        .write(OutputKind::Content, "CONTENT-AFTER", false)
+        .await
+        .expect("writes content after global notifications");
+
+    assert_eq!(
+        notification_transcript_rows(&surface, 80),
+        vec![
+            "CONTENT-BEFORE",
+            "",
+            "R-GLOBAL",
+            "Y-GLOBAL-1",
+            "Y-GLOBAL-2",
+            "",
+            "CONTENT-AFTER",
+        ]
+    );
+
+    let screen = draw_rows(&mut surface);
+    let row = |needle: &str| {
+        screen
+            .iter()
+            .position(|row| row.contains(needle))
+            .expect("notification content is visible on TestBackend")
+    };
+    let before = row("CONTENT-BEFORE");
+    let red = row("R-GLOBAL");
+    let yellow_one = row("Y-GLOBAL-1");
+    let yellow_two = row("Y-GLOBAL-2");
+    let after = row("CONTENT-AFTER");
+    assert_eq!(screen[before + 1], "");
+    assert_eq!(red, before + 2);
+    assert_eq!(yellow_one, red + 1);
+    assert_eq!(yellow_two, yellow_one + 1);
+    assert_eq!(screen[yellow_two + 1], "");
+    assert_eq!(after, yellow_two + 2);
+    let buffer = surface.terminal.backend().buffer();
+    let red_x = screen[red]
+        .find("R-GLOBAL")
+        .expect("red notification text is rendered") as u16;
+    let red_cell = buffer
+        .cell((red_x, red as u16))
+        .expect("red notification start is in the TestBackend buffer");
+    assert_eq!(red_cell.symbol(), "R");
+    assert_eq!(red_cell.fg, Color::Red);
+    let yellow_x = screen[yellow_one]
+        .find("Y-GLOBAL-1")
+        .expect("yellow notification text is rendered") as u16;
+    let yellow_cell = buffer
+        .cell((yellow_x, yellow_one as u16))
+        .expect("yellow notification start is in the TestBackend buffer");
+    assert_eq!(yellow_cell.symbol(), "Y");
+    assert_eq!(yellow_cell.fg, Color::Yellow);
+}
+
+#[tokio::test]
+async fn notification_grouping_hot_reprojects_filtered_rows_and_preserves_authored_blanks() {
+    let config = CliConfig::default();
+    let (mut surface, _sender) = test_surface(&config, 80, 20);
+    surface
+        .write_operation(OutputKind::Error, "R-GLOBAL-1", false, "global.visible")
+        .await
+        .expect("writes first global notification");
+    surface
+        .write_operation(OutputKind::Notice, "H-HIDDEN-GLOBAL", false, "global.hidden")
+        .await
+        .expect("writes a filterable global notification");
+    surface
+        .write_operation(OutputKind::Notice, "Y-GLOBAL-2", false, "global.visible")
+        .await
+        .expect("writes second global notification");
+    surface
+        .write(
+            OutputKind::Notice,
+            "N-NORMAL-1\n\nN-NORMAL-MIDDLE",
+            false,
+        )
+        .await
+        .expect("writes a normal notification with an authored blank line");
+    surface
+        .write(OutputKind::Error, "E-NORMAL-2", false)
+        .await
+        .expect("writes a normal error notification");
+    surface
+        .write_operation(OutputKind::Notice, "Y-GLOBAL-3", false, "global.visible")
+        .await
+        .expect("writes a final global notification");
+
+    let retained_before = surface
+        .model
+        .lines
+        .iter()
+        .filter(|line| line.block.is_some())
+        .map(|line| line.text.clone())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        retained_before,
+        vec![
+            "R-GLOBAL-1",
+            "H-HIDDEN-GLOBAL",
+            "Y-GLOBAL-2",
+            "N-NORMAL-1",
+            "",
+            "N-NORMAL-MIDDLE",
+            "E-NORMAL-2",
+            "Y-GLOBAL-3",
+        ]
+    );
+
+    let cases: [(NotificationGrouping, &[&str]); 4] = [
+        (
+            NotificationGrouping::Global,
+            &[
+                "R-GLOBAL-1",
+                "Y-GLOBAL-2",
+                "",
+                "N-NORMAL-1",
+                "",
+                "N-NORMAL-MIDDLE",
+                "",
+                "E-NORMAL-2",
+                "",
+                "Y-GLOBAL-3",
+                "",
+            ],
+        ),
+        (
+            NotificationGrouping::Normal,
+            &[
+                "R-GLOBAL-1",
+                "",
+                "Y-GLOBAL-2",
+                "",
+                "N-NORMAL-1",
+                "",
+                "N-NORMAL-MIDDLE",
+                "E-NORMAL-2",
+                "",
+                "Y-GLOBAL-3",
+                "",
+            ],
+        ),
+        (
+            NotificationGrouping::All,
+            &[
+                "R-GLOBAL-1",
+                "Y-GLOBAL-2",
+                "N-NORMAL-1",
+                "",
+                "N-NORMAL-MIDDLE",
+                "E-NORMAL-2",
+                "Y-GLOBAL-3",
+                "",
+            ],
+        ),
+        (
+            NotificationGrouping::None,
+            &[
+                "R-GLOBAL-1",
+                "",
+                "Y-GLOBAL-2",
+                "",
+                "N-NORMAL-1",
+                "",
+                "N-NORMAL-MIDDLE",
+                "",
+                "E-NORMAL-2",
+                "",
+                "Y-GLOBAL-3",
+                "",
+            ],
+        ),
+    ];
+    for (grouping, expected) in cases {
+        let mut updated = config.clone();
+        updated.hidden_notifications = vec!["global.hidden".to_string()];
+        updated.notification_grouping = grouping;
+        surface
+            .model
+            .set_config(&updated, &SharedFrontendTemplates::default(), false);
+
+        assert_eq!(
+            notification_transcript_rows(&surface, 80),
+            expected.iter().map(|row| (*row).to_string()).collect::<Vec<_>>(),
+            "unexpected projection for {grouping:?}"
+        );
+        let retained_after = surface
+            .model
+            .lines
+            .iter()
+            .filter(|line| line.block.is_some())
+            .map(|line| line.text.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(retained_after, retained_before);
+        assert!(
+            surface
+                .model
+                .lines
+                .iter()
+                .any(|line| line.text == "H-HIDDEN-GLOBAL"),
+            "filtering hides projection without deleting the retained notification"
+        );
+    }
+}
+
+#[tokio::test]
+async fn notification_grouping_reprojection_preserves_manual_transcript_anchor() {
+    let config = CliConfig::default();
+    let (mut surface, _sender) = test_surface(&config, 80, 12);
+    for index in 0..8 {
+        surface
+            .write_operation(
+                OutputKind::Notice,
+                &format!("GLOBAL-{index:02}"),
+                false,
+                "global.visible",
+            )
+            .await
+            .expect("writes global notification");
+        surface
+            .write(OutputKind::Notice, &format!("NORMAL-{index:02}"), false)
+            .await
+            .expect("writes normal notification");
+    }
+    let tail = (0..24)
+        .map(|index| format!("TAIL-{index:02}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    surface
+        .write(OutputKind::Content, &format!("ANCHOR-ROW\n{tail}"), false)
+        .await
+        .expect("writes transcript content below the notifications");
+    let _ = draw_rows(&mut surface);
+
+    let anchor_line = surface
+        .model
+        .lines
+        .iter()
+        .find(|line| line.text == "ANCHOR-ROW")
+        .expect("retains the anchor row");
+    let anchor = transcript_reading::TranscriptAnchor {
+        block: anchor_line.block.expect("anchor has a transcript block"),
+        source_line: anchor_line.source_line,
+        visual_row: 0,
+    };
+    let (_, _, _, target_index, _) =
+        surface
+            .model
+            .transcript_visual_projection(80, None, Some(anchor), None);
+    let target_index = target_index.expect("anchor appears in the transcript projection");
+    assert!(surface.model.scroll_transcript(ScrollMotion::First));
+    for _ in 0..target_index {
+        assert!(surface.model.scroll_transcript(ScrollMotion::LineDown));
+    }
+    assert_eq!(
+        surface.model.reading,
+        transcript_reading::TranscriptReading::Manual(anchor)
+    );
+    let before = notification_transcript_rows(&surface, 80);
+    let before_anchor = before
+        .iter()
+        .position(|row| row == "ANCHOR-ROW")
+        .expect("anchor is present before regrouping");
+
+    let mut regrouped = config;
+    regrouped.notification_grouping = NotificationGrouping::All;
+    surface
+        .model
+        .set_config(&regrouped, &SharedFrontendTemplates::default(), false);
+    let _ = draw_rows(&mut surface);
+    let after = notification_transcript_rows(&surface, 80);
+    let after_anchor = after
+        .iter()
+        .position(|row| row == "ANCHOR-ROW")
+        .expect("anchor is present after regrouping");
+    assert!(after_anchor < before_anchor, "grouping removes separators above the anchor");
+    assert_eq!(
+        surface.model.reading,
+        transcript_reading::TranscriptReading::Manual(anchor),
+        "hot regrouping preserves the requested reading anchor"
+    );
+}
+
 #[tokio::test]
 async fn hidden_top_notification_restores_the_requested_transcript_anchor() {
     let config = CliConfig::default();

@@ -18,6 +18,7 @@ Shared TUI status-bar and turn-footer templates are configured in `[frontend]`; 
 | `enable_mouse_scroll` | Boolean; `false` | Enables mouse-wheel scrolling in the TUI when true: the wheel targets an open result overlay, or the transcript when no result is open. Hot-reloadable. |
 | `show_thinking` | Boolean; `false` | TUI-only display preference. When true, expands provider-supplied thinking text in the live and replayed transcript instead of one `thinking` hint per turn. Display-only and hot-reloadable; see [Thinking display](#thinking-display). |
 | `hidden_notifications` | Array of strings; `[]` | TUI-only exact, case-sensitive `operation.message.kind` IDs or a single trailing `*` prefix; bare `*` hides all kinds. Empty entries and embedded or repeated `*` are invalid. Hot-reloadable; retained rows are reprojected rather than removed. Plain output is unchanged. |
+| `notification_grouping` | String; `"global"` | TUI transcript spacing groups for visible notifications; hot-reloadable. See [TUI notification grouping](#tui-notification-grouping). |
 | `divider_color` | String; `"dark_gray"` | TUI divider color used for both separators: one below the top status bar and one above the bottom status bar. |
 
 ## TUI keybindings
@@ -58,6 +59,7 @@ enable_mouse_scroll = false
 show_thinking = false
 
 hidden_notifications = []
+notification_grouping = "all"
 
 [frontend.cli.keybindings]
 submit = "enter"
@@ -69,6 +71,17 @@ scroll_up = "pageup"
 scroll_down = "pagedown"
 quit = "ctrl+q"
 ```
+
+## TUI notification grouping
+
+`notification_grouping` affects spacing in the TUI transcript only. Visible `operation.message` rows are global notifications regardless of severity; other notice and error blocks, including replayed blocks, are normal notifications. Visibility filtering happens first, including `hidden_notifications` for operation-message kinds. The four values group adjacent eligible notifications as follows:
+
+- `global` (default): adjacent global notifications.
+- `normal`: adjacent normal notifications.
+- `all`: adjacent global and normal notifications, including mixed pairs.
+- `none`: no adjacent notifications are grouped; each is a separate group.
+
+Notifications outside the selected category remain individual groups. Group members have no generated blank between them. Add one generated blank where a group meets other visible content or another group; the final group has one trailing blank, with no synthetic leading blank at the start. Grouping changes generated spacing only: it preserves authored blank rows, message content, order, colors, and the reading anchor. A hot-reload change immediately reprojects retained TUI rows while preserving the reading position. It does not alter filtering or retention, result-overlay layout, Plain output, or daemon delivery. For example, set `notification_grouping = "all"` to group adjacent notifications across both categories. (`CLI-API-02`, `CLI-API-07`.)
 
 ## Thinking display
 
@@ -92,7 +105,7 @@ The `/thinking` choice is temporary. Whenever rcode applies a newer effective co
 
 ## TUI prompt formatting
 
-In TUI builds, the prompt supports the shared style tags and literal-brace escapes described in [shared frontend configuration](/configuration/frontend#template-syntax); it does not interpolate placeholders, so an unknown `{name}` remains literal. The prompt starts bold. When `prompt` is omitted, the default `"rcode> "` also receives an implicit `{rust}` foreground; an explicitly configured prompt does not. For submissions whose input policy enables echo, its formatted prefix appears in the input bar, submitted-input echoes, and replayed user messages, but styling applies only to the prompt prefix, never to the message text; continuation lines align with the prefix's visible width. Rendered output keeps the same spacing live and in replay: a submitted-input echo, each completed turn output block, and each notice end with one trailing blank line, and adjacent block boundaries do not add a second. Replay does not add notices absent from the stored messages.
+In TUI builds, the prompt supports the shared style tags and literal-brace escapes described in [shared frontend configuration](/configuration/frontend#template-syntax); it does not interpolate placeholders, so an unknown `{name}` remains literal. The prompt starts bold. When `prompt` is omitted, the default `"rcode> "` also receives an implicit `{rust}` foreground; an explicitly configured prompt does not. For submissions whose input policy enables echo, its formatted prefix appears in the input bar, submitted-input echoes, and replayed user messages, but styling applies only to the prompt prefix, never to the message text; continuation lines align with the prefix's visible width. Rendered output keeps the same spacing live and in replay: a submitted-input echo and each completed turn end with one generated trailing blank, while notice and error output follows [TUI notification grouping](#tui-notification-grouping); adjacent generated spacing requests coalesce to one blank. Replay does not add notices absent from the stored messages.
 
 ```toml
 [frontend.cli]
