@@ -1,16 +1,17 @@
 //! OpenAI-compatible Chat Completions adapter for `openai_compat`.
 //!
-//! Spec: LLM-API-01, LLM-API-03, LLM-ACC-02, LLM-ACC-03
+//! Spec: LLM-API-01, LLM-API-03, LLM-ACC-02, LLM-ACC-03, LLM-ACC-07
 
 use crate::config::{EnvSource, PromptCacheConfig, ProviderSettings};
+use crate::native_scope::{NativeBinding, NativeKey};
 use crate::schema::{
     arguments_from_value, map_finish_reason, parse_arguments_json, tool_json_schema,
     validate_tool_call_ids,
 };
 use crate::sse::{stream_response, Assembled, AssembledDelta, SseAssembler, SseEvent};
 use crate::transport::{
-    AuthStyle, BuiltinModelDiscovery, DiscoveryCredential, ObservedHttpClient, RedirectMode,
-    WireClient, parse_openai_model_list,
+    AuthStyle, BuiltinModelDiscovery, DiscoveryCredential, DispatchCredential,
+    ObservedHttpClient, RedirectMode, WireClient, parse_openai_model_list,
 };
 use crate::{external, now_ms};
 use rcode_core::{CoreResult, Scope};
@@ -62,7 +63,7 @@ impl ChatProtocol {
 pub struct OpenAiCompatProvider {
     wire: WireClient,
     chat_protocol: ChatProtocol,
-    native_continuation: Option<NativeContinuationCapability>,
+    native_binding: Option<NativeBinding>,
 }
 
 impl OpenAiCompatProvider {
@@ -75,7 +76,7 @@ impl OpenAiCompatProvider {
         let client = ObservedHttpClient::build(crate::USER_AGENT).map_err(|error| {
             external(format!("failed to build HTTP client: {}", error.without_url()))
         })?;
-        Self::with_client(client, provider_id, settings, env, None)
+        Self::with_client(client, provider_id, settings, env, None, None)
     }
 
     /// Builds a provider over an existing shared client (used by the extension).
@@ -85,6 +86,7 @@ impl OpenAiCompatProvider {
         settings: ProviderSettings,
         env: Arc<dyn EnvSource>,
         prompt_cache: Option<PromptCacheConfig>,
+        native_key: Option<Arc<NativeKey>>,
     ) -> CoreResult<Self> {
         let provider_id = provider_id.into();
         let chat_protocol =
@@ -94,15 +96,16 @@ impl OpenAiCompatProvider {
                 return Err(external("native_context_scope must be nonempty"));
             }
         }
-        let native_continuation = match (
-            chat_protocol.native_dialect(),
-            settings.native_context_scope.clone(),
-        ) {
-            (Some(dialect), Some(scope)) => {
-                Some(NativeContinuationCapability { dialect, scope })
-            }
-            _ => None,
-        };
+        let native_binding = chat_protocol
+            .native_dialect()
+            .map(|dialect| {
+                NativeBinding::new(
+                    dialect,
+                    settings.native_context_scope.clone(),
+                    native_key,
+                )
+            })
+            .transpose()?;
         let wire = WireClient::new(
             client,
             provider_id,
@@ -116,7 +119,7 @@ impl OpenAiCompatProvider {
         Ok(Self {
             wire,
             chat_protocol,
-            native_continuation,
+            native_binding,
         })
     }
 
@@ -137,16 +140,25 @@ impl OpenAiCompatProvider {
         scope: &Scope,
         req: &LlmRequest,
     ) -> CoreResult<(LlmResponse, bool)> {
+        let credential = self.wire.resolve_dispatch()?;
+        let capability = self
+            .native_binding
+            .as_ref()
+            .map(|binding| binding.capability(&self.wire, &credential));
         let prepared = prepare_request_body(
             req,
             false,
             self.wire.provider_id(),
             self.chat_protocol,
-            self.native_continuation.as_ref(),
+            capability.as_ref(),
         )?;
         let provider_id = self.wire.provider_id();
         self.wire
             .send_json_with_redirect_mode(
+                &credential,
+                self.native_binding
+                    .as_ref()
+                    .is_some_and(|binding| binding.automatic()),
                 scope,
                 req,
                 &prepared.body,
@@ -157,6 +169,7 @@ impl OpenAiCompatProvider {
                         provider_id,
                         self.chat_protocol,
                         prepared.native_continuation.as_ref(),
+                        &credential,
                         bytes,
                     )
                 },
@@ -169,17 +182,26 @@ impl OpenAiCompatProvider {
         scope: &Scope,
         req: &LlmRequest,
     ) -> CoreResult<(LlmEventStream, bool)> {
+        let credential = self.wire.resolve_dispatch()?;
+        let capability = self
+            .native_binding
+            .as_ref()
+            .map(|binding| binding.capability(&self.wire, &credential));
         let prepared = prepare_request_body(
             req,
             true,
             self.wire.provider_id(),
             self.chat_protocol,
-            self.native_continuation.as_ref(),
+            capability.as_ref(),
         )?;
         let idle_timeout_ms = self.wire.effective_timeout_ms(req);
         let (response, dispatched_at) = self
             .wire
             .send_stream_with_redirect_mode(
+                &credential,
+                self.native_binding
+                    .as_ref()
+                    .is_some_and(|binding| binding.automatic()),
                 scope,
                 req,
                 &prepared.body,
@@ -197,6 +219,7 @@ impl OpenAiCompatProvider {
                 self.wire.provider_id().to_string(),
                 self.chat_protocol,
                 prepared.native_continuation,
+                Some(credential),
             ),
             dispatched_at,
         );
@@ -226,8 +249,10 @@ impl LlmProvider for OpenAiCompatProvider {
             .await
     }
 
-    fn native_continuation(&self) -> Option<&NativeContinuationCapability> {
-        self.native_continuation.as_ref()
+    fn native_continuation(&self) -> Option<NativeContinuationCapability> {
+        self.native_binding
+            .as_ref()
+            .and_then(|binding| binding.current(&self.wire))
     }
 
     async fn complete(&self, scope: &Scope, req: &LlmRequest) -> CoreResult<LlmResponse> {
@@ -610,9 +635,9 @@ fn validate_native_chat_message(
     }
     if chat_protocol == ChatProtocol::Deepseek {
         if let Some(reasoning) = object.get("reasoning_content") {
-            if !reasoning.is_string() {
+            if !reasoning.is_string() && !reasoning.is_null() {
                 return Err(external(format!(
-                    "{provider_id} native Chat continuation reasoning_content must be a string"
+                    "{provider_id} native Chat continuation reasoning_content must be a string or null"
                 )));
             }
         }
@@ -891,6 +916,7 @@ fn parse_completion(
     provider_id: &str,
     chat_protocol: ChatProtocol,
     continuation: Option<&NativeContinuationBinding>,
+    credential: &DispatchCredential,
     bytes: &[u8],
 ) -> CoreResult<LlmResponse> {
     let completion: ChatCompletion = serde_json::from_slice(bytes).map_err(|error| {
@@ -902,6 +928,9 @@ fn parse_completion(
     let raw_message = choice
         .message
         .unwrap_or_else(|| Value::Object(Map::new()));
+    if continuation.is_some() {
+        credential.validate_native_payload(&raw_message)?;
+    }
     let parsed = parse_assistant_message(provider_id, &raw_message)?;
     let finish_reason = map_finish_reason(
         choice.finish_reason.as_deref(),
@@ -1118,6 +1147,7 @@ struct OpenAiAssembler {
     provider_id: String,
     chat_protocol: ChatProtocol,
     native_continuation: Option<NativeContinuationBinding>,
+    credential: Option<DispatchCredential>,
     text: String,
     thinking: String,
     tool_calls_present: bool,
@@ -1135,11 +1165,13 @@ impl OpenAiAssembler {
         provider_id: String,
         chat_protocol: ChatProtocol,
         native_continuation: Option<NativeContinuationBinding>,
+        credential: Option<DispatchCredential>,
     ) -> Self {
         Self {
             provider_id,
             chat_protocol,
             native_continuation,
+            credential,
             text: String::new(),
             thinking: String::new(),
             tool_calls_present: false,
@@ -1238,11 +1270,21 @@ impl OpenAiAssembler {
             if self.tool_calls_present || !native_calls.is_empty() {
                 payload.insert("tool_calls".to_string(), Value::Array(native_calls));
             }
+            let payload = Value::Object(payload);
+            self.credential
+                .as_ref()
+                .ok_or_else(|| {
+                    external(format!(
+                        "{} has no dispatch credential for native continuation",
+                        self.provider_id
+                    ))
+                })?
+                .validate_native_payload(&payload)?;
             attach_native_continuation(
                 &self.provider_id,
                 self.chat_protocol,
                 &binding,
-                Value::Object(payload),
+                payload,
                 &mut message,
             )?;
         }
@@ -1322,8 +1364,17 @@ impl SseAssembler for OpenAiAssembler {
                                 .native_message
                                 .entry("reasoning_content".to_string())
                                 .or_insert_with(|| Value::String(String::new()));
+                            let null_reasoning_is_absent = self
+                                .native_continuation
+                                .as_ref()
+                                .is_some_and(|binding| {
+                                    binding.dialect == NativeContinuationDialect::DeepseekChat
+                                });
                             match entry {
                                 Value::String(content) => content.push_str(&fragment),
+                                Value::Null if null_reasoning_is_absent => {
+                                    *entry = Value::String(fragment.clone())
+                                }
                                 _ => {
                                     return Err(external(format!(
                                         "{} returned inconsistent reasoning_content fragments",
@@ -1336,15 +1387,6 @@ impl SseAssembler for OpenAiAssembler {
                             self.thinking.push_str(&fragment);
                             deltas.push(AssembledDelta::Thinking(fragment));
                         }
-                    }
-                    Value::Null
-                        if self.native_continuation.as_ref().map(|binding| binding.dialect)
-                            == Some(NativeContinuationDialect::DeepseekChat) =>
-                    {
-                        return Err(external(format!(
-                            "{} returned non-string reasoning_content: null",
-                            self.provider_id
-                        )))
                     }
                     Value::Null if self.native_continuation.is_some() => {
                         self.native_message
@@ -1469,7 +1511,7 @@ mod tests {
     #[test]
     fn tool_argument_snapshots_and_fragments_assemble() {
         let mut assembler =
-            OpenAiAssembler::new("openai_compat".to_string(), ChatProtocol::Generic, None);
+            OpenAiAssembler::new("openai_compat".to_string(), ChatProtocol::Generic, None, None);
         let initial_empty_snapshot = json!({
             "choices": [{
                 "delta": {"tool_calls": [{
@@ -1579,6 +1621,7 @@ mod model_listing_tests {
             },
             Arc::new(crate::config::SystemEnv),
             None,
+            None,
         )
         .expect("build Chat Completions provider");
         let scope = Scope::new_root(ConfigDocument::new());
@@ -1636,6 +1679,7 @@ mod model_listing_tests {
             },
             Arc::new(crate::config::SystemEnv),
             None,
+            None,
         )
         .expect("build Chat Completions provider");
         let scope = Scope::new_root(ConfigDocument::new());
@@ -1674,6 +1718,7 @@ mod model_listing_tests {
                 ..ProviderSettings::default()
             },
             Arc::new(crate::config::SystemEnv),
+            None,
             None,
         )
         .expect("build Chat Completions provider");

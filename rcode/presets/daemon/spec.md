@@ -32,6 +32,7 @@ Pre-composed headless multi-session background agent service binary (`presets/da
   - `rcode-config-loader`
   - `rcode-frontend-daemon`
   - `rcode-observability`
+  - `rcode-vault` (replace after discovery with the preset's injected home before `build`, `VEX-API-01`; first access only, no startup storage probe). On macOS allow the OS to request Keychain access for this executable; refusal must not change custody.
 - **Cargo Features**:
   - `default = []`
 

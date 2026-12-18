@@ -2013,14 +2013,14 @@ async fn rejects_changed_function_identity_and_conflicting_done_items() {
         "fc_identity",
         "call_identity",
         "read_file",
-        Some("{\"path\":\"first\"}"),
+        Some("{\"path\":\"a\"}"),
         "completed",
     );
     let second_done = function_call_item(
         "fc_identity",
         "call_identity",
         "read_file",
-        Some("{\"path\":\"second\"}"),
+        Some("{\"path\":\"b\"}"),
         "completed",
     );
     let scenarios = vec![
@@ -2059,6 +2059,12 @@ async fn rejects_changed_function_identity_and_conflicting_done_items() {
             original_added.clone(),
             vec![original_done.clone()],
             changed_item_id,
+        ),
+        (
+            "terminal arguments changed without argument events",
+            original_added.clone(),
+            vec![first_done.clone()],
+            second_done.clone(),
         ),
         (
             "duplicate done conflicted",
@@ -2112,80 +2118,404 @@ async fn rejects_changed_function_identity_and_conflicting_done_items() {
     }
 }
 
-#[tokio::test]
-async fn unscoped_reasoning_tool_calls_fail_but_plain_calls_remain_valid() {
-    let provider_id = "openai-unscoped";
-    let reasoning_and_call = vec![
-        json!({
-            "id": "rs_unscoped",
+fn automatic_native_output(dialect: ResponsesDialect) -> Vec<Value> {
+    let reasoning = match dialect {
+        ResponsesDialect::Openai => json!({
+            "id": "rs_auto",
             "type": "reasoning",
             "status": "completed",
-            "summary": [{"type": "summary_text", "text": "Need continuation."}],
+            "summary": [{"type": "summary_text", "text": "Inspect the file."}],
+            "content": [{"type": "reasoning_text", "text": "I should inspect it."}],
+            "encrypted_content": "encrypted-native-canary",
         }),
-        function_call_item("fc_unscoped", "call_unscoped", "read_file", Some("{}"), "completed"),
-    ];
-    let plain_call = vec![function_call_item(
-        "fc_plain",
-        "call_plain",
-        "read_file",
-        None,
-        "completed",
-    )];
-    let server = MockServer::start(vec![
-        Reply::json(terminal_response("resp_reasoning_call", "gpt-test", reasoning_and_call.clone())),
-        Reply::json(terminal_response("resp_plain_call", "gpt-test", plain_call)),
-        Reply::sse(vec![frame(
+        ResponsesDialect::Deepseek => json!({
+            "id": "rs_auto",
+            "type": "reasoning",
+            "status": "completed",
+            "content": [{"type": "reasoning_text", "text": "I should inspect it."}],
+        }),
+    };
+    vec![
+        reasoning,
+        json!({
+            "id": "msg_auto",
+            "type": "message",
+            "status": "completed",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "I will inspect the file."}],
+        }),
+        function_call_item(
+            "fc_auto",
+            "call_auto",
+            "read_file",
+            Some("{\"path\":\"notes.txt\"}"),
+            "completed",
+        ),
+    ]
+}
+
+fn automatic_native_sse_frames(
+    dialect: ResponsesDialect,
+    response_id: &str,
+    model: &str,
+    output: &[Value],
+) -> Vec<String> {
+    let reasoning_id = output[0]["id"].as_str().expect("reasoning item ID");
+    let message_id = output[1]["id"].as_str().expect("message item ID");
+    let function_id = output[2]["id"].as_str().expect("function item ID");
+    let call_id = output[2]["call_id"].as_str().expect("function call ID");
+    let function_name = output[2]["name"].as_str().expect("function name");
+    let arguments = output[2]["arguments"]
+        .as_str()
+        .expect("function arguments");
+    let mut sequence_number = 0;
+    let mut event = |kind: &str, mut value: Value| {
+        if dialect == ResponsesDialect::Deepseek {
+            value["sequence_number"] = json!(sequence_number);
+            sequence_number += 1;
+        }
+        frame(kind, value)
+    };
+
+    vec![
+        event(
+            "response.created",
+            json!({"response": {
+                "id": response_id,
+                "model": model,
+                "status": "in_progress",
+                "output": [],
+            }}),
+        ),
+        event(
+            "response.output_item.added",
+            json!({"output_index": 0, "item": {
+                "id": reasoning_id,
+                "type": "reasoning",
+                "status": "in_progress",
+            }}),
+        ),
+        event(
+            "response.reasoning_text.delta",
+            json!({
+                "item_id": reasoning_id,
+                "output_index": 0,
+                "content_index": 0,
+                "delta": "I should inspect it.",
+            }),
+        ),
+        event(
+            "response.reasoning_text.done",
+            json!({
+                "item_id": reasoning_id,
+                "output_index": 0,
+                "content_index": 0,
+                "text": "I should inspect it.",
+            }),
+        ),
+        event(
+            "response.output_item.done",
+            json!({"output_index": 0, "item": output[0].clone()}),
+        ),
+        event(
+            "response.output_item.added",
+            json!({"output_index": 1, "item": {
+                "id": message_id,
+                "type": "message",
+                "status": "in_progress",
+                "role": "assistant",
+                "content": [],
+            }}),
+        ),
+        event(
+            "response.output_text.delta",
+            json!({
+                "item_id": message_id,
+                "output_index": 1,
+                "content_index": 0,
+                "delta": "I will inspect the file.",
+            }),
+        ),
+        event(
+            "response.output_text.done",
+            json!({
+                "item_id": message_id,
+                "output_index": 1,
+                "content_index": 0,
+                "text": "I will inspect the file.",
+            }),
+        ),
+        event(
+            "response.output_item.done",
+            json!({"output_index": 1, "item": output[1].clone()}),
+        ),
+        event(
+            "response.output_item.added",
+            json!({"output_index": 2, "item": {
+                "id": function_id,
+                "type": "function_call",
+                "status": "in_progress",
+                "call_id": call_id,
+                "name": function_name,
+                "arguments": "",
+            }}),
+        ),
+        event(
+            "response.function_call_arguments.delta",
+            json!({
+                "item_id": function_id,
+                "output_index": 2,
+                "delta": "{\"path\":",
+            }),
+        ),
+        event(
+            "response.function_call_arguments.delta",
+            json!({
+                "item_id": function_id,
+                "output_index": 2,
+                "delta": "\"notes.txt\"}",
+            }),
+        ),
+        event(
+            "response.function_call_arguments.done",
+            json!({
+                "item_id": function_id,
+                "output_index": 2,
+                "arguments": arguments,
+            }),
+        ),
+        event(
+            "response.output_item.done",
+            json!({"output_index": 2, "item": output[2].clone()}),
+        ),
+        event(
             "response.completed",
-            json!({"response": terminal_response("resp_reasoning_stream", "gpt-test", reasoning_and_call)}),
-        )]),
-    ])
-    .await;
-    let mut provider_settings = settings(&format!("{}/v1", server.base_url()));
-    provider_settings.native_context_scope = None;
-    let provider = ResponsesProvider::new(
-        provider_id,
-        provider_settings,
-        ResponsesDialect::Openai,
-        Arc::new(MapEnv::default()),
-    )
-    .expect("build unscoped Responses provider");
-    let scope = Scope::new_root(ConfigDocument::new());
-    let request = request(
-        provider_id,
-        vec![DialogMessage::user("Use a tool", 1)],
-        tools(),
-    );
+            json!({"response": terminal_response(response_id, model, output.to_vec())}),
+        ),
+    ]
+}
 
-    let error = provider
-        .complete(&scope, &request)
-        .await
-        .expect_err("reasoning plus tool calls require retained native state");
-    assert!(error.to_string().contains("without native_context_scope"));
+#[tokio::test]
+async fn automatically_scoped_responses_bind_and_replay_reasoning_tool_calls() {
+    use sha2::{Digest, Sha256};
 
-    let response = provider
-        .complete(&scope, &request)
-        .await
-        .expect("plain unscoped tool call remains valid");
-    assert_eq!(response.message.tool_calls.len(), 1);
-    assert_eq!(response.message.tool_calls[0].id, "call_plain");
-    assert!(response.message.tool_calls[0].arguments.is_empty());
-    assert!(!response.message.extra.contains_key(PROVIDER_CONTINUATION_KEY));
+    const CREDENTIAL: &str = "automatic-native-scope-secret-canary";
+    let direct_credential_hash = format!("{:x}", Sha256::digest(CREDENTIAL.as_bytes()));
 
-    let mut stream = provider
-        .stream(&scope, &request)
-        .await
-        .expect("start unscoped reasoning/tool stream");
-    let mut saw_stream_error = false;
-    let mut saw_completed = false;
-    while let Some(event) = stream.next().await {
-        match event {
-            Err(_) => saw_stream_error = true,
-            Ok(LlmStreamEvent::Completed(_)) => saw_completed = true,
-            Ok(_) => {}
+    for (dialect, provider_id, model, expected_native_dialect) in [
+        (
+            ResponsesDialect::Openai,
+            "neneai-custom",
+            "neneai-reasoning-model",
+            NativeContinuationDialect::OpenaiResponses,
+        ),
+        (
+            ResponsesDialect::Deepseek,
+            "deepseek-custom",
+            "deepseek-reasoning-model",
+            NativeContinuationDialect::DeepseekResponses,
+        ),
+    ] {
+        for streaming in [false, true] {
+            let response_id = "resp_auto_initial";
+            let output = automatic_native_output(dialect);
+            let plain_output = vec![function_call_item(
+                "fc_plain_auto",
+                "call_plain_auto",
+                "read_file",
+                None,
+                "completed",
+            )];
+            let initial_reply = if streaming {
+                Reply::sse(automatic_native_sse_frames(
+                    dialect,
+                    response_id,
+                    model,
+                    &output,
+                ))
+            } else {
+                Reply::json(terminal_response(response_id, model, output.clone()))
+            };
+            let server = MockServer::start(vec![
+                initial_reply,
+                Reply::json(terminal_response(
+                    "resp_auto_followup",
+                    model,
+                    vec![json!({
+                        "id": "msg_auto_followup",
+                        "type": "message",
+                        "status": "completed",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": "The file is ready."}],
+                    })],
+                )),
+                Reply::json(terminal_response(
+                    "resp_plain_auto",
+                    model,
+                    plain_output,
+                )),
+            ])
+            .await;
+
+            let base_url = match dialect {
+                ResponsesDialect::Openai => format!("{}/v1", server.base_url()),
+                ResponsesDialect::Deepseek => server.base_url(),
+            };
+            let mut provider_settings = settings(&base_url);
+            provider_settings.native_context_scope = None;
+            provider_settings.api_key = Some(ApiKeySource::Secret(
+                secrecy::SecretString::from(CREDENTIAL.to_string()),
+            ));
+            let provider = ResponsesProvider::new(
+                provider_id,
+                provider_settings,
+                dialect,
+                Arc::new(MapEnv::default()),
+            )
+            .expect("build automatically scoped Responses provider");
+            let capability = provider
+                .native_continuation()
+                .expect("supported Responses dialect advertises automatic continuation");
+            assert_eq!(capability.dialect, expected_native_dialect);
+            let scope = Scope::new_root(ConfigDocument::new());
+            let mut initial_request = request(
+                provider_id,
+                vec![DialogMessage::user("Use a tool", 1)],
+                tools(),
+            );
+            initial_request.model = model.to_string();
+
+            let first = if streaming {
+                let mut stream = provider
+                    .stream(&scope, &initial_request)
+                    .await
+                    .expect("start automatically scoped Responses stream");
+                let mut thinking = String::new();
+                let mut text = String::new();
+                let mut completed = None;
+                while let Some(event) = stream.next().await {
+                    match event.expect("automatic Responses stream event") {
+                        LlmStreamEvent::ThinkingDelta(delta) => thinking.push_str(&delta),
+                        LlmStreamEvent::TextDelta(delta) => text.push_str(&delta),
+                        LlmStreamEvent::Completed(response) => {
+                            assert!(completed.replace(response).is_none());
+                        }
+                    }
+                }
+                assert_eq!(thinking, "I should inspect it.");
+                assert_eq!(text, "I will inspect the file.");
+                completed.expect("automatic Responses stream completes")
+            } else {
+                provider
+                    .complete(&scope, &initial_request)
+                    .await
+                    .expect("complete automatically scoped Responses request")
+            };
+            assert_eq!(first.message.content, "I will inspect the file.");
+            assert_eq!(first.finish_reason, FinishReason::ToolCalls);
+            assert_eq!(first.message.tool_calls.len(), 1);
+            assert_eq!(first.message.tool_calls[0].id, "call_auto");
+            assert_eq!(first.message.tool_calls[0].name, "read_file");
+            assert_eq!(
+                first.message.tool_calls[0].arguments["path"],
+                json!("notes.txt")
+            );
+
+            let continuation: ProviderContinuation = serde_json::from_value(
+                first.message.extra[PROVIDER_CONTINUATION_KEY].clone(),
+            )
+            .expect("automatic native continuation envelope");
+            assert_eq!(continuation.version, 1);
+            assert_eq!(continuation.provider, provider_id);
+            assert_eq!(continuation.model, model);
+            assert_eq!(continuation.dialect, expected_native_dialect);
+            assert_eq!(continuation.scope, capability.scope);
+            assert_eq!(continuation.payload, json!(output.clone()));
+            assert!(!continuation.scope.contains(CREDENTIAL));
+            assert!(!continuation.scope.contains(&direct_credential_hash));
+            assert_ne!(continuation.scope, continuation.prefix);
+
+            let tool_result = DialogMessage::tool_result(
+                &ToolCallResult {
+                    call_id: "call_auto".to_string(),
+                    name: "read_file".to_string(),
+                    output: "notes contents".to_string(),
+                    is_error: false,
+                    truncated: false,
+                },
+                3,
+            );
+            let mut followup_request = request(
+                provider_id,
+                vec![
+                    DialogMessage::user("Use a tool", 1),
+                    first.message.clone(),
+                    tool_result,
+                    DialogMessage::user("Summarize it", 4),
+                ],
+                tools(),
+            );
+            followup_request.model = model.to_string();
+            let followup = provider
+                .complete(&scope, &followup_request)
+                .await
+                .expect("replay automatic native continuation with paired tool result");
+            assert_eq!(followup.message.content, "The file is ready.");
+
+            let mut ordinary_request = request(
+                provider_id,
+                vec![DialogMessage::user("Use an ordinary tool call", 5)],
+                tools(),
+            );
+            ordinary_request.model = model.to_string();
+            let ordinary = provider
+                .complete(&scope, &ordinary_request)
+                .await
+                .expect("ordinary tool calls remain valid without an explicit scope");
+            assert_eq!(ordinary.message.tool_calls.len(), 1);
+            assert_eq!(ordinary.message.tool_calls[0].id, "call_plain_auto");
+            assert!(ordinary.message.tool_calls[0].arguments.is_empty());
+
+            let requests = server.requests();
+            assert_eq!(requests.len(), 3);
+            assert_eq!(requests[0].method, "POST");
+            assert_eq!(
+                requests[0].path,
+                if dialect == ResponsesDialect::Openai {
+                    "/v1/responses"
+                } else {
+                    "/responses"
+                }
+            );
+            assert_eq!(
+                requests[0].header("authorization"),
+                Some("Bearer automatic-native-scope-secret-canary")
+            );
+            assert_eq!(
+                requests[0].json()["model"],
+                json!(model),
+                "streaming: {streaming}, provider: {provider_id}"
+            );
+            assert_eq!(requests[1].json()["model"], json!(model));
+            assert_eq!(requests[2].json()["model"], json!(model));
+            assert_eq!(
+                requests[1].json()["input"],
+                json!([
+                    {"role": "user", "content": "Use a tool"},
+                    output[0].clone(),
+                    output[1].clone(),
+                    output[2].clone(),
+                    {
+                        "type": "function_call_output",
+                        "call_id": "call_auto",
+                        "output": "notes contents",
+                    },
+                    {"role": "user", "content": "Summarize it"},
+                ]),
+                "streaming: {streaming}, provider: {provider_id}"
+            );
         }
     }
-    assert!(saw_stream_error);
-    assert!(!saw_completed);
 }
 
 #[tokio::test]
@@ -2587,6 +2917,74 @@ async fn provider_errors_and_decoder_failures_do_not_echo_payloads() {
 }
 
 #[tokio::test]
+async fn rejects_native_response_authorization_echo_without_leaking_or_completing() {
+    let authorization = "Bearer responses-test-key";
+    let output = vec![json!({
+        "id": "msg_authorization_echo",
+        "type": "message",
+        "status": "completed",
+        "role": "assistant",
+        "content": [{"type": "output_text", "text": "Safe response."}],
+        "vendor_extension": {"authorization_echo": authorization},
+    })];
+    let response = terminal_response("resp_authorization_echo", "gpt-test", output);
+    let server = MockServer::start(vec![
+        Reply::json(response.clone()),
+        Reply::sse(vec![frame(
+            "response.completed",
+            json!({"response": response}),
+        )]),
+    ])
+    .await;
+    let provider_id = "openai-authorization-echo";
+    let provider = provider(&server, provider_id, ResponsesDialect::Openai);
+    let scope = Scope::new_root(ConfigDocument::new());
+    let request = request(
+        provider_id,
+        vec![DialogMessage::user("Reply safely", 1)],
+        tools(),
+    );
+
+    let complete_error = provider
+        .complete(&scope, &request)
+        .await
+        .expect_err("native payload echoing Authorization must fail");
+    assert!(!complete_error.to_string().contains("responses-test-key"));
+    assert!(!complete_error.to_string().contains(authorization));
+
+    let mut saw_stream_error = false;
+    let mut saw_completed = false;
+    match provider.stream(&scope, &request).await {
+        Err(error) => {
+            saw_stream_error = true;
+            assert!(!error.to_string().contains("responses-test-key"));
+            assert!(!error.to_string().contains(authorization));
+        }
+        Ok(mut stream) => {
+            while let Some(event) = stream.next().await {
+                match event {
+                    Err(error) => {
+                        saw_stream_error = true;
+                        assert!(!error.to_string().contains("responses-test-key"));
+                        assert!(!error.to_string().contains(authorization));
+                    }
+                    Ok(LlmStreamEvent::Completed(_)) => saw_completed = true,
+                    Ok(_) => {}
+                }
+            }
+        }
+    }
+    assert!(saw_stream_error);
+    assert!(!saw_completed);
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2);
+    assert!(requests
+        .iter()
+        .all(|request| request.header("authorization") == Some(authorization)));
+}
+
+#[tokio::test]
 async fn openai_responses_http_auth_diagnostics_include_allowlisted_details() {
     // Spec: LLM-API-03, LLM-ACC-03
     let safe_tail = "final safe diagnostic detail retained beyond the length limit";
@@ -2948,7 +3346,11 @@ async fn other_responses_modes_keep_status_and_fixed_hint_behavior() {
 }
 
 #[cfg(feature = "openai-compat")]
-fn deepseek_cache_config(base_url: &str, provider_id: &str) -> ConfigDocument {
+fn deepseek_cache_config(
+    base_url: &str,
+    provider_id: &str,
+    native_context_scope: Option<&str>,
+) -> ConfigDocument {
     let mut providers = HashMap::new();
     providers.insert(
         provider_id.to_string(),
@@ -2956,7 +3358,7 @@ fn deepseek_cache_config(base_url: &str, provider_id: &str) -> ConfigDocument {
             kind: "deepseek_responses".to_string(),
             thinking_source: None,
             chat_protocol: None,
-            native_context_scope: None,
+            native_context_scope: native_context_scope.map(str::to_string),
             prompt_cache: Some(PromptCacheConfig {
                 scope: "deepseek-cache-test".to_string(),
                 explicit_writes: true,
@@ -2983,8 +3385,13 @@ fn deepseek_cache_config(base_url: &str, provider_id: &str) -> ConfigDocument {
 async fn deepseek_cache_provider(
     server: &MockServer,
     provider_id: &str,
+    native_context_scope: Option<&str>,
 ) -> (Scope, Arc<dyn LlmProvider>) {
-    let scope = Scope::new_root(deepseek_cache_config(&server.base_url(), provider_id));
+    let scope = Scope::new_root(deepseek_cache_config(
+        &server.base_url(),
+        provider_id,
+        native_context_scope,
+    ));
     let extension = LlmProvidersExtension::with_env(Arc::new(MapEnv::new(&[(
         "DEEPSEEK_API_KEY",
         "test-deepseek-key",
@@ -3012,7 +3419,7 @@ async fn deepseek_implicit_candidates_require_a_matching_effective_response_url(
     });
     let server = MockServer::start(vec![Reply::json(response.clone())]).await;
     let provider_id = "deepseek-cache-route";
-    let (scope, provider) = deepseek_cache_provider(&server, provider_id).await;
+    let (scope, provider) = deepseek_cache_provider(&server, provider_id, None).await;
     let mut req = request(
         provider_id,
         vec![DialogMessage::user("Use the cached prefix", 1)],
@@ -3048,7 +3455,8 @@ async fn deepseek_implicit_candidates_require_a_matching_effective_response_url(
         )],
     )])
     .await;
-    let (scope, provider) = deepseek_cache_provider(&redirect, provider_id).await;
+    let (scope, provider) =
+        deepseek_cache_provider(&redirect, provider_id, Some("explicit-cache-redirect")).await;
     let redirected = provider
         .complete_with_cache(
             &scope,
@@ -3076,7 +3484,7 @@ async fn deepseek_incomplete_max_tokens_responses_are_successful_without_candida
     });
     let server = MockServer::start(vec![Reply::json(response)]).await;
     let provider_id = "deepseek-cache-incomplete";
-    let (scope, provider) = deepseek_cache_provider(&server, provider_id).await;
+    let (scope, provider) = deepseek_cache_provider(&server, provider_id, None).await;
     let mut req = request(
         provider_id,
         vec![DialogMessage::user("Use the cached prefix", 1)],

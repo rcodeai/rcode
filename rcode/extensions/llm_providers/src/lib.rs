@@ -25,7 +25,11 @@ mod sse;
 #[cfg(any(feature = "openai", feature = "anthropic", feature = "openai-compat"))]
 mod transport;
 #[cfg(any(feature = "openai", feature = "anthropic", feature = "openai-compat"))]
+mod native_scope;
+#[cfg(any(feature = "openai", feature = "anthropic", feature = "openai-compat"))]
 use transport::ObservedHttpClient;
+#[cfg(any(feature = "openai", feature = "anthropic", feature = "openai-compat"))]
+use native_scope::NativeKey;
 
 #[cfg(feature = "anthropic")]
 pub use anthropic::AnthropicProvider;
@@ -42,13 +46,17 @@ use catalog::{BuiltinDiscoveryHandle, CatalogProducer, CatalogProviderBinding};
 use config::validate_config;
 use rcode_config_contract::{BindingRegistry, OwnerRegistration};
 use rcode_core::{
-    BoxFuture, CheckpointParticipation, ConfigSnapshot, ConfigValidationPayload, CoreError,
-    CoreResult, Extension, HookOutcome, QuiescePhase, Scope, ScopeFilter, HOOK_CONFIG_VALIDATE,
-    TOPIC_CONFIG_RELOADED,
+    BoxFuture, CheckpointParticipation, ConfigReloadedEvent, ConfigSnapshot,
+    ConfigValidationPayload, CoreError, CoreResult, EventReceiver, Extension, HookOutcome,
+    QuiescePhase, Scope, ScopeFilter, HOOK_CONFIG_VALIDATE, TOPIC_CONFIG_RELOADED,
 };
 use rcode_protocol::{ConfiguredProviderOwner, LlmProvider, ModelCatalogProducer, ProviderRegistry};
+#[cfg(any(feature = "openai", feature = "anthropic", feature = "openai-compat"))]
+use rcode_protocol::NativeContinuationDialect;
 use secrecy::SecretString;
 use std::sync::{Arc, Mutex, MutexGuard};
+#[cfg(any(feature = "openai", feature = "anthropic", feature = "openai-compat"))]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Configuration namespace owned by this extension (`LLM-API-02`).
@@ -60,6 +68,11 @@ const EXTENSION_NAME: &str = "rcode-llm-providers";
 type ProviderHttpClient = ObservedHttpClient;
 #[cfg(not(any(feature = "openai", feature = "anthropic", feature = "openai-compat")))]
 type ProviderHttpClient = reqwest::Client;
+#[cfg(any(feature = "openai", feature = "anthropic", feature = "openai-compat"))]
+type NativeSeed = Option<Arc<NativeKey>>;
+#[cfg(not(any(feature = "openai", feature = "anthropic", feature = "openai-compat")))]
+type NativeSeed = ();
+
 
 type ProviderFactory = fn(
     ProviderHttpClient,
@@ -67,6 +80,7 @@ type ProviderFactory = fn(
     ProviderSettings,
     Arc<dyn EnvSource>,
     Option<PromptCacheConfig>,
+    NativeSeed,
 ) -> CoreResult<BuiltProvider>;
 
 struct BuiltProvider {
@@ -129,6 +143,24 @@ impl ProviderKindDescriptor {
 
     pub(crate) fn supports_chat_protocol_value(&self, value: &str) -> bool {
         self.chat_protocols.contains(&value)
+    }
+
+    #[cfg(any(feature = "openai", feature = "anthropic", feature = "openai-compat"))]
+    fn native_dialect(&self, entry: &ProviderEntryConfig) -> Option<NativeContinuationDialect> {
+        if !self.enabled {
+            return None;
+        }
+        match self.kind {
+            "openai" => Some(NativeContinuationDialect::OpenaiResponses),
+            "anthropic" => Some(NativeContinuationDialect::AnthropicMessages),
+            "deepseek_responses" => Some(NativeContinuationDialect::DeepseekResponses),
+            "openai_compat" => match entry.chat_protocol.as_deref().unwrap_or("generic") {
+                "deepseek" => Some(NativeContinuationDialect::DeepseekChat),
+                "kimi" => Some(NativeContinuationDialect::KimiChat),
+                _ => None,
+            },
+            _ => None,
+        }
     }
 
     fn factory(&self) -> Option<ProviderFactory> {
@@ -241,6 +273,17 @@ struct ProviderRuntime {
     configured_owner: Mutex<Option<ConfiguredProviderOwner>>,
     catalog: Mutex<Option<Arc<CatalogProducer>>>,
     applied_config_version: Mutex<Option<u64>>,
+    config_publication_lock: Mutex<()>,
+    env: Mutex<Option<Arc<dyn EnvSource>>>,
+    pre_run_config_reloads: Mutex<Option<EventReceiver<ConfigReloadedEvent>>>,
+    #[cfg(any(feature = "openai", feature = "anthropic", feature = "openai-compat"))]
+    native_key: tokio::sync::OnceCell<Arc<NativeKey>>,
+    #[cfg(any(feature = "openai", feature = "anthropic", feature = "openai-compat"))]
+    native_activation_pending: AtomicBool,
+    #[cfg(any(feature = "openai", feature = "anthropic", feature = "openai-compat"))]
+    native_activation_attempt_version: Mutex<Option<u64>>,
+    #[cfg(any(feature = "openai", feature = "anthropic", feature = "openai-compat"))]
+    native_activation_lock: tokio::sync::Mutex<()>,
 }
 
 impl LlmProvidersExtension {
@@ -302,20 +345,102 @@ impl LlmProvidersExtension {
         Ok(created)
     }
 
+    #[cfg(any(feature = "openai", feature = "anthropic", feature = "openai-compat"))]
+    async fn native_key(
+        &self,
+        scope: &Scope,
+        runtime: &ProviderRuntime,
+        config: &LlmProvidersConfig,
+    ) -> CoreResult<NativeSeed> {
+        let needed = config.providers.values().any(|entry| {
+            provider_kind_descriptor(&entry.kind)
+                .and_then(|descriptor| descriptor.native_dialect(entry))
+                .is_some()
+                && entry.native_context_scope.is_none()
+        });
+        if !needed {
+            return Ok(None);
+        }
+
+        let key = runtime
+            .native_key
+            .get_or_try_init(|| async {
+                match scope.service::<dyn rcode_vault_contract::Vault>() {
+                    Some(vault) => NativeKey::load_or_create(vault.as_ref()).await,
+                    None => NativeKey::ephemeral(),
+                }
+            })
+            .await?;
+        Ok(Some(Arc::clone(key)))
+    }
+
+    #[cfg(any(feature = "openai", feature = "anthropic", feature = "openai-compat"))]
+    async fn native_key_with_reload_reconciliation(
+        &self,
+        scope: &Scope,
+        runtime: &ProviderRuntime,
+        config: &LlmProvidersConfig,
+        version: u64,
+        mut reloads: EventReceiver<ConfigReloadedEvent>,
+    ) -> CoreResult<NativeSeed> {
+        let load = self.native_key(scope, runtime, config);
+        tokio::pin!(load);
+        let mut reloads_open = true;
+        let mut reconciled_version = version;
+        loop {
+            tokio::select! {
+                result = &mut load => return result,
+                event = reloads.recv(), if reloads_open => match event {
+                    None => reloads_open = false,
+                    Some(event) => {
+                        if event.payload.changed_sections.iter().any(|section| section == CONFIG_NAMESPACE) {
+                            let snapshot = scope.config();
+                            let current_version = snapshot.version();
+                            if current_version != reconciled_version {
+                                let current_config = self.provider_config(runtime, snapshot)?;
+                                let skip_automatic_native = config_requires_native_key(&current_config);
+                                let native_key = runtime.native_key.get().cloned();
+                                self.install_config_if_current(
+                                    scope,
+                                    runtime,
+                                    &current_config,
+                                    current_version,
+                                    native_key,
+                                    skip_automatic_native,
+                                )?;
+                                if scope.config().version() == current_version {
+                                    reconciled_version = current_version;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn build_plan(
         &self,
         runtime: &ProviderRuntime,
         config: &LlmProvidersConfig,
+        native_key: NativeSeed,
+        skip_automatic_native: bool,
     ) -> CoreResult<Vec<BuiltProvider>> {
         if config.providers.is_empty() {
             return Ok(Vec::new());
         }
-        let client = self.client(runtime)?;
         let mut entries: Vec<(&String, &ProviderEntryConfig)> = config.providers.iter().collect();
         entries.sort_by(|left, right| left.0.cmp(right.0));
+        if skip_automatic_native {
+            entries.retain(|(_, entry)| !requires_native_key(entry));
+        }
+        if entries.is_empty() {
+            return Ok(Vec::new());
+        }
+        let client = self.client(runtime)?;
         let mut planned = Vec::with_capacity(entries.len());
         for (provider_id, entry) in entries {
-            planned.push(self.build_provider(&client, provider_id, entry)?);
+            planned.push(self.build_provider(&client, provider_id, entry, native_key.clone())?);
         }
         Ok(planned)
     }
@@ -325,6 +450,7 @@ impl LlmProvidersExtension {
         client: &ProviderHttpClient,
         provider_id: &str,
         entry: &ProviderEntryConfig,
+        native_key: NativeSeed,
     ) -> CoreResult<BuiltProvider> {
         let descriptor = provider_kind_descriptor(&entry.kind).ok_or_else(|| {
             CoreError::Config(format!(
@@ -345,27 +471,18 @@ impl LlmProvidersExtension {
             settings,
             Arc::clone(&self.env),
             entry.prompt_cache.clone(),
+            native_key,
         )
     }
 
-    fn apply_config(
+    fn install_config(
         &self,
         runtime: &ProviderRuntime,
         config: &LlmProvidersConfig,
+        native_key: NativeSeed,
+        skip_automatic_native: bool,
     ) -> CoreResult<()> {
-        let mut ids: Vec<String> = config.providers.keys().cloned().collect();
-        ids.sort();
-        {
-            let owner = Self::lock(&runtime.configured_owner);
-            let owner = owner.as_ref().ok_or_else(configured_owner_missing)?;
-            owner.validate_ids(&ids).map_err(|_| {
-                CoreError::Config(
-                    "llm_providers: configured provider ID conflicts with a reserved plugin ID"
-                        .to_string(),
-                )
-            })?;
-        }
-        let built = self.build_plan(runtime, config)?;
+        let built = self.build_plan(runtime, config, native_key, skip_automatic_native)?;
         let catalog_bindings = built
             .iter()
             .map(|built| {
@@ -393,17 +510,292 @@ impl LlmProvidersExtension {
         Ok(())
     }
 
-
-    fn refresh(&self, scope: &Scope) -> CoreResult<()> {
-        let runtime = Self::runtime(scope)?;
-        let snapshot = scope.config();
-        let version = snapshot.version();
-        if *Self::lock(&runtime.applied_config_version) == Some(version) {
+    fn install_config_if_current(
+        &self,
+        scope: &Scope,
+        runtime: &ProviderRuntime,
+        config: &LlmProvidersConfig,
+        version: u64,
+        native_key: NativeSeed,
+        skip_automatic_native: bool,
+    ) -> CoreResult<()> {
+        let _publication = Self::lock(&runtime.config_publication_lock);
+        if scope.config().version() != version {
             return Ok(());
         }
-        let config = self.provider_config(&runtime, snapshot)?;
-        self.apply_config(&runtime, &config)?;
-        *Self::lock(&runtime.applied_config_version) = Some(version);
+        self.install_config(runtime, config, native_key, skip_automatic_native)
+    }
+
+    async fn apply_config(
+        &self,
+        scope: &Scope,
+        runtime: &ProviderRuntime,
+        config: &LlmProvidersConfig,
+        version: u64,
+        _retry_pending: bool,
+        _manual_retry: bool,
+    ) -> CoreResult<()> {
+        let mut ids: Vec<String> = config.providers.keys().cloned().collect();
+        ids.sort();
+        {
+            let owner = Self::lock(&runtime.configured_owner);
+            let owner = owner.as_ref().ok_or_else(configured_owner_missing)?;
+            owner.validate_ids(&ids).map_err(|_| {
+                CoreError::Config(
+                    "llm_providers: configured provider ID conflicts with a reserved plugin ID"
+                        .to_string(),
+                )
+            })?;
+        }
+
+        #[cfg(any(feature = "openai", feature = "anthropic", feature = "openai-compat"))]
+        if config_requires_native_key(config) {
+            if let Some(native_key) = runtime.native_key.get() {
+                return self.install_config_if_current(
+                    scope,
+                    runtime,
+                    config,
+                    version,
+                    Some(Arc::clone(native_key)),
+                    false,
+                );
+            }
+
+            if scope.service::<dyn rcode_vault_contract::Vault>().is_some() {
+                let reloads = scope
+                    .event_bus()
+                    .subscribe(&TOPIC_CONFIG_RELOADED, ScopeFilter::All)?;
+                let already_applied =
+                    *Self::lock(&runtime.applied_config_version) == Some(version);
+                if !already_applied {
+                    self.install_config_if_current(
+                        scope,
+                        runtime,
+                        config,
+                        version,
+                        None,
+                        true,
+                    )?;
+                }
+
+                let _activation = runtime.native_activation_lock.lock().await;
+                if let Some(native_key) = runtime.native_key.get() {
+                    return self.install_config_if_current(
+                        scope,
+                        runtime,
+                        config,
+                        version,
+                        Some(Arc::clone(native_key)),
+                        false,
+                    );
+                }
+                if runtime.native_activation_pending.load(Ordering::Acquire) {
+                    if !_retry_pending {
+                        return Ok(());
+                    }
+                    if !_manual_retry
+                        && *Self::lock(&runtime.native_activation_attempt_version) == Some(version)
+                    {
+                        return Ok(());
+                    }
+                }
+                if scope.config().version() != version {
+                    return Ok(());
+                }
+
+                runtime
+                    .native_activation_pending
+                    .store(true, Ordering::Release);
+                *Self::lock(&runtime.native_activation_attempt_version) = Some(version);
+                return match self
+                    .native_key_with_reload_reconciliation(
+                        scope,
+                        runtime,
+                        config,
+                        version,
+                        reloads,
+                    )
+                    .await
+                {
+                    Ok(Some(native_key)) => {
+                        runtime
+                            .native_activation_pending
+                            .store(false, Ordering::Release);
+                        self.install_config_if_current(
+                            scope,
+                            runtime,
+                            config,
+                            version,
+                            Some(native_key),
+                            false,
+                        )
+                    }
+                    Ok(None) => unreachable!("automatic native providers require a native key"),
+                    Err(_) => {
+                        tracing::warn!(
+                            "llm_providers: automatic native identity activation is pending; \
+                             unlock or repair Vault, then run /model refresh"
+                        );
+                        Ok(())
+                    }
+                }
+            } else {
+                let native_key = self.native_key(scope, runtime, config).await?;
+                return self.install_config_if_current(
+                    scope,
+                    runtime,
+                    config,
+                    version,
+                    native_key,
+                    false,
+                );
+            }
+        }
+
+        if scope.config().version() != version {
+            return Ok(());
+        }
+        #[cfg(any(feature = "openai", feature = "anthropic", feature = "openai-compat"))]
+        let native_key = None;
+        #[cfg(not(any(feature = "openai", feature = "anthropic", feature = "openai-compat")))]
+        let native_key = ();
+        self.install_config_if_current(scope, runtime, config, version, native_key, false)
+    }
+
+    async fn refresh(&self, scope: &Scope) -> CoreResult<()> {
+        self.refresh_with_retry(scope, false, false).await
+    }
+
+    async fn refresh_with_retry(
+        &self,
+        scope: &Scope,
+        retry_pending: bool,
+        manual_retry: bool,
+    ) -> CoreResult<()> {
+        let runtime = Self::runtime(scope)?;
+        let mut retry_pending = retry_pending;
+        let mut manual_retry = manual_retry;
+        loop {
+            let snapshot = scope.config();
+            let version = snapshot.version();
+            let already_applied =
+                *Self::lock(&runtime.applied_config_version) == Some(version);
+            if already_applied && !retry_pending {
+                return Ok(());
+            }
+            let config = self.provider_config(&runtime, snapshot)?;
+            #[cfg(any(feature = "openai", feature = "anthropic", feature = "openai-compat"))]
+            if already_applied && !config_requires_native_key(&config) {
+                return Ok(());
+            }
+            self.apply_config(
+                scope,
+                &runtime,
+                &config,
+                version,
+                retry_pending,
+                manual_retry,
+            )
+            .await?;
+            if scope.config().version() != version {
+                retry_pending = false;
+                manual_retry = false;
+                continue;
+            }
+            *Self::lock(&runtime.applied_config_version) = Some(version);
+            return Ok(());
+        }
+    }
+
+    #[cfg(any(feature = "openai", feature = "anthropic", feature = "openai-compat"))]
+    async fn retry_pending(&self, scope: &Scope, runtime: &ProviderRuntime) -> CoreResult<()> {
+        let mut retry_key = true;
+        let mut manual_retry = true;
+        loop {
+            let snapshot = scope.config();
+            let version = snapshot.version();
+            let config = self.provider_config(runtime, snapshot)?;
+            let already_applied =
+                *Self::lock(&runtime.applied_config_version) == Some(version);
+            if already_applied && !config_requires_native_key(&config) {
+                return Ok(());
+            }
+            self.apply_config(
+                scope,
+                runtime,
+                &config,
+                version,
+                retry_key,
+                manual_retry,
+            )
+            .await?;
+            if scope.config().version() == version {
+                *Self::lock(&runtime.applied_config_version) = Some(version);
+                return Ok(());
+            }
+            retry_key = false;
+            manual_retry = false;
+        }
+    }
+}
+
+#[cfg(any(feature = "openai", feature = "anthropic", feature = "openai-compat"))]
+fn requires_native_key(entry: &ProviderEntryConfig) -> bool {
+    entry.native_context_scope.is_none()
+        && provider_kind_descriptor(&entry.kind)
+            .and_then(|descriptor| descriptor.native_dialect(entry))
+            .is_some()
+}
+
+#[cfg(not(any(feature = "openai", feature = "anthropic", feature = "openai-compat")))]
+fn requires_native_key(_entry: &ProviderEntryConfig) -> bool {
+    false
+}
+
+#[cfg(any(feature = "openai", feature = "anthropic", feature = "openai-compat"))]
+fn config_requires_native_key(config: &LlmProvidersConfig) -> bool {
+    config.providers.values().any(requires_native_key)
+}
+
+fn retry_pending_after_provider_change(runtime: &ProviderRuntime, version: u64) -> bool {
+    #[cfg(any(feature = "openai", feature = "anthropic", feature = "openai-compat"))]
+    {
+        runtime.native_activation_pending.load(Ordering::Acquire)
+            && *LlmProvidersExtension::lock(&runtime.native_activation_attempt_version)
+                != Some(version)
+    }
+    #[cfg(not(any(feature = "openai", feature = "anthropic", feature = "openai-compat")))]
+    {
+        let _ = (runtime, version);
+        false
+    }
+}
+
+pub(crate) async fn retry_pending_activation(scope: &Scope) -> CoreResult<()> {
+    #[cfg(any(feature = "openai", feature = "anthropic", feature = "openai-compat"))]
+    {
+        if !scope.config_store().is_startup_frozen() {
+            return Ok(());
+        }
+        let Some(runtime) = scope.service::<ProviderRuntime>() else {
+            return Ok(());
+        };
+        if !runtime.native_activation_pending.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let env = LlmProvidersExtension::lock(&runtime.env)
+            .as_ref()
+            .map(Arc::clone)
+            .ok_or_else(|| {
+                CoreError::Config("llm_providers: provider environment is unavailable".to_string())
+            })?;
+        LlmProvidersExtension { env }
+            .retry_pending(scope, &runtime)
+            .await
+    }
+    #[cfg(not(any(feature = "openai", feature = "anthropic", feature = "openai-compat")))]
+    {
+        let _ = scope;
         Ok(())
     }
 }
@@ -411,6 +803,7 @@ impl LlmProvidersExtension {
 fn configured_owner_missing() -> CoreError {
     CoreError::Config("llm_providers: configured provider ownership is unavailable".to_string())
 }
+
 
 fn provider_settings(
     provider_id: &str,
@@ -496,6 +889,7 @@ fn build_openai_provider(
     settings: ProviderSettings,
     env: Arc<dyn EnvSource>,
     prompt_cache: Option<PromptCacheConfig>,
+    native_key: NativeSeed,
 ) -> CoreResult<BuiltProvider> {
     let concrete = Arc::new(ResponsesProvider::with_client(
         client,
@@ -504,6 +898,7 @@ fn build_openai_provider(
         ResponsesDialect::Openai,
         env,
         prompt_cache,
+        native_key,
     )?);
     let discovery: BuiltinDiscoveryHandle = concrete.clone();
     let provider: Arc<dyn LlmProvider> = concrete;
@@ -517,6 +912,7 @@ fn build_anthropic_provider(
     settings: ProviderSettings,
     env: Arc<dyn EnvSource>,
     prompt_cache: Option<PromptCacheConfig>,
+    native_key: NativeSeed,
 ) -> CoreResult<BuiltProvider> {
     let concrete = Arc::new(AnthropicProvider::with_client(
         client,
@@ -524,6 +920,7 @@ fn build_anthropic_provider(
         settings,
         env,
         prompt_cache,
+        native_key,
     )?);
     let discovery: BuiltinDiscoveryHandle = concrete.clone();
     let provider: Arc<dyn LlmProvider> = concrete;
@@ -537,6 +934,7 @@ fn build_openai_compat_provider(
     settings: ProviderSettings,
     env: Arc<dyn EnvSource>,
     prompt_cache: Option<PromptCacheConfig>,
+    native_key: NativeSeed,
 ) -> CoreResult<BuiltProvider> {
     let concrete = Arc::new(OpenAiCompatProvider::with_client(
         client,
@@ -544,6 +942,7 @@ fn build_openai_compat_provider(
         settings,
         env,
         prompt_cache,
+        native_key,
     )?);
     let discovery: BuiltinDiscoveryHandle = concrete.clone();
     let provider: Arc<dyn LlmProvider> = concrete;
@@ -557,6 +956,7 @@ fn build_deepseek_responses_provider(
     settings: ProviderSettings,
     env: Arc<dyn EnvSource>,
     prompt_cache: Option<PromptCacheConfig>,
+    native_key: NativeSeed,
 ) -> CoreResult<BuiltProvider> {
     let concrete = Arc::new(ResponsesProvider::with_client(
         client,
@@ -565,6 +965,7 @@ fn build_deepseek_responses_provider(
         ResponsesDialect::Deepseek,
         env,
         prompt_cache,
+        native_key,
     )?);
     let discovery: BuiltinDiscoveryHandle = concrete.clone();
     let provider: Arc<dyn LlmProvider> = concrete;
@@ -602,12 +1003,18 @@ impl Extension for LlmProvidersExtension {
                 catalog.seal_and_drain().await;
                 Ok(())
             }
-            QuiescePhase::DrainObservers => self.refresh(scope),
+            QuiescePhase::DrainObservers => self.refresh(scope).await,
         }
     }
 
     async fn init(&self, scope: &Scope) -> CoreResult<()> {
         let runtime = scope.get_or_init_service(|| Arc::new(ProviderRuntime::default()));
+        *Self::lock(&runtime.env) = Some(Arc::clone(&self.env));
+        *Self::lock(&runtime.pre_run_config_reloads) = Some(
+            scope
+                .event_bus()
+                .subscribe_observer(&TOPIC_CONFIG_RELOADED, ScopeFilter::All)?,
+        );
         let (bindings, binding_owner) = config_bindings::register(scope)?;
         let registry = scope.get_or_init_service(|| Arc::new(ProviderRegistry::new(scope)));
         let configured_owner = registry.claim_configured_owner()?;
@@ -635,7 +1042,7 @@ impl Extension for LlmProvidersExtension {
     }
 
     async fn post_init(&self, scope: &Scope) -> CoreResult<()> {
-        self.refresh(scope)
+        self.refresh(scope).await
     }
 
     async fn run(&self, scope: Scope) -> CoreResult<()> {
@@ -644,7 +1051,24 @@ impl Extension for LlmProvidersExtension {
         let mut receiver = scope
             .event_bus()
             .subscribe(&TOPIC_CONFIG_RELOADED, ScopeFilter::All)?;
-        match self.refresh(&scope) {
+        let provider_config_changed = Self::lock(&runtime.pre_run_config_reloads)
+            .take()
+            .and_then(|mut receiver| receiver.drain_observer_snapshot())
+            .is_some_and(|events| {
+                events.iter().any(|event| {
+                    event
+                        .payload
+                        .changed_sections
+                        .iter()
+                        .any(|section| section == CONFIG_NAMESPACE)
+                })
+            });
+        let retry_pending = provider_config_changed
+            && retry_pending_after_provider_change(&runtime, scope.config().version());
+        match self
+            .refresh_with_retry(&scope, retry_pending, false)
+            .await
+        {
             Ok(()) => catalog.schedule_automatic(&scope),
             Err(error) => tracing::warn!(
                 %error,
@@ -669,13 +1093,25 @@ impl Extension for LlmProvidersExtension {
                 _ = catalog.wait_schedule_changed() => catalog.schedule_automatic(&scope),
                 event = receiver.recv() => match event {
                     None => return Ok(()),
-                    Some(_) => match self.refresh(&scope) {
-                        Ok(()) => catalog.schedule_automatic(&scope),
-                        Err(error) => tracing::warn!(
-                            %error,
-                            "llm_providers: failed to refresh providers after config reload"
-                        ),
-                    },
+                    Some(event) => {
+                        let provider_config_changed = event
+                            .payload
+                            .changed_sections
+                            .iter()
+                            .any(|section| section == CONFIG_NAMESPACE);
+                        let retry_pending = provider_config_changed
+                            && retry_pending_after_provider_change(
+                                &runtime,
+                                scope.config().version(),
+                            );
+                        match self.refresh_with_retry(&scope, retry_pending, false).await {
+                            Ok(()) => catalog.schedule_automatic(&scope),
+                            Err(error) => tracing::warn!(
+                                %error,
+                                "llm_providers: failed to refresh providers after config reload"
+                            ),
+                        }
+                    }
                 }
             }
         }
@@ -688,6 +1124,7 @@ impl Extension for LlmProvidersExtension {
         let catalog = Self::catalog(&runtime)?;
         catalog.stop_automatic();
         catalog.seal_and_drain().await;
+        Self::lock(&runtime.pre_run_config_reloads).take();
         let result = {
             let owner = Self::lock(&runtime.configured_owner);
             match owner.as_ref() {

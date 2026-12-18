@@ -86,6 +86,57 @@ fn unknown_tool_outcome_is_explicit_and_roundtrips() {
 }
 
 #[test]
+fn active_tool_history_start_keeps_multiple_batches_after_latest_user() {
+    let mut history = vec![DialogMessage::user("request", 0)];
+    history.extend(valid_pair("first"));
+    history.extend(valid_pair("second"));
+
+    validate_tool_history(&history).expect("all batches are paired");
+    assert_eq!(active_tool_history_start(&history), 1);
+}
+
+#[test]
+fn active_tool_history_start_is_zero_without_a_settlement_boundary() {
+    let history = valid_pair("call-without-user");
+
+    assert_eq!(active_tool_history_start(&history), 0);
+}
+
+#[test]
+fn active_tool_history_start_uses_new_user_as_abort_boundary() {
+    let mut history = valid_pair("previous");
+    history.push(DialogMessage::user("new request", 3));
+    history.extend(valid_pair("current"));
+
+    validate_tool_history(&history).expect("complete batches around the user message");
+    assert_eq!(active_tool_history_start(&history), 3);
+}
+
+#[test]
+fn active_tool_history_start_settles_at_final_assistant() {
+    let mut history = valid_pair("call");
+    history.push(DialogMessage::assistant("finished", Vec::new(), 3));
+
+    validate_tool_history(&history).expect("paired batch followed by final assistant");
+    assert_eq!(active_tool_history_start(&history), history.len());
+}
+
+#[test]
+fn active_tool_history_start_does_not_validate_tool_pairing() {
+    let paired = valid_pair("paired");
+    validate_tool_history(&paired).expect("paired history is valid");
+    assert_eq!(active_tool_history_start(&paired), 0);
+
+    let unpaired = vec![DialogMessage::assistant(
+        "unfinished call",
+        vec![tool_call("unpaired")],
+        1,
+    )];
+    assert!(validate_tool_history(&unpaired).is_err());
+    assert_eq!(active_tool_history_start(&unpaired), 0);
+}
+
+#[test]
 fn history_helpers_accept_ordered_batches_and_strip_only_the_active_batch() {
     let mut old_assistant = DialogMessage::assistant(
         "older batch",

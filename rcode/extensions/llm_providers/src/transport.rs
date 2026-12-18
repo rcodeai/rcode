@@ -4,16 +4,22 @@
 
 mod redaction;
 mod model_listing;
-pub(crate) use model_listing::{list_anthropic_models, parse_openai_model_list};
+#[cfg(feature = "anthropic")]
+pub(crate) use model_listing::list_anthropic_models;
+#[cfg(any(feature = "openai", feature = "openai-compat"))]
+pub(crate) use model_listing::parse_openai_model_list;
 #[cfg(test)]
 pub(crate) use model_listing::test_support as model_listing_test_support;
 
 use crate::config::{ApiKeySource, EnvSource, PromptCacheConfig, ProviderSettings};
+use crate::native_scope::NativeKey;
 use crate::{external, now_ms};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT};
 use reqwest::{Client, Method, Response, StatusCode, Url};
 use rcode_core::{CoreError, CoreResult, Scope};
-use rcode_protocol::{LlmRequest, PromptCacheBinding, ProviderModelInfo};
+use rcode_protocol::{
+    LlmRequest, NativeContinuationDialect, PromptCacheBinding, ProviderModelInfo,
+};
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -25,6 +31,86 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// One request-scoped credential pinned to a catalog refresh (`LLM-API-05`).
 pub(crate) struct DiscoveryCredential(pub(crate) Option<SecretString>);
+/// One request-scoped credential snapshot shared by native identity and every HTTP attempt.
+#[derive(Clone)]
+pub(crate) struct DispatchCredential {
+    credential: Option<SecretString>,
+    headers: HeaderMap,
+}
+impl DispatchCredential {
+    pub(crate) fn validate_native_payload(&self, payload: &Value) -> CoreResult<()> {
+        let known_values = [
+            self.credential
+                .as_ref()
+                .map(|credential| credential.expose_secret()),
+            self.headers
+                .get("authorization")
+                .and_then(|value| value.to_str().ok()),
+            self.headers
+                .get("x-api-key")
+                .and_then(|value| value.to_str().ok()),
+        ];
+        if native_payload_contains_sensitive_echo(payload, &known_values) {
+            return Err(external(
+                "native continuation echoed a dispatch credential or authorization value",
+            ));
+        }
+        Ok(())
+    }
+}
+
+const SHORT_NATIVE_CREDENTIAL_MAX_BYTES: usize = 8;
+
+fn native_payload_contains_sensitive_echo(
+    payload: &Value,
+    known_values: &[Option<&str>; 3],
+) -> bool {
+    match payload {
+        Value::String(value) => native_text_contains_sensitive_echo(value, known_values),
+        Value::Array(values) => values
+            .iter()
+            .any(|value| native_payload_contains_sensitive_echo(value, known_values)),
+        Value::Object(fields) => fields.iter().any(|(name, value)| {
+            native_text_contains_sensitive_echo(name, known_values)
+                || native_payload_contains_sensitive_echo(value, known_values)
+        }),
+        _ => false,
+    }
+}
+
+fn native_text_contains_sensitive_echo(value: &str, known_values: &[Option<&str>; 3]) -> bool {
+    known_values
+        .iter()
+        .flatten()
+        .any(|known| contains_native_sensitive_value(value, known))
+}
+
+fn contains_native_sensitive_value(value: &str, sensitive: &str) -> bool {
+    if sensitive.is_empty() {
+        return false;
+    }
+    if sensitive.len() >= SHORT_NATIVE_CREDENTIAL_MAX_BYTES {
+        return value.contains(sensitive);
+    }
+    value.match_indices(sensitive).any(|(start, matched)| {
+        let end = start + matched.len();
+        !value[..start]
+            .chars()
+            .next_back()
+            .is_some_and(native_credential_token_char)
+            && !value[end..]
+                .chars()
+                .next()
+                .is_some_and(native_credential_token_char)
+    })
+}
+
+fn native_credential_token_char(character: char) -> bool {
+    character.is_alphanumeric() || matches!(character, '_' | '-' | '.')
+}
+
+
+
 
 /// Private adapter handle for catalog-owned refreshes (`PROTO-API-05`, `LLM-API-05`).
 #[async_trait::async_trait]
@@ -117,6 +203,7 @@ const ERROR_BODY_LIMIT: usize = 8 * 1024;
 const MODEL_LISTING_RESPONSE_LIMIT: usize = 4 * 1024 * 1024;
 const ERROR_BODY_PROBE_TIMEOUT: Duration = Duration::from_millis(100);
 const PROMPT_CACHE_BINDING_DOMAIN: &[u8] = b"rcode-llm-providers\0prompt-cache-binding\0";
+#[cfg(any(feature = "openai", feature = "openai-compat", test))]
 const PROMPT_CACHE_AFFINITY_BINDING_DOMAIN: &[u8] =
     b"rcode-llm-providers\0prompt-cache-affinity-binding\0";
 #[derive(Clone)]
@@ -173,7 +260,6 @@ impl fmt::Debug for WireClient {
         let header_names: Vec<&str> = self.headers.keys().map(HeaderName::as_str).collect();
         f.debug_struct("WireClient")
             .field("provider_id", &self.provider_id)
-            .field("endpoint", &redacted_url(&self.endpoint))
             .field("api_key", &self.api_key)
             .field("auth_style", &self.auth)
             .field("header_names", &header_names)
@@ -184,6 +270,7 @@ impl fmt::Debug for WireClient {
 }
 impl WireClient {
 
+    #[cfg(any(feature = "anthropic", feature = "openai-compat", test))]
     /// Builds one provider endpoint, merging provider defaults with configured extra headers.
     pub(crate) fn new(
         client: ObservedHttpClient,
@@ -275,21 +362,64 @@ impl WireClient {
     pub(crate) fn provider_id(&self) -> &str {
         &self.provider_id
     }
+    /// Resolves one effective credential for a complete or streaming dispatch.
+    pub(crate) fn resolve_dispatch(&self) -> CoreResult<DispatchCredential> {
+        let credential = self.resolve_credential()?;
+        let mut headers = self.headers.clone();
+        if let Some(secret) = &credential {
+            self.set_auth_header(&mut headers, secret.expose_secret())?;
+        }
+        Ok(DispatchCredential {
+            credential,
+            headers,
+        })
+    }
+
+    /// Derives the native label from the same route, final headers, and credential snapshot
+    /// that the subsequent dispatch will use.
+    pub(crate) fn native_scope(
+        &self,
+        key: &NativeKey,
+        dialect: NativeContinuationDialect,
+        credential: &DispatchCredential,
+    ) -> String {
+        key.derive(
+            &self.provider_id,
+            dialect,
+            self.endpoint.as_str(),
+            match self.auth {
+                AuthStyle::Bearer => "bearer",
+                AuthStyle::XApiKey => "x-api-key",
+            },
+            &credential.headers,
+            credential
+                .credential
+                .as_ref()
+                .map(|secret| secret.expose_secret()),
+        )
+    }
+
     /// Resolves one request-scoped credential for catalog identity and all discovery traffic.
     pub(crate) fn resolve_model_listing_credential(&self) -> CoreResult<DiscoveryCredential> {
-        let credential = match self.api_key.as_ref() {
-            Some(source) => Some(SecretString::from(source.resolve(self.env.as_ref()).ok_or_else(
-                || {
-                    let env_name = source.env_name().unwrap_or("<unknown>");
-                    external(format!(
-                        "provider '{}' API key environment variable '{env_name}' is not set",
-                        self.provider_id
-                    ))
-                },
-            )?)),
-            None => None,
-        };
-        Ok(DiscoveryCredential(credential))
+        Ok(DiscoveryCredential(self.resolve_credential()?))
+    }
+
+    fn resolve_credential(&self) -> CoreResult<Option<SecretString>> {
+        self.api_key
+            .as_ref()
+            .map(|source| {
+                source
+                    .resolve(self.env.as_ref())
+                    .map(SecretString::from)
+                    .ok_or_else(|| {
+                        let env_name = source.env_name().unwrap_or("<unknown>");
+                        external(format!(
+                            "provider '{}' API key environment variable '{env_name}' is not set",
+                            self.provider_id
+                        ))
+                    })
+            })
+            .transpose()
     }
 
     pub(super) fn model_listing_timeout_ms(&self) -> Option<u64> {
@@ -380,6 +510,7 @@ impl WireClient {
     }
 
 
+    #[cfg(feature = "anthropic")]
     pub(super) async fn with_model_listing_deadline<T, F>(&self, future: F) -> CoreResult<T>
     where
         F: Future<Output = CoreResult<T>>,
@@ -445,6 +576,7 @@ impl WireClient {
         Ok(self)
     }
 
+    #[cfg(any(feature = "anthropic", test))]
     pub(crate) fn prompt_cache_settings(&self) -> Option<&PromptCacheConfig> {
         self.prompt_cache.as_ref()
     }
@@ -466,6 +598,7 @@ impl WireClient {
         self.prompt_cache_binding_for(Some(model), dialect, PROMPT_CACHE_BINDING_DOMAIN)
     }
 
+    #[cfg(any(feature = "openai", feature = "openai-compat", test))]
     pub(crate) fn prompt_cache_affinity_binding(
         &self,
         dialect: &str,
@@ -514,11 +647,14 @@ impl WireClient {
 
 
     /// Sends one JSON request using the selected redirect policy on every retry.
+    /// Automatic native identity disables redirects for the initial request and every retry.
     ///
     /// Returns whether the effective URL matches exactly and redirect-free provenance is proven;
     /// cache-aware callers must discard observations otherwise.
     pub(crate) async fn send_json_with_redirect_mode<T, F>(
         &self,
+        credential: &DispatchCredential,
+        automatic: bool,
         scope: &Scope,
         req: &LlmRequest,
         body: &Value,
@@ -537,7 +673,15 @@ impl WireClient {
                 let mut retries = 0;
                 loop {
                     match self
-                        .attempt_parsed(scope, body, operation, redirect_mode, &parse)
+                        .attempt_parsed(
+                            credential,
+                            automatic,
+                            scope,
+                            body,
+                            operation,
+                            redirect_mode,
+                            &parse,
+                        )
                         .await
                     {
                         Ok(value) => return Ok(Ok(value)),
@@ -567,9 +711,11 @@ impl WireClient {
     ///
     /// The effective timeout bounds connection establishment, retries/backoff, and header
     /// acquisition; `effective_timeout_ms` supplies the same duration for the caller's SSE
-    /// per-read idle timeout. The selected redirect policy is preserved across retries.
+    /// per-read idle timeout. Automatic native identity disables redirects on every attempt.
     pub(crate) async fn send_stream_with_redirect_mode(
         &self,
+        credential: &DispatchCredential,
+        automatic: bool,
         scope: &Scope,
         req: &LlmRequest,
         body: &Value,
@@ -585,6 +731,8 @@ impl WireClient {
                 loop {
                     match self
                         .attempt_response(
+                            credential,
+                            automatic,
                             scope,
                             body,
                             "text/event-stream",
@@ -681,6 +829,8 @@ impl WireClient {
 
     async fn attempt_parsed<T, F>(
         &self,
+        credential: &DispatchCredential,
+        automatic: bool,
         scope: &Scope,
         body: &Value,
         operation: &'static str,
@@ -692,6 +842,8 @@ impl WireClient {
     {
         let (response, _) = self
             .attempt_response(
+                credential,
+                automatic,
                 scope,
                 body,
                 "application/json",
@@ -712,6 +864,8 @@ impl WireClient {
 
     async fn attempt_response(
         &self,
+        credential: &DispatchCredential,
+        automatic: bool,
         scope: &Scope,
         body: &Value,
         accept: &'static str,
@@ -719,20 +873,22 @@ impl WireClient {
         redirect_mode: RedirectMode,
         capture_dispatch_at: bool,
     ) -> Result<(Response, Option<Instant>), WireFailure> {
-        let (request, credential) = self
+        let request = self
             .request(
                 Method::POST,
                 &self.endpoint,
                 Some(body),
                 redirect_mode,
-                true,
+                automatic,
+                Some(credential),
                 None,
             )
             .map_err(WireFailure::fatal)?;
         self.attempt_request(
             scope,
             request.header(ACCEPT, accept),
-            credential,
+            Some(credential),
+            automatic,
             operation,
             redirect_mode,
             capture_dispatch_at,
@@ -745,15 +901,20 @@ impl WireClient {
         &self,
         scope: &Scope,
         request: reqwest::RequestBuilder,
-        credential: Option<SecretString>,
+        credential: Option<&DispatchCredential>,
+        automatic: bool,
         operation: &'static str,
         redirect_mode: RedirectMode,
         capture_dispatch_at: bool,
         allow_diagnostics: bool,
     ) -> Result<(Response, Option<Instant>), WireFailure> {
-        let redirect_epoch_before = match redirect_mode {
-            RedirectMode::Normal => Some(self.client.redirect_epoch.load(Ordering::SeqCst)),
-            RedirectMode::Disabled => None,
+        let redirect_epoch_before = if automatic {
+            None
+        } else {
+            match redirect_mode {
+                RedirectMode::Normal => Some(self.client.redirect_epoch.load(Ordering::SeqCst)),
+                RedirectMode::Disabled => None,
+            }
         };
         let dispatched_at = capture_dispatch_at.then(Instant::now);
         let mut response = cancel_or(scope, request.send())
@@ -788,13 +949,14 @@ impl WireClient {
         endpoint: &Url,
         credential: &DiscoveryCredential,
     ) -> Result<Vec<u8>, WireFailure> {
-        let (request, _) = self
+        let request = self
             .request(
                 Method::GET,
                 endpoint,
                 None,
                 RedirectMode::Disabled,
                 false,
+                None,
                 Some(credential),
             )
             .map_err(WireFailure::fatal)?;
@@ -803,6 +965,7 @@ impl WireClient {
                 scope,
                 request.header(ACCEPT, "application/json"),
                 None,
+                false,
                 "model listing",
                 RedirectMode::Disabled,
                 false,
@@ -845,10 +1008,11 @@ impl WireClient {
         endpoint: &Url,
         body: Option<&Value>,
         redirect_mode: RedirectMode,
-        capture_credential: bool,
+        automatic: bool,
+        dispatch_credential: Option<&DispatchCredential>,
         pinned_credential: Option<&DiscoveryCredential>,
-    ) -> CoreResult<(reqwest::RequestBuilder, Option<SecretString>)> {
-        let client = if pinned_credential.is_some() {
+    ) -> CoreResult<reqwest::RequestBuilder> {
+        let client = if pinned_credential.is_some() || automatic {
             &self.discovery_client
         } else {
             match redirect_mode {
@@ -859,28 +1023,14 @@ impl WireClient {
                     .ok_or_else(|| external("redirect-disabled provider client is unavailable"))?,
             }
         };
-        let mut headers = self.headers.clone();
-        let mut diagnostic_credential = None;
+        let mut headers = if let Some(dispatch_credential) = dispatch_credential {
+            dispatch_credential.headers.clone()
+        } else {
+            self.headers.clone()
+        };
         if let Some(pinned_credential) = pinned_credential {
             if let Some(credential) = &pinned_credential.0 {
                 self.set_auth_header(&mut headers, credential.expose_secret())?;
-            }
-        } else if let Some(source) = &self.api_key {
-            let resolved = source.resolve(self.env.as_ref()).ok_or_else(|| {
-                let env_name = source.env_name().unwrap_or("<unknown>");
-                external(format!(
-                    "provider '{}' API key environment variable '{env_name}' is not set",
-                    self.provider_id
-                ))
-            })?;
-            let capture_credential = capture_credential
-                && self.diagnostic_policy == DiagnosticPolicy::OpenaiResponses;
-            if capture_credential {
-                let credential = SecretString::from(resolved);
-                self.set_auth_header(&mut headers, credential.expose_secret())?;
-                diagnostic_credential = Some(credential);
-            } else {
-                self.set_auth_header(&mut headers, &resolved)?;
             }
         }
         let mut request = client
@@ -889,7 +1039,7 @@ impl WireClient {
         if let Some(body) = body {
             request = request.json(body);
         }
-        Ok((request, diagnostic_credential))
+        Ok(request)
     }
     fn set_auth_header(&self, headers: &mut HeaderMap, credential: &str) -> CoreResult<()> {
         let value = match self.auth {
@@ -915,7 +1065,7 @@ impl WireClient {
         status: StatusCode,
         response: Response,
         operation: &'static str,
-        credential: Option<SecretString>,
+        credential: Option<&DispatchCredential>,
         allow_diagnostics: bool,
     ) -> WireFailure {
         // 408 request timeout, 429 rate limit, and 5xx are transient (`LLM-API-03`).
@@ -931,7 +1081,7 @@ impl WireClient {
                 response,
                 operation,
                 credential: if self.diagnostic_policy == DiagnosticPolicy::OpenaiResponses {
-                    credential
+                    credential.and_then(|credential| credential.credential.clone())
                 } else {
                     None
                 },
@@ -1706,11 +1856,12 @@ fn sha256_hex(digest: &[u8]) -> String {
 #[cfg(test)]
 mod prompt_cache_tests {
     use super::*;
-    use crate::config::{ApiKeySource, SystemEnv};
+    use crate::config::{ApiKeySource, EnvSource, SystemEnv};
     use rcode_core::ConfigDocument;
     use secrecy::SecretString;
     use serde_json::{json, Map};
     use std::collections::HashMap;
+    use std::sync::atomic::AtomicUsize;
     use std::sync::Arc;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::{TcpListener, TcpStream};
@@ -2140,6 +2291,100 @@ mod prompt_cache_tests {
         }
     }
 
+    fn dispatch(wire: &WireClient) -> DispatchCredential {
+        wire.resolve_dispatch().expect("resolve test dispatch credential")
+    }
+    #[test]
+    fn native_payload_guard_checks_managed_credentials_in_unknown_fields() {
+        let credential = "dispatch-secret-value-42";
+        let dispatch = DispatchCredential {
+            credential: Some(SecretString::from(credential.to_string())),
+            headers: HeaderMap::new(),
+        };
+        let nested_value = json!({
+            "future_native_item": [
+                {"unknown_extension_field": format!("prefix-{credential}-suffix")}
+            ]
+        });
+        let error = dispatch
+            .validate_native_payload(&nested_value)
+            .expect_err("nested native strings must reject credential echoes");
+        assert!(!error.to_string().contains(credential));
+
+        let nested_key = json!({
+            "future_native_item": [
+                {"dispatch-secret-value-42-unknown-field": "value"}
+            ]
+        });
+        let error = dispatch
+            .validate_native_payload(&nested_key)
+            .expect_err("unknown decoded object keys must be inspected");
+        assert!(!error.to_string().contains(credential));
+    }
+
+    #[test]
+    fn native_payload_guard_checks_exact_dispatch_authorization_values() {
+        for (header_name, header_value) in [
+            ("authorization", "Bearer bearer-header-secret-42"),
+            ("x-api-key", "api-key-header-secret-42"),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                HeaderName::from_bytes(header_name.as_bytes()).expect("valid auth header name"),
+                HeaderValue::from_static(header_value),
+            );
+            let dispatch = DispatchCredential {
+                credential: None,
+                headers,
+            };
+            let payload = json!({
+                "future_native_item": [
+                    {"unknown": format!("echo: {header_value}")}
+                ]
+            });
+            let error = dispatch
+                .validate_native_payload(&payload)
+                .expect_err("dispatch authorization values must be rejected");
+            assert!(!error.to_string().contains(header_value));
+        }
+    }
+
+    #[test]
+    fn native_payload_guard_token_matches_short_credentials_without_noun_substrings() {
+        let dispatch = DispatchCredential {
+            credential: Some(SecretString::from("x".to_string())),
+            headers: HeaderMap::new(),
+        };
+        assert!(dispatch
+            .validate_native_payload(&json!({
+                "context": "response_text",
+                "type": "text"
+            }))
+            .is_ok());
+        assert!(dispatch
+            .validate_native_payload(&json!({"future": {"echo": "returned x token"}}))
+            .is_err());
+        assert!(dispatch
+            .validate_native_payload(&json!({"future": {"x": "returned"}}))
+            .is_err());
+    }
+
+    #[test]
+    fn wire_client_debug_omits_the_endpoint() {
+        let wire = wire(
+            "test-provider",
+            "https://private.example/secret-endpoint-path?access=secret-value",
+            &[],
+            None,
+            None,
+        );
+        let debug = format!("{wire:?}");
+        assert!(!debug.contains("private.example"));
+        assert!(!debug.contains("secret-endpoint-path"));
+        assert!(!debug.contains("secret-value"));
+    }
+
+
     fn loopback_wire(base_url: &str) -> WireClient {
         wire("test-provider", base_url, &[], None, None)
     }
@@ -2308,6 +2553,317 @@ mod prompt_cache_tests {
         )
     }
 
+    struct RotatingEnv {
+        reads: AtomicUsize,
+    }
+
+    impl EnvSource for RotatingEnv {
+        fn get(&self, name: &str) -> Option<String> {
+            (name == "NATIVE_SCOPE_KEY").then(|| {
+                format!(
+                    "rotating-key-{}",
+                    self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                )
+            })
+        }
+    }
+
+    async fn retrying_auth_server() -> (String, JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut authorization = Vec::with_capacity(2);
+            for index in 0..2 {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(stream);
+                let mut request_line = String::new();
+                reader.read_line(&mut request_line).await.unwrap();
+                loop {
+                    let mut header = String::new();
+                    reader.read_line(&mut header).await.unwrap();
+                    if header.trim().is_empty() {
+                        break;
+                    }
+                    if let Some((name, value)) = header.split_once(':') {
+                        if name.eq_ignore_ascii_case("authorization") {
+                            authorization.push(value.trim().to_string());
+                        }
+                    }
+                }
+                let mut stream = reader.into_inner();
+                if index == 0 {
+                    stream
+                        .write_all(
+                            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await
+                        .unwrap();
+                } else {
+                    let body = br#"{"ok":true}"#;
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    stream.write_all(response.as_bytes()).await.unwrap();
+                    stream.write_all(body).await.unwrap();
+                }
+                stream.shutdown().await.unwrap();
+            }
+            authorization
+        });
+        (format!("http://{address}/v1"), server)
+    }
+
+    #[tokio::test]
+    async fn dispatch_pins_rotating_env_credential_across_native_scope_and_retry() {
+        let (base_url, server) = retrying_auth_server().await;
+        let env = Arc::new(RotatingEnv {
+            reads: AtomicUsize::new(0),
+        });
+        let wire = WireClient::new(
+            ObservedHttpClient::build(crate::USER_AGENT).expect("build test HTTP client"),
+            "native-test".to_string(),
+            ProviderSettings {
+                base_url,
+                api_key: Some(ApiKeySource::Env("NATIVE_SCOPE_KEY".to_string())),
+                default_max_retries: Some(1),
+                ..ProviderSettings::default()
+            },
+            &["responses"],
+            &[],
+            AuthStyle::Bearer,
+            env.clone(),
+        )
+        .expect("build test wire client");
+        let key = NativeKey::ephemeral().expect("create ephemeral native key");
+        let credential = wire.resolve_dispatch().expect("resolve dispatch credential");
+        let scope = wire.native_scope(
+            &key,
+            NativeContinuationDialect::OpenaiResponses,
+            &credential,
+        );
+        let mut req = request();
+        req.max_retries = Some(1);
+        let root_scope = Scope::new_root(ConfigDocument::new());
+        let (parsed, response_url_matches) = wire
+            .send_json_with_redirect_mode(
+                &credential,
+                true,
+                &root_scope,
+                &req,
+                &json!({}),
+                "native retry test",
+                RedirectMode::Normal,
+                |_| Ok(true),
+            )
+            .await
+            .expect("retry succeeds");
+        assert!(parsed);
+        assert!(response_url_matches);
+        assert_eq!(env.reads.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        let rotated = wire.resolve_dispatch().expect("resolve rotated credential");
+        let rotated_scope = wire.native_scope(
+            &key,
+            NativeContinuationDialect::OpenaiResponses,
+            &rotated,
+        );
+        assert_ne!(scope, rotated_scope);
+        assert_eq!(env.reads.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(
+            server.await.unwrap(),
+            vec![
+                "Bearer rotating-key-0".to_string(),
+                "Bearer rotating-key-0".to_string(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn automatic_dispatch_disables_redirects_without_cache_controls() {
+        let (base_url, server) = redirect_server(1, true).await;
+        let wire = loopback_wire(&base_url);
+        let scope = Scope::new_root(ConfigDocument::new());
+        let error = wire
+            .send_json_with_redirect_mode(
+                &dispatch(&wire),
+                true,
+                &scope,
+                &request(),
+                &json!({}),
+                "automatic native test",
+                RedirectMode::Normal,
+                |_| Ok(true),
+            )
+            .await
+            .expect_err("automatic native requests must not follow redirects");
+        assert!(error.to_string().contains("HTTP 307"));
+        assert_eq!(server.await.unwrap(), vec!["/v1"]);
+
+        let (base_url, server) = redirect_server(1, true).await;
+        let wire = loopback_wire(&base_url);
+        let scope = Scope::new_root(ConfigDocument::new());
+        let error = wire
+            .send_stream_with_redirect_mode(
+                &dispatch(&wire),
+                true,
+                &scope,
+                &request(),
+                &json!({}),
+                "automatic native test",
+                RedirectMode::Normal,
+            )
+            .await
+            .expect_err("automatic native streams must not follow redirects");
+        assert!(error.to_string().contains("HTTP 307"));
+        assert_eq!(server.await.unwrap(), vec!["/v1"]);
+    }
+
+    #[test]
+    fn native_scope_binds_final_provider_route_auth_and_headers() {
+        let key = NativeKey::ephemeral().expect("create ephemeral native key");
+        let credential_source =
+            || ApiKeySource::Secret(SecretString::from("native-route-credential".to_string()));
+        let make_wire =
+            |provider_id: &str, base_url: &str, auth, extra_headers: &[(&str, &str)]| {
+                configured_wire(
+                    provider_id,
+                    base_url,
+                    &["responses"],
+                    None,
+                    None,
+                    &[],
+                    auth,
+                    Some(credential_source()),
+                    extra_headers,
+                    false,
+                )
+            };
+        let scope_for = |wire: &WireClient| {
+            let credential = wire.resolve_dispatch().expect("resolve test credential");
+            wire.native_scope(
+                &key,
+                NativeContinuationDialect::OpenaiResponses,
+                &credential,
+            )
+        };
+
+        let baseline = make_wire(
+            "native-route",
+            "http://127.0.0.1:1/v1",
+            AuthStyle::Bearer,
+            &[("x-route", "tenant-a")],
+        );
+        let baseline_scope = scope_for(&baseline);
+        assert_ne!(
+            baseline_scope,
+            scope_for(&make_wire(
+                "native-route",
+                "http://127.0.0.1:1/v1",
+                AuthStyle::Bearer,
+                &[("x-route", "tenant-b")],
+            ))
+        );
+        assert_ne!(
+            baseline_scope,
+            scope_for(&make_wire(
+                "native-route",
+                "http://127.0.0.1:1/v2",
+                AuthStyle::Bearer,
+                &[("x-route", "tenant-a")],
+            ))
+        );
+        assert_ne!(
+            baseline_scope,
+            scope_for(&make_wire(
+                "other-provider",
+                "http://127.0.0.1:1/v1",
+                AuthStyle::Bearer,
+                &[("x-route", "tenant-a")],
+            ))
+        );
+        assert_ne!(
+            baseline_scope,
+            scope_for(&make_wire(
+                "native-route",
+                "http://127.0.0.1:1/v1",
+                AuthStyle::XApiKey,
+                &[("x-route", "tenant-a")],
+            ))
+        );
+    }
+
+    async fn unauthorized_echo_server() -> (String, JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut request_line = String::new();
+            reader.read_line(&mut request_line).await.unwrap();
+            loop {
+                let mut header = String::new();
+                reader.read_line(&mut header).await.unwrap();
+                if header.trim().is_empty() {
+                    break;
+                }
+            }
+            let mut stream = reader.into_inner();
+            let body = br#"{"error":{"message":"invalid credential rotating-key-0"}}"#;
+            let response = format!(
+                "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+            stream.write_all(body).await.unwrap();
+            stream.shutdown().await.unwrap();
+        });
+        (format!("http://{address}/v1"), server)
+    }
+
+    #[tokio::test]
+    async fn diagnostics_use_the_dispatch_credential_snapshot() {
+        let (base_url, server) = unauthorized_echo_server().await;
+        let env = Arc::new(RotatingEnv {
+            reads: AtomicUsize::new(0),
+        });
+        let wire = WireClient::with_diagnostic_policy(
+            ObservedHttpClient::build(crate::USER_AGENT).expect("build test HTTP client"),
+            "openai".to_string(),
+            ProviderSettings {
+                base_url,
+                api_key: Some(ApiKeySource::Env("NATIVE_SCOPE_KEY".to_string())),
+                default_max_retries: Some(0),
+                ..ProviderSettings::default()
+            },
+            &["responses"],
+            &[],
+            AuthStyle::Bearer,
+            DiagnosticPolicy::OpenaiResponses,
+            env.clone(),
+        )
+        .expect("build diagnostic wire client");
+        let credential = wire.resolve_dispatch().expect("resolve dispatch credential");
+        let scope = Scope::new_root(ConfigDocument::new());
+        let error = wire
+            .send_json_with_redirect_mode(
+                &credential,
+                false,
+                &scope,
+                &request(),
+                &json!({}),
+                "diagnostic snapshot test",
+                RedirectMode::Normal,
+                |_| Ok(()),
+            )
+            .await
+            .expect_err("unauthorized response must fail");
+        assert_eq!(env.reads.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(error.to_string().contains("[REDACTED]"));
+        assert!(!error.to_string().contains("rotating-key-0"));
+        server.await.unwrap();
+    }
+
     #[tokio::test]
     async fn stream_dispatch_timestamp_excludes_failed_attempt_and_retry_backoff() {
         let (base_url, failure_ready, continue_failure, server) =
@@ -2318,6 +2874,8 @@ mod prompt_cache_tests {
         req.max_retries = Some(1);
         let send = tokio::spawn(async move {
             wire.send_stream_with_redirect_mode(
+                &dispatch(&wire),
+                false,
                 &scope,
                 &req,
                 &json!({}),
@@ -2347,6 +2905,8 @@ mod prompt_cache_tests {
         let scope = Scope::new_root(ConfigDocument::new());
         let (parsed, response_url_matches) = wire
             .send_json_with_redirect_mode(
+                &dispatch(&wire),
+                false,
                 &scope,
                 &request(),
                 &json!({}),
@@ -2365,6 +2925,8 @@ mod prompt_cache_tests {
         let scope = Scope::new_root(ConfigDocument::new());
         let error = wire
             .send_json_with_redirect_mode(
+                &dispatch(&wire),
+                false,
                 &scope,
                 &request(),
                 &json!({"prompt_cache_key": "cache-affinity"}),
@@ -2382,6 +2944,8 @@ mod prompt_cache_tests {
         let scope = Scope::new_root(ConfigDocument::new());
         let (response, _) = wire
             .send_stream_with_redirect_mode(
+                &dispatch(&wire),
+                false,
                 &scope,
                 &request(),
                 &json!({}),
@@ -2400,6 +2964,8 @@ mod prompt_cache_tests {
         let scope = Scope::new_root(ConfigDocument::new());
         let error = wire
             .send_stream_with_redirect_mode(
+                &dispatch(&wire),
+                false,
                 &scope,
                 &request(),
                 &json!({"prompt_cache_key": "cache-affinity"}),
@@ -2416,6 +2982,8 @@ mod prompt_cache_tests {
         let scope = Scope::new_root(ConfigDocument::new());
         let (parsed, response_url_matches) = wire
             .send_json_with_redirect_mode(
+                &dispatch(&wire),
+                false,
                 &scope,
                 &request(),
                 &json!({}),
@@ -2434,6 +3002,8 @@ mod prompt_cache_tests {
         let scope = Scope::new_root(ConfigDocument::new());
         let (response, _) = wire
             .send_stream_with_redirect_mode(
+                &dispatch(&wire),
+                false,
                 &scope,
                 &request(),
                 &json!({}),
@@ -2453,6 +3023,8 @@ mod prompt_cache_tests {
         let scope = Scope::new_root(ConfigDocument::new());
         let (response, _) = wire
             .send_stream_with_redirect_mode(
+                &dispatch(&wire),
+                false,
                 &scope,
                 &request(),
                 &json!({}),
@@ -2472,15 +3044,6 @@ mod prompt_cache_tests {
     }
 }
 
-/// Renders a URL without userinfo, query, or fragment for `Debug` output.
-fn redacted_url(url: &Url) -> String {
-    let mut safe = url.clone();
-    let _ = safe.set_username("");
-    let _ = safe.set_password(None);
-    safe.set_query(None);
-    safe.set_fragment(None);
-    safe.to_string()
-}
 
 /// Bounded jittered exponential backoff (`50-100ms`, `100-200ms`, ... capped at `2s`).
 fn backoff_delay(attempt: u32) -> Duration {

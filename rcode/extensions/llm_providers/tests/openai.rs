@@ -1,6 +1,6 @@
 //! Real-protocol OpenAI-compatible Chat tests against an ephemeral loopback HTTP/SSE server.
 //!
-//! Spec: LLM-ACC-01, LLM-ACC-02, LLM-ACC-03
+//! Spec: LLM-ACC-01, LLM-ACC-02, LLM-ACC-03, LLM-ACC-07
 
 #![cfg(feature = "openai-compat")]
 
@@ -8,7 +8,7 @@ mod common;
 
 use common::{initialize_llm_providers, MapEnv, MockServer, Reply};
 use futures_util::StreamExt;
-use rcode_core::{ConfigDocument, CoreError, Extension, Scope};
+use rcode_core::{ConfigDocument, CoreError, Extension, QuiescePhase, Scope};
 use rcode_llm_providers::{
     ApiKeySource, EnvSource, LlmProvidersExtension, OpenAiCompatProvider, ProviderSettings,
 };
@@ -21,6 +21,7 @@ use rcode_protocol::{
 use secrecy::SecretString;
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 fn frame(value: Value) -> String {
@@ -246,6 +247,21 @@ fn request(max_retries: u32) -> LlmRequest {
 
 fn env() -> Arc<MapEnv> {
     Arc::new(MapEnv::new(&[("MOCK_OPENAI_KEY", "sk-loopback")]))
+}
+
+#[derive(Default)]
+struct RotatingEnv {
+    reads: AtomicUsize,
+}
+
+impl EnvSource for RotatingEnv {
+    fn get(&self, name: &str) -> Option<String> {
+        if name != "MOCK_OPENAI_KEY" {
+            return None;
+        }
+        let version = self.reads.fetch_add(1, Ordering::SeqCst) + 1;
+        Some(format!("request-key-{version}"))
+    }
 }
 
 fn assert_null_arguments_error(error: CoreError) {
@@ -849,6 +865,50 @@ async fn transient_failures_retry_until_success() {
     }
     assert_eq!(text, "ok");
     assert_eq!(server.request_count(), 3);
+}
+
+#[tokio::test]
+async fn complete_resolves_one_credential_for_scope_and_all_retries() {
+    let server = MockServer::start(vec![
+        Reply::status(500),
+        Reply::json(json!({
+            "choices": [{
+                "message": {"role": "assistant", "content": "answer"},
+                "finish_reason": "stop",
+            }],
+        })),
+    ])
+    .await;
+    let env = Arc::new(RotatingEnv::default());
+    let mut settings = settings(&format!("{}/v1", server.base_url()));
+    settings.chat_protocol = Some("deepseek".to_string());
+    let provider = OpenAiCompatProvider::new("openai_compat", settings, env.clone())
+        .expect("build DeepSeek Chat provider");
+    env.reads.store(0, Ordering::SeqCst);
+    let scope = Scope::new_root(ConfigDocument::new());
+
+    let response = provider
+        .complete(&scope, &request(1))
+        .await
+        .expect("retry with one pinned credential");
+    let continuation = native_payload(&response);
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(env.reads.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        requests[0].header("authorization"),
+        Some("Bearer request-key-1")
+    );
+    assert_eq!(
+        requests[1].header("authorization"),
+        Some("Bearer request-key-1")
+    );
+    let current_capability = provider
+        .native_continuation()
+        .expect("automatic DeepSeek Chat capability");
+    assert_ne!(continuation.scope, current_capability.scope);
+    assert_eq!(env.reads.load(Ordering::SeqCst), 2);
 }
 
 #[tokio::test]
@@ -1469,6 +1529,15 @@ async fn completed_stream(
 }
 
 #[tokio::test]
+async fn generic_chat_has_no_native_capability_even_with_an_explicit_scope() {
+    let server = MockServer::start(Vec::new()).await;
+    let env = env();
+    let provider = provider_with_chat(&server, &env, Some("generic"), Some("operator-scope"));
+
+    assert!(provider.native_continuation().is_none());
+}
+
+#[tokio::test]
 async fn deepseek_native_payloads_preserve_complete_and_sse_reasoning_and_tools() {
     let server = MockServer::start(vec![
         Reply::json(json!({
@@ -1519,13 +1588,18 @@ async fn deepseek_native_payloads_preserve_complete_and_sse_reasoning_and_tools(
     ])
     .await;
     let env = env();
-    let provider = provider_with_chat(&server, &env, Some("deepseek"), Some("deepseek-test"));
+    let provider = provider_with_chat(&server, &env, Some("deepseek"), None);
+    let capability = provider
+        .native_continuation()
+        .expect("DeepSeek Chat automatically advertises native continuation");
+    assert_eq!(capability.dialect, NativeContinuationDialect::DeepseekChat);
     let scope = Scope::new_root(ConfigDocument::new());
 
     let mut no_tools = request(0);
     no_tools.tools.clear();
     let response = provider.complete(&scope, &no_tools).await.expect("complete without tools");
     let continuation = native_payload(&response);
+    assert_eq!(continuation.scope, capability.scope);
     assert_eq!(continuation.dialect, NativeContinuationDialect::DeepseekChat);
     assert_eq!(continuation.payload["reasoning_content"], "");
     assert_eq!(response.usage.input_tokens, 10);
@@ -1594,12 +1668,17 @@ async fn kimi_complete_message_is_preserved_and_replayed() {
     ])
     .await;
     let env = env();
-    let provider = provider_with_chat(&server, &env, Some("kimi"), Some("kimi-test"));
+    let provider = provider_with_chat(&server, &env, Some("kimi"), None);
+    let capability = provider
+        .native_continuation()
+        .expect("Kimi Chat automatically advertises native continuation");
+    assert_eq!(capability.dialect, NativeContinuationDialect::KimiChat);
     let scope = Scope::new_root(ConfigDocument::new());
     let first_request = request(0);
     let first_response = provider.complete(&scope, &first_request).await.expect("Kimi completion");
     let continuation = native_payload(&first_response);
     assert_eq!(continuation.dialect, NativeContinuationDialect::KimiChat);
+    assert_eq!(continuation.scope, capability.scope);
     assert_eq!(continuation.payload, original_message);
     assert_eq!(first_response.usage.input_tokens, 309);
     assert_eq!(first_response.usage.output_tokens, 82);
@@ -1619,6 +1698,283 @@ async fn kimi_complete_message_is_preserved_and_replayed() {
     assert_eq!(stream_response.usage.measured.cache_write_input_tokens, Some(0));
     let body: Value = serde_json::from_slice(&server.requests()[1].body).expect("request JSON");
     assert_eq!(body["messages"][4], original_message);
+}
+
+#[tokio::test]
+async fn deepseek_null_reasoning_is_absent_but_preserved_in_native_payloads() {
+    let server = MockServer::start(vec![
+        Reply::json(json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": "complete answer",
+                    "reasoning_content": null,
+                },
+                "finish_reason": "stop",
+            }],
+        })),
+        Reply::sse(vec![
+            frame(json!({"choices": [{"index": 0, "delta": {
+                "content": "stream answer",
+                "reasoning_content": null,
+            }}]})),
+            "data: [DONE]\n\n".to_string(),
+        ]),
+        Reply::json(json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": "invalid answer",
+                    "reasoning_content": true,
+                },
+                "finish_reason": "stop",
+            }],
+        })),
+        Reply::sse(vec![
+            frame(json!({"choices": [{"index": 0, "delta": {
+                "reasoning_content": true,
+            }}]})),
+            "data: [DONE]\n\n".to_string(),
+        ]),
+    ])
+    .await;
+    let env = env();
+    let provider = provider_with_chat(&server, &env, Some("deepseek"), None);
+    let scope = Scope::new_root(ConfigDocument::new());
+
+    let response = provider
+        .complete(&scope, &request(0))
+        .await
+        .expect("null reasoning is valid in complete responses");
+    assert!(!response.message.extra.contains_key("thinking"));
+    assert_eq!(
+        native_payload(&response).payload["reasoning_content"],
+        Value::Null
+    );
+
+    let mut stream = provider
+        .stream(&scope, &request(0))
+        .await
+        .expect("start null-reasoning stream");
+    let streamed = loop {
+        match stream.next().await {
+            Some(Ok(LlmStreamEvent::Completed(response))) => break response,
+            Some(Ok(LlmStreamEvent::ThinkingDelta(_))) => {
+                panic!("null reasoning must not emit a thinking delta")
+            }
+            Some(Ok(_)) => {}
+            Some(Err(error)) => panic!("null reasoning stream failed: {error}"),
+            None => panic!("stream ended without a completed response"),
+        }
+    };
+    assert!(!streamed.message.extra.contains_key("thinking"));
+    assert_eq!(
+        native_payload(&streamed).payload["reasoning_content"],
+        Value::Null
+    );
+
+    assert!(provider.complete(&scope, &request(0)).await.is_err());
+    let mut invalid_stream = provider
+        .stream(&scope, &request(0))
+        .await
+        .expect("start invalid-reasoning stream");
+    assert!(matches!(invalid_stream.next().await, Some(Err(_))));
+    assert_eq!(server.request_count(), 4);
+}
+
+#[tokio::test]
+async fn complete_rejects_credentials_echoed_in_unknown_native_fields() {
+    let server = MockServer::start(vec![Reply::json(json!({
+        "choices": [{
+            "message": {
+                "role": "assistant",
+                "content": "answer",
+                "reasoning_content": "trace",
+                "vendor_extension": {"credential_echo": "sk-loopback"},
+            },
+            "finish_reason": "stop",
+        }],
+    }))])
+    .await;
+    let env = env();
+    let provider = provider_with_chat(&server, &env, Some("deepseek"), None);
+    let scope = Scope::new_root(ConfigDocument::new());
+
+    let error = match provider.complete(&scope, &request(0)).await {
+        Ok(_) => panic!("native payload credential echo must fail"),
+        Err(error) => error,
+    };
+    assert!(!error.to_string().contains("sk-loopback"));
+    assert_eq!(server.request_count(), 1);
+}
+
+#[tokio::test]
+async fn stream_rejects_credentials_echoed_in_unknown_native_fields() {
+    let server = MockServer::start(vec![Reply::sse(vec![
+        frame(json!({"choices": [{"index": 0, "delta": {
+            "content": "answer",
+            "vendor_extension": {"sk-loopback": "echo"},
+        }}]})),
+        "data: [DONE]\n\n".to_string(),
+    ])])
+    .await;
+    let env = env();
+    let provider = provider_with_chat(&server, &env, Some("deepseek"), None);
+    let scope = Scope::new_root(ConfigDocument::new());
+    let mut stream = provider
+        .stream(&scope, &request(0))
+        .await
+        .expect("start native stream");
+
+    let error = loop {
+        match stream.next().await {
+            Some(Err(error)) => break error,
+            Some(Ok(LlmStreamEvent::Completed(_))) => {
+                panic!("native payload credential echo must fail before completion")
+            }
+            Some(Ok(_)) => {}
+            None => panic!("native stream ended without rejecting the credential echo"),
+        }
+    };
+    assert!(!error.to_string().contains("sk-loopback"));
+    assert_eq!(server.request_count(), 1);
+}
+
+#[tokio::test]
+async fn kimi_complete_and_stream_reject_native_credential_echoes() {
+    let server = MockServer::start(vec![
+        Reply::json(json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": "answer",
+                    "vendor_extension": {"credential_echo": "sk-loopback"},
+                },
+                "finish_reason": "stop",
+            }],
+        })),
+        Reply::sse(vec![
+            frame(json!({"choices": [{"index": 0, "delta": {
+                "content": "answer",
+                "vendor_extension": {"credential_echo": "sk-loopback"},
+            }}]})),
+            "data: [DONE]\n\n".to_string(),
+        ]),
+    ])
+    .await;
+    let env = env();
+    let provider = provider_with_chat(&server, &env, Some("kimi"), None);
+    let scope = Scope::new_root(ConfigDocument::new());
+
+    let complete_error = match provider.complete(&scope, &request(0)).await {
+        Ok(_) => panic!("native payload credential echo must fail"),
+        Err(error) => error,
+    };
+    assert!(!complete_error.to_string().contains("sk-loopback"));
+
+    let mut stream = provider
+        .stream(&scope, &request(0))
+        .await
+        .expect("start native Kimi stream");
+    let stream_error = loop {
+        match stream.next().await {
+            Some(Err(error)) => break error,
+            Some(Ok(LlmStreamEvent::Completed(_))) => {
+                panic!("native payload credential echo must fail before completion")
+            }
+            Some(Ok(_)) => {}
+            None => panic!("native stream ended without rejecting the credential echo"),
+        }
+    };
+    assert!(!stream_error.to_string().contains("sk-loopback"));
+    assert_eq!(server.request_count(), 2);
+}
+
+
+
+#[tokio::test]
+async fn automatic_native_scope_changes_for_custom_provider_route_changes() {
+    let first_server = MockServer::start(vec![Reply::json(json!({
+        "choices": [{
+            "message": {
+                "role": "assistant",
+                "content": "answer",
+                "reasoning_content": "trace",
+            },
+            "finish_reason": "stop",
+        }],
+    }))])
+    .await;
+    let second_server = MockServer::start(vec![Reply::json(json!({
+        "choices": [{
+            "message": {"role": "assistant", "content": "unexpected"},
+            "finish_reason": "stop",
+        }],
+    }))])
+    .await;
+    let provider_config = |base_url: &str| {
+        let mut document = ConfigDocument::new();
+        document.insert(
+            rcode_llm_providers::CONFIG_NAMESPACE.to_string(),
+            json!({
+                "providers": {
+                    "neneai": {
+                        "kind": "openai_compat",
+                        "chat_protocol": "deepseek",
+                        "base_url": format!("{base_url}/v1"),
+                        "api_key_env": "MOCK_OPENAI_KEY",
+                    }
+                }
+            }),
+        );
+        document
+    };
+    let extension = LlmProvidersExtension::with_env(env()).expect("build extension");
+    let scope = Scope::new_root(provider_config(&first_server.base_url()));
+    initialize_llm_providers(&extension, &scope)
+        .await
+        .expect("initialize extension");
+    let registry = scope
+        .service::<ProviderRegistry>()
+        .expect("provider registry service");
+    let original_provider = registry.get("neneai").expect("custom provider");
+    let original_capability = original_provider
+        .native_continuation()
+        .expect("automatic custom-provider capability");
+    let mut first_request = request(0);
+    first_request.provider = "neneai".to_string();
+    let first_response = original_provider
+        .complete(&scope, &first_request)
+        .await
+        .expect("complete with custom provider");
+    assert_eq!(
+        native_payload(&first_response).scope,
+        original_capability.scope
+    );
+
+    scope
+        .config_store()
+        .propose_reload(&scope, provider_config(&second_server.base_url()))
+        .await
+        .expect("commit custom provider route change");
+    extension
+        .quiesce(&scope, QuiescePhase::DrainObservers)
+        .await
+        .expect("apply committed provider route");
+    let replacement_provider = registry.get("neneai").expect("replaced custom provider");
+    let replacement_capability = replacement_provider
+        .native_continuation()
+        .expect("replacement automatic capability");
+    assert_ne!(original_capability.scope, replacement_capability.scope);
+
+    let mut followup = first_request;
+    followup.messages.push(first_response.message);
+    followup
+        .messages
+        .push(DialogMessage::user("continue", 5));
+    assert!(replacement_provider.complete(&scope, &followup).await.is_err());
+    assert_eq!(second_server.request_count(), 0);
+    extension.shutdown(&scope).await.expect("shutdown extension");
 }
 
 #[tokio::test]
@@ -1808,10 +2164,11 @@ async fn prompt_cache_chat_dialects_keep_wire_and_measurements_unchanged() {
         let streamed = prompt_cache_completed_stream(stream.stream).await;
         assert_prompt_cache_chat_usage(&streamed.usage, protocol);
 
+        // The direct adapter has a separate automatic scope key; compare wire/cache behavior only.
         let mut plain_settings = settings(&base_url);
         plain_settings.chat_protocol = Some((*protocol).to_string());
         let plain_provider = OpenAiCompatProvider::new(
-            format!("plain-{provider_id}"),
+            (*provider_id).to_string(),
             plain_settings,
             env.clone(),
         )
@@ -1980,6 +2337,10 @@ async fn prompt_cache_chat_keeps_native_continuation_validation() {
         .expect("configured provider");
     let mut request = request(0);
     request.provider = "deepseek".to_string();
+    let capability = provider
+        .native_continuation()
+        .expect("explicitly scoped DeepSeek Chat capability");
+    assert_eq!(capability.scope, "native-account");
     request.messages[1]
         .extra
         .insert(PROVIDER_CONTINUATION_KEY.to_string(), json!({}));

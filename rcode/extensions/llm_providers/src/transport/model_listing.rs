@@ -1,12 +1,16 @@
 //! Safe model-list projection (`LLM-API-05`, `PROTO-API-05`).
+#[cfg(feature = "anthropic")]
 use super::WireClient;
 use crate::external;
-use rcode_core::{CoreResult, Scope};
+use rcode_core::CoreResult;
+#[cfg(feature = "anthropic")]
+use rcode_core::Scope;
 use rcode_protocol::{ProviderModelInfo, ThinkingLevel};
 use serde_json::Value;
 use std::collections::HashSet;
 
 /// Parses OpenAI-compatible model-list responses with an ID-only allowlist (`LLM-API-05`).
+#[cfg(any(feature = "openai", feature = "openai-compat"))]
 pub(crate) fn parse_openai_model_list(provider_id: &str, bytes: &[u8]) -> CoreResult<Vec<ProviderModelInfo>> {
     let value = parse_json(provider_id, bytes)?;
     let data = value
@@ -17,6 +21,7 @@ pub(crate) fn parse_openai_model_list(provider_id: &str, bytes: &[u8]) -> CoreRe
     parse_models(provider_id, data, false)
 }
 
+#[cfg(feature = "anthropic")]
 /// Pages the Anthropic model list with `after_id` under one provider deadline.
 pub(crate) async fn list_anthropic_models(
     wire: &WireClient,
@@ -60,12 +65,14 @@ pub(crate) async fn list_anthropic_models(
     .await
 }
 
+#[cfg(feature = "anthropic")]
 struct AnthropicModelPage {
     models: Vec<ProviderModelInfo>,
     has_more: bool,
     last_id: Option<String>,
 }
 
+#[cfg(feature = "anthropic")]
 fn parse_anthropic_model_page(provider_id: &str, bytes: &[u8]) -> CoreResult<AnthropicModelPage> {
     let value = parse_json(provider_id, bytes)?;
     let object = value
@@ -269,8 +276,9 @@ pub(crate) mod test_support {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(any(feature = "openai", feature = "openai-compat"))]
     use rcode_core::CoreError;
-
+    #[cfg(any(feature = "openai", feature = "openai-compat"))]
     #[test]
     fn openai_listing_projects_only_model_ids() {
         let models = parse_openai_model_list(
@@ -288,8 +296,9 @@ mod tests {
         assert_eq!(models[0].tool_calling, None);
     }
 
+    #[cfg(any(feature = "openai", feature = "openai-compat"))]
     #[test]
-    fn openai_and_anthropic_listings_preserve_explicit_thinking_levels() {
+    fn openai_listing_preserves_explicit_thinking_levels() {
         let models = parse_openai_model_list(
             "openai",
             br#"{"data":[{"id":"gpt-example","thinking_levels":["low","custom-effort","low","high","default","auto",3,"bad:token"],"display_name":"ignored","context_window":1234,"tool_calling":true}]}"#,
@@ -306,7 +315,11 @@ mod tests {
         assert_eq!(models[0].display_name, None);
         assert_eq!(models[0].context_window, None);
         assert_eq!(models[0].tool_calling, None);
+    }
 
+    #[cfg(feature = "anthropic")]
+    #[test]
+    fn anthropic_listing_preserves_explicit_thinking_levels() {
         let page = parse_anthropic_model_page(
             "anthropic",
             br#"{"data":[{"id":"claude-example","display_name":"Claude","thinking_levels":["custom-mode","medium","custom-mode"]}],"has_more":false}"#,
@@ -322,6 +335,7 @@ mod tests {
         assert_eq!(page.models[0].display_name.as_deref(), Some("Claude"));
     }
 
+    #[cfg(any(feature = "openai", feature = "openai-compat"))]
     #[test]
     fn malformed_or_unusable_thinking_levels_convey_no_information() {
         let models = parse_openai_model_list(
@@ -340,6 +354,7 @@ mod tests {
     }
 
 
+    #[cfg(any(feature = "openai", feature = "openai-compat"))]
     #[test]
     fn empty_model_list_is_success_and_malformed_list_is_failure() {
         assert!(parse_openai_model_list("openai", br#"{"data":[]}"#)
@@ -351,6 +366,7 @@ mod tests {
         ));
     }
 
+    #[cfg(feature = "anthropic")]
     #[test]
     fn anthropic_pagination_requires_a_valid_cursor() {
         assert!(matches!(

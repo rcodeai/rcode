@@ -77,29 +77,6 @@ fn mutate_turn_anchor_test_response<'a>(
     })
 }
 
-fn inject_tool_call_without_native_state<'a>(
-    _scope: &'a Scope,
-    payload: &'a mut LlmRequestHookPayload,
-) -> BoxFuture<'a, CoreResult<HookOutcome>> {
-    Box::pin(async move {
-        if !payload.request.messages.iter().any(|message| {
-            message.role == Role::Assistant && !message.tool_calls.is_empty()
-        }) {
-            let call = common::tool_call("hook-call", "lookup", &[]);
-            let results = common::ok_results(std::slice::from_ref(&call));
-            payload.request.messages.push(DialogMessage::assistant(
-                "hooked legacy call",
-                vec![call],
-                1,
-            ));
-            payload
-                .request
-                .messages
-                .push(DialogMessage::tool_result(&results[0], 1));
-        }
-        Ok(HookOutcome::Continue)
-    })
-}
 
 fn remove_primary_tool_result<'a>(
     _scope: &'a Scope,
@@ -120,6 +97,99 @@ fn remove_primary_tool_result<'a>(
         Ok(HookOutcome::Continue)
     })
 }
+
+fn remove_latest_user_from_request<'a>(
+    scope: &'a Scope,
+    payload: &'a mut LlmRequestHookPayload,
+) -> BoxFuture<'a, CoreResult<HookOutcome>> {
+    Box::pin(async move {
+        if let Some(index) = payload
+            .request
+            .messages
+            .iter()
+            .rposition(|message| message.role == Role::User)
+        {
+            payload.request.messages.remove(index);
+        }
+        if let Some(requests) = scope.get_inherited(&HOOK_REQUESTS)? {
+            requests.lock().unwrap().push(payload.request.clone());
+        }
+        Ok(HookOutcome::Continue)
+    })
+}
+
+fn short_circuit_tool_batch_after_first_result<'a>(
+    scope: &'a Scope,
+    payload: &'a mut LlmRequestHookPayload,
+) -> BoxFuture<'a, CoreResult<HookOutcome>> {
+    Box::pin(async move {
+        if payload
+            .request
+            .messages
+            .iter()
+            .any(|message| message.role == Role::Tool)
+        {
+            let call = common::tool_call("hook-synthetic-call", "lookup", &[]);
+            let response = common::tool_response("hook synthetic batch", vec![call]);
+            payload.short_circuit_response = Some(response.clone());
+            if let Some(requests) = scope.get_inherited(&HOOK_REQUESTS)? {
+                requests.lock().unwrap().push(payload.request.clone());
+            }
+            if let Some(responses) = scope.get_inherited(&HOOK_SHORT_CIRCUIT_RESPONSES)? {
+                responses.lock().unwrap().push(response);
+            }
+            return Ok(HookOutcome::ShortCircuit);
+        }
+        Ok(HookOutcome::Continue)
+    })
+}
+
+fn short_circuit_text_after_first_result<'a>(
+    scope: &'a Scope,
+    payload: &'a mut LlmRequestHookPayload,
+) -> BoxFuture<'a, CoreResult<HookOutcome>> {
+    Box::pin(async move {
+        if payload
+            .request
+            .messages
+            .iter()
+            .any(|message| message.role == Role::Tool)
+        {
+            let response = common::text_response("hook short-circuit answer");
+            payload.short_circuit_response = Some(response.clone());
+            if let Some(requests) = scope.get_inherited(&HOOK_REQUESTS)? {
+                requests.lock().unwrap().push(payload.request.clone());
+            }
+            if let Some(responses) = scope.get_inherited(&HOOK_SHORT_CIRCUIT_RESPONSES)? {
+                responses.lock().unwrap().push(response);
+            }
+            return Ok(HookOutcome::ShortCircuit);
+        }
+        Ok(HookOutcome::Continue)
+    })
+}
+
+
+fn add_reserved_tool_result_markers_to_assistant<'a>(
+    scope: &'a Scope,
+    payload: &'a mut LlmResponseHookPayload,
+) -> BoxFuture<'a, CoreResult<HookOutcome>> {
+    Box::pin(async move {
+        payload.response.message.extra.insert(
+            rcode_protocol::TOOL_RESULT_IS_ERROR_KEY.to_string(),
+            serde_json::json!(true),
+        );
+        payload.response.message.extra.insert(
+            rcode_protocol::TOOL_RESULT_OUTCOME_KEY.to_string(),
+            serde_json::json!(rcode_protocol::TOOL_RESULT_OUTCOME_UNKNOWN),
+        );
+        if let Some(responses) = scope.get_inherited(&HOOK_RESPONSES)? {
+            responses.lock().unwrap().push(payload.response.clone());
+        }
+        Ok(HookOutcome::Continue)
+    })
+}
+
 
 fn display_of(message: &DialogMessage) -> Option<ThinkingDisplay> {
     message
@@ -369,6 +439,8 @@ fn mutate_request_output_timing<'a>(
 
 const HOOK_RESPONSES: StateKey<Arc<Mutex<Vec<LlmResponse>>>> =
     StateKey::new("test.agent_runtime.hook_responses");
+const HOOK_SHORT_CIRCUIT_RESPONSES: StateKey<Arc<Mutex<Vec<LlmResponse>>>> =
+    StateKey::new("test.agent_runtime.hook_short_circuit_responses");
 const HOOK_RETARGET: StateKey<Arc<Mutex<Option<String>>>> =
     StateKey::new("test.agent_runtime.hook_retarget");
 
@@ -412,8 +484,8 @@ impl LlmProvider for NativeTestProvider {
         &self.id
     }
 
-    fn native_continuation(&self) -> Option<&NativeContinuationCapability> {
-        Some(&self.capability)
+    fn native_continuation(&self) -> Option<NativeContinuationCapability> {
+        Some(self.capability.clone())
     }
 
     async fn complete(&self, scope: &Scope, request: &LlmRequest) -> CoreResult<LlmResponse> {
@@ -485,6 +557,36 @@ fn native_text_responder(
             Box::pin(async move {
                 Ok(response_with_native_continuation(
                     common::text_response(content),
+                    &request,
+                    &capability,
+                ))
+            })
+        },
+    )
+}
+
+fn native_tool_then_text_responder(
+    capability: NativeContinuationCapability,
+    call_id: &'static str,
+    answer: &'static str,
+) -> Respond {
+    Arc::new(
+        move |_scope: Scope,
+              request: LlmRequest,
+              index: usize|
+              -> BoxFuture<'static, CoreResult<LlmResponse>> {
+            let capability = capability.clone();
+            Box::pin(async move {
+                let response = if index == 0 {
+                    common::tool_response(
+                        "working",
+                        vec![common::tool_call(call_id, "lookup", &[])],
+                    )
+                } else {
+                    common::text_response(answer)
+                };
+                Ok(response_with_native_continuation(
+                    response,
                     &request,
                     &capability,
                 ))
@@ -2516,7 +2618,7 @@ async fn native_continuation_is_masked_from_hooks_and_only_runtime_state_is_comm
 }
 
 #[tokio::test]
-async fn final_hook_target_is_resolved_and_native_retarget_fails_before_dispatch() {
+async fn settled_native_retarget_uses_ordinary_history_without_mutating_store() {
     within(async {
         let config = AgentRuntimeConfig {
             default_provider: "origin".to_string(),
@@ -2546,21 +2648,35 @@ async fn final_hook_target_is_resolved_and_native_retarget_fails_before_dispatch
             &capability.scope,
             native_text_responder(capability.clone(), "wrong"),
         );
-        let harness = Harness::start(&config, |_root, providers, _tools| {
+        let store = MemoryStore::new();
+        let store_for_setup = Arc::clone(&store);
+        let harness = Harness::start(&config, |root, providers, _tools| {
             providers.declare_provider(as_native_provider(Arc::clone(&origin)));
             providers.declare_provider(as_native_provider(Arc::clone(&redirected)));
             providers.declare_provider(as_native_provider(Arc::clone(&wrong_target)));
+            root.register_service::<dyn SessionStore>(as_store(Arc::clone(&store_for_setup)))
+                .unwrap();
         })
         .await;
         let target = Arc::new(Mutex::new(Some("redirected".to_string())));
+        let hook_requests = Arc::new(Mutex::new(Vec::<LlmRequest>::new()));
         harness.root.set_local(&HOOK_RETARGET, Arc::clone(&target));
         harness
             .root
+            .set_local(&HOOK_REQUESTS, Arc::clone(&hook_requests));
+        harness
+            .root
             .hooks()
-            .register(&hooks::LLM_BEFORE_REQUEST, 0, retarget_request)
+            .register(&hooks::LLM_BEFORE_REQUEST, 0, record_llm_request)
+            .unwrap();
+        harness
+            .root
+            .hooks()
+            .register(&hooks::LLM_BEFORE_REQUEST, 1, retarget_request)
             .unwrap();
 
         let meta = harness.create_session().await;
+        let agent_id = AgentId::new(format!("{}.agent-0", meta.session_id.0));
         let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
         harness.submit(&meta.session_id, "retarget-first", "first").await;
         let first_done =
@@ -2569,15 +2685,53 @@ async fn final_hook_target_is_resolved_and_native_retarget_fails_before_dispatch
         assert_eq!(origin.call_count(), 0);
         assert_eq!(redirected.call_count(), 1);
         assert_eq!(redirected.request(0).provider, "redirected");
+        let initial_history = store.messages(&meta.session_id, &agent_id);
+        let original_reply = initial_history
+            .iter()
+            .find(|message| message.role == Role::Assistant)
+            .expect("first native reply");
+        let original_continuation = original_reply
+            .extra
+            .get(PROVIDER_CONTINUATION_KEY)
+            .expect("first native continuation")
+            .clone();
 
         *target.lock().unwrap() = Some("wrong-target".to_string());
         harness.submit(&meta.session_id, "retarget-second", "second").await;
         let second_done =
             Harness::next_completion(&mut completed, &TurnId::new("retarget-second")).await;
-        assert_eq!(second_done.status, TurnCompletionStatus::Failed);
+        assert_eq!(second_done.status, TurnCompletionStatus::Completed);
+        assert_eq!(second_done.final_content.as_deref(), Some("wrong"));
         assert_eq!(origin.call_count(), 0);
         assert_eq!(redirected.call_count(), 1);
-        assert_eq!(wrong_target.call_count(), 0);
+        assert_eq!(wrong_target.call_count(), 1);
+        let ordinary_request = wrong_target.request(0);
+        let old_reply = ordinary_request
+            .messages
+            .iter()
+            .find(|message| message.role == Role::Assistant && message.content == "redirected")
+            .expect("settled assistant remains ordinary history");
+        assert!(old_reply.extra.get(PROVIDER_CONTINUATION_KEY).is_none());
+        let hooked_requests = hook_requests.lock().unwrap().clone();
+        assert_eq!(hooked_requests.len(), 2);
+        assert!(hooked_requests.iter().all(|request| {
+            request.messages.iter().all(|message| {
+                !message.extra.contains_key(PROVIDER_CONTINUATION_KEY)
+            })
+        }));
+        let final_history = store.messages(&meta.session_id, &agent_id);
+        assert_eq!(
+            &final_history[..initial_history.len()],
+            initial_history.as_slice()
+        );
+        let stored_reply = final_history
+            .iter()
+            .find(|message| message.role == Role::Assistant && message.content == "redirected")
+            .expect("original reply remains authoritative");
+        assert_eq!(
+            stored_reply.extra.get(PROVIDER_CONTINUATION_KEY),
+            Some(&original_continuation)
+        );
         harness.stop().await;
     })
     .await;
@@ -2630,7 +2784,7 @@ async fn hook_prefix_mutation_rejects_required_native_state_before_dispatch() {
 }
 
 #[tokio::test]
-async fn fallback_candidates_never_receive_another_dialects_continuation() {
+async fn settled_fallback_uses_ordinary_history_without_native_continuation() {
     within(async {
         let config = AgentRuntimeConfig {
             default_provider: "native".to_string(),
@@ -2707,15 +2861,21 @@ async fn fallback_candidates_never_receive_another_dialects_continuation() {
         harness.submit(&meta.session_id, "fallback-second", "second").await;
         let second_done =
             Harness::next_completion(&mut completed, &TurnId::new("fallback-second")).await;
-        assert_eq!(second_done.status, TurnCompletionStatus::Failed);
+        assert_eq!(second_done.status, TurnCompletionStatus::Completed);
         assert_eq!(native.call_count(), 2);
-        assert_eq!(other.call_count(), 0);
+        assert_eq!(other.call_count(), 1);
         let hooked = hook_requests.lock().unwrap().clone();
         let fallback = hooked
             .iter()
             .find(|request| request.provider == "other")
             .expect("fallback receives a fresh hook request");
         assert!(fallback
+            .messages
+            .iter()
+            .all(|message| !message.extra.contains_key(PROVIDER_CONTINUATION_KEY)));
+        assert_eq!(second_done.final_content.as_deref(), Some("wrong dialect"));
+        let provider_request = other.request(0);
+        assert!(provider_request
             .messages
             .iter()
             .all(|message| !message.extra.contains_key(PROVIDER_CONTINUATION_KEY)));
@@ -2866,12 +3026,17 @@ async fn native_tool_loop_pins_provider_arc_across_owner_replacement() {
             &capability.scope,
             responder,
         );
+        let replacement_capability = NativeContinuationCapability {
+            dialect: capability.dialect,
+            scope: "account-b".to_string(),
+        };
         let replacement = NativeTestProvider::new(
             "native",
-            capability.dialect,
-            &capability.scope,
-            native_text_responder(capability.clone(), "replacement"),
+            replacement_capability.dialect,
+            &replacement_capability.scope,
+            native_text_responder(replacement_capability.clone(), "replacement"),
         );
+
         let store = MemoryStore::new();
         let store_for_setup = Arc::clone(&store);
         let harness = Harness::start(&config, |root, providers, _tools| {
@@ -2982,6 +3147,447 @@ async fn native_tool_loop_pins_provider_arc_across_owner_replacement() {
 }
 
 #[tokio::test]
+async fn settled_native_scope_change_a_to_b_to_a_preserves_history_and_results() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "native".to_string(),
+            default_model: "m".to_string(),
+            max_tool_iterations: 1,
+            stream_responses: false,
+            ..AgentRuntimeConfig::default()
+        };
+        let capability_a = NativeContinuationCapability {
+            dialect: NativeContinuationDialect::AnthropicMessages,
+            scope: "credential-a".to_string(),
+        };
+        let capability_b = NativeContinuationCapability {
+            dialect: NativeContinuationDialect::AnthropicMessages,
+            scope: "credential-b".to_string(),
+        };
+        let provider_a = NativeTestProvider::new(
+            "native",
+            capability_a.dialect,
+            &capability_a.scope,
+            Arc::new({
+                let capability = capability_a.clone();
+                move |_scope: Scope,
+                      request: LlmRequest,
+                      index: usize|
+                      -> BoxFuture<'static, CoreResult<LlmResponse>> {
+                    let capability = capability.clone();
+                    Box::pin(async move {
+                        let response = if index == 0 {
+                            common::tool_response(
+                                "working",
+                                vec![common::tool_call("settled-call", "lookup", &[])],
+                            )
+                        } else {
+                            common::text_response("A response")
+                        };
+                        Ok(response_with_native_continuation(
+                            response,
+                            &request,
+                            &capability,
+                        ))
+                    })
+                }
+            }),
+        );
+        let provider_b = NativeTestProvider::new(
+            "native",
+            capability_b.dialect,
+            &capability_b.scope,
+            native_text_responder(capability_b.clone(), "B response"),
+        );
+        let store = MemoryStore::new();
+        let executor = FakeExecutor::new(Arc::new(
+            |_scope: Scope,
+             _batch_id: String,
+             calls: Vec<ToolCallRequest>|
+             -> BoxFuture<'static, CoreResult<Vec<ToolCallResult>>> {
+                common::respond_ok_results(calls)
+            },
+        ));
+        let harness = Harness::start(&config, |root, providers, _tools| {
+            providers.declare_provider(as_native_provider(Arc::clone(&provider_a)));
+            root.register_service::<dyn SessionStore>(as_store(Arc::clone(&store)))
+                .unwrap();
+            root.register_service::<dyn ToolExecutor>(as_executor(Arc::clone(&executor)))
+                .unwrap();
+        })
+        .await;
+        let hook_requests = Arc::new(Mutex::new(Vec::<LlmRequest>::new()));
+        harness
+            .root
+            .set_local(&HOOK_REQUESTS, Arc::clone(&hook_requests));
+        harness
+            .root
+            .hooks()
+            .register(&hooks::LLM_BEFORE_REQUEST, 0, record_llm_request)
+            .unwrap();
+
+        let meta = harness.create_session().await;
+        let agent_id = AgentId::new(format!("{}.agent-0", meta.session_id.0));
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        harness.submit(&meta.session_id, "scope-a-first", "run tool").await;
+        let first_done =
+            Harness::next_completion(&mut completed, &TurnId::new("scope-a-first")).await;
+        assert_eq!(first_done.status, TurnCompletionStatus::MaxIterationsReached);
+        assert_eq!(executor.batches().len(), 1);
+        assert_eq!(provider_a.call_count(), 1);
+        let initial_history = store.messages(&meta.session_id, &agent_id);
+        assert_eq!(initial_history.len(), 3);
+        let original_continuation = initial_history[1]
+            .extra
+            .get(PROVIDER_CONTINUATION_KEY)
+            .expect("A's native tool continuation")
+            .clone();
+        assert_eq!(initial_history[2].role, Role::Tool);
+        assert_eq!(
+            initial_history[2].tool_call_id.as_deref(),
+            Some("settled-call")
+        );
+
+        let provider_b_dyn: Arc<dyn LlmProvider> = provider_b.clone();
+        harness
+            .provider_plugin
+            .replace_provider(provider_b_dyn)
+            .expect("replace A with B identity");
+        harness.submit(&meta.session_id, "scope-b", "continue").await;
+        let second_done =
+            Harness::next_completion(&mut completed, &TurnId::new("scope-b")).await;
+        assert_eq!(second_done.status, TurnCompletionStatus::Completed);
+        assert_eq!(provider_b.call_count(), 1);
+        let request_b = provider_b.request(0);
+        let ordinary_call = request_b
+            .messages
+            .iter()
+            .find(|message| {
+                message.role == Role::Assistant
+                    && message
+                        .tool_calls
+                        .iter()
+                        .any(|call| call.id == "settled-call")
+            })
+            .expect("settled tool call remains in ordinary history");
+        assert!(ordinary_call.extra.get(PROVIDER_CONTINUATION_KEY).is_none());
+        let ordinary_result = request_b
+            .messages
+            .iter()
+            .find(|message| {
+                message.role == Role::Tool
+                    && message.tool_call_id.as_deref() == Some("settled-call")
+            })
+            .expect("ordinary tool result remains in history");
+        assert_eq!(
+            ordinary_result
+                .extra
+                .get(rcode_protocol::TOOL_RESULT_IS_ERROR_KEY),
+            Some(&serde_json::json!(false))
+        );
+        assert!(request_b.messages.iter().all(|message| {
+            !message.extra.contains_key(PROVIDER_CONTINUATION_KEY)
+                && !message.extra.contains_key(THINKING_DISPLAY_KEY)
+                && !message.extra.contains_key(TURN_DISPLAY_ANCHOR_KEY)
+        }));
+
+        let provider_a_dyn: Arc<dyn LlmProvider> = provider_a.clone();
+        harness
+            .provider_plugin
+            .replace_provider(provider_a_dyn)
+            .expect("restore A identity");
+        harness.submit(&meta.session_id, "scope-a-again", "continue again").await;
+        let third_done =
+            Harness::next_completion(&mut completed, &TurnId::new("scope-a-again")).await;
+        assert_eq!(third_done.status, TurnCompletionStatus::Completed);
+        assert_eq!(provider_a.call_count(), 2);
+        assert_eq!(provider_b.call_count(), 1);
+        assert_eq!(executor.batches().len(), 1, "settled tool is never rerun");
+        let request_a_again = provider_a.request(1);
+        let replayed_a_call = request_a_again
+            .messages
+            .iter()
+            .find(|message| {
+                message.role == Role::Assistant
+                    && message
+                        .tool_calls
+                        .iter()
+                        .any(|call| call.id == "settled-call")
+            })
+            .expect("original tool call remains in A's replay");
+        assert_eq!(
+            replayed_a_call.extra.get(PROVIDER_CONTINUATION_KEY),
+            Some(&original_continuation)
+        );
+        let b_reply = request_a_again
+            .messages
+            .iter()
+            .find(|message| message.role == Role::Assistant && message.content == "B response")
+            .expect("B's final assistant message remains in ordinary history");
+        assert!(b_reply.extra.get(PROVIDER_CONTINUATION_KEY).is_none());
+        assert_eq!(
+            request_a_again
+                .messages
+                .iter()
+                .filter(|message| message.extra.contains_key(PROVIDER_CONTINUATION_KEY))
+                .count(),
+            1
+        );
+        assert!(request_a_again.messages.iter().all(|message| {
+            !message.extra.contains_key(THINKING_DISPLAY_KEY)
+                && !message.extra.contains_key(TURN_DISPLAY_ANCHOR_KEY)
+        }));
+        let hooked_requests = hook_requests.lock().unwrap().clone();
+        assert_eq!(hooked_requests.len(), 3);
+        assert!(hooked_requests.iter().all(|request| {
+            !request.extra.contains_key(PROVIDER_CONTINUATION_KEY)
+                && request.messages.iter().all(|message| {
+                    !message.extra.contains_key(PROVIDER_CONTINUATION_KEY)
+                        && !message.extra.contains_key(THINKING_DISPLAY_KEY)
+                        && !message.extra.contains_key(TURN_DISPLAY_ANCHOR_KEY)
+                })
+        }));
+        let final_history = store.messages(&meta.session_id, &agent_id);
+        assert_eq!(&final_history[..initial_history.len()], initial_history.as_slice());
+        harness.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn settled_native_history_uses_ordinary_replay_after_capability_loss() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "native".to_string(),
+            default_model: "m".to_string(),
+            stream_responses: false,
+            ..AgentRuntimeConfig::default()
+        };
+        let capability = NativeContinuationCapability {
+            dialect: NativeContinuationDialect::OpenaiResponses,
+            scope: "credential-a".to_string(),
+        };
+        let native = NativeTestProvider::new(
+            "native",
+            capability.dialect,
+            &capability.scope,
+            native_text_responder(capability.clone(), "native response"),
+        );
+        let ordinary = FakeProvider::new("native", text_responder("ordinary response"));
+        let store = MemoryStore::new();
+        let harness = Harness::start(&config, |root, providers, _tools| {
+            providers.declare_provider(as_native_provider(Arc::clone(&native)));
+            root.register_service::<dyn SessionStore>(as_store(Arc::clone(&store)))
+                .unwrap();
+        })
+        .await;
+        let hook_requests = Arc::new(Mutex::new(Vec::<LlmRequest>::new()));
+        harness
+            .root
+            .set_local(&HOOK_REQUESTS, Arc::clone(&hook_requests));
+        harness
+            .root
+            .hooks()
+            .register(&hooks::LLM_BEFORE_REQUEST, 0, record_llm_request)
+            .unwrap();
+
+        let meta = harness.create_session().await;
+        let agent_id = AgentId::new(format!("{}.agent-0", meta.session_id.0));
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        harness.submit(&meta.session_id, "capability-present", "first").await;
+        let first_done = Harness::next_completion(
+            &mut completed,
+            &TurnId::new("capability-present"),
+        )
+        .await;
+        assert_eq!(first_done.status, TurnCompletionStatus::Completed);
+        let initial_history = store.messages(&meta.session_id, &agent_id);
+        let original_continuation = initial_history
+            .iter()
+            .find(|message| message.role == Role::Assistant)
+            .and_then(|message| message.extra.get(PROVIDER_CONTINUATION_KEY))
+            .expect("native response continuation")
+            .clone();
+
+        harness
+            .provider_plugin
+            .replace_provider(as_provider(Arc::clone(&ordinary)))
+            .expect("replace native provider with one lacking native capability");
+        harness.submit(&meta.session_id, "capability-absent", "second").await;
+        let second_done = Harness::next_completion(
+            &mut completed,
+            &TurnId::new("capability-absent"),
+        )
+        .await;
+        assert_eq!(second_done.status, TurnCompletionStatus::Completed);
+        assert_eq!(ordinary.call_count(), 1);
+        let request = ordinary.request(0);
+        let old_reply = request
+            .messages
+            .iter()
+            .find(|message| message.role == Role::Assistant && message.content == "native response")
+            .expect("native reply remains ordinary history");
+        assert!(old_reply.extra.get(PROVIDER_CONTINUATION_KEY).is_none());
+        let hooked_requests = hook_requests.lock().unwrap().clone();
+        assert_eq!(hooked_requests.len(), 2);
+        assert!(hooked_requests.iter().all(|request| {
+            request.messages.iter().all(|message| {
+                !message.extra.contains_key(PROVIDER_CONTINUATION_KEY)
+            })
+        }));
+        let final_history = store.messages(&meta.session_id, &agent_id);
+        assert_eq!(&final_history[..initial_history.len()], initial_history.as_slice());
+        let stored_reply = final_history
+            .iter()
+            .find(|message| message.role == Role::Assistant && message.content == "native response")
+            .expect("native reply remains authoritative");
+        assert_eq!(
+            stored_reply.extra.get(PROVIDER_CONTINUATION_KEY),
+            Some(&original_continuation)
+        );
+        harness.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn active_anthropic_tool_calls_require_native_state_but_settled_history_does_not() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "anthropic".to_string(),
+            default_model: "m".to_string(),
+            stream_responses: false,
+            ..AgentRuntimeConfig::default()
+        };
+        let capability = NativeContinuationCapability {
+            dialect: NativeContinuationDialect::AnthropicMessages,
+            scope: "account-a".to_string(),
+        };
+        let responder: Respond = Arc::new({
+            let capability = capability.clone();
+            move |_scope: Scope,
+                  request: LlmRequest,
+                  index: usize|
+                  -> BoxFuture<'static, CoreResult<LlmResponse>> {
+                let capability = capability.clone();
+                Box::pin(async move {
+                    if index == 0 {
+                        Ok(common::tool_response(
+                            "missing native state",
+                            vec![common::tool_call("active-call", "lookup", &[])],
+                        ))
+                    } else {
+                        Ok(response_with_native_continuation(
+                            common::text_response("settled replay"),
+                            &request,
+                            &capability,
+                        ))
+                    }
+                })
+            }
+        });
+        let provider = NativeTestProvider::new(
+            "anthropic",
+            capability.dialect,
+            &capability.scope,
+            responder,
+        );
+        let store = MemoryStore::new();
+        let executor = FakeExecutor::new(Arc::new(
+            |_scope: Scope,
+             _batch_id: String,
+             calls: Vec<ToolCallRequest>|
+             -> BoxFuture<'static, CoreResult<Vec<ToolCallResult>>> {
+                common::respond_ok_results(calls)
+            },
+        ));
+        let harness = Harness::start(&config, |root, providers, _tools| {
+            providers.declare_provider(as_native_provider(Arc::clone(&provider)));
+            root.register_service::<dyn SessionStore>(as_store(Arc::clone(&store)))
+                .unwrap();
+            root.register_service::<dyn ToolExecutor>(as_executor(Arc::clone(&executor)))
+                .unwrap();
+        })
+        .await;
+        let hook_requests = Arc::new(Mutex::new(Vec::<LlmRequest>::new()));
+        harness
+            .root
+            .set_local(&HOOK_REQUESTS, Arc::clone(&hook_requests));
+        harness
+            .root
+            .hooks()
+            .register(&hooks::LLM_BEFORE_REQUEST, 0, record_llm_request)
+            .unwrap();
+
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        let active = harness.create_session().await;
+        harness.submit(&active.session_id, "active-anthropic", "run tool").await;
+        let active_done =
+            Harness::next_completion(&mut completed, &TurnId::new("active-anthropic")).await;
+        assert_eq!(active_done.status, TurnCompletionStatus::Failed);
+        assert_eq!(provider.call_count(), 1);
+        assert!(executor.batches().is_empty());
+
+        let settled = harness.create_session().await;
+        let agent_id = AgentId::new(format!("{}.agent-0", settled.session_id.0));
+        let call = common::tool_call("settled-call", "lookup", &[]);
+        let result = common::ok_results(std::slice::from_ref(&call))[0].clone();
+        let settled_assistant = DialogMessage::assistant("legacy tool call", vec![call], 1);
+        let settled_result = DialogMessage::tool_result(&result, 1);
+        let lease = store
+            .lease_session(&settled.session_id)
+            .await
+            .expect("seed settled Anthropic history");
+        lease
+            .append_message(&agent_id, settled_assistant.clone())
+            .await
+            .expect("seed settled assistant tool call");
+        lease
+            .append_message(&agent_id, settled_result.clone())
+            .await
+            .expect("seed matching tool result");
+        lease.release().await.expect("release seeded history");
+
+        harness
+            .submit(&settled.session_id, "settled-anthropic", "next")
+            .await;
+        let settled_done =
+            Harness::next_completion(&mut completed, &TurnId::new("settled-anthropic")).await;
+        assert_eq!(settled_done.status, TurnCompletionStatus::Completed);
+        assert_eq!(provider.call_count(), 2);
+        assert!(executor.batches().is_empty(), "settled tool result is not rerun");
+        let request = provider.request(1);
+        let ordinary_call = request
+            .messages
+            .iter()
+            .find(|message| {
+                message.role == Role::Assistant
+                    && message
+                        .tool_calls
+                        .iter()
+                        .any(|call| call.id == "settled-call")
+            })
+            .expect("settled Anthropic tool call remains in ordinary history");
+        assert!(ordinary_call.extra.get(PROVIDER_CONTINUATION_KEY).is_none());
+        assert!(request.messages.iter().any(|message| {
+            message.role == Role::Tool
+                && message.tool_call_id.as_deref() == Some("settled-call")
+        }));
+        let hook_requests = hook_requests.lock().unwrap().clone();
+        assert_eq!(hook_requests.len(), 2);
+        assert!(hook_requests.iter().all(|request| {
+            request.messages.iter().all(|message| {
+                !message.extra.contains_key(PROVIDER_CONTINUATION_KEY)
+            })
+        }));
+        let history = store.messages(&settled.session_id, &agent_id);
+        assert_eq!(&history[..2], &[settled_assistant, settled_result]);
+        harness.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn response_hook_tool_call_mutation_fails_before_tool_execution() {
     within(async {
         let config = AgentRuntimeConfig {
@@ -3046,6 +3652,570 @@ async fn response_hook_tool_call_mutation_fails_before_tool_execution() {
         assert_eq!(done.status, TurnCompletionStatus::Failed);
         assert_eq!(provider.call_count(), 1);
         assert!(executor.batches().is_empty());
+        harness.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn native_chat_tool_max_tokens_rejects_even_when_hook_would_override_finish_reason() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "native".to_string(),
+            default_model: "m".to_string(),
+            stream_responses: false,
+            ..AgentRuntimeConfig::default()
+        };
+        let capability = NativeContinuationCapability {
+            dialect: NativeContinuationDialect::DeepseekChat,
+            scope: "account-a".to_string(),
+        };
+        let responder: Respond = Arc::new({
+            let capability = capability.clone();
+            move |_scope: Scope,
+                  request: LlmRequest,
+                  _index: usize|
+                  -> BoxFuture<'static, CoreResult<LlmResponse>> {
+                let capability = capability.clone();
+                Box::pin(async move {
+                    let mut response = common::tool_response(
+                        "truncated tool response",
+                        vec![common::tool_call("max-token-call", "lookup", &[])],
+                    );
+                    response.finish_reason = FinishReason::MaxTokens;
+                    Ok(response_with_native_continuation(
+                        response,
+                        &request,
+                        &capability,
+                    ))
+                })
+            }
+        });
+        let provider = NativeTestProvider::new(
+            "native",
+            capability.dialect,
+            &capability.scope,
+            responder,
+        );
+        let store = MemoryStore::new();
+        let executor = FakeExecutor::new(Arc::new(
+            |_scope: Scope,
+             _batch_id: String,
+             calls: Vec<ToolCallRequest>|
+             -> BoxFuture<'static, CoreResult<Vec<ToolCallResult>>> {
+                common::respond_ok_results(calls)
+            },
+        ));
+        let harness = Harness::start(&config, |root, providers, _tools| {
+            providers.declare_provider(as_native_provider(Arc::clone(&provider)));
+            root.register_service::<dyn SessionStore>(as_store(Arc::clone(&store)))
+                .unwrap();
+            root.register_service::<dyn ToolExecutor>(as_executor(Arc::clone(&executor)))
+                .unwrap();
+        })
+        .await;
+        harness
+            .root
+            .hooks()
+            .register(
+                &hooks::LLM_AFTER_RESPONSE,
+                0,
+                mutate_turn_anchor_test_response,
+            )
+            .unwrap();
+
+        let meta = harness.create_session().await;
+        let agent_id = AgentId::new(format!("{}.agent-0", meta.session_id.0));
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        harness
+            .submit(&meta.session_id, "provider-max-tokens", "run tool")
+            .await;
+        let done =
+            Harness::next_completion(&mut completed, &TurnId::new("provider-max-tokens")).await;
+        assert_eq!(done.status, TurnCompletionStatus::Failed);
+        assert_eq!(provider.call_count(), 1);
+        assert!(executor.batches().is_empty());
+        let history = store.messages(&meta.session_id, &agent_id);
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].role, Role::User);
+        harness.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn anthropic_pinned_continuation_rejects_tool_short_circuit() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "native".to_string(),
+            default_model: "m".to_string(),
+            stream_responses: false,
+            ..AgentRuntimeConfig::default()
+        };
+        let capability = NativeContinuationCapability {
+            dialect: NativeContinuationDialect::AnthropicMessages,
+            scope: "account-a".to_string(),
+        };
+        let provider = NativeTestProvider::new(
+            "native",
+            capability.dialect,
+            &capability.scope,
+            native_tool_then_text_responder(capability.clone(), "real-call", "done"),
+        );
+        let store = MemoryStore::new();
+        let executor = FakeExecutor::new(Arc::new(
+            |_scope: Scope,
+             _batch_id: String,
+             calls: Vec<ToolCallRequest>|
+             -> BoxFuture<'static, CoreResult<Vec<ToolCallResult>>> {
+                common::respond_ok_results(calls)
+            },
+        ));
+        let harness = Harness::start(&config, |root, providers, _tools| {
+            providers.declare_provider(as_native_provider(Arc::clone(&provider)));
+            root.register_service::<dyn SessionStore>(as_store(Arc::clone(&store)))
+                .unwrap();
+            root.register_service::<dyn ToolExecutor>(as_executor(Arc::clone(&executor)))
+                .unwrap();
+        })
+        .await;
+        let hook_requests = Arc::new(Mutex::new(Vec::<LlmRequest>::new()));
+        let hook_responses = Arc::new(Mutex::new(Vec::<LlmResponse>::new()));
+        harness
+            .root
+            .set_local(&HOOK_REQUESTS, Arc::clone(&hook_requests));
+        harness
+            .root
+            .set_local(&HOOK_SHORT_CIRCUIT_RESPONSES, Arc::clone(&hook_responses));
+        harness
+            .root
+            .hooks()
+            .register(
+                &hooks::LLM_BEFORE_REQUEST,
+                0,
+                short_circuit_tool_batch_after_first_result,
+            )
+            .unwrap();
+
+        let meta = harness.create_session().await;
+        let agent_id = AgentId::new(format!("{}.agent-0", meta.session_id.0));
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        harness
+            .submit(&meta.session_id, "synthetic-tool-batch", "run tool")
+            .await;
+        let done =
+            Harness::next_completion(&mut completed, &TurnId::new("synthetic-tool-batch")).await;
+        assert_eq!(done.status, TurnCompletionStatus::Failed);
+        assert_eq!(provider.call_count(), 1, "the hook short-circuits the second dispatch");
+        let batches = executor.batches();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].calls.len(), 1);
+        assert_eq!(batches[0].calls[0].id, "real-call");
+        let hooked_requests = hook_requests.lock().unwrap().clone();
+        assert_eq!(hooked_requests.len(), 1);
+        assert!(hooked_requests[0]
+            .messages
+            .iter()
+            .any(|message| message.role == Role::Tool));
+        assert!(hooked_requests[0].messages.iter().all(|message| {
+            !message.extra.contains_key(PROVIDER_CONTINUATION_KEY)
+        }));
+        let short_circuits = hook_responses.lock().unwrap().clone();
+        assert_eq!(short_circuits.len(), 1);
+        assert!(short_circuits[0]
+            .message
+            .tool_calls
+            .iter()
+            .any(|call| call.id == "hook-synthetic-call"));
+        assert!(!short_circuits[0]
+            .message
+            .extra
+            .contains_key(PROVIDER_CONTINUATION_KEY));
+        let history = store.messages(&meta.session_id, &agent_id);
+        assert_eq!(history.len(), 3);
+        assert!(history[1].extra.contains_key(PROVIDER_CONTINUATION_KEY));
+        assert!(history
+            .iter()
+            .all(|message| !message.tool_calls.iter().any(|call| call.id == "hook-synthetic-call")));
+        harness.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn anthropic_pinned_continuation_allows_text_only_short_circuit() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "native".to_string(),
+            default_model: "m".to_string(),
+            stream_responses: false,
+            ..AgentRuntimeConfig::default()
+        };
+        let capability = NativeContinuationCapability {
+            dialect: NativeContinuationDialect::AnthropicMessages,
+            scope: "account-a".to_string(),
+        };
+        let provider = NativeTestProvider::new(
+            "native",
+            capability.dialect,
+            &capability.scope,
+            native_tool_then_text_responder(capability.clone(), "real-call", "done"),
+        );
+        let store = MemoryStore::new();
+        let executor = FakeExecutor::new(Arc::new(
+            |_scope: Scope,
+             _batch_id: String,
+             calls: Vec<ToolCallRequest>|
+             -> BoxFuture<'static, CoreResult<Vec<ToolCallResult>>> {
+                common::respond_ok_results(calls)
+            },
+        ));
+        let harness = Harness::start(&config, |root, providers, _tools| {
+            providers.declare_provider(as_native_provider(Arc::clone(&provider)));
+            root.register_service::<dyn SessionStore>(as_store(Arc::clone(&store)))
+                .unwrap();
+            root.register_service::<dyn ToolExecutor>(as_executor(Arc::clone(&executor)))
+                .unwrap();
+        })
+        .await;
+        let hook_requests = Arc::new(Mutex::new(Vec::<LlmRequest>::new()));
+        let hook_responses = Arc::new(Mutex::new(Vec::<LlmResponse>::new()));
+        harness
+            .root
+            .set_local(&HOOK_REQUESTS, Arc::clone(&hook_requests));
+        harness
+            .root
+            .set_local(&HOOK_SHORT_CIRCUIT_RESPONSES, Arc::clone(&hook_responses));
+        harness
+            .root
+            .hooks()
+            .register(
+                &hooks::LLM_BEFORE_REQUEST,
+                0,
+                short_circuit_text_after_first_result,
+            )
+            .unwrap();
+
+        let meta = harness.create_session().await;
+        let agent_id = AgentId::new(format!("{}.agent-0", meta.session_id.0));
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        harness
+            .submit(&meta.session_id, "text-only-short-circuit", "run tool")
+            .await;
+        let done =
+            Harness::next_completion(&mut completed, &TurnId::new("text-only-short-circuit")).await;
+        assert_eq!(done.status, TurnCompletionStatus::Completed);
+        assert_eq!(done.final_content.as_deref(), Some("hook short-circuit answer"));
+        assert_eq!(provider.call_count(), 1);
+        let batches = executor.batches();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].calls.len(), 1);
+        assert_eq!(batches[0].calls[0].id, "real-call");
+        let hooked_requests = hook_requests.lock().unwrap().clone();
+        assert_eq!(hooked_requests.len(), 1);
+        assert!(hooked_requests[0]
+            .messages
+            .iter()
+            .any(|message| message.role == Role::Tool));
+        assert!(hooked_requests[0].messages.iter().all(|message| {
+            !message.extra.contains_key(PROVIDER_CONTINUATION_KEY)
+        }));
+        let short_circuits = hook_responses.lock().unwrap().clone();
+        assert_eq!(short_circuits.len(), 1);
+        assert_eq!(short_circuits[0].message.content, "hook short-circuit answer");
+        assert!(short_circuits[0].message.tool_calls.is_empty());
+        assert!(!short_circuits[0]
+            .message
+            .extra
+            .contains_key(PROVIDER_CONTINUATION_KEY));
+        let history = store.messages(&meta.session_id, &agent_id);
+        assert_eq!(history.len(), 4);
+        assert_eq!(history[1].role, Role::Assistant);
+        assert_eq!(history[2].role, Role::Tool);
+        assert_eq!(history[3].role, Role::Assistant);
+        assert_eq!(history[3].content, "hook short-circuit answer");
+        assert!(history[1].extra.contains_key(PROVIDER_CONTINUATION_KEY));
+        assert!(!history[3].extra.contains_key(PROVIDER_CONTINUATION_KEY));
+        assert_eq!(
+            history
+                .iter()
+                .filter(|message| message.extra.contains_key(PROVIDER_CONTINUATION_KEY))
+                .count(),
+            1
+        );
+        assert!(history.iter().all(|message| {
+            !message.tool_calls.iter().any(|call| call.id == "hook-synthetic-call")
+        }));
+        harness.stop().await;
+    })
+    .await;
+}
+
+
+#[tokio::test]
+async fn response_hook_tool_result_markers_cannot_be_persisted_on_assistant() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "native".to_string(),
+            default_model: "m".to_string(),
+            stream_responses: false,
+            ..AgentRuntimeConfig::default()
+        };
+        let capability = NativeContinuationCapability {
+            dialect: NativeContinuationDialect::OpenaiResponses,
+            scope: "account-a".to_string(),
+        };
+        let provider = NativeTestProvider::new(
+            "native",
+            capability.dialect,
+            &capability.scope,
+            native_tool_then_text_responder(capability.clone(), "reserved-marker-call", "done"),
+        );
+        let store = MemoryStore::new();
+        let executor = FakeExecutor::new(Arc::new(
+            |_scope: Scope,
+             _batch_id: String,
+             calls: Vec<ToolCallRequest>|
+             -> BoxFuture<'static, CoreResult<Vec<ToolCallResult>>> {
+                common::respond_ok_results(calls)
+            },
+        ));
+        let harness = Harness::start(&config, |root, providers, _tools| {
+            providers.declare_provider(as_native_provider(Arc::clone(&provider)));
+            root.register_service::<dyn SessionStore>(as_store(Arc::clone(&store)))
+                .unwrap();
+            root.register_service::<dyn ToolExecutor>(as_executor(Arc::clone(&executor)))
+                .unwrap();
+        })
+        .await;
+        let hook_responses = Arc::new(Mutex::new(Vec::<LlmResponse>::new()));
+        harness
+            .root
+            .set_local(&HOOK_RESPONSES, Arc::clone(&hook_responses));
+        harness
+            .root
+            .hooks()
+            .register(
+                &hooks::LLM_AFTER_RESPONSE,
+                0,
+                add_reserved_tool_result_markers_to_assistant,
+            )
+            .unwrap();
+
+        let meta = harness.create_session().await;
+        let agent_id = AgentId::new(format!("{}.agent-0", meta.session_id.0));
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        harness
+            .submit(&meta.session_id, "reserved-assistant-markers", "run tool")
+            .await;
+        let done = Harness::next_completion(
+            &mut completed,
+            &TurnId::new("reserved-assistant-markers"),
+        )
+        .await;
+        assert_eq!(done.status, TurnCompletionStatus::Failed);
+        assert_eq!(provider.call_count(), 1);
+        assert!(executor.batches().is_empty());
+        let hooked_responses = hook_responses.lock().unwrap().clone();
+        assert_eq!(hooked_responses.len(), 1);
+        assert_eq!(
+            hooked_responses[0]
+                .message
+                .extra
+                .get(rcode_protocol::TOOL_RESULT_IS_ERROR_KEY),
+            Some(&serde_json::json!(true))
+        );
+        assert_eq!(
+            hooked_responses[0]
+                .message
+                .extra
+                .get(rcode_protocol::TOOL_RESULT_OUTCOME_KEY),
+            Some(&serde_json::json!(rcode_protocol::TOOL_RESULT_OUTCOME_UNKNOWN))
+        );
+        let history = store.messages(&meta.session_id, &agent_id);
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].role, Role::User);
+        harness.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn anthropic_preflight_rejects_hook_activated_settled_tool_pair() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "anthropic".to_string(),
+            default_model: "m".to_string(),
+            stream_responses: false,
+            ..AgentRuntimeConfig::default()
+        };
+        let capability = NativeContinuationCapability {
+            dialect: NativeContinuationDialect::AnthropicMessages,
+            scope: "account-a".to_string(),
+        };
+        let provider = NativeTestProvider::new(
+            "anthropic",
+            capability.dialect,
+            &capability.scope,
+            native_text_responder(capability.clone(), "must not dispatch"),
+        );
+        let store = MemoryStore::new();
+        let executor = FakeExecutor::new(Arc::new(
+            |_scope: Scope,
+             _batch_id: String,
+             calls: Vec<ToolCallRequest>|
+             -> BoxFuture<'static, CoreResult<Vec<ToolCallResult>>> {
+                common::respond_ok_results(calls)
+            },
+        ));
+        let harness = Harness::start(&config, |root, providers, _tools| {
+            providers.declare_provider(as_native_provider(Arc::clone(&provider)));
+            root.register_service::<dyn SessionStore>(as_store(Arc::clone(&store)))
+                .unwrap();
+            root.register_service::<dyn ToolExecutor>(as_executor(Arc::clone(&executor)))
+                .unwrap();
+        })
+        .await;
+        let hook_requests = Arc::new(Mutex::new(Vec::<LlmRequest>::new()));
+        harness
+            .root
+            .set_local(&HOOK_REQUESTS, Arc::clone(&hook_requests));
+        harness
+            .root
+            .hooks()
+            .register(
+                &hooks::LLM_BEFORE_REQUEST,
+                0,
+                remove_latest_user_from_request,
+            )
+            .unwrap();
+
+        let meta = harness.create_session().await;
+        let agent_id = AgentId::new(format!("{}.agent-0", meta.session_id.0));
+        let seeded_call = common::tool_call("settled-native-call", "lookup", &[]);
+        let seeded_results = common::ok_results(std::slice::from_ref(&seeded_call));
+        let seeded_history = vec![
+            DialogMessage::user("start", 1),
+            DialogMessage::assistant("settled call", vec![seeded_call], 2),
+            DialogMessage::tool_result(&seeded_results[0], 3),
+        ];
+        let lease = store
+            .lease_session(&meta.session_id)
+            .await
+            .expect("seed paired history");
+        for message in &seeded_history {
+            lease
+                .append_message(&agent_id, message.clone())
+                .await
+                .expect("append seed history");
+        }
+        lease.release().await.expect("release seed lease");
+
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        harness.submit(&meta.session_id, "post-hook-active", "next").await;
+        let done =
+            Harness::next_completion(&mut completed, &TurnId::new("post-hook-active")).await;
+        assert_eq!(done.status, TurnCompletionStatus::Failed);
+        assert_eq!(provider.call_count(), 0);
+        assert!(executor.batches().is_empty());
+        let projected = hook_requests.lock().unwrap().clone();
+        assert_eq!(projected.len(), 1);
+        assert!(!projected[0]
+            .messages
+            .iter()
+            .any(|message| message.role == Role::User && message.content == "next"));
+        assert!(projected[0]
+            .messages
+            .iter()
+            .any(|message| message.tool_calls.iter().any(|call| call.id == "settled-native-call")));
+        assert!(projected[0].messages.iter().any(|message| {
+            message.role == Role::Tool
+                && message.tool_call_id.as_deref() == Some("settled-native-call")
+        }));
+        let history = store.messages(&meta.session_id, &agent_id);
+        assert_eq!(&history[..seeded_history.len()], seeded_history.as_slice());
+        assert_eq!(history.len(), seeded_history.len() + 1);
+        assert_eq!(history.last().unwrap().role, Role::User);
+        assert_eq!(history.last().unwrap().content, "next");
+        harness.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn malformed_response_continuation_diagnostic_redacts_secret_tag() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "native".to_string(),
+            default_model: "m".to_string(),
+            stream_responses: false,
+            ..AgentRuntimeConfig::default()
+        };
+        let capability = NativeContinuationCapability {
+            dialect: NativeContinuationDialect::OpenaiResponses,
+            scope: "account-a".to_string(),
+        };
+        let responder: Respond = Arc::new(
+            |_scope: Scope, _request: LlmRequest, _index: usize| {
+                Box::pin(async move {
+                    let mut response = common::tool_response(
+                        "malformed continuation",
+                        vec![common::tool_call("malformed-call", "lookup", &[])],
+                    );
+                    response.message.extra.insert(
+                        PROVIDER_CONTINUATION_KEY.to_string(),
+                        serde_json::json!({
+                            "version": "assistant_response_secret_sentinel"
+                        }),
+                    );
+                    Ok(response)
+                })
+            },
+        );
+        let provider = NativeTestProvider::new(
+            "native",
+            capability.dialect,
+            &capability.scope,
+            responder,
+        );
+        let store = MemoryStore::new();
+        let executor = FakeExecutor::new(Arc::new(
+            |_scope: Scope,
+             _batch_id: String,
+             calls: Vec<ToolCallRequest>|
+             -> BoxFuture<'static, CoreResult<Vec<ToolCallResult>>> {
+                common::respond_ok_results(calls)
+            },
+        ));
+        let harness = Harness::start(&config, |root, providers, _tools| {
+            providers.declare_provider(as_native_provider(Arc::clone(&provider)));
+            root.register_service::<dyn SessionStore>(as_store(Arc::clone(&store)))
+                .unwrap();
+            root.register_service::<dyn ToolExecutor>(as_executor(Arc::clone(&executor)))
+                .unwrap();
+        })
+        .await;
+
+        let meta = harness.create_session().await;
+        let agent_id = AgentId::new(format!("{}.agent-0", meta.session_id.0));
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        harness
+            .submit(&meta.session_id, "malformed-response-continuation", "run tool")
+            .await;
+        let done = Harness::next_completion(
+            &mut completed,
+            &TurnId::new("malformed-response-continuation"),
+        )
+        .await;
+        assert_eq!(done.status, TurnCompletionStatus::Failed);
+        let error = done.error.as_deref().unwrap_or_default();
+        assert!(error.contains("malformed native continuation"));
+        assert!(!error.contains("assistant_response_secret_sentinel"));
+        assert_eq!(provider.call_count(), 1);
+        assert!(executor.batches().is_empty());
+        let history = store.messages(&meta.session_id, &agent_id);
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].role, Role::User);
         harness.stop().await;
     })
     .await;
@@ -3267,84 +4437,6 @@ async fn malformed_or_wrong_role_native_history_fails_before_provider_dispatch()
     .await;
 }
 
-#[tokio::test]
-async fn anthropic_tool_calls_require_native_state_before_dispatch() {
-    within(async {
-        let config = AgentRuntimeConfig {
-            default_provider: "anthropic".to_string(),
-            default_model: "m".to_string(),
-            stream_responses: false,
-            ..AgentRuntimeConfig::default()
-        };
-        let capability = NativeContinuationCapability {
-            dialect: NativeContinuationDialect::AnthropicMessages,
-            scope: "account-a".to_string(),
-        };
-        let provider = NativeTestProvider::new(
-            "anthropic",
-            capability.dialect,
-            &capability.scope,
-            native_text_responder(capability.clone(), "unused"),
-        );
-        let store = MemoryStore::new();
-        let store_for_setup = Arc::clone(&store);
-        let harness = Harness::start(&config, |root, providers, _tools| {
-            providers.declare_provider(as_native_provider(Arc::clone(&provider)));
-            root.register_service::<dyn SessionStore>(as_store(store_for_setup))
-                .unwrap();
-        })
-        .await;
-        harness
-            .root
-            .hooks()
-            .register(
-                &hooks::LLM_BEFORE_REQUEST,
-                0,
-                inject_tool_call_without_native_state,
-            )
-            .unwrap();
-
-        let persisted = harness.create_session().await;
-        let agent_id = AgentId::new(format!("{}.agent-0", persisted.session_id.0));
-        let lease = store
-            .lease_session(&persisted.session_id)
-            .await
-            .expect("seed Anthropic tool history");
-        let call = common::tool_call("persisted-call", "lookup", &[]);
-        let results = common::ok_results(std::slice::from_ref(&call));
-        lease
-            .append_message(
-                &agent_id,
-                DialogMessage::assistant("legacy tool call", vec![call], 1),
-            )
-            .await
-            .expect("seed assistant tool call");
-        lease
-            .append_message(&agent_id, DialogMessage::tool_result(&results[0], 1))
-            .await
-            .expect("seed matching tool result");
-        lease.release().await.expect("release seeded history");
-
-        let hook_edited = harness.create_session().await;
-        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
-        harness
-            .submit(&persisted.session_id, "persisted-legacy", "next")
-            .await;
-        let persisted_done =
-            Harness::next_completion(&mut completed, &TurnId::new("persisted-legacy")).await;
-        assert_eq!(persisted_done.status, TurnCompletionStatus::Failed);
-
-        harness
-            .submit(&hook_edited.session_id, "hook-legacy", "next")
-            .await;
-        let hook_done =
-            Harness::next_completion(&mut completed, &TurnId::new("hook-legacy")).await;
-        assert_eq!(hook_done.status, TurnCompletionStatus::Failed);
-        assert_eq!(provider.call_count(), 0);
-        harness.stop().await;
-    })
-    .await;
-}
 
 #[tokio::test]
 async fn malformed_hook_tool_history_skips_candidate_and_rebuilds_fallback_request() {

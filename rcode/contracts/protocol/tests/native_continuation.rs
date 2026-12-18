@@ -360,25 +360,79 @@ fn prefix_request(reverse_map_order: bool) -> LlmRequest {
 }
 
 #[test]
-fn prefix_bytes_are_domain_separated_canonical_and_exclude_only_transient_fields() {
-    const DOMAIN: &[u8] = b"rcode.provider-continuation.prefix.v1\0";
+fn prefix_bytes_are_domain_separated_canonical_and_exclude_unbound_fields() {
+    const DOMAIN: &[u8] = b"rcode.provider-continuation.prefix.v2\0";
     let request = prefix_request(false);
     let bytes = native_continuation_prefix_bytes(&request, 2).expect("build prefix preimage");
     assert!(bytes.starts_with(DOMAIN));
     assert_eq!(
         std::str::from_utf8(&bytes[DOMAIN.len()..]).expect("canonical projection is UTF-8"),
-        r#"{"extra":{"a":{"nested":{"a":1,"b":2},"z":true},"z":[4,2]},"max_tokens":32,"messages":[{"content":"calculating","extra":{"a":{"nested":{"a":true,"z":[3,1]}},"z":{"a":2,"x":1}},"role":"assistant","tool_call_id":null,"tool_calls":[{"arguments":{"a":{"x":false,"y":true},"z":[2,1]},"id":"call-z","name":"zeta"},{"arguments":{},"id":"call-a","name":"alpha"}]},{"content":"failed","extra":{"tool_result_is_error":true},"role":"tool","tool_call_id":"call-z","tool_calls":[]}],"model":"model-x","provider":"provider.example","system_prompt":"system","temperature":0.25,"thinking_level":"high","tools":[{"description":"two parameters","name":"calculate","parameters":[{"default":{"a":[2,1],"z":1},"description":"first","name":"zeta","param_type":"string","required":true},{"default":null,"description":"second","name":"alpha","param_type":"integer","required":false}],"raw_json_schema":{"properties":{"alpha":{"type":"integer"},"zeta":{"type":"array"}},"type":"object"}}]}"#
+        r#"{"extra":{"a":{"nested":{"a":1,"b":2},"z":true},"z":[4,2]},"messages":[{"content":"calculating","extra":{"a":{"nested":{"a":true,"z":[3,1]}},"z":{"a":2,"x":1}},"role":"assistant","tool_call_id":null,"tool_calls":[{"arguments":{"a":{"x":false,"y":true},"z":[2,1]},"id":"call-z","name":"zeta"},{"arguments":{},"id":"call-a","name":"alpha"}]},{"content":"failed","extra":{"tool_result_is_error":true},"role":"tool","tool_call_id":"call-z","tool_calls":[]}],"model":"model-x","provider":"provider.example","system_prompt":"system","tools":[{"description":"two parameters","name":"calculate","parameters":[{"default":{"a":[2,1],"z":1},"description":"first","name":"zeta","param_type":"string","required":true},{"default":null,"description":"second","name":"alpha","param_type":"integer","required":false}],"raw_json_schema":{"properties":{"alpha":{"type":"integer"},"zeta":{"type":"array"}},"type":"object"}}]}"#
     );
-    let mut custom_effort_request = request.clone();
-    custom_effort_request.thinking_level =
+    let mut changed_temperature = request.clone();
+    changed_temperature.temperature = Some(0.75);
+    assert_eq!(
+        bytes,
+        native_continuation_prefix_bytes(&changed_temperature, 2)
+            .expect("temperature does not affect the prefix")
+    );
+
+    let mut changed_max_tokens = request.clone();
+    changed_max_tokens.max_tokens = Some(64);
+    assert_eq!(
+        bytes,
+        native_continuation_prefix_bytes(&changed_max_tokens, 2)
+            .expect("maximum tokens do not affect the prefix")
+    );
+
+    let mut changed_thinking_level = request.clone();
+    changed_thinking_level.thinking_level =
         Some(ThinkingLevel::Custom("Reasoning-XL_v2".to_string()));
-    let custom_effort_bytes = native_continuation_prefix_bytes(&custom_effort_request, 2)
-        .expect("build custom-effort prefix preimage");
-    let custom_effort_projection: Value =
-        serde_json::from_slice(&custom_effort_bytes[DOMAIN.len()..])
-            .expect("deserialize custom-effort request projection");
-    assert_eq!(custom_effort_projection["thinking_level"], json!("Reasoning-XL_v2"));
-    assert_ne!(bytes, custom_effort_bytes);
+    assert_eq!(
+        bytes,
+        native_continuation_prefix_bytes(&changed_thinking_level, 2)
+            .expect("thinking level does not affect the prefix")
+    );
+
+    let mut changed_provider = request.clone();
+    changed_provider.provider = "provider.other".to_string();
+    assert_ne!(
+        bytes,
+        native_continuation_prefix_bytes(&changed_provider, 2)
+            .expect("provider participates in the prefix")
+    );
+
+    let mut changed_model = request.clone();
+    changed_model.model = "model-y".to_string();
+    assert_ne!(
+        bytes,
+        native_continuation_prefix_bytes(&changed_model, 2)
+            .expect("model participates in the prefix")
+    );
+
+    let mut changed_system_prompt = request.clone();
+    changed_system_prompt.system_prompt = Some("different system".to_string());
+    assert_ne!(
+        bytes,
+        native_continuation_prefix_bytes(&changed_system_prompt, 2)
+            .expect("system prompt participates in the prefix")
+    );
+
+    let mut changed_history = request.clone();
+    changed_history.messages[0].content = "changed calculating".to_string();
+    assert_ne!(
+        bytes,
+        native_continuation_prefix_bytes(&changed_history, 2)
+            .expect("history participates in the prefix")
+    );
+
+    let mut changed_extra = request.clone();
+    changed_extra.extra.insert("prefix-bound".to_string(), json!(true));
+    assert_ne!(
+        bytes,
+        native_continuation_prefix_bytes(&changed_extra, 2)
+            .expect("request extras participate in the prefix")
+    );
 
     let different_map_insertion_order = prefix_request(true);
     assert_eq!(

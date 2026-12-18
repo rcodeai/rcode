@@ -92,6 +92,7 @@ fn operation_message_kind_ids_are_stable() {
             operation_message_kinds::SUBAGENT_CANCELLED,
             operation_message_kinds::SUBAGENT_MAX_ITERATIONS,
             operation_message_kinds::MODEL_CATALOG_REFRESH,
+            operation_message_kinds::VAULT_KEY_FILE_FALLBACK,
         ],
         [
             "session.create",
@@ -106,6 +107,7 @@ fn operation_message_kind_ids_are_stable() {
             "subagent.cancelled",
             "subagent.max_iterations",
             "model.catalog.refresh",
+            "vault.key_file_fallback",
         ]
     );
 }

@@ -20,6 +20,7 @@ rcode-llm-providers = { path = "../../extensions/llm_providers" }
 rcode-tool-runtime = { path = "../../extensions/tool_runtime" }
 rcode-config-loader = { path = "../../extensions/config_loader" }
 rcode-frontend-cli = { path = "../../extensions/frontend_cli" }
+rcode-vault = { path = "../../extensions/vault" }
 rcode-observability = { path = "../../extensions/observability" }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal"] }
@@ -27,6 +28,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal"] }
 [dev-dependencies]
 futures-core = "0.3"
 rcode-protocol = { path = "../../contracts/protocol" }
+rcode-vault-contract = { path = "../../contracts/vault" }
 tempfile = "3"
 
 [workspace]

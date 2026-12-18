@@ -38,8 +38,8 @@ presets/
 
 ### Standard Presets
 
-- **`chatbot`**: Composes `rcode-core` + `rcode-checkpoint-support` + `rcode-agent-runtime` + `rcode-session-store` + `rcode-llm-providers` + `rcode-tool-runtime` + `rcode-config-loader` + `rcode-frontend-cli` + `rcode-observability` for interactive multi-session terminal/TUI work with subagents and hot config reload.
-- **`daemon`**: Composes `rcode-core` + `rcode-checkpoint-support` + `rcode-agent-runtime` + `rcode-session-store` + `rcode-llm-providers` + `rcode-tool-runtime` + `rcode-config-loader` + `rcode-frontend-daemon` + `rcode-observability` for headless multi-session RPC/IPC/scheduled automation.
+- **`chatbot`**: Composes `rcode-core` + `rcode-checkpoint-support` + `rcode-agent-runtime` + `rcode-session-store` + `rcode-vault` + `rcode-llm-providers` + `rcode-tool-runtime` + `rcode-config-loader` + `rcode-frontend-cli` + `rcode-observability` for interactive multi-session terminal/TUI work with subagents and hot config reload.
+- **`daemon`**: Composes `rcode-core` + `rcode-checkpoint-support` + `rcode-agent-runtime` + `rcode-session-store` + `rcode-vault` + `rcode-llm-providers` + `rcode-tool-runtime` + `rcode-config-loader` + `rcode-frontend-daemon` + `rcode-observability` for headless multi-session RPC/IPC/scheduled automation.
 - **`minimal`**: Composes `rcode-core` + `rcode-checkpoint-support` only (zero auto-discovered extensions) as a clean starting template for custom static binaries.
 
 All three standard presets explicitly register exactly one `CheckpointSupport` extension, which installs the single checkpoint backend, with their own namespace (`chatbot`, `daemon`, `minimal`). `rcode-checkpoint-support` is a shared runtime component, not an auto-discovered extension; `minimal` therefore still has zero `rcode-build`-discovered extensions. The backend component's own approval status is owned by `checkpoint_support/spec.md` and is not changed by this container specification.

@@ -36,6 +36,14 @@ uuid = { version = "1", features = ["v4"] }
 # Approved SHA-256 payload/fingerprint integrity (CSP-API-05, CLI-API-05); owning member
 # crates inherit this entry and enable only their spec-approved use.
 sha2 = "0.10"
+# Encrypted local vault storage and RustCrypto primitives.
+chacha20poly1305 = "0.10"
+getrandom = "0.4"
+hkdf = "0.12"
+hmac = "0.12"
+redb = "=4.2.0"
+zeroize = "1"
+
 
 # Build-time extension discovery; build-dependency only, never a runtime dependency.
 cargo_metadata = "0.19"
@@ -68,3 +76,13 @@ syntect = { version = "5.3.0", default-features = false, features = ["default-sy
 
 # Test-only utility for unique per-test temporary directories (CTR-INV-07).
 tempfile = "3"
+# Platform credential-store wrappers and generated security bindings used by rcode-vault.
+core-foundation = "0.10"
+keyring-core = "1.1.0"
+oo7 = { version = "=0.7.3", default-features = false, features = ["native_crypto", "tokio", "unstable"] }
+zruntime = { version = "0.2", default-features = false, features = ["helper"] }
+exacl = { version = "=0.13.0", default-features = false }
+security-framework = "3"
+security-framework-sys = "2.12"
+windows-native-keyring-store = "1.1.0"
+windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Credentials", "Win32_Storage_FileSystem", "Win32_System_Threading", "Win32_System_SystemServices"] }

@@ -1,0 +1,9 @@
+[package]
+name = "rcode-vault-contract"
+version = "0.1.0"
+edition = "2021"
+rust-version.workspace = true
+description = "Typed local key-value vault capability contract for rcode"
+
+[dependencies]
+secrecy = { workspace = true }

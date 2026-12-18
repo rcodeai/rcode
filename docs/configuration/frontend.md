@@ -135,6 +135,7 @@ A footer item containing recognized turn-metric placeholders is omitted when non
 | `subagent.cancelled` |
 | `subagent.max_iterations` |
 | `model.catalog.refresh` |
+| `vault.key_file_fallback` |
 
 In TUI builds, `[frontend.cli].hidden_notifications` filters these messages from the visible transcript and any open result overlay. Each entry is either an exact, case-sensitive kind ID or a single trailing `*` prefix; bare `*` matches every kind. Empty entries and embedded or repeated `*` are invalid. The setting defaults to `[]` and is hot-reloadable: changes reproject retained rows and messages under an open overlay without deleting or re-emitting them, or moving the manual reading position.
 

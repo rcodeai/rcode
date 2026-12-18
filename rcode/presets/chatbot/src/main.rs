@@ -8,6 +8,8 @@ use rcode_core::{
 };
 use std::error::Error;
 use std::io;
+#[cfg(target_os = "macos")]
+use std::io::IsTerminal;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
@@ -53,8 +55,17 @@ async fn run() -> AppResult<()> {
         }),
     );
 
+    let home = process_home_dir();
+    let vault = rcode_vault::VaultExtension::new(home);
+    #[cfg(target_os = "macos")]
+    let vault = if io::stdin().is_terminal() && io::stdout().is_terminal() {
+        vault.with_interactive_keychain()
+    } else {
+        vault
+    };
     let engine = EngineBuilder::new()
         .with_registry(build_generated_registry()?)?
+        .replace(vault)
         .with_root_checkpoint_participation(CheckpointParticipation::Stateless)
         .with_checkpoint_preparation_timeout(Duration::from_secs(30))
         .with_shutdown_timeout(Duration::from_secs(5))
@@ -78,6 +89,25 @@ async fn run() -> AppResult<()> {
         (Ok(()), Err(error)) => Err(Box::new(error)),
     }
 }
+fn process_home_dir() -> Option<std::path::PathBuf> {
+    #[cfg(unix)]
+    {
+        std::env::var_os("HOME")
+            .filter(|value| !value.is_empty())
+            .map(std::path::PathBuf::from)
+    }
+    #[cfg(windows)]
+    {
+        std::env::var_os("USERPROFILE")
+            .filter(|value| !value.is_empty())
+            .map(std::path::PathBuf::from)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        None
+    }
+}
+
 
 enum OsSignal {
     Interrupt,
@@ -210,4 +240,43 @@ async fn handle_interrupt(root_scope: Scope, count: u64) -> CoreResult<()> {
         root_scope.request_shutdown();
     }
     Ok(())
+}
+#[cfg(test)]
+mod vault_composition_tests {
+    use super::{CheckpointParticipation, EngineBuilder};
+    use rcode_core::{CheckpointBackend, ExtensionRegistry, InMemoryCheckpointBackend};
+    use rcode_vault_contract::Vault;
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn replaces_discovered_vault_with_injected_home_without_opening_storage() {
+        let home = tempfile::tempdir().expect("create isolated vault home");
+        let mut registry = ExtensionRegistry::new();
+        registry
+            .register(rcode_vault::create_extension().expect("vault discovery factory"))
+            .expect("register discovered vault");
+
+        let engine = EngineBuilder::new()
+            .with_registry(registry)
+            .expect("install discovered registry")
+            .replace(rcode_vault::VaultExtension::new(Some(
+                home.path().to_path_buf(),
+            )))
+            .with_root_checkpoint_participation(CheckpointParticipation::Stateless)
+            .build()
+            .expect("build engine with replaced vault");
+        let root = engine.root_scope();
+        let backend: Arc<dyn CheckpointBackend> = Arc::new(InMemoryCheckpointBackend::new());
+        root.register_service::<dyn CheckpointBackend>(backend)
+            .expect("register in-memory checkpoint backend");
+
+        engine.init().await.expect("initialize composed vault");
+        let _vault = root
+            .require_service::<dyn Vault>()
+            .expect("vault service is registered");
+        assert!(
+            !home.path().join(".rcode/local").exists(),
+            "vault initialization must not access local storage"
+        );
+    }
 }

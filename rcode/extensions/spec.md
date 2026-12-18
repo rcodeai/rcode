@@ -15,6 +15,11 @@ Checkpoint participation is part of the mandatory `rcode_core::Extension` contra
 ```text
 extensions/
 ├── spec.md                   # This container specification
+├── vault/                    # Package: rcode-vault
+│   ├── Cargo.toml
+│   ├── spec.md
+│   ├── tasks.md
+│   └── src/lib.rs
 ├── agent_runtime/            # Package: rcode-agent-runtime
 │   ├── Cargo.toml
 │   ├── spec.md

@@ -23,6 +23,34 @@ Before lifecycle initialization, the preset registers `PresetDefaults` with only
 
 Checkpoint preparation has a 30,000 ms deadline, separate from the 5,000 ms ordinary run-task shutdown timeout. A missing checkpoint backend fails startup with `CoreError::ServiceMissing`; initialization restores the newest complete generation before the daemon admits requests.
 
+## Local encrypted vault
+
+The preset replaces the discovered zero-argument `rcode-vault` factory with `VaultExtension::new(home)` before engine initialization, using the process home (`HOME` on Unix, `USERPROFILE` on Windows). Startup registers the typed service without opening storage; the first vault operation uses one `redb` database at `~/.rcode/local/vault.db`. Existing provider `api_key` configuration is not imported or migrated.
+
+Master-key custody prefers the noninteractive OS credential service. A private `~/.rcode/local/vault.key` is permitted only when the OS credential backend is confirmed unavailable; locked, denied, cancelled, timed-out, or failed access does not trigger fallback. File custody emits a best-effort `operation.message` with kind `vault.key_file_fallback` and a value-free diagnostic warning. Copying both `vault.db` and `vault.key` defeats the file-custody protection.
+
+The encrypted database protects a database copy that is separated from its key. It does not hide record counts, approximate sizes, or update patterns, and does not provide rollback detection, whole-record deletion detection, or secure deletion. It does not protect against a compromised process or local account.
+
+## Operation message IDs
+
+Daemon clients receive the `operation.message` notification only after explicitly subscribing to the global event; there is no implicit enrollment or replay. Its required, case-sensitive `params.kind` is one of the Protocol `PROTO-API-12` IDs:
+
+```text
+session.create
+session.close
+session.delete
+session.model.update
+config.reload
+config.set
+config.unset
+config.save
+subagent.failed
+subagent.cancelled
+subagent.max_iterations
+model.catalog.refresh
+vault.key_file_fallback
+```
+
 From the repository root, run the standalone binary build in `rcode/presets/daemon/`:
 
 ```sh

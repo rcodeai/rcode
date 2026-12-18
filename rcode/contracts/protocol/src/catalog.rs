@@ -132,6 +132,13 @@ impl ModelCatalogSnapshot {
 #[async_trait::async_trait]
 pub trait ModelCatalogProducer: Send + Sync {
     fn snapshot(&self) -> ModelCatalogSnapshot;
+    async fn prepare_refresh(
+        &self,
+        _scope: &rcode_core::Scope,
+        _provider_id: Option<&str>,
+    ) -> rcode_core::CoreResult<()> {
+        Ok(())
+    }
 
     async fn refresh(
         &self,

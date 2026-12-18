@@ -916,7 +916,20 @@ async fn complete_parses_text_and_tool_use_blocks() {
     assert_eq!(response.message.tool_calls[0].id, "toolu_2");
     assert_eq!(response.message.tool_calls[0].name, "shell");
     assert_eq!(response.message.tool_calls[0].arguments["cmd"], json!("pwd"));
-    assert!(response.message.extra.get(PROVIDER_CONTINUATION_KEY).is_none());
+    let continuation = response
+        .message
+        .extra
+        .get(PROVIDER_CONTINUATION_KEY)
+        .expect("automatic native identity captures tool-use continuation");
+    assert_eq!(continuation["version"], json!(1));
+    assert_eq!(continuation["dialect"], json!("anthropic_messages"));
+    assert_eq!(
+        continuation["payload"],
+        json!([
+            {"type": "text", "text": "done"},
+            {"type": "tool_use", "id": "toolu_2", "name": "shell", "input": {"cmd": "pwd"}},
+        ])
+    );
     assert_eq!(response.usage.input_tokens, 3);
     assert_eq!(response.usage.output_tokens, 4);
 
@@ -1028,26 +1041,31 @@ async fn complete_round_trips_full_native_content_blocks() {
 }
 
 #[test]
-fn native_continuation_capability_requires_configured_scope() {
+fn native_continuation_capability_uses_automatic_or_explicit_scope() {
     let provider = AnthropicProvider::new(
         "anthropic",
         settings("https://example.invalid/v1"),
-        Arc::new(MapEnv::default()),
+        env(),
     )
-    .expect("build legacy Anthropic provider");
-    assert!(provider.native_continuation().is_none());
+    .expect("build automatic-scope Anthropic provider");
+    let automatic = provider
+        .native_continuation()
+        .expect("automatic Anthropic continuation capability");
+    assert_eq!(automatic.dialect, NativeContinuationDialect::AnthropicMessages);
+    assert!(!automatic.scope.is_empty());
+    assert_ne!(automatic.scope, "anthropic-account-a");
 
     let provider = AnthropicProvider::new(
         "anthropic",
         settings_with_scope("https://example.invalid/v1", "anthropic-account-a"),
-        Arc::new(MapEnv::default()),
+        env(),
     )
-    .expect("build scoped Anthropic provider");
-    let capability = provider
+    .expect("build explicitly scoped Anthropic provider");
+    let explicit = provider
         .native_continuation()
-        .expect("configured Anthropic continuation capability");
-    assert_eq!(capability.dialect, NativeContinuationDialect::AnthropicMessages);
-    assert_eq!(capability.scope, "anthropic-account-a");
+        .expect("explicit Anthropic continuation capability");
+    assert_eq!(explicit.dialect, NativeContinuationDialect::AnthropicMessages);
+    assert_eq!(explicit.scope, "anthropic-account-a");
 }
 
 #[tokio::test]
@@ -1351,15 +1369,29 @@ async fn native_replay_rejects_folded_system_suffix_before_http() {
     let mut valid = request_with_prior_tool_exchange(0, "anthropic-account-a");
     valid.messages.push(DialogMessage::system("", 5));
     let mut invalid = valid.clone();
-    invalid.messages.push(DialogMessage::system("change the global system prompt", 6));
+    invalid.messages.push(DialogMessage::system(
+        "change the global system prompt",
+        6,
+    ));
+    let mut malformed_mailbox = valid.clone();
+    let mut malformed_notice = DialogMessage::system("not a valid mailbox notice", 6);
+    malformed_notice
+        .extra
+        .insert("mailbox_from".to_string(), json!(42));
+    malformed_mailbox.messages.push(malformed_notice);
 
-    let error = provider.complete(&scope, &invalid).await.expect_err("reject suffix");
-    assert_external_error_contains(&error, "changes the system prompt");
-    let error = match provider.stream(&scope, &invalid).await {
-        Err(error) => error,
-        Ok(_) => panic!("stream dispatched with a changed system suffix"),
-    };
-    assert_external_error_contains(&error, "changes the system prompt");
+    for invalid in [&invalid, &malformed_mailbox] {
+        let error = provider
+            .complete(&scope, invalid)
+            .await
+            .expect_err("reject suffix");
+        assert_external_error_contains(&error, "changes the system prompt");
+        let error = match provider.stream(&scope, invalid).await {
+            Err(error) => error,
+            Ok(_) => panic!("stream dispatched with a changed system suffix"),
+        };
+        assert_external_error_contains(&error, "changes the system prompt");
+    }
     assert_eq!(server.request_count(), 0);
 
     provider.complete(&scope, &valid).await.expect("empty system suffix is not folded");
@@ -1477,7 +1509,7 @@ async fn max_tokens_preserves_partial_answer_without_tool_calls_or_native_state(
 }
 
 #[tokio::test]
-async fn native_stream_rejects_unknown_content_block_mutations() {
+async fn native_stream_rejects_unknown_content_block_mutations_for_automatic_identity() {
     let with_mutation = |mutation| {
         vec![
             block_start(0, json!({"type": "text", "text": ""})),
@@ -1488,11 +1520,11 @@ async fn native_stream_rejects_unknown_content_block_mutations() {
     };
     let unknown = block_delta(0, json!({"type": "future_delta", "value": "opaque"}));
     let extra_field = block_delta(0, json!({"type": "text_delta", "text": "", "extra": "opaque"}));
-    let plain = with_mutation(unknown.clone());
+    let automatic_mutation = with_mutation(unknown.clone());
     let server = MockServer::start(vec![
         Reply::sse(with_mutation(unknown)),
         Reply::sse(with_mutation(extra_field)),
-        Reply::sse(plain),
+        Reply::sse(automatic_mutation),
     ])
     .await;
     let env = env();
@@ -1506,15 +1538,81 @@ async fn native_stream_rejects_unknown_content_block_mutations() {
         assert!(stream.next().await.is_none());
     }
 
-    let plain = provider(&server, &env);
-    let mut stream = plain.stream(&scope, &request).await.expect("start plain stream");
-    let LlmStreamEvent::Completed(response) =
-        stream.next().await.expect("terminal event").expect("plain stream")
-    else {
-        panic!("expected Completed without native replay");
-    };
-    assert!(!response.message.extra.contains_key(PROVIDER_CONTINUATION_KEY));
+    let automatic = provider(&server, &env);
+    let mut stream = automatic
+        .stream(&scope, &request)
+        .await
+        .expect("start automatic native stream");
+    let error = stream
+        .next()
+        .await
+        .expect("terminal error")
+        .expect_err("automatic identity rejects unknown mutation");
+    assert_external_error_contains(&error, "unsupported native content-block mutation");
     assert!(stream.next().await.is_none());
+}
+
+#[tokio::test]
+async fn native_responses_reject_credential_echoes_in_extension_fields() {
+    let echoed_secret = "sk-ant-loopback";
+    let response_content = json!([{
+        "type": "text",
+        "text": "safe answer",
+        "vendor_extension": {"nested": [echoed_secret]},
+    }]);
+    let server = MockServer::start(vec![
+        Reply::json(json!({
+            "content": response_content.clone(),
+            "stop_reason": "end_turn",
+        })),
+        Reply::sse(vec![
+            block_start(0, response_content[0].clone()),
+            block_stop(0),
+            data_frame(json!({"type": "message_stop"})),
+        ]),
+    ])
+    .await;
+    let env = env();
+    let provider = provider(&server, &env);
+    let scope = Scope::new_root(ConfigDocument::new());
+
+    let complete_error = provider
+        .complete(&scope, &request(0))
+        .await
+        .expect_err("native complete must reject echoed dispatch credentials");
+    match complete_error {
+        CoreError::External { message, .. } => {
+            assert!(!message.contains(echoed_secret));
+        }
+        other => panic!("expected a credential-echo rejection, got {other:?}"),
+    }
+
+    let mut stream = provider
+        .stream(&scope, &request(0))
+        .await
+        .expect("start stream");
+    let mut stream_error = None;
+    while let Some(event) = stream.next().await {
+        match event {
+            Err(error) => {
+                stream_error = Some(error);
+                break;
+            }
+            Ok(LlmStreamEvent::Completed(_)) => {
+                panic!("native stream exposed an echoed dispatch credential")
+            }
+            Ok(_) => {}
+        }
+    }
+    let stream_error = stream_error.expect("native stream rejects echoed dispatch credentials");
+    match stream_error {
+        CoreError::External { message, .. } => {
+            assert!(!message.contains(echoed_secret));
+        }
+        other => panic!("expected a credential-echo rejection, got {other:?}"),
+    }
+    assert!(stream.next().await.is_none());
+    assert_eq!(server.request_count(), 2);
 }
 
 #[tokio::test]
@@ -1534,8 +1632,9 @@ async fn invalid_native_continuations_and_tool_pairs_fail_before_http() {
         json!({"version": 1}),
     );
 
-    let mut missing_continuation = valid.clone();
-    missing_continuation.messages[assistant_index]
+    let mut missing_active_continuation = valid.clone();
+    missing_active_continuation.messages.pop();
+    missing_active_continuation.messages[assistant_index]
         .extra
         .remove(PROVIDER_CONTINUATION_KEY);
     let mut wrong_source = valid.clone();
@@ -1581,7 +1680,7 @@ async fn invalid_native_continuations_and_tool_pairs_fail_before_http() {
         .insert(TOOL_RESULT_IS_ERROR_KEY.to_string(), json!("true"));
 
     let invalid_requests = [
-        ("missing continuation", missing_continuation),
+        ("missing active continuation", missing_active_continuation),
         ("malformed envelope", malformed),
         ("wrong source", wrong_source),
         ("wrong model", wrong_model),
@@ -1609,13 +1708,21 @@ async fn invalid_native_continuations_and_tool_pairs_fail_before_http() {
             !message.contains("redacted-private"),
             "{label}: redacted payload leaked"
         );
+        let stream_error = match scoped_provider.stream(&scope, &invalid).await {
+            Err(error) => error,
+            Ok(_) => panic!("{label}: invalid continuation dispatched a stream"),
+        };
+        assert!(
+            matches!(stream_error, CoreError::External { .. }),
+            "{label}: expected CoreError::External, got {stream_error:?}"
+        );
         assert_eq!(server.request_count(), 0, "{label}: dispatched HTTP request");
     }
-    let legacy_provider = provider(&server, &env);
-    let error = legacy_provider
+    let automatic_provider = provider(&server, &env);
+    let error = automatic_provider
         .complete(&scope, &valid)
         .await
-        .expect_err("continuation without configured scope must fail closed");
+        .expect_err("a foreign native scope must fail closed");
     assert!(matches!(error, CoreError::External { .. }));
     assert_eq!(server.request_count(), 0);
 }
@@ -1640,30 +1747,347 @@ async fn legacy_tool_result_without_error_marker_replays_as_success() {
     let body = server.requests()[0].json();
     assert_eq!(body["messages"][2]["content"][0]["is_error"], json!(false));
 }
+#[tokio::test]
+async fn settled_ordinary_tool_history_replays_without_native_metadata() {
+    let server = MockServer::start(vec![
+        Reply::json(json!({
+            "content": [{"type": "text", "text": "complete"}],
+            "stop_reason": "end_turn",
+        })),
+        Reply::sse(vec![
+            block_start(0, json!({"type": "text", "text": ""})),
+            block_delta(0, json!({"type": "text_delta", "text": "stream"})),
+            block_stop(0),
+            data_frame(json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}})),
+            data_frame(json!({"type": "message_stop"})),
+        ]),
+    ])
+    .await;
+    let env = env();
+    let provider = provider(&server, &env);
+    let scope = Scope::new_root(ConfigDocument::new());
+    let mut request = request(0);
+    let call = ToolCallRequest {
+        id: "call_ordinary".to_string(),
+        name: "shell".to_string(),
+        arguments: Map::from_iter([("cmd".to_string(), json!("ls"))]),
+    };
+    let mut assistant =
+        DialogMessage::assistant("ordinary assistant answer", vec![call], 3);
+    assistant
+        .extra
+        .insert(THINKING_DISPLAY_KEY.to_string(), json!("display-only reasoning"));
+    request.messages.push(assistant);
+    request.messages.push(DialogMessage::tool_result(
+        &ToolCallResult {
+            call_id: "call_ordinary".to_string(),
+            name: "shell".to_string(),
+            output: "ordinary tool output".to_string(),
+            is_error: true,
+            truncated: false,
+        },
+        4,
+    ));
+    request
+        .messages
+        .push(DialogMessage::user("continue after the settled exchange", 5));
+
+    provider
+        .complete(&scope, &request)
+        .await
+        .expect("complete with settled ordinary tool history");
+    let mut stream = provider
+        .stream(&scope, &request)
+        .await
+        .expect("stream with settled ordinary tool history");
+    while let Some(event) = stream.next().await {
+        event.expect("stream settled ordinary tool history");
+    }
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2);
+    for recorded in requests {
+        let body = recorded.json();
+        let messages = body["messages"].as_array().expect("wire messages");
+        let assistant = messages
+            .iter()
+            .find(|message| message["role"] == "assistant")
+            .expect("reconstructed assistant message");
+        assert_eq!(
+            assistant["content"][0],
+            json!({"type": "text", "text": "ordinary assistant answer"})
+        );
+        assert_eq!(
+            assistant["content"][1],
+            json!({
+                "type": "tool_use",
+                "id": "call_ordinary",
+                "name": "shell",
+                "input": {"cmd": "ls"},
+            })
+        );
+        let blocks: Vec<_> = messages
+            .iter()
+            .flat_map(|message| message["content"].as_array().into_iter().flatten())
+            .collect();
+        assert!(blocks.iter().any(|block| {
+            block["type"] == "tool_result"
+                && block["tool_use_id"] == "call_ordinary"
+                && block["content"] == "ordinary tool output"
+                && block["is_error"] == true
+        }));
+        assert!(blocks.iter().all(|block| block["type"] != "thinking"));
+        assert!(!body.to_string().contains("display-only reasoning"));
+    }
+}
 
 #[tokio::test]
-async fn prior_tool_call_history_without_scope_fails_before_http_complete() {
+async fn mailbox_notices_keep_position_in_native_and_settled_tool_history() {
+    let response = || {
+        Reply::json(json!({
+            "content": [{"type": "text", "text": "continued turn"}],
+            "stop_reason": "end_turn",
+        }))
+    };
+    let stream_response = || {
+        Reply::sse(vec![
+            block_start(0, json!({"type": "text", "text": ""})),
+            block_delta(0, json!({"type": "text_delta", "text": "continued turn"})),
+            block_stop(0),
+            data_frame(json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}})),
+            data_frame(json!({"type": "message_stop"})),
+        ])
+    };
+    let server = MockServer::start(vec![
+        response(),
+        stream_response(),
+        response(),
+        stream_response(),
+    ])
+    .await;
+    let env = env();
+    let provider = provider_with_scope(&server, &env, "anthropic-account-a");
+    let scope = Scope::new_root(ConfigDocument::new());
+    let mailbox_notice = || {
+        let mut notice = DialogMessage::system("mailbox payload", 7);
+        notice
+            .extra
+            .insert("mailbox_from".to_string(), json!("session.agent-peer"));
+        notice.extra.insert(
+            "mailbox_kind".to_string(),
+            json!("agent.mailbox.message"),
+        );
+        notice
+            .extra
+            .insert("mailbox_to".to_string(), json!("session.agent-0"));
+        notice
+    };
+
+    let mut native_request = request(0);
+    let native_assistant = native_assistant(&native_request, "anthropic-account-a");
+    let native_payload = native_assistant.extra[PROVIDER_CONTINUATION_KEY]["payload"].clone();
+    native_request.messages.push(native_assistant);
+    native_request.messages.push(DialogMessage::tool_result(
+        &ToolCallResult {
+            call_id: "toolu-validation".to_string(),
+            name: "shell".to_string(),
+            output: "native tool output".to_string(),
+            is_error: true,
+            truncated: false,
+        },
+        6,
+    ));
+    native_request.messages.push(mailbox_notice());
+    native_request.messages.push(DialogMessage::assistant(
+        "assistant after mailbox",
+        Vec::new(),
+        8,
+    ));
+    native_request
+        .messages
+        .push(DialogMessage::user("continue after mailbox", 9));
+
+    let mut ordinary_request = request(0);
+    ordinary_request.messages.push(DialogMessage::assistant(
+        "ordinary assistant answer",
+        vec![ToolCallRequest {
+            id: "call_ordinary_mailbox".to_string(),
+            name: "shell".to_string(),
+            arguments: Map::from_iter([("cmd".to_string(), json!("pwd"))]),
+        }],
+        5,
+    ));
+    ordinary_request.messages.push(DialogMessage::tool_result(
+        &ToolCallResult {
+            call_id: "call_ordinary_mailbox".to_string(),
+            name: "shell".to_string(),
+            output: "ordinary tool output".to_string(),
+            is_error: false,
+            truncated: false,
+        },
+        6,
+    ));
+    ordinary_request.messages.push(mailbox_notice());
+    ordinary_request.messages.push(DialogMessage::assistant(
+        "assistant after mailbox",
+        Vec::new(),
+        8,
+    ));
+    ordinary_request
+        .messages
+        .push(DialogMessage::user("continue after mailbox", 9));
+
+    let complete = provider
+        .complete(&scope, &native_request)
+        .await
+        .expect("complete with native mailbox history");
+    assert_eq!(complete.message.content, "continued turn");
+    let mut native_stream = provider
+        .stream(&scope, &native_request)
+        .await
+        .expect("stream with native mailbox history");
+    let mut native_streamed = None;
+    while let Some(event) = native_stream.next().await {
+        if let LlmStreamEvent::Completed(response) = event.expect("native mailbox stream") {
+            native_streamed = Some(response);
+        }
+    }
+    assert_eq!(
+        native_streamed
+            .expect("native mailbox stream completed")
+            .message
+            .content,
+        "continued turn"
+    );
+
+    let complete = provider
+        .complete(&scope, &ordinary_request)
+        .await
+        .expect("complete with settled ordinary mailbox history");
+    assert_eq!(complete.message.content, "continued turn");
+    let mut ordinary_stream = provider
+        .stream(&scope, &ordinary_request)
+        .await
+        .expect("stream with settled ordinary mailbox history");
+    let mut ordinary_streamed = None;
+    while let Some(event) = ordinary_stream.next().await {
+        if let LlmStreamEvent::Completed(response) = event.expect("ordinary mailbox stream") {
+            ordinary_streamed = Some(response);
+        }
+    }
+    assert_eq!(
+        ordinary_streamed
+            .expect("ordinary mailbox stream completed")
+            .message
+            .content,
+        "continued turn"
+    );
+
+    let expected_mailbox_block = json!({
+        "type": "text",
+        "text": "[Mailbox from session.agent-peer]\nmailbox payload",
+    });
+    let expected_tool_results = [
+        json!({
+            "type": "tool_result",
+            "tool_use_id": "toolu-validation",
+            "content": "native tool output",
+            "is_error": true,
+        }),
+        json!({
+            "type": "tool_result",
+            "tool_use_id": "call_ordinary_mailbox",
+            "content": "ordinary tool output",
+            "is_error": false,
+        }),
+    ];
+    let requests = server.requests();
+    assert_eq!(requests.len(), 4);
+    for (index, recorded) in requests.iter().enumerate() {
+        let body = recorded.json();
+        assert_eq!(
+            body["system"],
+            json!("You are rcode.\n\nextra system instructions")
+        );
+        let messages = body["messages"].as_array().expect("wire messages");
+        assert_eq!(messages.len(), 5);
+        assert_eq!(messages[0]["role"], json!("user"));
+        assert_eq!(messages[0]["content"][0]["text"], json!("read the file"));
+        assert_eq!(messages[1]["role"], json!("assistant"));
+        if index < 2 {
+            assert_eq!(messages[1]["content"], native_payload);
+        } else {
+            assert_eq!(
+                messages[1]["content"],
+                json!([
+                    {"type": "text", "text": "ordinary assistant answer"},
+                    {
+                        "type": "tool_use",
+                        "id": "call_ordinary_mailbox",
+                        "name": "shell",
+                        "input": {"cmd": "pwd"},
+                    },
+                ])
+            );
+        }
+        assert_eq!(messages[2]["role"], json!("user"));
+        let result_index = if index < 2 { 0 } else { 1 };
+        assert_eq!(
+            messages[2]["content"],
+            json!([
+                expected_tool_results[result_index].clone(),
+                expected_mailbox_block.clone(),
+            ])
+        );
+        assert_eq!(messages[2]["content"][1], expected_mailbox_block);
+        assert_eq!(messages[3]["role"], json!("assistant"));
+        assert_eq!(
+            messages[3]["content"],
+            json!([{"type": "text", "text": "assistant after mailbox"}])
+        );
+        assert_eq!(messages[4]["role"], json!("user"));
+        assert_eq!(
+            messages[4]["content"],
+            json!([{"type": "text", "text": "continue after mailbox"}])
+        );
+    }
+    for request in [&native_request, &ordinary_request] {
+        let notice = request
+            .messages
+            .iter()
+            .find(|message| message.extra.contains_key("mailbox_from"))
+            .expect("stored mailbox notice");
+        assert_eq!(notice.role, Role::System);
+        assert_eq!(notice.content, "mailbox payload");
+        assert_eq!(notice.extra["mailbox_from"], json!("session.agent-peer"));
+        assert_eq!(notice.extra["mailbox_kind"], json!("agent.mailbox.message"));
+        assert_eq!(notice.extra["mailbox_to"], json!("session.agent-0"));
+    }
+}
+
+#[tokio::test]
+async fn prior_tool_call_history_requires_matching_native_envelope_complete() {
     let server = MockServer::start(vec![]).await;
     let env = env();
     let provider = provider(&server, &env);
     let scope = Scope::new_root(ConfigDocument::new());
-    let unscoped_envelope = request_with_prior_tool_exchange(0, "anthropic-account-a");
-    let mut legacy_history = unscoped_envelope.clone();
-    legacy_history.messages[2]
+    let mismatched_scope = request_with_prior_tool_exchange(0, "anthropic-account-a");
+    let mut missing_active_continuation = mismatched_scope.clone();
+    missing_active_continuation.messages[2]
         .extra
         .remove(PROVIDER_CONTINUATION_KEY);
-    legacy_history.messages[2]
+    missing_active_continuation.messages[2]
         .extra
         .insert(THINKING_DISPLAY_KEY.to_string(), json!("display only"));
 
     for (label, request) in [
-        ("unscoped continuation", unscoped_envelope),
-        ("legacy history", legacy_history),
+        ("mismatched native scope", mismatched_scope),
+        ("missing active continuation", missing_active_continuation),
     ] {
         let error = provider
             .complete(&scope, &request)
             .await
-            .expect_err("tool-call history without configured scope must fail closed");
+            .expect_err("an active tool call without a matching envelope must fail closed");
         match error {
             CoreError::External { .. } => {}
             other => panic!("{label}: expected CoreError::External, got {other:?}"),
@@ -1673,27 +2097,27 @@ async fn prior_tool_call_history_without_scope_fails_before_http_complete() {
 }
 
 #[tokio::test]
-async fn prior_tool_call_history_without_scope_fails_before_http_stream() {
+async fn prior_tool_call_history_requires_matching_native_envelope_stream() {
     let server = MockServer::start(vec![]).await;
     let env = env();
     let provider = provider(&server, &env);
     let scope = Scope::new_root(ConfigDocument::new());
-    let unscoped_envelope = request_with_prior_tool_exchange(0, "anthropic-account-a");
-    let mut legacy_history = unscoped_envelope.clone();
-    legacy_history.messages[2]
+    let mismatched_scope = request_with_prior_tool_exchange(0, "anthropic-account-a");
+    let mut missing_active_continuation = mismatched_scope.clone();
+    missing_active_continuation.messages[2]
         .extra
         .remove(PROVIDER_CONTINUATION_KEY);
-    legacy_history.messages[2]
+    missing_active_continuation.messages[2]
         .extra
         .insert(THINKING_DISPLAY_KEY.to_string(), json!("display only"));
 
     for (label, request) in [
-        ("unscoped continuation", unscoped_envelope),
-        ("legacy history", legacy_history),
+        ("mismatched native scope", mismatched_scope),
+        ("missing active continuation", missing_active_continuation),
     ] {
         let error = match provider.stream(&scope, &request).await {
             Err(error) => error,
-            Ok(_) => panic!("{label}: dispatched stream without a matching scope"),
+            Ok(_) => panic!("{label}: dispatched stream without a matching native envelope"),
         };
         match error {
             CoreError::External { .. } => {}
@@ -1704,7 +2128,7 @@ async fn prior_tool_call_history_without_scope_fails_before_http_stream() {
 }
 
 #[tokio::test]
-async fn signed_tool_exchange_without_scope_fails_closed_in_complete() {
+async fn signed_tool_exchange_uses_automatic_native_identity_in_complete() {
     let server = MockServer::start(vec![Reply::json(json!({
         "content": [
             {"type": "thinking", "thinking": "private thought", "signature": "private signature"},
@@ -1717,50 +2141,41 @@ async fn signed_tool_exchange_without_scope_fails_closed_in_complete() {
     let provider = provider(&server, &env);
     let scope = Scope::new_root(ConfigDocument::new());
 
-    let error = provider
+    let response = provider
         .complete(&scope, &request(0))
         .await
-        .expect_err("signed tool exchange without scope must fail closed");
-    let message = match error {
-        CoreError::External { message, .. } => message,
-        other => panic!("expected CoreError::External, got {other:?}"),
-    };
-    assert!(message.contains("requires native continuation scope"));
-    assert!(!message.contains("private signature"));
+        .expect("automatic identity captures signed native tool exchange");
+    assert_eq!(response.message.tool_calls[0].id, "toolu_signed");
+    assert!(response
+        .message
+        .extra
+        .contains_key(PROVIDER_CONTINUATION_KEY));
     assert_eq!(server.request_count(), 1);
 }
 
 #[tokio::test]
-async fn signed_tool_exchange_without_scope_fails_closed_in_stream() {
+async fn signed_tool_exchange_uses_automatic_native_identity_in_stream() {
     let server = MockServer::start(vec![Reply::sse(vec![
-        frame(
-            "content_block_start",
+        block_start(
+            0,
             json!({
-                "type": "content_block_start",
-                "index": 0,
-                "content_block": {
-                    "type": "thinking",
-                    "thinking": "private thought",
-                    "signature": "private signature",
-                },
+                "type": "thinking",
+                "thinking": "private thought",
+                "signature": "private signature",
             }),
         ),
-        frame(
-            "content_block_start",
+        block_start(
+            1,
             json!({
-                "type": "content_block_start",
-                "index": 1,
-                "content_block": {
-                    "type": "tool_use",
-                    "id": "toolu_signed",
-                    "name": "shell",
-                    "input": {"cmd": "ls"},
-                },
+                "type": "tool_use",
+                "id": "toolu_signed",
+                "name": "shell",
+                "input": {"cmd": "ls"},
             }),
         ),
-        frame("content_block_stop", json!({"type": "content_block_stop", "index": 0})),
-        frame("content_block_stop", json!({"type": "content_block_stop", "index": 1})),
-        frame("message_stop", json!({"type": "message_stop"})),
+        block_stop(0),
+        block_stop(1),
+        data_frame(json!({"type": "message_stop"})),
     ])])
     .await;
     let env = env();
@@ -1774,17 +2189,14 @@ async fn signed_tool_exchange_without_scope_fails_closed_in_stream() {
         Some(Ok(LlmStreamEvent::ThinkingDelta(text))) => assert_eq!(text, "private thought"),
         other => panic!("expected readable thinking delta, got {other:?}"),
     }
-    let error = match stream.next().await {
-        Some(Err(error)) => error,
-        Some(Ok(event)) => panic!("expected missing-continuation error, got {event:?}"),
-        None => panic!("stream ended before missing-continuation error"),
+    let Some(Ok(LlmStreamEvent::Completed(response))) = stream.next().await else {
+        panic!("expected completed signed native tool exchange");
     };
-    let message = match error {
-        CoreError::External { message, .. } => message,
-        other => panic!("expected CoreError::External, got {other:?}"),
-    };
-    assert!(message.contains("requires native continuation scope"));
-    assert!(!message.contains("private signature"));
+    assert_eq!(response.message.tool_calls[0].id, "toolu_signed");
+    assert!(response
+        .message
+        .extra
+        .contains_key(PROVIDER_CONTINUATION_KEY));
     assert!(stream.next().await.is_none());
     assert_eq!(server.request_count(), 1);
 }
@@ -2693,7 +3105,7 @@ async fn prompt_cache_anthropic_redirect_keeps_normal_response_and_usage() {
     )])
     .await;
     let env = env();
-    let extension = LlmProvidersExtension::with_env(env).expect("build extension");
+    let extension = LlmProvidersExtension::with_env(env.clone()).expect("build extension");
     let mut document = ConfigDocument::new();
     document.insert(
         rcode_llm_providers::CONFIG_NAMESPACE.to_string(),
@@ -2703,6 +3115,7 @@ async fn prompt_cache_anthropic_redirect_keeps_normal_response_and_usage() {
                     "kind": "anthropic",
                     "base_url": format!("{}/v1", server.base_url()),
                     "api_key_env": "MOCK_ANTHROPIC_KEY",
+                    "native_context_scope": "anthropic-explicit-account",
                     "prompt_cache": {
                         "scope": "anthropic-account",
                         "explicit_writes": true,
@@ -2744,5 +3157,37 @@ async fn prompt_cache_anthropic_redirect_keeps_normal_response_and_usage() {
         redirected_requests[0].json()
     );
     assert!(original_requests[0].json().get("cache_control").is_none());
+    let automatic_target = MockServer::start(vec![Reply::json(json!({
+        "content": [{"type": "text", "text": "must not follow redirect"}],
+        "stop_reason": "end_turn",
+    }))])
+    .await;
+    let automatic_redirect = MockServer::start(vec![Reply::json_with_headers(
+        307,
+        json!({}),
+        vec![(
+            "location".to_string(),
+            format!("{}/v1/messages", automatic_target.base_url()),
+        )],
+    )])
+    .await;
+    let automatic_provider = AnthropicProvider::new(
+        "anthropic",
+        settings(&format!("{}/v1", automatic_redirect.base_url())),
+        env.clone(),
+    )
+    .expect("build automatic-scope redirect provider");
+    let mut automatic_request = request.clone();
+    automatic_request.provider = "anthropic".to_string();
+    let error = automatic_provider
+        .complete(
+            &Scope::new_root(ConfigDocument::new()),
+            &automatic_request,
+        )
+        .await
+        .expect_err("automatic native identity disables redirects");
+    assert_external_error_contains(&error, "307");
+    assert_eq!(automatic_redirect.request_count(), 1);
+    assert_eq!(automatic_target.request_count(), 0);
     extension.shutdown(&scope).await.expect("shutdown extension");
 }

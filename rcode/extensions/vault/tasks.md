@@ -1,0 +1,21 @@
+# Vault Extension Tasks (`rcode-vault`)
+
+- [x] Add the discoverable `rcode-vault` extension crate at `extensions/vault/` with its static factory (`VEX-API-01`, `EXT-INV-02`).
+- [ ] Keep dependencies within the permitted extension boundary and do not depend on sibling implementation extensions (`EXT-INV-03`).
+- [x] Register the vault service on root `Services` during `init` and compose the extension explicitly in the chatbot and daemon presets (`VEX-API-01`, `VEX-ACC-01`).
+- [ ] Inject the resolved home directory during `init`; defer database and key-custody access until the first service call after startup validation, with no unconditional `post_init` open (`VEX-API-01`, `VEX-ACC-01`).
+- [x] Use one `redb` database at `~/.rcode/local/vault.db` with `Durability::Immediate` commits and a two-phase first-create protocol: commit a first-create marker before external provisioning, verify the private per-target custody handle, commit the authenticated ready marker only after successful provisioning, and reconcile unknown database/provider outcomes without overwriting or silently creating another key (`VEX-API-02..03`, `VEX-ACC-02..04`).
+- [ ] Durably publish new database and fallback-key parent directory entries before provisioning credentials or marking the vault ready; fail closed when these durability guarantees cannot be established (`VEX-API-02..03`, `VEX-ACC-05`).
+- [ ] Keep key custody per target and non-global, use the OS keyring with a secure file fallback only when unavailable, and fail promptly without automatic unlock or interactive prompts in non-interactive daemons (`VEX-API-03`, `VEX-ACC-04..05`).
+- [x] Encrypt values with RustCrypto authenticated records; reject modified records without returning unauthenticated bytes (`VEX-API-04`, `VEX-ACC-03`).
+- [ ] Verify versioned-record handling and ensure secret material is absent from formatting, diagnostics, and persistence (`VEX-API-04`, `VEX-ACC-03`).
+- [ ] When file fallback is used, emit one process-global best-effort warning only after startup subscriptions are installed; do not replay or wait for delivery, consumers, or dependencies (`VEX-API-03`, `VEX-ACC-04`).
+- [ ] Declare checkpoint participation in accordance with `EXT-INV-07`; Vault has no public ingress, so keep internal service admission open while producer callers drain. Ensure composition ordering makes every caller join its admitted work before Vault's `DrainObservers`; there seal internal admission and join all admitted Vault work before checkpoint capture, with no late calls from observers. Keep vault records and key material outside checkpoint payloads (`EXT-INV-07`, `CORE-API-09`).
+- [x] Add preset composition tests for the chatbot and daemon compositions (`VEX-ACC-01`).
+- [ ] Test init-time root registration with injected home, first-use activation only after startup validation, no unconditional `post_init` open, and caller/Vault drain ordering with no late observer calls (`VEX-ACC-01`, `EXT-INV-07`).
+- [x] Add CRUD and concurrency tests proving linearizable operations and `get_or_create` races, atomic `redb` updates with Immediate durability, and two-phase marker handling, including unknown commit/provision outcomes (`VEX-ACC-02`).
+- [x] Add authentication tests for modified records and invalid or mismatched private handles; prove no unauthenticated bytes are returned and interrupted first-use state is never silently reinitialized (`VEX-ACC-03`).
+- [x] Add isolated injectable-custody tests for first use, locked retry, and custody failures (`VEX-ACC-04`).
+- [ ] Test secure-file fallback warnings after startup subscriptions, per-target isolation, non-interactive failure, and warning delivery without replay or dependency waits (`VEX-ACC-04`).
+- [x] Add isolated macOS ACL-grant and abrupt-crash/reopen tests using temporary storage and injected custody (`VEX-ACC-05`, `CTR-INV-07`).
+- [ ] Verify durable parent-entry failure behavior and platform-native Windows/Linux permissions and credential access. Leave provider-identity restart behavior to later provider/preset integration (`VEX-ACC-05`).

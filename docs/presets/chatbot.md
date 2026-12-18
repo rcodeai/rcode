@@ -48,6 +48,12 @@ export OPENAI_API_KEY="your-api-key"
 
 The chatbot preset already supplies the JSONL session-store defaults (`backend = "jsonl"` and `fsync_on_append = true`), so they do not need to be repeated in this minimal example.
 
+## Local encrypted vault and macOS Keychain
+
+`rcode-chatbot` enables interactive Keychain access only on macOS when both stdin and stdout are attached to terminals. This is independent from the daemon preset, which may allow a GUI authorization prompt without a terminal check. If Keychain Access asks to authorize the executable accessing a vault item, review the named executable's identity and code signature, and authorize only that specific trusted executable; do not widen access to all applications or trust executables automatically.
+
+Redirected or piped input/output does not enable prompts; if Keychain access requires interaction, the chatbot fails closed. An enabled prompt may wait for authorization. Denied or cancelled access, a locked keychain, or another access failure does not widen the Keychain ACL or trigger file custody. File custody is permitted only when the OS credential backend is confirmed unavailable. In that case, the vault emits `vault.key_file_fallback`; copying both `vault.db` and `vault.key` defeats protection.
+
 ## Slash commands
 
 | Command | Action |
@@ -97,6 +103,8 @@ For covered actions, Plain and TUI render each safe `operation.message` as a glo
 ```
 
 The labels are client-side presentation; every subscriber receives the same event. The CLI compares `source_id` locally only to label its own source, never to authorize, filter, or deduplicate messages. Keep each message as a separate notice. Summaries omit private input, configuration values, and raw errors (`CTR-EVT-02/03`, `PROTO-API-03/12`, `CLI-API-03`).
+
+When the vault confirms that the OS credential service is unavailable and uses its private key file, it attempts a best-effort global notice with kind `vault.key_file_fallback`, status `partial`, internal source, and no operation ID. The notice warns that copying both `vault.db` and `vault.key` defeats protection. TUI `hidden_notifications` can hide its display, but does not suppress Plain output or delivery.
 
 An operation notice and `activity.completed` describe an outcome, not state. For example, `/new` does not establish session state or focus: the CLI updates those only after accepting the matching authoritative `session.created` event. A direct operation result is independent and is not printed as a second action notice. Queries, previews, and pre-admission feedback remain private/direct (`CTR-EVT-03`, `PROTO-API-08/12`).
 

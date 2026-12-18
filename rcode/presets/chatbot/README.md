@@ -4,6 +4,14 @@
 
 The plain line-oriented CLI is enabled by default. TUI support is opt-in with `--features tui`, which forwards the feature to `rcode-frontend-cli`.
 
+## Local encrypted vault
+
+The preset discovers `rcode-vault` and replaces its zero-argument factory instance before engine initialization with `VaultExtension::new(home)`, using the process home (`HOME` on Unix, `USERPROFILE` on Windows). The extension registers the typed service at startup but does not create or open storage until the first vault operation. It uses one `redb` database at `~/.rcode/local/vault.db`; existing provider `api_key` configuration is not imported or migrated.
+
+Master-key custody prefers the noninteractive OS credential service. A private `~/.rcode/local/vault.key` is permitted only when the OS credential backend is confirmed unavailable; locked, denied, cancelled, timed-out, or failed access does not trigger fallback. File custody emits the best-effort `vault.key_file_fallback` operation message and a value-free diagnostic warning. Copying both `vault.db` and `vault.key` defeats the file-custody protection.
+
+The encrypted database protects a database copy that is separated from its key. It does not hide record counts, approximate sizes, or update patterns, and does not provide rollback detection, whole-record deletion detection, or secure deletion. It does not protect against a compromised process or local account.
+
 ## Configuration and checkpoints
 
 Before initialization, the preset registers one `PresetDefaults` service containing only `session_store.backend = "jsonl"` and `session_store.fsync_on_append = true`. It omits `data_dir`, allowing user TOML and `RCODE__*` environment overrides to take precedence.
@@ -52,6 +60,26 @@ When available, reload notices may include a generic, value-free hint only when 
 If a composition omits the configuration loader, `/config show` can display only built-in defaults explicitly attested by their owners. Status, editing, and saving are unavailable; there is no raw-snapshot fallback. `/config` is the shared command used by both the CLI and the daemon's command APIs, not a CLI-only facility.
 
 The CLI keeps submitted `/config` input—including malformed or ambiguous command prefixes—out of its own echo, history, logs, generic output hooks, and events. This boundary does not hide the live draft while it is being typed and does not protect terminal-emulator, shell, or operating-system input/history.
+
+## Operation message IDs
+
+The TUI's `[frontend.cli].hidden_notifications` setting filters only displayed operation messages: entries are case-sensitive exact IDs or a single terminal `*` prefix, and filtering does not affect Plain output or delivery. The stable `operation.message.kind` IDs (`PROTO-API-12`) are:
+
+```text
+session.create
+session.close
+session.delete
+session.model.update
+config.reload
+config.set
+config.unset
+config.save
+subagent.failed
+subagent.cancelled
+subagent.max_iterations
+model.catalog.refresh
+vault.key_file_fallback
+```
 
 ## Build
 

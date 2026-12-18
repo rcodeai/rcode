@@ -93,6 +93,7 @@ pub(crate) fn validate_tool_call_ids(
 /// Empty/whitespace argument text (common for zero-argument tools) maps to an empty object.
 /// Explicit JSON `null` and every other non-object JSON value return `CoreError::External`
 /// (`LLM-API-03`).
+#[cfg(any(feature = "openai", feature = "openai-compat"))]
 pub(crate) fn parse_arguments_json(
     provider_id: &str,
     tool_name: &str,
@@ -112,6 +113,7 @@ pub(crate) fn parse_arguments_json(
 /// Converts an already-parsed, explicitly supplied provider argument value into a structured
 /// object. Missing values are handled by callers as an empty object; explicit `null` is a
 /// non-object JSON value and is rejected (`LLM-API-03`).
+#[cfg(any(feature = "openai", feature = "openai-compat"))]
 pub(crate) fn arguments_from_value(
     provider_id: &str,
     tool_name: &str,
@@ -126,6 +128,7 @@ pub(crate) fn arguments_from_value(
     }
 }
 
+#[cfg(any(feature = "openai", feature = "anthropic", feature = "openai-compat"))]
 pub(crate) fn json_kind(value: &Value) -> &'static str {
     match value {
         Value::Null => "null",

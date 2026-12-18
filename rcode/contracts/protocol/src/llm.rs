@@ -188,10 +188,6 @@ struct NativeContinuationRequestPrefix<'a> {
     system_prompt: &'a Option<String>,
     messages: Vec<NativeContinuationMessagePrefix<'a>>,
     tools: &'a [ToolDefinition],
-    temperature: &'a Option<f32>,
-    max_tokens: &'a Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    thinking_level: Option<&'a ThinkingLevel>,
     #[serde(skip_serializing_if = "Option::is_none")]
     extra: Option<NativeContinuationExtra<'a>>,
 }
@@ -297,9 +293,6 @@ pub fn native_continuation_prefix_bytes(
         system_prompt: &effective_request.system_prompt,
         messages,
         tools: &effective_request.tools,
-        temperature: &effective_request.temperature,
-        max_tokens: &effective_request.max_tokens,
-        thinking_level: effective_request.thinking_level.as_ref(),
         extra,
     };
     let projection = serde_json::to_value(projection)
@@ -307,7 +300,7 @@ pub fn native_continuation_prefix_bytes(
     let projection = canonicalize_native_continuation_json(projection);
 
     let mut bytes = Vec::new();
-    bytes.extend_from_slice(b"rcode.provider-continuation.prefix.v1\0");
+    bytes.extend_from_slice(b"rcode.provider-continuation.prefix.v2\0");
     serde_json::to_writer(&mut bytes, &projection)
         .map_err(NativeContinuationPrefixError::Serialization)?;
     Ok(bytes)
@@ -320,7 +313,7 @@ pub fn native_continuation_prefix_bytes(
 pub trait LlmProvider: Send + Sync {
     fn id(&self) -> &str;
     /// Synchronous, object-safe capability query. The default keeps legacy providers opted out.
-    fn native_continuation(&self) -> Option<&NativeContinuationCapability> {
+    fn native_continuation(&self) -> Option<NativeContinuationCapability> {
         None
     }
     async fn complete(&self, scope: &Scope, req: &LlmRequest) -> CoreResult<LlmResponse>;
@@ -672,17 +665,18 @@ impl ProviderRegistry {
         scope: &Scope,
         provider_id: Option<&str>,
     ) -> CoreResult<ModelCatalogSnapshot> {
-        let (enabled, producer) = {
+        let producer = {
             let state = self
                 .inner
                 .state
                 .read()
                 .unwrap_or_else(PoisonError::into_inner);
-            (
-                enabled_providers_from_state(&state),
-                provider_catalog_weak(&state).and_then(|producer| producer.upgrade()),
-            )
+            provider_catalog_weak(&state).and_then(|producer| producer.upgrade())
         };
+        if let Some(producer) = &producer {
+            producer.prepare_refresh(scope, provider_id).await?;
+        }
+        let enabled = self.enabled_providers();
         let expected_provider = provider_id.and_then(|id| {
             enabled
                 .iter()

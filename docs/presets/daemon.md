@@ -18,6 +18,12 @@ cargo run --release --manifest-path presets/daemon/Cargo.toml
 
 The default configuration file is `~/.rcode/shared/config.toml` (`$HOME/.rcode/shared/config.toml` on Unix; `%USERPROFILE%\.rcode\shared\config.toml` on Windows). If it is missing and no explicit path selector is set, startup creates the parent directories and a comment-only starter without overwriting an existing file. If home lookup or creation fails, startup logs a warning and continues without a config file using preset/built-in defaults. `RCODE_CONFIG` is the highest-priority selector and overrides the default; a missing file selected explicitly (including via `RCODE__CONFIG_LOADER__PATH` or preset-supplied `config_loader.path`) fails startup rather than being created. See the [configuration overview](/configuration/) for the complete selector order.
 
+## Vault and macOS Keychain
+
+On macOS, the daemon enables GUI Keychain authorization independently of terminal attachment. Keychain Access may ask to authorize the executable accessing a vault item. Review the named executable's identity and code signature, and authorize only that specific trusted executable; do not widen access to all applications or trust executables automatically. The daemon can display this prompt without an interactive terminal, so a pending authorization can block access in a headless deployment.
+
+Denied or cancelled access, a locked keychain, or another access failure remains fail-closed: it does not widen the Keychain ACL or trigger file custody. A private key file is permitted only when the OS credential backend is confirmed unavailable; denial is not evidence of unavailability. If file custody is used, the daemon emits the best-effort `vault.key_file_fallback` global notification; copying both `vault.db` and `vault.key` defeats protection.
+
 ## Transports
 
 Choose the transport with `frontend.daemon.transport` as described in the [frontend daemon configuration](/configuration/frontend-daemon):
@@ -273,6 +279,8 @@ Request this topic explicitly with `global: true`. This example selects only `op
 ```
 
 Each subscribed client receives the same event, including the originating `source_id`; it compares that value locally with its own acknowledgement value if it wants to label its UI. The server does not personalize the event, send an `is_self` field, or use source identity for authorization. Subscription still requires an explicit selector. Delivery is best-effort and has no replay (`CTR-EVT-02/03`, `PROTO-API-03/12`, `DMN-API-03`).
+
+If the vault confirms that the OS credential service is unavailable and uses its private key file, it attempts a best-effort global `operation.message` with kind `vault.key_file_fallback`, status `partial`, source `internal`, no operation ID, and a safe warning that copying both vault files defeats protection. Subscribe explicitly before it occurs; the daemon does not replay it to late subscribers.
 
 **Submit a turn**
 

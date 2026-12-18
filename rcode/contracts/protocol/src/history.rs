@@ -9,6 +9,21 @@ use crate::{
 use serde_json::Value;
 use std::collections::HashSet;
 
+/// Returns the first message in the active suffix of unsettled assistant tool batches.
+///
+/// A user message or an assistant message without tool calls settles preceding history.
+/// This helper does not validate tool-call/result pairing; callers must validate history
+/// separately with `validate_tool_history`.
+pub fn active_tool_history_start(messages: &[DialogMessage]) -> usize {
+    messages
+        .iter()
+        .rposition(|message| {
+            message.role == Role::User
+                || (message.role == Role::Assistant && message.tool_calls.is_empty())
+        })
+        .map_or(0, |index| index + 1)
+}
+
 /// Validates the structure of persisted assistant tool-call batches and their results.
 pub fn validate_tool_history(messages: &[DialogMessage]) -> Result<(), String> {
     let mut index = 0usize;

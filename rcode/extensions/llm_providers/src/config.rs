@@ -4,7 +4,9 @@
 
 use crate::CONFIG_NAMESPACE;
 use rcode_core::{CoreError, CoreResult, DurationResolver, DurationUnit};
-use secrecy::{ExposeSecret, SecretString};
+use secrecy::SecretString;
+#[cfg(any(feature = "openai", feature = "anthropic", feature = "openai-compat", test))]
+use secrecy::ExposeSecret;
 use serde::de::{self, MapAccess, Visitor};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -60,6 +62,7 @@ impl fmt::Debug for ApiKeySource {
 
 impl ApiKeySource {
     /// Returns the environment-variable name backing this source, when any.
+    #[cfg(any(feature = "openai", feature = "anthropic", feature = "openai-compat", test))]
     pub(crate) fn env_name(&self) -> Option<&str> {
         match self {
             Self::Env(name) => Some(name),
@@ -71,6 +74,7 @@ impl ApiKeySource {
     /// Materializes the credential value for the `Authorization`/`x-api-key` header.
     ///
     /// The returned string is request-scoped and is never logged, formatted, or serialized.
+    #[cfg(any(feature = "openai", feature = "anthropic", feature = "openai-compat", test))]
     pub(crate) fn resolve(&self, env: &dyn EnvSource) -> Option<String> {
         match self {
             Self::Env(name) => env.get(name),

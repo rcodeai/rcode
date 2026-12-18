@@ -8,11 +8,11 @@ description = "Pure-Rust rustls LLM provider adapters (OpenAI, Anthropic, OpenAI
 [features]
 default = ["openai", "anthropic", "openai-compat"]
 # OpenAI Responses API adapter (`kind = "openai"`, `LLM-API-01`).
-openai = []
+openai = ["dep:getrandom", "dep:hmac", "dep:rcode-vault-contract", "dep:zeroize"]
 # Anthropic Messages API adapter (`kind = "anthropic"`, `LLM-API-01`).
-anthropic = []
+anthropic = ["dep:getrandom", "dep:hmac", "dep:rcode-vault-contract", "dep:zeroize"]
 # OpenAI-compatible Chat Completions and DeepSeek Responses adapters (`LLM-API-01`).
-openai-compat = []
+openai-compat = ["dep:getrandom", "dep:hmac", "dep:rcode-vault-contract", "dep:zeroize"]
 
 [dependencies]
 rcode-config-contract = { path = "../../contracts/config" }
@@ -28,6 +28,10 @@ serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 # Native continuation request-prefix fingerprints (`PROTO-API-05`).
 sha2 = { workspace = true }
+getrandom = { workspace = true, optional = true }
+hmac = { workspace = true, optional = true }
+rcode-vault-contract = { path = "../../contracts/vault", optional = true }
+zeroize = { workspace = true, optional = true }
 secrecy = { workspace = true }
 async-trait = { workspace = true }
 tracing = { workspace = true }

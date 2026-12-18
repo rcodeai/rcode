@@ -7,6 +7,7 @@
 - [Shared Protocol (`rcode-protocol`)](contracts/protocol/tasks.md)
 - [Shared Configuration Contract (`rcode-config-contract`)](contracts/config/tasks.md)
 - [Shared Command Contract (`rcode-command-contract`)](contracts/command/tasks.md)
+- [Vault Contract (`rcode-vault-contract`)](contracts/vault/tasks.md)
 - [Checkpoint Support (`rcode-checkpoint-support`)](checkpoint_support/tasks.md)
 - [Agent Runtime (`rcode-agent-runtime`)](extensions/agent_runtime/tasks.md)
 - [Session Store (`rcode-session-store`)](extensions/session_store/tasks.md)
@@ -16,6 +17,7 @@
 - [CLI / TUI Frontend (`rcode-frontend-cli`)](extensions/frontend_cli/tasks.md)
 - [Daemon Frontend (`rcode-frontend-daemon`)](extensions/frontend_daemon/tasks.md)
 - [Observability (`rcode-observability`)](extensions/observability/tasks.md)
+- [Local Vault (`rcode-vault`)](extensions/vault/tasks.md)
 
 ## Workspace & Architecture
 

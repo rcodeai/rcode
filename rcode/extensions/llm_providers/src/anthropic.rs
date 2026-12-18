@@ -3,21 +3,22 @@
 //! Spec: LLM-API-01, LLM-API-03, LLM-ACC-02, LLM-ACC-03
 
 use crate::config::{EnvSource, PromptCacheConfig, ProviderSettings};
+use crate::native_scope::{NativeBinding, NativeKey};
 use crate::schema::{json_kind, map_finish_reason, tool_json_schema, validate_tool_call_ids};
 use crate::sse::{stream_response, Assembled, AssembledDelta, SseAssembler, SseEvent};
 use crate::transport::{
     list_anthropic_models, AuthStyle, BuiltinModelDiscovery, DiscoveryCredential,
-    ObservedHttpClient, RedirectMode, WireClient,
+    DispatchCredential, ObservedHttpClient, RedirectMode, WireClient,
 };
 use crate::{external, now_ms};
 use rcode_core::{CoreResult, Scope};
 use rcode_protocol::{
-    native_continuation_prefix_bytes, DialogMessage, LlmEventStream, LlmPromptCacheResponse,
-    LlmPromptCacheStream, LlmProvider, LlmRequest, LlmResponse, NativeContinuationCapability,
-    NativeContinuationDialect, PromptCacheCandidate, PromptCacheContext,
-    PromptCacheStreamCandidate, PromptCacheStrategy, Role, ThinkingLevel, TokenMeasurements,
-    TokenUsage, ToolCallRequest, PROVIDER_CONTINUATION_KEY, TOOL_RESULT_IS_ERROR_KEY,
-    ProviderModelInfo,
+    active_tool_history_start, native_continuation_prefix_bytes, DialogMessage, LlmEventStream,
+    LlmPromptCacheResponse, LlmPromptCacheStream, LlmProvider, LlmRequest, LlmResponse,
+    NativeContinuationCapability, NativeContinuationDialect, PromptCacheCandidate,
+    PromptCacheContext, PromptCacheStreamCandidate, PromptCacheStrategy, Role, ThinkingLevel,
+    TokenMeasurements, TokenUsage, ToolCallRequest, PROVIDER_CONTINUATION_KEY,
+    TOOL_RESULT_IS_ERROR_KEY, ProviderModelInfo,
 };
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -58,7 +59,7 @@ fn supports_anthropic_prompt_cache(model: &str) -> bool {
 /// Anthropic Messages API provider (`LLM-API-01`).
 pub struct AnthropicProvider {
     wire: WireClient,
-    native_continuation: Option<NativeContinuationCapability>,
+    native_binding: NativeBinding,
 }
 
 impl AnthropicProvider {
@@ -74,7 +75,7 @@ impl AnthropicProvider {
                 error.without_url()
             ))
         })?;
-        Self::with_client(client, provider_id, settings, env, None)
+        Self::with_client(client, provider_id, settings, env, None, None)
     }
 
     /// Builds a provider over an existing shared client (used by the extension).
@@ -84,14 +85,13 @@ impl AnthropicProvider {
         settings: ProviderSettings,
         env: Arc<dyn EnvSource>,
         prompt_cache: Option<PromptCacheConfig>,
+        native_key: Option<Arc<NativeKey>>,
     ) -> CoreResult<Self> {
-        let native_continuation = settings
-            .native_context_scope
-            .clone()
-            .map(|scope| NativeContinuationCapability {
-                dialect: NativeContinuationDialect::AnthropicMessages,
-                scope,
-            });
+        let native_binding = NativeBinding::new(
+            NativeContinuationDialect::AnthropicMessages,
+            settings.native_context_scope.clone(),
+            native_key,
+        )?;
         let wire = WireClient::new(
             client,
             provider_id.into(),
@@ -104,13 +104,24 @@ impl AnthropicProvider {
         .with_prompt_cache(prompt_cache, Some(("api.anthropic.com", "/v1/messages")))?;
         Ok(Self {
             wire,
-            native_continuation,
+            native_binding,
         })
     }
+    #[cfg(test)]
     fn prepare_request(
         &self,
         req: &LlmRequest,
         stream: bool,
+    ) -> CoreResult<PreparedAnthropicRequest> {
+        let capability = self.native_binding.current(&self.wire);
+        self.prepare_request_with_capability(req, stream, capability.as_ref())
+    }
+
+    fn prepare_request_with_capability(
+        &self,
+        req: &LlmRequest,
+        stream: bool,
+        capability: Option<&NativeContinuationCapability>,
     ) -> CoreResult<PreparedAnthropicRequest> {
         let cache_control = self.wire.cache_control_enabled()
             && self
@@ -122,7 +133,7 @@ impl AnthropicProvider {
             req,
             stream,
             self.wire.provider_id(),
-            self.native_continuation(),
+            capability,
             cache_control,
         )?;
         Ok(PreparedAnthropicRequest {
@@ -156,7 +167,10 @@ impl AnthropicProvider {
         scope: &Scope,
         req: &LlmRequest,
     ) -> CoreResult<(LlmResponse, bool)> {
-        let prepared = self.prepare_request(req, false)?;
+        let credential = self.wire.resolve_dispatch()?;
+        let capability = self.native_binding.capability(&self.wire, &credential);
+        let prepared =
+            self.prepare_request_with_capability(req, false, Some(&capability))?;
         let PreparedAnthropicRequest {
             body,
             native_continuation,
@@ -165,6 +179,8 @@ impl AnthropicProvider {
         let provider_id = self.wire.provider_id();
         self.wire
             .send_json_with_redirect_mode(
+                &credential,
+                self.native_binding.automatic(),
                 scope,
                 req,
                 &body,
@@ -173,7 +189,7 @@ impl AnthropicProvider {
                 |bytes| {
                     let value: Value = serde_json::from_slice(bytes)
                         .map_err(|_| external(format!("{provider_id} returned invalid JSON")))?;
-                    parse_message(provider_id, native_continuation.as_ref(), value)
+                    parse_message(provider_id, native_continuation.as_ref(), &credential, value)
                 },
             )
             .await
@@ -184,7 +200,10 @@ impl AnthropicProvider {
         scope: &Scope,
         req: &LlmRequest,
     ) -> CoreResult<(LlmEventStream, bool)> {
-        let prepared = self.prepare_request(req, true)?;
+        let credential = self.wire.resolve_dispatch()?;
+        let capability = self.native_binding.capability(&self.wire, &credential);
+        let prepared =
+            self.prepare_request_with_capability(req, true, Some(&capability))?;
         let PreparedAnthropicRequest {
             body,
             native_continuation,
@@ -194,6 +213,8 @@ impl AnthropicProvider {
         let (response, dispatched_at) = self
             .wire
             .send_stream_with_redirect_mode(
+                &credential,
+                self.native_binding.automatic(),
                 scope,
                 req,
                 &body,
@@ -207,7 +228,11 @@ impl AnthropicProvider {
             self.wire.provider_id().to_string(),
             response,
             idle_timeout_ms,
-            AnthropicAssembler::new(self.wire.provider_id().to_string(), native_continuation),
+            AnthropicAssembler::new(
+                self.wire.provider_id().to_string(),
+                native_continuation,
+                credential.clone(),
+            ),
             dispatched_at,
         );
         Ok((stream, response_matches_endpoint))
@@ -241,8 +266,8 @@ impl LlmProvider for AnthropicProvider {
             .await
     }
 
-    fn native_continuation(&self) -> Option<&NativeContinuationCapability> {
-        self.native_continuation.as_ref()
+    fn native_continuation(&self) -> Option<NativeContinuationCapability> {
+        self.native_binding.current(&self.wire)
     }
 
     async fn complete(&self, scope: &Scope, req: &LlmRequest) -> CoreResult<LlmResponse> {
@@ -375,12 +400,24 @@ fn request_body(
     Ok((Value::Object(body), native_continuation))
 }
 
+fn mailbox_source(message: &DialogMessage) -> Option<&str> {
+    if message.role != Role::System {
+        return None;
+    }
+    message
+        .extra
+        .get("mailbox_from")
+        .and_then(Value::as_str)
+        .filter(|source| !source.is_empty())
+}
+
 fn build_messages(
     req: &LlmRequest,
     provider_id: &str,
     capability: Option<&NativeContinuationCapability>,
 ) -> CoreResult<(Option<String>, Vec<Value>)> {
     validate_tool_pairs(req, provider_id)?;
+    let first_active = active_tool_history_start(&req.messages);
     let mut system_parts: Vec<&str> = Vec::new();
     if let Some(system) = &req.system_prompt {
         if !system.is_empty() {
@@ -390,10 +427,18 @@ fn build_messages(
     let mut messages: Vec<(bool, Vec<Value>)> = Vec::new();
     let mut replayed_native_assistant = false;
     for (index, message) in req.messages.iter().enumerate() {
-        let native_content =
-            validate_native_message(req, message, index, provider_id, capability)?;
+        let mailbox_from = mailbox_source(message);
+        let native_content = validate_native_message(
+            req,
+            message,
+            index,
+            first_active,
+            provider_id,
+            capability,
+        )?;
         replayed_native_assistant |= native_content.is_some();
         let assistant = match message.role {
+            Role::System if mailbox_from.is_some() => false,
             Role::System => {
                 if !message.content.is_empty() {
                     // This suffix is outside the hash but would change the producing prompt.
@@ -411,11 +456,24 @@ fn build_messages(
         };
         let mut blocks = native_content.map_or_else(Vec::new, |content| content.to_vec());
         match message.role {
-            Role::User | Role::Assistant => {
+            Role::User => {
                 if native_content.is_none() {
                     push_text_block(&mut blocks, &message.content);
                 }
             }
+            Role::Assistant => {
+                if native_content.is_none() {
+                    push_text_block(&mut blocks, &message.content);
+                    for call in &message.tool_calls {
+                        blocks.push(json!({
+                            "type": "tool_use",
+                            "id": call.id,
+                            "name": call.name,
+                            "input": &call.arguments,
+                        }));
+                    }
+                }
+            },
             Role::Tool => {
                 let tool_use_id = message.tool_call_id.as_deref().ok_or_else(|| {
                     external("anthropic request contains a tool result without tool_call_id")
@@ -427,7 +485,13 @@ fn build_messages(
                     "is_error": tool_result_is_error(message, provider_id)?,
                 }));
             }
-            Role::System => unreachable!("system messages are folded into the top-level system"),
+            Role::System => {
+                let source = mailbox_from.expect(
+                    "non-mailbox system messages were folded into the top-level system",
+                );
+                let text = format!("[Mailbox from {source}]\n{}", message.content);
+                push_text_block(&mut blocks, &text);
+            }
         }
         if blocks.is_empty() && native_content.is_none() {
             continue;
@@ -511,11 +575,15 @@ fn validate_native_message<'a>(
     req: &LlmRequest,
     message: &'a DialogMessage,
     index: usize,
+    first_active: usize,
     provider_id: &str,
     capability: Option<&NativeContinuationCapability>,
 ) -> CoreResult<Option<&'a [Value]>> {
     let Some(raw) = message.extra.get(PROVIDER_CONTINUATION_KEY) else {
-        if message.role == Role::Assistant && !message.tool_calls.is_empty() {
+        if message.role == Role::Assistant
+            && !message.tool_calls.is_empty()
+            && index >= first_active
+        {
             return Err(external(format!(
                 "{provider_id} request contains assistant tool calls without native continuation"
             )));
@@ -1047,15 +1115,23 @@ fn is_truncated_stop_reason(reason: Option<&str>) -> bool {
 fn parse_message(
     provider_id: &str,
     native_continuation: Option<&NativeContinuationContext>,
+    credential: &DispatchCredential,
     value: Value,
 ) -> CoreResult<LlmResponse> {
     let message: AnthropicMessage = serde_json::from_value(value)
         .map_err(|_| external(format!("{provider_id} returned an invalid message payload")))?;
     let truncated = is_truncated_stop_reason(message.stop_reason.as_deref());
     let native_continuation = native_continuation.filter(|_| !truncated);
+    let payload = Value::Array(message.content);
+    let content = payload
+        .as_array()
+        .expect("Anthropic message content is an array");
+    if native_continuation.is_some() {
+        credential.validate_native_payload(&payload)?;
+    }
     if !truncated
         && native_continuation.is_none()
-        && native_continuation_required(&message.content)
+        && native_continuation_required(content)
     {
         return Err(external(format!(
             "{provider_id} returned a tool-use exchange with native content that requires native continuation scope"
@@ -1063,7 +1139,7 @@ fn parse_message(
     }
     let (text, thinking, tool_calls) = project_content_blocks(
         provider_id,
-        &message.content,
+        content,
         truncated,
         native_continuation.is_some(),
     )?;
@@ -1085,7 +1161,7 @@ fn parse_message(
     if let Some(native_continuation) = native_continuation {
         assistant.extra.insert(
             PROVIDER_CONTINUATION_KEY.to_string(),
-            native_continuation_value(native_continuation, message.content),
+            native_continuation_value(native_continuation, payload),
         );
     }
     Ok(LlmResponse {
@@ -1099,7 +1175,7 @@ fn parse_message(
 
 fn native_continuation_value(
     context: &NativeContinuationContext,
-    payload: Vec<Value>,
+    payload: Value,
 ) -> Value {
     let mut envelope = Map::new();
     envelope.insert("version".to_string(), Value::from(1));
@@ -1113,7 +1189,7 @@ fn native_continuation_value(
         Value::String("anthropic_messages".to_string()),
     );
     envelope.insert("scope".to_string(), Value::String(context.scope.clone()));
-    envelope.insert("payload".to_string(), Value::Array(payload));
+    envelope.insert("payload".to_string(), payload);
     envelope.insert("prefix".to_string(), Value::String(context.prefix.clone()));
     Value::Object(envelope)
 }
@@ -1126,6 +1202,7 @@ struct NativeContentBlock {
 
 struct AnthropicAssembler {
     provider_id: String,
+    credential: DispatchCredential,
     native_continuation: Option<NativeContinuationContext>,
     blocks: BTreeMap<u32, NativeContentBlock>,
     unsupported_native_block_mutation: bool,
@@ -1142,9 +1219,11 @@ impl AnthropicAssembler {
     fn new(
         provider_id: String,
         native_continuation: Option<NativeContinuationContext>,
+        credential: DispatchCredential,
     ) -> Self {
         Self {
             provider_id,
+            credential,
             native_continuation,
             blocks: BTreeMap::new(),
             unsupported_native_block_mutation: false,
@@ -1337,9 +1416,16 @@ impl AnthropicAssembler {
             }
             content.push(block.value);
         }
+        let payload = Value::Array(content);
+        let content = payload
+            .as_array()
+            .expect("assembled Anthropic message content is an array");
+        if native_continuation.is_some() {
+            self.credential.validate_native_payload(&payload)?;
+        }
         if !truncated
             && self.native_continuation.is_none()
-            && native_continuation_required(&content)
+            && native_continuation_required(content)
         {
             return Err(external(format!(
                 "{} returned a tool-use exchange with native content that requires native continuation scope",
@@ -1348,7 +1434,7 @@ impl AnthropicAssembler {
         }
         let (text, thinking, tool_calls) = project_content_blocks(
             &self.provider_id,
-            &content,
+            content,
             truncated,
             native_continuation.is_some(),
         )?;
@@ -1361,7 +1447,7 @@ impl AnthropicAssembler {
         if let Some(native_continuation) = native_continuation {
             assistant.extra.insert(
                 PROVIDER_CONTINUATION_KEY.to_string(),
-                native_continuation_value(native_continuation, content),
+                native_continuation_value(native_continuation, payload),
             );
         }
         Ok(LlmResponse {
@@ -1630,6 +1716,7 @@ mod prompt_cache_tests {
             settings,
             Arc::new(crate::config::SystemEnv),
             policy.clone(),
+            None,
         )
         .expect("build Anthropic provider");
         provider.wire = provider
@@ -1868,6 +1955,7 @@ mod model_listing_tests {
                 ..ProviderSettings::default()
             },
             env.clone(),
+            None,
             None,
         )
         .expect("build Anthropic provider");

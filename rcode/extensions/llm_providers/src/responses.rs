@@ -7,13 +7,14 @@
 //! Spec: LLM-API-03, LLM-ACC-02
 
 use crate::config::{EnvSource, PromptCacheConfig, ProviderSettings};
+use crate::native_scope::{NativeBinding, NativeKey};
 use crate::schema::{
     arguments_from_value, parse_arguments_json, tool_json_schema, validate_tool_call_ids,
 };
 use crate::sse::{stream_response, Assembled, AssembledDelta, SseAssembler, SseEvent};
 use crate::transport::{
-    AuthStyle, BuiltinModelDiscovery, DiagnosticPolicy, DiscoveryCredential, ObservedHttpClient,
-    RedirectMode, WireClient, parse_openai_model_list,
+    AuthStyle, BuiltinModelDiscovery, DiagnosticPolicy, DispatchCredential, DiscoveryCredential,
+    ObservedHttpClient, RedirectMode, WireClient, parse_openai_model_list,
 };
 use crate::{external, now_ms, ThinkingSource};
 use rcode_core::{CoreResult, Scope};
@@ -62,7 +63,7 @@ impl ResponsesDialect {
 pub struct ResponsesProvider {
     wire: WireClient,
     dialect: ResponsesDialect,
-    continuation: Option<NativeContinuationCapability>,
+    binding: NativeBinding,
     thinking_source: ThinkingSource,
 }
 
@@ -80,7 +81,7 @@ impl ResponsesProvider {
                 error.without_url()
             ))
         })?;
-        Self::with_client(client, provider_id, settings, dialect, env, None)
+        Self::with_client(client, provider_id, settings, dialect, env, None, None)
     }
 
     /// Builds a provider over the extension's shared HTTP client.
@@ -91,21 +92,15 @@ impl ResponsesProvider {
         dialect: ResponsesDialect,
         env: Arc<dyn EnvSource>,
         prompt_cache: Option<PromptCacheConfig>,
+        native_key: Option<Arc<NativeKey>>,
     ) -> CoreResult<Self> {
         let provider_id = provider_id.into();
         let thinking_source = settings.thinking_source;
-        let continuation = match settings.native_context_scope.as_deref() {
-            Some(scope) if scope.trim().is_empty() => {
-                return Err(external(format!(
-                    "provider '{provider_id}': native_context_scope must not be empty"
-                )));
-            }
-            Some(scope) => Some(NativeContinuationCapability {
-                dialect: dialect.native_continuation_dialect(),
-                scope: scope.to_string(),
-            }),
-            None => None,
-        };
+        let binding = NativeBinding::new(
+            dialect.native_continuation_dialect(),
+            settings.native_context_scope.clone(),
+            native_key,
+        )?;
         let diagnostic_policy = match dialect {
             ResponsesDialect::Openai => DiagnosticPolicy::OpenaiResponses,
             ResponsesDialect::Deepseek => DiagnosticPolicy::StatusOnly,
@@ -128,7 +123,7 @@ impl ResponsesProvider {
         Ok(Self {
             wire,
             dialect,
-            continuation,
+            binding,
             thinking_source,
         })
     }
@@ -138,13 +133,14 @@ impl ResponsesProvider {
         req: &LlmRequest,
         stream: bool,
         cache: Option<&PromptCacheContext>,
+        capability: &NativeContinuationCapability,
     ) -> CoreResult<PreparedResponsesRequest> {
         let (mut body, continuation) = request_body(
             self.wire.provider_id(),
             self.dialect,
             req,
             stream,
-            self.continuation.as_ref(),
+            Some(capability),
         )?;
         let (candidate, cache_controlled) = cache.map_or((None, false), |cache| {
             apply_prompt_cache(&self.wire, self.dialect, &req.model, &mut body, cache)
@@ -167,17 +163,21 @@ impl ResponsesProvider {
         req: &LlmRequest,
         cache: Option<&PromptCacheContext>,
     ) -> CoreResult<(LlmResponse, Option<PromptCacheCandidate>)> {
+        let credential = self.wire.resolve_dispatch()?;
+        let capability = self.binding.capability(&self.wire, &credential);
         let PreparedResponsesRequest {
             body,
             continuation,
             candidate,
             redirect_mode,
-        } = self.prepare_request(req, false, cache)?;
+        } = self.prepare_request(req, false, cache, &capability)?;
         let provider_id = self.wire.provider_id();
         let dialect = self.dialect;
         let (response, cache_response_matches) = self
             .wire
             .send_json_with_redirect_mode(
+                &credential,
+                self.binding.automatic(),
                 scope,
                 req,
                 &body,
@@ -190,6 +190,7 @@ impl ResponsesProvider {
                     parse_terminal_response(
                         provider_id,
                         dialect,
+                        &credential,
                         continuation.as_ref(),
                         response,
                         None,
@@ -215,16 +216,26 @@ impl ResponsesProvider {
         req: &LlmRequest,
         cache: Option<&PromptCacheContext>,
     ) -> CoreResult<(LlmEventStream, Option<PromptCacheStreamCandidate>)> {
+        let credential = self.wire.resolve_dispatch()?;
+        let capability = self.binding.capability(&self.wire, &credential);
         let PreparedResponsesRequest {
             body,
             continuation,
             candidate,
             redirect_mode,
-        } = self.prepare_request(req, true, cache)?;
+        } = self.prepare_request(req, true, cache, &capability)?;
         let idle_timeout_ms = self.wire.effective_timeout_ms(req);
         let (response, dispatched_at) = self
             .wire
-            .send_stream_with_redirect_mode(scope, req, &body, "Responses", redirect_mode)
+            .send_stream_with_redirect_mode(
+                &credential,
+                self.binding.automatic(),
+                scope,
+                req,
+                &body,
+                "Responses",
+                redirect_mode,
+            )
             .await?;
         let candidate = candidate.filter(|_| self.wire.cache_response_matches(&response));
         let (candidate, approval) = match candidate {
@@ -243,6 +254,7 @@ impl ResponsesProvider {
                 self.wire.provider_id().to_string(),
                 self.dialect,
                 self.thinking_source,
+                credential.clone(),
                 continuation,
                 approval,
             ),
@@ -281,8 +293,8 @@ impl LlmProvider for ResponsesProvider {
             .await
     }
 
-    fn native_continuation(&self) -> Option<&NativeContinuationCapability> {
-        self.continuation.as_ref()
+    fn native_continuation(&self) -> Option<NativeContinuationCapability> {
+        self.binding.current(&self.wire)
     }
 
     async fn complete(&self, scope: &Scope, req: &LlmRequest) -> CoreResult<LlmResponse> {
@@ -697,7 +709,7 @@ fn validate_continuation(
 ) -> CoreResult<Vec<Value>> {
     let capability = capability.ok_or_else(|| {
         external(format!(
-            "{provider_id} cannot replay native continuation without a configured native_context_scope"
+            "{provider_id} cannot replay native continuation without an active native continuation capability"
         ))
     })?;
     if req.provider != provider_id {
@@ -1245,6 +1257,7 @@ fn is_reasoning_summary_mode(value: &str) -> bool {
 fn parse_terminal_response(
     provider_id: &str,
     dialect: ResponsesDialect,
+    credential: &DispatchCredential,
     continuation: Option<&ContinuationContext>,
     response: Value,
     expected_status: Option<&str>,
@@ -1263,14 +1276,18 @@ fn parse_terminal_response(
             )));
         }
     }
-    let output = response
+    let output_value = response
         .get("output")
-        .and_then(Value::as_array)
+        .filter(|output| output.is_array())
         .ok_or_else(|| {
             external(format!(
                 "{provider_id} returned a Responses terminal payload without an output array"
             ))
         })?;
+    credential.validate_native_payload(output_value)?;
+    let output = output_value
+        .as_array()
+        .expect("validated Responses output array");
     let response_id = optional_string(provider_id, &response, "id", "Responses terminal payload")?;
     if dialect.is_openai() && response_id.is_none() {
         return Err(external(format!(
@@ -1317,15 +1334,6 @@ fn parse_terminal_response(
         status == "completed",
         selected_sources,
     )?;
-    if status == "completed"
-        && continuation.is_none()
-        && !projection.tool_calls.is_empty()
-        && projection.items.iter().any(|item| item.kind == "reasoning")
-    {
-        return Err(external(format!(
-            "{provider_id} cannot return Responses reasoning with tool calls without native_context_scope"
-        )));
-    }
     let finish_reason = finish_reason.unwrap_or_else(|| {
         if projection.tool_calls.is_empty() {
             rcode_protocol::FinishReason::Stop
@@ -1397,6 +1405,28 @@ fn parse_terminal_response(
         },
         output_items: std::mem::take(&mut projection.items),
     })
+}
+
+#[cfg(test)]
+fn test_dispatch_credential(provider_id: &str) -> DispatchCredential {
+    let client = ObservedHttpClient::build(crate::USER_AGENT)
+        .expect("build test HTTP client");
+    WireClient::with_diagnostic_policy(
+        client,
+        provider_id.to_string(),
+        ProviderSettings {
+            base_url: "https://example.test/v1".to_string(),
+            ..ProviderSettings::default()
+        },
+        &["responses"],
+        &[],
+        AuthStyle::Bearer,
+        DiagnosticPolicy::StatusOnly,
+        Arc::new(crate::config::SystemEnv),
+    )
+    .expect("build test Responses wire")
+    .resolve_dispatch()
+    .expect("resolve test dispatch credential")
 }
 
 fn parse_usage(
@@ -1594,6 +1624,7 @@ struct ResponsesAssembler {
     provider_id: String,
     dialect: ResponsesDialect,
     thinking_source: ThinkingSource,
+    credential: DispatchCredential,
     continuation: Option<ContinuationContext>,
     items: BTreeMap<u64, StreamItem>,
     item_indices: HashMap<String, u64>,
@@ -1614,6 +1645,7 @@ impl ResponsesAssembler {
         provider_id: String,
         dialect: ResponsesDialect,
         thinking_source: ThinkingSource,
+        credential: DispatchCredential,
         continuation: Option<ContinuationContext>,
         approval: Option<PromptCacheStreamApproval>,
     ) -> Self {
@@ -1622,6 +1654,7 @@ impl ResponsesAssembler {
             dialect,
             thinking_source,
             continuation,
+            credential,
             items: BTreeMap::new(),
             item_indices: HashMap::new(),
             buffered_deltas: VecDeque::new(),
@@ -2063,7 +2096,7 @@ impl ResponsesAssembler {
                 project_output(
                     &self.provider_id,
                     self.dialect,
-                    &[item.clone()],
+                    std::slice::from_ref(item),
                     false,
                     false,
                     None,
@@ -2650,14 +2683,51 @@ impl ResponsesAssembler {
                     )));
                 }
             }
-            if state.kind.as_deref() != Some("function_call") {
-                if let Some(item) = &state.complete_item {
-                    if item != terminal_item {
-                        return Err(external(format!(
-                            "{} Responses output_item.done disagrees with terminal output_index {index}",
-                            self.provider_id
-                        )));
+            if state.kind.as_deref() == Some("function_call") {
+                if validate_arguments {
+                    if let Some(item) = &state.complete_item {
+                        let name = state.name.as_deref().ok_or_else(|| {
+                            external(format!(
+                                "{} Responses function_call.done omitted its name at output_index {index}",
+                                self.provider_id
+                            ))
+                        })?;
+                        let item_arguments = parse_call_arguments(
+                            &self.provider_id,
+                            name,
+                            item.get("arguments"),
+                        )
+                        .map_err(|_| {
+                            external(format!(
+                                "{} Responses output_item.done contained invalid function-call arguments",
+                                self.provider_id
+                            ))
+                        })?;
+                        let terminal_arguments = parse_call_arguments(
+                            &self.provider_id,
+                            name,
+                            terminal_item.get("arguments"),
+                        )
+                        .map_err(|_| {
+                            external(format!(
+                                "{} Responses terminal contained invalid function-call arguments",
+                                self.provider_id
+                            ))
+                        })?;
+                        if item_arguments != terminal_arguments {
+                            return Err(external(format!(
+                                "{} Responses output_item.done function-call arguments disagree with terminal output_index {index}",
+                                self.provider_id
+                            )));
+                        }
                     }
+                }
+            } else if let Some(item) = &state.complete_item {
+                if item != terminal_item {
+                    return Err(external(format!(
+                        "{} Responses output_item.done disagrees with terminal output_index {index}",
+                        self.provider_id
+                    )));
                 }
             }
             Self::verify_indexed_parts(
@@ -2899,6 +2969,7 @@ impl SseAssembler for ResponsesAssembler {
                 let mut parsed = parse_terminal_response(
                     &self.provider_id,
                     self.dialect,
+                    &self.credential,
                     self.continuation.as_ref(),
                     response.clone(),
                     Some(expected_status),
@@ -3024,9 +3095,21 @@ mod prompt_cache_tests {
         ResponsesProvider {
             wire,
             dialect,
-            continuation: None,
+            binding: NativeBinding::new(
+                dialect.native_continuation_dialect(),
+                None,
+                None,
+            )
+            .expect("build test native binding"),
             thinking_source: crate::ThinkingSource::LiveFirst,
         }
+    }
+
+    fn native_capability(provider: &ResponsesProvider) -> NativeContinuationCapability {
+        provider
+            .binding
+            .current(&provider.wire)
+            .expect("resolve test native capability")
     }
 
     fn request(model: &str, messages: Vec<DialogMessage>) -> LlmRequest {
@@ -3075,14 +3158,16 @@ mod prompt_cache_tests {
                 DialogMessage::user("current", 3),
             ],
         );
+        let native = native_capability(&provider);
         let ordinary = provider
-            .prepare_request(&req, false, None)
+            .prepare_request(&req, false, None, &native)
             .expect("serialize ordinary Responses request");
         let prepared = provider
             .prepare_request(
                 &req,
                 false,
                 Some(&PromptCacheContext::new(Vec::new(), [1; 32])),
+                &native,
             )
             .expect("serialize affinity-enabled Responses request");
 
@@ -3122,14 +3207,16 @@ mod prompt_cache_tests {
             Some(true),
         );
         let req = request("future-model", vec![DialogMessage::user("question", 1)]);
+        let native = native_capability(&provider);
         let ordinary = provider
-            .prepare_request(&req, false, None)
+            .prepare_request(&req, false, None, &native)
             .expect("serialize ordinary request");
         let prepared = provider
             .prepare_request(
                 &req,
                 false,
                 Some(&PromptCacheContext::new(Vec::new(), [10; 32])),
+                &native,
             )
             .expect("serialize affinity-enabled request");
         assert!(prepared.body.get("prompt_cache_options").is_none());
@@ -3153,11 +3240,13 @@ mod prompt_cache_tests {
             "future-model-a",
             vec![DialogMessage::user("question", 1)],
         );
+        let native = native_capability(&provider);
         let first = provider
             .prepare_request(
                 &req,
                 false,
                 Some(&PromptCacheContext::new(Vec::new(), [2; 32])),
+                &native,
             )
             .expect("serialize initial request");
         let first_candidate = first.candidate.expect("initial candidate");
@@ -3169,6 +3258,7 @@ mod prompt_cache_tests {
                 &req,
                 false,
                 Some(&PromptCacheContext::new(vec![persisted.clone()], [3; 32])),
+                &native,
             )
             .expect("reuse matching record");
         assert_eq!(affinity(&matching.body), first_key);
@@ -3183,6 +3273,7 @@ mod prompt_cache_tests {
                 &req,
                 false,
                 Some(&PromptCacheContext::new(vec![wrong_binding], [4; 32])),
+                &native,
             )
             .expect("ignore mismatched record");
         assert_ne!(affinity(&mismatched.body), "a".repeat(64));
@@ -3197,6 +3288,7 @@ mod prompt_cache_tests {
                 &changed_model,
                 false,
                 Some(&PromptCacheContext::new(Vec::new(), [2; 32])),
+                &native,
             )
             .expect("derive model-neutral affinity with the same seed");
         assert_eq!(affinity(&changed_model_same_seed.body), first_key);
@@ -3206,6 +3298,7 @@ mod prompt_cache_tests {
                 &changed_model,
                 false,
                 Some(&PromptCacheContext::new(Vec::new(), [4; 32])),
+                &native,
             )
             .expect("derive a fresh affinity for the changed model");
         let changed_model_fresh_key = affinity(&changed_model_fresh.body).to_owned();
@@ -3214,6 +3307,7 @@ mod prompt_cache_tests {
                 &changed_model,
                 false,
                 Some(&PromptCacheContext::new(vec![persisted], [4; 32])),
+                &native,
             )
             .expect("reject a record bound to the previous model");
         assert_eq!(
@@ -3237,11 +3331,12 @@ mod prompt_cache_tests {
         for endpoint in ["https://proxy.example/v1", "https://api.openai.com/v1?key=x"] {
             let provider = provider(ResponsesDialect::Openai, endpoint, Some(false));
             let req = request("future-model", vec![DialogMessage::user("question", 1)]);
+            let native = native_capability(&provider);
             let ordinary = provider
-                .prepare_request(&req, false, None)
+                .prepare_request(&req, false, None, &native)
                 .expect("serialize ordinary request");
             let prepared = provider
-                .prepare_request(&req, false, Some(&context))
+                .prepare_request(&req, false, Some(&context), &native)
                 .expect("serialize request for unsupported route");
             assert!(prepared.candidate.is_none());
             assert!(prepared.body.get("prompt_cache_key").is_none());
@@ -3261,11 +3356,13 @@ mod prompt_cache_tests {
             "deepseek-chat",
             vec![DialogMessage::user("question", 1)],
         );
+        let native = native_capability(&provider);
         let prepared = provider
             .prepare_request(
                 &req,
                 false,
                 Some(&PromptCacheContext::new(Vec::new(), [6; 32])),
+                &native,
             )
             .expect("serialize DeepSeek request");
         assert!(matches!(
@@ -3358,6 +3455,7 @@ mod prompt_cache_tests {
             PROVIDER_ID.to_string(),
             dialect,
             crate::ThinkingSource::LiveFirst,
+            test_dispatch_credential(PROVIDER_ID),
             None,
             approval,
         )
@@ -3646,6 +3744,7 @@ mod indexed_state_tests {
             PROVIDER_ID.to_string(),
             ResponsesDialect::Openai,
             crate::ThinkingSource::LiveFirst,
+            test_dispatch_credential(PROVIDER_ID),
             None,
             None,
         )
@@ -4061,6 +4160,7 @@ mod model_listing_tests {
                 },
                 dialect,
                 Arc::new(crate::config::SystemEnv),
+                None,
                 None,
             )
             .expect("build Responses provider");

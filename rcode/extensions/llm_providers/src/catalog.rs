@@ -939,6 +939,18 @@ impl ModelCatalogProducer for CatalogProducer {
         self.snapshot_for_enabled(self.registry.enabled_providers())
     }
 
+    async fn prepare_refresh(
+        &self,
+        _scope: &Scope,
+        provider_id: Option<&str>,
+    ) -> rcode_core::CoreResult<()> {
+        if provider_id.is_none() {
+            let _permit = self.admit_work(false).ok_or(CoreError::Cancelled)?;
+            crate::retry_pending_activation(&self.root).await?;
+        }
+        Ok(())
+    }
+
     async fn refresh(
         &self,
         scope: &Scope,

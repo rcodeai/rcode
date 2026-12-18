@@ -32,6 +32,7 @@ Pre-composed interactive multi-session CLI/TUI agent binary (`presets/chatbot/`)
   - `rcode-config-loader`
   - `rcode-frontend-cli` (default CLI mode; TUI gated behind `tui` feature)
   - `rcode-observability`
+  - `rcode-vault` (replace after discovery with the preset's injected home before `build`, `VEX-API-01`; first access only, no startup storage probe)
 - **Cargo Features**:
   - `default = []`
   - `tui = ["rcode-frontend-cli/tui"]`
